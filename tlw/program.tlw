@@ -1,0 +1,288 @@
+// The program as a whole: files, declarations, static data, instances of functions.
+import "tlw/ir.tlw";
+
+var _loaded: Map<str, *File>;
+var all_decls: Vec<*Decl>;                              // in the order they were met
+var _methods: Vec<*Decl>;
+var funcs: Vec<*Func>;                               // lowered ones
+var _queue: Vec<*Inst>;                              // to be lowered
+
+struct Place { file: *File, line: i32, col: i32 }
+fn _fail_place(p: *Place) { fail_at(p.file, p.line, p.col); }
+
+// ---- loading ------------------------------------------------------------------------------------
+fn _locate(path: str, at: *Place, text: *str, known: *bool) -> str {
+    for k in 0..2 {
+        let p = normal_path(k == 0 || at.file == null ? "" : dir_part(at.file.path), path);
+        *known = _loaded.has(p);
+        if *known || read_any(p, text) { return p; }
+    }
+    format(said(), "cannot find '", path, "'"); _fail_place(at);
+    return "";
+}
+fn load(path: str, at: *Place) {
+    var text: str;
+    var known = false;
+    let p = _locate(path, at, &text, &known);
+    if known { return; }
+    let f = made::<File>(&keep);
+    files.push(f);
+    f.path = p; f.src = clean_text(text); f.no = files.len;
+    _loaded.put(p, f);
+    var items: Vec<Item>;
+    defer items.free();
+    parse(f, &items);
+    for &it in items.items() {
+        let d = it.decl;
+        if d == null { var at = Place { file: f, line: it.imp.line, col: it.imp.col }; load(it.imp.path, &at); continue; }
+        if d.impl_ != null {
+            if method_of(d.impl_, d.name) != null { format(said(), "method '", d.name.s, "' is already defined for ", d.impl_.name.s); fail_decl(d); }
+            d.impl_.methods.push(d);
+            _methods.push(d);
+            continue;
+        }
+        if d.name.prim != null { format(said(), "'", d.name.s, "' is a built-in type"); fail_decl(d); }
+        let e = entry_of(d.name, f);
+        if e.decl != null { format(said(), "'", d.name.s, "' is already defined at ", e.decl.file.path, ":", e.decl.line); fail_decl(d); }
+        e.decl = d;
+        all_decls.push(d);
+    }
+}
+fn method_of(e: *Entry, n: *Name) -> *Decl { for m in e.methods.items() { if m.name == n { return m; } } return null; }
+fn entry_of_decl(d: *Decl) -> *Entry { return entry_of(d.name, d.file); }
+
+// ---- static data ------------------------------------------------------------------------------------
+var _syms: Map<str, *Sym>;                           // functions
+var _strings: Map<str, *Sym>;
+var _embeds: Map<str, *Sym>;
+fn _data_sym(size: i32, align: i32) -> *Sym {
+    let s = made::<Sym>(&keep);
+    s.data = made::<Data>(&keep);
+    s.data.size = size; s.data.align = align;
+    return s;
+}
+fn string_sym(s: str) -> *Sym {                      // s must live on
+    if s.len < 4000 { let known = _strings.get(s); if known != null { return *known; } }
+    let r = _data_sym(s.len, 1);
+    r.data.bytes = s; r.data.filled = true;
+    if s.len < 4000 { _strings.put(s, r); }
+    return r;
+}
+fn embed_sym(n: *Node) -> *Sym {
+    var at = Place { file: n.file, line: n.line, col: n.col };
+    var data: str;
+    for k in 0..2 {                                  // read once
+        let p = normal_path(k == 0 ? "" : dir_part(n.file.path), n.text());
+        let known = _embeds.get(p);
+        if known != null { return *known; }
+        if read_any(p, &data) {
+            let r = _data_sym(data.len, 4);
+            r.data.bytes = data; r.data.filled = true;
+            _embeds.put(p, r);
+            return r;
+        }
+    }
+    format(said(), "cannot find '", n.text(), "'"); _fail_place(&at);
+    return null;
+}
+fn _init_type(e: *Node) -> *Type {                   // of a constant value without a type
+    match e.k {
+        N.Str, N.Embed => return STR,
+        N.Struct => return type_of(e.a, null, false),
+        N.ArrayLit => { if e.list.len == 0 { said().add("an empty table needs a type"); fail_node(e); } return array_type(_init_type(e.list[0]), e.list.len); }
+        N.Repeat => { let t = _init_type(e.a); var n: Con; if constant(e.b, null, null, &n) { return array_type(t, n.v as i32); } }
+        else => {
+            var c: Con;
+            if constant(e, null, null, &c) { return c.t; }
+            if e.k == N.Name {
+                let d = find(e.name, e.file);
+                if d != null && d.k == D.Fn { return instance(d, null).type_; }
+                if d != null && d.k == D.Const { return global_type(d); }
+            }
+        }
+    }
+    said().add("initialiser must be constant"); fail_node(e);
+    return null;
+}
+fn global_type(d: *Decl) -> *Type { if d.gtype == null { d.gtype = d.kind != null ? type_of(d.kind, null, false) : _init_type(d.e); } return d.gtype; }
+fn global_sym(d: *Decl) -> *Sym {                    // storage for a global variable or a constant table
+    if d.sym != null { return d.sym; }
+    let t = global_type(d);
+    let s = _data_sym(0, 0);
+    d.sym = s;
+    s.name = d.name.s;
+    s.data.size = size_of(t);
+    if t == VOID { said().add("void variable"); fail_decl(d); }
+    s.data.align = max(4, t.align);
+    if d.e != null { s.data.bytes = many::<u8>(&keep, s.data.size); s.data.filled = true; _fill(s.data, 0, t, d.e); }
+    return s;
+}
+fn _expected(t: *Type, e: *Node) { format(said(), "expected a constant ", t.name); fail_node(e); }
+fn _const_named(e: *Node) -> *Decl { if e.k != N.Name { return null; } let d = find(e.name, e.file); return d != null && d.k == D.Const ? d : null; }
+fn _repeat_count(e: *Node) -> i32 { var c: Con; return constant(e.b, null, null, &c) ? c.v as i32 : -1; }
+fn _fill(out: *Data, off: i32, t: *Type, e: *Node) { // writes the value of e at out + off
+    match t.k {
+        Ty.Struct => {
+            if e.k != N.Struct { let c = _const_named(e); if c == null { _expected(t, e); } _fill(out, off, t, c.e); return; }
+            if type_of(e.a, null, false) != t { format(said(), "expected a ", t.name); fail_node(e); }
+            for f in e.list {
+                let d = field_of(t, f.name);
+                if d == null { format(said(), t.name, " has no field '", f.name.s, "'"); fail_node(f); }
+                _fill(out, off + d.off, d.t, f.a);
+            }
+            return;
+        }
+        Ty.Array => {
+            let es = size_of(t.to);
+            if e.k == N.Repeat {
+                if _repeat_count(e) != t.n { format(said(), "wrong length for ", t.name); fail_node(e); }
+                for i in 0..t.n { _fill(out, off + i * es, t.to, e.a); }
+                return;
+            }
+            if e.k == N.Str && t.to == U8 && e.text().len <= t.n { memcopy(out.bytes.ptr + off, e.text(), e.text().len); return; }
+            if e.k != N.ArrayLit { said().add("expected a constant table"); fail_node(e); }
+            if e.list.len > t.n { format(said(), "too many values for ", t.name); fail_node(e); }
+            for i, x in e.list { _fill(out, off + i * es, t.to, x); }
+            return;
+        }
+        Ty.Slice => {
+            var s: *Sym = null;
+            var len = 0;
+            let c = _const_named(e);
+            if e.k == N.Str && t == STR { s = string_sym(e.text()); len = e.text().len; }
+            else if e.k == N.Embed && t == STR { s = embed_sym(e); len = s.data.size; }
+            else if e.k == N.ArrayLit || e.k == N.Repeat {
+                len = e.k == N.Repeat ? _repeat_count(e) : e.list.len;
+                if len == 0 { return; }
+                let at = array_type(t.to, len);
+                s = _data_sym(size_of(at), 0);
+                s.data.align = max(4, at.align);
+                s.data.bytes = many::<u8>(&keep, at.size); s.data.filled = true;
+                _fill(s.data, 0, at, e);
+            }
+            else if c != null {
+                let ct = global_type(c);
+                if ct.k == Ty.Array && ct.to == t.to { s = global_sym(c); len = ct.n; }
+                else if ct == t { _fill(out, off, t, c.e); return; }
+                else { format(said(), "expected ", t.name); fail_node(e); }
+            }
+            else { _expected(t, e); }
+            out.relocs.push(Reloc { at: off, sym: s });
+            _put32(out, off + 4, len);
+            return;
+        }
+    }
+    var c: Con;
+    if constant(e, null, null, &c) {
+        if t.k == Ty.Float && c.t.k != Ty.Bool {
+            if t == F64 { _put32(out, off, f64_lo(c.v) as i32); _put32(out, off + 4, f64_hi(c.v) as i32); }
+            else { var one: [1]f32; one[0] = c.v; memcopy(out.bytes.ptr + off, one, 4); }
+            return;
+        }
+        if c.t.k == Ty.Float || (c.t.k == Ty.Bool) != (t.k == Ty.Bool) || is_ref(t) { format(said(), "expected a constant ", t.name, ", found ", c.t.name); fail_node(e); }
+        let v = to_int32(c.v);
+        if t.size == 4 { _put32(out, off, v); } else if t.size == 2 { out.bytes[off] = v; out.bytes[off + 1] = v >> 8; } else { out.bytes[off] = v; }
+        return;
+    }
+    if e.k == N.Null && is_ref(t) { return; }
+    if e.k == N.Name && t.k == Ty.Fn {
+        let d = find(e.name, e.file);
+        if d != null && d.k == D.Fn {
+            let i = instance(d, null);
+            if i.type_ != t { format(said(), "expected ", t.name, ", found ", i.type_.name); fail_node(e); }
+            out.relocs.push(Reloc { at: off, sym: i.sym });
+            return;
+        }
+    }
+    if e.k == N.Addr && e.a.k == N.Name && t.k == Ty.Ptr {
+        let d = find(e.a.name, e.file);
+        if d != null && (d.k == D.Global || d.k == D.Const) {
+            if global_type(d) != t.to && t.to != VOID { format(said(), "expected ", t.name); fail_node(e); }
+            out.relocs.push(Reloc { at: off, sym: global_sym(d) });
+            return;
+        }
+    }
+    format(said(), "initialiser must be a constant ", t.name); fail_node(e);
+}
+fn _put32(out: *Data, off: i32, v: i32) { for i in 0..4 { out.bytes[off + i] = v >> (i * 8); } }
+
+// ---- functions -------------------------------------------------------------------------------------
+// A function with its type parameters filled in: first those of the impl, then its own.
+struct Inst { sym: *Sym, decl: *Decl, env: Env, params: []*Type, ret: *Type, type_: *Type, next: *Inst }
+fn type_params(d: *Decl) -> []*Name {
+    if d.itparams.len == 0 { return d.tparams; }
+    if d.tparams.len == 0 { return d.itparams; }
+    let r = many::<*Name>(&keep, d.itparams.len + d.tparams.len);
+    memcopy(r, d.itparams, d.itparams.len * 4);
+    memcopy(r.ptr + d.itparams.len, d.tparams, d.tparams.len * 4);
+    return r;
+}
+fn _name_list(sb: *StrBuf, ts: []*Type) { if ts.len > 0 { sb.add("<"); full_names(sb, ts); sb.add(">"); } }
+fn instance(d: *Decl, targs: []*Type) -> *Inst {     // targs are copied
+    var i = d.insts;
+    while i != null { if same_types(i.env.types, targs) { return i; } i = i.next; }
+    if d.versions == 2000 { format(said(), "'", d.name.s, "' is needed for 2000 different types; does it call itself with a larger one each time?"); fail_decl(d); }
+    d.versions++;
+    i = made::<Inst>(&keep);
+    i.decl = d;
+    i.env = Env { names: type_params(d), types: keep_types(targs) };
+    let it = d.itparams.len;
+    var sb: StrBuf;
+    if d.impl_ != null { entry_key(&sb, d.impl_); _name_list(&sb, targs[..it]); sb.add("."); sb.add(d.name.s); _name_list(&sb, targs[it..]); }
+    else { entry_key(&sb, entry_of_decl(d)); _name_list(&sb, targs); }
+    i.params = many::<*Type>(&keep, d.params.len);
+    for k, &p in d.params { i.params[k] = type_of(p.kind, &i.env, false); }
+    i.ret = d.ret != null ? type_of(d.ret, &i.env, false) : VOID;
+    i.type_ = fn_type(i.params, i.ret);
+    let known = _syms.get(sb.str());
+    if known != null { i.sym = *known; }
+    else { i.sym = made::<Sym>(&keep); i.sym.name = keep.dup(sb.str()); _syms.put(i.sym.name, i.sym); }
+    sb.free();
+    i.next = d.insts;
+    d.insts = i;
+    _queue.push(i);
+    return i;
+}
+fn unify(a: *Node, t: *Type, env: *Env) {            // finds type parameters in the syntax a by looking at the type t
+    match a.k {
+        N.NamedT => {
+            if env.has_name(a.name) { if env.get(a.name) == null && t != NULLT { env.set(a.name, t); } return; }
+            if t.k == Ty.Struct && a.list.len > 0 && t.decl.name == a.name { for i, x in a.list { if i < t.params.len { unify(x, t.params[i], env); } } }
+        }
+        N.PtrT => { if t.k == Ty.Ptr { unify(a.a, t.to, env); } }
+        N.SliceT => { if t.k == Ty.Slice || t.k == Ty.Array { unify(a.a, t.to, env); } }
+        N.ArrayT => { if t.k == Ty.Array { unify(a.a, t.to, env); } }
+        N.FnT => {
+            if t.k != Ty.Fn { return; }
+            for i, p in a.list { if i < t.params.len { unify(p, t.params[i], env); } }
+            if a.a != null { unify(a.a, t.to, env); }
+        }
+    }
+}
+
+// Reads the program that starts with the file `root` and lowers all of it, with everything checked.
+fn program(root: str, entry: str) -> *Sym {
+    var at: Place;
+    load(root, &at);
+    for d in all_decls.items() {
+        match d.k {
+            D.Fn => { if d.tparams.len == 0 { instance(d, null); } }
+            D.Global => { global_sym(d); }
+            D.Const => { if !const_decl(d) && d.e.k != N.Str { global_sym(d); } }
+            D.Enum => { enum_type(d); }
+            D.Struct => { if d.tparams.len == 0 { size_of(struct_type(d, null)); } }
+        }
+    }
+    for d in _methods.items() {
+        let o = d.impl_.decl;
+        if o == null || (o.k != D.Struct && o.k != D.Enum) { format(said(), "'", d.impl_.name.s, "' is not a struct or enum"); fail_decl(d); }
+        if o.k == D.Enum && d.has_self { said().add("enum impls can only have functions without self"); fail_decl(d); }
+        if o.k == D.Struct && o.tparams.len != d.itparams.len { format(said(), "impl ", d.impl_.name.s, " needs ", o.tparams.len, " type parameter(s)"); fail_decl(d); }
+        if d.tparams.len == 0 && d.itparams.len == 0 { instance(d, null); }
+    }
+    var i = 0;
+    while i < _queue.len { let f = lower(_queue.data[i]); f.sym.func = f; funcs.push(f); i++; }
+    let e = core_decl(entry);
+    if e == null || e.k != D.Fn { format(said(), "no function '", entry, "' to start from (import lib/std.tlw?)"); fail_at(null, 0, 0); }
+    return instance(e, null).sym;
+}

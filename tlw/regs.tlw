@@ -1,0 +1,245 @@
+// Register allocation: linear scan over live ranges, with hints from calls and copies.
+import "tlw/ir.tlw";
+
+const _CALLER_I: []u8 = [9, 10, 11, 12, 13, 8, 7, 6, 5, 4, 3, 2, 1];
+const _CALLEE_I: []u8 = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+const _CALLER_F: []u8 = [5, 4, 3, 2, 1, 0];
+const _CALLEE_F: []u8 = [8, 9, 10, 11, 12, 13, 14, 15];
+const _FAR = 0x7fffffff;
+fn bit(i: i32) -> u32 { return (1 << (i & 31)) as u32; }
+
+// The result, for the function in work: where each register lives.
+struct Places {
+    loc: []i32,                                      // machine register, or -1
+    spill: []i32,                                    // stack slot if there was no register for it, or -1
+    saved_i: u32, saved_f: u32,                      // bit sets: registers that must be kept for the caller
+    leaf: bool
+}
+var places: Places;
+
+fn sink_constants(f: *Func) {                        // give each use of a constant its own short-lived copy
+    let n = f.cls.len;
+    let defs = many::<i32>(&temp, n);
+    var at: [20]*i32;
+    var wr: [4]i32;
+    for b in f.blocks.items() { for &x in b.ins.items() { for i in 0..writes(x, &wr[0]) { defs[wr[i]] += 1; } } }
+    let con = many::<Ins>(&temp, n);
+    var some = false;
+    for b in f.blocks.items() { for &x in b.ins.items() { if (x.op == Op.Li || x.op == Op.Addr) && defs[x.a] == 1 { con[x.a] = *x; some = true; } } }
+    if !some { return; }
+    var out: Vec<Ins>;
+    for b in f.blocks.items() {
+        out.clear();
+        for &x in b.ins.items() {
+            if (x.op == Op.Li || x.op == Op.Addr) && con[x.a].op != 0 { continue; }
+            for i in 0..reads(x, &at[0]) { _own(f, at[i], con, &out); }
+            out.push(*x);
+        }
+        for i in 0..reads_end(&b.term, &at[0]) { _own(f, at[i], con, &out); }
+        b.ins.len = 0;
+        b.ins.reserve(out.len);
+        memcopy(b.ins.data, out.data, out.len * sizeof(Ins));
+        b.ins.len = out.len;
+    }
+    out.free();
+}
+fn _own(f: *Func, r: *i32, con: []Ins, out: *Vec<Ins>) {
+    if *r >= con.len || con[*r].op == 0 { return; }
+    out.push(con[*r]);
+    f.cls.push(0);
+    *r = f.cls.len - 1;
+    out.last().a = *r;
+}
+
+// ---- live ranges ----------------------------------------------------------------------------
+struct Range { start: i32, end: i32, hint: i32, weight: f64 }
+var _r: []Range;
+fn _touch(r: i32, p: i32) { if r <= 0 { return; } let x = &_r[r]; if p < x.start { x.start = p; } if p > x.end { x.end = p; } }
+fn _or_into(to: *u32, from: *u32, n: i32) { for i in 0..n { to[i] |= from[i]; } }
+
+fn allocate(f: *Func) {
+    let n = f.cls.len;
+    let blocks = f.blocks.items();
+    var at: [20]*i32;
+    var wr: [4]i32;
+    // Only registers that some block reads before it writes them can be alive between blocks: number those.
+    let number = many::<i32>(&temp, n);              // 0: not one of them
+    let written = many::<i32>(&temp, n);             // last block that wrote the register
+    let shared = many::<i32>(&temp, n + 1);
+    var count = 0;
+    for k, b in blocks {
+        for i in 0..b.ins.len + 1 {
+            let last = i == b.ins.len;
+            let x = b.ins.data + i;
+            for j in 0..last ? reads_end(&b.term, &at[0]) : reads(x, &at[0]) {
+                let r = *at[j];
+                if r > 0 && written[r] != k + 1 && number[r] == 0 { shared[count] = r; count++; number[r] = count; }
+            }
+            if !last { for j in 0..writes(x, &wr[0]) { written[wr[j]] = k + 1; } }
+        }
+    }
+    let words = (count + 31) >> 5;
+    let bits = many::<u32>(&temp, words * blocks.len * 4).ptr;      // for each block: read first, written, alive at the start, at the end
+    let size = words * 4;
+    for k, b in blocks {
+        b.index = k; b.depth = 0;
+        let gen = bits + k * size;
+        let kill = gen + words;
+        for i in 0..b.ins.len + 1 {
+            let last = i == b.ins.len;
+            let x = b.ins.data + i;
+            for j in 0..last ? reads_end(&b.term, &at[0]) : reads(x, &at[0]) {
+                let q = number[*at[j]] - 1;
+                if q >= 0 && (kill[q >> 5] & bit(q)) == 0 { gen[q >> 5] |= bit(q); }
+            }
+            if !last { for j in 0..writes(x, &wr[0]) { let q = number[wr[j]] - 1; if q >= 0 { kill[q >> 5] |= bit(q); } } }
+        }
+    }
+    var changed = words > 0;
+    while changed {
+        changed = false;
+        for var k = blocks.len - 1; k >= 0; k-- {
+            let b = blocks[k];
+            let gen = bits + k * size;
+            let out = gen + words * 3;
+            let t = &b.term;
+            if t.op == End.Switch { var before: *Block = null; for s in t.table { if s != before { _or_into(out, bits + s.index * size + words * 2, words); before = s; } } }
+            else if t.op <= End.Br { _or_into(out, bits + t.yes.index * size + words * 2, words); }
+            if t.op == End.Br || t.op == End.Switch { _or_into(out, bits + t.no.index * size + words * 2, words); }
+            for w in 0..words {
+                let v = gen[w] | out[w] & ~gen[words + w];
+                if v != gen[words * 2 + w] { gen[words * 2 + w] = v; changed = true; }
+            }
+        }
+    }
+    // loop depth from the jumps that lead back: +1 from the target to here
+    let step = many::<i32>(&temp, blocks.len + 1);
+    for k, b in blocks {
+        let t = &b.term;
+        if t.op <= End.Br && t.yes.index <= k { step[t.yes.index] += 1; step[k + 1] -= 1; }
+        if (t.op == End.Br || t.op == End.Switch) && t.no.index <= k { step[t.no.index] += 1; step[k + 1] -= 1; }
+        if t.op == End.Switch { for s in t.table { if s.index <= k { step[s.index] += 1; step[k + 1] -= 1; } } }
+    }
+    var depth = 0;
+    for k, b in blocks { depth += step[k]; b.depth = depth; }
+
+    _r = many::<Range>(&temp, n);
+    for &x in _r { x.start = _FAR; x.end = -2; x.hint = -1; }
+    let copies = many::<i32>(&temp, n + 1);          // how many copies a register takes part in; then where its partners begin
+    var ncalls = 0;
+    for b in blocks { for &x in b.ins.items() { if x.op == Op.Call { ncalls++; } else if (x.op == Op.Mov || x.op == Op.Fmov) && x.a != 0 && x.b != 0 { copies[x.a] += 1; copies[x.b] += 1; } } }
+    let calls = many::<i32>(&temp, ncalls);
+    ncalls = 0;
+    var pos = 0;
+    for k, b in blocks {
+        let from = pos;
+        let wt = (1 << (min(b.depth, 6) * 3)) as f64;
+        for &x in b.ins.items() {
+            for i in 0..reads(x, &at[0]) { let r = *at[i]; _touch(r, pos); _r[r].weight += wt; }
+            for i in 0..writes(x, &wr[0]) { let r = wr[i]; _touch(r, x.op == Op.Param ? -1 : pos + 1); _r[r].weight += wt; }
+            if x.op == Op.Call {
+                let c = x.call();
+                calls[ncalls] = pos; ncalls++;
+                for i in 0..c.ni { if c.regs[i] != 0 { _r[c.regs[i]].hint = i + 1; } }
+                for i in 0..c.nf { _r[c.regs[c.ni + i]].hint = i; }
+                if c.r0 > 0 { _r[c.r0].hint = 1; }
+                if c.r1 > 0 { _r[c.r1].hint = 2; }
+                if c.rf > 0 { _r[c.rf].hint = 0; }
+            }
+            else if x.op == Op.Param { _r[x.a].hint = x.d != 0 ? x.imm : x.imm + 1; }
+            pos += 2;
+        }
+        let t = &b.term;
+        for i in 0..reads_end(t, &at[0]) { let r = *at[i]; _touch(r, pos); _r[r].weight += wt; }
+        if t.op == End.Ret {
+            if t.n > 0 && t.a != 0 && _r[t.a].hint < 0 { _r[t.a].hint = 1; }
+            if t.n > 1 && t.b != 0 && _r[t.b].hint < 0 { _r[t.b].hint = 2; }
+            if t.f > 0 && _r[t.f].hint < 0 { _r[t.f].hint = 0; }
+        }
+        pos += 2;
+        let alive = bits + k * size + words * 2;
+        for w in 0..words * 2 {
+            var x = alive[w];
+            let p = w < words ? from - 1 : pos - 1;
+            let first = (w < words ? w : w - words) * 32;
+            while x != 0 { _touch(shared[first + ctz(x)], p); x &= x - 1; }
+        }
+    }
+    // partners: the other ends of the copies of each register, in the order of the code
+    var sum = 0;
+    for &c in copies { let k = *c; *c = sum; sum += k; }
+    let partners = many::<i32>(&temp, sum);
+    let fill = many::<i32>(&temp, n);
+    for b in blocks {
+        for &x in b.ins.items() {
+            if (x.op != Op.Mov && x.op != Op.Fmov) || x.a == 0 || x.b == 0 { continue; }
+            partners[copies[x.a] + fill[x.a]] = x.b; fill[x.a] += 1;
+            partners[copies[x.b] + fill[x.b]] = x.a; fill[x.b] += 1;
+        }
+    }
+    // registers by the start of their range, then by number
+    let first = many::<i32>(&temp, pos + 3);
+    let next = many::<i32>(&temp, n);
+    for var r = n - 1; r > 0; r-- { if _r[r].end >= -1 { let s = &first[_r[r].start + 2]; next[r] = *s; *s = r; } }
+
+    let loc = many::<i32>(&temp, n);
+    let spill = many::<i32>(&temp, n);
+    memfill32(loc, -1, n); memfill32(spill, -1, n);
+    places = Places { loc: loc, spill: spill, leaf: ncalls == 0 };
+    var busy_i: u32 = 0;                             // bit sets
+    var busy_f: u32 = 0;
+    var active: [64]i32;
+    var nactive = 0;
+    for s in first {
+        var r = s;
+        while r != 0 {
+            let me = &_r[r];
+            var m = 0;
+            for i in 0..nactive {
+                let q = active[i];
+                if _r[q].end >= me.start { active[m] = q; m++; }
+                else if f.cls.data[q] != 0 { busy_f &= ~(bit(loc[q])); } else { busy_i &= ~(bit(loc[q])); }
+            }
+            nactive = m;
+            let float = f.cls.data[r] != 0;
+            var lo = 0;                              // is there a call strictly inside the range?
+            var hi = ncalls;
+            while lo < hi { let m = (lo + hi) >> 1; if calls[m] <= me.start { lo = m + 1; } else { hi = m; } }
+            let across = lo < ncalls && calls[lo] < me.end;
+            let caller = float ? _CALLER_F : _CALLER_I;
+            let callee = float ? _CALLEE_F : _CALLEE_I;
+            let kept: u32 = float ? 0xFF00 : 0x0FFF0000;
+            let free = ~(float ? busy_f : busy_i) & (across ? kept : float ? 0xFF3F : 0x0FFF3FFE);
+            var c = -1;
+            for i in copies[r]..copies[r] + fill[r] { let q = loc[partners[i]]; if q >= 0 && (free >> q & 1) != 0 { c = q; break; } }
+            if c < 0 && me.hint >= 0 && (free >> me.hint & 1) != 0 { c = me.hint; }
+            if c < 0 && !across { for q in caller { if (free >> q & 1) != 0 { c = q; break; } } }
+            if c < 0 { for q in callee { if (free >> q & 1) != 0 { c = q; break; } } }
+            if c >= 0 {
+                loc[r] = c;
+                if float { busy_f |= bit(c); places.saved_f |= bit(c) & kept; } else { busy_i |= bit(c); places.saved_i |= bit(c) & kept; }
+                active[nactive] = r; nactive++;
+                r = next[r];
+                continue;
+            }
+            // nothing free: spill the cheapest range that would help
+            var best = -1;
+            var bw = me.weight / (me.end - me.start + 1);
+            for i in 0..nactive {
+                let q = active[i];
+                if (f.cls.data[q] != 0) != float || (across && (kept >> loc[q] & 1) == 0) || (_r[q].start == -1 && me.start == -1) { continue; }
+                let w = _r[q].weight / (_r[q].end - _r[q].start + 1);
+                if w < bw { bw = w; best = i; }
+            }
+            let out = best < 0 ? r : active[best];
+            if best >= 0 {
+                loc[r] = loc[out];
+                for i in best..nactive - 1 { active[i] = active[i + 1]; }
+                active[nactive - 1] = r;
+            }
+            f.slots.push(Slot { size: float ? 8 : 4, align: float ? 8 : 4 });
+            spill[out] = f.slots.len - 1; loc[out] = -1;
+            r = next[r];
+        }
+    }
+}

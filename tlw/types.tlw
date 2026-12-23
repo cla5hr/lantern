@@ -1,0 +1,343 @@
+// Types and compile-time constants.
+import "tlw/parse.tlw";
+
+enum Ty { Int, Enum, Bool, Float, Void, Null, Ptr, Slice, Array, Fn, Struct }
+struct FieldInfo { name: *Name, t: *Type, off: i32 }
+struct EnumVal { name: *Name, v: i32 }
+struct Type {
+    k: u8, signed: bool, busy: bool, sized: bool,
+    size: i32, align: i32,
+    name: str,                                       // for messages
+    to: *Type,                                       // what a pointer, slice or array is made of; the result of a function
+    n: i32,                                          // array length
+    params: []*Type,                                 // parameters of a function, type arguments of a struct
+    decl: *Decl, fields: []FieldInfo, vals: []EnumVal,
+    ptr: *Type, slice: *Type, arrays: *Type,         // the types made from this one
+    next: *Type                                      // in the list this one is kept in
+}
+var I8: *Type; var U8: *Type; var I16: *Type; var U16: *Type; var I32: *Type; var U32: *Type;
+var BOOL: *Type; var VOID: *Type; var F64: *Type; var F32: *Type; var NULLT: *Type; var STR: *Type;
+
+fn _type(k: i32, name: str, size: i32, align: i32) -> *Type {
+    let t = made::<Type>(&keep);
+    t.k = k; t.name = name; t.size = size; t.align = align; t.sized = size >= 0;
+    return t;
+}
+fn _prim(k: i32, name: str, size: i32, signed: bool) -> *Type { let t = _type(k, name, size, max(size, 1)); t.signed = signed; name_of(name).prim = t; return t; }
+fn types_init() {
+    I8 = _prim(Ty.Int, "i8", 1, true); U8 = _prim(Ty.Int, "u8", 1, false); I16 = _prim(Ty.Int, "i16", 2, true); U16 = _prim(Ty.Int, "u16", 2, false);
+    I32 = _prim(Ty.Int, "i32", 4, true); U32 = _prim(Ty.Int, "u32", 4, false);
+    BOOL = _prim(Ty.Bool, "bool", 1, false); VOID = _prim(Ty.Void, "void", 0, false); F64 = _prim(Ty.Float, "f64", 8, false); F32 = _prim(Ty.Float, "f32", 4, false);
+    NULLT = _type(Ty.Null, "null", 4, 4);
+    name_of("int").prim = I32;
+    STR = slice_type(U8);
+    for s in ["i8", "u8", "i16", "u16", "i32", "u32", "int", "bool", "f64", "f32", "str", "void"] { name_of(s).plain = true; }
+}
+fn _joined(a: str, b: str) -> str { let p = keep.get(a.len + b.len); memcopy(p, a, a.len); memcopy(p + a.len, b, b.len); return slice_of(p, a.len + b.len); }
+fn ptr_type(t: *Type) -> *Type { if t.ptr == null { t.ptr = _type(Ty.Ptr, _joined("*", t.name), 4, 4); t.ptr.to = t; } return t.ptr; }
+fn slice_type(t: *Type) -> *Type { if t.slice == null { t.slice = _type(Ty.Slice, t == U8 ? "str" : _joined("[]", t.name), 8, 4); t.slice.to = t; } return t.slice; }
+fn array_type(t: *Type, n: i32) -> *Type {
+    var a = t.arrays;
+    while a != null { if a.n == n { return a; } a = a.next; }
+    var sb: StrBuf;
+    format(&sb, "[", n, "]", t.name);
+    a = _type(Ty.Array, keep.dup(sb.str()), -1, 0);
+    sb.free();
+    a.to = t; a.n = n; a.next = t.arrays; t.arrays = a;
+    return a;
+}
+fn type_names(sb: *StrBuf, ts: []*Type) { for i, t in ts { if i > 0 { sb.add(", "); } sb.add(t.name); } }
+// A name that no other type has: private types get their file in front. For the symbols of generic functions.
+fn full_name(sb: *StrBuf, t: *Type) {
+    match t.k {
+        Ty.Ptr => { sb.add("*"); full_name(sb, t.to); return; }
+        Ty.Slice => { if t != STR { sb.add("[]"); full_name(sb, t.to); return; } }
+        Ty.Array => { format(sb, "[", t.n, "]"); full_name(sb, t.to); return; }
+        Ty.Fn => { sb.add("fn("); full_names(sb, t.params); sb.add(")"); if t.to != VOID { sb.add(" -> "); full_name(sb, t.to); } return; }
+        Ty.Struct, Ty.Enum => {
+            entry_key(sb, entry_of_decl(t.decl));
+            if t.params.len > 0 { sb.add("<"); full_names(sb, t.params); sb.add(">"); }
+            return;
+        }
+    }
+    sb.add(t.name);
+}
+fn full_names(sb: *StrBuf, ts: []*Type) { for i, t in ts { if i > 0 { sb.add(", "); } full_name(sb, t); } }
+fn _hash_types(h: u32, ts: []*Type) -> u32 { var x = h; for t in ts { x = rotl(x, 5) * 0x9E3779B1 + hash_of(t); } return x; }
+fn same_types(a: []*Type, b: []*Type) -> bool { return a.len == b.len && rt_same(a.ptr as *u8, b.ptr as *u8, a.len * 4); }
+fn keep_types(ts: []*Type) -> []*Type { let r = many::<*Type>(&keep, ts.len); memcopy(r, ts, ts.len * 4); return r; }
+
+var _fn_types: Map<u32, *Type>;
+fn fn_type(ps: []*Type, ret: *Type) -> *Type {       // ps must live on
+    let list = _fn_types.slot(_hash_types(hash_of(ret), ps));
+    var t = *list;
+    while t != null { if t.to == ret && same_types(t.params, ps) { return t; } t = t.next; }
+    var sb: StrBuf;
+    sb.add("fn("); type_names(&sb, ps); sb.add(")");
+    if ret != VOID { format(&sb, " -> ", ret.name); }
+    t = _type(Ty.Fn, keep.dup(sb.str()), 4, 4);
+    sb.free();
+    t.params = ps; t.to = ret; t.next = *list;
+    *list = t;
+    return t;
+}
+fn is_int(t: *Type) -> bool { return t.k <= Ty.Enum; }
+fn is_scalar(t: *Type) -> bool { return t.k < Ty.Slice && t.k != Ty.Void || t.k == Ty.Fn; }
+fn is_agg(t: *Type) -> bool { return t.k == Ty.Struct || t.k == Ty.Array; }
+fn is_ref(t: *Type) -> bool { return t.k == Ty.Ptr || t.k == Ty.Fn; }
+
+// Type parameters and what they stand for.
+struct Env { names: []*Name, types: []*Type }        // null: not known yet
+impl Env {
+    fn _at(self, n: *Name) -> i32 { for var i = self.names.len - 1; i >= 0; i-- { if self.names.ptr[i] == n { return i; } } return -1; }
+    fn get(self, n: *Name) -> *Type { let i = self._at(n); return i < 0 ? null : self.types[i]; }
+    fn has_name(self, n: *Name) -> bool { return self._at(n) >= 0; }
+    fn set(self, n: *Name, t: *Type) { let i = self._at(n); if i >= 0 { self.types[i] = t; } }
+}
+
+// ---- from syntax to types ------------------------------------------------------------------
+fn fail_node(n: *Node) { fail_at(n.file, n.line, n.col); }
+fn fail_decl(d: *Decl) { fail_at(d.file, d.line, d.col); }
+// With `soft` the result is null if a type parameter isn't known yet.
+fn type_of(a: *Node, env: *Env, soft: bool) -> *Type {
+    match a.k {
+        N.PtrT => { let t = type_of(a.a, env, soft); return t == null ? null : ptr_type(t); }
+        N.SliceT => { let t = type_of(a.a, env, soft); return t == null ? null : slice_type(t); }
+        N.ArrayT => {
+            var c: Con;
+            if !constant(a.b, env, null, &c) || !is_int(c.t) || c.v < 0 { said().add("array length must be a constant"); fail_node(a); }
+            let t = type_of(a.a, env, soft);
+            return t == null ? null : array_type(t, c.v as i32);
+        }
+        N.FnT => {
+            let ps = many::<*Type>(&keep, a.list.len);
+            for i, p in a.list { ps[i] = type_of(p, env, soft); if ps[i] == null { return null; } }
+            let r = a.a != null ? type_of(a.a, env, soft) : VOID;
+            return r == null ? null : fn_type(ps, r);
+        }
+        N.NamedT => {
+            if env != null { let t = env.get(a.name); if t != null { return t; } }
+            if a.name.prim != null { return a.name.prim; }
+            if a.name == _str_name() { return STR; }
+            let d = find(a.name, a.file);
+            if d == null {
+                if soft { return null; }
+                format(said(), "unknown type '", a.name.s, "'"); fail_node(a);
+            }
+            if d.k == D.Alias {
+                if d.busy { said().add("type alias refers to itself"); fail_decl(d); }
+                d.busy = true;
+                let t = type_of(d.kind, null, soft);
+                d.busy = false;
+                return t;
+            }
+            if d.k == D.Enum { return enum_type(d); }
+            if d.k != D.Struct { format(said(), "'", a.name.s, "' is not a type"); fail_node(a); }
+            if d.tparams.len != a.list.len {
+                if soft { return null; }
+                format(said(), a.name.s, " needs ", d.tparams.len, " type argument(s)"); fail_node(a);
+            }
+            if a.list.len == 0 { return struct_type(d, null); }
+            var args: [16]*Type;
+            if a.list.len > 16 { said().add("too many type arguments"); fail_node(a); }
+            for i, x in a.list { args[i] = type_of(x, env, soft); if args[i] == null { return null; } }
+            return struct_type(d, args[..a.list.len]);
+        }
+    }
+    said().add("bad type"); fail_node(a);
+    return null;
+}
+var _str: *Name;
+fn _str_name() -> *Name { if _str == null { _str = name_of("str"); } return _str; }
+fn enum_type(d: *Decl) -> *Type {
+    if d.etype != null { return d.etype; }
+    let t = _type(Ty.Enum, d.name.s, 4, 4);
+    t.signed = true; t.decl = d;
+    d.etype = t;
+    let vals = many::<EnumVal>(&keep, d.params.len);
+    var v = 0.0;
+    for i, &p in d.params {
+        if p.kind != null {
+            var c: Con;
+            if !constant(p.kind, null, null, &c) || !is_int(c.t) { said().add("enum value must be a constant integer"); fail_node(p.kind); }
+            v = c.v;
+        }
+        for &o in t.vals { if o.name == p.name { said().add("duplicate enum name"); fail_at(d.file, p.line, p.col); } }
+        vals[i].name = p.name; vals[i].v = to_int32(v);
+        t.vals = vals[..i + 1];
+        v += 1;
+    }
+    return t;
+}
+var _structs: Map<u32, *Type>;
+fn struct_type(d: *Decl, args: []*Type) -> *Type {   // args are copied
+    if args.len == 0 && d.etype != null { return d.etype; }
+    let list = _structs.slot(_hash_types(hash_of(d), args));
+    var t = *list;
+    while t != null { if t.decl == d && same_types(t.params, args) { return t; } t = t.next; }
+    var name = d.name.s;
+    if args.len > 0 { var sb: StrBuf; format(&sb, name, "<"); type_names(&sb, args); sb.add(">"); name = keep.dup(sb.str()); sb.free(); }
+    t = _type(Ty.Struct, name, -1, 0);
+    t.decl = d; t.params = keep_types(args); t.next = *list;
+    *list = t;
+    if args.len == 0 { d.etype = t; }
+    return t;
+}
+// Sizes are worked out on demand, so types may refer to each other through pointers.
+fn _fits(t: *Type, size: f64) { if size > 2147483000.0 { format(said(), t.name, " is larger than any memory"); fail_plain(); } }
+fn size_of(t: *Type) -> i32 {
+    if t.sized { return t.size; }
+    if t.k == Ty.Array { let s = size_of(t.to); _fits(t, s as f64 * t.n); t.align = t.to.align; t.size = s * t.n; t.sized = true; return t.size; }
+    if t.busy { format(said(), t.name, " contains itself; use a pointer"); fail_decl(t.decl); }
+    t.busy = true;
+    var off = 0;
+    var al = 1;
+    let d = t.decl;
+    var env = Env { names: d.tparams, types: t.params };
+    let fields = many::<FieldInfo>(&keep, d.params.len);
+    for i, &f in d.params {
+        let ft = type_of(f.kind, &env, false);
+        size_of(ft);
+        if ft == VOID { said().add("field cannot be void"); fail_at(d.file, f.line, f.col); }
+        for &o in fields[..i] { if o.name == f.name { format(said(), "duplicate field '", f.name.s, "'"); fail_at(d.file, f.line, f.col); } }
+        off = (off + ft.align - 1) & -ft.align;
+        fields[i] = FieldInfo { name: f.name, t: ft, off: off };
+        _fits(t, off as f64 + ft.size);
+        off += ft.size;
+        al = max(al, ft.align);
+    }
+    t.fields = fields;
+    t.align = al; t.busy = false; t.size = (off + al - 1) & -al; t.sized = true;
+    return t.size;
+}
+fn field_of(t: *Type, n: *Name) -> *FieldInfo {      // of a struct; null if there is none
+    size_of(t);
+    for &f in t.fields { if f.name == n { return f; } }
+    return null;
+}
+
+// ---- constants --------------------------------------------------------------------------------
+// Numbers are kept as f64, whatever their type. ut: a literal, which adapts to the other side.
+struct Con { t: *Type, v: f64, ut: bool }
+fn wrap_int(v: f64, t: *Type) -> f64 {
+    let x = to_int32(v);
+    if t.size == 4 { return t.signed || t.k != Ty.Int ? x as f64 : (x as u32) as f64; }
+    if t.size == 1 { return t.signed ? (x as i8) as f64 : (x & 255) as f64; }
+    return t.signed ? (x as i16) as f64 : (x & 0xFFFF) as f64;
+}
+fn float_to_int(v: f64, t: *Type) -> f64 {           // cuts off the fraction, stops at the ends
+    if v != v { return 0.0; }
+    return wrap_int(t != U32 ? max(-2147483648.0, min(2147483647.0, trunc(v))) : max(0.0, min(4294967295.0, trunc(v))), t);
+}
+fn single(v: f64) -> f64 { return v as f32; }
+fn promote(t: *Type) -> *Type { return t.k == Ty.Int && t.size < 4 || t.k == Ty.Enum ? I32 : t; }
+
+// Works out e if it is a constant. lw: the function around it, whose variables hide constants.
+fn constant(e: *Node, env: *Env, lw: *Lower, out: *Con) -> bool {
+    match e.k {
+        N.Int => { let big = e.v > 2147483647.0; *out = Con { t: big ? U32 : I32, v: big ? e.v : to_int32(e.v) as f64, ut: true }; return true; }
+        N.Float => { *out = Con { t: F64, v: e.v, ut: true }; return true; }
+        N.Bool => { *out = Con { t: BOOL, v: e.v }; return true; }
+        N.Sizeof => { *out = Con { t: I32, v: size_of(type_of(e.a, env, false)), ut: true }; return true; }
+        N.Name => {
+            if lw != null && lw.local(e.name) != null { return false; }
+            let d = find(e.name, e.file);
+            if d == null || d.k != D.Const || !const_decl(d) { return false; }
+            *out = d.val;
+            return true;
+        }
+        N.Field => {
+            if e.a.k != N.Name || (lw != null && lw.local(e.a.name) != null) { return false; }
+            let d = find(e.a.name, e.file);
+            if d == null || d.k != D.Enum { return false; }
+            let t = enum_type(d);
+            for &x in t.vals { if x.name == e.name { *out = Con { t: t, v: x.v }; return true; } }
+            format(said(), d.name.s, " has no value '", e.name.s, "'"); fail_node(e);
+        }
+        N.As => {
+            var a: Con;
+            if !constant(e.a, env, lw, &a) { return false; }
+            let t = type_of(e.b, env, false);
+            if is_int(t) { *out = Con { t: t, v: a.t.k == Ty.Float ? float_to_int(a.v, t) : wrap_int(a.v, t) }; return true; }
+            if t.k == Ty.Float { *out = Con { t: F64, v: t == F32 ? single(a.v) : a.v }; return true; }
+        }
+        N.Cond => { var a: Con; return constant(e.a, env, lw, &a) && constant(a.v != 0.0 && a.v == a.v ? e.b : e.c, env, lw, out); }
+        N.Logic => {
+            var a: Con;
+            if !constant(e.a, env, lw, &a) { return false; }
+            let yes = _true(a.v);
+            if yes == (e.op == O.OrOr) { *out = Con { t: BOOL, v: yes ? 1 : 0 }; return true; }
+            if !constant(e.b, env, lw, &a) { return false; }
+            *out = Con { t: BOOL, v: _true(a.v) ? 1 : 0 };
+            return true;
+        }
+        N.Un => {
+            var a: Con;
+            if !constant(e.a, env, lw, &a) { return false; }
+            if e.op == O.Not { *out = Con { t: BOOL, v: _true(a.v) ? 0 : 1 }; return true; }
+            if a.t.k == Ty.Float { if e.op != O.Sub { return false; } *out = Con { t: F64, v: -a.v, ut: a.ut }; return true; }
+            if !is_int(a.t) { return false; }
+            let t = promote(a.t);
+            *out = Con { t: t, v: wrap_int(e.op == O.Sub ? -a.v : ~to_int32(a.v) as f64, t), ut: a.ut };
+            return true;
+        }
+        N.Bin => {
+            var a: Con; var b: Con;
+            return constant(e.a, env, lw, &a) && constant(e.b, env, lw, &b) && fold(e.op, &a, &b, e, out);
+        }
+    }
+    return false;
+}
+fn _true(v: f64) -> bool { return v != 0.0 && v == v; }
+fn fold(op: i32, a: *Con, b: *Con, n: *Node, out: *Con) -> bool {
+    let ut = a.ut && b.ut;
+    var x = a.v;
+    let y = b.v;
+    var is = false;
+    match op {
+        O.Eq => is = x == y, O.Ne => is = x != y, O.Lt => is = x < y, O.Le => is = x <= y, O.Gt => is = x > y, O.Ge => is = x >= y,
+        else => {
+            if a.t.k == Ty.Float || b.t.k == Ty.Float {
+                match op {
+                    O.Add => x = x + y, O.Sub => x = x - y, O.Mul => x = x * y, O.Div => x = x / y,
+                    else => { format(said(), "'", OP_TEXT[op], "' does not work on floats"); fail_node(n); }
+                }
+                *out = Con { t: F64, v: x, ut: ut };
+                return true;
+            }
+            if !is_int(a.t) || !is_int(b.t) { return false; }
+            // the same type as at run time (arith in lower.tlw)
+            let t = (op == O.Shl || op == O.Shr || b.ut && !a.ut ? a.t == U32 : a.ut && !b.ut ? b.t == U32 : a.t == U32 || b.t == U32) ? U32 : I32;
+            if (op == O.Div || op == O.Rem) && y == 0.0 { said().add("constant division by zero"); fail_node(n); }
+            let i = to_int32(x);
+            let j = to_int32(y);
+            match op {
+                O.Add => x = x + y, O.Sub => x = x - y, O.Mul => x = i * j,
+                O.Div => x = trunc(x / y), O.Rem => x = x - trunc(x / y) * y,
+                O.And => x = i & j, O.Or => x = i | j, O.Xor => x = i ^ j,
+                O.Shl => x = i << (j & 31), O.Shr => x = t == U32 ? ((i as u32) >> (j & 31)) as f64 : (i >> (j & 31)) as f64,
+            }
+            *out = Con { t: t, v: wrap_int(x, t), ut: ut };
+            return true;
+        }
+    }
+    *out = Con { t: BOOL, v: is ? 1 : 0 };
+    return true;
+}
+fn const_decl(d: *Decl) -> bool {                    // is it a simple value? Then d.val holds it
+    if d.known != 0 { return d.known == 1; }
+    if d.busy { format(said(), "constant '", d.name.s, "' depends on itself"); fail_decl(d); }
+    d.busy = true;
+    var c: Con;
+    let ok = constant(d.e, null, null, &c);
+    if ok && d.kind != null {
+        let t = type_of(d.kind, null, false);
+        if t.k == Ty.Float { c = Con { t: F64, v: c.v }; }
+        else if is_int(t) && c.t.k != Ty.Float { c = Con { t: t, v: wrap_int(c.v, t) }; }
+        else if t.k != c.t.k { format(said(), "constant does not fit type ", t.name); fail_decl(d); }
+    }
+    d.busy = false;
+    d.val = c;
+    d.known = ok ? 1 : 2;
+    return ok;
+}

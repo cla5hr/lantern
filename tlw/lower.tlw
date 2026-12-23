@@ -1,0 +1,690 @@
+// Type checking and lowering of one function: expressions. Statements are in tlw/lower_st.tlw,
+// calls and built-in functions in tlw/lower_call.tlw.
+import "tlw/program.tlw";
+import "tlw/lower_st.tlw";
+import "tlw/lower_call.tlw";
+
+// The value of an expression, or a place in memory.
+enum V {
+    Void,
+    Reg,        // in register r
+    Con,        // the number v; ut: a literal, which takes the type it meets
+    Slice,      // address in register r, length in n
+    Var,        // a variable that lives in registers: r, and n for slices
+    Mem,        // at base (see Base in tlw/ir.tlw; r, sym) + off, and + (register x << sh) if idx
+    Cmp         // a comparison to jump on: branch instruction off on registers r and n
+}
+struct Val { k: u8, base: u8, sh: i8, ut: bool, mut: bool, idx: bool, t: *Type, r: i32, n: i32, off: i32, x: i32, sym: *Sym, name: *Name, v: f64 }
+struct Local { name: *Name, val: *Val, next: *Local }
+struct Deferred { s: *Node, next: *Deferred }
+struct Scope { up: *Scope, names: *Local, defers: *Deferred }
+struct Loop { label: *Name, cont: *Block, brk: *Block, scope: *Scope }
+
+var _nowhere: Ins;                                   // instructions that can never run go here
+var dead_block: Block;
+var _spare: *Block;                                  // blocks that turned out not to be needed
+var _serial: i32;
+
+struct Lower {
+    inst: *Inst, d: *Decl, file: *File, f: *Func, scope: *Scope, loops: Vec<Loop>, line: i32,
+    had: *Node, had_v: *Val,                         // what lval has worked out about a field that is not a place, for expr
+    cur: *Block, code: Vec<Ins>,                     // the block being filled, and its instructions so far
+    started: i32, in_defer: bool, label: *Name, ret_loc: *Val, serial: i32, late: Vec<Ins>
+}
+impl Lower {
+    fn fail(self, n: *Node) { if n != null { fail_at(n.file, n.line, n.col); } else { fail_at(self.file, self.line, 0); } }
+    fn new_reg(self, float: bool) -> i32 { self.f.cls.push(float as i32); return self.f.cls.len - 1; }
+    fn block(self) -> *Block {
+        var b = _spare;
+        if b != null { _spare = b.copy; b.copy = null; } else { b = block_new(); }
+        self.f.blocks.push(b);
+        return b;
+    }
+    // Appends an instruction. The caller fills in the rest, before it emits the next one.
+    fn emit(self, op: i32, a: i32, b: i32, c: i32) -> *Ins {
+        if !self.cur.live { return &_nowhere; }
+        if self.code.len == self.code.cap { self.code.reserve(self.code.len + 64); }
+        let x = self.code.data + self.code.len;
+        self.code.len++;
+        *x = Ins { op: op, line: self.line, a: a, b: b, c: c };
+        return x;
+    }
+    fn op3(self, op: i32, b: i32, c: i32) -> i32 { let a = self.new_reg(OPS[op].def == 2); self.emit(op, a, b, c); return a; }
+    fn op2(self, op: i32, b: i32) -> i32 { let a = self.new_reg(OPS[op].def == 2); self.emit(op, a, b, 0); return a; }
+    fn opi(self, op: i32, b: i32, imm: i32) -> i32 { let a = self.new_reg(false); self.emit(op, a, b, 0).imm = imm; return a; }
+    fn li(self, v: i32) -> i32 { if v == 0 { return 0; } let a = self.new_reg(false); self.emit(Op.Li, a, 0, 0).imm = v; return a; }
+    fn li_num(self, v: f64) -> i32 { if v == 0.0 { return 0; } let a = self.new_reg(false); self.emit(Op.Li, a, 0, 0).imm = to_int32(v); return a; }
+    fn li_sym(self, s: *Sym, add: i32) -> i32 { let a = self.new_reg(false); let x = self.emit(Op.Li, a, 0, 0); x.base = Base.Sym; x.sym = s; x.imm = add; return a; }
+    fn float(self, v: f64) -> i32 { let a = self.new_reg(true); self.emit(Op.Fconst, a, 0, 0).set_float(v); return a; }
+    fn slot(self, size: i32, align: i32) -> i32 { self.f.slots.push(Slot { size: max(4, size), align: max(4, align) }); return self.f.slots.len - 1; }
+    fn start(self, b: *Block) { self.started++; b.order = self.started; self.cur = b; }
+    fn _end(self) -> *Term {                         // the current block is complete but for its jump
+        let b = self.cur;
+        let n = self.code.len;
+        if n > 0 { b.ins.reserve(n); memcopy(b.ins.data, self.code.data, n * sizeof(Ins)); b.ins.len = n; self.code.len = 0; }
+        b.term = Term { line: self.line, f: -1 };
+        return &b.term;
+    }
+    fn jmp(self, to: *Block) { if self.cur.live { let t = self._end(); t.op = End.Jmp; t.yes = to; to.live = true; } self.cur = &dead_block; }
+    fn br(self, cc: i32, a: i32, b: i32, yes: *Block, no: *Block) {
+        if self.cur.live { let t = self._end(); t.op = End.Br; t.cc = cc; t.a = a; t.b = b; t.yes = yes; t.no = no; yes.live = true; no.live = true; }
+        self.cur = &dead_block;
+    }
+
+    // ---- scopes ----
+    fn push(self) { let s = made::<Scope>(&temp); s.up = self.scope; self.scope = s; }
+    fn pop(self) { let s = self.scope; if self.cur.live { self.run_defers(s); } self.scope = s.up; }
+    fn run_defers(self, s: *Scope) {
+        let all = s.defers;
+        var d = all;
+        while d != null {
+            let save = self.scope;
+            s.defers = d.next;
+            self.scope = s; self.in_defer = true; self.stmt(d.s); self.in_defer = false; self.scope = save;
+            s.defers = all;
+            d = d.next;
+        }
+    }
+    fn unwind(self, to: *Scope) { var s = self.scope; while s != to { self.run_defers(s); s = s.up; } }
+    fn local(self, n: *Name) -> *Val {
+        var s = self.scope;
+        while s != null {
+            var l = s.names;
+            while l != null { if l.name == n { return l.val; } l = l.next; }
+            s = s.up;
+        }
+        return null;
+    }
+    fn add_name(self, n: *Name, v: *Val) { let l = made::<Local>(&temp); l.name = n; l.val = v; l.next = self.scope.names; self.scope.names = l; }
+    fn constant(self, e: *Node, out: *Con) -> bool { return constant(e, &self.inst.env, self, out); }
+    fn type_(self, a: *Node) -> *Type { return type_of(a, &self.inst.env, false); }
+    // Scalars and slices live in registers unless their address is taken.
+    fn declare(self, name: *Name, t: *Type, mut: bool, n: *Node) -> *Val {
+        if t == VOID { format(said(), "'", name.s, "' would have no value (void)"); self.fail(n); }
+        var l: *Val;
+        if !is_agg(t) && name.taken != self.serial { l = self.var_(t, self.new_reg(t.k == Ty.Float), 0); if t.k == Ty.Slice { l.n = self.new_reg(false); } }
+        else { l = self.temp_(t); }
+        l.mut = mut; l.name = name;
+        self.add_name(name, l);
+        return l;
+    }
+
+    // ---- making values ----
+    fn val(self, k: i32, t: *Type) -> *Val { let v = made::<Val>(&temp); v.k = k; v.t = t; return v; }
+    fn in_reg(self, t: *Type, r: i32) -> *Val { let v = self.val(V.Reg, t); v.r = r; return v; }
+    fn con(self, t: *Type, x: f64) -> *Val { let v = self.val(V.Con, t); v.v = x; return v; }
+    fn pair(self, t: *Type, p: i32, n: i32) -> *Val { let v = self.val(V.Slice, t); v.r = p; v.n = n; return v; }
+    fn var_(self, t: *Type, r: i32, n: i32) -> *Val { let v = self.val(V.Var, t); v.r = r; v.n = n; return v; }
+    fn mem(self, t: *Type, r: i32) -> *Val { let v = self.val(V.Mem, t); v.r = r; v.mut = true; return v; }
+    fn part(self, t: *Type, m: *Val, off: i32) -> *Val {    // a place inside the place m
+        let v = self.val(V.Mem, t);
+        v.base = m.base; v.r = m.r; v.sym = m.sym; v.off = m.off + off; v.mut = true;
+        return v;
+    }
+    fn temp_(self, t: *Type) -> *Val { let n = size_of(t); let v = self.val(V.Mem, t); v.base = Base.Slot; v.r = self.slot(n, t.align); return v; }
+    fn global(self, t: *Type, s: *Sym) -> *Val { let v = self.val(V.Mem, t); v.base = Base.Sym; v.sym = s; return v; }
+    fn string(self, s: str) -> *Val { let p = s.len > 0 ? self.li_sym(string_sym(s), 0) : 0; return self.pair(STR, p, self.li(s.len)); }
+
+    // ---- memory ----
+    fn addr(self, m: *Val) -> i32 {
+        if m.idx { let i = m.sh != 0 ? self.opi(Op.Shli, m.x, m.sh) : m.x; let a = self.addr(self.part(m.t, m, 0)); return self.op3(Op.Add, a, i); }
+        if m.base == Base.Slot { let a = self.new_reg(false); let x = self.emit(Op.Addr, a, m.r, 0); x.base = Base.Slot; x.imm = m.off; return a; }
+        if m.base == Base.Sym { return self.li_sym(m.sym, m.off); }
+        if m.off < -8192 || m.off > 8191 { return self.op3(Op.Add, m.r, self.li(m.off)); }
+        return m.off != 0 ? self.opi(Op.Addi, m.r, m.off) : m.r;
+    }
+    fn access(self, op: i32, r: i32, at: *Val, extra: i32) {   // loads or stores register r
+        var m = at;
+        if m.idx {
+            if m.sh as i32 == op_shift(op) && extra == 0 {
+                let b = m.base != Base.Reg || m.off != 0 ? self.addr(self.part(m.t, m, 0)) : m.r;
+                self.emit(op + INDEXED, r, b, m.x);
+                return;
+            }
+            m = self.mem(m.t, self.addr(m));
+        }
+        let x = self.emit(op, r, m.r, 0);
+        x.base = m.base; x.sym = m.sym; x.imm = m.off + extra;
+    }
+    fn load_at(self, t: *Type, m: *Val, extra: i32) -> i32 { let a = self.new_reg(t.k == Ty.Float); self.access(load_op(t), a, m, extra); return a; }
+    fn store_at(self, t: *Type, m: *Val, r: i32, extra: i32) { self.access(store_op(t), r, m, extra); }
+    fn load(self, l: *Val) -> *Val {                 // place -> value; anything else stays as it is
+        let t = l.t;
+        if l.k == V.Var { return t.k == Ty.Slice ? self.pair(t, l.r, l.n) : self.in_reg(t, l.r); }
+        if l.k != V.Mem || is_agg(t) { return l; }
+        if t.k == Ty.Slice { let m = l.idx ? self.mem(t, self.addr(l)) : l; let p = self.load_at(I32, m, 0); return self.pair(t, p, self.load_at(I32, m, 4)); }
+        return self.in_reg(t, self.load_at(t, l, 0));
+    }
+    fn reg(self, v: *Val) -> i32 {                   // a single value in a register
+        if v.k == V.Reg { return v.r; }
+        if v.k == V.Con { return v.t.k == Ty.Float ? self.float(v.v) : self.li_num(v.v); }
+        if v.k == V.Mem && is_scalar(v.t) { return self.load(v).r; }
+        format(said(), "expected a simple value, found ", v.t.name); self.fail(null);
+        return 0;
+    }
+    fn copy(self, to: *Val, from: *Val, t: *Type) {  // a struct or array
+        let n = size_of(t);
+        if n == 0 { return; }
+        if n <= 40 && t.align >= 4 {
+            let d = to.idx ? self.mem(t, self.addr(to)) : to;
+            let s = from.idx ? self.mem(t, self.addr(from)) : from;
+            var rs: [10]i32;
+            for var i = 0; i < n; i += 4 { rs[i >> 2] = self.load_at(I32, s, i); }
+            for var i = 0; i < n; i += 4 { self.store_at(I32, d, rs[i >> 2], i); }
+            return;
+        }
+        let a = self.addr(to);
+        let b = self.addr(from);
+        self.emit(Op.Mcpy, a, b, self.li(n));
+    }
+    fn zero(self, m: *Val, t: *Type) {
+        let n = size_of(t);
+        if n <= 32 && t.align >= 4 { for var i = 0; i < n; i += 4 { self.store_at(I32, m, 0, i); } return; }
+        let a = self.addr(m);
+        self.emit(Op.Mset, a, 0, self.li(n));
+    }
+    fn store(self, l: *Val, v: *Val) {               // v has the type of l already
+        let t = l.t;
+        if l.k == V.Var {
+            if t.k == Ty.Slice {                      // both halves may refer to the old value
+                let n = v.n == l.r ? self.op2(Op.Mov, v.n) : v.n;
+                self.emit(Op.Mov, l.r, v.r, 0); self.emit(Op.Mov, l.n, n, 0);
+            }
+            else if t.k == Ty.Float { if v.k == V.Con { self.emit(Op.Fconst, l.r, 0, 0).set_float(v.v); } else { self.emit(Op.Fmov, l.r, self.reg(v), 0); } }
+            else if v.k == V.Con && v.v != 0.0 { self.emit(Op.Li, l.r, 0, 0).imm = to_int32(v.v); }
+            else { self.emit(Op.Mov, l.r, self.reg(v), 0); }
+            return;
+        }
+        if is_agg(t) { self.copy(l, v, t); return; }
+        if t.k == Ty.Slice { let m = l.idx ? self.mem(t, self.addr(l)) : l; self.store_at(I32, m, v.r, 0); self.store_at(I32, m, v.n, 4); return; }
+        self.store_at(t, l, self.reg(v), 0);
+    }
+
+    // ---- conversions ----
+    fn coerce(self, v: *Val, t: *Type, n: *Node) -> *Val {
+        let f = v.t;
+        if f == t { return v; }
+        if is_int(t) && is_int(f) { return self.to_int(v, t); }
+        if t.k == Ty.Float && (is_int(f) || f.k == Ty.Float) {
+            if v.k == V.Con { return self.con(t, t == F32 ? single(v.v) : v.v); }
+            var r = self.reg(v);
+            if is_int(f) { r = self.op2(f == U32 ? Op.Futod : Op.Fitod, r); }
+            return self.in_reg(t, t == F32 ? self.op2(Op.Fsgl, r) : r);
+        }
+        if f == NULLT && is_ref(t) { return self.con(t, 0); }
+        if f == NULLT && t.k == Ty.Slice { return self.pair(t, 0, 0); }
+        if t.k == Ty.Ptr && f.k == Ty.Ptr && (t.to == VOID || f.to == VOID) { return self.in_reg(t, self.reg(v)); }
+        if t.k == Ty.Slice && f.k == Ty.Array && f.to == t.to { let p = self.addr(v); return self.pair(t, p, self.li(f.n)); }
+        format(said(), "expected ", t.name, ", found ", f.name); self.fail(n);
+        return v;
+    }
+    fn to_int(self, v: *Val, t: *Type) -> *Val {
+        if v.k == V.Con { return self.con(t, wrap_int(v.v, t)); }
+        let f = v.t;
+        let r = self.reg(v);
+        if t.size == 4 || (f.size < t.size && (!f.signed || t.signed)) || (f.size == t.size && f.signed == t.signed) { return self.in_reg(t, r); }
+        if t.size == 1 { return self.in_reg(t, t.signed ? self.op2(Op.Sxb, r) : self.opi(Op.Andi, r, 255)); }
+        return self.in_reg(t, self.op2(t.signed ? Op.Sxh : Op.Zxh, r));
+    }
+    fn cast(self, v: *Val, t: *Type, n: *Node) -> *Val {
+        let f = v.t;
+        if f == t { return v; }
+        if is_int(t) {
+            if f.k == Ty.Float {
+                if v.k == V.Con { return self.con(t, float_to_int(v.v, t)); }
+                let r = self.op2(t == U32 ? Op.Fdtou : Op.Fdtoi, self.reg(v));
+                return self.to_int(self.in_reg(t == U32 ? U32 : I32, r), t);
+            }
+            if f.k == Ty.Bool { return v.k == V.Con ? self.con(t, v.v) : self.in_reg(t, v.r); }
+            if f == NULLT { return self.to_int(self.con(U32, 0), t); }
+            if is_ref(f) { return self.to_int(self.in_reg(U32, self.reg(v)), t); }
+        }
+        if is_ref(t) && (is_int(f) || is_ref(f)) { return v.k == V.Con ? self.con(t, v.v) : self.in_reg(t, self.reg(v)); }
+        if t.k == Ty.Slice && f.k == Ty.Slice { said().add("cannot reinterpret a slice; use slice_of(p as *T, n)"); self.fail(n); }
+        return self.coerce(v, t, n);
+    }
+
+    // ---- places ----
+    fn place_or_value(self, e: *Node) -> *Val { let l = self.lval(e); return l != null ? l : self.expr(e, null); }
+    fn no_field(self, t: str, e: *Node) { format(said(), t, " has no field '", e.name.s, "'"); self.fail(e); }
+    // The place e stands for, or null if it is only a value.
+    fn lval(self, e: *Node) -> *Val {
+        match e.k {
+            N.Name => {
+                let l = self.local(e.name);
+                if l != null { return l; }
+                let d = find(e.name, e.file);
+                if d == null || (d.k != D.Global && !(d.k == D.Const && !const_decl(d))) { return null; }
+                let t = global_type(d);
+                if d.k == D.Const && t.k == Ty.Slice { return null; }
+                let g = self.global(t, global_sym(d));
+                g.mut = d.k == D.Global;
+                return g;
+            }
+            N.Deref => {
+                let b = self.expr(e.a, null);
+                if b.t.k != Ty.Ptr { format(said(), "cannot dereference ", b.t.name); self.fail(e); }
+                if b.t.to == VOID { said().add("cannot dereference *void"); self.fail(e); }
+                size_of(b.t.to);
+                return self.mem(b.t.to, self.reg(b));
+            }
+            N.Field => {
+                var b = self.place_or_value(e.a);
+                let len = e.name.s == "len";
+                if b.t.k == Ty.Slice && (len || e.name.s == "ptr") {
+                    let t = len ? I32 : ptr_type(b.t.to);
+                    if b.k == V.Var { let v = self.var_(t, len ? b.n : b.r, 0); v.mut = b.mut; v.name = e.name; return v; }
+                    if b.k == V.Mem { if b.idx { b = self.mem(b.t, self.addr(b)); } return self.part(t, b, len ? 4 : 0); }
+                }
+                if b.t.k == Ty.Ptr { b = self.mem(b.t.to, self.reg(self.load(b))); }
+                if b.t.k != Ty.Struct {
+                    if b.k == V.Slice || (b.t.k == Ty.Array && len) { self.had = e; self.had_v = b; return null; }
+                    self.no_field(b.t.k == Ty.Ptr ? "pointer to pointer" : b.t.name, e);
+                }
+                let f = field_of(b.t, e.name);
+                if f == null { self.no_field(b.t.name, e); }
+                return self.part(f.t, b, f.off);
+            }
+            N.Index => {
+                var b = self.place_or_value(e.a);
+                let t = b.t;
+                if t.k != Ty.Array && t.k != Ty.Slice && t.k != Ty.Ptr { format(said(), "cannot index ", t.name); self.fail(e); }
+                if t.k != Ty.Array { b = self.load(b); }
+                let iv = self.expr(e.b, I32);
+                if !is_int(iv.t) { format(said(), "index must be an integer, found ", iv.t.name); self.fail(e.b); }
+                let el = t.to;
+                let es = size_of(el);
+                if el == VOID { said().add("cannot index *void"); self.fail(e); }
+                if iv.k == V.Con && t.k == Ty.Array {
+                    if iv.v < 0 || iv.v >= t.n { format(said(), "index ", iv.v, " is outside ", t.name); self.fail(e.b); }
+                    return self.part(el, b, iv.v as i32 * es);
+                }
+                let i = self.reg(iv);
+                if t.k == Ty.Slice { self.emit(Op.Chk, i, b.n, 0); b = self.mem(el, b.r); }
+                else if t.k == Ty.Array { self.emit(Op.Chk, i, self.li(t.n), 0); }
+                else { b = self.mem(el, self.reg(b)); }
+                if iv.k == V.Con && abs(iv.v * es) < 16777216.0 { return self.part(el, b, iv.v as i32 * es); }
+                // indexed addressing only for single values: struct fields and nested elements need a plain address
+                if (es == 1 || es == 2 || es == 4 || es == 8) && !is_agg(el) { let r = self.part(el, b, 0); r.idx = true; r.x = i; r.sh = ctz(es); return r; }
+                let a = self.addr(self.part(el, b, 0));
+                return self.mem(el, self.op3(Op.Add, a, self.scale(i, es)));
+            }
+        }
+        return null;
+    }
+    fn scale(self, r: i32, n: i32) -> i32 {
+        if n == 1 { return r; }
+        if (n & (n - 1)) == 0 { return self.opi(Op.Shli, r, 31 - clz(n)); }
+        return n < 8192 ? self.opi(Op.Muli, r, n) : self.op3(Op.Mul, r, self.li(n));
+    }
+
+    // ---- conditions ----
+    fn truth(self, v: *Val, n: *Node) { if v.t.k != Ty.Bool && !is_int(v.t) && !is_ref(v.t) { format(said(), "expected a condition, found ", v.t.name); self.fail(n); } }
+    fn cond(self, e: *Node, yes: *Block, no: *Block) {      // goes to one of the two blocks
+        if e.k == N.Logic {
+            let m = self.block();
+            if e.op == O.AndAnd { self.cond(e.a, m, no); } else { self.cond(e.a, yes, m); }
+            self.start(m);
+            self.cond(e.b, yes, no);
+            return;
+        }
+        if e.k == N.Un && e.op == O.Not { self.cond(e.a, no, yes); return; }
+        self.line = e.line;
+        if e.k == N.Bin {
+            let c = self.compare(e, true);
+            if c != null { if c.k == V.Con { self.jmp(c.v != 0.0 ? yes : no); } else { self.br(c.off, c.r, c.n, yes, no); } return; }
+        }
+        let v = self.expr(e, null);
+        self.truth(v, e);
+        if v.k == V.Con { self.jmp(v.v != 0.0 ? yes : no); return; }
+        self.br(Op.Bne, self.reg(v), 0, yes, no);
+    }
+    fn flag(self, r: i32, neg: bool, branch: bool) -> *Val {
+        if branch { return self.cmp(neg ? Op.Beq : Op.Bne, r, 0); }
+        return self.in_reg(BOOL, neg ? self.opi(Op.Xori, r, 1) : r);
+    }
+    fn cmp(self, op: i32, a: i32, b: i32) -> *Val { let v = self.val(V.Cmp, BOOL); v.off = op; v.r = a; v.n = b; return v; }
+    // A comparison as a value or (branch) as something to jump on; null if e is another operation.
+    fn compare(self, e: *Node, branch: bool) -> *Val {
+        var op = e.op as i32;
+        if op < O.Eq || op > O.Ge { return null; }
+        var k: Con;
+        if self.constant(e, &k) { return self.con(BOOL, k.v); }
+        let a = self.expr(e.a, null);
+        let b = self.expr(e.b, a.t);
+        let eq = op == O.Eq || op == O.Ne;
+        self.line = e.line;
+        if a.t == STR && b.t == STR && eq {
+            let d = core_decl("str_eq");
+            if d == null { said().add("comparing strings needs lib/core.tlw"); self.fail(e); }
+            return self.flag(self.call2(d, a, b).r, op == O.Ne, branch);
+        }
+        let swap = op == O.Gt || op == O.Le;
+        if a.t.k == Ty.Float || b.t.k == Ty.Float {
+            var x = self.reg(self.coerce(a, F64, e));
+            var y = self.reg(self.coerce(b, F64, e));
+            if op == O.Gt || op == O.Ge { let z = x; x = y; y = z; op = op == O.Gt ? O.Lt : O.Le; }
+            let r = self.new_reg(false);
+            self.emit(op == O.Lt ? Op.Flt : op == O.Le ? Op.Fle : Op.Feq, r, x, y);
+            return self.flag(r, op == O.Ne, branch);
+        }
+        let ra = is_ref(a.t) || a.t == NULLT;
+        let rb = is_ref(b.t) || b.t == NULLT;
+        let ok = is_int(a.t) && is_int(b.t) || a.t.k == Ty.Bool && b.t.k == Ty.Bool && eq
+            || ra && rb && (a.t == b.t || a.t == NULLT || b.t == NULLT || a.t.to == VOID && a.t.k == Ty.Ptr || b.t.to == VOID && b.t.k == Ty.Ptr);
+        if !ok { format(said(), "cannot compare ", a.t.name, " with ", b.t.name); self.fail(e); }
+        var uns = !is_int(a.t) && a.t.k != Ty.Bool;
+        if is_int(a.t) && !eq { uns = self.unsigned_pair(a, b, OP_TEXT[op], e); }
+        var x = self.reg(a);
+        var y = self.reg(b);
+        if swap { let z = x; x = y; y = z; op = op == O.Gt ? O.Lt : O.Ge; }
+        if branch { return self.cmp(eq ? (op == O.Eq ? Op.Beq : Op.Bne) : op == O.Lt ? (uns ? Op.Bltu : Op.Blt) : uns ? Op.Bgeu : Op.Bge, x, y); }
+        if eq { return self.in_reg(BOOL, self.op3(op == O.Eq ? Op.Seq : Op.Sne, x, y)); }
+        if op == O.Lt { return self.in_reg(BOOL, self.op3(uns ? Op.Sltu : Op.Slt, x, y)); }
+        return self.in_reg(BOOL, self.op3(uns ? Op.Sleu : Op.Sle, y, x));
+    }
+    fn unsigned_pair(self, a: *Val, b: *Val, op: str, e: *Node) -> bool {
+        let au = a.t == U32;
+        if au == (b.t == U32) { return au; }
+        if a.ut || b.ut {                            // literals adapt
+            if (a.ut ? a : b).v < 0 { format(said(), "'", op, "' between u32 and a negative number"); self.fail(e); }
+            return true;
+        }
+        if (a.t.size < 4 && !a.t.signed) || (b.t.size < 4 && !b.t.signed) { return true; }     // fits either way
+        format(said(), "'", op, "' mixes signed and unsigned (", a.t.name, ", ", b.t.name, "); cast one side"); self.fail(e);
+        return false;
+    }
+
+    // ---- arithmetic ----
+    fn arith(self, op: i32, a: *Val, b: *Val, e: *Node) -> *Val {
+        let ai = is_int(a.t);
+        let bi = is_int(b.t);
+        let af = a.t.k == Ty.Float;
+        let bf = b.t.k == Ty.Float;
+        if a.k == V.Con && b.k == V.Con && (ai || af) && (bi || bf) {
+            var x = Con { t: a.t, v: a.v, ut: a.ut };
+            var y = Con { t: b.t, v: b.v, ut: b.ut };
+            var c: Con;
+            fold(op, &x, &y, e, &c);
+            let v = self.con(c.t, c.v);
+            v.ut = c.ut;
+            return v;
+        }
+        if a.t.k == Ty.Ptr && bi && (op == O.Add || op == O.Sub) {
+            let es = a.t.to == VOID ? 1 : size_of(a.t.to);
+            let p = self.reg(a);
+            if b.k == V.Con { return self.in_reg(a.t, self.op3(Op.Add, p, self.li_num(op == O.Add ? b.v * es : -b.v * es))); }
+            return self.in_reg(a.t, self.op3(alu(op), p, self.scale(self.reg(b), es)));
+        }
+        if a.t.k == Ty.Ptr && b.t == a.t && op == O.Sub {
+            let es = size_of(a.t.to);
+            let p = self.reg(a);
+            let r = self.op3(Op.Sub, p, self.reg(b));
+            return self.in_reg(I32, es == 1 ? r : (es & (es - 1)) == 0 ? self.opi(Op.Sari, r, 31 - clz(es)) : self.op3(Op.Div, r, self.li(es)));
+        }
+        if af && (bi || bf) || bf && ai {
+            if op > O.Div { format(said(), "'", OP_TEXT[op], "' does not work on floats"); self.fail(e); }
+            let x = self.reg(self.coerce(a, F64, e));
+            return self.in_reg(F64, self.op3(op - O.Add + Op.Fadd, x, self.reg(self.coerce(b, F64, e))));
+        }
+        if a.t.k == Ty.Bool && b.t.k == Ty.Bool && (op == O.And || op == O.Or || op == O.Xor) { let x = self.reg(a); return self.in_reg(BOOL, self.op3(alu(op), x, self.reg(b))); }
+        if !ai || !bi { format(said(), "'", OP_TEXT[op], "' does not work on ", a.t.name, " and ", b.t.name); self.fail(e); }
+        var t = a.t == U32 || b.t == U32 ? U32 : I32;
+        if op == O.Shl || op == O.Shr { t = a.t == U32 ? U32 : I32; }
+        else if a.ut && !b.ut { t = b.t == U32 ? U32 : I32; }
+        else if b.ut && !a.ut { t = a.t == U32 ? U32 : I32; }
+        let bits = b.k == V.Con && b.v > 0 && popcount(to_int32(b.v)) == 1 ? ctz(to_int32(b.v)) : -1;     // b is this power of two
+        if op == O.Div || op == O.Rem {
+            if self.unsigned_pair(a, b, OP_TEXT[op], e) { t = a.t == U32 || b.t == U32 ? U32 : I32; }
+            let u = t == U32;
+            let x = self.reg(a);
+            if bits < 0 { return self.in_reg(t, self.op3(op == O.Div ? (u ? Op.Divu : Op.Div) : u ? Op.Remu : Op.Rem, x, self.reg(b))); }
+            if u { return self.in_reg(t, op == O.Div ? self.opi(Op.Shri, x, bits) : self.op3(Op.And, x, self.li_num(b.v - 1))); }
+            if bits == 0 { return op == O.Div ? self.in_reg(t, x) : self.con(t, 0); }
+            let bias = self.opi(Op.Shri, self.opi(Op.Sari, x, 31), 32 - bits);       // rounds towards zero
+            let q = self.opi(Op.Sari, self.op3(Op.Add, x, bias), bits);
+            return self.in_reg(t, op == O.Div ? q : self.op3(Op.Sub, x, self.opi(Op.Shli, q, bits)));
+        }
+        let x = self.reg(a);
+        if op == O.Mul && bits >= 0 { return self.in_reg(t, self.opi(Op.Shli, x, bits)); }
+        return self.in_reg(t, self.op3(op == O.Shr ? (t == U32 ? Op.Shr : Op.Sar) : alu(op), x, self.reg(b)));
+    }
+
+    // ---- expressions ----
+    // `want` is only a hint for literals; null if there is none.
+    fn expr(self, e: *Node, want: *Type) -> *Val {
+        self.line = e.line;
+        var c: Con;
+        if self.constant(e, &c) { let v = self.con(c.t, c.v); v.ut = c.ut; return v; }
+        match e.k {
+            N.Null => return self.con(NULLT, 0),
+            N.Str => return self.string(e.text()),
+            N.Embed => { let s = embed_sym(e); let p = self.li_sym(s, 0); return self.pair(STR, p, self.li(s.data.size)); }
+            N.Name => return self.name_value(e, want),
+            N.Field => {
+                let l = self.had == e ? null : self.lval(e);
+                if l != null { return self.load(l); }
+                let v = self.had_v;                         // lval has worked it out already: a call must not happen twice
+                self.had = null;
+                if v.t.k == Ty.Array && e.name.s == "len" { return self.con(I32, v.t.n); }
+                if v.k == V.Slice { if e.name.s == "len" { return self.in_reg(I32, v.n); } if e.name.s == "ptr" { return self.in_reg(ptr_type(v.t.to), v.r); } }
+                self.no_field(v.t.name, e);
+            }
+            N.Index, N.Deref => return self.load(self.lval(e)),
+            N.Range => return self.range(e),
+            N.Addr => {
+                if e.a.k == N.Name && self.local(e.a.name) == null { let d = find(e.a.name, e.a.file); if d != null && d.k == D.Fn { return self.expr(e.a, want); } }
+                let l = self.lval(e.a);
+                if l == null { said().add("cannot take the address of a temporary value"); self.fail(e); }
+                if l.k == V.Var { format(said(), "cannot take the address of '", e.a.name != null ? e.a.name.s : "this", "'"); self.fail(e); }
+                return self.in_reg(ptr_type(l.t), self.addr(l));
+            }
+            N.Un => {
+                let v = self.expr(e.a, null);
+                if e.op == O.Not { self.truth(v, e); return self.in_reg(BOOL, self.opi(Op.Seqi, self.reg(v), 0)); }
+                if v.t.k == Ty.Float && e.op == O.Sub { return self.in_reg(F64, self.op2(Op.Fneg, self.reg(v))); }
+                if !is_int(v.t) { format(said(), "'", OP_TEXT[e.op], "' does not work on ", v.t.name); self.fail(e); }
+                let r = self.reg(v);
+                return self.in_reg(promote(v.t), e.op == O.Sub ? self.op3(Op.Sub, 0, r) : self.opi(Op.Xori, r, -1));
+            }
+            N.Bin => {
+                let v = self.compare(e, false);
+                if v != null { return v; }
+                let l = self.expr(e.a, null);
+                let r = self.expr(e.b, null);
+                self.line = e.line;
+                return self.arith(e.op, l, r, e);
+            }
+            N.Logic => {
+                let y = self.block(); let n = self.block(); let z = self.block();
+                let r = self.new_reg(false);
+                self.cond(e, y, n);
+                self.start(y); self.emit(Op.Li, r, 0, 0).imm = 1; self.jmp(z);
+                self.start(n); self.emit(Op.Mov, r, 0, 0); self.jmp(z);
+                self.start(z);
+                return self.in_reg(BOOL, r);
+            }
+            N.Cond => return self.ternary(e, want),
+            N.As => { let t = self.type_(e.b); return self.cast(self.expr(e.a, t), t, e); }
+            N.Call => return self.call(e, want, null),
+            N.Struct => {
+                let t = self.type_(e.a);
+                if t.k != Ty.Struct { format(said(), t.name, " is not a struct"); self.fail(e); }
+                let l = self.temp_(t);
+                self.into(l, e, false);
+                return l;
+            }
+            N.ArrayLit => {
+                var t: *Type;
+                if want != null && (want.k == Ty.Slice || want.k == Ty.Array) { t = want.to; }
+                else { if e.list.len == 0 { said().add("cannot tell the type of an empty array literal"); self.fail(e); } t = self.peek_type(e.list[0]); }
+                let l = self.temp_(array_type(t, want != null && want.k == Ty.Array ? want.n : e.list.len));
+                self.into(l, e, false);
+                return l;
+            }
+            N.Repeat => {
+                if !self.constant(e.b, &c) { said().add("repeat count must be constant"); self.fail(e); }
+                let l = self.temp_(array_type(want != null && (want.k == Ty.Array || want.k == Ty.Slice) ? want.to : self.peek_type(e.a), c.v as i32));
+                self.into(l, e, false);
+                return l;
+            }
+            N.New => {
+                let t = self.type_(e.a);
+                let n = self.li(size_of(t));
+                let d = core_decl("rt_alloc");
+                if d == null { said().add("new needs lib/std.tlw"); self.fail(e); }
+                let r = self.call1(d, self.in_reg(I32, n)).r;
+                if e.b != null { self.into(self.mem(t, r), e.b, true); }
+                return self.in_reg(ptr_type(t), r);
+            }
+            N.NewArr => {
+                let t = self.type_(e.b);
+                let n = self.reg(self.coerce(self.expr(e.a, I32), I32, e.a));
+                let d = core_decl("rt_alloc_array");
+                if d == null { said().add("new needs lib/std.tlw"); self.fail(e); }
+                return self.pair(slice_type(t), self.call2(d, self.in_reg(I32, n), self.con(I32, size_of(t))).r, n);
+            }
+        }
+        said().add("cannot use this expression here"); self.fail(e);
+        return null;
+    }
+    fn name_value(self, e: *Node, want: *Type) -> *Val {
+        let l = self.lval(e);
+        if l != null { return self.load(l); }
+        let d = find(e.name, e.file);
+        if d == null { format(said(), "unknown name '", e.name.s, "'"); self.fail(e); }
+        if d.k == D.Fn {
+            var i: *Inst;
+            if d.tparams.len > 0 && e.list.len == 0 {
+                if want == null || want.k != Ty.Fn { format(said(), "'", e.name.s, "' is generic; give its types with ::<...>"); self.fail(e); }
+                var env = Env { names: d.tparams, types: many::<*Type>(&temp, d.tparams.len) };
+                for k, &p in d.params { if k < want.params.len { unify(p.kind, want.params[k], &env); } }
+                if d.ret != null { unify(d.ret, want.to, &env); }
+                for n in d.tparams { if env.get(n) == null { format(said(), "cannot infer '", n.s, "' for ", e.name.s); self.fail(e); } }
+                i = instance(d, env.types);
+            }
+            else { i = instance(d, self.type_args(e.list)); }
+            return self.in_reg(i.type_, self.li_sym(i.sym, 0));
+        }
+        if d.k == D.Const {                          // a constant slice
+            let t = global_type(d);
+            if d.e.k == N.Str { return self.string(d.e.text()); }
+            if d.e.k == N.Embed { return self.expr(d.e, null); }
+            return self.load(self.global(t, global_sym(d)));
+        }
+        format(said(), "'", e.name.s, "' is a type, not a value"); self.fail(e);
+        return null;
+    }
+    fn type_args(self, list: []*Node) -> []*Type { let r = many::<*Type>(&temp, list.len); for i, a in list { r[i] = self.type_(a); } return r; }
+    fn peek_type(self, e: *Node) -> *Type {          // the type of e, without making code; asked once each, however deep `a ? b : c` are nested
+        if e.peeked_by == self.inst as *void { return e.peeked as *Type; }
+        let save = self.cur;
+        let cls = self.f.cls.len;
+        let slots = self.f.slots.len;
+        let blocks = self.f.blocks.len;
+        self.cur = &dead_block;
+        let t = self.expr(e, null).t;
+        self.cur = save;
+        self.f.cls.len = cls; self.f.slots.len = slots;
+        while self.f.blocks.len > blocks { give_back(self.f.blocks.pop()); }
+        e.peeked = t; e.peeked_by = self.inst;
+        return t;
+    }
+    fn range(self, e: *Node) -> *Val {               // a[lo..hi]
+        var b = self.place_or_value(e.a);
+        let t = b.t;
+        var p = 0;
+        var n = 0;
+        if t.k == Ty.Array { p = self.addr(b); n = self.li(t.n); }
+        else {
+            b = self.load(b);
+            if t.k == Ty.Slice { p = b.r; n = b.n; }
+            else if t.k == Ty.Ptr { p = self.reg(b); if e.c == null { said().add("slicing a pointer needs an upper bound"); self.fail(e); } }
+            else { format(said(), "cannot slice ", t.name); self.fail(e); }
+        }
+        let es = size_of(t.to);
+        let lo = e.b != null ? self.coerce(self.expr(e.b, I32), I32, e.b) : self.con(I32, 0);
+        let h = e.c != null ? self.reg(self.coerce(self.expr(e.c, I32), I32, e.c)) : n;
+        let l = self.reg(lo);
+        self.line = e.line;
+        if t.k != Ty.Ptr {                            // 0 <= lo <= hi <= len, using index < length + 1
+            if e.c != null { self.emit(Op.Chk, h, self.opi(Op.Addi, n, 1), 0); }
+            if l != 0 { self.emit(Op.Chk, l, self.opi(Op.Addi, h, 1), 0); }
+        }
+        if l == 0 { return self.pair(slice_type(t.to), p, h); }
+        let q = self.op3(Op.Add, p, lo.k == V.Con ? self.li_num(lo.v * es) : self.scale(l, es));
+        return self.pair(slice_type(t.to), q, self.op3(Op.Sub, h, l));
+    }
+    fn ternary(self, e: *Node, want: *Type) -> *Val {
+        let a = self.block(); let b = self.block(); let z = self.block();
+        var c: Con;
+        if self.constant(e.a, &c) { return self.expr(c.v != 0.0 && c.v == c.v ? e.b : e.c, want); }
+        // settle the common type first
+        var ta = want != null && (is_agg(want) || want.k == Ty.Slice || want.k == Ty.Ptr) ? want : null;
+        if ta == null {
+            ta = self.peek_type(e.b);
+            let tb = self.peek_type(e.c);
+            var ca: Con; var cb: Con;
+            let la = self.constant(e.b, &ca) && ca.ut;
+            let lb = self.constant(e.c, &cb) && cb.ut;
+            if ta == NULLT { ta = tb; }
+            else if ta.k == Ty.Array { ta = slice_type(ta.to); }
+            else if is_int(ta) && tb.k == Ty.Float { ta = F64; }
+            else if is_int(ta) && is_int(tb) && ta != tb { if la && !lb { ta = tb; } else if !lb { ta = ta == U32 || tb == U32 ? U32 : I32; } }
+            if ta == NULLT { said().add("cannot tell the type of this expression"); self.fail(e); }
+        }
+        var out: *Val;
+        if is_agg(ta) { out = self.temp_(ta); }
+        else { out = self.var_(ta, self.new_reg(ta.k == Ty.Float), 0); if ta.k == Ty.Slice { out.n = self.new_reg(false); } }
+        self.cond(e.a, a, b);
+        self.start(a); self.store(out, self.coerce(self.expr(e.b, ta), ta, e.b)); self.jmp(z);
+        self.start(b); self.store(out, self.coerce(self.expr(e.c, ta), ta, e.c)); self.jmp(z);
+        self.start(z);
+        return self.load(out);
+    }
+    // Evaluates e straight into fresh memory (nothing in e can refer to it).
+    fn into(self, l: *Val, e: *Node, zeroed: bool) {
+        let t = l.t;
+        self.line = e.line;
+        if t.k == Ty.Struct && e.k == N.Struct {
+            let et = self.type_(e.a);
+            if et != t { format(said(), "expected ", t.name, ", found ", et.name); self.fail(e); }
+            size_of(t);
+            for i, f in e.list {
+                if field_of(t, f.name) == null { self.no_field(t.name, f); }
+                for g in e.list[..i] { if g.name == f.name { format(said(), "field '", f.name.s, "' given twice"); self.fail(f); } }
+            }
+            if !zeroed && e.list.len < t.fields.len { self.zero(l, t); }
+            for f in e.list { let d = field_of(t, f.name); self.into(self.part(d.t, l, d.off), f.a, false); }
+            return;
+        }
+        if t.k == Ty.Array && e.k == N.ArrayLit {
+            let es = size_of(t.to);
+            if e.list.len > t.n { format(said(), "too many values for ", t.name); self.fail(e); }
+            if e.list.len < t.n && !zeroed { self.zero(l, t); }
+            for i, x in e.list { self.into(self.part(t.to, l, i * es), x, false); }
+            return;
+        }
+        if t.k == Ty.Array && e.k == N.Repeat {
+            var n: Con;
+            if !self.constant(e.b, &n) || n.v != t.n { format(said(), "expected ", t.name); self.fail(e); }
+            let v = self.coerce(self.expr(e.a, t.to), t.to, e.a);
+            let es = size_of(t.to);
+            if v.k == V.Con && v.v == 0.0 && f64_hi(v.v) == 0 { if !zeroed { self.zero(l, t); } return; }
+            if es == 1 || es == 4 && t.to.k != Ty.Float { let a = self.addr(l); let b = self.reg(v); self.emit(es == 1 ? Op.Mset : Op.Msetw, a, b, self.li(t.n)); return; }
+            if t.n > 64 { said().add("repeat this large needs a 1- or 4-byte element; use a loop"); self.fail(e); }
+            for i in 0..t.n { self.store(self.part(t.to, l, i * es), v); }
+            return;
+        }
+        if t.k == Ty.Struct && e.k == N.Call { let r = self.call(e, t, l); if r != l { self.store(l, self.coerce(r, t, e)); } return; }
+        self.store(l, self.coerce(self.expr(e, t), t, e));
+    }
+}
+fn give_back(b: *Block) { b.ins.free(); memfill(b, 0, sizeof(Block)); b.copy = _spare; _spare = b; }
+fn alu(op: i32) -> i32 { match op { O.Add => return Op.Add, O.Sub => return Op.Sub, O.Mul => return Op.Mul, O.And => return Op.And, O.Or => return Op.Or, O.Xor => return Op.Xor, else => return Op.Shl, } }
+fn load_op(t: *Type) -> i32 {
+    if t.k == Ty.Float { return t == F64 ? Op.Fld : Op.Flw; }
+    if t.size == 4 { return Op.Lw; }
+    return t.size == 2 ? (t.signed ? Op.Lh : Op.Lhu) : t.signed ? Op.Lb : Op.Lbu;
+}
+fn store_op(t: *Type) -> i32 { return t.k == Ty.Float ? (t == F64 ? Op.Fst : Op.Fsw) : t.size == 4 ? Op.Sw : t.size == 2 ? Op.Sh : Op.Sb; }

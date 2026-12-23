@@ -1,0 +1,193 @@
+// Ground of the Tallow compiler: memory that dies together, names, source files, messages.
+//
+// This is the same compiler as toolchain/*.js, written again in the language it compiles, and
+// its output is the same byte for byte (tests/lang/self.test.js). So where a choice below looks
+// odd (which register comes first, when something is evaluated twice), it is the other one's.
+import "lib/std.tlw";
+
+// ---- memory -----------------------------------------------------------------------------
+struct PoolBlock { next: *PoolBlock, size: i32, pad: [2]i32 }
+struct Pool { first: *PoolBlock, cur: *PoolBlock, at: *u8, left: i32 }
+impl Pool {
+    fn get(self, n: i32) -> *u8 {                    // zeroed, on an 8-byte boundary
+        let need = (n + 7) & -8;
+        if need > self.left { self._more(need); }
+        let p = self.at;
+        self.at = p + need;
+        self.left -= need;
+        mem_hint(p, n, 1);                           // for tlw.js run --check
+        return p;
+    }
+    fn _more(self, need: i32) {
+        var b = self.cur == null ? self.first : self.cur.next;
+        if b == null || b.size - 16 < need {
+            let size = max(need + 16, 262144);
+            let n = rt_pages(size) as *PoolBlock;
+            if n == null { panic("this program needs more memory than there is"); }
+            mem_hint(n as *u8, sizeof(PoolBlock), 1);
+            n.size = size; n.next = b;
+            if self.cur == null { self.first = n; } else { self.cur.next = n; }
+            b = n;
+        }
+        self.cur = b; self.at = b as *u8 + 16; self.left = b.size - 16;
+    }
+    fn dup(self, s: str) -> str { let p = self.get(s.len); memcopy(p, s, s.len); return slice_of(p, s.len); }
+    fn reset(self) {                                 // forgets everything but keeps the blocks
+        if self.cur == null { return; }
+        var b = self.first;
+        mem_hint(null, 0, 3);
+        loop {
+            memfill(b as *u8 + 16, 0, b == self.cur ? b.size - 16 - self.left : b.size - 16);
+            if b == self.cur { break; }
+            b = b.next;
+        }
+        mem_hint(null, 0, 4);
+        self.cur = null; self.at = null; self.left = 0;
+    }
+    fn free(self) {
+        var b = self.first;
+        while b != null { let n = b.next; rt_pages_free(b as *u8); b = n; }
+        self.first = null; self.cur = null; self.at = null; self.left = 0;
+    }
+}
+var keep: Pool;                                      // names, types, symbols, finished code
+var tree: Pool;                                      // the syntax tree, given back after lowering
+var temp: Pool;                                      // for one function
+fn made<T>(p: *Pool) -> *T { return p.get(sizeof(T)) as *T; }
+fn many<T>(p: *Pool, n: i32) -> []T { return slice_of(p.get(n * sizeof(T)) as *T, n); }
+
+// ---- names ------------------------------------------------------------------------------
+// Every identifier exists once, so names are compared by address.
+struct Name {
+    s: str,
+    token: i32,                                      // its token kind if it is a keyword
+    builtin: i32,                                    // number in enum Fun, for built-in functions
+    prim: *Type,                                     // built-in type
+    plain: bool,                                     // a built-in type, for the parser: takes no <...>
+    entry: *Entry,                                   // what it means outside of functions (not for _names)
+    taken: i32                                       // number of the last function that takes the address of such a variable
+}
+// A name at the top level; one per file for names that begin with _.
+struct Entry { name: *Name, file: *File, decl: *Decl, methods: Vec<*Decl> }
+struct File { path: str, src: str, no: i32, private: Map<*Name, *Entry> }
+
+var _names: Map<str, *Name>;
+fn name_of(s: str) -> *Name {                        // s must live on
+    let p = _names.slot(s);
+    if *p == null { let n = made::<Name>(&keep); n.s = s; *p = n; }
+    return *p;
+}
+fn entry_of(n: *Name, f: *File) -> *Entry {
+    if n.s[0] != '_' {
+        if n.entry == null { n.entry = made::<Entry>(&keep); n.entry.name = n; }
+        return n.entry;
+    }
+    let p = f.private.slot(n);
+    if *p == null { let e = made::<Entry>(&keep); e.name = n; e.file = f; *p = e; }
+    return *p;
+}
+fn find(n: *Name, f: *File) -> *Decl { return entry_of(n, f).decl; }
+fn core_decl(s: str) -> *Decl { let e = name_of(s).entry; return e == null ? null : e.decl; }
+fn entry_key(sb: *StrBuf, e: *Entry) { if e.file != null { format(sb, e.file.path, ":"); } sb.add(e.name.s); }
+
+// ---- messages ---------------------------------------------------------------------------
+// There is one kind of trouble: the first error ends the compiler. Text is put together in
+// `said`, then one of the fail functions adds the place.
+var said_buf: StrBuf;
+var fail_out: i32 = 2;                               // handle for messages
+var fail_tint: bool;                                 // may they have colours?
+fn said() -> *StrBuf { said_buf.clear(); return &said_buf; }
+
+fn fail_plain() { fail_at(null, 0, 0); }
+fn fail_at(f: *File, line: i32, col: i32) {          // col counts bytes from 1; 0 = no column
+    var o: StrBuf;
+    var text: str;
+    var c = 0;                                       // the column in characters
+    if f != null && line > 0 {
+        text = source_line(f, line);
+        if col > 0 {
+            c = 1;
+            for i in 0..col - 1 { if i >= text.len { c++; } else if (text[i] & 0xC0) != 0x80 { c += text[i] >= 0xF0 ? 2 : 1; } }
+        }
+        format(&o, f.path, ":", line);
+        if col > 0 { format(&o, ":", c); }
+        o.add(": ");
+    }
+    if fail_tint { o.add("\x1b[1;38;5;9m"); }
+    o.add("error: ");
+    if fail_tint { o.add("\x1b[0m"); }
+    o.add(said_buf.str());
+    if f != null && line > 0 {
+        o.add("\n    ");
+        for ch in text { o.add_byte(ch == 9 ? 32 : ch as i32); }
+        if col > 0 { o.add("\n    "); for i in 1..c { o.add_byte(' '); } o.add("^"); }
+    }
+    o.add("\n");
+    if fail_out == 1 { print(o.str()); } else { sys_write(2, o.str()); }
+    sys_exit(1);
+}
+fn source_line(f: *File, line: i32) -> str {
+    var at = 0;
+    for i in 1..line { let e = str_find_char(f.src, 10, at); if e < 0 { return ""; } at = e + 1; }
+    let e = str_find_char(f.src, 10, at);
+    return f.src[at..e < 0 ? f.src.len : e];
+}
+
+// ---- files ------------------------------------------------------------------------------
+var root_dir: str;                                   // where lib/ is; with a / at the end, or empty
+var side_dir: str;                                   // looked at first: the directory of a program outside
+var files: Vec<*File>;
+
+fn _open(dir: str, path: str, out: *str) -> bool {
+    var sb: StrBuf;
+    format(&sb, dir, path);
+    var st: Stat;
+    if file_stat(sb.str(), &st) < 0 || st.kind != 1 { sb.free(); return false; }
+    var err = 0;
+    *out = file_read(sb.str(), &err);
+    sb.free();
+    return err >= 0;
+}
+fn read_any(path: str, out: *str) -> bool {
+    if side_dir.len > 0 && _open(side_dir, path, out) { return true; }
+    return _open(root_dir, path, out);
+}
+fn normal_path(dir: str, path: str) -> str {         // dir ends in / or is empty
+    var sb: StrBuf;
+    for k in 0..2 {
+        let p = k == 0 ? dir : path;
+        var i = 0;
+        while i < p.len {
+            var e = str_find_char(p, '/', i);
+            if e < 0 { e = p.len; }
+            let s = p[i..e];
+            i = e + 1;
+            if s == ".." { let c = str_rfind_char(sb.str(), '/'); sb.len = max(c, 0); }
+            else if s.len > 0 && s != "." { if sb.len > 0 { sb.add_byte('/'); } sb.add(s); }
+        }
+    }
+    let r = keep.dup(sb.str());
+    sb.free();
+    return r;
+}
+fn dir_part(path: str) -> str { return path[..str_rfind_char(path, '/') + 1]; }
+// Source text as the other compiler sees it: lines end in \n, broken UTF-8 becomes U+FFFD.
+fn clean_text(s: str) -> str {
+    var odd = false;
+    var i = 0;
+    while i < s.len {
+        let c = s.ptr[i];
+        if c < 128 { if c == 13 && i + 1 < s.len && s[i + 1] == 10 { odd = true; break; } i++; continue; }
+        let at = i;
+        if utf8_next(s, &i) == 0xFFFD && !(i - at == 3 && s[at] == 0xEF && s[at + 1] == 0xBF) { odd = true; break; }
+    }
+    if !odd { return s; }
+    var sb: StrBuf;
+    sb.reserve(s.len);
+    i = 0;
+    while i < s.len {
+        if s[i] == 13 && i + 1 < s.len && s[i + 1] == 10 { i++; continue; }
+        if s[i] < 128 { sb.add_byte(s[i]); i++; } else { sb.add_char(utf8_next(s, &i)); }
+    }
+    return sb.str();
+}

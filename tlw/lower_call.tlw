@@ -1,0 +1,383 @@
+// Calls and built-in functions.
+import "tlw/lower.tlw";
+
+enum Fun {
+    None, SliceOf, Min, Max, Abs, Sqrt, Floor, Ceil, Trunc, Rint, Clz, Ctz, Popcount, Rotl, Mulhu, Mulh, ToInt32, F64Lo, F64Hi, F64Make,
+    Memcopy, Memfill, Memfill32, Free, Assert, Panic, Print, Println, Format, HashOf, Sys, PortIn, PortOut, SregRead, SregWrite,
+    CodeChanged, MemHint, StackPointer
+}
+const _FUNS: []str = ["", "slice_of", "min", "max", "abs", "sqrt", "floor", "ceil", "trunc", "rint", "clz", "ctz", "popcount", "rotl", "mulhu", "mulh",
+    "to_int32", "f64_lo", "f64_hi", "f64_make", "memcopy", "memfill", "memfill32", "free", "assert", "panic", "print", "println", "format", "hash_of",
+    "sys", "port_in", "port_out", "sreg_read", "sreg_write", "code_changed", "mem_hint", "stack_pointer"];
+fn builtins_init() { for i in 1.._FUNS.len { name_of(_FUNS[i]).builtin = i; } }
+
+struct Printed { with: *Decl, v: *Val }              // an argument of print and the function that formats it
+
+impl Lower {
+    // ---- calls ----
+    fn call1(self, d: *Decl, a: *Val) -> *Val { let l: [1]*Val = [a]; return self.call_decl(d, l); }
+    fn call2(self, d: *Decl, a: *Val, b: *Val) -> *Val { let l: [2]*Val = [a, b]; return self.call_decl(d, l); }
+    fn call3(self, d: *Decl, a: *Val, b: *Val, c: *Val) -> *Val { let l: [3]*Val = [a, b, c]; return self.call_decl(d, l); }
+    fn call_decl(self, d: *Decl, args: []*Val) -> *Val { let i = instance(d, null); return self.invoke(i.type_, i.sym, -1, args, null); }
+    fn _pass(self, c: *CallInfo, r: i32, off: *i32) {      // one integer argument
+        if c.ni < 8 { c.regs[c.ni] = r; c.ni += 1; return; }
+        self.late.push(Ins { op: Op.Sw, a: r, imm: *off });
+        *off += 4;
+    }
+    // Calls s, or the address in register target. args have the types of the parameters already.
+    fn invoke(self, ft: *Type, s: *Sym, target: i32, args: []*Val, dest: *Val) -> *Val {
+        let ret = ft.to;
+        var c = CallInfo { r0: -1, r1: -1, rf: -1, target: target, sys: -1 };
+        var fs: [8]i32;
+        var off = 0;
+        var out: *Val = null;
+        self.late.clear();
+        if is_agg(ret) { out = dest != null ? dest : self.temp_(ret); self._pass(&c, self.addr(out), &off); }
+        for i, v in args {
+            let t = ft.params[i];
+            if t.k == Ty.Float {
+                let r = self.reg(v);
+                if c.nf < 8 { fs[c.nf] = r; c.nf += 1; }
+                else { off = (off + 7) & -8; self.late.push(Ins { op: Op.Fst, a: r, imm: off }); off += 8; }
+            }
+            else if t.k == Ty.Slice { self._pass(&c, v.r, &off); self._pass(&c, v.n, &off); }
+            else if is_agg(t) { let m = self.temp_(t); self.copy(m, v, t); self._pass(&c, self.addr(m), &off); }
+            else { self._pass(&c, self.reg(v), &off); }
+        }
+        for &l in self.late.items() { let x = self.emit(l.op, l.a, 0, 0); x.base = Base.Out; x.imm = l.imm; }
+        self.f.out = max(self.f.out, (off + 7) & -8);
+        for i in 0..c.nf { c.regs[c.ni + i] = fs[i]; }
+        if ret.k == Ty.Float { c.rf = self.new_reg(true); out = self.in_reg(ret, c.rf); }
+        else if ret.k == Ty.Slice { c.r0 = self.new_reg(false); c.r1 = self.new_reg(false); out = self.pair(ret, c.r0, c.r1); }
+        else if out != null {}
+        else if ret != VOID { c.r0 = self.new_reg(false); out = self.in_reg(ret, c.r0); }
+        else { out = self.val(V.Void, VOID); }
+        self.emit_call(&c, s);
+        return out;
+    }
+    fn emit_call(self, c: *CallInfo, s: *Sym) {
+        if !self.cur.live { return; }
+        let n = sizeof(CallInfo) - 64 + (c.ni + c.nf) * 4;
+        let k = keep.get(n) as *CallInfo;
+        memcopy(k, c, n);
+        let x = self.emit(Op.Call, 0, 0, 0);
+        x.sym = s;
+        x.d = k as i32;
+    }
+    fn count(self, name: str, n: i32, a: []*Node, e: *Node) { if a.len != n { format(said(), name, " takes ", n, " argument(s), not ", a.len); self.fail(e); } }
+    // Calls a declared function or method; recv: the object of a method, targs: type arguments that are known.
+    fn call_fn(self, d: *Decl, targs: []*Type, e: *Node, recv: *Val, dest: *Val, want: *Type) -> *Val {
+        let extra = recv != null ? 1 : 0;
+        let es = e.list;
+        if d.params.len != es.len + extra { format(said(), "'", d.name.s, "' takes ", d.params.len - extra, " argument(s), not ", es.len); self.fail(e); }
+        let vals = many::<*Val>(&temp, es.len + extra);
+        var i: *Inst;
+        if d.itparams.len + d.tparams.len == targs.len {
+            i = instance(d, targs);
+            for k, x in es { let t = i.params[k + extra]; vals[k + extra] = self.coerce(self.expr(x, t), t, x); }
+        }
+        else {                                       // find the missing types from the arguments
+            let names = type_params(d);
+            var env = Env { names: names, types: many::<*Type>(&temp, names.len) };
+            for k, t in targs { if k < names.len { env.set(names[k], t); } }
+            for k, x in es {
+                let p = d.params[k + extra].kind;
+                let v = self.expr(x, type_of(p, &env, true));    // a parameter type that is fully known helps literals and function names
+                unify(p, v.t, &env);
+                vals[k + extra] = v;
+            }
+            if want != null && d.ret != null { unify(d.ret, want, &env); }
+            let ts = many::<*Type>(&temp, names.len);
+            for k, n in names {
+                ts[k] = env.get(n);
+                if ts[k] == null { format(said(), "cannot infer type '", n.s, "' for ", d.name.s, "; write ", d.name.s, "::<...>(...)"); self.fail(e); }
+            }
+            i = instance(d, ts);
+            for k, x in es { vals[k + extra] = self.coerce(vals[k + extra], i.params[k + extra], x); }
+        }
+        if recv != null { vals[0] = recv; }
+        self.line = e.line;
+        return self.invoke(i.type_, i.sym, -1, vals, dest);
+    }
+    fn call(self, e: *Node, want: *Type, dest: *Val) -> *Val {
+        let f = e.a;
+        var v: *Val = null;
+        if f.k == N.Name && self.local(f.name) == null {
+            let d = find(f.name, f.file);
+            if d != null && d.k == D.Fn { return self.call_fn(d, self.type_args(f.list), e, null, dest, want); }
+            if d == null {
+                v = self.builtin(f.name.builtin, e, want);
+                if v != null { return v; }
+                format(said(), "unknown function '", f.name.s, "'"); self.fail(f);
+            }
+        }
+        if f.k == N.Field {
+            if f.a.k == N.Name && self.local(f.a.name) == null {
+                let d = find(f.a.name, f.a.file);
+                if d != null && (d.k == D.Struct || d.k == D.Enum) {
+                    let m = method_of(entry_of_decl(d), f.name);
+                    if m == null { format(said(), "'", d.name.s, "' has no function '", f.name.s, "'"); self.fail(f); }
+                    if m.has_self { format(said(), "'", f.name.s, "' needs a value: x.", f.name.s, "(...)"); self.fail(f); }
+                    return self.call_fn(m, self.type_args(f.list), e, null, dest, want);
+                }
+            }
+            var b = self.place_or_value(f.a);
+            var st = b.t;
+            let through = st.k == Ty.Ptr && st.to.k == Ty.Struct;
+            if through { st = st.to; }
+            if st.k != Ty.Struct { format(said(), st.name, " has no method '", f.name.s, "'"); self.fail(f); }
+            let m = method_of(entry_of_decl(st.decl), f.name);
+            if m != null {
+                if !m.has_self { format(said(), "'", f.name.s, "' has no self; call it as ", st.decl.name.s, ".", f.name.s); self.fail(f); }
+                let recv = self.in_reg(ptr_type(st), through ? self.reg(self.load(b)) : self.addr(b));
+                let own = self.type_args(f.list);
+                let targs = many::<*Type>(&temp, st.params.len + own.len);
+                memcopy(targs, st.params, st.params.len * 4);
+                memcopy(targs.ptr + st.params.len, own, own.len * 4);
+                return self.call_fn(m, targs, e, recv, dest, want);
+            }
+            let fd = field_of(st, f.name);
+            if fd == null { format(said(), st.name, " has no method or field '", f.name.s, "'"); self.fail(f); }
+            if through { b = self.mem(st, self.reg(self.load(b))); }     // a function stored in a field
+            v = self.load(self.part(fd.t, b, fd.off));
+        }
+        if v == null { v = self.expr(f, null); }
+        if v.t.k != Ty.Fn { format(said(), "cannot call a value of type ", v.t.name); self.fail(e); }
+        let target = self.reg(v);
+        let ps = v.t.params;
+        self.count("this function", ps.len, e.list, e);
+        let vals = many::<*Val>(&temp, ps.len);
+        for i, x in e.list { vals[i] = self.coerce(self.expr(x, ps[i]), ps[i], x); }
+        self.line = e.line;
+        return self.invoke(v.t, null, target, vals, dest);
+    }
+
+    // ---- printing ----
+    fn core(self, name: str, n: *Node) -> *Decl {
+        let d = core_decl(name);
+        if d == null { format(said(), "this needs lib/core.tlw (", name, ")"); self.fail(n); }
+        return d;
+    }
+    // Two steps, so that arguments which print something themselves don't get mixed in.
+    fn format_prep(self, es: []*Node) -> []Printed {
+        let r = many::<Printed>(&temp, es.len);
+        for i, x in es {
+            var with = "";
+            self.line = x.line;
+            if x.k == N.Call && x.a.k == N.Name && (x.a.name.s == "hex" || x.a.name.s == "ch") && x.list.len == 1 && find(x.a.name, x.a.file) == null {
+                let d = self.core(x.a.name.s == "hex" ? "fmt_hex" : "fmt_char", x);
+                r[i] = Printed { with: d, v: self.cast(self.expr(x.list[0], null), U32, x) };
+                continue;
+            }
+            var v = self.expr(x, null);
+            let t = v.t;
+            if t == STR { with = "fmt_str"; }
+            else if t.k == Ty.Array && t.to == U8 { v = self.coerce(v, STR, x); with = "fmt_str"; }
+            else if t == U32 { with = "fmt_uint"; }
+            else if is_int(t) { with = "fmt_int"; v = self.coerce(v, I32, x); }
+            else if t.k == Ty.Float { with = "fmt_f64"; v = self.coerce(v, F64, x); }
+            else if t.k == Ty.Bool { with = "fmt_bool"; }
+            else if is_ref(t) || t == NULLT { with = "fmt_hex"; v = self.cast(v, U32, x); }
+            else { format(said(), "cannot print a ", t.name); self.fail(x); }
+            r[i] = Printed { with: self.core(with, x), v: v };
+        }
+        return r;
+    }
+    fn format_emit(self, sb: *Val, list: []Printed) { for &p in list { self.call2(p.with, sb, p.v); } }
+    fn panic_(self, n: *Node, list: []Printed) {
+        var sb: StrBuf;
+        format(&sb, n.file.path, ":", n.line, ": ");
+        let d = self.core("rt_panic_begin", n);
+        self.format_emit(self.call1(d, self.string(keep.dup(sb.str()))), list);
+        sb.free();
+        self.call_decl(self.core("rt_panic_end", n), null);
+        if self.cur.live { self._end().op = End.Trap; }
+        self.cur = &dead_block;
+    }
+
+    // ---- built-in functions ----
+    fn int_arg(self, x: *Node) -> *Val {
+        let v = self.expr(x, I32);
+        if !is_int(v.t) { format(said(), "expected an integer, found ", v.t.name); self.fail(x); }
+        return v;
+    }
+    fn int_reg(self, x: *Node) -> i32 { return self.reg(self.int_arg(x)); }
+    fn float_reg(self, x: *Node) -> i32 { return self.reg(self.coerce(self.expr(x, F64), F64, x)); }
+    fn ptr_reg(self, x: *Node) -> i32 {
+        var v = self.expr(x, null);
+        if v.t.k == Ty.Array { v = self.coerce(v, slice_type(v.t.to), x); }
+        if v.k == V.Slice { return v.r; }
+        if v.t.k != Ty.Ptr && v.t != NULLT { format(said(), "expected a pointer, found ", v.t.name); self.fail(x); }
+        return self.reg(v);
+    }
+    fn const_arg(self, x: *Node, what: str, e: *Node) -> i32 {
+        var c: Con;
+        if !self.constant(x, &c) { said().add(what); self.fail(e); }
+        return to_int32(c.v);
+    }
+    fn builtin(self, f: i32, e: *Node, want: *Type) -> *Val {      // null: there is no such function
+        let a = e.list;
+        let name = _FUNS[f];
+        let nothing = self.val(V.Void, VOID);
+        match f {
+            Fun.SliceOf => {
+                self.count(name, 2, a, e);
+                let v = self.expr(a[0], null);
+                if v.t.k != Ty.Ptr { said().add("slice_of needs a pointer"); self.fail(a[0]); }
+                let p = self.reg(v);
+                return self.pair(slice_type(v.t.to), p, self.int_reg(a[1]));
+            }
+            Fun.Min, Fun.Max => {
+                self.count(name, 2, a, e);
+                let least = f == Fun.Min;
+                let v = self.expr(a[0], want);
+                let w = self.expr(a[1], want);
+                if v.k == V.Con && w.k == V.Con { return least == (v.v <= w.v) ? v : w; }
+                if v.t.k == Ty.Float || w.t.k == Ty.Float { let x = self.reg(self.coerce(v, F64, a[0])); return self.in_reg(F64, self.op3(least ? Op.Fmin : Op.Fmax, x, self.reg(self.coerce(w, F64, a[1])))); }
+                if !is_int(v.t) || !is_int(w.t) { format(said(), name, " needs numbers"); self.fail(e); }
+                let u = self.unsigned_pair(v, w, name, e) && (v.t == U32 || w.t == U32);
+                let x = self.reg(v);
+                let y = self.reg(w);
+                if !u { return self.in_reg(I32, self.op3(least ? Op.Min : Op.Max, x, y)); }
+                let c = self.op3(Op.Sltu, x, y);
+                let r = self.new_reg(false);
+                self.emit(Op.Sel, r, c, least ? x : y).d = least ? y : x;
+                return self.in_reg(U32, r);
+            }
+            Fun.Abs => {
+                self.count(name, 1, a, e);
+                let v = self.expr(a[0], want);
+                if v.t.k == Ty.Float { return self.in_reg(F64, self.op2(Op.Fabs, self.reg(v))); }
+                if !is_int(v.t) { said().add("abs needs a number"); self.fail(e); }
+                let r = self.reg(v);
+                return self.in_reg(I32, self.op3(Op.Max, r, self.op3(Op.Sub, 0, r)));
+            }
+            Fun.Sqrt => { self.count(name, 1, a, e); return self.in_reg(F64, self.op2(Op.Fsqrt, self.float_reg(a[0]))); }
+            Fun.Floor => { self.count(name, 1, a, e); return self.in_reg(F64, self.op2(Op.Ffloor, self.float_reg(a[0]))); }
+            Fun.Ceil => { self.count(name, 1, a, e); return self.in_reg(F64, self.op2(Op.Fceil, self.float_reg(a[0]))); }
+            Fun.Trunc => { self.count(name, 1, a, e); return self.in_reg(F64, self.op2(Op.Ftrunc, self.float_reg(a[0]))); }
+            Fun.Rint => { self.count(name, 1, a, e); return self.in_reg(F64, self.op2(Op.Frint, self.float_reg(a[0]))); }
+            Fun.Clz => { self.count(name, 1, a, e); return self.in_reg(I32, self.op2(Op.Clz, self.int_reg(a[0]))); }
+            Fun.Ctz => { self.count(name, 1, a, e); return self.in_reg(I32, self.op2(Op.Ctz, self.int_reg(a[0]))); }
+            Fun.Popcount => { self.count(name, 1, a, e); return self.in_reg(I32, self.op2(Op.Popc, self.int_reg(a[0]))); }
+            Fun.Rotl => { self.count(name, 2, a, e); let x = self.int_reg(a[0]); return self.in_reg(U32, self.op3(Op.Rotl, x, self.int_reg(a[1]))); }
+            Fun.Mulhu => { self.count(name, 2, a, e); let x = self.int_reg(a[0]); return self.in_reg(U32, self.op3(Op.Mulhu, x, self.int_reg(a[1]))); }
+            Fun.Mulh => { self.count(name, 2, a, e); let x = self.int_reg(a[0]); return self.in_reg(I32, self.op3(Op.Mulh, x, self.int_reg(a[1]))); }
+            Fun.ToInt32 => { self.count(name, 1, a, e); return self.in_reg(I32, self.op2(Op.Fdtoim, self.float_reg(a[0]))); }
+            Fun.F64Lo => { self.count(name, 1, a, e); return self.in_reg(U32, self.op2(Op.Fgetlo, self.float_reg(a[0]))); }
+            Fun.F64Hi => { self.count(name, 1, a, e); return self.in_reg(U32, self.op2(Op.Fgethi, self.float_reg(a[0]))); }
+            Fun.F64Make => { self.count(name, 2, a, e); let x = self.int_reg(a[0]); return self.in_reg(F64, self.op3(Op.Fmake, x, self.int_reg(a[1]))); }
+            Fun.Memcopy => { self.count(name, 3, a, e); let x = self.ptr_reg(a[0]); let y = self.ptr_reg(a[1]); self.emit(Op.Mcpy, x, y, self.int_reg(a[2])); return nothing; }
+            Fun.Memfill, Fun.Memfill32 => { self.count(name, 3, a, e); let x = self.ptr_reg(a[0]); let y = self.int_reg(a[1]); self.emit(f == Fun.Memfill ? Op.Mset : Op.Msetw, x, y, self.int_reg(a[2])); return nothing; }
+            Fun.Free => {
+                self.count(name, 1, a, e);
+                let v = self.expr(a[0], null);
+                if v.k != V.Slice && v.t.k != Ty.Ptr && v.t != NULLT { said().add("free needs a pointer or slice"); self.fail(a[0]); }
+                let d = self.core("rt_free", e);
+                self.call1(d, self.in_reg(ptr_type(U8), v.k == V.Slice ? v.r : self.reg(v)));
+                return nothing;
+            }
+            Fun.Assert => {
+                self.count(name, 1, a, e);
+                let ok = self.block();
+                let bad = self.block();
+                self.cond(a[0], ok, bad);
+                self.start(bad);
+                var sb: StrBuf;
+                format(&sb, "assertion failed: ", _assert_text(a[0]));
+                self.line = e.line;
+                let what = many::<Printed>(&temp, 1);
+                what[0].v = self.string(keep.dup(sb.str()));
+                what[0].with = self.core("fmt_str", e);
+                sb.free();
+                self.panic_(e, what);
+                self.start(ok);
+                return nothing;
+            }
+            Fun.Panic => { self.panic_(e, self.format_prep(a)); return nothing; }
+            Fun.Print, Fun.Println => {
+                let w = self.format_prep(a);
+                let out = self.call_decl(self.core("rt_out", e), null);
+                self.format_emit(out, w);
+                if f == Fun.Println { self.call2(self.core("fmt_char", e), out, self.con(U32, 10)); }
+                self.call_decl(self.core("rt_out_done", e), null);
+                return nothing;
+            }
+            Fun.Format => {
+                if a.len == 0 { said().add("format needs a *StrBuf first"); self.fail(e); }
+                let v = self.expr(a[0], null);
+                if v.t.k != Ty.Ptr || v.t.to.name != "StrBuf" { format(said(), "format needs a *StrBuf first, found ", v.t.name); self.fail(a[0]); }
+                let w = self.format_prep(a[1..]);
+                self.format_emit(self.in_reg(v.t, self.reg(v)), w);
+                return nothing;
+            }
+            Fun.HashOf => {
+                self.count(name, 1, a, e);
+                let v = self.expr(a[0], null);
+                if v.t == STR { return self.call1(self.core("str_hash", e), v); }
+                if !is_int(v.t) && v.t.k != Ty.Ptr && v.t.k != Ty.Bool { format(said(), "cannot hash a ", v.t.name); self.fail(a[0]); }
+                let x = self.reg(v);
+                let r = self.op3(Op.Mul, x, self.li(0x9E3779B1 as i32));
+                return self.in_reg(U32, self.op3(Op.Xor, r, self.opi(Op.Shri, r, 15)));
+            }
+            Fun.Sys => {
+                var c = CallInfo { r1: -1, rf: -1, target: -1 };
+                c.sys = self.const_arg(a.len > 0 ? a[0] : e, "the system call number must be constant", e);
+                var n = 0;
+                for x in a[1..] {
+                    var v = self.expr(x, null);
+                    if v.t.k == Ty.Array { v = self.coerce(v, slice_type(v.t.to), x); }
+                    if v.t.k == Ty.Float || is_agg(v.t) { said().add("system calls take integers, pointers and slices"); self.fail(x); }
+                    if v.k != V.Slice { let r = self.reg(v); if n < 8 { c.regs[n] = r; } n++; continue; }
+                    if n < 7 { c.regs[n] = v.r; c.regs[n + 1] = v.n; }
+                    n += 2;
+                }
+                if n > 8 { said().add("too many system call arguments"); self.fail(e); }
+                c.ni = n;
+                c.r0 = self.new_reg(false);
+                self.emit_call(&c, null);
+                return self.in_reg(I32, c.r0);
+            }
+            Fun.PortIn => { self.count(name, 1, a, e); return self.in_reg(I32, self.opi(Op.In, self.int_reg(a[0]), 0)); }
+            Fun.PortOut => { self.count(name, 2, a, e); let p = self.int_reg(a[0]); self.emit(Op.Out, self.reg(self.expr(a[1], null)), p, 0); return nothing; }
+            Fun.SregRead => {
+                self.count(name, 1, a, e);
+                let r = self.new_reg(false);
+                let n = self.const_arg(a[0], "register number must be constant", e);
+                self.emit(Op.Rds, r, 0, 0).imm = n;
+                return self.in_reg(I32, r);
+            }
+            Fun.SregWrite => {
+                self.count(name, 2, a, e);
+                let n = self.const_arg(a[0], "register number must be constant", e);
+                self.emit(Op.Wrs, self.reg(self.expr(a[1], null)), 0, 0).imm = n;
+                return nothing;
+            }
+            Fun.CodeChanged => { self.count(name, 2, a, e); let p = self.reg(self.cast(self.expr(a[0], null), U32, e)); self.emit(Op.Fencei, p, self.int_reg(a[1]), 0); return nothing; }
+            Fun.MemHint => {
+                self.count(name, 3, a, e);
+                let n = self.const_arg(a[2], "the kind of hint must be constant", e);
+                let p = self.reg(self.cast(self.expr(a[0], null), U32, e));
+                self.emit(Op.Hint, p, self.int_reg(a[1]), 0).imm = n;
+                return nothing;
+            }
+            Fun.StackPointer => { self.count(name, 0, a, e); let r = self.new_reg(false); self.emit(Op.Getsp, r, 0, 0); return self.in_reg(U32, r); }
+        }
+        return null;
+    }
+}
+fn _assert_text(e: *Node) -> str {                   // the condition as it stands in the source, if it fits on its line
+    var s = str_trim(source_line(e.file, e.line));
+    if str_starts(s, "assert") {
+        var i = 6;
+        while i < s.len && is_space(s[i]) { i++; }
+        if i < s.len && s[i] == '(' { s = s[i + 1..]; }
+    }
+    for i in 0..s.len {
+        if s[i] != ')' { continue; }
+        var k = i + 1;
+        while k < s.len && is_space(s[k]) { k++; }
+        if k < s.len && s[k] == ';' { return s[..i]; }
+    }
+    return s;
+}

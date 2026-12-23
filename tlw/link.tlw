@@ -1,0 +1,207 @@
+// From lowered functions to the finished program.
+import "tlw/emit.tlw";
+
+var _work: Vec<*Sym>;
+var _data: Vec<*Sym>;                                // what the program uses, in the order of the file
+var _floats: Map<str, *Sym>;                         // by their eight bytes
+
+fn float_sym(lo: i32, hi: i32) -> *Sym {             // a float constant in memory
+    var v: [2]i32;
+    v[0] = lo; v[1] = hi;
+    let key = slice_of(&v[0] as *u8, 8);
+    let known = _floats.get(key);
+    if known != null { return *known; }
+    let s = made::<Sym>(&keep);
+    s.data = made::<Data>(&keep);
+    s.data.bytes = keep.dup(key); s.data.filled = true; s.data.size = 8; s.data.align = 8;
+    _floats.put(s.data.bytes, s);
+    _data.push(s);
+    return s;
+}
+fn _callees(f: *Func, out: *Vec<*Sym>) {             // every symbol the function refers to
+    if f.is_asm { for &x in f.steps { if x.sym != null { out.push(x.sym); } } return; }
+    for b in f.blocks.items() { for &x in b.ins.items() { if x.sym != null { out.push(x.sym); } } }
+}
+// Bottom-up over the calls, so that small functions are inlined into small functions.
+struct Visit { f: *Func, list: Vec<*Sym>, next: i32 }
+var no_inline: bool;
+fn _visit(root: *Func) {
+    var stack: Vec<Visit>;
+    root.seen = true;
+    stack.push(Visit { f: root, next: -1 });
+    while stack.len > 0 {
+        let top = stack.last();
+        let f = top.f;
+        if top.next < 0 { optimise(f); _callees(f, &top.list); top.next = 0; }
+        if top.next < top.list.len {
+            let g = top.list.data[top.next].func;
+            top.next++;
+            if g != null && !g.seen { g.seen = true; stack.push(Visit { f: g, next: -1 }); }
+            continue;
+        }
+        top.list.free();
+        stack.len--;
+        if !no_inline && inline_into(f) { optimise(f); }
+        f.can_inline = inlinable(f);
+    }
+    stack.free();
+}
+// ---- which line is it? ------------------------------------------------------------------------
+// Kept only if `want_places` is set, apart from the other memory: tlw run needs it when the
+// program has crashed and everything else is given back.
+struct Routine { name: str, at: i32, size: i32, frame: i32, ra: i32 }
+struct LineAt { at: i32, file: i32, line: i32 }      // file: index in place_files
+struct Written { file: i32, line: i32, end: i32, name: str }    // a function in the source
+var want_places: bool;
+var routines: Vec<Routine>;
+var lines_at: Vec<LineAt>;
+var place_files: []str;
+var written: Vec<Written>;
+fn _note_places(s: *Sym, steps: []Step, size: i32) {
+    let f = s.func;
+    routines.push(Routine { name: str_dup(s.name), at: s.off, size: size, frame: f.is_asm ? 0 : emitted.frame, ra: f.is_asm ? -1 : emitted.ra });
+    var file = 0;
+    var line = 0;
+    for &x in steps {
+        if x.op == 0 || x.line == 0 || (x.line == line && x.file == file) { continue; }
+        line = x.line; file = x.file;
+        lines_at.push(LineAt { at: s.off + x.at, file: file - 1, line: line });
+    }
+}
+fn _note_files() {
+    place_files = new [files.len]str;
+    for i, f in files.items() { place_files[i] = str_dup(f.path); }
+    for d in all_decls.items() {
+        if d.k != D.Fn { continue; }
+        var name: StrBuf;                            // never freed: written keeps it
+        if d.impl_ != null { format(&name, d.impl_.name.s, "."); }
+        name.add(d.name.s);
+        written.push(Written { file: d.file.no - 1, line: d.line, end: d.end_line, name: name.str() });
+    }
+}
+
+struct Made { code: i32, data: i32, bss: i32 }       // sizes in bytes
+fn link(entry: *Sym, stack: i32, out: *StrBuf) -> Made {
+    // only what the program can reach is worth optimising
+    _work.push(entry);
+    while _work.len > 0 {
+        let s = _work.pop();
+        if s.live { continue; }
+        s.live = true;
+        if s.func != null { _callees(s.func, &_work); }
+        else if s.data != null { for &r in s.data.relocs.items() { _work.push(r.sym); } }
+    }
+    for f in funcs.items() { if f.sym.live && !f.seen { _visit(f); } }
+    // what is left of it, in the order of the file
+    var order: Vec<*Sym>;
+    var list: Vec<*Sym>;
+    _work.push(entry);
+    while _work.len > 0 {
+        let s = _work.pop();
+        if s.seen { continue; }
+        s.seen = true;
+        if s.func != null {
+            order.push(s);
+            list.clear();
+            _callees(s.func, &list);
+            for var i = list.len - 1; i >= 0; i-- { _work.push(list.data[i]); }
+        }
+        else if s.data != null { _data.push(s); for &r in s.data.relocs.items() { _work.push(r.sym); } }
+    }
+    for s in order.items() {
+        let f = s.func;
+        s.off = code.len * 4;
+        if f.is_asm { if shown.len > 0 && s.name == shown { show_steps(f.steps); } let n = assemble(f.steps, f.nlabels, s); if want_places { _note_places(s, f.steps, n); } continue; }
+        sink_constants(f);
+        allocate(f);
+        let steps = emit(f);
+        if shown.len > 0 && s.name == shown { show_steps(steps); }
+        let n = assemble(steps, f.blocks.len + 1, s);
+        if want_places { _note_places(s, steps, n); }
+        temp.reset();
+        for b in f.blocks.items() { b.ins.free(); }
+        f.blocks.free(); f.cls.free(); f.slots.free();
+    }
+    // addresses: filled data, then the rest
+    var size = 0;
+    for s in _data.items() { let d = s.data; if d.filled { size = (size + d.align - 1) & -d.align; s.off = size; size += d.size; } }
+    size = (size + 15) & -16;
+    var bss = size;
+    for s in _data.items() { let d = s.data; if !d.filled { bss = (bss + d.align - 1) & -d.align; s.off = bss; bss += d.size; } }
+    bss = ((bss + 15) & -16) - size;
+
+    if want_places { _note_files(); }
+
+    var nrel = 0;
+    for &x in fixes.items() { if !x.call { nrel++; } }
+    for s in _data.items() { nrel += s.data.relocs.len; }
+    let ncode = code.len * 4;
+    let total = 32 + ncode + size + nrel * 4;
+    out.reserve(total);
+    memfill(out.data, 0, total);
+    out.len = total;
+    let head = out.data as *i32;
+    head[0] = 0x314B4357; head[1] = ncode; head[2] = size; head[3] = bss; head[4] = entry.off; head[5] = nrel; head[6] = stack;
+    let words = out.data + 32;
+    let data = words + ncode;
+    var rel = (data + size) as *u32;
+    memcopy(words, code.data, ncode);
+    for &x in fixes.items() {
+        let p = (words + x.at) as *i32;
+        let s = x.sym;
+        if x.call { if s.func == null { format(said(), "link: call to data ", s.name); fail_plain(); } *p = Op.Call | ((s.off - x.at) >> 2) << 8; continue; }
+        *p = s.off + x.add;
+        *rel = x.at as u32 | (s.func != null ? 0 : 0x80000000); rel += 1;
+    }
+    for s in _data.items() {
+        let d = s.data;
+        if !d.filled { continue; }
+        memcopy(data + s.off, d.bytes, d.size);
+        for &r in d.relocs.items() {
+            let v = r.sym.off + r.add;
+            memcopy(data + s.off + r.at, &v, 4);
+            *rel = (s.off + r.at) as u32 | 0x40000000 | (r.sym.func != null ? 0 : 0x80000000); rel += 1;
+        }
+    }
+    return Made { code: ncode, data: size, bss: bss };
+}
+
+// ---- tlw asm ---------------------------------------------------------------------------------
+var shown: str;                                      // symbol of the function to print
+var shown_any: bool;
+fn show_steps(steps: []Step) {
+    shown_any = true;
+    var o: StrBuf;
+    for &x in steps {
+        if x.op == 0 { _label_name(&o, x.imm); o.add(":\n"); continue; }
+        let e = &OPS[x.op];
+        o.add("    "); o.add(e.name);
+        for i in e.name.len..8 { o.add_byte(' '); }
+        var some = false;
+        let regs: [4]i32 = [x.a, x.b, x.c, x.d];
+        for i in 0..e.kinds.len { if some { o.add(", "); } some = true; if (e.floats >> i & 1) != 0 { format(&o, "f", regs[i]); } else { o.add(REGS[regs[i]]); } }
+        match e.fmt {
+            Fmt.Li => { if x.sym != null { o.add(", "); _show_sym(&o, x.sym); if x.imm != 0 { format(&o, "+", x.imm); } } else { format(&o, ", ", x.imm); } }
+            Fmt.Abi, Fmt.Ai, Fmt.Mem => { format(&o, ", ", x.imm); }
+            Fmt.N => { o.add_int(x.imm); }
+            Fmt.Bra => { format(&o, ", "); _label_name(&o, x.to); }
+            Fmt.Off => { if x.sym != null { _show_sym(&o, x.sym); } else { _label_name(&o, x.to); } }
+            Fmt.Switch => { o.add(","); for k in x.table { o.add(" "); _label_name(&o, k); } }
+        }
+        if x.line > 0 { format(&o, "    ; ", x.line); }
+        o.add("\n");
+    }
+    print(o.str());
+    o.free();
+}
+fn _show_sym(o: *StrBuf, s: *Sym) {                  // a name, or the text or number in it
+    o.add("&");
+    if s.name.len > 0 { o.add(s.name); return; }
+    let b = s.data.bytes;
+    if s.data.align == 8 && b.len == 8 { let p = b.ptr as *u32; format(o, f64_make(p[0], p[1])); return; }
+    if s.data.align != 1 { o.add("(table)"); return; }
+    o.add_byte(34);
+    for c in b[..min(b.len, 40)] { if c == 10 { o.add("\\n"); } else { o.add_byte(c < 32 ? '.' : c as i32); } }
+    o.add(b.len > 40 ? "..." : "\"");
+}
+fn _label_name(o: *StrBuf, k: i32) { if k == emitted.f.blocks.len { o.add("$over"); } else { format(o, "B", k); } }

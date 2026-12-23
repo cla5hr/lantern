@@ -1,0 +1,216 @@
+// Assembler: turns lists of steps into machine words. Also reads the text of `asm fn`.
+import "tlw/opt.tlw";
+import "tlw/program.tlw";
+
+struct Fix { at: i32, sym: *Sym, add: i32, call: bool }      // a word that depends on the address of sym
+var code: Vec<i32>;                                  // the finished program, one word each
+var fixes: Vec<Fix>;
+var _labels: Vec<i32>;                               // by number: offset in the function, -1 unknown
+
+fn _inverse(cc: i32) -> i32 { return ((cc - Op.Beq) ^ 1) + Op.Beq; }
+fn _too_far(x: *Step, s: *Sym) { format(said(), s.name, ": immediate out of range in ", OPS[x.op].name, " ", x.imm); fail_plain(); }
+fn _label(k: i32, x: *Step, s: *Sym) -> i32 { let p = _labels.data[k]; if p < 0 { format(said(), "unknown label ", k); fail_at(files.data[x.file - 1], x.line, 0); } return p; }
+fn assemble(steps: []Step, nlabels: i32, s: *Sym) -> i32 {   // appends to `code`; returns the size in bytes
+    _labels.clear();
+    _labels.reserve(nlabels);
+    _labels.len = nlabels;
+    var size = 0;
+    loop {
+        var again = false;
+        size = 0;
+        if nlabels > 0 { memfill32(_labels.items(), -1, nlabels); }
+        for &x in steps {
+            if x.op == 0 { _labels.data[x.imm] = size; continue; }
+            x.at = size;
+            size += x.op == Op.Li || x.long ? 8 : x.op == Op.Switch ? 4 + 4 * x.table.len : 4;
+        }
+        if size < 32768 { break; }                   // no branch can be too long
+        for &x in steps { if x.op >= Op.Beq && x.op <= Op.Bgeu && !x.long && !fits14((_label(x.to, x, s) - x.at) >> 2) { x.long = true; again = true; } }
+        if !again { break; }
+    }
+    let base = code.len * 4;
+    code.reserve(code.len + (size >> 2) + 4);
+    var p = code.data + code.len;
+    code.len += size >> 2;
+    for &x in steps {
+        if x.op == 0 { continue; }
+        var w = x.op | x.a << 8;
+        match OPS[x.op].fmt {
+            Fmt.Abc, Fmt.Ab, Fmt.Abcd => { w |= x.b << 13 | x.c << 18 | x.d << 23; }
+            Fmt.Abi, Fmt.Mem => { if !fits14(x.imm) { _too_far(x, s); } w |= x.b << 13 | x.imm << 18; }
+            Fmt.Ai => { if !fits19(x.imm) { _too_far(x, s); } w |= x.imm << 13; }
+            Fmt.Li => {
+                *p = w; p += 1;
+                w = x.imm;
+                if x.sym != null { fixes.push(Fix { at: base + x.at + 4, sym: x.sym, add: x.imm }); w = 0; }
+            }
+            Fmt.Bra => {
+                let to = _label(x.to, x, s) - x.at;
+                if x.long { *p = _inverse(x.op) | x.a << 8 | x.b << 13 | 2 << 18; p += 1; w = Op.J | ((to - 4) >> 2) << 8; }
+                else { w |= x.b << 13 | (to >> 2) << 18; }
+            }
+            Fmt.Off => {
+                if x.sym != null { fixes.push(Fix { at: base + x.at, sym: x.sym, call: true }); w = x.op; }
+                else { w = x.op | ((_label(x.to, x, s) - x.at) >> 2) << 8; }
+            }
+            Fmt.Switch => {
+                *p = w | x.table.len << 13; p += 1;
+                for k in x.table { *p = _label(k, x, s) - x.at; p += 1; }
+                continue;
+            }
+            Fmt.N => { w = x.op | x.imm << 8; }
+        }
+        *p = w; p += 1;
+    }
+    while (code.len & 3) != 0 { code.push(0); }
+    return size;
+}
+
+// ---- the text of an asm fn -------------------------------------------------------------------
+// One instruction or `label:` per line; `;` and `//` start comments.
+struct AsmText { d: *Decl, line: i32, op: str, args: [260]str, nargs: i32, kinds: str }
+var _text: AsmText;
+var _label_names: Vec<str>;
+impl AsmText {
+    fn fail(self) { fail_at(self.d.file, self.line, 0); }
+    fn number(self, x: str) -> i32 {
+        var i = 0;
+        let neg = x.len > 0 && x[0] == '-';
+        if neg { i = 1; }
+        var v = 0.0;
+        if i + 2 < x.len && x[i] == '0' && (x[i + 1] | 32) == 'x' {
+            i += 2;
+            while i < x.len && hex_digit(x[i]) >= 0 { v = v * 16 + hex_digit(x[i]); i++; }
+            if i == x.len { return to_int32(neg ? -v : v); }
+        }
+        else if i < x.len && is_digit(x[i]) {
+            while i < x.len && is_digit(x[i]) { v = v * 10 + (x[i] - '0'); i++; }
+            if i == x.len { return to_int32(neg ? -v : v); }
+        }
+        if x.len == 3 && x[0] == '\'' && x[2] == '\'' { return x[1]; }
+        if x.len > 0 {
+            let c = find(name_of(x), self.d.file);
+            if c != null && c.k == D.Const && const_decl(c) { return to_int32(c.val.v); }
+        }
+        format(said(), "bad number ", x); self.fail();
+        return 0;
+    }
+    fn reg(self, i: i32) -> i32 { return self.reg_of(self.args[i], self.kinds[i]); }
+    fn reg_of(self, x: str, kind: i32) -> i32 {
+        var n = 0;
+        var k = 1;
+        while k < x.len && is_digit(x[k]) && n < 1000 { n = n * 10 + (x[k] - '0'); k++; }
+        let plain = x.len > 1 && k == x.len;         // a letter and digits
+        if (kind | 32) == 'f' { if plain && x[0] == 'f' && n < 16 { return n; } }
+        else {
+            if plain && x[0] == 'r' && n < 32 && (x[1] != '0' || x.len == 2) { return n; }
+            for i, r in REGS { if r == x { return i; } }
+        }
+        format(said(), "bad register ", x); self.fail();
+        return 0;
+    }
+    fn need(self, n: i32) { if self.nargs != n { format(said(), self.op, " needs ", n, " operands"); self.fail(); } }
+    fn label(self, s: str) -> i32 {
+        for i, x in _label_names.items() { if x == s { return i; } }
+        _label_names.push(s);
+        return _label_names.len - 1;
+    }
+    fn symbol(self, s: str) -> *Sym {
+        let d = s.len > 0 ? find(name_of(s), self.d.file) : null;
+        if d == null { format(said(), "unknown name '", s, "' in asm"); fail_decl(self.d); }
+        return d.k == D.Fn ? instance(d, null).sym : global_sym(d);
+    }
+    fn step(self, x: *Step) {
+        var op = self.op;
+        if op == "mv" { op = "addi"; if self.nargs < 2 { self.args[1] = ""; } self.args[2] = "0"; self.nargs = 3; }
+        if op == "nop" { op = "addi"; self.args[0] = "zero"; self.args[1] = "zero"; self.args[2] = "0"; self.nargs = 3; }
+        x.op = op_named(op);
+        if x.op == 0 { format(said(), "unknown instruction ", op); self.fail(); }
+        self.op = op;
+        let info = &OPS[x.op];
+        self.kinds = info.kinds;
+        let a = self.args[..];
+        match info.fmt {
+            Fmt.Abcd => { self.need(4); x.d = self.reg(3); x.c = self.reg(2); x.b = self.reg(1); x.a = self.reg(0); }
+            Fmt.Abc => { self.need(3); x.c = self.reg(2); x.b = self.reg(1); x.a = self.reg(0); }
+            Fmt.Ab => { self.need(2); x.b = self.reg(1); x.a = self.reg(0); }
+            Fmt.A => { self.need(1); x.a = self.reg(0); }
+            Fmt.Abi => { self.need(3); x.a = self.reg(0); x.b = self.reg(1); x.imm = self.number(a[2]); }
+            Fmt.Ai => { self.need(2); x.a = self.reg(0); x.imm = self.number(a[1]); }
+            Fmt.Li => { self.need(2); x.a = self.reg(0); if str_starts(a[1], "&") { x.sym = self.symbol(a[1][1..]); } else { x.imm = self.number(a[1]); } }
+            Fmt.Mem => {
+                self.need(2);
+                x.a = self.reg(0);
+                let s = a[1];
+                let k = str_rfind_char(s, '(');
+                if k < 0 || s.len < k + 3 || s[s.len - 1] != ')' { said().add("expected offset(reg)"); self.fail(); }
+                if k > 0 { x.imm = self.number(str_trim(s[..k])); }
+                x.b = self.reg_of(s[k + 1..s.len - 1], 'i');
+            }
+            Fmt.Bra => { self.need(3); x.a = self.reg(0); x.b = self.reg(1); x.to = self.label(a[2]); }
+            Fmt.Off => { self.need(1); if str_starts(a[0], "&") { x.sym = self.symbol(a[0][1..]); } else { x.to = self.label(a[0]); } }
+            Fmt.Switch => { x.a = self.reg_of(self.nargs > 0 ? a[0] : "", 'i'); x.table = many::<i32>(&keep, max(self.nargs - 1, 0)); for i in 1..self.nargs { x.table[i - 1] = self.label(a[i]); } }
+            Fmt.N => { self.need(1); x.imm = self.number(a[0]); }
+            else => { self.need(0); }
+        }
+    }
+}
+fn _is_label_char(c: i32) -> bool { return is_alnum(c) || c == '_' || c == '.' || c == '$'; }
+fn asm_parse(d: *Decl, nlabels: *i32) -> []Step {
+    let t = &_text;
+    var out: Vec<Step>;
+    _label_names.clear();
+    t.d = d;
+    t.line = 1;                                      // the body begins on the line of its {
+    let src = d.file.src;
+    for ch in src[..d.code.ptr as i32 - src.ptr as i32] { if ch == 10 { t.line++; } }
+    var at = 0;
+    while at <= d.code.len {
+        var end = str_find_char(d.code, 10, at);
+        if end < 0 { end = d.code.len; }
+        var s = d.code[at..end];
+        at = end + 1;
+        for i in 0..s.len { if s[i] == ';' || (s[i] == '/' && i + 1 < s.len && s[i + 1] == '/') { s = s[..i]; break; } }
+        s = str_trim(s);
+        loop {
+            var k = 0;
+            while k < s.len && _is_label_char(s[k]) { k++; }
+            if k == 0 || k == s.len || s[k] != ':' || is_digit(s[0]) { break; }
+            out.push(Step { imm: t.label(s[..k]) });
+            s = str_trim(s[k + 1..]);
+        }
+        if s.len > 0 {
+            var k = 0;
+            while k < s.len && !is_space(s[k]) { k++; }
+            t.op = s[..k];
+            t.nargs = 0;
+            var rest = str_trim(s[k..]);
+            while rest.len > 0 || t.nargs > 0 {
+                let c = str_find_char(rest, ',', 0);
+                if t.nargs == t.args.len { said().add("too many operands"); t.fail(); }
+                t.args[t.nargs] = str_trim(c < 0 ? rest : rest[..c]);
+                t.nargs++;
+                if c < 0 { break; }
+                rest = str_trim(rest[c + 1..]);
+            }
+            var x = Step { file: d.file.no, line: t.line };
+            t.step(&x);
+            out.push(x);
+        }
+        t.line++;
+    }
+    for &x in out.items() {                          // are all labels there?
+        let far = x.op == Op.Switch ? x.table.len : x.op >= Op.Beq && x.op <= Op.J && x.sym == null ? 1 : 0;
+        for i in 0..far {
+            let k = x.op == Op.Switch ? x.table[i] : x.to;
+            var known = false;
+            for &y in out.items() { if y.op == 0 && y.imm == k { known = true; } }
+            if !known { format(said(), "unknown label ", _label_names.data[k]); fail_at(d.file, x.line, 0); }
+        }
+    }
+    *nlabels = _label_names.len;
+    let r = many::<Step>(&keep, out.len);
+    memcopy(r, out.data, out.len * sizeof(Step));
+    out.free();
+    return r;
+}

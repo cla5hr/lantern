@@ -1,0 +1,410 @@
+// Lowering of statements and whole functions.
+import "tlw/lower.tlw";
+import "tlw/asm.tlw";
+
+struct Case { lo: f64, hi: f64, to: *Block, n: *Node }
+struct StrCase { s: str, to: *Block }
+
+// Marks the names whose address is taken somewhere in n: those variables live in memory.
+fn _addressed(n: *Node, serial: i32) {
+    if n == null { return; }
+    match n.k {
+        N.Int, N.Float, N.Bool, N.Str, N.Embed, N.Null, N.Name, N.Sizeof => return,
+        N.As => { _addressed(n.a, serial); return; }
+        N.New, N.Var => { _addressed(n.b, serial); return; }
+        N.NewArr, N.Field => { _addressed(n.a, serial); return; }
+        N.Addr => { var e = n.a; while e.k == N.Field || e.k == N.Index { e = e.a; } if e.k == N.Name { e.name.taken = serial; } }
+    }
+    if n.k != N.Struct { _addressed(n.a, serial); _addressed(n.b, serial); _addressed(n.c, serial); }
+    for x in n.list { _addressed(x, serial); }
+}
+
+impl Lower {
+    fn body(self, b: *Node) { self.push(); for s in b.list { self.stmt(s); } self.pop(); }
+    fn stmt(self, s: *Node) {
+        let label = self.label;                      // of the loop that s is, if any
+        self.label = null;
+        self.line = s.line;
+        match s.k {
+            N.Label => { self.label = s.name; self.stmt(s.a); }
+            N.Block => self.body(s),
+            N.Expr => { self.expr(s.a, null); }
+            N.Var => self.declaration(s),
+            N.Assign => self.assign(s),
+            N.If => {
+                let a = self.block();
+                let b = s.c != null ? self.block() : null;
+                let z = self.block();
+                self.cond(s.a, a, b != null ? b : z);
+                self.start(a); self.body(s.b); self.jmp(z);
+                if b != null { self.start(b); if s.c.k == N.If { self.push(); self.stmt(s.c); self.pop(); } else { self.body(s.c); } self.jmp(z); }
+                self.start(z);
+            }
+            N.While => {
+                let a = self.block(); let b = self.block(); let z = self.block();
+                self.jmp(a); self.start(a);
+                if s.a != null { self.cond(s.a, b, z); } else { self.jmp(b); }
+                self.loop_(label, s.b, a, z, b);
+                self.jmp(a); self.start(z);
+            }
+            N.For => {
+                self.push();
+                if s.a != null { self.stmt(s.a); }
+                let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
+                self.jmp(a); self.start(a);
+                if s.b != null { self.cond(s.b, b, z); } else { self.jmp(b); }
+                self.loop_(label, s.list[0], c, z, b);
+                self.jmp(c); self.start(c);
+                if s.c != null { self.stmt(s.c); }
+                self.jmp(a); self.start(z); self.pop();
+            }
+            N.RangeFor => self.range_for(s, label),
+            N.Each => self.each(s, label),
+            N.Match => self.match_(s),
+            N.Return => self.ret(s),
+            N.Break, N.Continue => {
+                let what = s.k == N.Break ? "break" : "continue";
+                if self.in_defer && self.loops.len == 0 { format(said(), what, " inside defer"); self.fail(s); }
+                var i = self.loops.len - 1;
+                while i >= 0 && s.name != null && self.loops.data[i].label != s.name { i--; }
+                if i < 0 { if s.name != null { format(said(), "no loop is labelled '", s.name.s, "'"); } else { format(said(), what, " outside a loop"); } self.fail(s); }
+                let l = self.loops.get(i);
+                if self.cur.live { self.unwind(l.scope); }
+                self.jmp(s.k == N.Break ? l.brk : l.cont);
+            }
+            N.Defer => {
+                if self.in_defer { said().add("defer inside defer"); self.fail(s); }
+                let d = made::<Deferred>(&temp);
+                d.s = s.a; d.next = self.scope.defers;
+                self.scope.defers = d;
+            }
+            else => { said().add("unexpected statement"); self.fail(s); }
+        }
+    }
+    fn declaration(self, s: *Node) {
+        var l = self.scope.names;
+        while l != null { if l.name == s.name { format(said(), "'", s.name.s, "' is already declared in this block"); self.fail(s); } l = l.next; }
+        var t = s.a != null ? self.type_(s.a) : null;
+        let e = s.b;
+        let mut = s.op != 0;
+        if e == null {
+            let p = self.declare(s.name, t, mut, s);
+            if is_agg(t) { self.zero(p, t); } else { self.store(p, t.k == Ty.Slice ? self.pair(t, 0, 0) : self.con(t, 0)); }
+            return;
+        }
+        if t == null {
+            if e.k == N.ArrayLit { t = array_type(self.peek_type(e.list.len > 0 ? e.list[0] : s), e.list.len); }
+            else if e.k == N.Repeat {
+                var n: Con;
+                if !self.constant(e.b, &n) { said().add("repeat count must be constant"); self.fail(e); }
+                t = array_type(self.peek_type(e.a), n.v as i32);
+            }
+            else if e.k == N.Struct { t = self.type_(e.a); }
+        }
+        if t != null && is_agg(t) {                  // build in place; the name is not visible inside its own initialiser
+            let m = self.temp_(t);
+            m.mut = mut; m.name = s.name;
+            self.into(m, e, false);
+            self.add_name(s.name, m);
+            return;
+        }
+        var v = self.expr(e, t);
+        if t == null {
+            t = v.t;
+            if t == NULLT { format(said(), "give '", s.name.s, "' a type"); self.fail(s); }
+            if t == F32 { t = F64; }
+            if t.k == Ty.Int && t.size < 4 && v.k == V.Con && v.ut { t = I32; }
+        }
+        v = self.coerce(v, t, e);
+        self.store(self.declare(s.name, t, mut, s), v);
+    }
+    fn assign(self, s: *Node) {
+        var l = self.lval(s.a);
+        if l == null { said().add("cannot assign to this"); self.fail(s.a); }
+        if s.a.k == N.Name && l.k == V.Mem && !l.mut { format(said(), "'", s.a.name.s, "' cannot be assigned"); self.fail(s.a); }
+        if l.k == V.Var && !l.mut { format(said(), "'", l.name.s, "' cannot be assigned (declare it with var)"); self.fail(s.a); }
+        let t = l.t;
+        if s.op == O.None {
+            let v = self.coerce(self.expr(s.b, t), t, s.b);
+            self.line = s.line;
+            self.store(l, v);
+            return;
+        }
+        if is_agg(t) || t.k == Ty.Slice { format(said(), "'", OP_TEXT[s.op], "=' does not work on ", t.name); self.fail(s); }
+        if l.k == V.Mem && l.idx && l.sh as i32 != op_shift(load_op(t)) { l = self.mem(t, self.addr(l)); }
+        let a = self.load(l);
+        var b = self.expr(s.b, t);
+        self.line = s.line;
+        // `x op= y` keeps the type of x, so mixed signs are fine: y is converted first
+        if t.k == Ty.Int && t.size == 4 && is_int(b.t) && s.op != O.Shl && s.op != O.Shr { let ut = b.ut; b = self.to_int(b, t); b.ut = ut; }
+        self.store(l, self.coerce(self.arith(s.op, a, b, s), t, s));
+    }
+    fn loop_(self, label: *Name, b: *Node, cont: *Block, brk: *Block, to: *Block) {
+        self.loops.push(Loop { label: label, cont: cont, brk: brk, scope: self.scope });
+        self.start(to);
+        self.body(b);
+        self.loops.len--;
+    }
+    fn range_for(self, s: *Node, label: *Name) {
+        let v = self.expr(s.a, I32);
+        let r = self.expr(s.b, I32);
+        if !is_int(v.t) || !is_int(r.t) { said().add("a range needs integers"); self.fail(s); }
+        var t = promote(v.ut ? r.t : v.t);
+        if self.unsigned_pair(v, r, "..", s) && (v.t == U32 || r.t == U32) { t = U32; }
+        self.push();
+        let end = r.k == V.Con ? self.li_num(r.v) : self.op2(Op.Mov, self.reg(r));
+        let i = self.new_reg(false);
+        let ge = t == U32 ? Op.Bgeu : Op.Bge;
+        self.emit(Op.Mov, i, self.reg(v), 0);
+        let x = self.var_(t, i, 0);
+        x.name = s.name;
+        self.add_name(s.name, x);
+        if s.name.taken == self.serial { said().add("cannot take the address of a loop variable"); self.fail(s); }
+        let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
+        self.jmp(a); self.start(a);
+        if s.op != 0 { self.br(ge, end, i, b, z); } else { self.br(ge, i, end, z, b); }
+        self.loop_(label, s.c, c, z, b);
+        self.jmp(c); self.start(c);
+        if s.op != 0 { let d = self.block(); self.br(Op.Beq, i, end, z, d); self.start(d); }
+        self.emit(Op.Addi, i, i, 0).imm = 1;
+        self.jmp(a); self.start(z); self.pop();
+    }
+    fn each(self, s: *Node, label: *Name) {
+        var v = self.place_or_value(s.a);
+        let t = v.t;
+        var p = 0;
+        var n = 0;
+        if t.k == Ty.Array { p = self.addr(v); n = self.li(t.n); }
+        else {
+            v = self.load(v);
+            if t.k != Ty.Slice { format(said(), "cannot loop over ", t.name, t.k == Ty.Struct ? " (did you mean .items()?)" : ""); self.fail(s.a); }
+            p = self.op2(Op.Mov, v.r);
+            n = self.op2(Op.Mov, v.n);
+        }
+        let el = t.to;
+        let es = size_of(el);
+        let i = self.new_reg(false);
+        let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
+        self.emit(Op.Mov, i, 0, 0);
+        self.push();
+        self.jmp(a); self.start(a); self.br(Op.Bge, i, n, z, b); self.start(b);
+        if s.name2 != null { let x = self.var_(I32, i, 0); x.name = s.name2; self.add_name(s.name2, x); }
+        self.new_reg(false);
+        var at: *Val;
+        if (es == 1 || es == 2 || es == 4 || es == 8) && !is_agg(el) { at = self.mem(el, p); at.idx = true; at.x = i; at.sh = ctz(es); }
+        else { at = self.mem(el, self.op3(Op.Add, p, self.scale(i, es))); }
+        if s.op != 0 { let l = self.declare(s.name, ptr_type(el), false, s); self.store(l, self.in_reg(ptr_type(el), self.addr(at))); }
+        else { let l = self.declare(s.name, el, false, s); self.store(l, self.load(at)); }
+        self.loops.push(Loop { label: label, cont: c, brk: z, scope: self.scope });
+        self.body(s.c);
+        self.loops.len--;
+        self.jmp(c); self.start(c);
+        self.emit(Op.Addi, i, i, 0).imm = 1;
+        self.jmp(a); self.start(z); self.pop();
+    }
+    fn match_(self, s: *Node) {
+        var v = self.expr(s.a, null);
+        let z = self.block();
+        let def = s.b != null ? self.block() : z;
+        if v.t.k == Ty.Bool { v = self.cast(v, I32, s); }
+        let bodies = many::<*Block>(&temp, s.list.len);
+        for &b in bodies { *b = self.block(); }
+        if v.t == STR { self.match_text(s, v, bodies, def); }
+        else {
+            if !is_int(v.t) { format(said(), "match works on integers, enums and strings, not ", v.t.name); self.fail(s.a); }
+            let uns = v.t == U32;
+            var cases: Vec<Case>;
+            defer cases.free();
+            let r = self.op2(Op.Mov, self.reg(v));
+            for i, arm in s.list {
+                for p in arm.list {
+                    var a: Con; var b: Con;
+                    var ok = self.constant(p.a, &a) && a.t.k != Ty.Float;
+                    b = a;
+                    if ok && p.b != null { ok = self.constant(p.b, &b) && b.t.k != Ty.Float; }
+                    if !ok { said().add("match patterns must be constant integers"); self.fail(p.a); }
+                    let lo = wrap_int(a.v, uns ? U32 : I32);
+                    var hi = wrap_int(b.v, uns ? U32 : I32);
+                    if p.b != null && p.op == 0 { hi -= 1; }
+                    if hi < lo { said().add("empty range"); self.fail(p.a); }
+                    cases.push(Case { lo: lo, hi: hi, to: bodies[i], n: p.a });
+                }
+            }
+            for i, &c in cases.items() {
+                if c.lo != c.hi { continue; }
+                for &o in cases.items()[..i] { if o.lo == c.lo && o.hi == c.lo { format(said(), "this value was already matched on line ", o.n.line); self.fail(c.n); } }
+            }
+            self.select(r, cases.items(), def);
+        }
+        for i, arm in s.list { self.start(bodies[i]); self.push(); self.stmt(arm.a); self.pop(); self.jmp(z); }
+        if s.b != null { self.start(def); self.push(); self.stmt(s.b); self.pop(); self.jmp(z); }
+        self.start(z);
+    }
+    fn match_text(self, s: *Node, v: *Val, bodies: []*Block, def: *Block) {
+        // group by length first, then compare contents
+        var all: Vec<StrCase>;
+        var groups: Vec<Case>;                       // lo: the length
+        defer all.free();
+        defer groups.free();
+        for i, arm in s.list {
+            for p in arm.list {
+                var t: *Node = p.a.k == N.Str ? p.a : null;
+                if p.a.k == N.Name { let d = find(p.a.name, p.a.file); if d != null && d.k == D.Const && d.e.k == N.Str { t = d.e; } }
+                if t == null || p.b != null { said().add("expected a string constant"); self.fail(p.a); }
+                let text = t.text();
+                var known = false;
+                for &g in groups.items() { if g.lo as i32 == text.len { known = true; } }
+                if !known { groups.push(Case { lo: text.len, hi: text.len }); }
+                all.push(StrCase { s: text, to: bodies[i] });
+            }
+        }
+        for &g in groups.items() { g.to = self.block(); }
+        self.select(v.n, groups.items(), def);
+        for &g in groups.items() {
+            let len = g.lo as i32;
+            self.start(g.to);
+            for i, &c in all.items() {
+                if c.s.len != len { continue; }
+                var more = false;
+                for &o in all.items()[i + 1..] { if o.s.len == len { more = true; } }
+                let next = more ? self.block() : def;
+                if len == 0 { self.jmp(c.to); }
+                else {
+                    let q = self.li_sym(string_sym(c.s), 0);
+                    let r = self.call3(self.core("rt_same", s), self.in_reg(ptr_type(U8), v.r), self.in_reg(ptr_type(U8), q), self.con(I32, len)).r;
+                    self.br(Op.Bne, r, 0, c.to, next);
+                }
+                if more { self.start(next); }
+            }
+        }
+    }
+    fn select(self, r: i32, cases: []Case, def: *Block) {   // goes to the first case that holds the integer r
+        var lo = 1e300;
+        var hi = -1e300;
+        for &c in cases { lo = min(lo, c.lo); hi = max(hi, c.hi); }
+        if cases.len >= 4 && hi - lo < min(2048, cases.len * 8 + 32) {
+            if !self.cur.live { self.cur = &dead_block; return; }
+            let table = many::<*Block>(&keep, (hi - lo) as i32 + 1);
+            for &t in table { *t = def; }
+            for var i = cases.len - 1; i >= 0; i-- { for k in (cases[i].lo - lo) as i32..=(cases[i].hi - lo) as i32 { table[k] = cases[i].to; } }
+            let x = lo == 0.0 ? r : self.op3(Op.Add, r, self.li(to_int32(-lo)));
+            for t in table { t.live = true; }
+            def.live = true;
+            let t = self._end();
+            t.op = End.Switch; t.a = x; t.table = table; t.no = def;
+            self.cur = &dead_block;
+            return;
+        }
+        for &c in cases {
+            let next = self.block();
+            if c.lo == c.hi { self.br(Op.Beq, r, self.li(to_int32(c.lo)), c.to, next); }
+            else if c.hi - c.lo == 4294967295.0 { self.jmp(c.to); }
+            else { let d = c.lo == 0.0 ? r : self.op3(Op.Add, r, self.li(to_int32(-c.lo))); self.br(Op.Bltu, d, self.li_num(c.hi - c.lo + 1), c.to, next); }
+            self.start(next);
+        }
+        self.jmp(def);
+    }
+    fn any_defers(self) -> bool { var s = self.scope; while s != null { if s.defers != null { return true; } s = s.up; } return false; }
+    fn ret(self, s: *Node) {
+        let t = self.inst.ret;
+        var n = 0;
+        var a = 0;
+        var b = 0;
+        var f = -1;
+        if self.in_defer { said().add("return inside defer"); self.fail(s); }
+        if s.a != null {
+            if t == VOID { said().add("this function returns nothing"); self.fail(s.a); }
+            if is_agg(t) {
+                if self.any_defers() || (s.a.k != N.Call && s.a.k != N.Struct) { self.copy(self.ret_loc, self.coerce(self.expr(s.a, t), t, s.a), t); }
+                else { let m = self.temp_(t); self.into(m, s.a, false); self.copy(self.ret_loc, m, t); }
+            }
+            else {
+                let v = self.coerce(self.expr(s.a, t), t, s.a);
+                let d = self.any_defers();
+                if t.k == Ty.Slice { n = 2; a = d ? self.op2(Op.Mov, v.r) : v.r; b = d ? self.op2(Op.Mov, v.n) : v.n; }
+                else if t.k == Ty.Float { f = self.reg(v); if d { f = self.op2(Op.Fmov, f); } }
+                else { n = 1; a = self.reg(v); if d { a = self.op2(Op.Mov, a); } }
+            }
+        }
+        else if t != VOID { format(said(), "return needs a ", t.name); self.fail(s); }
+        if self.cur.live { self.unwind(null); }
+        self.leave(n, a, b, f);
+    }
+    fn leave(self, n: i32, a: i32, b: i32, f: i32) {
+        if self.cur.live { let t = self._end(); t.op = End.Ret; t.n = n; t.a = a; t.b = b; t.f = f; }
+        self.cur = &dead_block;
+    }
+
+    // Incoming arguments: the first eight integers and floats in registers, the others on the stack.
+    fn run(self) {
+        let d = self.d;
+        let i = self.inst;
+        self.serial = self.serial + 1;
+        _addressed(d.body, self.serial);
+        self.cur = self.block();
+        self.cur.live = true;
+        self.push();
+        var ni = 0;
+        var nf = 0;
+        var off = 0;
+        if is_agg(i.ret) { size_of(i.ret); self.ret_loc = self.mem(i.ret, self.int_param(&ni, &off)); }
+        let vals = many::<*Val>(&temp, d.params.len);
+        for k, &p in d.params {
+            let t = i.params[k];
+            var l = self.scope.names;
+            while l != null { if l.name == p.name { self._fail_param(p, "duplicate parameter '", p.name.s, "'"); } l = l.next; }
+            if t == VOID { self._fail_param(p, "a parameter cannot be void", "", ""); }
+            size_of(t);
+            if is_agg(t) { let m = self.mem(t, self.int_param(&ni, &off)); m.name = p.name; self.add_name(p.name, m); continue; }
+            if t.k == Ty.Slice { let q = self.int_param(&ni, &off); vals[k] = self.pair(t, q, self.int_param(&ni, &off)); }
+            else if t.k == Ty.Float {
+                let r = self.new_reg(true);
+                if nf < 8 { let x = self.emit(Op.Param, r, 0, 0); x.d = 1; x.imm = nf; nf++; }
+                else { off = (off + 7) & -8; let x = self.emit(Op.Fld, r, 0, 0); x.base = Base.In; x.imm = off; off += 8; }
+                vals[k] = self.in_reg(t, r);
+            }
+            else { vals[k] = self.in_reg(t, self.int_param(&ni, &off)); }
+        }
+        for k, &p in d.params {
+            if vals[k] == null { continue; }
+            self.store(self.declare_param(p, i.params[k]), vals[k]);
+        }
+        self.line = d.line;
+        self.body(d.body);
+        self.line = d.end_line;
+        if self.cur.live {
+            if i.ret != VOID { format(said(), "'", d.name.s, "' can end without returning a ", i.ret.name); fail_at(self.file, d.end_line, 0); }
+            self.leave(0, 0, 0, -1);
+        }
+        // lay blocks out in the order their code was generated
+        let bs = &self.f.blocks;
+        var n = 0;
+        for b in bs.items() { if b.live { bs.data[n] = b; n++; } else { give_back(b); } }
+        bs.len = n;
+        sort(bs.items(), _earlier);
+    }
+    fn _fail_param(self, p: *Param, a: str, b: str, c: str) { format(said(), a, b, c); fail_at(self.file, p.line, p.col); }
+    fn declare_param(self, p: *Param, t: *Type) -> *Val { return self.declare(p.name, t, true, null); }
+    fn int_param(self, ni: *i32, off: *i32) -> i32 {
+        let r = self.new_reg(false);
+        if *ni < 8 { self.emit(Op.Param, r, 0, 0).imm = *ni; *ni += 1; }
+        else { let x = self.emit(Op.Lw, r, 0, 0); x.base = Base.In; x.imm = *off; *off += 4; }
+        return r;
+    }
+}
+fn _earlier(a: **Block, b: **Block) -> bool { return (*a).order < (*b).order; }
+
+var _lower: Lower;
+fn lower(i: *Inst) -> *Func {
+    let d = i.decl;
+    let f = made::<Func>(&keep);
+    f.sym = i.sym; f.file = d.file; f.line = d.line;
+    if d.is_asm { f.is_asm = true; f.steps = asm_parse(d, &f.nlabels); return f; }
+    let s = &_lower;
+    s.inst = i; s.d = d; s.file = d.file; s.f = f; s.line = d.line;
+    s.scope = null; s.label = null; s.ret_loc = null; s.started = 0; s.in_defer = false; s.loops.len = 0; s.code.len = 0;
+    f.cls.push(0);
+    s.run();
+    temp.reset();
+    return f;
+}

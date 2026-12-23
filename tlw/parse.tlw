@@ -1,0 +1,593 @@
+// Tokens to a syntax tree.
+import "tlw/lex.tlw";
+
+// What a node's fields hold:
+enum N {
+    // types
+    PtrT,       // a: to
+    SliceT,     // a: of
+    ArrayT,     // a: of, b: length
+    FnT,        // list: parameters, a: result or null
+    NamedT,     // name, list: arguments
+    // expressions
+    Int, Float, Bool,      // v
+    Str, Embed,            // text()
+    Null,
+    Name,       // name, list: type arguments
+    Cond,       // a ? b : c
+    Logic, Bin, // op, a, b
+    Un,         // op, a
+    As,         // a, b: type
+    Addr, Deref,           // a
+    Call,       // a: function, list: arguments
+    Field,      // a, name, list: type arguments
+    Range,      // a[b..c]
+    Index,      // a[b]
+    Struct,     // a: type, list: of Init
+    Init,       // name, a
+    ArrayLit,   // list
+    Repeat,     // [a; b]
+    Sizeof,     // a: type
+    New,        // a: type, b: Struct or null
+    NewArr,     // new [a]b
+    // statements
+    Block,      // list
+    Var,        // name, a: type, b: value, op: may be assigned
+    Return,     // a
+    Break, Continue,       // name: label or null
+    Defer,      // a: statement
+    Assign,     // op (0 for =), a, b
+    Expr,       // a
+    If,         // a, b, c
+    While,      // a: condition or null, b: body
+    For,        // a: start, b: condition, c: step, list: body
+    RangeFor,   // name, a..b, c: body, op: with the end
+    Each,       // name, name2: index, op: by reference, a: list, c: body
+    Match,      // a, list: of Arm, b: else
+    Arm,        // list: of Pat, a: body
+    Pat,        // a or a..b, op: with the end
+    Label       // name, a: a loop
+}
+struct Node { k: u8, op: u8, col: u16, line: i32, file: *File, name: *Name, name2: *Name, a: *Node, b: *Node, c: *Node, list: []*Node, v: f64, peeked: *void, peeked_by: *void }
+impl Node {
+    fn text(self) -> str { return slice_of(self.list.ptr as *u8, self.list.len); }
+    fn set_text(self, s: str) { self.list = slice_of(s.ptr as **Node, s.len); }
+}
+// Operators, in the order of Tok.EqEq... so that messages can name them.
+enum O { None, Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge, AndAnd, OrOr, Not, Tilde }
+const OP_TEXT: []str = ["", "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", "~"];
+
+struct Param { name: *Name, kind: *Node, line: i32, col: i32 }
+// Something with a name at the top level of a file, or a function inside `impl`.
+enum D { Fn, Struct, Enum, Alias, Const, Global }
+struct Decl {
+    k: i32, name: *Name, file: *File, line: i32, col: i32,
+    kind: *Node,                                     // type: of a const or global, or what an alias stands for
+    e: *Node,                                        // value of a const or global
+    tparams: []*Name, params: []Param, ret: *Node, body: *Node, end_line: i32,       // params: also fields and enum values
+    is_asm: bool, code: str, has_self: bool, impl_: *Entry, itparams: []*Name,
+    // found out later:
+    busy: bool, known: i32, val: Con,                // known: 1 val holds the constant, 2 it is not a simple one
+    gtype: *Type, sym: *Sym, etype: *Type, insts: *Inst, versions: i32       // versions: how many insts
+}
+struct Import { path: str, line: i32, col: i32 }
+struct Item { imp: Import, decl: *Decl }          // decl null: an import
+
+var _binop: [100]u8;                                 // token -> operator
+var _prec: [100]u8;                                  // token -> how tightly it binds
+var _assign: [100]u8;                                // token -> operator + 1 of an assignment
+fn _bin(t: i32, op: i32, prec: i32) { _binop[t] = op; _prec[t] = prec; }
+fn parse_init() {
+    _bin(Tok.OrOr, O.OrOr, 1); _bin(Tok.AndAnd, O.AndAnd, 2);
+    _bin(Tok.EqEq, O.Eq, 3); _bin(Tok.NotEq, O.Ne, 3); _bin(Tok.Less, O.Lt, 3); _bin(Tok.LessEq, O.Le, 3); _bin(Tok.More, O.Gt, 3); _bin(Tok.MoreEq, O.Ge, 3);
+    _bin(Tok.Or, O.Or, 4); _bin(Tok.Xor, O.Xor, 5); _bin(Tok.And, O.And, 6); _bin(Tok.Shl, O.Shl, 7); _bin(Tok.Shr, O.Shr, 7);
+    _bin(Tok.Plus, O.Add, 8); _bin(Tok.Minus, O.Sub, 8); _bin(Tok.Star, O.Mul, 9); _bin(Tok.Slash, O.Div, 9); _bin(Tok.Percent, O.Rem, 9);
+    _assign[Tok.Eq] = O.None + 1; _assign[Tok.AddEq] = O.Add + 1; _assign[Tok.SubEq] = O.Sub + 1; _assign[Tok.MulEq] = O.Mul + 1; _assign[Tok.DivEq] = O.Div + 1; _assign[Tok.RemEq] = O.Rem + 1;
+    _assign[Tok.AndEq] = O.And + 1; _assign[Tok.OrEq] = O.Or + 1; _assign[Tok.XorEq] = O.Xor + 1; _assign[Tok.ShlEq] = O.Shl + 1; _assign[Tok.ShrEq] = O.Shr + 1;
+}
+
+struct Parser { f: *File, toks: Vec<Token>, p: i32, tok: *Token, no_struct: bool, stack: Vec<*Node> }
+impl Parser {
+    fn adv(self) -> *Token { let t = self.tok; self.p++; if self.p < self.toks.len { self.tok = t + 1; } return t; }
+    fn peek(self, k: i32) -> i32 { return self.toks.data[min(self.p + k, self.toks.len - 1)].kind; }
+    fn fail(self, t: *Token) { fail_at(self.f, t.line, t.col); }
+    fn show(self) {
+        let t = self.tok;
+        let sb = &said_buf;
+        match t.kind {
+            Tok.Eof => sb.add("end of file"),
+            Tok.Id => format(sb, "'", t.name.s, "'"),
+            Tok.Int => format(sb, "'", t.v, "'"),
+            Tok.Str => sb.add("string"),
+            else => format(sb, "'", TOKEN_TEXT[t.kind], "'"),
+        }
+    }
+    fn is(self, t: i32) -> bool { return self.tok.kind == t; }
+    fn eat(self, t: i32) -> bool { if self.tok.kind == t { self.adv(); return true; } return false; }
+    fn need(self, t: i32) -> *Token {
+        if self.tok.kind != t { format(said(), "expected '", TOKEN_TEXT[t], "' but found "); self.show(); self.fail(self.tok); }
+        return self.adv();
+    }
+    fn expected(self, what: str) { format(said(), "expected ", what, " but found "); self.show(); self.fail(self.tok); }
+    fn name(self) -> *Name { if self.tok.kind != Tok.Id { self.expected("a name"); } return self.adv().name; }
+    fn file_name(self) -> str { if self.tok.kind != Tok.Str { self.expected("a file name"); } return self.adv().s; }
+    fn node(self, k: i32, t: *Token) -> *Node {
+        let n = made::<Node>(&tree);
+        n.k = k; n.line = t.line; n.col = min(t.col, 65535); n.file = self.f;
+        return n;
+    }
+    fn node1(self, k: i32, t: *Token, a: *Node) -> *Node { let n = self.node(k, t); n.a = a; return n; }
+    fn node2(self, k: i32, t: *Token, a: *Node, b: *Node) -> *Node { let n = self.node(k, t); n.a = a; n.b = b; return n; }
+    // Lists are collected on a stack: `let from = p.stack.len; ... push ...; p.taken(from)`.
+    fn taken(self, from: i32) -> []*Node {
+        let n = self.stack.len - from;
+        let r = many::<*Node>(&tree, n);
+        memcopy(r, self.stack.data + from, n * 4);
+        self.stack.len = from;
+        return r;
+    }
+
+    // ---- types ----
+    fn type_args(self) -> []*Node {                  // after <
+        let from = self.stack.len;
+        loop { let t = self.type_(); self.stack.push(t); if !self.eat(Tok.Comma) { break; } }
+        if self.is(Tok.Shr) { self.tok.kind = Tok.More; self.tok.col++; }
+        else if self.is(Tok.MoreEq) || self.is(Tok.ShrEq) { said().add("put a space after '>'"); self.fail(self.tok); }
+        else { self.need(Tok.More); }
+        return self.taken(from);
+    }
+    fn type_(self) -> *Node {
+        let t = self.tok;
+        if self.eat(Tok.Star) { return self.node1(N.PtrT, t, self.type_()); }
+        if self.eat(Tok.LBrack) {
+            if self.eat(Tok.RBrack) { return self.node1(N.SliceT, t, self.type_()); }
+            let n = self.expr();
+            self.need(Tok.RBrack);
+            return self.node2(N.ArrayT, t, self.type_(), n);
+        }
+        if self.eat(Tok.Fn) {
+            self.need(Tok.LParen);
+            let from = self.stack.len;
+            while !self.is(Tok.RParen) {
+                if self.is(Tok.Id) && self.peek(1) == Tok.Colon { self.adv(); self.adv(); }
+                let p = self.type_();
+                self.stack.push(p);
+                if !self.eat(Tok.Comma) { break; }
+            }
+            self.need(Tok.RParen);
+            let n = self.node(N.FnT, t);
+            n.list = self.taken(from);
+            if self.eat(Tok.Arrow) { n.a = self.type_(); }
+            return n;
+        }
+        if self.is(Tok.Id) {
+            let n = self.node(N.NamedT, t);
+            n.name = self.adv().name;
+            if self.is(Tok.Less) && !n.name.plain { self.adv(); n.list = self.type_args(); }
+            return n;
+        }
+        self.expected("a type");
+        return null;
+    }
+
+    // ---- expressions ----
+    // `Name {` starts a struct value except in the head of a statement: no_struct.
+    fn expr(self) -> *Node {
+        let c = self.binary(1);
+        if !self.is(Tok.Quest) { return c; }
+        let t = self.adv();
+        let a = self.expr();
+        self.need(Tok.Colon);
+        let n = self.node2(N.Cond, t, c, a);
+        n.c = self.expr();
+        return n;
+    }
+    fn expr_in(self, structs: bool) -> *Node { let old = self.no_struct; self.no_struct = !structs; let r = self.expr(); self.no_struct = old; return r; }
+    fn head(self) -> *Node { return self.expr_in(false); }
+    fn binary(self, least: i32) -> *Node {
+        var l = self.cast();
+        loop {
+            let k = self.tok.kind;
+            let pr = _prec[k] as i32;
+            if pr == 0 || pr < least { return l; }
+            let t = self.adv();
+            let r = self.binary(pr + 1);
+            if pr == 3 && _prec[self.tok.kind] == 3 { said().add("comparisons cannot be chained; use &&"); self.fail(self.tok); }
+            l = self.node2(pr < 3 ? N.Logic : N.Bin, t, l, r);
+            l.op = _binop[k];
+        }
+    }
+    fn cast(self) -> *Node {
+        var e = self.unary();
+        while self.is(Tok.As) { let t = self.adv(); e = self.node2(N.As, t, e, self.type_()); }
+        return e;
+    }
+    fn unary(self) -> *Node {
+        let t = self.tok;
+        match t.kind {
+            Tok.Minus => {
+                self.adv();
+                if (self.is(Tok.Int) || self.is(Tok.Float)) && self.peek(1) != Tok.Dot { let v = self.adv(); let n = self.node(v.kind == Tok.Int ? N.Int : N.Float, t); n.v = -v.v; return n; }
+                return self.un(t, O.Sub);
+            }
+            Tok.Not => { self.adv(); return self.un(t, O.Not); }
+            Tok.Tilde => { self.adv(); return self.un(t, O.Tilde); }
+            Tok.And => { self.adv(); return self.node1(N.Addr, t, self.unary()); }
+            Tok.AndAnd => { said().add("write '& &' for a double address"); self.fail(self.tok); }
+            Tok.Star => { self.adv(); return self.node1(N.Deref, t, self.unary()); }
+        }
+        return self.postfix(self.primary());
+    }
+    fn un(self, t: *Token, op: i32) -> *Node { let n = self.node1(N.Un, t, self.unary()); n.op = op; return n; }
+    fn args(self) -> []*Node {                       // after (
+        let old = self.no_struct;
+        self.no_struct = false;
+        let from = self.stack.len;
+        while !self.is(Tok.RParen) { let e = self.expr(); self.stack.push(e); if !self.eat(Tok.Comma) { break; } }
+        self.need(Tok.RParen);
+        self.no_struct = old;
+        return self.taken(from);
+    }
+    fn postfix(self, first: *Node) -> *Node {
+        var e = first;
+        loop {
+            let t = self.tok;
+            if self.eat(Tok.LParen) { e = self.node1(N.Call, t, e); e.list = self.args(); }
+            else if self.eat(Tok.Dot) {
+                if self.is(Tok.Int) { said().add("expected a field name"); self.fail(self.tok); }
+                e = self.node1(N.Field, t, e);
+                e.name = self.name();
+            }
+            else if self.is(Tok.Scope) && (e.k == N.Name || e.k == N.Field) {
+                self.adv(); self.need(Tok.Less);
+                e.list = self.type_args();
+                if self.is(Tok.LBrace) && !self.no_struct && e.k == N.Name { let n = self.node(N.NamedT, t); n.name = e.name; n.list = e.list; e = self.struct_lit(n, t); }
+            }
+            else if self.eat(Tok.LBrack) {
+                let old = self.no_struct;
+                self.no_struct = false;
+                var lo: *Node = null;
+                if !self.is(Tok.DotDot) { lo = self.expr(); }
+                if self.is(Tok.DotDot) || self.is(Tok.DotDotEq) {
+                    if self.is(Tok.DotDotEq) { said().add("slices use an exclusive upper bound"); self.fail(self.tok); }
+                    self.adv();
+                    let hi = self.is(Tok.RBrack) ? null : self.expr();
+                    self.need(Tok.RBrack);
+                    e = self.node2(N.Range, t, e, lo);
+                    e.c = hi;
+                }
+                else { self.need(Tok.RBrack); e = self.node2(N.Index, t, e, lo); }
+                self.no_struct = old;
+            }
+            else { return e; }
+        }
+    }
+    fn struct_lit(self, ty: *Node, t: *Token) -> *Node {
+        self.need(Tok.LBrace);
+        let old = self.no_struct;
+        self.no_struct = false;
+        let from = self.stack.len;
+        while !self.is(Tok.RBrace) {
+            let ft = self.tok;
+            let f = self.node(N.Init, ft);
+            f.name = self.name();
+            if self.eat(Tok.Colon) { f.a = self.expr(); } else { f.a = self.node(N.Name, ft); f.a.name = f.name; }
+            self.stack.push(f);
+            if !self.eat(Tok.Comma) { break; }
+        }
+        self.need(Tok.RBrace);
+        self.no_struct = old;
+        let n = self.node1(N.Struct, t, ty);
+        n.list = self.taken(from);
+        return n;
+    }
+    fn primary(self) -> *Node {
+        let t = self.tok;
+        match t.kind {
+            Tok.Int, Tok.Float => { self.adv(); let n = self.node(t.kind == Tok.Int ? N.Int : N.Float, t); n.v = t.v; return n; }
+            Tok.Str => { self.adv(); let n = self.node(N.Str, t); n.set_text(t.s); return n; }
+            Tok.True, Tok.False => { self.adv(); let n = self.node(N.Bool, t); n.v = t.kind == Tok.True ? 1 : 0; return n; }
+            Tok.Null => { self.adv(); return self.node(N.Null, t); }
+            Tok.LParen => { self.adv(); let e = self.expr_in(true); self.need(Tok.RParen); return e; }
+            Tok.LBrack => {
+                self.adv();
+                let old = self.no_struct;
+                self.no_struct = false;
+                let from = self.stack.len;
+                while !self.is(Tok.RBrack) {
+                    let e = self.expr();
+                    self.stack.push(e);
+                    if self.stack.len == from + 1 && self.eat(Tok.Semi) {
+                        let n = self.expr();
+                        self.need(Tok.RBrack);
+                        self.stack.len = from;
+                        self.no_struct = old;
+                        return self.node2(N.Repeat, t, e, n);
+                    }
+                    if !self.eat(Tok.Comma) { break; }
+                }
+                self.need(Tok.RBrack);
+                self.no_struct = old;
+                let n = self.node(N.ArrayLit, t);
+                n.list = self.taken(from);
+                return n;
+            }
+            Tok.Sizeof => { self.adv(); self.need(Tok.LParen); let ty = self.type_(); self.need(Tok.RParen); return self.node1(N.Sizeof, t, ty); }
+            Tok.Embed => { self.adv(); self.need(Tok.LParen); let s = self.file_name(); self.need(Tok.RParen); let n = self.node(N.Embed, t); n.set_text(s); return n; }
+            Tok.New => {
+                self.adv();
+                if self.is(Tok.LBrack) && self.peek(1) != Tok.RBrack { self.adv(); let n = self.expr_in(true); self.need(Tok.RBrack); return self.node2(N.NewArr, t, n, self.type_()); }
+                let ty = self.type_();
+                return self.node2(N.New, t, ty, self.is(Tok.LBrace) && !self.no_struct ? self.struct_lit(ty, t) : null);
+            }
+            Tok.Id => {
+                self.adv();
+                if self.is(Tok.LBrace) && !self.no_struct && _big_name(t.name.s) { let ty = self.node(N.NamedT, t); ty.name = t.name; return self.struct_lit(ty, t); }
+                let n = self.node(N.Name, t);
+                n.name = t.name;
+                return n;
+            }
+        }
+        self.expected("an expression");
+        return null;
+    }
+
+    // ---- statements ----
+    fn block(self) -> *Node {
+        let t = self.need(Tok.LBrace);
+        let old = self.no_struct;
+        self.no_struct = false;
+        let from = self.stack.len;
+        while !self.is(Tok.RBrace) {
+            if self.is(Tok.Eof) { format(said(), "missing '}' (block opened on line ", t.line, ")"); self.fail(self.tok); }
+            let s = self.stmt();
+            self.stack.push(s);
+        }
+        self.no_struct = old;
+        self.adv();
+        let n = self.node(N.Block, t);
+        n.list = self.taken(from);
+        return n;
+    }
+    fn simple(self) -> *Node {                       // expression, assignment or declaration, without the ;
+        let t = self.tok;
+        match t.kind {
+            Tok.Var, Tok.Let => {
+                self.adv();
+                let nt = self.tok;
+                let n = self.node(N.Var, nt);
+                n.name = self.name();
+                if self.eat(Tok.Colon) { n.a = self.type_(); }
+                if self.eat(Tok.Eq) { n.b = self.expr(); }
+                if n.a == null && n.b == null { format(said(), "'", n.name.s, "' needs a type or a value"); self.fail(nt); }
+                if t.kind == Tok.Let && n.b == null { format(said(), "'let ", n.name.s, "' needs a value"); self.fail(nt); }
+                n.op = t.kind == Tok.Var ? 1 : 0;
+                return n;
+            }
+            Tok.Return => { self.adv(); return self.node1(N.Return, t, self.is(Tok.Semi) || self.is(Tok.Comma) || self.is(Tok.RBrace) ? null : self.expr()); }
+            Tok.Break, Tok.Continue => { self.adv(); let n = self.node(t.kind == Tok.Break ? N.Break : N.Continue, t); if self.is(Tok.Id) { n.name = self.adv().name; } return n; }
+            Tok.Defer => { self.adv(); return self.node1(N.Defer, t, self.is(Tok.LBrace) ? self.block() : self.simple()); }
+        }
+        let e = self.expr();
+        let o = self.tok;
+        if _assign[o.kind] != 0 { self.adv(); let n = self.node2(N.Assign, o, e, self.expr()); n.op = _assign[o.kind] as i32 - 1; return n; }
+        if self.eat(Tok.Inc) || self.eat(Tok.Dec) { let one = self.node(N.Int, o); one.v = 1; let n = self.node2(N.Assign, o, e, one); n.op = o.kind == Tok.Inc ? O.Add : O.Sub; return n; }
+        return self.node1(N.Expr, t, e);
+    }
+    fn stmt(self) -> *Node {
+        let t = self.tok;
+        match t.kind {
+            Tok.Semi => { self.adv(); return self.node(N.Block, t); }
+            Tok.Id => {
+                let k = self.peek(2);
+                if self.peek(1) == Tok.Colon && (k == Tok.While || k == Tok.For || k == Tok.Loop) { let n = self.node(N.Label, t); n.name = self.adv().name; self.adv(); n.a = self.stmt(); return n; }
+            }
+            Tok.LBrace => return self.block(),
+            Tok.If => return self.if_(),
+            Tok.While => { self.adv(); let c = self.head(); return self.node2(N.While, t, c, self.block()); }
+            Tok.Loop => { self.adv(); return self.node2(N.While, t, null, self.block()); }
+            Tok.For => return self.for_(),
+            Tok.Match => return self.match_(),
+        }
+        let s = self.simple();
+        if s.k == N.Defer && s.a.k == N.Block { self.eat(Tok.Semi); } else { self.need(Tok.Semi); }
+        return s;
+    }
+    fn if_(self) -> *Node {
+        let t = self.need(Tok.If);
+        let c = self.head();
+        let n = self.node2(N.If, t, c, self.block());
+        if self.eat(Tok.Else) { n.c = self.is(Tok.If) ? self.if_() : self.block(); }
+        return n;
+    }
+    fn for_(self) -> *Node {
+        let t = self.need(Tok.For);
+        if self.is(Tok.Var) || self.is(Tok.Semi) {
+            let n = self.node(N.For, t);
+            if !self.is(Tok.Semi) { n.a = self.simple(); }
+            self.need(Tok.Semi);
+            if !self.is(Tok.Semi) { n.b = self.head(); }
+            self.need(Tok.Semi);
+            if !self.is(Tok.LBrace) { let old = self.no_struct; self.no_struct = true; n.c = self.simple(); self.no_struct = old; }
+            let from = self.stack.len;
+            let b = self.block();
+            self.stack.push(b);
+            n.list = self.taken(from);
+            return n;
+        }
+        var index: *Name = null;
+        var by_ref = self.eat(Tok.And);
+        var nm = self.name();
+        if self.eat(Tok.Comma) {
+            if by_ref { said().add("the index comes first and has no &"); self.fail(self.tok); }
+            index = nm;
+            by_ref = self.eat(Tok.And);
+            nm = self.name();
+        }
+        self.need(Tok.In);
+        let a = self.head();
+        if self.is(Tok.DotDot) || self.is(Tok.DotDotEq) {
+            if index != null || by_ref { said().add("a range loop has one plain variable"); self.fail(self.tok); }
+            let inc = self.adv().kind == Tok.DotDotEq;
+            let n = self.node2(N.RangeFor, t, a, self.head());
+            n.name = nm; n.op = inc as i32;
+            n.c = self.block();
+            return n;
+        }
+        let n = self.node1(N.Each, t, a);
+        n.name = nm; n.name2 = index; n.op = by_ref as i32;
+        n.c = self.block();
+        return n;
+    }
+    fn match_(self) -> *Node {
+        let t = self.need(Tok.Match);
+        let m = self.node1(N.Match, t, self.head());
+        self.need(Tok.LBrace);
+        let old = self.no_struct;
+        self.no_struct = false;
+        let arms = self.stack.len;
+        while !self.is(Tok.RBrace) {
+            let arm = self.node(N.Arm, self.tok);
+            let other = self.eat(Tok.Else);
+            if other { if m.b != null { said().add("second else arm"); self.fail(self.tok); } }
+            else {
+                let from = self.stack.len;
+                loop {
+                    let p = self.node(N.Pat, self.tok);
+                    p.a = self.binary(4);
+                    if self.is(Tok.DotDot) || self.is(Tok.DotDotEq) { p.op = (self.adv().kind == Tok.DotDotEq) as i32; p.b = self.binary(4); }
+                    self.stack.push(p);
+                    if !self.eat(Tok.Comma) || self.is(Tok.FatArrow) { break; }
+                }
+                arm.list = self.taken(from);
+            }
+            self.need(Tok.FatArrow);
+            match self.tok.kind {
+                Tok.LBrace => { arm.a = self.block(); self.eat(Tok.Comma); }
+                Tok.If, Tok.While, Tok.For, Tok.Loop, Tok.Match => { arm.a = self.stmt(); self.eat(Tok.Comma); }
+                else => { arm.a = self.simple(); if !self.eat(Tok.Comma) && !self.eat(Tok.Semi) && !self.is(Tok.RBrace) { said().add("expected ',' after this match arm"); self.fail(self.tok); } }
+            }
+            if other { m.b = arm.a; } else { self.stack.push(arm); }
+        }
+        m.list = self.taken(arms);
+        self.no_struct = old;
+        self.need(Tok.RBrace);
+        return m;
+    }
+
+    // ---- declarations ----
+    fn decl(self, k: i32, t: *Token) -> *Decl {
+        let d = made::<Decl>(&keep);
+        d.k = k; d.file = self.f; d.line = t.line; d.col = t.col;
+        d.name = self.name();
+        return d;
+    }
+    fn tparams(self) -> []*Name {
+        if !self.eat(Tok.Less) { return null; }
+        var v: Vec<*Name>;
+        defer v.free();
+        loop { let n = self.name(); v.push(n); if !self.eat(Tok.Comma) { break; } }
+        self.need(Tok.More);
+        let r = many::<*Name>(&keep, v.len);
+        memcopy(r, v.data, v.len * 4);
+        return r;
+    }
+    fn fn_(self, is_asm: bool, impl_: *Node) -> *Decl {
+        self.need(Tok.Fn);
+        let d = self.decl(D.Fn, self.tok);
+        d.tparams = self.tparams();
+        self.need(Tok.LParen);
+        var ps: Vec<Param>;
+        defer ps.free();
+        while !self.is(Tok.RParen) {
+            let t = self.tok;
+            var p = Param { line: t.line, col: t.col };
+            p.name = self.name();
+            if impl_ != null && ps.len == 0 && p.name.s == "self" {
+                d.has_self = true;
+                if self.eat(Tok.Colon) { self.type_(); }
+                p.kind = self.node1(N.PtrT, t, impl_);
+            }
+            else { self.need(Tok.Colon); p.kind = self.type_(); }
+            ps.push(p);
+            if !self.eat(Tok.Comma) { break; }
+        }
+        d.params = _params(&ps);
+        self.need(Tok.RParen);
+        if self.eat(Tok.Arrow) { d.ret = self.type_(); }
+        d.is_asm = is_asm;
+        if is_asm { self.need(Tok.LBrace); d.code = self.need(Tok.Raw).s; self.need(Tok.RBrace); } else { d.body = self.block(); }
+        d.end_line = self.toks.data[self.p - 1].line;
+        return d;
+    }
+    fn item(self, out: *Vec<Item>) {
+        let t = self.tok;
+        match t.kind {
+            Tok.Import => { self.adv(); let s = self.file_name(); self.need(Tok.Semi); out.push(Item { imp: Import { path: s, line: t.line, col: t.col } }); return; }
+            Tok.Const, Tok.Var => {
+                self.adv();
+                let nt = self.tok;
+                let d = self.decl(t.kind == Tok.Const ? D.Const : D.Global, nt);
+                if self.eat(Tok.Colon) { d.kind = self.type_(); }
+                if self.eat(Tok.Eq) { d.e = self.expr(); }
+                self.need(Tok.Semi);
+                if t.kind == Tok.Const && d.e == null { format(said(), "constant '", d.name.s, "' needs a value"); self.fail(nt); }
+                if d.kind == null && d.e == null { format(said(), "'", d.name.s, "' needs a type or a value"); self.fail(nt); }
+                out.push(Item { decl: d });
+                return;
+            }
+            Tok.Type => { self.adv(); let d = self.decl(D.Alias, self.tok); self.need(Tok.Eq); d.kind = self.type_(); self.need(Tok.Semi); out.push(Item { decl: d }); return; }
+            Tok.Fn => { let d = self.fn_(false, null); out.push(Item { decl: d }); return; }
+            Tok.Asm => { self.adv(); let d = self.fn_(true, null); out.push(Item { decl: d }); return; }
+            Tok.Struct, Tok.Enum => {
+                self.adv();
+                let d = self.decl(t.kind == Tok.Struct ? D.Struct : D.Enum, self.tok);
+                if t.kind == Tok.Struct { d.tparams = self.tparams(); }
+                self.need(Tok.LBrace);
+                var ps: Vec<Param>;
+                defer ps.free();
+                while !self.is(Tok.RBrace) {
+                    var p = Param { line: self.tok.line, col: self.tok.col };
+                    p.name = self.name();
+                    if t.kind == Tok.Struct { self.need(Tok.Colon); p.kind = self.type_(); } else if self.eat(Tok.Eq) { p.kind = self.expr(); }
+                    ps.push(p);
+                    if !self.eat(Tok.Comma) && !(t.kind == Tok.Struct && self.eat(Tok.Semi)) { break; }
+                }
+                d.params = _params(&ps);
+                self.need(Tok.RBrace); self.eat(Tok.Semi);
+                out.push(Item { decl: d });
+                return;
+            }
+            Tok.Impl => {
+                self.adv();
+                let nt = self.tok;
+                let ty = self.type_();
+                self.need(Tok.LBrace);
+                if ty.k != N.NamedT { said().add("impl needs a struct or enum name"); self.fail(nt); }
+                let tps = many::<*Name>(&keep, ty.list.len);
+                for i, a in ty.list { if a.k != N.NamedT || a.list.len > 0 { said().add("impl type arguments must be plain names"); self.fail(nt); } tps[i] = a.name; }
+                while !self.is(Tok.RBrace) {
+                    let is_asm = self.eat(Tok.Asm);
+                    if !self.is(Tok.Fn) { self.expected("'fn'"); }
+                    let d = self.fn_(is_asm, ty);
+                    d.impl_ = entry_of(ty.name, self.f); d.itparams = tps;
+                    out.push(Item { decl: d });
+                }
+                self.need(Tok.RBrace);
+                return;
+            }
+        }
+        self.expected("a declaration (fn, struct, enum, impl, const, var, type, import)");
+    }
+}
+fn _params(v: *Vec<Param>) -> []Param { let r = many::<Param>(&keep, v.len); memcopy(r, v.data, v.len * sizeof(Param)); return r; }
+fn _big_name(s: str) -> bool { let i = s[0] == '_' && s.len > 1 ? 1 : 0; return s[i] >= 'A' && s[i] <= 'Z'; }
+
+var _parser: Parser;                                 // its lists are used again for the next file
+fn parse(f: *File, out: *Vec<Item>) {
+    let p = &_parser;
+    p.f = f; p.p = 0; p.no_struct = false;
+    lex(f, &p.toks);
+    p.tok = p.toks.data;
+    while !p.is(Tok.Eof) { p.item(out); }
+}

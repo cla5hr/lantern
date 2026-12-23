@@ -1,0 +1,84 @@
+// The code between the syntax tree and the machine: instructions on any number of registers,
+// grouped into blocks that each end in one jump. Register 0 is always zero.
+import "tlw/ops.tlw";
+import "tlw/types.tlw";
+
+// Something with an address in the finished program. Two generic instances whose names read the
+// same are one symbol, and the last one wins, as in the other compiler.
+struct Sym { name: str, func: *Func, data: *Data, off: i32, live: bool, seen: bool }
+struct Reloc { at: i32, sym: *Sym, add: i32 }
+struct Data { bytes: []u8, filled: bool, size: i32, align: i32, relocs: Vec<Reloc> }
+
+// What the address of a load, a store or Addr is made of.
+enum Base { Reg, Slot, Sym, In, Out }                // register b, slot b, sym, arguments that came on the stack, arguments that go there
+struct Ins { op: u8, base: u8, file: u16, line: i32, a: i32, b: i32, c: i32, d: i32, imm: i32, sym: *Sym }
+impl Ins {
+    fn float(self) -> f64 { return f64_make(self.c as u32, self.d as u32); }      // of Fconst
+    fn set_float(self, v: f64) { self.c = f64_lo(v) as i32; self.d = f64_hi(v) as i32; }
+    fn call(self) -> *CallInfo { return self.d as *CallInfo; }
+}
+// regs: first ni integer arguments, then nf floats; only that many are there.
+// r0, r1, rf: registers for the result, -1 for none. target: register with the address, sys: system call number, or -1.
+struct CallInfo { ni: u8, nf: u8, r0: i32, r1: i32, rf: i32, target: i32, sys: i32, regs: [16]i32 }
+
+enum End { Jmp, Br, Switch, Ret, Trap }
+// Jmp: yes. Br: if a cc b then yes else no. Switch: table[a], otherwise no. Ret: n values in a, b; f a float or -1.
+struct Term { op: u8, cc: u8, n: u8, line: i32, a: i32, b: i32, f: i32, yes: *Block, no: *Block, table: []*Block }
+struct Block {
+    ins: Vec<Ins>, term: Term, live: bool, order: i32,
+    seen: i32, preds: i32, index: i32, depth: i32,   // notes of the optimiser
+    copy: *Block
+}
+struct Slot { size: i32, align: i32 }
+struct Func {
+    sym: *Sym, file: *File, line: i32,
+    blocks: Vec<*Block>, cls: Vec<u8>,               // cls: is a register a float?
+    slots: Vec<Slot>, out: i32,                      // out: bytes of arguments for others on the stack
+    is_asm: bool, steps: []Step, nlabels: i32, can_inline: bool, seen: bool
+}
+// One line of assembler, from the compiler or an `asm fn`. op 0: here is label imm.
+struct Step { op: u8, a: u8, b: u8, c: u8, d: u8, long: bool, file: u16, line: i32, imm: i32, sym: *Sym, to: i32, table: []i32, at: i32 }
+
+fn block_new() -> *Block { return made::<Block>(&keep); }
+
+// The registers an instruction reads: puts pointers to its fields into `at` (up to 17) and returns how many.
+fn reads(x: *Ins, at: **i32) -> i32 {
+    if x.op == Op.Call {
+        let c = x.call();
+        var n = c.ni + c.nf;
+        for i in 0..n { at[i] = &c.regs[0] + i; }
+        if c.target >= 0 { at[n] = &c.target; n++; }
+        return n;
+    }
+    var u = OPS[x.op].uses as i32;
+    if x.base != Base.Reg { u &= ~2; }
+    var n = 0;
+    var p = &x.a;
+    while u != 0 { if (u & 1) != 0 { at[n] = p; n++; } p += 1; u >>= 1; }
+    return n;
+}
+fn reads_end(t: *Term, at: **i32) -> i32 {
+    match t.op {
+        End.Br => { at[0] = &t.a; at[1] = &t.b; return 2; }
+        End.Switch => { at[0] = &t.a; return 1; }
+        End.Ret => {
+            var n = t.n as i32;
+            at[0] = &t.a; at[1] = &t.b;
+            if t.f > 0 { at[n] = &t.f; n++; }
+            return n;
+        }
+    }
+    return 0;
+}
+fn writes(x: *Ins, out: *i32) -> i32 {               // the registers it writes
+    if x.op == Op.Call {
+        let c = x.call();
+        var n = 0;
+        if c.r0 > 0 { out[n] = c.r0; n++; }
+        if c.r1 > 0 { out[n] = c.r1; n++; }
+        if c.rf > 0 { out[n] = c.rf; n++; }
+        return n;
+    }
+    out[0] = x.a;
+    return OPS[x.op].def != 0 ? 1 : 0;
+}

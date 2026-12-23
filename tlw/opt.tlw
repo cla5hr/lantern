@@ -1,0 +1,376 @@
+// Optimiser and inliner.
+import "tlw/ir.tlw";
+
+// ---- cleanup of the flow ------------------------------------------------------------------
+var _round: i32;                                     // for Block.seen
+var _stack: Vec<*Block>;
+fn _follow(from: *Block) -> *Block {                 // past blocks that only jump on
+    var b = from;
+    var n = 0;
+    while b.ins.len == 0 && b.term.op == End.Jmp && b.term.yes != b && n < 50 { b = b.term.yes; n++; }
+    return b;
+}
+fn _reached(b: *Block) { b.preds++; _stack.push(b); }
+fn clean_flow(f: *Func) {
+    for b in f.blocks.items() {
+        let t = &b.term;
+        match t.op {
+            End.Jmp => { t.yes = _follow(t.yes); }
+            End.Br => { t.yes = _follow(t.yes); t.no = _follow(t.no); if t.yes == t.no { t.op = End.Jmp; } }
+            End.Switch => { for &x in t.table { *x = _follow(*x); } t.no = _follow(t.no); }
+        }
+    }
+    _round++;
+    for b in f.blocks.items() { b.preds = 0; }
+    _stack.push(f.blocks.data[0]);
+    while _stack.len > 0 {
+        let b = _stack.pop();
+        if b.seen == _round { continue; }
+        b.seen = _round;
+        let t = &b.term;
+        match t.op {
+            End.Jmp => { _reached(t.yes); }
+            End.Br => { _reached(t.yes); _reached(t.no); }
+            End.Switch => { for x in t.table { _reached(x); } _reached(t.no); }
+        }
+    }
+    _drop_unseen(f);
+    let first = f.blocks.data[0];
+    var merged = false;
+    for b in f.blocks.items() {
+        if b.seen != _round { continue; }
+        while b.term.op == End.Jmp && b.term.yes.preds == 1 && b.term.yes != b && b.term.yes != first {
+            let t = b.term.yes;
+            t.seen = 0;
+            merged = true;
+            let n = b.ins.len;
+            if n == 0 { b.ins.free(); b.ins = t.ins; }
+            else { b.ins.reserve(n + t.ins.len); memcopy(b.ins.data + n, t.ins.data, t.ins.len * sizeof(Ins)); b.ins.len = n + t.ins.len; t.ins.free(); }
+            t.ins = Vec::<Ins> {};
+            b.term = t.term;
+        }
+    }
+    if merged { _drop_unseen(f); }
+}
+fn _drop_unseen(f: *Func) {
+    var n = 0;
+    for b in f.blocks.items() { if b.seen == _round { f.blocks.data[n] = b; n++; } else { b.ins.free(); } }
+    f.blocks.len = n;
+}
+
+// ---- local simplification --------------------------------------------------------------------
+fn _plain(op: i32) -> i32 {                          // the operation of an instruction with a constant
+    match op {
+        Op.Addi => return Op.Add, Op.Muli => return Op.Mul, Op.Andi => return Op.And, Op.Ori => return Op.Or, Op.Xori => return Op.Xor,
+        Op.Shli => return Op.Shl, Op.Shri => return Op.Shr, Op.Sari => return Op.Sar, Op.Seqi => return Op.Seq, Op.Snei => return Op.Sne,
+        Op.Slti => return Op.Slt, Op.Sltui => return Op.Sltu,
+    }
+    return 0;
+}
+fn _with_const(op: i32) -> i32 {
+    match op {
+        Op.And => return Op.Andi, Op.Or => return Op.Ori, Op.Xor => return Op.Xori, Op.Seq => return Op.Seqi, Op.Sne => return Op.Snei,
+        Op.Slt => return Op.Slti, Op.Sltu => return Op.Sltui,
+    }
+    return 0;
+}
+fn _swaps(op: i32) -> bool { return op == Op.Add || op == Op.Mul || op >= Op.And && op <= Op.Xor || op == Op.Seq || op == Op.Sne; }
+fn _fold(op: i32, a: i32, b: i32, out: *i32) -> bool {
+    var v = 0;
+    match op {
+        Op.Add => { v = a + b; } Op.Sub => { v = a - b; } Op.Mul => { v = a * b; }
+        Op.And => { v = a & b; } Op.Or => { v = a | b; } Op.Xor => { v = a ^ b; }
+        Op.Shl => { v = a << (b & 31); } Op.Shr => { v = (a as u32 >> (b & 31)) as i32; } Op.Sar => { v = a >> (b & 31); }
+        Op.Seq => { v = (a == b) as i32; } Op.Sne => { v = (a != b) as i32; } Op.Slt => { v = (a < b) as i32; } Op.Sltu => { v = ((a as u32) < b as u32) as i32; }
+        Op.Sle => { v = (a <= b) as i32; } Op.Sleu => { v = (a as u32 <= b as u32) as i32; } Op.Min => { v = min(a, b); } Op.Max => { v = max(a, b); }
+        else => return false,
+    }
+    *out = v;
+    return true;
+}
+fn fits14(v: i32) -> bool { return v >= -8192 && v <= 8191; }
+fn fits19(v: i32) -> bool { return v >= -262144 && v <= 262143; }
+
+// What is known about the value of a register.
+enum Is { Unknown, Copy, Const, Add, Sym, Slot }     // of r; v; r + v; &sym + v; &slot r + v
+struct Desc { k: i32, r: i32, v: i32, sym: *Sym, block: i32 }
+struct User { reg: i32, next: i32 }
+var _always: []Desc;                                 // true in the whole function
+var _here: []Desc;                                   // true at this place, if .block is the current one
+var _users: []i32;                                   // for each register, a list of those described through it: index in _pairs
+var _pairs: Vec<User>;
+var _block: i32;
+var _zero = Desc { k: Is.Const };
+
+fn _describe(x: *Ins, d: *Desc) -> bool {
+    match x.op {
+        Op.Mov, Op.Fmov => { *d = Desc { k: Is.Copy, r: x.b }; }
+        Op.Li => { *d = Desc { k: x.base == Base.Sym ? Is.Sym : Is.Const, r: -1, v: x.imm, sym: x.sym }; }
+        Op.Addi => { *d = Desc { k: Is.Add, r: x.b, v: x.imm }; }
+        Op.Addr => { *d = Desc { k: Is.Slot, r: x.b, v: x.imm }; }
+        else => return false,
+    }
+    return true;
+}
+fn _val(r: i32) -> *Desc {                           // null: unknown
+    if r == 0 { return &_zero; }
+    let d = _here.ptr + r;
+    if d.block == _block { return d; }
+    let g = _always.ptr + r;
+    return g.k != Is.Unknown ? g : null;
+}
+fn _root(f: *Func, from: i32) -> i32 {
+    var r = from;
+    for i in 0..20 {
+        if r == 0 { return 0; }
+        let v = _val(r);
+        if v == null { return r; }
+        if v.k == Is.Copy { r = v.r; }
+        else if v.k == Is.Const && v.v == 0 && f.cls.data[r] == 0 { return 0; }
+        else { return r; }
+    }
+    return r;
+}
+fn _const(r: i32, out: *i32) -> bool { let v = _val(r); if v == null || v.k != Is.Const { return false; } *out = v.v; return true; }
+fn _forget(r: i32) {                                 // register r gets a new value
+    _here.ptr[r].block = 0;
+    var i = _users.ptr[r];
+    _users.ptr[r] = 0;
+    while i != 0 {
+        let u = _pairs.data + i;
+        let d = _here.ptr + u.reg;
+        if d.block == _block && d.r == r && d.k != Is.Slot { d.block = 0; }
+        i = u.next;
+    }
+}
+fn _now(x: *Ins, op: i32, b: i32, imm: i32) { x.op = op; x.base = Base.Reg; x.b = b; x.c = 0; x.d = 0; x.imm = imm; x.sym = null; }
+
+fn _simplify(f: *Func) -> bool {
+    let n = f.cls.len;
+    let defs = many::<i32>(&temp, n).ptr;
+    _always = many::<Desc>(&temp, n);
+    _here = many::<Desc>(&temp, n);
+    _users = many::<i32>(&temp, n);
+    var changed = false;
+    var at: [20]*i32;
+    var wr: [4]i32;
+    var d: Desc;
+    for b in f.blocks.items() { for &x in b.ins.items() { for i in 0..writes(x, &wr[0]) { defs[wr[i]] += 1; } } }
+    for b in f.blocks.items() {
+        for &x in b.ins.items() { if OPS[x.op].def != 0 && defs[x.a] == 1 && _describe(x, &d) && (d.k == Is.Slot || d.r <= 0 || defs[d.r] == 1) { _always[x.a] = d; } }
+    }
+    _block = 0;
+    for b in f.blocks.items() {
+        _block++;
+        memfill32(_users, 0, _pairs.len > 1 ? n : 0);
+        _pairs.clear(); _pairs.add();
+        var w = b.ins.data;                          // the code is packed as we go
+        let start = w;
+        for &x in b.ins.items() {
+            for i in 0..reads(x, &at[0]) { let r = *at[i]; let q = _root(f, r); if q != r { changed = true; *at[i] = q; } }
+            var op = x.op as i32;
+            var cb = 0;
+            var cc = 0;
+            let p = _plain(op);
+            if p != 0 && _const(x.b, &cb) { _fold(p, cb, x.imm, &cb); _now(x, Op.Li, 0, cb); op = Op.Li; changed = true; }
+            if op <= Op.Max && op != Op.Shl && op != Op.Shr {
+                var kb = _const(x.b, &cb);
+                var kc = _const(x.c, &cc);
+                var r = 0;
+                if kb && kc && _fold(op, cb, cc, &r) { _now(x, Op.Li, 0, r); }
+                else {
+                    if kb && !kc && _swaps(op) { let t = x.b; x.b = x.c; x.c = t; cc = cb; kc = true; kb = false; }
+                    let b = x.b;
+                    let c = x.c;
+                    if kc {
+                        if op == Op.Add && fits14(cc) { _now(x, Op.Addi, b, cc); }
+                        else if op == Op.Sub && cc >= -8191 && cc <= 8192 { _now(x, Op.Addi, b, -cc); }
+                        else if op == Op.Mul && cc > 0 && (cc & (cc - 1)) == 0 { _now(x, Op.Shli, b, 31 - clz(cc)); }
+                        else if op == Op.Mul && fits14(cc) { _now(x, Op.Muli, b, cc); }
+                        else if op == Op.Sar { _now(x, Op.Sari, b, cc & 31); }
+                        else if _with_const(op) != 0 && fits14(cc) { _now(x, _with_const(op), b, cc); }
+                        else if op == Op.Sle && fits14(cc) && cc < 8191 { _now(x, Op.Slti, b, cc + 1); }
+                        else if op == Op.Sleu && cc >= 0 && cc < 8191 { _now(x, Op.Sltui, b, cc + 1); }
+                    }
+                    else if kb {
+                        if op == Op.Slt && fits14(cb) { _now(x, Op.Sgti, c, cb); }
+                        else if op == Op.Sltu && fits14(cb) { _now(x, Op.Sgtui, c, cb); }
+                        else if op == Op.Sle && cb >= -8191 && cb <= 8192 { _now(x, Op.Sgti, c, cb - 1); }
+                        else if op == Op.Sleu && cb > 0 && cb <= 8192 { _now(x, Op.Sgtui, c, cb - 1); }
+                    }
+                }
+                op = x.op as i32;
+            }
+            if op == Op.Addi {
+                let v = _val(x.b);
+                if v != null && v.k == Is.Add && fits14(v.v + x.imm) { x.b = v.r; x.imm += v.v; changed = true; }
+                else if v != null && v.k == Is.Sym { let s = v.sym; _now(x, Op.Li, 0, v.v + x.imm); x.base = Base.Sym; x.sym = s; changed = true; }
+                else if v != null && v.k == Is.Slot { _now(x, Op.Addr, v.r, v.v + x.imm); x.base = Base.Slot; changed = true; }
+                if x.op == Op.Addi && x.imm == 0 { x.op = Op.Mov; }
+            }
+            if is_indexed(op) && _const(x.c, &cc) && cc < 1048576 && cc > -1048576 {     // constant index
+                op -= INDEXED;
+                x.op = op; x.c = 0; x.imm = cc << op_shift(op);
+                changed = true;
+            }
+            if is_mem(op) && x.base == Base.Reg {
+                var v = _val(x.b);
+                if v != null && v.k == Is.Add && fits14(v.v + x.imm) { x.b = v.r; x.imm += v.v; changed = true; v = _val(x.b); }
+                if v != null && v.k == Is.Sym { x.b = 0; x.base = Base.Sym; x.sym = v.sym; x.imm += v.v; changed = true; }
+                else if v != null && v.k == Is.Slot { x.base = Base.Slot; x.b = v.r; x.imm += v.v; changed = true; }
+            }
+            if op == Op.Chk && _const(x.a, &cb) && _const(x.b, &cc) && (cb as u32) < cc as u32 { changed = true; continue; }
+            for i in 0..writes(x, &wr[0]) { _forget(wr[i]); }
+            if OPS[x.op].def != 0 && _describe(x, &d) && (d.r != x.a || d.k == Is.Slot) {
+                d.block = _block;
+                _here[x.a] = d;
+                if d.r > 0 && d.k != Is.Slot { _pairs.push(User { reg: x.a, next: _users[d.r] }); _users[d.r] = _pairs.len - 1; }
+            }
+            if (x.op == Op.Mov || x.op == Op.Fmov) && x.a == x.b { continue; }
+            if w != x { *w = *x; }
+            w += 1;
+        }
+        b.ins.len = w - start;
+        let t = &b.term;
+        for i in 0..reads_end(t, &at[0]) { let r = *at[i]; let q = _root(f, r); if q != r { changed = true; *at[i] = q; } }
+        var p = 0;
+        var q = 0;
+        if t.op == End.Br && _const(t.a, &p) && _const(t.b, &q) {
+            var y = false;
+            match t.cc {
+                Op.Beq => { y = p == q; } Op.Bne => { y = p != q; } Op.Blt => { y = p < q; } Op.Bge => { y = p >= q; }
+                Op.Bltu => { y = (p as u32) < q as u32; } else => { y = p as u32 >= q as u32; }
+            }
+            if !y { t.yes = t.no; }
+            t.op = End.Jmp;
+            changed = true;
+        }
+    }
+    // drop computations nobody reads
+    let uses = defs;
+    memfill32(uses, 0, n);
+    for b in f.blocks.items() {
+        for &x in b.ins.items() { for i in 0..reads(x, &at[0]) { uses[*at[i]] += 1; } }
+        for i in 0..reads_end(&b.term, &at[0]) { uses[*at[i]] += 1; }
+    }
+    var again = true;
+    while again {
+        again = false;
+        for k in 0..f.blocks.len {
+            let b = f.blocks.data[f.blocks.len - 1 - k];
+            var gone = 0;
+            for var i = b.ins.len - 1; i >= 0; i-- {
+                let x = b.ins.data + i;
+                if x.op == Op.Call || _acts(x.op) || uses[x.a] > 0 { continue; }
+                for j in 0..reads(x, &at[0]) { uses[*at[j]] -= 1; }
+                x.op = 0;
+                gone++;
+            }
+            if gone == 0 { continue; }
+            again = true; changed = true;
+            var w = 0;
+            for &x in b.ins.items() { if x.op != 0 { if b.ins.data + w != x { b.ins.data[w] = *x; } w++; } }
+            b.ins.len = w;
+        }
+    }
+    temp.reset();
+    return changed;
+}
+// Does it do more than compute a register?
+fn _acts(op: i32) -> bool {
+    match op {
+        Op.Div, Op.Divu, Op.Rem, Op.Remu, Op.Sw, Op.Sh, Op.Sb, Op.Fst, Op.Fsw, Op.Swx, Op.Shx, Op.Sbx, Op.Fstx, Op.Fswx, Op.Chk, Op.Mcpy, Op.Mset, Op.Msetw,
+        Op.In, Op.Out, Op.Rds, Op.Wrs, Op.Fencei, Op.Hint, Op.Wfi => return true,
+    }
+    return false;
+}
+fn optimise(f: *Func) {
+    if f.is_asm { return; }
+    clean_flow(f);
+    for i in 0..6 { if !_simplify(f) { break; } clean_flow(f); }
+}
+
+// ---- inlining --------------------------------------------------------------------------------
+fn _size(f: *Func) -> i32 { var n = f.blocks.len; for b in f.blocks.items() { n += b.ins.len; } return n; }
+fn inlinable(f: *Func) -> bool {
+    if f.is_asm || f.blocks.len > 10 || _size(f) > 26 { return false; }
+    var frame = 0;
+    for &s in f.slots.items() { frame += s.size; }
+    if frame > 64 { return false; }
+    for b in f.blocks.items() {
+        if b.term.op == End.Trap { return false; }
+        for &x in b.ins.items() { if x.op == Op.Call || x.op == Op.Getsp || x.base == Base.In { return false; } }
+    }
+    return true;
+}
+fn _inlined(f: *Func, op: i32, a: i32, b: i32, line: i32, out: *Vec<Ins>) { out.push(Ins { op: op, a: a, b: b, line: line }); }
+fn inline_into(f: *Func) -> bool {
+    if f.is_asm { return false; }
+    var did = false;
+    var size = _size(f);
+    var at: [20]*i32;
+    for var bi = 0; bi < f.blocks.len; bi++ {
+        let b = f.blocks.data[bi];
+        for i in 0..b.ins.len {
+            let x = b.ins.data + i;
+            if x.op != Op.Call || x.sym == null { continue; }
+            let g = x.sym.func;
+            if g == null || g == f || !g.can_inline || size > 6000 { continue; }
+            did = true;
+            size += _size(g);
+            let call = x.call();
+            let line = x.line;
+            let base = f.cls.len - 1;
+            let sbase = f.slots.len;
+            let rest = block_new();
+            rest.live = true; rest.term = b.term;
+            let tail = b.ins.len - i - 1;
+            if tail > 0 { rest.ins.reserve(tail); memcopy(rest.ins.data, x + 1, tail * sizeof(Ins)); rest.ins.len = tail; }
+            b.ins.len = i;
+            for k in 1..g.cls.len { f.cls.push(g.cls.data[k]); }
+            for &s in g.slots.items() { f.slots.push(*s); }
+            // make room for the new blocks after b
+            let n = g.blocks.len;
+            f.blocks.reserve(f.blocks.len + n + 1);
+            for var k = f.blocks.len - 1; k > bi; k-- { f.blocks.data[k + n + 1] = f.blocks.data[k]; }
+            f.blocks.len += n + 1;
+            for k, c in g.blocks.items() { c.copy = block_new(); c.copy.live = true; f.blocks.data[bi + 1 + k] = c.copy; }
+            f.blocks.data[bi + n + 1] = rest;
+            for c in g.blocks.items() {
+                let to = c.copy;
+                to.ins.reserve(c.ins.len + 2);
+                for &y in c.ins.items() {
+                    if y.op == Op.Param {
+                        if y.d != 0 { _inlined(f, Op.Fmov, y.a + base, call.regs[call.ni + y.imm], line, &to.ins); }
+                        else { _inlined(f, Op.Mov, y.a > 0 ? y.a + base : y.a, call.regs[y.imm], line, &to.ins); }
+                        continue;
+                    }
+                    to.ins.push(*y);
+                    let z = to.ins.last();
+                    if z.file == 0 { z.file = g.file.no; }
+                    for k in 0..reads(z, &at[0]) { if *at[k] > 0 { *at[k] += base; } }
+                    if OPS[z.op].def != 0 && z.a > 0 { z.a += base; }
+                    if z.base == Base.Slot { z.b += sbase; }
+                }
+                to.term = c.term;
+                let t = &to.term;
+                if t.op == End.Ret {
+                    if call.r0 > 0 { _inlined(f, Op.Mov, call.r0, t.n > 0 && t.a > 0 ? t.a + base : 0, line, &to.ins); }
+                    if call.r1 > 0 { _inlined(f, Op.Mov, call.r1, t.n > 1 && t.b > 0 ? t.b + base : 0, line, &to.ins); }
+                    if call.rf > 0 { _inlined(f, Op.Fmov, call.rf, t.f > 0 ? t.f + base : t.f, line, &to.ins); }
+                    *t = Term { op: End.Jmp, yes: rest, line: line, f: -1 };
+                    continue;
+                }
+                if t.a > 0 { t.a += base; }
+                if t.b > 0 { t.b += base; }
+                if t.yes != null { t.yes = t.yes.copy; }
+                if t.no != null { t.no = t.no.copy; }
+                if t.table.len > 0 { let old = t.table; t.table = many::<*Block>(&keep, old.len); for k, o in old { t.table[k] = o.copy; } }
+            }
+            b.term = Term { op: End.Jmp, yes: g.blocks.data[0].copy, line: line, f: -1 };
+            bi += n;                                 // go on with `rest`
+            break;
+        }
+    }
+    return did;
+}

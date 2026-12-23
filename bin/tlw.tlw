@@ -1,0 +1,238 @@
+// tlw: the compiler for Tallow, in Tallow. The compiler itself is in tlw/.
+import "lib/cli.tlw";
+import "tlw/lower.tlw";
+import "tlw/link.tlw";
+
+const _USAGE = `usage: tlw run FILE.tlw [args...]        compile and start a program
+       tlw build FILE.tlw [-o OUT.lx]    make a program file
+       tlw check FILE.tlw                only look for mistakes
+       tlw asm FILE.tlw FUNCTION         show the instructions of a function
+       tlw new NAME [window|tool|game]   begin a program
+options: --time, --stack BYTES, --noinline, --entry FUNCTION,
+       --plain (messages without colours, in the output),
+       --root DIR (where lib/ is, if not in /sys/share/tallow)
+A way in: /sys/share/tallow/tutorial.txt, and the examples beside it.
+`;
+
+var _cmd: str;
+var _file: str;
+var _rest: []str;                                    // what follows the file name
+var _out: str;
+var _root: str;
+var _stack: i32 = 262144;
+var _entry: str = "rt_start";
+var _time: bool;
+var _plain: bool;
+
+fn _say(a: str, b: str) { var sb: StrBuf; format(&sb, "tlw: ", a, b, "\n"); if fail_out == 1 { print(sb.str()); } else { sys_write(2, sb.str()); } }
+fn _usage() { write_all(1, _USAGE); sys_exit(2); }
+fn _unknown(what: str, name: str) { var sb: StrBuf; format(&sb, "tlw: there is no ", what, " \"", name, "\". Alone, tlw tells what it can do.\n"); write_all(2, sb.str()); sys_exit(2); }
+fn _options(args: []str) {
+    var i = 0;
+    while i < args.len {
+        let a = args[i];
+        i++;
+        if a == "--plain" { _plain = true; }
+        else if a == "--time" { _time = true; }
+        else if a == "--noinline" { no_inline = true; }
+        else if a == "-o" || a == "--root" || a == "--stack" || a == "--entry" {
+            if i == args.len { _usage(); }
+            let v = args[i];
+            i++;
+            var ok = true;
+            if a == "-o" { _out = v; } else if a == "--root" { _root = v; } else if a == "--entry" { _entry = v; } else { _stack = parse_int(v, &ok); }
+            if !ok || _stack < 4096 { _usage(); }
+        }
+        else if a.len > 1 && a[0] == '-' { _unknown("option", a); }
+        else if _cmd.len == 0 {
+            if str_ends(a, ".tlw") { _cmd = "run"; _file = a; _rest = args[i..]; return; }      // tlw x.tlw
+            _cmd = a;
+        }
+        else { _file = a; _rest = args[i..]; if _cmd != "build" && _cmd != "check" { return; } }
+    }
+}
+
+// Where the libraries are: here, if this is the directory of the whole system, else on the system disk.
+fn _find_root() {
+    var sb: StrBuf;
+    if _root.len > 0 { format(&sb, _root, str_ends(_root, "/") ? "" : "/"); root_dir = sb.str(); return; }
+    root_dir = file_exists("lib/std.tlw") && file_exists("os/kernel.tlw") ? "" : "/sys/share/tallow/";
+}
+fn _compile(out: *StrBuf) -> Made {
+    var name = _file;
+    if !file_exists(name) && !str_ends(name, ".tlw") { let more = str_cat(name, ".tlw"); if file_exists(more) { name = more; } }
+    while str_starts(name, "./") { name = name[2..]; }
+    // a program inside the root keeps its path, any other one is seen from its own directory
+    if root_dir.len > 0 && str_starts(name, root_dir) { name = name[root_dir.len..]; }
+    else if root_dir.len > 0 || name[0] == '/' || str_starts(name, "../") { side_dir = dir_part(name); if side_dir.len == 0 { side_dir = "./"; } name = name[dir_part(name).len..]; }
+    let t0 = time_ms();
+    let start = program(name, _entry);
+    tree.free();
+    let t1 = time_ms();
+    let m = link(start, _stack, out);
+    if _time { var sb: StrBuf; format(&sb, "read ", t1 - t0, " ms, made ", time_ms() - t1, " ms\n"); sys_write(2, sb.str()); }
+    return m;
+}
+fn _program_name() -> str { let n = path_name(_file); return str_ends(n, ".tlw") ? n[..n.len - 4] : n; }
+
+fn _build() {
+    var data: StrBuf;
+    let m = _compile(&data);
+    if _out.len == 0 { _out = str_cat(_program_name(), ".lx"); }
+    let e = file_write(_out, data.str());
+    if e < 0 { var sb: StrBuf; format(&sb, _out, ": "); _say(sb.str(), err_text(e)); sys_exit(1); }
+    println(_out, ": ", m.code, " bytes code, ", m.data, " data, ", m.bss, " bss");
+}
+fn _run() {
+    var data: StrBuf;
+    want_places = true;
+    _compile(&data);
+    var path: StrBuf;
+    format(&path, "/tmp/", _program_name(), ".lx");
+    var e = file_write(path.str(), data.str());
+    if e >= 0 { data.free(); keep.free(); e = proc_spawn(path.str(), _rest, 0, 1); }
+    if e < 0 { var sb: StrBuf; format(&sb, path.str(), ": "); _say(sb.str(), err_text(e)); sys_exit(1); }
+    let code = proc_wait(e);
+    var c: Crash;
+    if code == 101 && sys(39, e, 10, &c) >= 0 && c.code != 0 { _where(&c, path.str()); }
+    sys_exit(code);
+}
+
+// ---- where did it crash? ------------------------------------------------------------------------
+struct Crash { pc: i32, ra: i32, code: i32, n: i32, stack: [252]i32 }      // from job(pid, 10): offsets in the code; the stack from sp up
+fn _routine(at: i32) -> *Routine {
+    for &r in routines.items() { if at >= r.at && at < r.at + r.size { return r; } }
+    return null;
+}
+fn _line(at: i32) -> *LineAt {
+    var best: *LineAt = null;
+    for &l in lines_at.items() { if l.at <= at { best = l; } }
+    return best;
+}
+// The function whose text the line belongs to: r, or one that was built into it.
+fn _named(r: *Routine, l: *LineAt) -> str {
+    let k = str_find(r.name, ".tlw:", 0);
+    let own = k < 0 ? r.name : r.name[k + 5..];      // private names carry their file
+    var bare: StrBuf;                                // without <types>
+    defer bare.free();
+    var deep = 0;
+    for c in own { if c == '<' { deep++; } else if c == '>' { deep--; } else if deep == 0 { bare.add_byte(c as i32); } }
+    var other = own;
+    for &w in written.items() {
+        if w.file != l.file || l.line < w.line || l.line > w.end { continue; }
+        if w.name == bare.str() { return own; }
+        other = w.name;
+    }
+    return other;
+}
+fn _is_return(at: i32, text: []u8) -> bool {         // is the instruction before it a call?
+    if (at & 3) != 0 || at < 4 || at + 32 > text.len { return false; }
+    let op = text[32 + at - 4];
+    return op == Op.Call || op == Op.Callr;
+}
+// Names the lines of the program that led to the place, the innermost first.
+fn _where(c: *Crash, path: str) {
+    var err = 0;
+    let text = file_read(path, &err);
+    if err < 0 { return; }
+    var sb: StrBuf;
+    var at = c.pc;
+    var sp = 0;                                      // counts words of c.stack
+    var shown_line = false;
+    for depth in 0..12 {
+        let r = _routine(at);
+        if r != null && !str_starts(r.name, "rt_") {
+            let l = _line(at);
+            if l != null {
+                let file = place_files[l.file];
+                format(&sb, file, ":", l.line, depth == 0 ? ": stopped in " : ": in ", _named(r, l), "\n");
+                if !shown_line && !str_starts(file, "lib/") {      // the first line that is not the library's
+                    shown_line = true;
+                    var src: str;
+                    if read_any(file, &src) { let f = File { src: src }; sb.add("    "); sb.add(str_trim(source_line(&f, l.line))); sb.add("\n"); }
+                }
+            }
+        }
+        // to the caller: its address was saved on the stack, or is still in ra if this one calls nobody
+        var next = -1;
+        if r != null && r.ra >= 0 && sp + r.ra / 4 < c.n { next = c.stack[sp + r.ra / 4] - c.code; sp += r.frame / 4; }
+        if !_is_return(next, text) { if depth > 0 { break; } next = c.ra; if r != null && r.ra < 0 { sp += r.frame / 4; } }
+        if !_is_return(next, text) { break; }
+        at = next - 4;
+    }
+    if fail_out == 1 { print(sb.str()); } else { sys_write(2, sb.str()); }
+}
+
+fn _new() {
+    let kind = _rest.len > 0 ? _rest[0] : "window";
+    var from: StrBuf;
+    var to: StrBuf;
+    var err = 0;
+    format(&from, "/sys/share/tallow/new/", kind, ".tlw");
+    if !file_exists(from.str()) { from.clear(); format(&from, "share/tallow/new/", kind, ".tlw"); }
+    if !file_exists(from.str()) { _unknown("kind of program", kind); }
+    format(&to, _file, str_ends(_file, ".tlw") ? "" : ".tlw");
+    if file_exists(to.str()) { _say(to.str(), " is already there"); sys_exit(1); }
+    let text = file_read(from.str(), &err);
+    // NAME in the text becomes the name of the program
+    var sb: StrBuf;
+    var at = 0;
+    loop {
+        let k = str_find(text, "NAME", at);
+        if k < 0 { break; }
+        sb.add(text[at..k]); sb.add(_program_name());
+        at = k + 4;
+    }
+    sb.add(text[at..]);
+    err = file_write(to.str(), sb.str());
+    if err < 0 { _say(to.str(), err_text(err)); sys_exit(1); }
+    println(to.str(), " is ready. Start it with: tlw run ", to.str());
+}
+
+fn _work() {
+    match _cmd {
+        "build" => _build(),
+        "run" => _run(),
+        "check" => { var data: StrBuf; _compile(&data); if !_plain { println(_file, " is fine"); } }
+        "asm" => {
+            if _rest.len == 0 { _usage(); }
+            shown = _rest[0];
+            var data: StrBuf;
+            _compile(&data);
+            if !shown_any { _say(shown, " is not in the program: unknown, never called, or built into its callers (--noinline keeps them apart)"); sys_exit(1); }
+        }
+        else => _usage(),
+    }
+}
+// Calls f with a stack of its own, from low to high: a long chain of `else if` goes deep.
+asm fn _on_stack(low: i32, high: i32, f: fn()) {
+    lw t0, 0(tp)
+    sw sp, -4(a1)
+    sw ra, -8(a1)
+    sw t0, -12(a1)
+    addi sp, a1, -16
+    sw a0, 0(tp)
+    callr a2
+    lw t0, 4(sp)
+    sw t0, 0(tp)
+    lw ra, 8(sp)
+    lw sp, 12(sp)
+    ret
+}
+const _DEEP = 4194304;
+fn main(args: []str) -> i32 {
+    _options(args);
+    if _cmd.len == 0 || _cmd == "help" { _usage(); }
+    match _cmd { "run", "build", "check", "asm", "new" => {} else => _unknown("command", _cmd), }
+    if _file.len == 0 { _usage(); }
+    if _plain || _cmd == "check" { fail_out = 1; }
+    fail_tint = !_plain && sys(35) != 1 && pipe_mark(fail_out, -1) > 0;      // process 1: tools/tlw.js run, which has no pipes
+    if _cmd == "new" { _new(); return 0; }
+    lex_init(); types_init(); ops_init(); builtins_init(); parse_init();
+    _find_root();
+    let p = rt_pages(_DEEP);
+    if p == null { _work(); return 0; }
+    mem_hint(p, _DEEP, 1);
+    _on_stack(p as i32 + 4096, p as i32 + _DEEP, _work);
+    return 0;
+}
