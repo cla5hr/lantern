@@ -1,0 +1,125 @@
+# Lantern, the guide
+
+The technical side: what is where, how to build and test it, how the layers fit, and what it can't do. The [front page](../README.md) is shorter.
+
+A complete computer that lives in one browser tab, made from nothing: its own processor, programming language and compiler,
+operating system, programs, games, web browser and JavaScript engine. All of it is one HTML file that makes no outside
+requests.
+
+| Layer | Name | Where | Made in |
+|---|---|---|---|
+| Processor, 32 bit, original instruction set | Wick | `host/cpu.js` (interpreter), `host/jit.js` (translator to WebAssembly) | JavaScript |
+| Machine around it: screen, disk, sound, network | | `host/machine.js`, `host/shell.js`, `host/net.js` | JavaScript |
+| Language and compiler | Tallow (`.tlw`) | `toolchain/` in JavaScript; `tlw/` with `bin/tlw.tlw`, the same compiler in Tallow, which runs on the machine; libraries in `lib/` | JavaScript, Tallow |
+| Operating system | Hearth | `os/`, tools in `bin/` | Tallow |
+| Desktop, programs, games | | `apps/`, `lib/ui.tlw` | Tallow |
+| Web browser | Moth | `moth/`, `apps/moth/` | Tallow |
+| JavaScript engine | Flit | `flit/` | Tallow |
+| Built-in internet | | `web/`, `host/sites.js` | HTML |
+| Helper for live web sites and for games of your own | | `relay/` | JavaScript (Node) |
+
+## Use it
+
+Open `build/lantern.html` in a current browser (Chrome, Edge, Firefox or Safari; it was tried in Chrome). Nothing has to be installed. Files you save stay in that browser, on that
+address: a copy of the page opened from somewhere else starts with an empty disk.
+
+* The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
+* `help` in the terminal lists the commands.
+* Fourteen programs and ten games are there, and Laurels, which keeps the results of the games.
+* **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
+  The tutorial is at `almanac.example/tutorial.html` in Moth.
+* Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
+* Moth starts at Wickfinder, the search page of the built-in internet. Alt+T, Alt+W and Alt+N open and close tabs and windows:
+  the usual Ctrl+T, Ctrl+W and Ctrl+N belong to the browser around it, and Ctrl+W closes the whole computer.
+* **The computer inside the computer:** open `lantern.example` in Moth and press "Switch on the one inside". Moth loads the page
+  you are looking at, and a second Lantern starts in it, on the plain interpreter, in about ten seconds.
+* Add `?interp` to the address to run without WebAssembly. Everything works, more slowly.
+* The browser's zoom (Ctrl and +) makes everything larger if it is too small for you.
+
+## Build it
+
+Needs Node.js 20 or newer and nothing else.
+
+```
+node tools/build.js          # compiles everything into build/lantern.html
+node tests/run.js            # all tests, one line each; words after it pick some, for example: node tests/run.js web/ os/fs
+node tools/boot.js --shot build/x.png -e "h.wait(2000)"      # starts the machine without a browser and takes a picture
+node tools/tlw.js run FILE.tlw                                # runs one Tallow program without the operating system
+node tools/togo.js                                            # makes build/lantern-to-go/, a folder to take to another computer
+```
+
+Where to begin reading, if you know C: the tutorial (`share/tallow/tutorial.txt`), `spec/language.md`, a small tool (`bin/wc.tlw`), the core
+library (`lib/core.tlw`), a window (`share/tallow/examples/clock.tlw`), then `spec/os.md` with `os/kernel.tlw`, `spec/web.md` with `moth/page.tlw`
+and `spec/flit.md` with `flit/engine.tlw`.
+
+## Real web sites
+
+A page in a browser can't open network connections, so a small helper program does it for Moth:
+
+```
+node relay/relay.js
+```
+
+It prints an address such as `http://127.0.0.1:8930/`. Open that instead of the file and type any address into Moth. Stop the
+relay with Ctrl+C when you are done; nothing else starts it. It listens on this computer only, serves only the page that
+carries its random key, checks who is asking, looks names up itself, refuses private and local addresses and everything in the network
+this computer is part of, connects only to ports 80 and 443, and checks certificates. A page may be 16 MB, a download 64 MB. It stores and logs nothing. Sites see a request that names neither you
+nor Lantern.
+
+Because the address differs from the file's, Lantern has another, empty disk there.
+
+## A game of your own, in a window
+
+The helper can also show something Lantern can't run itself: a game made for browsers that lies in a folder of your computer.
+
+```
+node relay/relay.js --game FOLDER
+```
+
+`FOLDER` holds `host.html` or `index.html` and everything that belongs to it (another first page: `--start PAGE.html`); the window is
+called like the folder, or as `--name` or the file `name.txt` in it say. Open Lantern at the address the helper prints, start "Porthole" and press
+Open. The browser around Lantern runs the game, with the graphics card, and lays it into the window. Click into the picture to
+play; Ctrl+Alt+L gives the mouse and the keyboard back. The files stay where they are and are only read. The game gets an address of
+its own (the next port), so it can't touch Lantern or its files, and nobody but this computer can reach it. What it does with
+the internet is its own affair. No game comes with Lantern.
+
+## How the layers fit
+
+1. `host/main.js` unpacks the kernel and the system disk from the page and starts a `Machine`: 256 MB of memory in one typed
+   array, a processor, and devices behind numbered ports. The translator turns hot code into WebAssembly while it runs; the
+   interpreter does exactly the same, step for step (`tests/cpu`).
+2. The kernel (`os/kernel.tlw`) starts programs, hands out memory and time slices, reads the system disk, keeps the
+   user's disk with a journal, and draws the windows (`os/wm.tlw`). The page saves the user's disk in the browser's IndexedDB.
+3. Programs are `.lx` files on the system disk. They talk to the kernel through system calls (`spec/os.md`), draw with
+   `lib/gfx.tlw` and build their windows from `lib/ui.tlw`.
+4. Moth fetches a page (`moth/http.tlw`), parses it (`html.tlw`), works out styles (`css*.tlw`, `style.tlw`), lays it out
+   (`layout*.tlw`), paints it (`paint*.tlw`), and runs its scripts in Flit through the bindings (`bind*.tlw`).
+5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
+   is one.
+
+The specifications are in `spec/`: `cpu.md`, `language.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+
+## Tests
+
+`node tests/run.js` runs everything: both processors against each other on random programs; the compiler on a growing set of
+programs, wrong programs and random programs checked against a small reference; the kernel, file system (with power cuts at
+random points), shell, programs and games by driving the real machine; Flit against Node on the same scripts; the browser's
+parts one by one and together.
+
+Parts of three public test suites are used as well. They are not included: `node tools/fetch-suites.js` downloads the exact versions
+named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). They are never part of the page. Results are in `STATUS.md`.
+
+## Known limits
+
+* **One tab, one computer.** Two tabs with the same page would share one stored disk. Only the first one saves; the second says so.
+* **Programs share one address space.** The language's checks and the kernel keep them apart, not the processor. A program written
+  to attack the others on the same machine could do so. None of them can leave the page: the translated code can only touch
+  the machine's own memory.
+* **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
+  has. No video, WebGL, WebAssembly, service workers or fonts from the net.
+* **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
+  drawn; anything else shows as a box with its number. The editor shows Arabic and Hebrew in the order they are stored.
+* **Security of Moth:** same-origin rules, cookie rules and certificate checks are there and were tested against hostile pages, but not the
+  way a real browser is. X-Frame-Options and Content-Security-Policy are ignored. Don't enter passwords in it.
+* **Sound** needs a click first, as in every web page.
+* Without WebAssembly large pages and some games are slow.
