@@ -19,6 +19,7 @@ function keys(h, list, ms) { list.forEach(function (k) { h.key(K[k] || k); h.wai
 function web(h, url) { open(h, 'moth'); h.wait(800); h.key('l', 2); h.wait(100); h.type(url + '\n'); h.wait(3000); }
 var shots = {
   desktop: [{ w: 1280, h: 800, full: true, keep: true }, function () { }],
+  bare: [{ w: 1280, h: 800, full: true }, function () { }],
   launcher: [{ full: true }, function (h) { h.click(60, h.m.height - 22); h.wait(500); }],
   search: [{}, function (h) { h.click(60, h.m.height - 22); h.wait(300); h.type('12*(3+4)'); h.wait(400); }],
   files: [{}, function (h) { open(h, 'files'); h.wait(400); }],
