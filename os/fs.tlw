@@ -1,0 +1,655 @@
+// Files. One name tree over four mounts:
+//   /      made up, lists the others      /sys   read-only archive made by the build
+//   /home  the user's disk                /tmp   the same structures on a disk in memory
+//
+// Format of /home (4 KiB blocks): block 0 header, block 1 free map, blocks 2–33 inodes (2048 of
+// 64 bytes), blocks 34–67 journal, then data. A file has 10 direct blocks, then a table of 1024
+// block numbers, then a table of tables. A directory is a file of 64-byte entries.
+//
+// The disk always holds the state of the last fs_commit, whatever moment the power fails at:
+//   * a block the last commit uses is never overwritten nor handed out again before the next
+//     commit. Changing it means writing a new block (`held` is the free map of the last commit)
+//   * the free map and the inodes live in memory. A commit writes the changed ones to the journal,
+//     then the journal's header (one sector, with a checksum), then puts them in their places
+//   * mounting repeats a journal whose checksum is right. One that was cut off is ignored, and
+//     then nothing had been put in place yet
+//   * mounting then walks through the whole tree, so that a damaged disk can't mislead the rest of
+//     this file: what points nowhere is cut off, the free map is made anew, and files that no
+//     directory names any more go to /home/Recovered
+// /tmp skips all that: nothing of it outlives the machine.
+import "os/disk.tlw";
+import "lib/sys_types.tlw";
+
+const _MAGIC = 0x32534648;               // "HFS2"
+const _OLD = 0x31534648;                 // "HFS1", laid out differently
+const _JMAGIC = 0x4C4E524A;              // "JRNL"
+const _INODES = 2048;
+const _JOURNAL = 34;                     // its header; 33 blocks for contents follow
+const _FIRST = 68;
+const _RESERVE = 16;                     // blocks only deleting may use: it needs a few to free many
+const _NTAB = 8;
+enum Mnt { Root = 0, Sys = 1, Home = 2, Tmp = 3 }
+struct Inode { kind: i32, size: i32, mtime: i32, spare: i32, direct: [10]i32, ind: i32, dind: i32 }
+struct _DirEnt { ino: i32, name: [60]u8 }                 // name ends with 0
+struct _Vol {
+    disk: i32, blocks: i32, map: *u32, held: *u32, ino: *Inode,
+    dmap: bool, dino: [32]bool, dirty: bool, seq: i32,    // what the next commit has to write
+    hint: i32, free: i32, pending: i32                    // pending: freed, but held by the last commit
+}
+struct Node { mnt: i32, ino: i32 }
+struct _SysEnt { parent: i32, name_off: i32, name_len: i32, kind: i32, off: i32, size: i32, mtime: i32, spare: i32 }
+struct _Tab { v: *_Vol, block: i32, dirty: bool, used: i32, p: [BLOCK / 4]i32 }   // a cached block of block numbers
+
+var _vols: [4]_Vol;
+var _sys: *_SysEnt;                      // the archive's index, and its names
+var _sys_n: i32;
+var _sys_names: *u8;
+var _tmp: [BLOCK]u8;
+var _tabs: [_NTAB]_Tab;
+var _tab_clock: i32;
+var _urgent: bool;                       // may use the reserve
+
+fn fs_now() -> i32 { return port_in(0x13); }
+
+fn fs_init() {
+    var head: [4]i32;                    // magic, entries, names length, data start
+    disk_bytes(0, 0, (&head[0]) as *u8, 16);
+    if head[0] != 0x5359534C { panic("the system disk is missing"); }
+    _sys_n = head[1];
+    _sys = rt_alloc(_sys_n * sizeof(_SysEnt) + head[2]) as *_SysEnt;
+    disk_bytes(0, 16, _sys as *u8, _sys_n * sizeof(_SysEnt) + head[2]);
+    _sys_names = (_sys + _sys_n) as *u8;
+    _mount(Mnt.Home, 1);
+    _mount(Mnt.Tmp, 2);
+}
+fn _mount(m: i32, disk: i32) {
+    let v = &_vols[m];
+    v.disk = disk;
+    v.blocks = min(disk_blocks(disk), BLOCK * 8);
+    v.map = rt_alloc(BLOCK) as *u32;
+    v.held = rt_alloc(BLOCK) as *u32;
+    v.ino = rt_alloc(_INODES * sizeof(Inode)) as *Inode;
+    if disk != 1 { _format(v); _count(v); return; }
+    disk_read(disk, 0, &_tmp[0]);
+    let magic = *((&_tmp[0]) as *i32);
+    if magic != _OLD { _journal_repeat(v); }
+    disk_read(disk, 1, v.map as *u8);
+    for i in 0..32 { disk_read(disk, 2 + i, v.ino as *u8 + i * BLOCK); }
+    if magic != _MAGIC {                 // new, unless there are files all the same
+        var used = 0;
+        for i in 0.._INODES { if v.ino[i].kind == 1 || v.ino[i].kind == 2 { used++; } }
+        if magic == _OLD || used == 0 { _format(v); _count(v); return; }
+        _header();
+    }
+    _check(v);
+}
+fn _header() { memfill(&_tmp[0], 0, BLOCK); *((&_tmp[0]) as *i32) = _MAGIC; disk_write(1, 0, &_tmp[0]); disk_flush(1); }
+fn _count(v: *_Vol) { v.free = 0; v.pending = 0; for i in 0..v.blocks { if !_bit(v.map, i) { v.free++; } } }
+fn _format(v: *_Vol) {
+    memfill(v.map, 0, BLOCK); memfill(v.held, 0, BLOCK); memfill(v.ino, 0, _INODES * sizeof(Inode));
+    for &t in _tabs[..] { if t.v == v { t.v = null; } }
+    for i in 0.._FIRST { _set(v.map, i); }
+    v.ino[1].kind = 2; v.ino[1].mtime = fs_now();
+    v.hint = _FIRST;
+    if v.disk != 1 { return; }
+    memfill(&_tmp[0], 0, BLOCK);         // the header comes last: until then the disk counts as new
+    disk_write(1, 0, &_tmp[0]);
+    disk_write(1, _JOURNAL, &_tmp[0]);
+    v.dmap = true; v.dirty = true;
+    for i in 0..32 { v.dino[i] = true; }
+    fs_commit();
+    _header();
+}
+fn fs_erase() { _format(&_vols[Mnt.Home]); _count(&_vols[Mnt.Home]); }
+
+// ---- commits ----------------------------------------------------------------------------
+fn _meta(v: *_Vol, block: i32) -> *u8 { return block == 1 ? v.map as *u8 : v.ino as *u8 + (block - 2) * BLOCK; }
+fn _sum(start: u32, p: *u8, words: i32) -> u32 {
+    var h = start;
+    let w = p as *u32;
+    for i in 0..words { h = rotl(h ^ w[i], 5) * 0x01000193; }
+    return h;
+}
+fn fs_dirty() -> bool { return _vols[Mnt.Home].dirty; }
+fn fs_commit() {
+    let v = &_vols[Mnt.Home];
+    if !v.dirty { return; }
+    for &t in _tabs[..] { if t.v == v { _tab_save(t); } }
+    var h: [128]i32;                     // magic, number, blocks, checksum, where each block belongs
+    var n = 0;
+    var sum: u32 = 0;
+    for b in 1..34 {
+        if b == 1 ? !v.dmap : !v.dino[b - 2] { continue; }
+        disk_write(1, _JOURNAL + 1 + n, _meta(v, b));
+        sum = _sum(sum, _meta(v, b), BLOCK / 4);
+        h[4 + n] = b;
+        n++;
+    }
+    v.seq++;
+    h[0] = _JMAGIC; h[1] = v.seq; h[2] = n;
+    h[3] = _sum(sum, (&h[4]) as *u8, 33) as i32;
+    disk_write_sector(1, _JOURNAL * 8, (&h[0]) as *u8);
+    for i in 0..n { disk_write(1, h[4 + i], _meta(v, h[4 + i])); }
+    disk_flush(1);
+    memcopy(v.held, v.map, BLOCK);
+    v.free += v.pending; v.pending = 0;
+    v.dmap = false; v.dirty = false;
+    for i in 0..32 { v.dino[i] = false; }
+}
+fn _journal_repeat(v: *_Vol) {
+    var h: [BLOCK / 4]i32;
+    disk_read(1, _JOURNAL, (&h[0]) as *u8);
+    let n = h[2];
+    if h[0] != _JMAGIC || n < 0 || n > 33 { return; }
+    v.seq = h[1];
+    var sum: u32 = 0;
+    for i in 0..n { disk_read(1, _JOURNAL + 1 + i, &_tmp[0]); sum = _sum(sum, &_tmp[0], BLOCK / 4); }
+    if _sum(sum, (&h[4]) as *u8, 33) as i32 != h[3] { return; }
+    for i in 0..n {
+        if h[4 + i] < 1 || h[4 + i] > 33 { continue; }
+        disk_read(1, _JOURNAL + 1 + i, &_tmp[0]);
+        disk_write(1, h[4 + i], &_tmp[0]);
+    }
+    disk_flush(1);
+}
+fn _touch(v: *_Vol, ino: i32) { v.dino[ino / 64] = true; v.dirty = true; }
+
+// ---- putting a damaged disk in order ----------------------------------------------------
+// Everything a mounted disk names has been seen here: inodes and blocks exist, each belongs to one file
+// only, sizes fit. Changes to tables and directories are written in place; they only take away
+// what is wrong, so that a power cut leaves the rest for the next start.
+const RECOVERED = "/home/Recovered";
+const _LONGEST = 1 << 19;                // blocks of a file: its size stays below 2 GB
+var fs_repairs: i32;                     // things that were wrong
+var _seen: [_INODES]u8;                  // 1: a directory names it, 2: none does
+var _found: [_INODES]i32;                // inodes in the order they were met; directories wait here for their turn
+var _found_n: i32;
+fn _claim(v: *_Vol, b: i32) -> bool {
+    if b < _FIRST || b >= v.blocks || _bit(v.map, b) { fs_repairs++; return false; }
+    _set(v.map, b);
+    return true;
+}
+// Claims a table's blocks, the first of them block `at` of the file; returns the number of its last one, -1: none.
+fn _claim_table(v: *_Vol, b: i32, at: i32, deep: bool) -> i32 {
+    var last = -1;
+    for i in 0..1024 {
+        let x = _tab(v, b).p[i];
+        if x == 0 { continue; }
+        let n = deep ? at + i * 1024 : at + i;
+        if n >= _LONGEST || !_claim(v, x) { let t = _tab(v, b); t.p[i] = 0; t.dirty = true; continue; }
+        last = max(last, deep ? _claim_table(v, x, n, false) : n);
+    }
+    return last;
+}
+// Claims the blocks of an inode and makes its size fit them. false: it is no file and is emptied.
+fn _sound(v: *_Vol, ino: i32) -> bool {
+    let f = &v.ino[ino];
+    let was = fs_repairs;
+    _seen[ino] = 1;
+    if f.kind != 1 && f.kind != 2 {
+        if f.kind != 0 { fs_repairs++; memfill(f, 0, sizeof(Inode)); _touch(v, ino); }
+        return false;
+    }
+    var last = -1;
+    for i in 0..10 { if f.direct[i] != 0 { if _claim(v, f.direct[i]) { last = i; } else { f.direct[i] = 0; } } }
+    if f.ind != 0 { if _claim(v, f.ind) { last = max(last, _claim_table(v, f.ind, 10, false)); } else { f.ind = 0; } }
+    if f.dind != 0 { if _claim(v, f.dind) { last = max(last, _claim_table(v, f.dind, 1034, true)); } else { f.dind = 0; } }
+    if f.kind == 2 && last >= 64 { fs_repairs++; f.kind = 1; }      // no directory is that long
+    if f.size < 0 || (f.size >> 12) + ((f.size & 4095) != 0 ? 1 : 0) != last + 1 || (f.kind == 2 && (f.size & 63) != 0) { fs_repairs++; f.size = last == _LONGEST - 1 ? 0x7FFFFFFF : (last + 1) * BLOCK; }
+    if fs_repairs != was { _touch(v, ino); }
+    return true;
+}
+fn _walk(v: *_Vol, from: i32) {          // goes through the directories in _found, which grows meanwhile
+    var e: [64]_DirEnt;
+    for var k = from; k < _found_n; k++ {
+        let d = _found[k];
+        if v.ino[d].kind != 2 { continue; }
+        for var pos = 0; pos < v.ino[d].size; pos += BLOCK {
+            let b = _bmap(v, d, pos / BLOCK);
+            if b == 0 { continue; }
+            disk_read(v.disk, b, (&e[0]) as *u8);
+            let was = fs_repairs;
+            for i in 0..min(64, (v.ino[d].size - pos) / 64) {
+                let x = e[i].ino;
+                if x == 0 { continue; }
+                if x < 2 || x >= _INODES || _seen[x] != 0 || !_sound(v, x) { fs_repairs++; e[i].ino = 0; continue; }
+                _found[_found_n] = x; _found_n++;
+                if !_good_name(_name_of(&e[i])) || str_find_char(_name_of(&e[i]), '/', 0) >= 0 { fs_repairs++; _call_it(&e[i], v.ino[x].kind, x); }
+            }
+            if fs_repairs != was { disk_write(v.disk, b, (&e[0]) as *u8); }
+        }
+    }
+}
+fn _call_it(e: *_DirEnt, kind: i32, ino: i32) {
+    var sb: StrBuf;
+    format(&sb, kind == 2 ? "folder " : "file ", ino);
+    memfill(&e.name[0], 0, 60); memcopy(&e.name[0], sb.str(), sb.len);
+    sb.free();
+}
+fn _check(v: *_Vol) {
+    memcopy(v.held, v.map, BLOCK);
+    memfill(v.map, 0, BLOCK);
+    for i in 0.._FIRST { _set(v.map, i); }
+    if v.ino[1].kind != 2 { fs_repairs++; v.ino[1].kind = 2; }
+    _sound(v, 1);
+    if v.ino[1].kind != 2 { v.ino[1] = Inode { kind: 2 }; }
+    _found[0] = 1; _found_n = 1;
+    _walk(v, 0);
+    for kind in 0..2 {                   // what nothing names: directories first, they may name others
+        for i in 2.._INODES {
+            if _seen[i] != 0 || (kind == 0 && v.ino[i].kind != 2) || !_sound(v, i) { continue; }
+            fs_repairs++;
+            if v.ino[i].size == 0 { v.ino[i].kind = 0; _touch(v, i); continue; }
+            _seen[i] = 2;
+            _found[_found_n] = i; _found_n++;
+            _walk(v, _found_n - 1);
+        }
+    }
+    for i in 0..BLOCK / 4 { if v.map[i] != v.held[i] { fs_repairs++; v.dmap = true; v.dirty = true; } }
+    memcopy(v.held, v.map, BLOCK);
+    _count(v);
+    if fs_repairs == 0 { return; }
+    for &t in _tabs[..] { _tab_save(t); }
+    fs_commit();
+    disk_flush(1);
+    print("hearth: the disk was damaged, ", fs_repairs, " things put in order\n");
+    _urgent = true;
+    for i in 2.._INODES { if _seen[i] == 2 { _take_in(v, i); } }
+    _urgent = false;
+    fs_commit();
+}
+fn _take_in(v: *_Vol, ino: i32) {        // gives a file a name in /home/Recovered
+    var d: Node;
+    var e: _DirEnt;
+    var old = 0;
+    var hole = 0;
+    if node_find(RECOVERED, &d, false, null) < 0 && node_create(RECOVERED, 2, &d) < 0 { return; }
+    for n in 0..100 {
+        _call_it(&e, v.ino[ino].kind, ino + n * 10000);
+        if node_kind(d) == 2 && _dir_find(d, _name_of(&e), &old, &hole) < 0 { _dir_put(d, hole, _name_of(&e), ino); return; }
+    }
+}
+
+// ---- blocks ---------------------------------------------------------------------------
+fn _bit(map: *u32, b: i32) -> bool { return (map[b >> 5] >> (b & 31) & 1) != 0; }
+fn _set(map: *u32, b: i32) { map[b >> 5] |= (1 << (b & 31)) as u32; }
+fn _block_get(v: *_Vol) -> i32 {         // 0 if the disk is full
+    if v.free <= (_urgent ? 0 : _RESERVE) { return 0; }
+    var i = max(v.hint, _FIRST);
+    var n = 0;
+    while n < v.blocks + 32 {
+        if i >= v.blocks { i = _FIRST; }
+        let used = v.map[i >> 5] | v.held[i >> 5];
+        if (i & 31) == 0 && used == 0xFFFFFFFF { i += 32; n += 32; continue; }
+        if (used >> (i & 31) & 1) == 0 {
+            if v.disk == 2 && !ram_block(i) { return 0; }
+            _set(v.map, i);
+            v.hint = i + 1; v.free--; v.dmap = true; v.dirty = true;
+            return i;
+        }
+        i++; n++;
+    }
+    return 0;
+}
+fn _block_put(v: *_Vol, b: i32) {
+    if b < _FIRST || b >= v.blocks || !_bit(v.map, b) { print("hearth: block ", b, " freed twice\n"); return; }
+    v.map[b >> 5] &= ~((1 << (b & 31)) as u32);
+    if _bit(v.held, b) { v.pending++; } else { v.free++; }
+    v.dmap = true; v.dirty = true;
+    if b < v.hint { v.hint = b; }
+    if v.disk == 2 { ram_drop(b); }
+    for &t in _tabs[..] { if t.v == v && t.block == b { t.v = null; } }
+}
+// Before a change: when space is short, a commit makes the blocks freed since the last one usable.
+fn _room(v: *_Vol) { if v.free <= _RESERVE + 8 && v.pending > 0 { fs_commit(); } }
+
+fn _tab_save(t: *_Tab) { if t.v != null && t.dirty { disk_write(t.v.disk, t.block, (&t.p[0]) as *u8); t.dirty = false; } }
+fn _tab_slot() -> *_Tab {                // the one unused for longest, emptied
+    var best = &_tabs[0];
+    for &t in _tabs[..] { if t.v == null { best = t; break; } if t.used - best.used < 0 { best = t; } }
+    _tab_save(best);
+    _tab_clock++;
+    best.v = null; best.used = _tab_clock;
+    return best;
+}
+fn _tab(v: *_Vol, b: i32) -> *_Tab {
+    for &t in _tabs[..] { if t.block == b && t.v == v { _tab_clock++; t.used = _tab_clock; return t; } }
+    let t = _tab_slot();
+    disk_read(v.disk, b, (&t.p[0]) as *u8);
+    t.v = v; t.block = b;
+    return t;
+}
+// The table that *slot names, ready for changes: made if there is none, moved to a new block if
+// the last commit still needs it. null = no space.
+fn _own_tab(v: *_Vol, slot: *i32) -> *_Tab {
+    let b = *slot;
+    if b != 0 && !_bit(v.held, b) { let t = _tab(v, b); t.dirty = true; return t; }
+    let nb = _block_get(v);
+    if nb == 0 { return null; }
+    var t: *_Tab;
+    if b == 0 { t = _tab_slot(); memfill(&t.p[0], 0, BLOCK); t.v = v; }
+    else { t = _tab(v, b); }
+    t.block = nb; t.dirty = true;
+    if b != 0 { _block_put(v, b); }
+    *slot = nb;
+    return t;
+}
+// Disk block holding block n of a file; 0 = a hole.
+fn _bmap(v: *_Vol, ino: i32, n: i32) -> i32 {
+    let f = &v.ino[ino];
+    if n < 10 { return f.direct[n]; }
+    if n < 1034 { return f.ind == 0 ? 0 : _tab(v, f.ind).p[n - 10]; }
+    let k = n - 1034;
+    if f.dind == 0 || k >= 1024 * 1024 { return 0; }
+    let t = _tab(v, f.dind).p[k >> 10];
+    return t == 0 ? 0 : _tab(v, t).p[k & 1023];
+}
+// The same for writing: returns a block that may be overwritten (0 = no space) and says in *old
+// where the contents are up to now (0 = nowhere).
+fn _bmap_own(v: *_Vol, ino: i32, n: i32, old: *i32) -> i32 {
+    let f = &v.ino[ino];
+    var slot: *i32;
+    if n < 10 { slot = &f.direct[n]; }
+    else if n < 1034 {
+        let t = _own_tab(v, &f.ind);
+        if t == null { return 0; }
+        slot = &t.p[n - 10];
+    } else {
+        let k = n - 1034;
+        if k >= 1024 * 1024 { return 0; }
+        let top = _own_tab(v, &f.dind);
+        if top == null { return 0; }
+        let t = _own_tab(v, &top.p[k >> 10]);
+        if t == null { return 0; }
+        slot = &t.p[k & 1023];
+    }
+    let b = *slot;
+    *old = b;
+    if b != 0 && !_bit(v.held, b) { return b; }
+    let nb = _block_get(v);
+    if nb == 0 { return 0; }
+    if b != 0 { _block_put(v, b); }
+    *slot = nb;
+    return nb;
+}
+fn _free_blocks(v: *_Vol, ino: i32) {
+    let f = &v.ino[ino];
+    for i in 0..10 { if f.direct[i] != 0 { _block_put(v, f.direct[i]); f.direct[i] = 0; } }
+    if f.ind != 0 { _free_table(v, f.ind, false); f.ind = 0; }
+    if f.dind != 0 { _free_table(v, f.dind, true); f.dind = 0; }
+    f.size = 0;
+    _touch(v, ino);
+}
+fn _free_table(v: *_Vol, b: i32, deep: bool) {
+    for i in 0..1024 {
+        let x = _tab(v, b).p[i];
+        if x == 0 { continue; }
+        if deep { _free_table(v, x, false); } else { _block_put(v, x); }
+    }
+    _block_put(v, b);
+}
+
+// ---- reading and writing ----------------------------------------------------------------
+fn node_read(n: Node, pos: i32, buf: *u8, len: i32) -> i32 {
+    let size = node_size(n);
+    if pos < 0 || pos >= size || len <= 0 { return 0; }
+    let total = min(len, size - pos);
+    if n.mnt == Mnt.Sys { disk_bytes(0, _sys[n.ino].off + pos, buf, total); return total; }
+    let v = &_vols[n.mnt];
+    var done = 0;
+    while done < total {
+        let at = pos + done;
+        let o = at & (BLOCK - 1);
+        let k = min(BLOCK - o, total - done);
+        let b = _bmap(v, n.ino, at / BLOCK);
+        if b == 0 { memfill(buf + done, 0, k); }
+        else if k == BLOCK { disk_read(v.disk, b, buf + done); }
+        else { disk_read(v.disk, b, &_tmp[0]); memcopy(buf + done, &_tmp[o], k); }
+        done += k;
+    }
+    return total;
+}
+fn node_write(n: Node, pos: i32, buf: *u8, len: i32) -> i32 {
+    if n.mnt < Mnt.Home { return Err.ReadOnly; }
+    if pos < 0 || len < 0 || pos + len < pos { return Err.BadArg; }
+    return _write(n, pos, buf, len, true);
+}
+fn _write(n: Node, pos: i32, buf: *u8, len: i32, room: bool) -> i32 {
+    let v = &_vols[n.mnt];
+    let f = &v.ino[n.ino];
+    var done = 0;
+    f.mtime = fs_now();
+    while done < len {
+        if room { _touch(v, n.ino); _room(v); }
+        let at = pos + done;
+        let o = at & (BLOCK - 1);
+        let k = min(BLOCK - o, len - done);
+        var old = 0;
+        let b = _bmap_own(v, n.ino, at / BLOCK, &old);
+        if b == 0 { break; }
+        if k == BLOCK { disk_write(v.disk, b, buf + done); }
+        else {
+            if old != 0 { disk_read(v.disk, old, &_tmp[0]); } else { memfill(&_tmp[0], 0, BLOCK); }
+            memcopy(&_tmp[o], buf + done, k);
+            disk_write(v.disk, b, &_tmp[0]);
+        }
+        done += k;
+        if at + k > f.size { f.size = at + k; }
+    }
+    _touch(v, n.ino);
+    return done == 0 && len > 0 ? Err.NoSpace : done;
+}
+fn node_truncate(n: Node) { if n.mnt >= Mnt.Home { _free_blocks(&_vols[n.mnt], n.ino); } }
+fn _made_up(n: Node) -> bool { return n.mnt == Mnt.Root || (n.mnt == Mnt.Sys && n.ino < 0); }
+fn node_kind(n: Node) -> i32 { return _made_up(n) ? 2 : n.mnt == Mnt.Sys ? _sys[n.ino].kind : _vols[n.mnt].ino[n.ino].kind; }
+fn node_size(n: Node) -> i32 { return _made_up(n) ? 0 : n.mnt == Mnt.Sys ? _sys[n.ino].size : _vols[n.mnt].ino[n.ino].size; }
+fn node_mtime(n: Node) -> i32 { return _made_up(n) ? 0 : n.mnt == Mnt.Sys ? _sys[n.ino].mtime : _vols[n.mnt].ino[n.ino].mtime; }
+
+// ---- names ------------------------------------------------------------------------------
+// Turns any path into a clean absolute one ("/home/a.txt") in out; returns its length.
+fn path_clean(cwd: str, path: str, out: []u8) -> i32 {
+    var n = 0;
+    for part in 0..2 {
+        let s = part == 0 ? cwd : path;
+        if part == 0 && path.len > 0 && path[0] == '/' { continue; }
+        var i = 0;
+        while i < s.len {
+            while i < s.len && s[i] == '/' { i++; }
+            let a = i;
+            while i < s.len && s[i] != '/' { i++; }
+            let w = s[a..i];
+            if w.len == 0 || w == "." { continue; }
+            if w == ".." { while n > 0 && out[n - 1] != '/' { n--; } if n > 0 { n--; } continue; }
+            if n + 1 + w.len > out.len { return Err.BadArg; }
+            out[n] = '/';
+            memcopy(&out[n] + 1, w, w.len);
+            n += 1 + w.len;
+        }
+    }
+    if n == 0 { out[0] = '/'; return 1; }
+    return n;
+}
+fn _name_of(e: *_DirEnt) -> str { var n = 0; while n < 59 && e.name[n] != 0 { n++; } return slice_of(&e.name[0], n); }
+// Looks for name in directory d. Returns the position of its entry or -1; *ino = its inode.
+// *hole (may be null) = the first place for a new entry.
+fn _dir_find(d: Node, name: str, ino: *i32, hole: *i32) -> i32 {
+    var e: [64]_DirEnt;
+    let size = node_size(d);
+    if hole != null { *hole = size; }
+    for var pos = 0; pos < size; pos += BLOCK {
+        let n = node_read(d, pos, (&e[0]) as *u8, BLOCK) / 64;
+        for i in 0..n {
+            if e[i].ino == 0 { if hole != null && *hole == size { *hole = pos + i * 64; } continue; }
+            if _name_of(&e[i]) == name { *ino = e[i].ino; return pos + i * 64; }
+        }
+    }
+    return -1;
+}
+fn _sys_name(i: i32) -> str { return slice_of(_sys_names + _sys[i].name_off, _sys[i].name_len); }
+fn _child(d: Node, name: str, out: *Node) -> i32 {
+    if node_kind(d) != 2 { return Err.NotDir; }
+    match d.mnt {
+        Mnt.Root => {
+            if name == "sys" { *out = Node { mnt: Mnt.Sys, ino: -1 }; return 0; }
+            if name == "home" { *out = Node { mnt: Mnt.Home, ino: 1 }; return 0; }
+            if name == "tmp" { *out = Node { mnt: Mnt.Tmp, ino: 1 }; return 0; }
+        }
+        Mnt.Sys => { for i in 0.._sys_n { if _sys[i].parent == d.ino && _sys_name(i) == name { *out = Node { mnt: Mnt.Sys, ino: i }; return 0; } } }
+        else => { var ino = 0; if _dir_find(d, name, &ino, null) >= 0 { *out = Node { mnt: d.mnt, ino: ino }; return 0; } }
+    }
+    return Err.NotFound;
+}
+// Finds a clean path. With `parent` it stops one level up and *leaf is the last name.
+fn node_find(path: str, out: *Node, parent: bool, leaf: *str) -> i32 {
+    var n: Node;
+    var i = 1;
+    while i < path.len {
+        var j = i;
+        while j < path.len && path[j] != '/' { j++; }
+        if parent && j == path.len { *leaf = path[i..]; *out = n; return node_kind(n) == 2 ? 0 : Err.NotDir; }
+        let r = _child(n, path[i..j], &n);
+        if r < 0 { return r; }
+        i = j + 1;
+    }
+    *out = n;
+    return parent ? Err.BadArg : 0;
+}
+fn _dir_put(d: Node, pos: i32, name: str, ino: i32) -> i32 {
+    var e: _DirEnt;
+    e.ino = ino;
+    memcopy(&e.name[0], name, name.len);
+    let r = _write(d, pos, (&e) as *u8, 64, false);
+    return r < 0 ? r : 0;
+}
+fn _good_name(s: str) -> bool {
+    for c in s { if c < 32 || c == 127 { return false; } }
+    return s.len > 0 && s.len < 60 && s != "." && s != "..";
+}
+fn node_create(path: str, kind: i32, out: *Node) -> i32 {
+    var d: Node;
+    var leaf: str;
+    var r = node_find(path, &d, true, &leaf);
+    if r < 0 { return r; }
+    if d.mnt < Mnt.Home { return Err.ReadOnly; }
+    if !_good_name(leaf) { return Err.BadArg; }
+    let v = &_vols[d.mnt];
+    _room(v);
+    var old = 0;
+    var hole = 0;
+    if _dir_find(d, leaf, &old, &hole) >= 0 { return Err.Exists; }
+    for i in 2.._INODES {
+        if v.ino[i].kind != 0 { continue; }
+        r = _dir_put(d, hole, leaf, i);
+        if r < 0 { return r; }
+        memfill(&v.ino[i], 0, sizeof(Inode));
+        v.ino[i].kind = kind;
+        v.ino[i].mtime = fs_now();
+        _touch(v, i);
+        *out = Node { mnt: d.mnt, ino: i };
+        return 0;
+    }
+    return Err.NoSpace;
+}
+fn _dir_empty(d: Node) -> bool {
+    var e: [64]_DirEnt;
+    for var pos = 0; pos < node_size(d); pos += BLOCK {
+        let n = node_read(d, pos, (&e[0]) as *u8, BLOCK) / 64;
+        for i in 0..n { if e[i].ino != 0 { return false; } }
+    }
+    return true;
+}
+fn _dir_clear(d: Node, pos: i32) -> i32 {        // forgets one entry; works on a full disk
+    var e: _DirEnt;
+    _urgent = true;
+    let r = _write(d, pos, (&e) as *u8, 64, false);
+    _urgent = false;
+    return r < 0 ? r : 0;
+}
+fn _drop(v: *_Vol, ino: i32) { _free_blocks(v, ino); v.ino[ino].kind = 0; _touch(v, ino); }
+fn node_remove(path: str, busy: fn(Node) -> bool) -> i32 {
+    var d: Node;
+    var leaf: str;
+    var ino = 0;
+    var r = node_find(path, &d, true, &leaf);
+    if r < 0 { return r; }
+    if d.mnt < Mnt.Home { return Err.ReadOnly; }
+    let v = &_vols[d.mnt];
+    _room(v);
+    let pos = _dir_find(d, leaf, &ino, null);
+    if pos < 0 { return Err.NotFound; }
+    let n = Node { mnt: d.mnt, ino: ino };
+    if node_kind(n) == 2 && !_dir_empty(n) { return Err.NotEmpty; }
+    if busy(n) { return Err.Denied; }
+    r = _dir_clear(d, pos);
+    if r == 0 { _drop(v, ino); }
+    return r;
+}
+fn node_rename(from: str, to: str, busy: fn(Node) -> bool) -> i32 {
+    var a: Node; var b: Node;
+    var la: str; var lb: str;
+    var ino = 0; var old = 0; var hole = 0;
+    var r = node_find(from, &a, true, &la);
+    if r < 0 { return r; }
+    r = node_find(to, &b, true, &lb);
+    if r < 0 { return r; }
+    if a.mnt < Mnt.Home || b.mnt < Mnt.Home { return Err.ReadOnly; }
+    if a.mnt != b.mnt { return Err.Denied; }                      // copy across disks instead
+    if !_good_name(lb) { return Err.BadArg; }
+    let v = &_vols[a.mnt];
+    _room(v);
+    let pos = _dir_find(a, la, &ino, null);
+    if pos < 0 { return Err.NotFound; }
+    if from == to { return 0; }
+    if str_starts(to, from) && to[from.len] == '/' { return Err.BadArg; }   // into itself
+    let there = _dir_find(b, lb, &old, &hole);
+    if there >= 0 {                                               // takes the place of a file
+        let o = Node { mnt: b.mnt, ino: old };
+        if node_kind(o) == 2 { return Err.Exists; }
+        if node_kind(Node { mnt: a.mnt, ino: ino }) == 2 { return Err.NotDir; }
+        if busy(o) { return Err.Denied; }
+        _urgent = true;
+        r = _dir_put(b, there, lb, ino);
+        _urgent = false;
+        if r < 0 { return r; }
+        _drop(v, old);
+    } else {
+        r = _dir_put(b, hole, lb, ino);
+        if r < 0 { return r; }
+    }
+    return _dir_clear(a, pos);
+}
+// Writes "kind name 0" entries; returns the bytes needed for all of them.
+fn node_list(d: Node, buf: *u8, max_len: i32) -> i32 {
+    if node_kind(d) != 2 { return Err.NotDir; }
+    var need = 0;
+    match d.mnt {
+        Mnt.Root => { _put_ent(2, "home", buf, max_len, &need); _put_ent(2, "sys", buf, max_len, &need); _put_ent(2, "tmp", buf, max_len, &need); }
+        Mnt.Sys => { for i in 0.._sys_n { if _sys[i].parent == d.ino { _put_ent(_sys[i].kind, _sys_name(i), buf, max_len, &need); } } }
+        else => {
+            var e: [64]_DirEnt;
+            for var pos = 0; pos < node_size(d); pos += BLOCK {
+                let n = node_read(d, pos, (&e[0]) as *u8, BLOCK) / 64;
+                for i in 0..n { if e[i].ino != 0 { _put_ent(_vols[d.mnt].ino[e[i].ino].kind, _name_of(&e[i]), buf, max_len, &need); } }
+            }
+        }
+    }
+    return need;
+}
+fn _put_ent(kind: i32, name: str, buf: *u8, max_len: i32, need: *i32) {
+    let at = *need;
+    *need = at + name.len + 2;
+    if *need > max_len { return; }
+    buf[at] = kind;
+    memcopy(buf + at + 1, name, name.len);
+    buf[at + 1 + name.len] = 0;
+}
+fn fs_free_kb(m: i32) -> i32 { let v = &_vols[m]; return max(v.free + v.pending - _RESERVE, 0) * 4; }
+// Size and free space in KB, files and directories (without the top one) and the most there can be.
+fn fs_info(m: i32, out: *DiskInfo) {
+    if m == Mnt.Sys { *out = DiskInfo { total_kb: disk_blocks(0) * 4, free_kb: 0, files: _sys_n, most: _sys_n }; return; }
+    if m == Mnt.Root { *out = DiskInfo {}; return; }
+    let v = &_vols[m];
+    var n = 0;
+    for i in 1.._INODES { if v.ino[i].kind != 0 { n++; } }
+    *out = DiskInfo { total_kb: (v.blocks - _FIRST) * 4, free_kb: fs_free_kb(m), files: n - 1, most: _INODES - 2 };
+}

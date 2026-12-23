@@ -1,0 +1,1058 @@
+// Hearth, the kernel: memory, processes, system calls, devices.
+//
+// The kernel is a loop. It hands the CPU to one program with k_run, which returns when that
+// program traps; it handles the trap, looks at the devices, repaints if needed and picks the
+// next program. A system call that has to wait marks the program as blocked and rewinds it, so
+// the same call simply runs again when there is news. There is one kernel stack and the kernel
+// itself is never interrupted.
+import "lib/core.tlw";
+import "lib/heap.tlw";
+import "lib/sys_types.tlw";
+import "lib/glyph.tlw";
+import "os/fs.tlw";
+import "os/wm.tlw";
+
+const PAGE = 4096;
+const CODE_BASE = 0x11000;
+const CODE_END = 0x810000;
+const MAX_PROC = 64;
+const MAX_HANDLE = 32;
+const EVENTS = 128;
+const MAX_CONN = 16;
+const PIPE = 16384;                      // bytes a pipe holds, a power of two
+const SPARE = 1024;                      // pages only the kernel may use, so that it never runs dry
+const OWN_PAGES = 1536;                  // the kernel's heap
+const NEVER = 0x3FFFFFFF;
+const HELD = 0x40000000;                 // added to a page owner: not for mem_put (stacks, surfaces)
+
+enum Wait { None = 0, Time = 1, Event = 2, Pipe = 4, Proc = 8 }
+enum H { Free = 0, File, PipeRead, PipeWrite, Null }
+struct Pipe { buf: [PIPE]u8, at: i32, len: i32, readers: i32, writers: i32, end: bool, mark: i32 }   // end: one reader gets "end of file"
+struct File { node: Node, pos: i32, mode: i32, refs: i32, path: str }      // shared by the handles children inherit
+struct Handle { kind: i32, file: *File, pipe: *Pipe }
+struct Proc {
+    ctx: [64]i32,                         // first: pc, r1..r31, then f0..f15
+    pid: i32, state: i32, stopped: bool,  // state: 0 free, 1 ready, 2 waiting
+    wait: i32, wake: i32, retry: bool, polled: i32,
+    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, behind: bool, unsaved: bool,
+    code: i32, code_size: i32,
+    h: [MAX_HANDLE]Handle,
+    cwd: str, watch: [4]str,              // directories whose changes it wants to hear of
+    ev: [EVENTS]Event, ev_at: i32, ev_n: i32
+}
+var procs: [MAX_PROC]*Proc;
+var _gen: i32;
+var _exits: [512]i32;                     // pid, code pairs of the last programs that ended
+var _exit_at: i32;
+var _conns: [MAX_CONN]i32;                // owner pid, 0 = free
+var _clip: str;
+var _now: i32;
+var _shell: i32;                          // pid of the desktop
+var _idle_us: i32; var _idle_ms: i32;     // time spent waiting for something to do
+
+// ---- what the core library needs ----------------------------------------------------------
+var _out: StrBuf;
+fn rt_out() -> *StrBuf { return &_out; }
+fn rt_out_done() { _console(_out.str()); _out.clear(); }
+fn rt_panic_begin(at: str) -> *StrBuf { _out.clear(); _out.add("kernel panic: "); _out.add(at); return &_out; }
+fn rt_panic_end() { _out.add("\n"); _console(_out.str()); port_out(0x02, 1); port_out(0x01, 2); loop { cpu_break(); } }
+fn rt_pages(bytes: i32) -> *u8 {
+    let a = _pool_get(&_own, bytes, 0);
+    if a == 0 { return k_pages(bytes, 0); }
+    mem_hint(a as *u8, (bytes + PAGE - 1) & -PAGE, 1);
+    memfill(a as *u8, 0, bytes);
+    return a as *u8;
+}
+fn rt_pages_free(p: *u8) { if _pool_run(&_own, p as i32) >= 0 { _pool_put(&_own, p as i32); } else { k_pages_free(p); } }
+fn _console(s: str) { for c in s { port_out(0, c); } }
+fn klog(s: str) { _console(s); _console("\n"); }
+
+asm fn cpu_wait() { wfi
+    ret }
+asm fn cpu_break() { brk 99
+    ret }
+
+// ---- entering and leaving programs -----------------------------------------------------------
+var _stack: [65536]u8;
+var _thread: [4]i32;
+asm fn k_start() {
+    li sp, &_stack
+    li t0, 65520
+    add sp, sp, t0
+    li tp, &_thread
+    li t0, &_stack
+    addi t0, t0, 4096
+    sw t0, 0(tp)
+    call &k_main
+    brk 1
+}
+// Runs a program until it traps. Its registers live in ctx meanwhile.
+asm fn k_run(ctx: *i32) {
+    addi sp, sp, -128
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    sw s4, 16(sp)
+    sw s5, 20(sp)
+    sw s6, 24(sp)
+    sw s7, 28(sp)
+    sw s8, 32(sp)
+    sw s9, 36(sp)
+    sw s10, 40(sp)
+    sw s11, 44(sp)
+    sw tp, 48(sp)
+    sw ra, 52(sp)
+    fst f8, 56(sp)
+    fst f9, 64(sp)
+    fst f10, 72(sp)
+    fst f11, 80(sp)
+    fst f12, 88(sp)
+    fst f13, 96(sp)
+    fst f14, 104(sp)
+    fst f15, 112(sp)
+    wrs sp, 7
+    wrs a0, 8
+    lis t0, 3
+    wrs t0, 1
+    lw t0, 0(a0)
+    wrs t0, 2
+    li t0, &k_trap
+    wrs t0, 6
+    fld f0, 128(a0)
+    fld f1, 136(a0)
+    fld f2, 144(a0)
+    fld f3, 152(a0)
+    fld f4, 160(a0)
+    fld f5, 168(a0)
+    fld f6, 176(a0)
+    fld f7, 184(a0)
+    fld f8, 192(a0)
+    fld f9, 200(a0)
+    fld f10, 208(a0)
+    fld f11, 216(a0)
+    fld f12, 224(a0)
+    fld f13, 232(a0)
+    fld f14, 240(a0)
+    fld f15, 248(a0)
+    lw a1, 8(a0)
+    lw a2, 12(a0)
+    lw a3, 16(a0)
+    lw a4, 20(a0)
+    lw a5, 24(a0)
+    lw a6, 28(a0)
+    lw a7, 32(a0)
+    lw t0, 36(a0)
+    lw t1, 40(a0)
+    lw t2, 44(a0)
+    lw t3, 48(a0)
+    lw t4, 52(a0)
+    lw t5, 56(a0)
+    lw t6, 60(a0)
+    lw s0, 64(a0)
+    lw s1, 68(a0)
+    lw s2, 72(a0)
+    lw s3, 76(a0)
+    lw s4, 80(a0)
+    lw s5, 84(a0)
+    lw s6, 88(a0)
+    lw s7, 92(a0)
+    lw s8, 96(a0)
+    lw s9, 100(a0)
+    lw s10, 104(a0)
+    lw s11, 108(a0)
+    lw at, 112(a0)
+    lw tp, 116(a0)
+    lw sp, 120(a0)
+    lw ra, 124(a0)
+    lw a0, 4(a0)
+    eret
+}
+asm fn k_trap() {
+    wrs at, 9
+    rds at, 8
+    sw a0, 4(at)
+    sw a1, 8(at)
+    sw a2, 12(at)
+    sw a3, 16(at)
+    sw a4, 20(at)
+    sw a5, 24(at)
+    sw a6, 28(at)
+    sw a7, 32(at)
+    sw t0, 36(at)
+    sw t1, 40(at)
+    sw t2, 44(at)
+    sw t3, 48(at)
+    sw t4, 52(at)
+    sw t5, 56(at)
+    sw t6, 60(at)
+    sw s0, 64(at)
+    sw s1, 68(at)
+    sw s2, 72(at)
+    sw s3, 76(at)
+    sw s4, 80(at)
+    sw s5, 84(at)
+    sw s6, 88(at)
+    sw s7, 92(at)
+    sw s8, 96(at)
+    sw s9, 100(at)
+    sw s10, 104(at)
+    sw s11, 108(at)
+    sw tp, 116(at)
+    sw sp, 120(at)
+    sw ra, 124(at)
+    rds t0, 9
+    sw t0, 112(at)
+    rds t0, 2
+    sw t0, 0(at)
+    fst f0, 128(at)
+    fst f1, 136(at)
+    fst f2, 144(at)
+    fst f3, 152(at)
+    fst f4, 160(at)
+    fst f5, 168(at)
+    fst f6, 176(at)
+    fst f7, 184(at)
+    fst f8, 192(at)
+    fst f9, 200(at)
+    fst f10, 208(at)
+    fst f11, 216(at)
+    fst f12, 224(at)
+    fst f13, 232(at)
+    fst f14, 240(at)
+    fst f15, 248(at)
+    lis t0, 0
+    wrs t0, 6
+    rds sp, 7
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    lw s4, 16(sp)
+    lw s5, 20(sp)
+    lw s6, 24(sp)
+    lw s7, 28(sp)
+    lw s8, 32(sp)
+    lw s9, 36(sp)
+    lw s10, 40(sp)
+    lw s11, 44(sp)
+    lw tp, 48(sp)
+    lw ra, 52(sp)
+    fld f8, 56(sp)
+    fld f9, 64(sp)
+    fld f10, 72(sp)
+    fld f11, 80(sp)
+    fld f12, 88(sp)
+    fld f13, 96(sp)
+    fld f14, 104(sp)
+    fld f15, 112(sp)
+    addi sp, sp, 128
+    ret
+}
+
+// ---- memory ------------------------------------------------------------------------------
+// Two page pools (data and code). Each keeps, for every run of pages, its length and owner at
+// the run's first page; owner -1 marks a free run.
+struct Pool { base: i32, pages: i32, len: *i32, owner: *i32, hint: i32, free: i32, spare: i32 }
+var _mem: Pool;
+var _own: Pool;
+var _code: Pool;
+fn _pool_init(p: *Pool, base: i32, pages: i32, tables: *i32) {
+    p.base = base; p.pages = pages; p.len = tables; p.owner = tables + pages; p.free = pages;
+    p.len[0] = pages;
+    p.owner[0] = -1;
+}
+fn _pool_get(p: *Pool, bytes: i32, pid: i32) -> i32 {
+    if bytes <= 0 || bytes > p.pages * PAGE { return 0; }
+    let want = (bytes + PAGE - 1) / PAGE;
+    if pid != 0 && p.free - want < p.spare { return 0; }
+    for pass in 0..2 {
+        var i = pass == 0 ? p.hint : 0;
+        while i < p.pages {
+            if p.owner[i] == -1 {
+                while i + p.len[i] < p.pages && p.owner[i + p.len[i]] == -1 { p.len[i] += p.len[i + p.len[i]]; }
+                if p.len[i] >= want {
+                    if p.len[i] > want { p.len[i + want] = p.len[i] - want; p.owner[i + want] = -1; }
+                    p.len[i] = want; p.owner[i] = pid;
+                    p.free -= want;
+                    p.hint = i + want < p.pages ? i + want : 0;
+                    return p.base + i * PAGE;
+                }
+            }
+            i += p.len[i];
+        }
+    }
+    p.hint = 0;                                   // free runs were merged: the old hint may lie inside one
+    return 0;
+}
+fn _pool_run(p: *Pool, addr: i32) -> i32 {        // index of the run starting at addr, or -1
+    let i = (addr - p.base) / PAGE;
+    if addr < p.base || i >= p.pages || (addr & (PAGE - 1)) != 0 || p.len[i] <= 0 || p.owner[i] < 0 { return -1; }
+    return i;
+}
+fn _pool_put(p: *Pool, addr: i32) {
+    let i = _pool_run(p, addr);
+    if i < 0 { panic("bad page free ", hex(addr)); }
+    // len of pages inside a run may be stale, so mark it again when merging
+    p.owner[i] = -1;
+    p.free += p.len[i];
+    p.hint = min(p.hint, i);
+}
+fn _pool_put_all(p: *Pool, pid: i32) {
+    var i = 0;
+    while i < p.pages { if (p.owner[i] & ~HELD) == pid { p.owner[i] = -1; p.free += p.len[i]; } i += p.len[i]; }
+    p.hint = 0;
+}
+fn _pool_count(p: *Pool, pid: i32) -> i32 {
+    var i = 0;
+    var n = 0;
+    while i < p.pages { if (p.owner[i] & ~HELD) == pid { n += p.len[i]; } i += p.len[i]; }
+    return n;
+}
+fn k_pages(bytes: i32, pid: i32) -> *u8 {
+    let a = _pool_get(&_mem, bytes, pid);
+    if a != 0 { let n = (bytes + PAGE - 1) & -PAGE; mem_hint(a as *u8, n, 1); memfill(a as *u8, 0, n); }
+    return a as *u8;
+}
+fn k_pages_free(p: *void) { _pool_put(&_mem, p as i32); }
+fn k_ms() -> i32 { return _now; }
+
+// ---- processes ------------------------------------------------------------------------------
+fn proc_of(pid: i32) -> *Proc { let p = procs[pid & (MAX_PROC - 1)]; return p != null && p.pid == pid ? p : null; }
+
+struct _Lx { magic: i32, code: i32, data: i32, bss: i32, entry: i32, relocs: i32, stack: i32, spare: i32 }
+// Loads and starts a program. args: strings in any memory; they are copied.
+fn spawn(path: str, args: []str, parent: *Proc, hin: i32, hout: i32) -> i32 {
+    var n: Node;
+    var head: _Lx;
+    var r = node_find(path, &n, false, null);
+    if r < 0 { return r; }
+    if node_kind(n) != 1 { return Err.IsDir; }
+    if node_read(n, 0, (&head) as *u8, 32) < 32 || head.magic != 0x314B4357 { return Err.BadArg; }
+    // a damaged file must not make the loader write outside the program
+    let most = 1 << 26;
+    if head.code <= 0 || head.code > most || head.data < 0 || head.data > most || head.bss < 0 || head.bss > most * 8 || head.relocs < 0 || head.relocs > most / 4
+        || 32 + head.code + head.data + head.relocs * 4 > node_size(n) || head.entry < 0 || head.entry >= head.code || (head.entry & 15) != 0 || head.stack < 0 || head.stack > most { return Err.BadArg; }
+    var slot = 1;
+    while slot < MAX_PROC && procs[slot] != null { slot++; }
+    if slot == MAX_PROC { return Err.TooMany; }
+    _gen = _gen % 0xFFFFF + 1;                       // never 0: then a pid could be RAM_OWNER
+    let pid = slot | _gen << 6;
+    var extra = 16 + args.len * 8;                   // argument strings live above the stack
+    for a in args { extra += a.len; if extra > most { return Err.NoSpace; } }
+    let stack = max(head.stack, 262144);
+    let code = _pool_get(&_code, head.code, pid);
+    let data = k_pages(head.data + head.bss + 16, pid | HELD);
+    let st = k_pages(PAGE + stack + extra, pid | HELD);
+    let rel = k_pages(head.relocs * 4 + 4, pid) as *u32;
+    if code == 0 || data == null || st == null || rel == null { _pool_put_all(&_code, pid); _pool_put_all(&_mem, pid); return Err.NoSpace; }
+    node_read(n, 32, code as *u8, head.code);
+    node_read(n, 32 + head.code, data, head.data);
+    node_read(n, 32 + head.code + head.data, rel as *u8, head.relocs * 4);
+    for i in 0..head.relocs {
+        let x = rel[i];
+        let off = (x & 0x3FFFFFFF) as i32;
+        let in_data = (x >> 30 & 1) != 0;
+        if off > (in_data ? head.data : head.code) - 4 { continue; }
+        let at = (off + (in_data ? data as i32 : code)) as *i32;
+        *at += (x >> 31) != 0 ? data as i32 : code;
+    }
+    k_pages_free(rel);
+    code_changed(code, head.code);
+    let p = k_pages(sizeof(Proc), 0) as *Proc;
+    if p == null { _pool_put_all(&_code, pid); _pool_put_all(&_mem, pid); return Err.NoSpace; }
+    p.pid = pid; p.state = 1; p.code = code; p.code_size = head.code;
+    p.name = str_dup(path);
+    p.parent = parent != null ? parent.pid : 0;
+    p.cwd = str_dup(parent != null ? parent.cwd : "/home");
+    let top = st + PAGE + stack;
+    var text = top + 16 + args.len * 8;
+    let list = (top + 8) as *str;
+    for i in 0..args.len { memcopy(text, args[i], args[i].len); list[i] = slice_of(text, args[i].len); text += args[i].len; }
+    *(st as *i32) = (st + PAGE + 4096) as i32;       // stack limit
+    *((st + 4) as *i32) = top as i32;                // upper end of the stack
+    p.ctx[0] = code + head.entry;
+    p.ctx[1] = list as i32; p.ctx[2] = args.len;
+    p.ctx[29] = st as i32; p.ctx[30] = (top - 16) as i32;
+    if parent != null {
+        if hin >= 0 && hin < MAX_HANDLE { _inherit(&p.h[0], &parent.h[hin]); }
+        if hout >= 0 && hout < MAX_HANDLE {
+            _inherit(&p.h[1], &parent.h[hout]);           // messages (handle 2) go where the parent's go, or to the terminal
+            if parent.h[2].kind != H.Free { _inherit(&p.h[2], &parent.h[2]); }
+            else if p.h[1].kind == H.PipeWrite && p.h[1].pipe.mark != 0 { _inherit(&p.h[2], &p.h[1]); }
+        }
+    }
+    procs[slot] = p;
+    print("start ", pid, " ", path, " code ", hex(code), " data ", hex(data), "\n");
+    return pid;
+}
+fn _inherit(to: *Handle, from: *Handle) {
+    *to = *from;
+    if to.kind == H.PipeRead { to.pipe.readers++; } else if to.kind == H.PipeWrite { to.pipe.writers++; } else if to.kind == H.File { to.file.refs++; }
+}
+var _voice: [4]i32;                               // which program makes a sound
+fn _font_file(name: str) -> []u8 {        // letters that few titles need are read when one does
+    var none: []u8; var p: [64]u8; let dir = "/sys/share/font/";
+    if dir.len + name.len > 64 { return none; }
+    memcopy(&p[0], dir, dir.len); memcopy(&p[dir.len], name, name.len);
+    var n: Node; var leaf: str;
+    if node_find(p[..dir.len + name.len], &n, false, &leaf) < 0 { return none; }
+    let b = new [node_size(n)]u8;
+    let k = node_read(n, 0, b.ptr, b.len);
+    return b[..max(k, 0)];
+}
+fn proc_end(p: *Proc, code: i32) {
+    _silence(p);
+    for i in 0..MAX_PROC { let q = procs[i]; if q != null && q.parent == p.pid { q.parent = p.parent; } }
+    wm_close_all(p.pid);
+    for i in 0..MAX_HANDLE { _close(&p.h[i]); }
+    for i in 0..MAX_CONN { if _conns[i] == p.pid { port_out(0x50, i); port_out(0x58, 0); _conns[i] = 0; } }
+    _pool_put_all(&_code, p.pid);
+    _pool_put_all(&_mem, p.pid);
+    _exits[_exit_at] = p.pid; _exits[_exit_at + 1] = code; _exit_at = (_exit_at + 2) & 511;
+    procs[p.pid & (MAX_PROC - 1)] = null;
+    if p.unsaved { _tell_unsaved(); }
+    free(p.name); free(p.cwd);
+    for i in 0..4 { free(p.watch[i]); }
+    k_pages_free(p);
+    _wake(Wait.Proc);
+    fs_commit();
+    if p.pid == _shell { _shell = 0; }
+}
+var _some_unsaved: bool;                  // the browser asks before the page is closed while a program has unsaved work
+fn _tell_unsaved() {
+    var any = false;
+    for i in 0..MAX_PROC { if procs[i] != null && procs[i].unsaved { any = true; } }
+    if any != _some_unsaved { _some_unsaved = any; port_out(0x26, any ? HostDo.Unsaved : HostDo.Saved); }
+}
+fn _wake(what: i32) { for i in 0..MAX_PROC { let p = procs[i]; if p != null && p.state == 2 && (p.wait & what) != 0 { p.state = 1; } } }
+// The program made a call that must wait: run the same call again when `what` happens.
+fn _block(p: *Proc, what: i32, ms: i32) {
+    if !p.retry { p.retry = true; p.wake = ms < 0 ? 0 : _now + ms; p.wait = what | (ms < 0 ? 0 : Wait.Time); }
+    p.state = 2;
+    p.ctx[0] -= 4;
+}
+// Is p a child, grandchild... of the process pid?
+// With `front`, what runs behind another program (and below it) does not count.
+fn _under(p: *Proc, pid: i32, front: bool) -> bool {
+    var q = p;
+    for i in 0..MAX_PROC { if front && q.behind { return false; } if q.parent == pid { return true; } q = proc_of(q.parent); if q == null { return false; } }
+    return false;
+}
+fn _is_behind(p: *Proc) -> bool { var q = p; while q != null { if q.behind { return true; } q = proc_of(q.parent); } return false; }
+fn _end_family(pid: i32, but: *Proc, front: bool) { for i in 0..MAX_PROC { let q = procs[i]; if q != null && q != but && _under(q, pid, front) { proc_end(q, 130); } } }
+fn _silence(p: *Proc) { for v in 0..4 { if _voice[v] == p.pid { _voice[v] = 0; port_out(0x60, v); port_out(0x62, 0); } } }
+// Memory the kernel cannot do without: ends the program that uses most.
+fn k_squeeze() -> bool {
+    var most = 0;
+    var big: *Proc = null;
+    for i in 0..MAX_PROC { let q = procs[i]; if q != null && q.pid != _shell { let n = _pool_count(&_mem, q.pid); if n > most { most = n; big = q; } } }
+    if big == null { return false; }
+    _crash(big, "the computer ran out of memory");
+    return true;
+}
+// Where the last program fell, for the one that started it (job(pid, Job.Fell, &words)): pc and return address
+// counted from the beginning of its code, the address of the code, how many words of the stack follow, the stack.
+var _fell: [256]i32; var _fell_pid: i32;
+fn _remember(p: *Proc) {
+    let sp = p.ctx[30]; let st = p.ctx[29];
+    _fell_pid = p.pid;
+    _fell[0] = p.ctx[0] - p.code; _fell[1] = p.ctx[31] - p.code; _fell[2] = p.code; _fell[3] = 0;
+    if (sp & 3) != 0 || !_ok(st, 8) { return; }
+    let top = *((st + 4) as *i32);
+    for i in 0..252 { if sp + i * 4 >= top || !_ok(sp + i * 4, 4) { break; } _fell[4 + i] = *((sp + i * 4) as *i32); _fell[3] = i + 1; }
+}
+fn _crash(p: *Proc, why: str) {
+    print("crash ", p.pid, " ", p.name, ": ", why, " pc ", hex(p.ctx[0]), " ra ", hex(p.ctx[31]), " sp ", hex(p.ctx[30]), "\n");
+    let i = str_rfind_char(p.name, '/');
+    var nm = p.name[i + 1..];
+    if str_ends(nm, ".lx") { nm = nm[..nm.len - 3]; }
+    let name = str_dup(nm);
+    let h = p.h[p.h[2].kind == H.PipeWrite ? 2 : 1];
+    if h.kind == H.PipeWrite && h.pipe.len + why.len + 64 < PIPE { _pipe_put(h.pipe, name); _pipe_put(h.pipe, ": "); _pipe_put(h.pipe, why); _pipe_put(h.pipe, "\n"); }
+    let gui = _has_window(p.pid);
+    let was_shell = p.pid == _shell;
+    _remember(p);
+    let path = str_dup(p.name); let words = str_dup(why);       // `why` may lie in the memory that goes away now
+    proc_end(p, 101);
+    if gui && !was_shell { let a: [2]str = [path, words]; spawn("/sys/apps/notice.lx", a, null, -1, -1); }
+    free(name); free(path); free(words);
+}
+fn _has_window(pid: i32) -> bool { for i in 0..MAX_WIN { if wins[i].used && wins[i].pid == pid { return true; } } return false; }
+
+// ---- events -----------------------------------------------------------------------------------
+fn k_event(pid: i32, e: *Event) {
+    let p = proc_of(pid);
+    if p == null { return; }
+    if p.ev_n > 0 {                                  // merge with the newest event where harmless
+        let l = &p.ev[(p.ev_at + p.ev_n - 1) & (EVENTS - 1)];
+        if l.kind == e.kind && l.win == e.win {
+            if e.kind == Ev.MouseMove && l.button == e.button { *l = *e; return; }
+            if e.kind == Ev.Wheel { l.button += e.button; return; }
+        }
+        if e.kind == Ev.Timer || e.kind == Ev.Resize || e.kind == Ev.Windows || e.kind == Ev.Pipe || e.kind == Ev.Net || e.kind == Ev.Paint || e.kind == Ev.DropFile || e.kind == Ev.Note || e.kind == Ev.Files {
+            for i in 0..p.ev_n { let q = &p.ev[(p.ev_at + i) & (EVENTS - 1)]; if q.kind == e.kind && q.win == e.win && (q.x == e.x || e.kind == Ev.Resize || e.kind == Ev.DropFile) { return; } }
+        }
+    }
+    // a key held down and the mouse must not fill the queue: that it was let go and a new size have to fit in
+    if p.ev_n >= EVENTS - 32 && (e.kind == Ev.MouseMove || (e.kind == Ev.KeyDown && (e.mods & Mod.Repeat) != 0)) { return; }
+    if e.kind == Ev.Close {                          // a program that ignores one is ended by the next
+        for i in 0..p.ev_n {
+            let q = &p.ev[(p.ev_at + i) & (EVENTS - 1)];
+            if q.kind == Ev.Close && q.win == e.win { if _now - p.asked > 1000 { _crash(p, "it did not answer any more"); } return; }
+        }
+        p.asked = _now;
+        if p.ev_n == EVENTS { p.ev_n--; }
+    }
+    if p.ev_n == EVENTS { return; }
+    p.ev[(p.ev_at + p.ev_n) & (EVENTS - 1)] = *e;
+    p.ev_n++;
+    if p.state == 2 && (p.wait & Wait.Event) != 0 { p.state = 1; }
+}
+
+// ---- handles -----------------------------------------------------------------------------------
+fn _close(h: *Handle) {
+    if h.kind == H.PipeRead { h.pipe.readers--; } else if h.kind == H.PipeWrite { h.pipe.writers--; }
+    else if h.kind == H.File { h.file.refs--; if h.file.refs == 0 { if h.file.path.len > 0 { _changed(h.file.path); free(h.file.path); } free(h.file); } }
+    let piped = h.kind == H.PipeRead || h.kind == H.PipeWrite;
+    h.kind = H.Free;
+    if piped { if h.pipe.readers == 0 && h.pipe.writers == 0 { k_pages_free(h.pipe); } else { _pipe_news(h.pipe); } }
+}
+fn _pipe_news(q: *Pipe) {
+    _wake(Wait.Pipe);
+    if q.len == 0 && q.writers > 0 && !q.end { return; }
+    for i in 0..MAX_PROC {
+        let p = procs[i];
+        if p == null { continue; }
+        for k in 0..MAX_HANDLE { if p.h[k].kind == H.PipeRead && p.h[k].pipe == q { var e = Event { kind: Ev.Pipe, x: k }; k_event(p.pid, &e); } }
+    }
+}
+fn _pipe_put(q: *Pipe, s: str) -> i32 {
+    let n = min(s.len, PIPE - q.len);
+    let to = (q.at + q.len) & (PIPE - 1);
+    let k = min(n, PIPE - to);
+    memcopy(&q.buf[to], s, k);
+    if n > k { memcopy(&q.buf[0], s.ptr + k, n - k); }
+    q.len += n;
+    _pipe_news(q);
+    return n;
+}
+// Something happened to the file or directory at path: tell whoever watches the directory it is in.
+fn _changed(path: str) {
+    let dir = path[..max(str_rfind_char(path, '/'), 1)];
+    for i in 0..MAX_PROC {
+        let p = procs[i];
+        if p == null { continue; }
+        for k in 0..4 { if p.watch[k] == dir { var e = Event { kind: Ev.Files, x: k }; k_event(p.pid, &e); } }
+    }
+}
+fn _new_handle(p: *Proc) -> i32 { for i in 3..MAX_HANDLE { if p.h[i].kind == H.Free { return i; } } return Err.TooMany; }
+fn _in_use(n: Node) -> bool {
+    for i in 0..MAX_PROC { let p = procs[i]; if p != null { for k in 0..MAX_HANDLE { let h = &p.h[k]; if h.kind == H.File && h.file.node.mnt == n.mnt && h.file.node.ino == n.ino { return true; } } } }
+    return false;
+}
+fn _open(p: *Proc, path: str, mode: i32) -> i32 {
+    var n: Node;
+    let i = _new_handle(p);
+    if i < 0 { return i; }
+    if path == "/dev/null" { p.h[i].kind = H.Null; return i; }
+    if path == "/dev/keys" {                                   // the keys of the terminal around us, also where handle 0 is something else
+        var q = p;
+        while q != null && !(q.h[0].kind == H.PipeRead && q.h[0].pipe.mark != 0) { q = proc_of(q.parent); }
+        if q == null { return Err.NotFound; }
+        _inherit(&p.h[i], &q.h[0]);
+        return i;
+    }
+    var r = node_find(path, &n, false, null);
+    if r == Err.NotFound && mode != 1 { r = node_create(path, 1, &n); }
+    if r < 0 { return r; }
+    if node_kind(n) == 2 { return Err.IsDir; }
+    if mode != 1 && n.mnt < Mnt.Home { return Err.ReadOnly; }
+    if mode == 2 { node_truncate(n); }
+    let f = new File { node: n, mode: mode, pos: mode == 4 ? node_size(n) : 0, refs: 1, path: mode == 1 ? "" : str_dup(path) };
+    p.h[i] = Handle { kind: H.File, file: f };
+    return i;
+}
+
+// ---- system calls -------------------------------------------------------------------------------
+fn _ok(p: i32, n: i32) -> bool { return n == 0 || (n > 0 && p >= CODE_BASE && p as u32 + n as u32 <= _ram_end && p as u32 + n as u32 > p as u32); }
+var _ram_end: u32;
+var _path: [512]u8;
+var _path2: [512]u8;
+fn _syscall(p: *Proc, n: i32) {
+    let a = p.ctx[1]; let b = p.ctx[2]; let c = p.ctx[3]; let d = p.ctx[4]; let e = p.ctx[5];
+    var r = 0;
+    let retry = p.retry;
+    if n >= 20 && n <= 37 && (n < 21 || (n >= 23 && n <= 27) || n == 29 || n == 30 || n == 37) {   // calls that start with a path
+        if !_ok(a, b) { p.ctx[1] = Err.BadArg; return; }
+        r = path_clean(p.cwd, slice_of(a as *u8, b), _path);
+        if r < 0 { p.ctx[1] = r; return; }
+    }
+    let path = _path[..max(r, 0)];
+    let pid = p.pid;
+    var nd: Node;
+    r = 0;
+    match n {
+        1 => { proc_end(p, a); return; }
+        2 => {
+            if !_ok(b, c) { r = Err.BadArg; }
+            else if a as u32 >= MAX_HANDLE { r = Err.BadArg; }
+            else {
+                let h = &p.h[a];
+                let s = slice_of(b as *u8, c);
+                if h.kind == H.File {
+                    let f = h.file;
+                    if f.mode == 1 { r = Err.ReadOnly; }
+                    else { if f.mode == 4 { f.pos = node_size(f.node); } r = node_write(f.node, f.pos, s.ptr, c); if r > 0 { f.pos += r; } }
+                }
+                else if h.kind == H.PipeWrite {
+                    if h.pipe.readers == 0 {          // nobody listens: a command line tool has no reason to go on
+                        if a == 1 && !_has_window(p.pid) { proc_end(p, 141); return; }
+                        r = Err.Closed;
+                    }
+                    else if c == 0 { h.pipe.end = true; _pipe_news(h.pipe); }
+                    else if h.pipe.len == PIPE { _block(p, Wait.Pipe, -1); return; }
+                    else { r = _pipe_put(h.pipe, s); }
+                }
+                else if h.kind == H.Null { r = c; }
+                else if a == 1 || a == 2 { r = min(c, 65536); _console(s[..r]); }
+                else { r = Err.BadArg; }
+            }
+        }
+        3 => {
+            if !_ok(b, c) || a as u32 >= MAX_HANDLE { r = Err.BadArg; }
+            else {
+                let h = &p.h[a];
+                if h.kind == H.File { r = node_read(h.file.node, h.file.pos, b as *u8, c); if r > 0 { h.file.pos += r; } }
+                else if h.kind == H.PipeRead {
+                    let q = h.pipe;
+                    if q.mark != 0 && c > 0 && _is_behind(p) { p.stopped = true; _wake(Wait.Proc); _block(p, Wait.Pipe, -1); return; }      // the keys belong to what runs in front
+                    if q.len == 0 && q.writers > 0 && c > 0 && !q.end { _block(p, Wait.Pipe, -1); return; }
+                    if q.len == 0 { q.end = false; }
+                    r = min(c, q.len);
+                    let k = min(r, PIPE - q.at);
+                    memcopy(b as *u8, &q.buf[q.at], k);
+                    if r > k { memcopy(b as *u8 + k, &q.buf[0], r - k); }
+                    q.at = (q.at + r) & (PIPE - 1); q.len -= r;
+                    if r > 0 { _wake(Wait.Pipe); }
+                }
+                else if a != 0 && h.kind != H.Null { r = Err.BadArg; }
+            }
+        }
+        4 => r = k_pages(a, p.pid) as i32,
+        5 => { let i = _pool_run(&_mem, a); if i < 0 || _mem.owner[i] != p.pid { r = Err.BadArg; } else { _pool_put(&_mem, a); } }
+        6 => r = port_in(0x10),
+        7 => r = port_in(0x11),
+        8 => { if _ok(a, 8) { (a as *i32)[0] = port_in(0x13); (a as *i32)[1] = port_in(0x14); } else { r = Err.BadArg; } }
+        9 => { if a > 0 && (!retry || p.wake - _now > 0) { _block(p, 0, a); return; } }
+        10 => {}
+        11 => r = port_in(0x04),
+        12 => { if !_ok(a, b) { _crash(p, "panic"); return; } let s = str_dup(slice_of(a as *u8, min(b, 1000))); _crash(p, s); free(s); return; }
+        13 => { if _ok(a, b) { _console(slice_of(a as *u8, min(b, 65536))); _console("\n"); } }
+        // the computer around us
+        14 => {
+            if !_ok(a, b) || !_ok(c, 12) { r = Err.BadArg; }
+            else {
+                let k = port_in(0x82);
+                if k > 0 { if k > b { r = Err.BadArg; } else { port_out(0x83, a); r = k; } }
+                *(c as *DropInfo) = DropInfo { size: port_in(0x84), left: port_in(0x80), coming: port_in(0x81) };
+            }
+        }
+        15 => {
+            let k = port_in(0x84) - a;
+            if !_ok(b, c) || a < 0 { r = Err.BadArg; }
+            else if k > 0 { var req: [3]i32 = [b, a, min(c, k)]; port_out(0x85, (&req[0]) as i32); r = req[2]; }
+        }
+        16 => port_out(0x86, 0),
+        17 => { if port_in(0x8A) == 0 { r = Err.Denied; } else { _asker = p.pid; port_out(0x8A, a); } }
+        18 => {
+            if port_in(0x89) == 0 { r = Err.Denied; }
+            else if a < 2 && !_ok(b, c) { r = Err.BadArg; }
+            else if a != 0 && _giver != p.pid { r = Err.Again; }       // someone else began one meanwhile
+            else {
+                var s = slice_of(b as *u8, c);
+                if a == 0 { _giver = p.pid; port_out(0x87, (&s) as i32); } else if a == 1 { port_out(0x88, (&s) as i32); } else { _giver = 0; port_out(0x89, a == 2 ? 1 : 0); }
+            }
+        }
+        19 => { if a == HostDo.Unsaved || a == HostDo.Saved { p.unsaved = a == HostDo.Unsaved; _tell_unsaved(); } else if a >= 0 { port_out(0x26, a); } r = port_in(0x26); }
+        20 => r = c >= 1 && c <= 4 ? _open(p, path, c) : Err.BadArg,
+        21 => { if a as u32 >= MAX_HANDLE || p.h[a].kind == H.Free { r = Err.BadArg; } else { let w = p.h[a].kind == H.File && p.h[a].file.mode != 1; _close(&p.h[a]); if w { fs_commit(); } } }
+        22 => {
+            if a as u32 >= MAX_HANDLE || p.h[a].kind != H.File { r = Err.BadArg; }
+            else { let f = p.h[a].file; let q = (c == 0 ? 0 : c == 1 ? f.pos : node_size(f.node)) + b; if q < 0 { r = Err.BadArg; } else { f.pos = q; r = q; } }
+        }
+        23 => {
+            r = _ok(c, 16) ? node_find(path, &nd, false, null) : Err.BadArg;
+            if r >= 0 { *(c as *Stat) = Stat { kind: node_kind(nd), size: node_size(nd), mtime: node_mtime(nd), readonly: nd.mnt < Mnt.Home ? 1 : 0 }; }
+        }
+        24 => { r = node_create(path, 2, &nd); fs_commit(); _changed(path); }
+        25 => { r = node_remove(path, _in_use); fs_commit(); _changed(path); }
+        26 => {
+            if !_ok(c, d) { r = Err.BadArg; }
+            else { let k = path_clean(p.cwd, slice_of(c as *u8, d), _path2); r = k < 0 ? k : node_rename(path, _path2[..k], _in_use); fs_commit(); if r >= 0 { _changed(path); _changed(_path2[..k]); } }
+        }
+        27 => { r = node_find(path, &nd, false, null); if r >= 0 { r = _ok(c, d) ? node_list(nd, c as *u8, d) : Err.BadArg; } }
+        28 => fs_commit(),
+        29 => {
+            r = _ok(c, 16) ? node_find(path, &nd, false, null) : Err.BadArg;
+            if r >= 0 { fs_info(nd.mnt, c as *DiskInfo); }
+        }
+        30 => {
+            if d < 0 || d > 512 || !_ok(c, d * 8) { r = Err.BadArg; }
+            else {
+                let args = slice_of(c as *str, d);
+                for s in args { if !_ok(s.ptr as i32, s.len) { r = Err.BadArg; } }
+                if r == 0 { r = spawn(path, args, p, e, p.ctx[6]); }
+            }
+        }
+        31 => {
+            if proc_of(a) != null && a != p.pid { _block(p, Wait.Proc, -1); return; }
+            r = _exit_of(a);
+        }
+        32 => { let q = proc_of(a); if q == null { r = Err.NotFound; } else { proc_end(q, 130); if q == p { return; } } }
+        33 => {
+            let x = _new_handle(p);
+            if !_ok(a, 8) { r = Err.BadArg; }
+            else if x < 0 { r = x; }
+            else {
+                p.h[x].kind = H.PipeRead;
+                let y = _new_handle(p);
+                let q = y < 0 ? null : k_pages(sizeof(Pipe), RAM_OWNER) as *Pipe;
+                if q == null { p.h[x].kind = H.Free; r = y < 0 ? y : Err.NoSpace; }
+                else {
+                    q.readers = 1; q.writers = 1;
+                    p.h[x].pipe = q; p.h[y].kind = H.PipeWrite; p.h[y].pipe = q;
+                    (a as *i32)[0] = x; (a as *i32)[1] = y;
+                }
+            }
+        }
+        34 => {
+            if b < 0 || !_ok(a, min(b, 4096) * 64) { r = Err.BadArg; }
+            else {
+                for i in 0..MAX_PROC {
+                    let q = procs[i];
+                    if q == null { continue; }
+                    if r < b {
+                        let o = a as *ProcInfo + r;
+                        o.pid = q.pid; o.state = q.stopped ? 3 : q.state; o.mem_kb = (_pool_count(&_mem, q.pid) + _pool_count(&_code, q.pid)) * 4; o.cpu_ms = q.cpu_ms;
+                        memfill(&o.name[0], 0, 48);
+                        memcopy(&o.name[0], q.name, min(q.name.len, 47));
+                    }
+                    r++;
+                }
+            }
+        }
+        35 => r = p.pid,
+        36 => {
+            if a as u32 >= MAX_HANDLE { r = Err.BadArg; }
+            else { let h = &p.h[a]; if h.kind == H.PipeRead { r = h.pipe.len > 0 ? h.pipe.len : h.pipe.writers > 0 && !h.pipe.end ? 0 : Err.Closed; } else if h.kind == H.File { r = node_size(h.file.node) - h.file.pos; if r <= 0 { r = Err.Closed; } } else if h.kind == H.PipeWrite { r = PIPE - h.pipe.len; } else { r = a == 0 ? Err.Closed : Err.BadArg; } }
+        }
+        37 => { r = node_find(path, &nd, false, null); if r >= 0 { if node_kind(nd) != 2 { r = Err.NotDir; } else { free(p.cwd); p.cwd = str_dup(path); } } }
+        38 => { if !_ok(a, b) { r = Err.BadArg; } else { r = min(b, p.cwd.len); memcopy(a as *u8, p.cwd, r); } }
+        39 => match b {
+            Job.Interrupt, Job.End => {
+                let q = proc_of(a);
+                if q == null { r = Err.NotFound; }
+                else {
+                    _end_family(a, p, b == Job.Interrupt);
+                    if b == Job.Interrupt { q.intr = true; } else if q != p { proc_end(q, 130); }
+                }
+            }
+            Job.Detach => { let q = proc_of(a); if q == null { r = Err.NotFound; } else { q.parent = 0; } }
+            Job.Behind => { let q = proc_of(a); if q == null { r = Err.NotFound; } else { q.behind = true; } }
+            Job.Front => { let q = proc_of(a); if q == null { r = Err.NotFound; } else { q.behind = false; } }
+            Job.Stop, Job.Continue => {
+                for i in 0..MAX_PROC {
+                    let q = procs[i];
+                    if q == null || q == p || !(_under(q, a, b == Job.Stop) || (b == Job.Continue && q.pid == a)) || q.stopped == (b == Job.Stop) { continue; }
+                    q.stopped = !q.stopped; r++;
+                    if q.stopped { _silence(q); } else if q.state == 2 && q.wait == Wait.Pipe { q.state = 1; }      // it asks again, now from its new place
+                }
+                _wake(Wait.Proc);
+            }
+            Job.Await => {                                              // like call 31, but a stopped program counts too
+                let q = proc_of(a);
+                if q != null && q.stopped { r = Err.Again; }
+                else if q != null && q != p { _block(p, Wait.Proc, -1); return; }
+                else { r = _exit_of(a); }
+            }
+            Job.Alive => { if proc_of(a) == null { r = Err.NotFound; } }
+            Job.Interrupted => { r = p.intr ? 1 : 0; p.intr = false; }
+            Job.Fell => { if a != _fell_pid || a == 0 { r = Err.NotFound; } else if !_ok(c, 1024) { r = Err.BadArg; } else { memcopy(c as *u8, &_fell[0] as *u8, 1024); } }
+            else => r = Err.BadArg,
+        }
+        40 => { if !_ok(c, d) || a <= 0 || b <= 0 { r = Err.BadArg; } else { r = win_open(p.pid, a, b, slice_of(c as *u8, d), e); if r >= 0 { var ev = Event { kind: Ev.Paint, win: r }; k_event(p.pid, &ev); } if _notes_n > 0 { wm_tell_dock(Ev.Note, 0); } } }
+        41, 42, 43, 44, 46, 47, 49, 53, 54, 55, 74 => r = _window_call(p, n, a, b, c, d, e),
+        45 => {
+            if !_ok(a, 32) { r = Err.BadArg; }
+            else if p.ev_n > 0 {
+                let o = a as *Event;
+                *o = p.ev[p.ev_at];
+                p.ev_at = (p.ev_at + 1) & (EVENTS - 1);
+                p.ev_n--;
+                if o.kind == Ev.Resize { wm_resize_taken(o); }
+                p.polled = 0;
+                r = 1;
+            }
+            else if b == 0 { p.polled++; if p.polled > 200 && !retry { _block(p, Wait.Event, 1); return; } }   // busy polling: slow it down
+            else if b < 0 || !retry || p.wake - _now > 0 { _block(p, Wait.Event, b); return; }
+        }
+        48 => { if _ok(a, 8) { wm_screen(a as *[2]i32); } else { r = Err.BadArg; } }
+        50 => {
+            if !_ok(a, b) { r = Err.BadArg; }
+            else { r = _clip_new(b); if r == 0 { memcopy(_clip.ptr, a as *u8, b); port_out(0x72, (&_clip) as i32); } }
+        }
+        51 => { if !_ok(a, b) { r = Err.BadArg; } else { memcopy(a as *u8, _clip.ptr, min(b, _clip.len)); r = _clip.len; } }
+        52 => r = b >= 0 && _ok(a, min(b, 4096) * 64) ? wm_list(a as *WinInfo, b) : Err.BadArg,
+        56 => {
+            if !_ok(a, sizeof(SysInfo)) { r = Err.BadArg; }
+            else {
+                var w = 0; var k = 0;
+                for i in 0..MAX_PROC { if procs[i] != null { k++; } if wins[i].used { w++; } }
+                *(a as *SysInfo) = SysInfo { mem_kb: _mem.pages * 4, free_kb: max(_mem.free - SPARE, 0) * 4, busy_ms: _now - _idle_ms, up_ms: _now, procs: k, windows: w, fast: port_in(0x05), screen: port_in(0x20) | port_in(0x21) << 16 };
+            }
+        }
+        57 => {
+            if a as u32 >= MAX_HANDLE { r = Err.BadArg; }
+            else if p.h[a].kind == H.PipeRead || p.h[a].kind == H.PipeWrite { if b >= 0 { p.h[a].pipe.mark = b; } r = p.h[a].pipe.mark; }
+        }
+        58 => {
+            if a >= MAX_HANDLE || b as u32 >= MAX_HANDLE || (a >= 0 && p.h[a].kind == H.Free) { r = Err.BadArg; }
+            else if a != b { _close(&p.h[b]); if a >= 0 { _inherit(&p.h[b], &p.h[a]); } }
+        }
+        59 => {                                                         // memory for instructions made at run time
+            let i = b != 0 ? _pool_run(&_code, b) : -1;
+            if a == 0 { if b > 0 && b <= _code.pages * PAGE && _code.free - (b + PAGE - 1) / PAGE >= _code.pages / 4 { r = _pool_get(&_code, b, p.pid); } }
+            else if a == 1 {
+                if i < 0 || _code.owner[i] != p.pid || b == p.code { r = Err.BadArg; }
+                else { let k = _code.len[i] * PAGE; _pool_put(&_code, b); code_changed(b, k); }
+            }
+            else if a == 2 {
+                r = Err.BadArg;
+                var k = 0;
+                while c > 0 && k < _code.pages && _code.base + k * PAGE <= b {   // the run b lies in
+                    let end = _code.base + (k + _code.len[k]) * PAGE;
+                    if b < end { if _code.owner[k] == p.pid && c <= end - b { code_changed(b, c); r = 0; } break; }
+                    k += _code.len[k];
+                }
+            }
+            else { r = Err.BadArg; }
+        }
+        65 => {
+            if !_ok(a, b) || b <= 0 || b > 1000 { r = Err.BadArg; }
+            else if _notes_n == 8 { r = Err.TooMany; }
+            else { _notes[_notes_n] = str_dup(slice_of(a as *u8, b)); _notes_n++; wm_tell_dock(Ev.Note, 0); }
+        }
+        66 => {
+            if !_ok(a, b) { r = Err.BadArg; }
+            else if _notes_n > 0 {
+                r = min(b, _notes[0].len); memcopy(a as *u8, _notes[0], r); free(_notes[0]);
+                _notes_n--;
+                for i in 0.._notes_n { _notes[i] = _notes[i + 1]; }
+            }
+        }
+        67 => r = c > 0 && d > 0 && c <= 16384 && d <= 16384 && _ok(e, c * d * 4) ? wm_copy(rect(a, b, c, d), e as *u32) : Err.BadArg,
+        68 => {
+            if a as u32 >= 4 || !_ok(b, c) { r = Err.BadArg; }
+            else {
+                let k = path_clean(p.cwd, slice_of(b as *u8, c), _path);
+                if k < 0 { r = k; } else { var s: str; if c > 0 { s = str_dup(_path[..k]); } free(p.watch[a]); p.watch[a] = s; }
+            }
+        }
+        69 => r = wm_desk(a, b),
+        75 => { r = port_in(0x90); if !_ok(a, b) || b < 0 { r = Err.BadArg; } else if r > 0 && r <= b { port_out(0x90, a); } }
+        73 => { let w = win_find(a); if w == null || !_ok(b, 16) { r = Err.BadArg; } else { *(b as *Rect) = wm_frame(w); } }
+        72 => { let w = win_find(a); r = w == null ? Err.BadArg : wm_zone(w, b); }
+        60 => {
+            r = Err.TooMany;
+            if !_ok(a, b) || b > 255 { r = Err.BadArg; }                // longer than any name can be
+            else {
+                for i in 0..MAX_CONN {
+                    if _conns[i] != 0 { continue; }
+                    var req: [4]i32 = [a, b, c, d];
+                    _conns[i] = p.pid;
+                    port_out(0x50, i); port_out(0x51, (&req[0]) as i32);
+                    r = i;
+                    break;
+                }
+            }
+        }
+        61, 62, 63, 64 => {
+            if a as u32 >= MAX_CONN || _conns[a] != p.pid || (n < 63 && !_ok(b, c)) { r = Err.BadArg; }
+            else {
+                port_out(0x50, a);
+                let st = port_in(0x52);
+                if n == 63 { r = st; }
+                else if n == 64 { port_out(0x58, 0); _conns[a] = 0; }
+                else {
+                    port_out(0x53, b);
+                    if n == 61 { if st == 2 { port_out(0x54, c); r = port_in(0x57); if r == 0 && c > 0 { r = Err.Again; } } else { r = st == 1 ? Err.Again : Err.Closed; } }
+                    else { port_out(0x56, c); r = port_in(0x57); if r == 0 && c > 0 && (st == 1 || st == 2) { r = Err.Again; } else if r == 0 && st == 4 { r = Err.Closed; } }
+                }
+            }
+        }
+        70 => { port_out(0x60, a & 3); port_out(0x61, b); port_out(0x63, d); port_out(0x62, max(0, min(c, 255))); _voice[a & 3] = c > 0 ? p.pid : 0; }
+        71 => { if a == 2 { fs_erase(); } else { fs_commit(); } port_out(0x01, a == 0 ? 0 : 1); }
+        else => { print("unknown call ", n, " from ", p.name, "\n"); r = Err.BadArg; }
+    }
+    if proc_of(pid) != p { return; }                 // it asked twice to close its own window and was ended for that
+    p.retry = false;
+    p.ctx[1] = r;
+}
+fn _exit_of(pid: i32) -> i32 { for var i = 0; i < 512; i += 2 { if pid != 0 && _exits[i] == pid { return _exits[i + 1]; } } return Err.NotFound; }
+var _asker: i32;                          // who asked the user to choose files
+var _giver: i32;                          // who is handing a file to the user
+var _notes: [8]str; var _notes_n: i32;    // messages for the desktop
+fn _clip_new(n: i32) -> i32 {
+    let q = n > 0 && n <= 1 << 24 ? k_pages(n, RAM_OWNER) : null;      // it stays when the program is gone
+    if q == null && n > 0 { return Err.NoSpace; }
+    if _clip.ptr != null { k_pages_free(_clip.ptr); }
+    _clip = slice_of(q, n);
+    return 0;
+}
+fn _window_call(p: *Proc, n: i32, a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+    let w = win_find(a);
+    if w == null { return Err.BadArg; }
+    if n == 53 { wm_focus(w); return 0; }
+    if n == 54 { win_minimize(w); return 0; }
+    if w.pid != p.pid { return Err.Denied; }
+    match n {
+        41 => win_close(w),
+        42 => { if !_ok(b, 16) { return Err.BadArg; } win_surface(w, b as *Surface); }
+        43 => win_present(w, rect(b, c, d, e)),
+        44 => { if !_ok(b, c) { return Err.BadArg; } win_title(w, slice_of(b as *u8, c)); }
+        46 => wm_cursor(w, b),
+        47 => win_resize(w, b, c),
+        49 => { w.timer = b <= 0 ? 0 : max(b, 4); w.due = _now + w.timer; }
+        55 => win_move(w, b, c),
+        74 => { if port_in(0x90) == 0 { return Err.NotFound; } return wm_hole(w, rect(b, c, d, e)); }
+        else => {}
+    }
+    return 0;
+}
+
+// ---- devices and the main loop ------------------------------------------------------------------
+fn _poll_input() {
+    loop {
+        let t = port_in(0x30);
+        if t == 0 { return; }
+        let a = port_in(0x31); let b = port_in(0x32); let c = port_in(0x33);
+        match t {
+            1, 2 => wm_key(t, a, b, c),
+            3, 4, 5 => wm_mouse(t, a, b, c & 0xFF, c >> 8),
+            6 => wm_wheel(a, b, c, 0),
+            7 => { if _clip_new(port_in(0x70)) == 0 && _clip.len > 0 { port_out(0x71, _clip.ptr as i32); } }
+            8 => wm_display(a, b),
+            9 => {                                                      // a file came: to the window it was dropped on, or to who asked
+                if a < 0 && proc_of(_asker) != null { if _has_window(_asker) { var ev = Event { kind: Ev.DropFile, x: -1, y: -1 }; k_event(_asker, &ev); } }
+                else { wm_drop(a, b); }
+            }
+            10 => wm_away(a != 0),
+            11 => wm_hole_taken(),
+            else => {}
+        }
+    }
+}
+fn _poll_net() {
+    let news = port_in(0x59);
+    for i in 0..MAX_CONN { if (news >> i & 1) != 0 && _conns[i] != 0 { var e = Event { kind: Ev.Net, x: i }; k_event(_conns[i], &e); } }
+}
+// Wakes sleepers; returns ms until the next deadline.
+fn _timers() -> i32 {
+    var next = wm_timers(_now, NEVER);
+    for i in 0..MAX_PROC {
+        let p = procs[i];
+        if p == null || p.state != 2 || (p.wait & Wait.Time) == 0 { continue; }
+        if p.wake - _now <= 0 { p.state = 1; } else { next = min(next, p.wake - _now); }
+    }
+    return next;
+}
+fn _pick(turn: *i32) -> *Proc {
+    for n in 0..MAX_PROC {
+        *turn = (*turn + 1) & (MAX_PROC - 1);
+        let p = procs[*turn];
+        if p != null && p.state == 1 && !p.stopped { return p; }
+    }
+    return null;
+}
+fn _why(cause: i32, info: i32, info2: i32, sb: *StrBuf) {
+    match cause {
+        1 => format(sb, "illegal instruction"),
+        2 => { if info as u32 < 65536 { format(sb, "used a null pointer"); } else { format(sb, "bad memory address ", hex(info)); } }
+        3 => format(sb, "division by zero"),
+        4 => format(sb, "index ", info, " out of bounds, length ", info2),
+        5 => { if info == 2 { format(sb, "stack overflow"); } else { format(sb, "break ", info); } }
+        7 => format(sb, "privileged instruction"),
+        else => format(sb, "trap ", cause),
+    }
+}
+fn k_main() {
+    let kernel_end = (port_in(0x06) + 15) & -16;               // end of the kernel's code, data and bss
+    let data_end = port_in(0x07);
+    _ram_end = (65536 + port_in(0x03)) as u32;
+    let mem = (data_end + PAGE - 1) & -PAGE;
+    let pages = (_ram_end as i32 - mem) / PAGE;
+    let tables = (pages + (CODE_END - CODE_BASE) / PAGE + OWN_PAGES) * 8;
+    let first = (tables + PAGE - 1) / PAGE;
+    memfill(mem as *u8, 0, first * PAGE);
+    let kpages = first + OWN_PAGES;                            // then the kernel's heap, then everything else
+    _pool_init(&_mem, mem + kpages * PAGE, pages - kpages, mem as *i32);
+    _mem.spare = SPARE;
+    _pool_init(&_own, mem + first * PAGE, OWN_PAGES, (mem + pages * 8 + ((CODE_END - CODE_BASE) / PAGE) * 8) as *i32);
+    let code = (kernel_end + PAGE - 1) & -PAGE;
+    _pool_init(&_code, code, (CODE_END - code) / PAGE, (mem + pages * 8) as *i32);
+    fs_init();
+    if fs_repairs > 0 { _notes[0] = str_dup("The disk was damaged\nIt works again. Please look whether your files are complete; what lost its name is in the folder Recovered.\n/home"); _notes_n = 1; }
+    glyph_reader = _font_file;
+    wm_init(port_in(0x20), port_in(0x21));
+    _now = port_in(0x10);
+    print("Hearth: ", (_mem.free * 4) / 1024, " MB free, ", fs_free_kb(Mnt.Home), " KB on the user disk\n");
+
+    var turn = 0;
+    var painted = 0;
+    var shell_tries = 0;
+    var shell_at = 0;
+    var dirty_at = 0;
+    let none: []str = null;
+    loop {
+        _now = port_in(0x10);
+        if sreg_read(11) != 0 {
+            let q = sreg_read(11);
+            if q & 1 { port_in(0x12); }
+            if q & 8 { _poll_net(); }
+        }
+        _poll_input();
+        var next = _timers();
+        if _shell == 0 {
+            shell_tries = _now - shell_at < 3000 ? shell_tries + 1 : 1;
+            shell_at = _now;
+            if shell_tries > 5 { panic("the desktop keeps crashing"); }
+            _shell = spawn("/sys/apps/desktop.lx", none, null, -1, -1);
+            if _shell < 0 { panic("cannot start the desktop: ", _shell); }
+        }
+        if !fs_dirty() { dirty_at = _now; } else if _now - dirty_at > 4000 { fs_commit(); } else { next = min(next, dirty_at + 4001 - _now); }   // files kept open for long
+        let p = _pick(&turn);
+        if wm_dirty() && (p == null || _now - painted >= 12) { painted = _now; wm_compose(); }
+        if p == null {
+            port_out(0x12, next == NEVER ? 0 : max(next, 1));            // with nothing to come, nothing wakes the machine but input
+            let t = port_in(0x11);
+            cpu_wait();
+            _idle_us += port_in(0x11) - t;
+            _idle_ms += _idle_us / 1000; _idle_us %= 1000;
+            continue;
+        }
+        port_out(0x12, max(min(next, 8), 1));
+        let t0 = port_in(0x11);
+        k_run(&p.ctx[0]);
+        p.cpu_us += port_in(0x11) - t0;
+        p.cpu_ms += p.cpu_us / 1000; p.cpu_us %= 1000;
+        let cause = sreg_read(3);
+        if cause == 6 { _syscall(p, sreg_read(4)); }
+        else if cause < 16 {
+            var sb: StrBuf;
+            _why(cause, sreg_read(4), sreg_read(5), &sb);
+            _crash(p, sb.str());
+            sb.free();
+        }
+    }
+}
