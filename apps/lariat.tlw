@@ -1,0 +1,381 @@
+// Lariat: a spark that never stops trails a thread of light. Close a loop and everything inside
+// is caught. Arrow keys or mouse to steer.
+import "lib/game.tlw";
+
+const TH = Theme { bg: 0xFF1E120A, card: 0xFF3A2414, line: 0xFF6E4C30, ink: 0xFFF4F6EC, dim: 0xFFB0A088, accent: 0xFF6CE0FF, on_accent: 0xFF24180C };
+const PITCH = "Your spark never stands still and draws a thread behind it. Cross your own thread, and everything inside the loop is yours. Don't let your light run out.";
+const HELP = "Cross your own thread to close a loop: everything inside is caught.\n\nMany glints in one loop count far more than one at a time. Light runs down all the while; what you catch brings it back.\n\n# In the meadow\n[Glint] gold, the more the better\n[Twins] blue, worth a lot, but only both together\n[Burr] red and spiky: a loop around one tears\n[Gloom] dark, hunts you and bites through the thread. It can be caught too\n[Spool] white, makes the thread longer\n\n# Keys\n[Left Right] steer, or point with the mouse\n[Space] hurry (costs light), or hold the button\n[P] pause";
+const HEAD = 44;                                     // height of the bar at the top
+const MAXP = 160;                                    // points of the thread
+const GAP = 6.0;                                     // distance between them
+const SONG = Song { step: 130, lw: Wave.Triangle, lv: 26, bw: Wave.Triangle, bv: 26, lead_on: 3, bass_on: 0,
+    lead: "a4:2 b4 c#5:4 e4:2 f#4 a4:4 | c#5:2 b4 a4:4 f#4 e4 / e5:4 c#5 b4 a4 | b4:2 c#5 b4 a4 f#4:8 / f#4:2 a4 b4:4 c#5:2 b4 a4:4 | e4:8 _", order: "-aab-cab-c",
+    bass: "a2:8 e3 f#2 e2 / f#2:8 c#3 b2 e2", under: "aaabbaab" };
+enum Mode { Title, Play, Pause, Over }
+enum Kind { Glint, Twin, Burr, Gloom, Spool }
+struct Thing { kind: Kind, x: f64, y: f64, a: f64, v: f64, t: f64, mate: i32, stun: f64 }
+struct Pt { x: f64, y: f64 }
+struct Pop { x: f64, y: f64, t: f64, n: i32, c: u32 }
+struct Bit { x: f64, y: f64, vx: f64, vy: f64, t: f64, c: u32 }
+
+var gm: *Game;
+var rng: Rng;
+var mode: Mode;
+var W: f64; var H: f64;                              // the meadow
+var back: Surface;
+var things: Vec<Thing>;
+var next_mate: i32;
+var px: f64; var py: f64; var pa: f64;
+var pts: [MAXP]Pt; var np: i32; var thread: f64;     // thread = its greatest length
+var lights: f64; var score: i32; var level: i32; var caught: i32; var streak: i32; var biggest: i32;
+var t_gloom: f64; var t_all: f64; var shake: f64; var red: f64;
+var loop_p: [MAXP]Pt; var loop_n: i32; var loop_t: f64; var loop_bad: bool;
+var pops: Vec<Pop>; var bits: Vec<Bit>;
+var place: i32; var fingers: bool;
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Lariat", "lariat", 760, 540, WinFlag.Resizable | WinFlag.Centred, &TH);
+    rng = rng_new(random());
+    gm.song(&SONG);
+    field();
+    reset();
+    mode = Mode.Title;
+    while gm.next() {
+        if gm.ui.ev.kind == Ev.Resize { field(); }
+        if gm.tick && mode != Mode.Pause { var left = gm.dt; while left > 0 { step(min(left, 0.017)); left -= 0.017; } }
+        match gm.hit() {
+            'p', Key.Escape, Key.F1 => { if mode == Mode.Play { mode = Mode.Pause; gm.hush(); gm.ui.eat(); } }
+           
+            else => {}
+        }
+        if gm.blurred && mode == Mode.Play { mode = Mode.Pause; }
+        gm.animate = mode == Mode.Play || (mode == Mode.Title && gm.ui.focused) || (mode == Mode.Over && (bits.len > 0 || loop_t > 0));
+        if gm.paint { draw(); gm.done(); }
+    }
+    if mode == Mode.Play || mode == Mode.Pause { gm.record("best", score); }      // who closes the window keeps the points
+    return 0;
+}
+fn reset() {
+    things.clear(); pops.clear(); bits.clear();
+    px = W / 2; py = H / 2; pa = -PI / 2; np = 0;
+    thread = 430; lights = 100; score = 0; level = 1; caught = 0; streak = 0; biggest = 0;
+    t_gloom = 12; t_all = 0; loop_t = 0; shake = 0; red = 0;
+    for i in 0..9 { add(Kind.Glint); }
+    add(Kind.Burr);
+}
+fn away() -> Pt {                                    // a place not too near the spark
+    var p: Pt;
+    for i in 0..20 { p = Pt { x: rng.range(30, W - 30), y: rng.range(30, H - 30) }; if abs(p.x - px) + abs(p.y - py) > 190 { break; } }
+    return p;
+}
+fn add(k: Kind) {
+    let p = away();
+    var t = Thing { kind: k, x: p.x, y: p.y, a: rng.range(0, 6.28), v: k == Kind.Burr ? 16.0 : rng.range(18, 34), t: 0 };
+    if k == Kind.Twin {
+        next_mate++;
+        t.mate = next_mate;
+        things.push(t);
+        t.x = clamp(t.x + rng.range(-120, 120), 30, W - 30); t.y = clamp(t.y + rng.range(-120, 120), 30, H - 30); t.a += 2;
+    }
+    if k == Kind.Gloom { t.x = rng.below(2) == 0 ? -20.0 : W + 20; }
+    things.push(t);
+}
+fn count(k: Kind) -> i32 { var n = 0; for &t in things.items() { if t.kind == k { n++; } } return n; }
+fn burst(x: f64, y: f64, n: i32, c: u32, v: f64) { for i in 0..n { if bits.len < 260 { let a = rng.range(0, 6.28); let s = rng.range(0.2, 1) * v; bits.push(Bit { x: x, y: y, vx: gm_cos(a) * s, vy: gm_sin(a) * s, t: rng.range(0.3, 0.9), c: c }); } } }
+fn colour(k: Kind) -> u32 { match k { Kind.Glint => return 0xFF48B8FF, Kind.Twin => return 0xFFFFA850, Kind.Burr => return 0xFF4040F0, Kind.Gloom => return 0xFF8A3C6A, else => return 0xFFF0F0F0, } }
+
+fn step(dt: f64) {
+    t_all += dt;
+    // effects
+    if loop_t > 0 { loop_t -= dt; }
+    shake = max(0.0, shake - dt * 3); red = max(0.0, red - dt * 2);
+    for var i = pops.len - 1; i >= 0; i-- { let p = pops.at(i); p.t -= dt; p.y -= 34 * dt; if p.t <= 0 { pops.remove(i); } }
+    var n = 0;
+    for &b in bits.items() { b.t -= dt; b.x += b.vx * dt; b.y += b.vy * dt; b.vx *= 1 - 2 * dt; b.vy *= 1 - 2 * dt; if b.t > 0 { bits.data[n] = *b; n++; } }
+    bits.len = n;
+    if mode == Mode.Over { return; }
+    // the spark
+    let hurry = mode == Mode.Play && (gm.held[' '] || (gm.ui.down && gm.mouse && !fingers));      // a finger has to stay down to point
+    let speed = (185 + level * 4) * (hurry ? 1.55 : 1.0);
+    var turn = 0.0;
+    if mode == Mode.Title { turn = gm_sin(t_all * 0.7) * 2.6 + 1.3; }
+    else if gm.held[Key.Left] || gm.held['a'] { turn = -4.7; }
+    else if gm.held[Key.Right] || gm.held['d'] { turn = 4.7; }
+    else if gm.mouse && gm.ui.mx >= 0 {
+        let dx = gm.ui.mx - px; let dy = gm.ui.my - HEAD - py;
+        if dx * dx + dy * dy > 200 { turn = clamp(turn_to(pa, gm_atan2(dy, dx)) * 9, -4.9, 4.9); }
+    }
+    pa += turn * dt;
+    let ox = px; let oy = py;
+    px += gm_cos(pa) * speed * dt; py += gm_sin(pa) * speed * dt;
+    if px < 8 || px > W - 8 { pa = PI - pa; px = clamp(px, 8, W - 8); }
+    if py < 8 || py > H - 8 { pa = -pa; py = clamp(py, 8, H - 8); }
+    if np == 0 || far(&pts[np - 1], px, py) > GAP * GAP {
+        if np == MAXP { drop(1); }
+        pts[np] = Pt { x: px, y: py }; np++;
+        while np > (thread / GAP) as i32 { drop(1); }
+        close();
+    }
+    // the others
+    for i in 0..things.len {
+        let t = things.at(i);
+        t.t += dt;
+        if t.stun > 0 { t.stun -= dt; continue; }
+        if t.kind == Kind.Gloom {
+            let want = gm_atan2(py - t.y, px - t.x);
+            t.a += clamp(turn_to(t.a, want), -1.6 * dt, 1.6 * dt);
+            t.v = 74.0 + level * 5;
+        } else { t.a += gm_sin(t.t * 1.3 + i) * 1.6 * dt; }
+        t.x += gm_cos(t.a) * t.v * dt; t.y += gm_sin(t.a) * t.v * dt;
+        if t.kind != Kind.Gloom && (t.x < 16 || t.x > W - 16) { t.a = PI - t.a; t.x = clamp(t.x, 16, W - 16); }
+        if t.y < 16 || t.y > H - 16 { t.a = -t.a; t.y = clamp(t.y, 16, H - 16); }
+    }
+    if mode != Mode.Play { return; }
+    for var i = things.len - 1; i >= 0; i-- {        // Gloom bites
+        let t = things.at(i);
+        if t.kind != Kind.Gloom || t.stun > 0 { continue; }
+        var here = Pt { x: t.x, y: t.y };
+        if far(&here, px, py) < 320 {
+            lights -= 14; shake = 1; red = 1; streak = 0;
+            burst(px, py, 26, 0xFF8A3CB0, 160);
+            gm.play(2, Wave.Saw, 150, 190, 60, 300);
+            things.remove(i);
+            continue;
+        }
+        for k in 0..np - 3 { if far(&pts[k], t.x, t.y) < 64 { drop(k + 1); t.stun = 1.4; burst(t.x, t.y, 8, 0xFFE0C080, 70); gm.play(2, Wave.Noise, 90, 3000, 1200, 90); break; } }
+    }
+    lights -= (2.6 + level * 0.32 + (hurry ? 3.0 : 0.0)) * dt;
+    if lights <= 0 { over(); return; }
+    if count(Kind.Glint) < 8 + level / 2 { add(Kind.Glint); }
+    if count(Kind.Burr) < min(1 + level / 2, 6) { add(Kind.Burr); }
+    if level >= 2 && count(Kind.Twin) == 0 && rng.unit() < dt * 0.12 { add(Kind.Twin); }
+    if count(Kind.Spool) == 0 && thread < 780 && rng.unit() < dt * 0.035 { add(Kind.Spool); }
+    t_gloom -= dt;
+    if t_gloom <= 0 { t_gloom = max(4.0, 13.0 - level); if count(Kind.Gloom) < 1 + level / 2 { add(Kind.Gloom); gm.play(1, Wave.Sine, 90, 130, 90, 500); } }
+}
+fn far(p: *Pt, x: f64, y: f64) -> f64 { let dx = p.x - x; let dy = p.y - y; return dx * dx + dy * dy; }
+fn drop(n: i32) { np -= n; memcopy(&pts[0], &pts[0] + n, np * sizeof(Pt)); }
+// Does the newest piece of the thread cross an older one?
+fn close() {
+    if np < 8 { return; }
+    let a = pts[np - 2]; let b = pts[np - 1];
+    for var i = np - 5; i >= 1; i-- {
+        let c = &pts[i - 1]; let d = &pts[i];
+        let den = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x);
+        if abs(den) < 1e-9 { continue; }
+        let u = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / den;
+        let v = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / den;
+        if u < 0 || u > 1 || v < 0 || v > 1 { continue; }
+        loop_n = np - i;
+        memcopy(&loop_p[0], &pts[i], loop_n * sizeof(Pt));
+        loop_p[loop_n - 1] = Pt { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u };
+        catch_all();
+        pts[0] = b; np = 1;
+        return;
+    }
+}
+fn inside(x: f64, y: f64) -> bool {
+    var r = false;
+    var j = loop_n - 1;
+    for i in 0..loop_n {
+        let p = &loop_p[i]; let q = &loop_p[j];
+        if (p.y > y) != (q.y > y) && x < (q.x - p.x) * (y - p.y) / (q.y - p.y) + p.x { r = !r; }
+        j = i;
+    }
+    return r;
+}
+fn catch_all() {
+    var glints = 0; var glooms = 0; var pairs = 0; var spools = 0; var burr = false;
+    var sx = 0.0; var sy = 0.0;
+    for i in 0..loop_n { sx += loop_p[i].x; sy += loop_p[i].y; }
+    sx /= loop_n; sy /= loop_n;
+    loop_t = 0.45; loop_bad = false;
+    for &t in things.items() { if t.kind == Kind.Burr && inside(t.x, t.y) { burr = true; burst(t.x, t.y, 14, 0xFF5050FF, 120); } }
+    if burr {
+        loop_bad = true; red = 0.8; streak = 0;
+        if mode == Mode.Play { lights -= 8; }
+        if mode == Mode.Play { gm.play(2, Wave.Square, 100, 160, 80, 220); }
+        return;
+    }
+    for var i = things.len - 1; i >= 0; i-- {
+        let t = things.get(i);
+        if !inside(t.x, t.y) { continue; }
+        if t.kind == Kind.Twin {
+            var both = false;
+            for &o in things.items() { if o.kind == Kind.Twin && o.mate == t.mate && (o.x != t.x || o.y != t.y) && inside(o.x, o.y) { both = true; } }
+            if !both { var gone = true; for &o in things.items() { if o.kind == Kind.Twin && o.mate == t.mate && (o.x != t.x || o.y != t.y) { gone = false; } } if !gone { continue; } }
+            pairs++;                                 // counts both halves
+        }
+        else if t.kind == Kind.Glint { glints++; } else if t.kind == Kind.Gloom { glooms++; } else { spools++; }
+        burst(t.x, t.y, 9, colour(t.kind), 110);
+        t.v = -1;
+        *things.at(i) = t;
+    }
+    for var i = things.len - 1; i >= 0; i-- { if things.at(i).v < 0 { things.remove(i); } }
+    let all = glints + glooms + pairs + spools;
+    if all == 0 || mode != Mode.Play { return; }
+    if glints >= 3 { streak = min(streak + 1, 5); } else if glints > 0 { streak = 0; }
+    let got = (glints * glints * 10 + glooms * 40 + pairs * 75) * (1 + streak / 2);
+    score += got;
+    biggest = max(biggest, glints);
+    lights = min(100.0, lights + glints * (3.4 + glints * 0.5) + glooms * 6 + pairs * 7);
+    if glints >= 5 { gm.award("five"); }
+    if glooms > 0 { gm.award("gloom"); }
+    if pairs >= 2 { gm.award("twins"); }
+    if spools > 0 { thread = min(780.0, thread + 70 * spools); gm.play(0, Wave.Sine, 120, 500, 1400, 260); }
+    if got > 0 { pops.push(Pop { x: sx, y: sy, t: 1.2, n: got, c: glints >= 5 ? 0xFF80FFFF : 0xFFFFFFFF }); }
+    var tune: [7]i32;
+    let n = min(max(all, 1), 7);
+    let scale: [12]i32 = [24, 26, 28, 31, 33, 36, 38, 40, 43, 45, 48, 50];       // the five notes of the song
+    for i in 0..n { tune[i] = scale[min(level, 5) - 1 + i]; }
+    gm.tune(1, Wave.Triangle, 130, 55, tune[..n]);
+    caught += glints;
+    if caught >= level * 14 {
+        level++;
+        if level == 6 { gm.award("far"); }
+        pops.push(Pop { x: W / 2, y: H / 2 - 40, t: 2, n: -level, c: 0xFF6CE0FF });
+        let up: [4]i32 = [19, 24, 28, 31];
+        gm.tune(0, Wave.Square, 50, 90, up[..]);
+    }
+}
+fn over() {
+    lights = 0;
+    mode = Mode.Over;
+    place = gm.record("best", score);
+    burst(px, py, 80, 0xFF6CE0FF, 200);
+    let n: [5]i32 = [24, 19, 16, 12, 7];
+    gm.tune(1, Wave.Triangle, 130, 150, n[..]);
+}
+
+// ---- drawing -------------------------------------------------------------------------------------
+fn field() {                                         // the meadow at night, painted once per size
+    let ui = gm.ui;
+    let ow = W; let oh = H;
+    W = max(ui.w, 200); H = max(ui.h - HEAD, 160);
+    canvas_free(&back);
+    back = canvas_new(W as i32, H as i32);
+    var g = gfx_on(&back);
+    let w = back.w; let h = back.h;
+    g.gradient(0, 0, w, h, 0xFF3A2210, 0xFF1C1E0C);
+    var r = Rng { s: 99 };
+    glow(&g, w * 0.78, h * 0.2, 260, 0xFF4A3828, 110); 
+    for y in -18..19 { for x in -18..19 {             // a crescent: inside one circle, outside another
+        let k = min(17.5 - sqrt((x * x + y * y) as f64), sqrt(((x + 7) * (x + 7) + (y + 4) * (y + 4)) as f64) - 15);
+        if k > 0 { g.dot((w * 0.78) as i32 + x, (h * 0.2) as i32 + y, 0xFFD8E8F0, (min(k, 1.0) * 255) as i32); }
+    } }
+    for i in 0..w * h / 2600 { g.dot(r.below(w), r.below(h), 0xFFE8D8C0, 30 + r.below(90)); }
+    for k in 0..w * h / 900 {                        // blades of grass
+        let x = r.below(w); let y = r.below(h); let n = 4 + r.below(9); let lean = r.range(-0.5, 0.5);
+        let c = mix(0xFF2C3414, 0xFF405A20, r.below(256));
+        for i in 0..n { g.dot(x + (lean * i) as i32, y - i, c, 190 - i * 12); }
+    }
+    for k in 0..w / 26 { let x = r.below(w); let y = r.below(h); let c = r.below(2) == 0 ? 0xFF806070 : 0xFF6A7A90; for d in 0..4 { g.dot(x + (d == 0 ? -1 : d == 1 ? 1 : 0), y + (d == 2 ? -1 : d == 3 ? 1 : 0), c, 150); } }
+    if ow > 0 { px = clamp(px, 8, W - 8); py = clamp(py, 8, H - 8); np = 0; for &t in things.items() { t.x = clamp(t.x, 16, W - 16); t.y = clamp(t.y, 16, H - 16); } }
+}
+fn draw_thing(g: *Gfx, t: *Thing) {
+    let grow = min(1.0, t.t * 2);
+    let c = colour(t.kind);
+    match t.kind {
+        Kind.Glint, Kind.Twin => {
+            let f = gm_sin(t.t * 5 + t.x) * 0.5 + 0.5;
+            glow(g, t.x, t.y, (15 + f * 5) * grow, c, 150);
+            g.disc(t.x, t.y, 3.4 * grow, mix(c, 0xFFFFFFFF, 150));
+            let wing = gm_sin(t.t * 30) * 2;
+            g.line(t.x - 2, t.y - 1, t.x - 6, t.y - 4 - wing, 1.2, with_alpha(0xFFFFFFFF, 130)); g.line(t.x + 2, t.y - 1, t.x + 6, t.y - 4 - wing, 1.2, with_alpha(0xFFFFFFFF, 130));
+            if t.kind == Kind.Twin { for &o in things.items() { if o != t && o.mate == t.mate && o.kind == Kind.Twin && o.x > t.x { for i in 1..12 { let u = (i + t.t * 2 - floor(t.t * 2)) / 12; g.dot((t.x + (o.x - t.x) * u) as i32, (t.y + (o.y - t.y) * u) as i32, c, 150); } } } }
+        }
+        Kind.Burr => {
+            for i in 0..9 { let a = i * 0.698 + t.t * 0.6; g.line(t.x + gm_cos(a) * 4, t.y + gm_sin(a) * 4, t.x + gm_cos(a) * 13 * grow, t.y + gm_sin(a) * 13 * grow, 2.2, 0xFF3838D8); }
+            g.disc(t.x, t.y, 7 * grow, 0xFF2626A0); g.disc(t.x - 2, t.y - 2, 2.4, 0xFF7070FF);
+        }
+        Kind.Gloom => {
+            for i in 0..4 { let k = i * 6.0; g.disc(t.x - gm_cos(t.a) * k, t.y - gm_sin(t.a) * k + gm_sin(t.t * 7 + i) * 2, 11 - i * 2.2, with_alpha(0xFF1C0A18, 200 - i * 36)); }
+            let bx = gm_cos(t.a); let by = gm_sin(t.a);
+            let e = t.stun > 0 ? 0xFF807080 : 0xFF50E0FF;
+            g.disc(t.x + bx * 5 - by * 3.6, t.y + by * 5 + bx * 3.6, 1.9, e); g.disc(t.x + bx * 5 + by * 3.6, t.y + by * 5 - bx * 3.6, 1.9, e);
+        }
+        else => { glow(g, t.x, t.y, 24, 0xFFFFFFFF, 90); g.round(t.x as i32 - 6, t.y as i32 - 7, 12, 3, 1, 0xFFB8C8D8); g.round(t.x as i32 - 6, t.y as i32 + 4, 12, 3, 1, 0xFFB8C8D8); for i in 0..4 { g.fill(t.x as i32 - 4, t.y as i32 - 4 + i * 2, 8, 1, 0xFF6CE0FF); } }
+    }
+}
+fn fill_loop(g: *Gfx, c: u32) {                      // scan lines through the caught shape
+    var y0 = 1e9; var y1 = -1e9;
+    for i in 0..loop_n { y0 = min(y0, loop_p[i].y); y1 = max(y1, loop_p[i].y); }
+    for y in y0 as i32..y1 as i32 + 1 {
+        var xs: [32]f64; var n = 0;
+        var j = loop_n - 1;
+        for i in 0..loop_n {
+            let p = &loop_p[i]; let q = &loop_p[j];
+            if (p.y > y) != (q.y > y) && n < 32 { let x = (q.x - p.x) * (y - p.y) / (q.y - p.y) + p.x; var k = n; while k > 0 && xs[k - 1] > x { xs[k] = xs[k - 1]; k--; } xs[k] = x; n++; }
+            j = i;
+        }
+        for var k = 0; k + 1 < n; k += 2 { g.fill(xs[k] as i32, y, xs[k + 1] as i32 - xs[k] as i32, 1, c); }
+    }
+}
+fn draw() {
+    let ui = gm.ui;
+    ui.clear();
+    let g = &ui.g;
+    let old = g.push_clip(rect(0, HEAD, ui.w, ui.h - HEAD));
+    let sx = (gm_sin(t_all * 70) * shake * 5) as i32; let sy = (gm_cos(t_all * 53) * shake * 5) as i32;
+    g.oy = HEAD;
+    g.blit(0, 0, &back, rect(0, 0, back.w, back.h));
+    g.ox = sx; g.oy = HEAD + sy;
+    if loop_t > 0 { fill_loop(g, with_alpha(loop_bad ? 0xFF4040F0 : 0xFF90E8FF, (loop_t / 0.45 * 120) as i32)); for i in 1..loop_n { g.line(loop_p[i - 1].x, loop_p[i - 1].y, loop_p[i].x, loop_p[i].y, 3, with_alpha(loop_bad ? 0xFF4040F0 : 0xFFFFFFFF, (loop_t / 0.45 * 230) as i32)); } }
+    for i in 1..np {                                 // the thread, brighter towards the spark
+        let k = i * 256 / np;
+        let a = &pts[i - 1]; let b = &pts[i];
+        if i % 3 == 0 { glow(g, b.x, b.y, 11, 0xFFB06030, 30 + k / 4); }
+        g.line(a.x, a.y, b.x, b.y, 1.6 + k * 0.007, with_alpha(mix(0xFFC05878, 0xFFA0F0FF, k), 70 + k * 180 / 256));
+    }
+    if np > 0 && mode != Mode.Over { g.line(pts[np - 1].x, pts[np - 1].y, px, py, 3.4, 0xFFA0F0FF); }
+    for &t in things.items() { draw_thing(g, t); }
+    if mode != Mode.Over { glow(g, px, py, 30, 0xFF50C0FF, 230); g.disc(px, py, 5.4, 0xFFFFFFFF); }
+    for &b in bits.items() { let k = min(255, (b.t * 420) as i32); g.fill(b.x as i32 - 1, b.y as i32 - 1, 2, 2, with_alpha(b.c, k)); }
+    var sb: StrBuf;
+    for &p in pops.items() {
+        sb.clear();
+        if p.n < 0 { format(&sb, "Level ", -p.n); } else { format(&sb, "+", p.n); }
+        let f = font(p.n < 0 ? 30 : 18 + min(p.n / 40, 14), Face.Bold);
+        let a = min(255, (p.t * 400) as i32);
+        g.text(p.x as i32 - f.width(sb.str()) / 2 + 1, p.y as i32 + 1, sb.str(), f, with_alpha(0xFF100804, a / 2));
+        g.text(p.x as i32 - f.width(sb.str()) / 2, p.y as i32, sb.str(), f, with_alpha(p.c, a));
+    }
+    g.ox = 0; g.oy = 0;
+    if red > 0 { let a = (red * 110) as i32; g.fill(0, HEAD, ui.w, ui.h, with_alpha(0xFF2020C0, a / 2)); }
+    g.clip = old;
+    // the bar
+    g.fill(0, 0, ui.w, HEAD, TH.bg); g.fill(0, HEAD - 1, ui.w, 1, TH.line);
+    let big = font(20, Face.Bold);
+    sb.clear(); format(&sb, score);
+    g.text(18, 29, sb.str(), big, TH.ink);
+    sb.clear(); format(&sb, "Level ", level);
+    if ui.w >= 430 { g.text(108, 28, sb.str(), ui.bold, TH.dim); }
+    if streak >= 2 && ui.w >= 430 { sb.clear(); format(&sb, "x", 1 + streak / 2); g.text(176, 29, sb.str(), big, TH.accent); }
+    let bx = ui.w < 430 ? 76 : 216; let bw = max(20, ui.w - (ui.w < 560 ? 112 : 204) - bx);
+    g.round(bx, 16, bw, 12, 6, 0xFF3A2A1C);
+    let fill = (bw * lights / 100) as i32;
+    if fill > 3 { g.round(bx, 16, fill, 12, min(6, fill / 2), lights < 25 && gm_sin(t_all * 12) > 0 ? 0xFF4848F0 : mix(0xFF3888F8, 0xFF80E8FF, (lights * 2.5) as i32)); }
+    sb.clear(); format(&sb, "Best ", max(gm.get("best1", 0), score));
+    if ui.w >= 560 { ui.label_in(rect(ui.w - 200, 0, 96, HEAD), sb.str(), ui.fnt, TH.dim, 2); }
+    gm.tool(ui.w - 38, 8, 'm');
+    if gm.tool(ui.w - 68, 8, '?') { if mode == Mode.Play { mode = Mode.Pause; } }
+    if gm.tool(ui.w - 98, 8, 'p') { if mode == Mode.Play { mode = Mode.Pause; ui.again = true; } }
+    if mode == Mode.Play && t_all < 12 && gm.get("best1", 0) == 0 { gm.note(fingers ? "The spark follows your finger. Draw a loop around the glints." : "Left Right steer, or point. Draw a loop around the glints."); }
+    if mode == Mode.Title {
+        let b: []str = ["Play"];
+        if gm.front(PITCH, HELP, "best", b) == 0 { reset(); fingers = gm.touch(); mode = Mode.Play; ui.focused = true; gm.play(1, Wave.Triangle, 100, 330, 660, 180); }
+    } else if mode == Mode.Pause {
+        let b: []str = ["Go on", "Give up"];
+        sb.clear(); format(&sb, "Level ", level, ", ", score, " points, ", lights as i32, " light left.");
+        let r = gm.pause(sb.str(), HELP, "best", b);
+        if r == 0 { mode = Mode.Play; } else if r == 1 { over(); }
+    } else if mode == Mode.Over && bits.len < 30 {
+        sb.clear();
+        format(&sb, "Your light went out on level ", level, " with ", score, " points. Your best loop held ", biggest, biggest == 1 ? " glint.\n" : " glints.\n");
+        if place == 0 { sb.add("\n*That is a new record!\n"); }
+        let b: []str = ["Again", "Start screen"];
+        let r = gm.ending("Dark", str_trim(sb.str()), "best", place, b);
+        if r == 0 { reset(); mode = Mode.Play; gm.play(1, Wave.Triangle, 100, 330, 660, 180); } else if r == 1 { reset(); mode = Mode.Title; }
+    }
+    sb.free();
+}

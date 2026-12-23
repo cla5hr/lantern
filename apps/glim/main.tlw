@@ -1,0 +1,308 @@
+// Glim: lamps are hidden in a dark garden, and only the moths know where. A puzzle without end;
+// every garden is made on the spot and has exactly one answer. Rules, solver and maker: rules.tlw.
+import "lib/game.tlw";
+import "apps/glim/rules.tlw";
+
+const TH = Theme { bg: 0xFF241A10, card: 0xFF40301F, line: 0xFF68543A, ink: 0xFFECF4EC, dim: 0xFFB0B49C, accent: 0xFF6CD8FF, on_accent: 0xFF1C2820 };
+const PITCH = "Lamps are hidden in a dark garden, and only the moths know where. Every garden has one answer, and no two are alike.";
+const HELP = "Find the lamps. Every moth flies to the lamp that is nearest to it in its row or column.\n\nAn arrow shows which way a moth flies. A number tells how many steps away its lamp is. A moth that sits askew without an arrow doesn't tell its way, and two lamps may be equally near. A sleeping moth sees no lamp at all, near or far.\n\nLamps never touch each other, not even at a corner. Numbers at the edge count the lamps in a row or column.\n\n# Marks\n[Click] lamp, dark, unknown\n[Right click] dark; drag to mark several\n[Arrows] move, Enter for a lamp, X for dark\n[H] a hint and why it is so\n[Z] take back\n[N] another garden, Z brings this one back\n\nYou never have to guess. In deep night and at midnight a mark sometimes shows only by thinking one step ahead: what if there were a lamp?";
+const SONG = Song { step: 220, lw: Wave.Sine, lv: 24, bw: Wave.Triangle, bv: 24, lead_on: 3, bass_on: 2,
+    lead: "c#5:4 e5 b4:8 | a4:4 f#4 e4:8 / f#4:4 a4 b4:4 c#5 | e5:8 _ / b4:6 a4:2 f#4:8 | e4:12 _:4", order: "-abc-acb",
+    bass: "a2:8 e3 d3 e2 / f#2:16 d3:8 e2", under: "aabaabab" };
+enum Mode { Title, Make, Play, Pause, Help, Won }
+var gm: *Game; var rng: Rng; var mode: Mode;
+var mk: Maker; var now: Night; var from_file: [GC]u8; var restore: bool;
+var past: Vec<Night>;
+var level: i32 = 1; var seed: u32; var today: bool; var secs: f64; var hints: i32; var points: i32; var place: i32;
+var cx: i32; var cy: i32; var shown: bool;           // the square the keys are on
+var paint: i32 = -1; var last_c: i32 = -1;           // what dragging marks, -1 = nothing
+var why: Why; var told: bool; var note: StrBuf;      // a hint on the screen
+var idle_from: i32; var anim: f64; var pop: [GC]f64; var won_t: f64;
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Glim", "glim", 760, 620, WinFlag.Resizable | WinFlag.Centred, &TH);
+    rng = rng_new(random());
+    gm.song(&SONG);
+    level = max(0, min(gm.get("level", 0), 4));
+    mode = Mode.Title;
+    if args.len > 1 { level = max(0, min(parse_int(args[0], null), 4)); begin(parse_int(args[1], null) as u32, false); while !make_step(&mk) { } ready(); }
+    else if !load() { begin(new_seed(), false); }
+    while gm.next() {
+        let ui = gm.ui;
+        if ui.ev.kind == Ev.KeyDown || ui.ev.kind == Ev.MouseDown { idle_from = gm.now; }
+        if gm.tick { step(gm.dt); }
+        if mode == Mode.Play { keys(); }
+        gm.animate = mode == Mode.Make || (mode == Mode.Title && making) || won_t > 0 || (mode == Mode.Play && ui.focused && (anim > 0 || gm.now - idle_from < 12000));
+        gm.pace = mode == Mode.Play && anim <= 0 ? 60 : 16;
+        if gm.paint { draw(); gm.done(); }
+        if fresh && !ui.down { store(); }                  // at once, because a page can be closed without a word
+    }
+    store();
+    return 0;
+}
+fn new_seed() -> u32 { return (1 + rng.below(999999)) as u32; }
+fn day() -> i32 { var c: [2]i32; clock(&c); return 1000000 + (c[0] + c[1] * 60) / 86400 % 90000; }
+var making: bool;
+fn begin(s: u32, of_today: bool) {
+    seed = s; today = of_today;
+    make_begin(&mk, level, seed);
+    memfill(&now, 0, sizeof(Night)); past.clear();
+    secs = 0; hints = 0; told = false; making = true; restore = false;
+    gm.put("level", level);
+}
+fn ready() {                                         // the maker is done
+    making = false;
+    if restore { for c in 0..GC { now.s[c] = from_file[c]; } }
+    cx = mk.p.n / 2; cy = mk.p.n / 2; idle_from = gm.now;
+    if mode == Mode.Make { mode = Mode.Play; gm.play(3, Wave.Sine, 60, 660, 880, 160); if old.n > 0 { told = true; why = Why { cell: -1 }; note.clear(); note.add("Take back (Z) returns to the garden before."); } }
+}
+// The garden one left: level, seed, today, seconds, hints and the marks as digits.
+fn run_path() -> str { return "/home/.games/glim.run"; }
+var fresh: bool; var kept: bool;                    // fresh: changed since it was written; kept: the file is ours
+fn store() {
+    fresh = false;
+    if mode == Mode.Won || won_t > 0 || past.len + unmarked() == 0 { if kept && !making && old.n == 0 { file_remove(run_path()); kept = false; } return; }
+    if making { fresh = true; return; }
+    var sb: StrBuf;
+    format(&sb, level, " ", seed as i32, " ", today ? 1 : 0, " ", secs as i32, " ", hints, " ");
+    for c in 0..mk.p.n * mk.p.n { sb.add_byte('0' + now.s[c]); }
+    if game_keep(run_path(), sb.str()) { kept = true; }
+    sb.free();
+}
+fn unmarked() -> i32 { var k = 0; for v in now.s { if v != 0 { k++; } } return k; }
+fn load() -> bool {
+    let t = file_read(run_path(), null);
+    defer free(t);
+    var v: [5]i32; var i = 0; var k = 0;
+    while i < t.len && k < 5 { if t[i] == ' ' { k++; } else if is_digit(t[i]) && v[k] < 100000000 { v[k] = v[k] * 10 + t[i] - '0'; } i++; }
+    if k < 5 || v[0] > 4 || v[1] < 1 { return false; }
+    level = v[0];
+    begin(v[1] as u32, v[2] != 0);
+    secs = min(v[3], 99999); hints = min(v[4], 999); restore = true; kept = true;
+    for c in 0..GC { from_file[c] = i + c < t.len && t[i + c] >= '0' && t[i + c] <= '2' ? t[i + c] - '0' : 0; }
+    return true;
+}
+fn step(dt: f64) {
+    if making {                                      // a little work in every frame, so that nothing stands still
+        let t = time_us();
+        while time_us() - t < 9000 { if make_step(&mk) { ready(); break; } }
+        return;
+    }
+    if anim > 0 { anim = max(0.0, anim - dt * 3.2); if anim == 0 { memfill(&pop, 0, sizeof([GC]f64)); } }
+    if mode == Mode.Play { secs += dt; }
+    if won_t > 0 { won_t = max(0.0, won_t - dt); if won_t == 0 { mode = Mode.Won; } }
+}
+// ---- playing ------------------------------------------------------------------------------------------
+fn set(c: i32, v: i32, one: bool) {                  // one: a step of its own for taking back
+    if now.s[c] as i32 == v || won_t > 0 { return; }
+    if one || past.len == 0 { past.push(now); }
+    now.s[c] = v; told = false; pop[c] = 1; anim = 1; fresh = true;
+    if v == 1 { gm.play(3, Wave.Triangle, 90, note_hz(24 + (c * 5) % 3 * 4), note_hz(24 + (c * 5) % 3 * 4), 170); } else { gm.play(1, Wave.Noise, v == 2 ? 40 : 25, v == 2 ? 900 : 1500, 500, 45); }
+    if is_done(&mk.p, &now) { win(); }
+}
+fn back() {
+    if past.len == 0 && old.n > 0 && won_t <= 0 {        // the garden that was left for another one
+        mk.p = old; now = old_now; secs = old_secs; hints = old_hints; today = old_today; level = old.level; seed = old.seed; old.n = 0;
+        gm.put("level", level); cx = mk.p.n / 2; cy = mk.p.n / 2;
+    }
+    else if past.len == 0 || won_t > 0 { return; } else { now = past.pop(); }
+    told = false; fresh = true; gm.play(1, Wave.Noise, 30, 600, 900, 50);
+}
+fn win() {
+    let base: [5]i32 = [200, 400, 700, 1100, 2000];
+    won_t = 2.4; told = false; old.n = 0;
+    points = max(20, base[level] - secs as i32 * base[level] / 1800 - hints * base[level] / 12) * (today ? 3 : 2) / 2;
+    place = gm.record("best", points);
+    let solved = gm.add("solved", 1); gm.put_n("level", level + 1, gm.get_n("level", level + 1, 0) + 1);
+    gm.award("first"); if solved >= 10 { gm.award("ten"); } if hints == 0 && level >= 2 { gm.award("alone"); } if level == 4 { gm.award("midnight"); }
+    gm.save(); file_remove(run_path()); kept = false;
+    let n: [6]i32 = [24, 28, 31, 33, 36, 40];
+    gm.tune(3, Wave.Triangle, 110, 130, n[..]);
+}
+fn hint() {
+    let p = &mk.p; let cells = p.n * p.n;
+    note.clear(); told = true;
+    why = Why { cell: -1 };
+    for c in 0..cells { if now.s[c] != 0 && (now.s[c] == 1) != (p.lamp[c] != 0) { why.cell = c; note.add(now.s[c] == 1 ? "There can't be a lamp here." : "This square isn't dark."); hints++; return; } }
+    hints++;
+    var s = now;
+    for c in 0..cells { if moth_at(p, c) { s.s[c] = 2; } }        // goes without saying
+    settle(p, &s, &why);
+    if why.by == Because.None { try_out(p, &s, &why); }
+    if why.by == Because.None { note.add("Nothing is left to find."); return; }
+    match why.by {
+        Because.Touch => note.add("Dark: it touches a lamp."),
+        Because.Moth => note.add(why.lamp ? "A lamp: this moth has no other left." : "Dark: a lamp here would draw this moth."),
+        Because.Row => format(&note, why.lamp ? "A lamp: this row needs " : "Dark: this row has just ", p.row[why.at] as i32, p.row[why.at] == 1 ? " lamp." : " lamps."),
+        Because.Col => format(&note, why.lamp ? "A lamp: this column needs " : "Dark: this column has just ", p.col[why.at] as i32, p.col[why.at] == 1 ? " lamp." : " lamps."),
+        else => note.add(why.lamp ? "A lamp: if it were dark, a moth would get lost." : "Dark: with a lamp here a moth would get lost."),
+    }
+    cx = why.cell % p.n; cy = why.cell / p.n;
+}
+fn follow() { if told && why.cell >= 0 { if why.by == Because.None { set(why.cell, 0, true); } else { set(why.cell, why.lamp ? 1 : 2, true); } } else { hint(); } }
+fn keys() {
+    let n = mk.p.n; let c = cy * n + cx;
+    match gm.key() { Key.Left => { cx = max(0, cx - 1); shown = true; } Key.Right => { cx = min(n - 1, cx + 1); shown = true; } Key.Up => { cy = max(0, cy - 1); shown = true; } Key.Down => { cy = min(n - 1, cy + 1); shown = true; } else => {} }
+    match gm.hit() {
+        Key.Enter, ' ' => { shown = true; set(c, now.s[c] == 1 ? 0 : 1, true); }
+        'x', Key.Backspace, Key.Delete => { shown = true; set(c, now.s[c] == 2 ? 0 : 2, true); }
+        'z' => back(), 'h' => follow(), 'n' => another(), 'r' => clear_all(),
+        Key.F1 => mode = Mode.Help, 'p', Key.Escape => mode = Mode.Pause,
+        else => {}
+    }
+}
+var old: Puzzle; var old_now: Night; var old_secs: f64; var old_hints: i32; var old_today: bool;       // the garden one left for another
+fn put_aside() { if unmarked() > 0 && !making { old = mk.p; old_now = now; old_secs = secs; old_hints = hints; old_today = today; } }
+fn another() { put_aside(); begin(new_seed(), false); mode = Mode.Make; }
+fn clear_all() { if unmarked() > 0 { past.push(now); memfill(&now, 0, sizeof(Night)); told = false; fresh = true; } }
+
+// ---- drawing ------------------------------------------------------------------------------------------
+fn moth(g: *Gfx, x: f64, y: f64, u: f64, d: i32, bright: i32, flap: f64) {      // u: half its size; d: where its head points; bright 0..256
+    let a = d == 0 ? PI : d == 1 ? 0.0 : d == 2 ? -PI / 2 : d == 3 ? PI / 2 : -PI * 0.75;      // askew: it doesn't tell where it flies
+    let fx = gm_cos(a); let fy = gm_sin(a);          // forward; sideways is (-fy, fx)
+    let wing = mix(0xFF8C7C6C, 0xFFD8F0F8, bright); let edge = mix(0xFF6C6054, 0xFF80C0E8, bright);
+    let open = 0.8 + 0.18 * flap;
+    for i in 0..2 {
+        let s = i == 0 ? 1.0 : -1.0; let wx = -fy * s * open; let wy = fx * s * open;
+        tri(g, x + fx * 0.3 * u, y + fy * 0.3 * u, x + (fx * 0.55 + wx * 1.25) * u, y + (fy * 0.55 + wy * 1.25) * u, x + (fx * -0.35 + wx * 1.05) * u, y + (fy * -0.35 + wy * 1.05) * u, wing);
+        tri(g, x + fx * 0.3 * u, y + fy * 0.3 * u, x + (fx * -0.35 + wx * 1.05) * u, y + (fy * -0.35 + wy * 1.05) * u, x + (fx * -0.8 + wx * 0.4) * u, y + (fy * -0.8 + wy * 0.4) * u, edge);
+        g.disc(x + (fx * 0.12 + wx * 0.85) * u, y + (fy * 0.12 + wy * 0.85) * u, max(1.0, u * 0.13), edge);
+        g.line(x + fx * 0.5 * u, y + fy * 0.5 * u, x + (fx * 0.95 + wx * 0.45) * u, y + (fy * 0.95 + wy * 0.45) * u, max(1.0, u * 0.07), wing);
+    }
+    g.line(x + fx * 0.5 * u, y + fy * 0.5 * u, x - fx * 0.55 * u, y - fy * 0.55 * u, u * 0.26, mix(0xFF54483C, 0xFF5C4838, bright));
+}
+fn sleeper(g: *Gfx, x: f64, y: f64, u: f64, bright: i32) {      // wings folded, and two z
+    let wing = mix(0xFF8C7C6C, 0xFFD8D8E8, bright);
+    tri(g, x, y - 0.75 * u, x - 0.62 * u, y + 0.62 * u, x + 0.62 * u, y + 0.62 * u, wing); g.line(x, y - 0.7 * u, x, y + 0.6 * u, max(1.0, u * 0.1), mix(0xFF54483C, 0xFF807060, bright));
+    let f = font(max(9, (u * 0.62) as i32), Face.Bold); g.text((x + u * 0.62) as i32, (y - u * 0.3) as i32, "z", f, wing); g.text((x + u * 0.95) as i32, (y - u * 0.72) as i32, "z", f, wing);
+}
+fn lamp(g: *Gfx, x: f64, y: f64, u: f64, k: f64) {   // k: how big it is just now
+    glow(g, x, y, u * 2.3 * k, 0xFF2C70B0, 170);
+    let w = u * 0.55 * k; let h = u * 0.62 * k;
+    g.round((x - w) as i32, (y - h) as i32, (w * 2) as i32, (h * 2) as i32, (w * 0.7) as i32, 0xFF58C0FF); g.disc(x, y + h * 0.1, w * 0.62, 0xFFC8F4FF);
+    g.round((x - w * 0.8) as i32, (y - h - u * 0.16) as i32, (w * 1.6) as i32, max(2, (u * 0.2) as i32), 2, 0xFF3C5878); g.round((x - w * 0.8) as i32, (y + h - u * 0.06) as i32, (w * 1.6) as i32, max(2, (u * 0.2) as i32), 2, 0xFF3C5878);
+}
+fn arrow(g: *Gfx, x: f64, y: f64, s: f64, d: i32, c: u32) {      // a chevron at the edge of the square it points to
+    let fx = d == 0 ? -1.0 : d == 1 ? 1.0 : 0.0; let fy = d == 2 ? -1.0 : d == 3 ? 1.0 : 0.0; let q = s * 0.40; let e = s * 0.12;
+    tri(g, x + fx * (q + e * 0.7), y + fy * (q + e * 0.7), x + fx * (q - e * 0.3) - fy * e, y + fy * (q - e * 0.3) + fx * e, x + fx * (q - e * 0.3) + fy * e, y + fy * (q - e * 0.3) - fx * e, c);
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g; let p = &mk.p; let n = p.n;
+    ui.clear();
+    g.fill(0, 0, ui.w, ui.h, TH.bg);
+    for i in 0..60 { let h = hash_of(i * 77 + 3); g.dot((h % 4099) as i32 * ui.w / 4099, (h / 4099 % 4093) as i32 * ui.h / 4093, 0xFFFFFFFF, 20 + (h >> 27) as i32 * 2); }
+    var sb: StrBuf;
+    // the garden
+    let top = 46; let low = 40;
+    let s = max(12, min((ui.w - 16) * 10 / (n * 10 + 11), (ui.h - top - low - 8) * 10 / (n * 10 + 8)));
+    let gx = (ui.w - s * n) / 2 + s / 3; let gy = top + (ui.h - top - low - s * n) / 2 + s / 4;
+    let f = font(max(9, s * 2 / 5), Face.Bold); let u = s * 0.34;
+    let hot = ui.zone(3, rect(gx, gy, s * n, s * n));
+    if hot && mode == Mode.Play {
+        let x = max(0, min(n - 1, (ui.mx - gx) / s)); let y = max(0, min(n - 1, (ui.my - gy) / s)); let c = y * n + x;
+        ui.cursor(Cursor.Hand);
+        if ui.press || ui.right { cx = x; cy = y; shown = false; last_c = c; let v = now.s[c]; paint = ui.right ? (v == 2 ? 0 : 2) : v == 0 ? 1 : v == 1 ? 2 : 0; set(c, paint, true); if paint == 1 { paint = -1; } }
+        else if ui.ev.kind == Ev.MouseMove && ui.ev.button != 0 && paint >= 0 && c != last_c { last_c = c; if now.s[c] != 1 { set(c, paint, false); } }
+        else if ui.ev.kind == Ev.MouseUp { paint = -1; }
+    }
+    g.round(gx - 5, gy - 5, s * n + 10, s * n + 10, 9, 0xFF3C2E1E);
+    if making {
+        let done = m_part();
+        g.text_fit(gx + 14, gy + s * n / 2 - 8, "The moths are finding their places…", s * n - 28, ui.bold, TH.dim);
+        g.round(gx + 14, gy + s * n / 2 + 6, s * n - 28, 6, 3, 0xFF54422E); g.round(gx + 14, gy + s * n / 2 + 6, max(6, (s * n - 28) * done / 256), 6, 3, TH.accent);
+    } else {
+        let fade = won_t > 0 ? min(1.0, (2.4 - won_t) * 0.9) : mode == Mode.Won ? 1.0 : 0.0;
+        for c in 0..n * n {
+            let x = gx + c % n * s; let y = gy + c / n * s; let v = now.s[c];
+            var col = (c % n + c / n) & 1 == 0 ? 0xFF4C4028 : 0xFF463A24;
+            if v == 2 { col = 0xFF2A2116; }
+            g.round(x + 1, y + 1, s - 2, s - 2, max(2, s / 10), col);
+            if v == 2 && !moth_at(p, c) { g.disc(x + s * 0.5, y + s * 0.5, max(1.0, s * 0.05), 0xFF6A5A44); }
+        }
+        if fade > 0 { for c in 0..n * n { if p.lamp[c] != 0 { glow(g, gx + (c % n + 0.5) * s, gy + (c / n + 0.5) * s, s * 3.2 * fade, 0xFF184068, 200); } } }
+        for c in 0..n * n {
+            let x = gx + (c % n + 0.5) * s; let y = gy + (c / n + 0.5) * s;
+            if now.s[c] == 1 {
+                let k = pop[c] > 0 ? 1 + 0.35 * gm_sin(anim * PI) : 1.0;
+                lamp(g, x, y, u * 1.15, k);
+                for d in 1..3 { let o = c + (d == 1 ? 1 : n); if (d == 1 && c % n == n - 1) || o >= n * n { continue; } if now.s[o] == 1 { clash(g, gx, gy, s, c, o); } }
+                if c % n < n - 1 && c + n + 1 < n * n && now.s[c + n + 1] == 1 { clash(g, gx, gy, s, c, c + n + 1); } if c % n > 0 && c + n - 1 < n * n && now.s[c + n - 1] == 1 { clash(g, gx, gy, s, c, c + n - 1); }
+            }
+            if !moth_at(p, c) { continue; }
+            let st = moth_state(p, &now, c); let d = p.dir[c] as i32; let b = st == 1 ? 256 : 120;
+            var mx = x; var my = y; let flap = gm.animate ? gm_sin(gm.now * 0.006 + c * 1.7) : 0.4;
+            if fade > 0 && d != Way.Asleep {         // solved: everyone flies to its lamp
+                var to = d; if to < 0 { for e in 0..4 { let q = beam(p, c, e, p.far[c]); if q >= 0 && p.lamp[q] != 0 { to = e; } } }
+                var k = 1; while beam(p, c, to, k) >= 0 && p.lamp[beam(p, c, to, k)] == 0 { k++; }
+                let e = fade * fade * (3 - 2 * fade); let go = (k - 0.62) * e * s;
+                mx += to == 0 ? -go : to == 1 ? go : 0; my += to == 2 ? -go : to == 3 ? go : 0;
+                moth(g, mx, my + gm_sin(gm.now * 0.01 + c) * s * 0.06 * e, u * (1 - 0.25 * e), to, 256, gm_sin(gm.now * 0.03 + c));
+                continue;
+            }
+            if st < 0 { g.round_frame(x as i32 - s / 2 + 2, y as i32 - s / 2 + 2, s - 4, s - 4, max(2, s / 10), 0xFF5060F0); }
+            if d == Way.Asleep { sleeper(g, x, y + s * 0.06, u * 0.8, b); }
+            else {
+                if d >= 0 { moth(g, x, y, p.far[c] == 0 ? u : u * 0.86, d, b, flap); } else { moth(g, x - s * 0.06, y - s * 0.06, u * 0.8, 9, b, flap); }
+                if d >= 0 { arrow(g, x, y, s, d, st < 0 ? 0xFF6070F0 : TH.accent); }
+                if p.far[c] > 0 { sb.clear(); sb.add_int(p.far[c]); let w = f.width(sb.str()); let tx = gx + c % n * s + s - w - s / 12 - (d == 1 ? s / 9 : 0); let ty = gy + c / n * s + s - s / 9 - (d == 3 ? s / 9 : 0); g.text(tx + 1, ty + 1, sb.str(), f, 0xFF20180E); g.text(tx, ty, sb.str(), f, st < 0 ? 0xFF6070F0 : TH.accent); }
+            }
+        }
+        for i in 0..n {                              // how many lamps in a line
+            for k in 0..2 {
+                let want = k == 0 ? p.row[i] as i32 : p.col[i] as i32;
+                if want < 0 { continue; }
+                let st = line_state(p, &now, k == 0, i);
+                sb.clear(); sb.add_int(want);
+                ui.label_in(k == 0 ? rect(gx - 8 - s, gy + i * s, s, s) : rect(gx + i * s, gy - 7 - s * 3 / 4, s, s * 3 / 4), sb.str(), f, st < 0 ? 0xFF6070F0 : st == 1 ? 0xFF8C8468 : TH.ink, k == 0 ? 2 : 1);
+            }
+        }
+        if mode == Mode.Play && won_t <= 0 {
+            if shown || told && why.cell >= 0 { let x = gx + cx * s; let y = gy + cy * s; g.round_frame(x, y, s, s, max(2, s / 9), told ? TH.accent : 0xFFFFFFFF); g.round_frame(x + 1, y + 1, s - 2, s - 2, max(2, s / 10), told ? TH.accent : 0xFFFFFFFF); }
+            if told && (why.by == Because.Moth || why.by == Because.Touch) && why.at != why.cell { g.round_frame(gx + why.at % n * s + 1, gy + why.at / n * s + 1, s - 2, s - 2, max(2, s / 10), 0xFFD0B080); }
+        }
+    }
+    // above and below
+    let big = font(19, Face.Bold);
+    g.text(18, 30, today ? "Tonight's garden" : LEVELS[level].title, big, TH.ink);
+    var bx = ui.w - 40;
+    gm.tool(bx, 9, 'm');
+    bx -= 32; if gm.tool(bx, 9, '?') && mode == Mode.Play { mode = Mode.Help; ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'p') && mode == Mode.Play { mode = Mode.Pause; ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'r') && mode == Mode.Play { clear_all(); ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'u') && mode == Mode.Play { back(); ui.again = true; }
+    if ui.w >= 420 { bx -= 70; if gm.button(rect(bx, 9, 62, 28), "Hint", false) && mode == Mode.Play { follow(); idle_from = gm.now; ui.again = true; } }
+    if ui.w >= 560 { bx -= 114; if gm.button(rect(bx, 9, 106, 28), "New garden", false) && mode == Mode.Play { another(); ui.again = true; } }
+    let novice = mode == Mode.Play && !making && !told && gm.get("solved", 0) == 0 && unmarked() < 2;
+    if novice { gm.note("Every moth flies to its nearest lamp. Click where a lamp is."); }
+    if !making && !(novice && ui.w < 660) {
+        var have = 0; for c in 0..n * n { if now.s[c] == 1 { have++; } }
+        sb.clear(); format(&sb, "Lamps ", have, " of ", p.lamps); g.text(18, ui.h - 14, sb.str(), ui.bold, have > p.lamps ? 0xFF6070F0 : TH.dim);
+        sb.clear(); format(&sb, secs as i32 / 60, ":", secs as i32 % 60 < 10 ? "0" : "", secs as i32 % 60); if gm.animate || mode != Mode.Play { ui.label_in(rect(ui.w - 118, ui.h - 34, 100, 28), sb.str(), ui.bold, TH.dim, 2); }
+        if told { ui.label_in(rect(120, ui.h - 34, ui.w - 240, 28), note.str(), ui.bold, TH.accent, 1); if ui.w < 520 { pane(g, 8, top, ui.w - 16, 26, TH.card, 240); ui.label_in(rect(12, top, ui.w - 24, 26), note.str(), ui.fnt, TH.accent, 1); } }
+    }
+    sb.clear();
+    let L = &LEVELS[level];
+    match mode {
+        Mode.Title, Mode.Pause => {
+            if mode == Mode.Title { format(&sb, PITCH, "\n\n*", today ? "Tonight's garden" : L.title, "\t", L.n, " by ", L.n); }
+            else { format(&sb, today ? "Tonight's garden" : L.title, ", ", secs as i32 / 60, " minutes so far."); }
+            let go = unmarked() > 0 || (restore && making);
+            let b: [3]str = [mode == Mode.Pause || go ? "Go on" : "Play", mode == Mode.Pause ? "Start screen" : "Other size", "Tonight"];
+            let r = mode == Mode.Title ? gm.front(sb.str(), HELP, "best", b[..]) : gm.pause(sb.str(), HELP, "best", b[..2]);
+            if r == 0 { mode = making ? Mode.Make : Mode.Play; idle_from = gm.now; }
+            else if r == 1 { if mode == Mode.Pause { mode = Mode.Title; } else { put_aside(); level = (level + 1) % 5; begin(new_seed(), false); gm.mark(1); } }
+            else if r == 2 { put_aside(); level = 2; if !today { begin(day() as u32, true); } mode = making ? Mode.Make : Mode.Play; idle_from = gm.now; }
+        }
+        Mode.Help => { if gm.help(HELP) { mode = Mode.Play; idle_from = gm.now; } }
+        Mode.Won => {
+            format(&sb, "Every moth has found its lamp.\n\n*Points\t", points, "\nTime\t", secs as i32 / 60, ":", secs as i32 % 60 < 10 ? "0" : "", secs as i32 % 60, "\nHints\t", hints, "\nGardens solved\t", gm.get("solved", 0));
+            let b: [2]str = ["Next garden", "Start screen"];
+            let r = gm.ending("Light", sb.str(), "best", place, b[..]);
+            if r >= 0 { begin(new_seed(), false); mode = r == 0 ? Mode.Make : Mode.Title; }
+        }
+        else => {}
+    }
+    sb.free();
+}
+fn m_part() -> i32 { return mk.n > 0 ? mk.at * 256 / mk.n : 0; }
+fn clash(g: *Gfx, gx: i32, gy: i32, s: i32, a: i32, b: i32) { let n = mk.p.n; g.line(gx + (a % n + 0.5) * s, gy + (a / n + 0.5) * s, gx + (b % n + 0.5) * s, gy + (b / n + 0.5) * s, max(2.0, s * 0.07), 0xFF5060F0); }

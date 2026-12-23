@@ -1,0 +1,455 @@
+// Thaw: a solitaire with two piles, one that climbs and one that falls. Rules: rules.tlw.
+import "lib/game.tlw";
+import "apps/thaw/rules.tlw";
+
+const TH = Theme { bg: 0xFF1C1412, card: 0xFF3C2C26, line: 0xFF6E5A50, ink: 0xFFF2F4F8, dim: 0xFFB4ACA8, accent: 0xFF5CB4FF, on_accent: 0xFF1A1E2A };
+const HELP = "All cards lie open; only the front card of each column can be taken. Bring all 48 to the two piles in the middle.\n\nThe ember pile climbs: the next card has to be one or two higher. The frost pile falls: one or two lower. After 12 comes 1 again. A card of the same suit may even be three steps away.\n\nThe two pockets hold one card each until you need it. Cards of one suit in a row on a pile score more and more. Every deal can be won.\n\n# Mouse\n[Click] sends a card to the pile it fits best, or to a pocket\n[Drag] takes it where you want\n[Right click] puts it into a pocket\n\n# Keys\n[1 - 8] front card of a column\n[9 0] pockets\n[Z] take back\n[H] a good next move\n[N] another deal, Z brings this one back";
+const PITCH = "Two piles, one that climbs and one that falls, and two small pockets. Every card lies open and every deal can be won.";
+const SONG = Song { step: 200, lw: Wave.Sine, lv: 24, bw: Wave.Triangle, bv: 24, lead_on: 3, bass_on: 2,
+    lead: "e4:4 a4 b4:8 | c#5:4 b4 e4:8 / f#4:4 b4 a4:8 | e4:4 c#4 b3:8 / c#5:8 b4:4 a4 | b4:8 _", order: "-abac-bca",
+    bass: "a2:8 e2 f#2 e2 / b2:16 e2", under: "aababbaab" };
+enum Mode { Title, Play, Pause, Help, Won, Stuck }
+struct Moment { t: Table, score: i32, chain: [2]i32 }
+
+var gm: *Game;
+var rng: Rng;
+var now: Moment;
+var past: Vec<Moment>; var moves: Vec<Play>;
+var number: i32; var today: bool; var helped: bool;  // helped: a hint or a step back was used
+var mode: Mode;
+var CW: i32; var CH: i32; var LAP: i32;              // card size and how much of a covered card shows
+var ox: i32;
+var faces: [CARDS]Surface; var back: Surface;
+var fx: [CARDS]f64; var fy: [CARDS]f64; var ft: [CARDS]f64; var fd: [CARDS]f64;        // flight: from x,y; time left; length
+var record_new: bool;
+var drag: i32 = -1; var dx: i32; var dy: i32; var dragged: bool; var sx: i32; var sy: i32;
+var hint_p: Play; var hint_t: f64; var note: str; var note_t: f64;
+var shake_c: i32 = -1; var shake_t: f64;
+struct Fleck { x: f64, y: f64, vx: f64, vy: f64, t: f64, c: u32 }
+var flecks: Vec<Fleck>;
+var table: Surface; var table_key: u32;             // the cards at rest
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Thaw", "thaw", 860, 600, WinFlag.Resizable | WinFlag.Centred, &TH);
+    rng = rng_new(random());
+    layout();
+    gm.song(&SONG);
+    mode = Mode.Title;
+    if args.len > 0 { new_deal(max(1, parse_int(args[0], null))); } else if !load() { new_deal(1 + rng.below(9999)); }
+    while gm.next() {
+        if gm.ui.ev.kind == Ev.Resize { layout(); }
+        if gm.tick { step(gm.dt); }
+        if mode == Mode.Play { input(); }
+        gm.animate = busy();
+        if gm.paint { draw(); gm.done(); }
+        if fresh { store(); }
+    }
+    store();
+    return 0;
+}
+fn busy() -> bool {
+    if hint_t > 0 || note_t > 0 || shake_t > 0 || flecks.len > 0 { return true; }
+    for t in ft { if t > 0 { return true; } }
+    return false;
+}
+// A deal that was begun waits in a file: its number, then every move as two letters. It is written after every
+// move, because a page can be closed without a word.
+var fresh: bool; var kept: bool;                    // fresh: moved since it was written; kept: the file is ours
+fn run_path() -> str { return "/home/.games/thaw.run"; }
+fn store() {
+    fresh = false;
+    if moves.len == 0 || mode == Mode.Won { if kept && old_n == 0 { file_remove(run_path()); kept = false; } return; }
+    var sb: StrBuf;
+    format(&sb, number, " ", today ? 1 : 0, " ", helped ? 1 : 0, " ");
+    for p in moves.items() { sb.add_byte('a' + p.from); sb.add_byte('a' + p.to); }
+    if game_keep(run_path(), sb.str()) { kept = true; }
+    sb.free();
+}
+fn load() -> bool {
+    let t = file_read(run_path(), null);
+    defer free(t);
+    var v: [3]i32; var i = 0; var k = 0;
+    while i < t.len && k < 3 { if t[i] == ' ' { k++; } else if is_digit(t[i]) { v[k] = v[k] * 10 + t[i] - '0'; } i++; }
+    if k < 3 || v[0] < 1 { return false; }
+    new_deal(v[0]);
+    today = v[1] != 0; helped = v[2] != 0;
+    while i + 1 < t.len { let p = Play { from: t[i] - 'a', to: t[i + 1] - 'a' }; i += 2; if p.from < 0 || p.from > 9 || p.to < 0 || p.to > 3 || !allowed(&now.t, p) { break; } take(p); }
+    for &f in ft[..] { *f = 0; }
+    fresh = false; kept = true;
+    return true;
+}
+fn new_deal(n: i32) {
+    number = n; today = false; helped = false;
+    past.clear(); moves.clear();
+    now = Moment { score: 0 };
+    deal(&now.t, n);
+    for i in 0..CARDS { let c = now.t.card[i]; let row = i % 6; fx[c] = gm.ui.w / 2.0; fy[c] = -CH - 40.0; fd[c] = 0.28; ft[c] = 0.28 + (row * 8 + i / 6) * 0.012; }
+    gm.play(0, Wave.Noise, 60, 1800, 900, 500);
+    drag = -1; hint_t = 0; note_t = 0; fresh = true;
+}
+// Another deal at the player's wish. The one that was being played can still be taken back.
+var old_n: i32; var old_today: bool; var old_helped: bool; var old_moves: Vec<Play>;
+fn other_deal(n: i32) {
+    let some = moves.len > 0 && mode == Mode.Play;
+    old_moves.clear(); old_n = 0;
+    if some { old_n = number; old_today = today; old_helped = helped; for p in moves.items() { old_moves.push(p); } }
+    mode = Mode.Play; new_deal(n);
+    if some { say("Take back (Z) returns to the deal before."); }
+}
+fn say(s: str) { note = s; note_t = 3.5; }
+// The move itself, without sound or flight.
+fn take(p: Play) -> bool {
+    past.push(now); moves.push(p);
+    let c = card_at(&now.t, p.from);
+    var run = false;
+    if p.to < 2 {
+        let top = p.to == 0 ? now.t.ember : now.t.frost;
+        run = top >= 0 && top / RANKS == c / RANKS;
+        now.chain[p.to] = run ? now.chain[p.to] + 1 : 0;
+        now.score += 10 + now.chain[p.to] * 10;
+    }
+    make(&now.t, p);
+    return run;
+}
+fn play(p: Play) {
+    if !allowed(&now.t, p) { return; }
+    let c = card_at(&now.t, p.from);
+    var x = 0; var y = 0;
+    place(p.from, &x, &y);
+    if drag == p.from { x = gm.ui.mx - dx; y = gm.ui.my - dy; }
+    fx[c] = x; fy[c] = y; fd[c] = 0.16; ft[c] = 0.16;
+    drag = -1; hint_t = 0; note_t = 0; fresh = true;
+    let run = take(p);
+    if p.to < 2 {
+        if now.chain[p.to] >= 3 { gm.award("suit"); }
+        let scale: [12]i32 = [12, 14, 16, 19, 21, 24, 26, 28, 31, 33, 36, 38];       // the five notes of the song
+        let n = scale[c % RANKS] + (p.to == 0 ? 0 : 12);
+        gm.play(p.to, p.to == 0 ? Wave.Triangle : Wave.Sine, 120, note_hz(n), note_hz(n), 130);
+        if run { gm.then(p.to, Wave.Triangle, 90, note_hz(n + 7), note_hz(n + 7), 110); }
+    } else { gm.play(2, Wave.Noise, 50, 900, 500, 60); }
+    if cards_left(&now.t) == 0 {
+        now.score += 250;
+        mode = Mode.Won; old_n = 0;
+        let wins = gm.add("wins", 1);
+        gm.award("first"); if wins >= 10 { gm.award("ten"); } if !helped { gm.award("clean"); }
+        record_new = now.score > gm.get("best", 0);
+        if today { gm.put("today", number); }
+        if now.score > gm.get("best", 0) { gm.put("best", now.score); }
+        gm.save();
+        for i in 0..150 { let warm = i & 1; flecks.push(Fleck { x: warm ? rng.range(0, gm.ui.w / 2) : rng.range(gm.ui.w / 2, gm.ui.w), y: warm ? gm.ui.h + rng.range(0, 200) : -rng.range(0, 200), vx: rng.range(-20, 20), vy: warm ? rng.range(-260, -120) : rng.range(60, 160), t: rng.range(1.5, 4), c: warm ? mix(0xFF2060F0, 0xFF60D0FF, rng.below(256)) : mix(0xFFFFE0C0, 0xFFFFFFFF, rng.below(256)) }); }
+        let n: [6]i32 = [24, 28, 31, 36, 40, 43];
+        gm.tune(3, Wave.Triangle, 130, 110, n[..]);
+    } else if stuck(&now.t) { mode = Mode.Stuck; gm.play(2, Wave.Sine, 100, 220, 110, 400); }
+}
+fn back_one() {
+    if past.len == 0 {
+        if old_n == 0 { return; }
+        let n = old_n; old_n = 0;
+        new_deal(n); today = old_today; helped = old_helped;
+        for p in old_moves.items() { take(p); }
+        for &f in ft[..] { *f = 0; }
+        return;
+    }
+    let was = now;
+    now = past.pop(); moves.pop(); helped = true; drag = -1; fresh = true;
+    for f in 0..10 { let c = card_at(&now.t, f); if c >= 0 && card_at(&was.t, f) != c { var x = 0; var y = 0; for p in 0..4 { let q = p == 0 ? was.t.ember : p == 1 ? was.t.frost : was.t.pocket[p - 2]; if q == c { place(p < 2 ? 10 + p : 6 + p, &x, &y); fx[c] = x; fy[c] = y; fd[c] = 0.14; ft[c] = 0.14; } } } }
+    hint_t = 0; note_t = 0;
+    gm.play(2, Wave.Triangle, 50, 330, 260, 70);
+}
+// Sends the card at `from` where it fits best.
+fn send(from: i32) {
+    let c = card_at(&now.t, from);
+    if c < 0 { return; }
+    let a = step_to(now.t.ember, c, 0); let b = step_to(now.t.frost, c, 1);
+    let same_a = now.t.ember >= 0 && now.t.ember / RANKS == c / RANKS; let same_b = now.t.frost >= 0 && now.t.frost / RANKS == c / RANKS;
+    if a > 0 && (b == 0 || (same_a && !same_b) || (same_a == same_b && a <= b)) { play(Play { from: from, to: 0 }); }
+    else if b > 0 { play(Play { from: from, to: 1 }); }
+    else { pocket(from); }
+}
+fn pocket(from: i32) {
+    if from < COLS { for k in 0..2 { if now.t.pocket[k] < 0 { play(Play { from: from, to: 2 + k }); return; } } }
+    shake_c = card_at(&now.t, from); shake_t = 0.3;
+    gm.play(2, Wave.Square, 40, 140, 110, 90);
+}
+fn show_hint() {
+    helped = true;
+    let r = solve(&now.t, 48000, &hint_p);
+    if r == 1 { hint_t = 2.5; note_t = 0; } else if r == 0 { say("This can't be won from here any more. Take back a few cards."); } else { say("No way out found from here. Taking back a few cards may help."); }
+}
+fn input() {
+    let ui = gm.ui;
+    let k = gm.key();
+    if k >= '1' && k <= '8' { send(k - '1'); return; }
+    match k {
+        '9' => { send(8); return; }
+        '0' => { send(9); return; }
+        'z', 'u', Key.Backspace => { back_one(); return; }
+        else => {}
+    }
+    match gm.hit() {
+        'h' => show_hint(), 'n' => other_deal(1 + rng.below(9999)), Key.F1 => mode = Mode.Help, 'p', Key.Escape => mode = Mode.Pause,
+        else => {}
+    }
+    if ui.press || ui.right {
+        let f = under(ui.mx, ui.my);
+        if f >= 0 && ui.right { drag = -1; pocket(f); return; }
+        drag = f; dragged = false; sx = ui.mx; sy = ui.my;
+        if f >= 0 { var x = 0; var y = 0; place(f, &x, &y); dx = ui.mx - x; dy = ui.my - y; }
+    }
+    if drag >= 0 && ui.down && abs(ui.mx - sx) + abs(ui.my - sy) > 5 { dragged = true; }
+    if ui.release && drag >= 0 {
+        let from = drag; let c = card_at(&now.t, from);
+        if !dragged { send(from); drag = -1; return; }
+        let mx = ui.mx - dx + CW / 2; let my = ui.my - dy + CH / 2;
+        var best = -1; var near = CW * CW;
+        for to in 0..4 { var x = 0; var y = 0; place(to < 2 ? 10 + to : 6 + to, &x, &y); let ex = x + CW / 2 - mx; let ey = y + CH / 2 - my; let d = ex * ex + ey * ey; if d < near && allowed(&now.t, Play { from: from, to: to }) { near = d; best = to; } }
+        if best >= 0 { play(Play { from: from, to: best }); }
+        else if c >= 0 { fx[c] = ui.mx - dx; fy[c] = ui.my - dy; fd[c] = 0.16; ft[c] = 0.16; gm.play(2, Wave.Noise, 40, 500, 300, 50); }
+        drag = -1;
+    }
+}
+fn step(dt: f64) {
+    for i in 0..CARDS { if ft[i] > 0 { ft[i] = max(0.0, ft[i] - dt); } }
+    hint_t = max(0.0, hint_t - dt); note_t = max(0.0, note_t - dt); shake_t = max(0.0, shake_t - dt);
+    var n = 0;
+    for &f in flecks.items() { f.t -= dt; f.x += f.vx * dt; f.y += f.vy * dt; if f.t > 0 { flecks.data[n] = *f; n++; } }
+    flecks.len = n;
+}
+// ---- where things are ---------------------------------------------------------------------------------
+// spots: 0-7 front card of a column, 8 9 pockets, 10 ember, 11 frost
+fn place(spot: i32, x: *i32, y: *i32) {
+    let top = 62;
+    if spot < COLS { *x = ox + spot * (CW + 12); *y = top + CH + 34 + max(0, now.t.n[spot] - 1) * LAP; return; }
+    *y = top;
+    if spot < 10 { *x = ox + (spot - 8) * (CW + 12); return; }
+    *x = gm.ui.w / 2 + 16 + (spot == 10 ? -CW - 14 : 14);
+}
+fn under(mx: i32, my: i32) -> i32 {
+    for f in 0..10 {
+        if card_at(&now.t, f) < 0 { continue; }
+        var x = 0; var y = 0;
+        place(f, &x, &y);
+        if mx >= x && mx < x + CW && my >= y && my < y + CH { return f; }
+        if f < COLS && mx >= x && mx < x + CW && my >= 62 + CH + 34 && my < y { return f; }     // anywhere on the column
+    }
+    return -1;
+}
+fn layout() {
+    let ui = gm.ui;
+    CH = max(70, min((ui.h - 62 - 34 - 20) * 100 / 330, 210));
+    CW = CH * 72 / 100;
+    if 8 * (CW + 12) > ui.w - 16 { CW = max(40, (ui.w - 16) / 8 - 12); CH = CW * 100 / 72; }
+    LAP = max(18, min(CH * 27 / 100, (ui.h - 62 - 34 - 14 - 2 * CH) / 5));
+    ox = (ui.w - 8 * (CW + 12) + 12) / 2;
+    for c in 0..CARDS { canvas_free(&faces[c]); faces[c] = paint_card(c, c % RANKS == 0 ? null : &faces[c - c % RANKS]); }
+    canvas_free(&back);
+    back = canvas_new(ui.w, ui.h);
+    let w = ui.w;
+    for x in 0..w {                                  // warm on the left, cold on the right
+        let k = x * 256 / w;
+        let s = k * k / 256 * (768 - 2 * k) / 256;
+        let c = mix(0xFF1E2450, 0xFF5A3A1C, min(s, 256));
+        for y in 0..ui.h { back.px[y * w + x] = scale_rgb(c, (256 - y * 130 / ui.h) as u32); }
+    }
+    var g = gfx_on(&back);
+    var r = Rng { s: 5 };
+    glow(&g, 0, ui.h, ui.h * 0.7, 0xFF104088, 170);
+    glow(&g, w, 0, ui.h * 0.6, 0xFF604020, 150);
+    veil(&g, 0, 0, w, 46, 0xFF180E0C, 176);              // behind the bar
+    for i in 0..60 { let x = r.unit(); let y = r.unit(); g.disc(x * w * 0.45, ui.h * (1 - y * y), 0.8 + r.unit() * 1.4, with_alpha(0xFF50A8FF, 40 + r.below(110))); }
+    for i in 0..16 { flake(&g, w * (0.58 + 0.42 * r.unit()), ui.h * r.unit(), 5 + r.unit() * 12, with_alpha(0xFFFFE8D0, 16 + r.below(36))); }
+}
+fn flake(g: *Gfx, x: f64, y: f64, r: f64, c: u32) {
+    for i in 0..6 {
+        let a = i * PI / 3 + 0.2; let ex = gm_cos(a); let ey = gm_sin(a);
+        g.line(x, y, x + ex * r, y + ey * r, 1.2, c);
+        for s in 0..2 { let b = a + (s == 0 ? 0.9 : -0.9); g.line(x + ex * r * 0.6, y + ey * r * 0.6, x + ex * r * 0.6 + gm_cos(b) * r * 0.32, y + ey * r * 0.6 + gm_sin(b) * r * 0.32, 1, c); }
+    }
+}
+// ---- drawing ---------------------------------------------------------------------------------------------
+fn suit_colour(s: i32) -> u32 { match s { 0 => return 0xFF2C86EE, 1 => return 0xFF4A9A3C, 2 => return 0xFFC87A28, else => return 0xFFB04C8C, } }
+fn suit(g: *Gfx, s: i32, cx: f64, cy: f64, r: f64, c: u32) {
+    let n = ceil(r + 1) as i32;
+    for j in -n..n { for i in -n..n {
+        let x = i + 0.5; let y = j + 0.5;
+        var d = 0.0;                                 // distance from the outline, negative inside
+        if s == 0 { let l = sqrt(x * x + y * y); let a = gm_atan2(y, x); let k = abs(gm_cos(a * 4)); d = l < r * 0.5 ? -1.0 : l < r * 0.6 ? 0.5 - abs(l - r * 0.55) * 0 : l - r * (0.58 + 0.42 * k * k); }
+        else if s == 1 { let u = (x + y) * 0.7071; let v = (x - y) * 0.7071; let h = r * 0.75; let q = sqrt(r * r + h * h); let e = abs(v) + h * 0.62; d = sqrt(u * u + e * e) - (r * 1.06); if abs(v) < 0.6 && u > -r * 0.5 { d = max(d, 0.35); } }
+        else if s == 2 { let k = y - r * 0.32; d = sqrt(x * x + k * k) - r * 0.66; if y < r * 0.1 { d = min(d, (abs(x) - (y + r) * 0.52) * 0.88); } }
+        else { let a = x - r * 0.42; let b = y + r * 0.18; d = max(sqrt(x * x + y * y) - r * 0.95, r * 0.78 - sqrt(a * a + b * b)); }
+        let k = 0.5 - d;
+        if k > 0 { g.dot(cx as i32 + i, cy as i32 + j, c, k >= 1 ? 255 : (k * 255) as i32); }
+    } }
+}
+// `like` is a finished card of the same suit: only its number has to be painted over.
+fn paint_card(c: i32, like: *Surface) -> Surface {
+    let s = canvas_new(CW, CH);
+    var g = gfx_on(&s);
+    let k = suit_colour(c / RANKS); let w = CW; let h = CH;
+    let r = max(4, CW / 10);
+    let ty = min(LAP, CH * 27 / 100) - 5; let f = font(CH * 21 / 100, Face.Bold); let tx = max(5, CW / 12);
+    if like != null {
+        memcopy(s.px, like.px, w * h * 4);
+        for y in 2..ty + 3 { g.fill(r, y, w / 2 - r, 1, like.px[y * w + w / 2]); g.fill(tx - 1, y, r, 1, like.px[y * w + w / 2]); }
+    } else {
+    // rounded shape with its own alpha
+    for y in 0..h { for x in 0..w {
+        let ix = min(x, w - 1 - x); let iy = min(y, h - 1 - y);
+        let a = ix < r && iy < r ? corner_cover(r, ix, iy) : 255;
+        let edge = ix == 0 || iy == 0 || (ix < r && iy < r && corner_cover(r - 1, ix - 1, iy - 1) < 128);
+        let base = mix(0xFFF0F8FC, 0xFFD8E6F0, y * 256 / h);
+        s.px[y * w + x] = with_alpha(edge ? 0xFFA8B4C0 : base, a);
+    } }
+    suit(&g, c / RANKS, w - CW * 0.18, ty - f.size * 0.36, CW * 0.105, k);
+    suit(&g, c / RANKS, w / 2.0, h * 0.60, CW * 0.31, with_alpha(k, 235));
+    }
+    var sb: StrBuf;
+    format(&sb, c % RANKS + 1);
+    g.text(tx, ty, sb.str(), f, k);
+    sb.free();
+    return s;
+}
+fn shadow(g: *Gfx, x: i32, y: i32, lift: i32) {        // only what the card itself leaves free
+    let a = 1 + lift / 2; let b = 2 + lift; let r = CW / 14;
+    veil(g, x + a + r, y + CH - 1, CW - r * 2 - 1, b + 1, 0xFF100608, 90); veil(g, x + CW - 1, y + b + r, a + 1, CH - r * 2, 0xFF100608, 90);
+    veil(g, x + CW - r + a - 1, y + CH - r, r, b + r - 1, 0xFF100608, 60);
+}
+fn show_card(g: *Gfx, c: i32, x: i32, y: i32) { shadow(g, x, y, 0); face(g, c, x, y); }
+fn face(g: *Gfx, c: i32, x: i32, y: i32) {             // only the rows with round corners have see-through pixels
+    let r = max(4, CW / 10); let s = &faces[c];
+    g.blit_alpha(x, y, s, rect(0, 0, CW, r)); g.blit(x, y + r, s, rect(0, r, CW, CH - 2 * r)); g.blit_alpha(x, y + CH - r, s, rect(0, CH - r, CW, r));
+}
+fn slot(g: *Gfx, x: i32, y: i32, c: u32) { g.round(x, y, CW, CH, CW / 10, with_alpha(c, 40)); g.round_frame(x, y, CW, CH, CW / 10, with_alpha(c, 130)); }
+// Everything that lies still is painted into a picture, and again only when it changes.
+fn paint_table(drag_c: i32) {
+    let ui = gm.ui; let g = &ui.g; let screen = ui.g;
+    if table.w != ui.w || table.h != ui.h { canvas_free(&table); table = canvas_new(ui.w, ui.h); }
+    ui.g = gfx_on(&table);
+    g.blit(0, 0, &back, rect(0, 0, ui.w, ui.h));
+    let t = &now.t;
+    var x = 0; var y = 0;
+    // empty places
+    for k in 0..2 { place(8 + k, &x, &y); slot(g, x, y, 0xFFD0D0E0); ui.label_in(rect(x, y, CW, CH), "Pocket", ui.fnt, 0x90E0E0F0, 1); }
+    place(10, &x, &y); slot(g, x, y, 0xFF40A0FF); arrow(g, x + CW / 2.0, y + CH / 2.0, CW * 0.26, true, with_alpha(0xFF50B0FF, 150));
+    if t.ember >= 0 { glow(g, x + CW / 2.0, y + CH / 2.0, CH * 0.95, 0xFF1850A0, 150); }
+    place(11, &x, &y); slot(g, x, y, 0xFFFFC890); arrow(g, x + CW / 2.0, y + CH / 2.0, CW * 0.26, false, with_alpha(0xFFFFD0A0, 150));
+    if t.frost >= 0 { glow(g, x + CW / 2.0, y + CH / 2.0, CH * 0.95, 0xFF80501C, 150); }
+    place(10, &x, &y);
+    if x - 118 > ox + 2 * (CW + 12) - 12 {           // only where there is room beside the pockets
+        ui.label_in(rect(x - 118, y + 8, 106, 20), "Ember climbs", ui.bold, 0xFF70C0FF, 2);
+        ui.label_in(rect(x - 118, y + 28, 106, 20), "1 or 2 higher", ui.fnt, 0xB0E0E8F8, 2);
+    }
+    place(11, &x, &y);
+    ui.label_in(rect(x + CW + 12, y + 8, 110, 20), "Frost falls", ui.bold, 0xFFFFD8B0, 0);
+    ui.label_in(rect(x + CW + 12, y + 28, 110, 20), "1 or 2 lower", ui.fnt, 0xB0E0E8F8, 0);
+    // resting cards; a pile also shows what lies under a card that is still flying
+    for k in 0..2 {
+        let top = k == 0 ? t.ember : t.frost;
+        if top < 0 { continue; }
+        place(10 + k, &x, &y);
+        if ft[top] > 0 { var u = -1; for var i = past.len - 1; i >= 0 && u < 0; i-- { let o = k == 0 ? past.at(i).t.ember : past.at(i).t.frost; if o != top { u = o; if o < 0 { break; } } } if u >= 0 { show_card(g, u, x, y); } }
+        else { show_card(g, top, x, y); }
+    }
+    for k in 0..2 { let c = t.pocket[k]; if c >= 0 && ft[c] <= 0 && c != drag_c { place(8 + k, &x, &y); show_card(g, c, x, y); marks(g, 8 + k, x, y); } }
+    for i in 0..COLS {
+        place(i, &x, &y);
+        let n = t.n[i];
+        if n == 0 { g.round_frame(x, y, CW, CH, CW / 10, 0x30FFFFFF); }
+        for r in 0..n {
+            let c = t.card[i * 6 + r];
+            if ft[c] > 0 || c as i32 == drag_c { continue; }
+            let yy = y - (n - 1 - r) * LAP;
+            let sh = shake_t > 0 && shake_c == c as i32 ? (gm_sin(shake_t * 60) * 5) as i32 : 0;
+            let old = g.push_clip(rect(x - 6, yy - 1, CW + 12, r < n - 1 ? LAP + CW / 10 + 2 : CH + 6));      // the rest is covered anyway
+            show_card(g, c, x + sh, yy);
+            if r < n - 1 { g.round(x, yy, CW, CH, CW / 10, 0x26201018); } else { marks(g, i, x, yy); }
+            g.clip = old;
+        }
+    }
+    ui.g = screen;
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g;
+    ui.clear();
+    let t = &now.t;
+    var x = 0; var y = 0;
+    var sb: StrBuf;
+    let drag_c = drag >= 0 && dragged ? card_at(t, drag) : -1;
+    var key = str_hash(slice_of(t as *u8, sizeof(Table))) * 31 + (drag_c + 2) as u32;
+    for c in 0..CARDS { key = key * 3 + (ft[c] > 0 ? 1 : 0) as u32; }
+    key = key * 31 + (ui.w * 4096 + ui.h) as u32;
+    if key != table_key || shake_t > 0 || table.w == 0 { paint_table(drag_c); table_key = shake_t > 0 ? 0 : key; }
+    g.blit(0, 0, &table, rect(0, 0, ui.w, ui.h));
+    for i in 0..COLS { for r in 0..t.n[i] { place(i, &x, &y); flying(g, t.card[i * 6 + r], x, y - (t.n[i] - 1 - r) * LAP); } }
+    for f in 8..12 { let c = f < 10 ? t.pocket[f - 8] : f == 10 ? t.ember : t.frost; if c >= 0 { place(f, &x, &y); flying(g, c, x, y); } }
+    if hint_t > 0 {
+        place(hint_p.from, &x, &y);
+        let a = 150 + (gm_sin(hint_t * 9) * 90) as i32;
+        for i in 0..3 { g.round_frame(x - 1 - i, y - 1 - i, CW + 2 + 2 * i, CH + 2 + 2 * i, CW / 10, with_alpha(0xFF50F0FF, a)); }
+        place(hint_p.to < 2 ? 10 + hint_p.to : 6 + hint_p.to, &x, &y);
+        for i in 0..3 { g.round_frame(x - 1 - i, y - 1 - i, CW + 2 + 2 * i, CH + 2 + 2 * i, CW / 10, with_alpha(0xFF50F0FF, a)); }
+    }
+    if drag_c >= 0 { shadow(g, ui.mx - dx, ui.my - dy, 8); face(g, drag_c, ui.mx - dx, ui.my - dy - 3); ui.cursor(Cursor.Move); }
+    else if mode == Mode.Play && under(ui.mx, ui.my) >= 0 { ui.cursor(Cursor.Hand); }
+    // bar
+    let big = font(19, Face.Bold);
+    format(&sb, now.score);
+    g.text(18, 30, sb.str(), big, TH.ink);
+    sb.clear(); if today { sb.add("Deal of the day"); } else { format(&sb, "Deal ", number); }
+    format(&sb, "   ", cards_left(t), " cards left   Best ", gm.get("best", 0));
+    if ui.w > 520 { g.text_fit(84, 29, sb.str(), ui.w - 434, ui.fnt, TH.dim); }
+    var bx = ui.w - 38;
+    gm.tool(bx, 9, 'm');
+    bx -= 32; if gm.tool(bx, 9, '?') && mode == Mode.Play { mode = Mode.Help; ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'u') && mode == Mode.Play { back_one(); gm.animate = true; }
+    bx -= 66; if gm.button(rect(bx, 9, 60, 28), "Hint", false) && mode == Mode.Play { show_hint(); }
+    bx -= 98; if gm.button(rect(bx, 9, 92, 28), "New deal", false) { other_deal(1 + rng.below(9999)); }
+    bx -= 72; if gm.button(rect(bx, 9, 66, 28), "Today", false) { if today && number == day() && mode == Mode.Play { say("This is the deal of the day."); } else { other_deal(day()); today = true; } }
+    if note_t > 0 { let w = ui.bold.width(note) + 30; let a = min(255, (note_t * 500) as i32); g.round((ui.w - w) / 2, ui.h - 46, w, 30, 9, with_alpha(TH.card, a)); ui.label_in(rect((ui.w - w) / 2, ui.h - 46, w, 30), note, ui.bold, with_alpha(TH.accent, a), 1); }
+    if mode == Mode.Play && note_t <= 0 && moves.len < 3 && gm.get("wins", 0) == 0 && 96 + 2 * CH + 5 * LAP < ui.h - 44 { gm.note(moves.len == 0 ? "Click a front card: it goes where it fits." : "Arrows on a card show the piles it fits on. All 48 have to go."); }
+    for &f in flecks.items() { g.disc(f.x, f.y, 2, with_alpha(f.c, min(255, (f.t * 300) as i32))); }
+    sb.clear();
+    if mode == Mode.Help { if gm.help(HELP) { mode = Mode.Play; } }
+    else if mode == Mode.Title || mode == Mode.Pause {
+        format(&sb, today ? "The deal of the day" : "Deal ", today ? "" : "number "); if !today { sb.add_int(number); } format(&sb, ", ", cards_left(t), " cards left, ", now.score, " points.");
+        let b: []str = [moves.len > 0 ? "Go on" : "Play", "Deal of the day"];
+        let r = mode == Mode.Title ? gm.front(PITCH, HELP, "", b) : gm.pause(sb.str(), HELP, "", b);
+        if r >= 0 { mode = Mode.Play; if r == 1 && !today { new_deal(day()); today = true; } }
+    }
+    else if mode == Mode.Won {
+        format(&sb, "All 48 cards are home, with ", now.score, " points.");
+        if record_new { sb.add("\n*That is your best so far."); }
+        format(&sb, "\n\nDeals won\t", gm.get("wins", 0), "\nBest score\t", gm.get("best", 0));
+        let b: []str = ["New deal", "Same again"];
+        let r = gm.card("Thawed", sb.str(), b);
+        if r >= 0 { let d = today; mode = Mode.Play; flecks.clear(); new_deal(r == 0 ? 1 + rng.below(9999) : number); today = r == 1 && d; }
+    }
+    else if mode == Mode.Stuck {
+        let b: []str = ["Take back", "New deal", "Same again"];
+        let r = gm.card("Frozen", "No card can move any more. Take back a few cards and try another way.", b);
+        if r >= 0 { mode = Mode.Play; if r == 0 { back_one(); } else { let d = today; new_deal(r == 1 ? 1 + rng.below(9999) : number); today = r == 2 && d; } }
+    }
+    if ui.again { gm.animate = false; }
+    sb.free();
+}
+fn day() -> i32 { var c: [2]i32; clock(&c); return 10000 + (c[0] + c[1] * 60) / 86400 % 20000; }
+fn flying(g: *Gfx, c: i32, x: i32, y: i32) {
+    if ft[c] <= 0 || (drag >= 0 && dragged && card_at(&now.t, drag) == c) { return; }
+    let k = min(1.0, ft[c] / fd[c]);
+    let e = k * k * (3 - 2 * k);
+    let px = (x + (fx[c] - x) * e) as i32; let py = (y + (fy[c] - y) * e) as i32;
+    shadow(g, px, py, (gm_sin(k * PI) * 9) as i32);
+    face(g, c, px, py);
+}
+fn arrow(g: *Gfx, x: f64, y: f64, r: f64, up: bool, c: u32) {
+    let s = up ? -1.0 : 1.0;
+    g.line(x, y - s * r, x, y + s * r, 4, c); g.line(x, y + s * r, x - r * 0.7, y + s * r * 0.3, 4, c); g.line(x, y + s * r, x + r * 0.7, y + s * r * 0.3, 4, c);
+}
+// Small signs at the foot of a card that fits on a pile.
+fn marks(g: *Gfx, from: i32, x: i32, y: i32) {
+    let c = card_at(&now.t, from);
+    if c < 0 || (now.t.ember < 0 && now.t.frost < 0) { return; }
+    let yy = y + CH - 12.0; let r = 4.5;
+    if step_to(now.t.ember, c, 0) > 0 { let q = x + 11.0; g.line(q - r, yy + 2, q, yy - 3, 2.4, 0xFF2070F0); g.line(q, yy - 3, q + r, yy + 2, 2.4, 0xFF2070F0); }
+    if step_to(now.t.frost, c, 1) > 0 { let q = x + CW - 11.0; g.line(q - r, yy - 3, q, yy + 2, 2.4, 0xFFD88828); g.line(q, yy + 2, q + r, yy - 3, 2.4, 0xFFD88828); }
+}

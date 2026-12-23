@@ -1,0 +1,539 @@
+// Weather Jar: a small world behind glass. Pour, plant, freeze, burn, and watch what happens.
+// Every cell of the jar holds one material; tick() lets each act on its neighbours.
+import "lib/game.tlw";
+
+const TH = Theme { bg: 0xFF201812, card: 0xFF3A2E26, line: 0xFF66564A, ink: 0xFFECF4F8, dim: 0xFFA8ACB0, accent: 0xFF78D8A8, on_accent: 0xFF18281C };
+const PITCH = "Nothing to win here: a jar with its own weather. Pour, plant, freeze and burn, and see what happens. Twelve small wonders wait to be found.";
+const SONG = Song { step: 300, lw: Wave.Sine, lv: 24, bw: Wave.Triangle, bv: 22, lead_on: 1, bass_on: 2,
+    lead: "a4:4 _ c#5:2 e5 b4:4 | f#4:4 a4 e4:8 / c#5:4 b4 _:2 a4 f#4:4 | e4:12 _:4 / b4:2 c#5 e5:8 _:4 | a4:4 f#4 b4:8", order: "-a-b-ac-",
+    bass: "a2:16 f#2 / b2:16 e2", under: "ababaaba" };
+const HELP = "Choose something below and draw it into the glass.\n\nWater soaks into soil, soil feeds seeds, embers boil water, steam gathers under the lid and rains down again.\n\n# Keys\n[1 - 9 0 -] choose what to pour\n[Wheel] size of the brush\n[Right button] takes things out\n[Space] stop and go\n[T] skip half a day\n[W] what you have found\n[C] empty the jar";
+const GW = 200; const GH = 118; const N = GW * GH;
+enum M { Air, Glass, Stone, Crystal, Sand, Soil, Water, Ice, Steam, Ember, Fire, Smoke, Ash, Seed, Stem, Leaf, Flower, Moss }
+const TOOLS: [11]str = ["Sand", "Soil", "Water", "Seeds", "Moss", "Stone", "Ice", "Embers", "Lightning", "Wind", "Nothing"];
+const POUR: [11]i32 = [4, 5, 6, 13, 17, 2, 7, 9, -1, -2, 0];
+const FOUND: [12]str = ["Rain", "A sprout", "First flower", "Fireflies", "Crystal", "Wildfire", "Moss carpet", "Ice age", "Thaw", "Ash garden", "Next generation", "Thunderstorm"];
+const FOUND_HOW: [12]str = ["Steam found its way back down.", "A seed woke up in wet soil.", "Something bloomed.", "They come at night, when enough is in flower.", "Lightning melted sand into glass.", "More than sixty flames at once.", "Moss likes stone and damp places.", "A third of the jar is ice.", "Two hundred cells of ice have melted.", "A plant grew in soil that ash made rich.", "A flower dropped a seed that grew.", "Lightning struck a cloud."];
+
+var gm: *Game; var rng: Rng;
+var cell: [N]u8; var aux: [N]u8; var tint: [N]u8; var mark: [N]u8;
+var now_tick: i32; var moves: i32; var calm: i32;
+var count: [18]i32;
+var day_t: f64;                                      // 0 dawn, 0.25 noon, 0.5 dusk, 0.75 midnight
+var tool: i32; var brush: i32 = 5; var stopped: bool;
+var pic: Surface;
+const LW = GW / 4 + 1; const LH = GH / 4 + 2;
+var lr: [LW * LH]i32; var lg: [LW * LH]i32; var lb: [LW * LH]i32; var tmp: [LW * LH]i32;
+var left_over: f64; var flash: f64; var melted: i32;
+struct Fly { x: f64, y: f64, a: f64, p: f64 }
+var flies: Vec<Fly>;
+var bolt: [40]i32; var bolt_n: i32; var bolt_t: f64;
+var toast: i32 = -1; var toast_t: f64;
+var card: i32;                                       // 1 start, 2 discoveries, 3 empty?, 4 pause, 5 help
+var lx: i32 = -1; var ly: i32; var K: i32; var jx: i32; var jy: i32;
+var pour_t: f64;
+var last_look: i32 = -1; var was_busy: bool;
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Weather Jar", "weatherjar", 840, 580, WinFlag.Resizable | WinFlag.Centred, &TH);
+    rng = rng_new(random());
+    pic = canvas_new(GW, GH);
+    day_t = 0.12;
+    empty();
+    if !load() { landscape(); }
+    kept_at = gm.now;
+    gm.song(&SONG);
+    card = 1;
+    while gm.next() {
+        let ui = gm.ui;
+        if gm.tick && card == 0 { step(gm.dt); }
+        keys();
+        gm.animate = card == 0 && !stopped && ui.focused;
+        gm.pace = calm > 90 && !ui.down && flies.len == 0 ? 100 : 16;      // nothing moves: fewer frames
+        if gm.paint { draw(); gm.done(); }
+        if gm.blurred || gm.now - kept_at > 30000 && gm.animate && !ui.down { store(); }      // a page can be closed without a word
+    }
+    store();
+    return 0;
+}
+fn keys() {
+    let k = gm.key(); let ui = gm.ui;
+    if card != 0 { return; }
+    if k >= '1' && k <= '9' { tool = k - '1'; } else if k == '0' { tool = 9; } else if k == '-' { tool = 10; }
+    match gm.hit() {
+        ' ' => stopped = !stopped, 't' => day_t = day_t + 0.5 - floor(day_t + 0.5), 'c' => card = 3, 'w' => card = 2, Key.F1 => card = 5, 'p', Key.Escape => card = 4,
+        else => {}
+    }
+    if ui.ev.kind == Ev.Wheel { brush = max(1, min(16, brush + (ui.ev.button < 0 ? 1 : -1))); }
+}
+// ---- the jar ------------------------------------------------------------------------------------------
+fn empty() {
+    for y in 0..GH { for x in 0..GW {
+        let i = y * GW + x;
+        let dx = max(0, max(9 - x, x - (GW - 10))); let dy = max(0, max(9 - y, y - (GH - 10)));
+        cell[i] = x == 0 || y == 0 || x == GW - 1 || y == GH - 1 || dx * dx + dy * dy > 76 ? M.Glass : M.Air;
+        aux[i] = 0; tint[i] = rng.next();
+    } }
+    flies.clear(); calm = 0;
+}
+fn put(i: i32, m: i32) {
+    if i < 0 || i >= N || cell[i] == M.Glass { return; }
+    cell[i] = m; tint[i] = rng.next(); mark[i] = now_tick;
+    aux[i] = m == M.Ember ? 200 + rng.below(55) : m == M.Fire ? 10 + rng.below(12) : m == M.Moss ? 26 : m == M.Water ? rng.below(2) : m == M.Smoke ? 40 + rng.below(60) : 0;
+    calm = 0;
+}
+fn landscape() {
+    for x in 1..GW - 1 {
+        let h = 20 + (gm_sin(x * 0.035 + 0.6) * 11 + gm_sin(x * 0.11) * 3) as i32;
+        for y in GH - 1 - h..GH - 1 { put(y * GW + x, y > GH - 6 - h / 4 ? M.Stone : M.Soil); if cell[y * GW + x] == M.Soil { aux[y * GW + x] = 5; } }
+    }
+    for y in 40..GH { for x in 128..165 { if cell[y * GW + x] == M.Air && y > GH - 26 { put(y * GW + x, M.Water); } } }
+    for i in 0..5 { put(50 * GW + 20 + i * 17, M.Seed); }
+}
+fn save_path() -> str { return "/home/.games/weatherjar.dat"; }
+var kept_at: i32;
+fn store() {                                         // runs of (count, material, extra)
+    kept_at = gm.now;
+    var sb: StrBuf;
+    sb.add("WJ1\n"); sb.add_byte((day_t * 250) as i32);
+    var i = 0;
+    while i < N { var n = 1; while i + n < N && n < 255 && cell[i + n] == cell[i] && aux[i + n] == aux[i] { n++; } sb.add_byte(n); sb.add_byte(cell[i]); sb.add_byte(aux[i]); i += n; }
+    game_keep(save_path(), sb.str());
+    sb.free();
+}
+fn load() -> bool {
+    let t = file_read(save_path(), null);
+    defer free(t);
+    if t.len < 8 || !str_starts(t, "WJ1\n") { return false; }
+    day_t = min(t[4] as i32, 249) / 250.0;
+    var i = 0; var p = 5;
+    while p + 3 <= t.len && i < N {
+        for k in 0..t[p] as i32 { if i < N { if cell[i] != M.Glass && t[p + 1] <= M.Moss && t[p + 1] != M.Glass { cell[i] = t[p + 1]; aux[i] = t[p + 2]; } i++; } }
+        p += 3;
+    }
+    return true;
+}
+fn wonders() -> i32 { var n = 0; for k in 0..12 { if gm.get_n("found", k, 0) != 0 { n++; } } return n; }
+fn found(k: i32) {
+    if gm.get_n("found", k, 0) != 0 { return; }
+    gm.put_n("found", k, 1); gm.save();
+    toast = k; toast_t = 6;
+    let have = wonders();
+    gm.award("one"); if have >= 6 { gm.award("six"); } if have == 12 { gm.award("all"); }
+    let n: [4]i32 = [31, 36, 40, 43];
+    gm.tune(1, Wave.Triangle, 110, 110, n[..]);
+}
+
+// ---- how materials behave ----------------------------------------------------------------------------
+fn gas(m: i32) -> bool { return m == M.Air || m == M.Steam || m == M.Smoke || m == M.Fire; }
+fn burns(m: i32) -> bool { return m >= M.Seed; }
+fn swap(i: i32, j: i32) {
+    let c = cell[i]; let a = aux[i]; let t = tint[i];
+    cell[i] = cell[j]; aux[i] = aux[j]; tint[i] = tint[j]; mark[i] = now_tick;
+    cell[j] = c; aux[j] = a; tint[j] = t; mark[j] = now_tick;
+    moves++;
+}
+fn become(i: i32, m: i32, a: i32) { cell[i] = m; aux[i] = a; mark[i] = now_tick; moves++; }
+fn fall(i: i32, steep: i32) -> bool {                // powders; steep = how rarely they slide sideways
+    let b = i + GW;
+    if gas(cell[b]) || (cell[b] == M.Water && (rng.next() & 1) != 0) { swap(i, b); return true; }
+    if cell[b] == M.Water { return true; }
+    if steep > 0 && rng.below(steep) != 0 { return false; }
+    let s = (rng.next() & 1) != 0 ? 1 : -1;
+    for k in 0..2 { let d = k == 0 ? s : -s; if (gas(cell[b + d]) || cell[b + d] == M.Water) && (gas(cell[i + d]) || cell[i + d] == M.Water) { swap(i, b + d); return true; } }
+    return false;
+}
+const AROUND: [4]i32 = [-1, 1, -200, 200];
+fn heat(i: i32, chance: i32) {                       // sets things alight, melts, boils
+    for d in AROUND {
+        let j = i + d; let m = cell[j];
+        if m == M.Ice { if rng.below(12) == 0 { become(j, M.Water, 0); melted++; if melted == 200 { found(8); } } }
+        else if burns(m) { if rng.below(chance) == 0 { if m == M.Stem && rng.below(5) == 0 { become(j, M.Ember, 30 + rng.below(40)); } else { become(j, M.Fire, 14 + rng.below(22)); } } }
+        else if m == M.Water { if rng.below(10) == 0 { become(j, M.Steam, 0); } }
+    }
+}
+fn act(i: i32, m: i32) {
+    match m {
+        M.Sand => fall(i, 0),
+        M.Ash => fall(i, 2),
+        M.Soil => {
+            if fall(i, 9) { return; }
+            if (rng.next() & 15) != 0 { return; }
+            let d = i + AROUND[rng.below(4)];
+            if cell[d] == M.Water && aux[i] < 10 { become(d, M.Air, 0); aux[i] += 3; }
+            else if cell[d] == M.Ash && (aux[i] & 128) == 0 { become(d, M.Air, 0); aux[i] |= 128; }
+            else if cell[d] == M.Soil && (aux[i] & 15) > (aux[d] & 15) + 1 { aux[i]--; aux[d]++; }
+        }
+        M.Water => water(i),
+        M.Ice => { if (rng.next() & 4095) == 0 && day_t < 0.5 && cell[i - GW] == M.Air { become(i, M.Water, 0); melted++; } }
+        M.Steam => {
+            let up = i - GW;
+            let high = i < GW * 22;
+            if rng.below(high ? 420 : 5200) == 0 { become(i, M.Water, 0); if high { found(0); } return; }
+            if (rng.next() & 3) == 0 { return; }
+            if cell[up] == M.Air || cell[up] == M.Smoke { swap(i, up); return; }
+            if cell[up] == M.Water || cell[up] == M.Steam && (rng.next() & 7) == 0 { swap(i, up); return; }
+            let d = i + ((rng.next() & 1) != 0 ? 1 : -1);
+            if cell[d] == M.Air { swap(i, d); }
+        }
+        M.Ember => {
+            if fall(i, 3) { return; }
+            heat(i, 14);
+            if (rng.next() & 7) == 0 && cell[i - GW] == M.Air { become(i - GW, M.Fire, 6 + rng.below(12)); }
+            for d in AROUND { if cell[i + d] == M.Water { aux[i] = max(0, aux[i] as i32 - 3); } }
+            if (rng.next() & 7) == 0 { if aux[i] < 2 { become(i, M.Ash, 0); } else { aux[i]--; } }
+            moves++;
+        }
+        M.Fire => {
+            heat(i, 7);
+            moves++;
+            if aux[i] < 2 { if rng.below(4) == 0 { become(i, M.Smoke, 30 + rng.below(70)); } else { become(i, M.Air, 0); } return; }
+            aux[i]--;
+            let up = i - GW + rng.below(3) - 1;
+            if (cell[up] == M.Air || cell[up] == M.Smoke) && rng.below(5) < 3 { swap(i, up); }
+        }
+        M.Smoke => {
+            moves++;
+            if aux[i] < 2 { become(i, M.Air, 0); return; }
+            aux[i]--;
+            let up = i - GW + rng.below(3) - 1;
+            if cell[up] == M.Air { swap(i, up); }
+        }
+        M.Seed => {
+            if fall(i, 2) { return; }
+            let b = i + GW;
+            if cell[b] == M.Soil && (aux[b] & 15) >= 2 && gas(cell[i - GW]) && rng.below(80) == 0 {
+                let rich = (aux[b] & 128) != 0;
+                if rich { found(9); }
+                if aux[i] == 77 { found(10); }
+                aux[b] = (aux[b] & 15) - 2;
+                become(i, M.Stem, 14 + rng.below(20) + (rich ? 16 : 0));
+                found(1);
+            }
+        }
+        M.Stem => { if aux[i] > 0 { grow(i); } }
+        M.Leaf => {}
+        M.Flower => { if aux[i] == 1 && rng.below(24000) == 0 && count[M.Flower] < 700 { let d = i + (rng.below(2) == 0 ? -1 : 1) * (2 + rng.below(3)) + GW; if cell[d] == M.Air { become(d, M.Seed, 77); } } }
+        M.Moss => {
+            if rng.below(120) != 0 { return; }
+            let d = i + rng.below(3) - 1 + (rng.below(3) - 1) * GW;
+            if cell[d] == M.Water { aux[i] = 26; return; }
+            if aux[i] > 0 && cell[d] == M.Air { for e in AROUND { let q = cell[d + e]; if q == M.Stone || q == M.Soil || q == M.Ice { become(d, M.Moss, aux[i] - 1); return; } } }
+        }
+        else => {}
+    }
+}
+fn water(i: i32) {
+    let b = i + GW;
+    let under = cell[b];
+    if under == M.Air || under == M.Smoke || under == M.Fire || under == M.Steam { swap(i, b); return; }
+    let s = aux[i] != 0 ? 1 : -1;
+    if gas(cell[b + s]) && gas(cell[i + s]) { swap(i, b + s); return; }
+    if gas(cell[b - s]) && gas(cell[i - s]) { swap(i, b - s); return; }
+    // on level ground it runs only towards a lower place it can see, or when water presses from above
+    let pressed = cell[i - GW] == M.Water;
+    for side in 0..2 {
+        let d = side == 0 ? s : -s;
+        var j = i;
+        for k in 0..(pressed ? 5 : 10) { let q = j + d; if !gas(cell[q]) { break; } j = q; if gas(cell[q + GW]) { swap(i, q); aux[q] = d > 0 ? 1 : 0; return; } }
+        if pressed && j != i { swap(i, j); aux[j] = d > 0 ? 1 : 0; return; }
+    }
+    if gas(cell[i - GW]) && day_t < 0.5 && rng.below(26000) == 0 { become(i, M.Steam, 0); }      // the sun lifts a little
+}
+fn grow(i: i32) {
+    if rng.below(day_t < 0.5 ? 9 : 22) != 0 { return; }
+    let kind = tint[i] & 3; let left = aux[i] as i32;
+    let bend = gm_sin(left * 0.35 + (tint[i] >> 4)) * 0.5 + 0.5;
+    var up = i - GW;
+    if rng.unit() < 0.4 { up += rng.unit() < bend ? 1 : -1; }
+    if left <= 1 || !(gas(cell[up]) || cell[up] == M.Leaf || cell[up] == M.Water) {
+        aux[i] = 0;
+        if kind == 3 || !gas(cell[up]) { return; }
+        let r = kind == 0 ? 2 : kind == 1 ? 1 : 2;   // daisies and stars are wide, poppies round
+        for y in -r..r + 1 { for x in -r..r + 1 {
+            let d = x * x + y * y; let j = up - r * GW + y * GW + x;
+            let petal = kind == 2 ? (abs(x) == abs(y) || d == 0) : kind == 0 ? d <= 5 && d != 2 : d <= 2;
+            if j > GW && petal && gas(cell[j]) { become(j, M.Flower, d == 0 ? 1 : 2); tint[j] = tint[i]; }
+        } }
+        found(2);
+        return;
+    }
+    become(up, M.Stem, left - 1); tint[up] = tint[i];
+    aux[i] = 0;
+    if rng.below(kind == 3 ? 2 : 4) == 0 { let s = (left & 1) != 0 ? 1 : -1; let n = kind == 3 ? 2 + left / 8 : 1 + rng.below(2); for k in 1..n + 1 { let j = i + s * k - (k > 1 && kind != 3 ? GW : 0); if !gas(cell[j]) { break; } become(j, M.Leaf, 0); tint[j] = tint[i]; } }
+}
+fn tick() {
+    now_tick = (now_tick + 1) & 255;
+    moves = 0;
+    memfill(&count, 0, sizeof([18]i32));
+    for var y = GH - 2; y > 0; y-- {
+        let back = (rng.next() & 1) != 0;
+        let row = y * GW;
+        for k in 1..GW - 1 {
+            let i = row + (back ? GW - 1 - k : k);
+            let m = cell[i];
+            if m <= M.Crystal { count[m]++; continue; }
+            count[m]++;
+            if mark[i] != now_tick { act(i, m); }
+        }
+    }
+    calm = moves < 3 ? calm + 1 : 0;
+    if count[M.Fire] > 60 { found(5); }
+    if count[M.Moss] > 220 { found(6); }
+    if count[M.Ice] > N / 3 { found(7); }
+}
+fn strike(x: i32, y: i32) {
+    var i = max(1, y) * GW + x;
+    bolt_n = 0; bolt_t = 0.35; flash = 1;
+    var cloud = 0;
+    while cell[i] != M.Glass && (gas(cell[i]) || cell[i] == M.Leaf) && i < N - GW {
+        if cell[i] == M.Steam { cloud++; }
+        if bolt_n < 40 && (i / GW) % 3 == 0 { bolt[bolt_n] = i; bolt_n++; }
+        var n = i + GW;
+        if rng.below(2) == 0 { let s = i + GW + (rng.below(2) == 0 ? 1 : -1); if gas(cell[s]) { n = s; } }
+        i = n;
+    }
+    if bolt_n < 40 { bolt[bolt_n] = i; bolt_n++; }
+    let cx = i % GW; let cy = i / GW;
+    for b in max(1, cy - 5)..min(GH - 1, cy + 6) { for a in max(1, cx - 5)..min(GW - 1, cx + 6) {
+        if (a - cx) * (a - cx) + (b - cy) * (b - cy) > 22 { continue; }
+        let j = b * GW + a; let m = cell[j];
+        if m == M.Sand { become(j, M.Crystal, 0); found(4); } else if burns(m) { become(j, M.Fire, 20 + rng.below(20)); } else if m == M.Water && rng.below(4) == 0 { become(j, M.Steam, 0); } else if m == M.Ice { become(j, M.Water, 0); melted++; } else if m == M.Air && rng.below(3) == 0 { become(j, M.Fire, 6 + rng.below(8)); }
+    } }
+    if cloud > 3 { found(11); for j in GW..N - GW { if cell[j] == M.Steam && rng.below(3) != 0 { become(j, M.Water, 0); } } }
+    gm.play(2, Wave.Noise, 140, 5000, 200, 500); gm.then(2, Wave.Noise, 110, 220, 60, 900);
+    calm = 0;
+}
+fn draw_with(x0: i32, y0: i32, x1: i32, y1: i32, erase: bool) {
+    let what = erase ? 0 : POUR[tool];
+    if what == -1 { return; }
+    let n = max(max(abs(x1 - x0), abs(y1 - y0)), 1);
+    for s in 0..=n {
+        let cx = x0 + (x1 - x0) * s / n; let cy = y0 + (y1 - y0) * s / n;
+        for y in max(1, cy - brush)..min(GH - 1, cy + brush + 1) { for x in max(1, cx - brush)..min(GW - 1, cx + brush + 1) {
+            let d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            if d > brush * brush { continue; }
+            let i = y * GW + x;
+            if what == -2 {                          // wind pushes along the stroke
+                let m = cell[i];
+                if m <= M.Crystal || m == M.Stem || m == M.Ice || m == M.Moss || rng.below(3) != 0 { continue; }
+                let j = i + (x1 > x0 ? 1 : x1 < x0 ? -1 : 0) * (1 + rng.below(3)) + (y1 > y0 ? GW : y1 < y0 ? -GW : 0);
+                if j > 0 && j < N && cell[j] == M.Air { swap(i, j); calm = 0; }
+                continue;
+            }
+            if what == 0 { if cell[i] != M.Air { put(i, 0); } continue; }
+            if !gas(cell[i]) && !(what == M.Stone || what == M.Ice) { continue; }
+            if (what == M.Seed && rng.below(60) != 0) || (what == M.Moss && rng.below(6) != 0) || (what != M.Stone && what != M.Ice && rng.below(4) != 0) { continue; }
+            put(i, what);
+        } }
+    }
+}
+fn step(dt: f64) {
+    if stopped { return; }
+    day_t += dt / 150; if day_t >= 1 { day_t -= 1; }
+    flash = max(0.0, flash - dt * 4); bolt_t = max(0.0, bolt_t - dt); toast_t = max(0.0, toast_t - dt);
+    left_over += dt * 60;
+    var n = 0;
+    while left_over >= 1 && n < (gm.cost > 30 ? 1 : gm.cost > 16 ? 2 : 4) { tick(); left_over -= 1; n++; }
+    if left_over > 3 { left_over = 0; }           // a slow computer has slower weather
+    // sounds of the weather
+    if gm.now & 7 == 0 { if count[M.Fire] > 12 { gm.play(0, Wave.Noise, min(40, 12 + count[M.Fire] / 4), 700 + rng.below(1600), 300, 60); } else if count[M.Steam] > 30 && rng.below(4) == 0 { gm.play(0, Wave.Noise, 12, 5000, 4000, 40); } }
+    // fireflies
+    let night = day_t > 0.52 && day_t < 0.98;
+    if night && count[M.Flower] > 24 && flies.len < min(26, count[M.Flower] / 8) && rng.below(40) == 0 { flies.push(Fly { x: rng.range(20, GW - 20), y: rng.range(10, 60), a: rng.range(0, 6), p: rng.range(0, 6) }); found(3); }
+    for var i = flies.len - 1; i >= 0; i-- {
+        let f = flies.at(i);
+        f.a += rng.range(-3, 3) * dt; f.p += dt * 2;
+        f.x = clamp(f.x + gm_cos(f.a) * 9 * dt, 6, GW - 7); f.y = clamp(f.y + (gm_sin(f.a) * 7 + (f.y < 30 ? 4 : 0)) * dt, 6, GH - 8);
+        let c = cell[f.y as i32 * GW + f.x as i32];
+        if !gas(c) && c != M.Leaf && c != M.Flower && c != M.Stem { f.a += PI; f.y -= 0.4; }
+        if !night && rng.below(200) == 0 { flies.remove(i); }
+    }
+}
+
+// ---- drawing ---------------------------------------------------------------------------------------------
+var glows: bool;                                     // is there any light but the sky's?
+fn light_field() {                                   // where light comes from, spread out by blurring
+    memfill(&lr, 0, sizeof([LW * LH]i32)); memfill(&lg, 0, sizeof([LW * LH]i32)); memfill(&lb, 0, sizeof([LW * LH]i32));
+    glows = count[M.Fire] + count[M.Ember] + count[M.Crystal] + flies.len > 0 || bolt_t > 0;
+    if !glows { return; }
+    for y in 1..GH - 1 { for x in 1..GW - 1 {
+        let m = cell[y * GW + x];
+        if m == M.Fire { let i = y / 4 * LW + x / 4; lr[i] += 130; lg[i] += 66; lb[i] += 14; }
+        else if m == M.Ember { let i = y / 4 * LW + x / 4; let k = aux[y * GW + x]; lr[i] += 40 + k / 3; lg[i] += 12 + k / 9; lb[i] += 3; }
+        else if m == M.Crystal { let i = y / 4 * LW + x / 4; lr[i] += 14; lg[i] += 26; lb[i] += 40; }
+    } }
+    for &f in flies.items() { let i = f.y as i32 / 4 * LW + f.x as i32 / 4; let k = (300 + 260 * gm_sin(f.p * 2)) as i32; lr[i] += k; lg[i] += k * 9 / 8; lb[i] += k / 4; }
+    if bolt_t > 0 { for k in 0..bolt_n { let i = bolt[k] / GW / 4 * LW + bolt[k] % GW / 4; lr[i] += 500; lg[i] += 520; lb[i] += 700; } }
+    for p in 0..4 { blur(&lr[0]); blur(&lg[0]); blur(&lb[0]); }
+}
+fn blur(a: *i32) {
+    let t = &tmp[0];
+    for y in 0..LH { let r = a + y * LW; let o = t + y * LW; for x in 0..LW { o[x] = (r[max(x - 1, 0)] + 2 * r[x] + r[min(x + 1, LW - 1)]) >> 2; } }
+    for y in 0..LH { let u = t + max(y - 1, 0) * LW; let r = t + y * LW; let d = t + min(y + 1, LH - 1) * LW; let o = a + y * LW; for x in 0..LW { o[x] = (u[x] + 2 * r[x] + d[x]) >> 2; } }
+}
+fn colour(m: i32, i: i32) -> u32 {
+    let t = tint[i] as i32; let a = aux[i] as i32;
+    match m {
+        M.Stone => return mix(0xFF6C6468, 0xFF8C8488, t),
+        M.Crystal => return mix(0xFFE0B870, 0xFFFFF0D8, (t + now_tick * 2) & 255),
+        M.Sand => return mix(0xFF58A0D8, 0xFF80C4F0, t),
+        M.Soil => return mix(mix(0xFF3C5A84, 0xFF4C6E98, t), 0xFF1C2C40, min(200, (a & 15) * 22)),
+        M.Water => { if gas(cell[i - GW]) { return 0xFFE8C080; } return mix(0xFFC07828, 0xFFCC8838, t); }
+        M.Ice => return mix(0xFFF0D8B0, 0xFFFFF4E4, t),
+        M.Ember => return mix(0xFF203050, mix(0xFF2050F0, 0xFF50B0FF, (t + now_tick * 5) & 255), min(256, 60 + a)),
+        M.Fire => return a > 14 ? 0xFF90F0FF : a > 7 ? 0xFF38B0FF : 0xFF2860F0,
+        M.Ash => return mix(0xFF908C90, 0xFFB4B0B4, t),
+        M.Seed => return 0xFF4878B0,
+        M.Stem => return mix(0xFF308048, 0xFF48A060, t),
+        M.Leaf => return mix(0xFF389050, 0xFF58C078, t),
+        M.Moss => return mix(0xFF2C7050, 0xFF48A880, t),
+        M.Flower => { let k = t & 3; if a == 1 { return k == 1 ? 0xFF301828 : 0xFF40D0FF; } return k == 0 ? 0xFFF8F4FF : k == 1 ? 0xFF4848F0 : 0xFFF08868; }
+        else => return 0,
+    }
+}
+fn paint_jar() {
+    light_field();
+    let sun = gm_sin(day_t * 2 * PI);                // height of the sun, -1…1
+    let day = clamp(sun * 2.2 + 0.45, 0.0, 1.0);
+    let dusk = max(0.0, 1 - abs(sun) * 3.2);
+    let top = mix(mix(0xFF341C10, 0xFFD89858, (day * 256) as i32), 0xFF704058, (dusk * 150) as i32);
+    let low = mix(mix(0xFF503020, 0xFFF4DCB8, (day * 256) as i32), 0xFF70A0F8, (dusk * 200) as i32);
+    let amb = 74 + (day * 176) as i32 + (flash * 90) as i32;
+    let a_r = amb; let a_g = amb; let a_b = min(256, amb + 26);
+    let sx = GW * (day_t < 0.5 ? day_t * 2 : day_t * 2 - 1); let sy = 92 - abs(sun) * 74;
+    let isx = sx as i32; let isy = sy as i32;
+    for y in 0..GH {
+        let sky = mix(top, low, y * 256 / GH);
+        let row = pic.px + y * GW;
+        for x in 0..GW {
+            let i = y * GW + x;
+            let m = cell[i];
+            if m == M.Glass { row[x] = 0; continue; }
+            var r = 0; var g = 0; var b = 0;
+            if glows {                               // light between the four nearest samples
+                let gx = x >> 2; let gy = y >> 2; let fx = x & 3; let fy = y & 3;
+                let q = gy * LW + gx;
+                let w3 = fx * fy; let w1 = fx * 4 - w3; let w2 = fy * 4 - w3; let w0 = 16 - fx * 4 - fy * 4 + w3;
+                r = (lr[q] * w0 + lr[q + 1] * w1 + lr[q + LW] * w2 + lr[q + LW + 1] * w3) >> 4;
+                g = (lg[q] * w0 + lg[q + 1] * w1 + lg[q + LW] * w2 + lg[q + LW + 1] * w3) >> 4;
+                b = (lb[q] * w0 + lb[q + 1] * w1 + lb[q + LW] * w2 + lb[q + LW + 1] * w3) >> 4;
+            }
+            var c = sky;
+            var own = false;
+            if m == M.Air || m == M.Steam || m == M.Smoke {
+                let dx = x - isx;
+                if m == M.Air && !glows && (dx > 23 || dx < -23) && (day >= 0.35 || tint[i] != 7) { row[x] = sky; continue; }
+                let dy = y - isy; let d = dx * dx + dy * dy;
+                if d < 60 { c = day_t < 0.5 ? 0xFFB0F0FF : 0xFFF0ECE0; } else if day_t < 0.5 && d < 500 { c = mix(c, 0xFFB0F0FF, (500 - d) * 56 >> 8); }
+                else if day < 0.35 && (tint[i] == 7 && (i * 7) % 5 == 0) { c = mix(c, 0xFFFFFFFF, 150); }
+                if m == M.Steam { c = mix(c, day > 0.5 ? 0xFFFFFAF4 : 0xFFB0A098, 150); } else if m == M.Smoke { c = mix(c, 0xFF484040, min(150, aux[i] * 2)); }
+                let rr = min(255, (c & 255) as i32 + (r >> 1)); let gg = min(255, (c >> 8 & 255) as i32 + (g >> 1)); let bb = min(255, (c >> 16 & 255) as i32 + (b >> 1));
+                row[x] = (rr | gg << 8 | bb << 16) as u32 | 0xFF000000;
+                continue;
+            }
+            c = colour(m, i);
+            if m == M.Fire || m == M.Ember { row[x] = c; continue; }
+            let rr = min(255, (c & 255) as i32 * (a_r + r) >> 8); let gg = min(255, (c >> 8 & 255) as i32 * (a_g + g) >> 8); let bb = min(255, (c >> 16 & 255) as i32 * (a_b + b) >> 8);
+            row[x] = (rr | gg << 8 | bb << 16) as u32 | 0xFF000000;
+        }
+    }
+    for &f in flies.items() { let k = gm_sin(f.p * 2); if k > -0.5 { pic.px[f.y as i32 * GW + f.x as i32] = 0xFFA0FFF0; } }
+    if bolt_t > 0 { var g = gfx_on(&pic); for k in 1..bolt_n { g.line(bolt[k - 1] % GW, bolt[k - 1] / GW, bolt[k] % GW, bolt[k] / GW, 1.6, with_alpha(0xFFFFFFFF, min(255, (bolt_t * 900) as i32))); } }
+}
+fn swatch(g: *Gfx, k: i32, x: i32, y: i32, s: i32) {
+    for j in 0..s / 2 { for i in 0..s / 2 {
+        let q = (i * 31 + j * 57 + i * j * 7) & 255;
+        var c: u32 = 0;
+        match POUR[k] {
+            M.Sand => c = mix(0xFF58A0D8, 0xFF80C4F0, q), M.Soil => c = mix(0xFF304C70, 0xFF4C6E98, q), M.Water => c = j < 3 ? 0xFFE8C080 : mix(0xFFC07828, 0xFFCC8838, q), M.Seed => c = (i + j * 2) % 5 == 0 ? 0xFF60A8E8 : 0xFF2C3448,
+            M.Moss => c = mix(0xFF2C7050, 0xFF58B890, q), M.Stone => c = mix(0xFF6C6468, 0xFF9C9498, q), M.Ice => c = mix(0xFFF0D8B0, 0xFFFFFFFF, q), M.Ember => c = q > 170 ? 0xFF60C0FF : mix(0xFF2040C0, 0xFF3070F0, q),
+            -1 => c = abs(i - s / 4 + (j < s / 4 ? s / 8 - j / 2 : s / 4 - j / 2)) < 2 ? 0xFFFFFFFF : 0xFF603828, -2 => c = (j % 4 == 1 && (i + j) % 11 < 7) ? 0xFFF0E4D8 : 0xFF806848, else => c = 0xFF2C2420,
+        }
+        g.fill(x + i * 2, y + j * 2, 2, 2, c);
+    } }
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g;
+    let bar = 74;
+    // What stands around the jar is drawn again only when something about it may have changed.
+    let look_ = (ui.w * 4096 + ui.h) * 64 + tool * 4 + (stopped ? 1 : 0) + (gm.quiet ? 2 : 0);
+    let busy = card != 0 || gm.toasts() || toast_t > 0 || ui.my > ui.h - bar - 40 || ui.ev.kind != Ev.Timer;
+    let whole = busy || was_busy || look_ != last_look;
+    was_busy = busy; last_look = look_;
+    let wide = ui.w; if !whole { ui.w = 0; } ui.clear(); ui.w = wide;      // clear() fills the window: what stays must not be painted over
+    let full = g.clip; let none = rect(0, 0, 0, 0);
+    if !whole { g.clip = none; }
+    g.fill(0, 0, ui.w, ui.h, TH.bg);
+    K = max(1, min((ui.w - 24) / GW, (ui.h - bar - 24) / GH));
+    jx = (ui.w - GW * K) / 2; jy = 10 + max(0, (ui.h - bar - 14 - GH * K) / 2);
+    let over = ui.zone(1, rect(jx, jy, GW * K, GH * K));
+    if over && card == 0 {
+        let x = max(1, min(GW - 2, (ui.mx - jx) / K)); let y = max(1, min(GH - 2, (ui.my - jy) / K));
+        let right = ui.right || (ui.ev.kind == Ev.MouseMove && (ui.ev.button & 4) != 0);
+        if ui.press && POUR[tool] == -1 { strike(x, y); }
+        if (ui.down && ui.active == 1) || right {
+            if lx < 0 || ui.press || ui.right { lx = x; ly = y; }
+            draw_with(lx, ly, x, y, right);
+            if gm.now - pour_t as i32 > 90 && POUR[tool] >= 0 { pour_t = gm.now; gm.play(3, Wave.Noise, 26, 900 + tool * 330, 700, 80); }
+            lx = x; ly = y;
+        } else { lx = -1; }
+    } else if !ui.down { lx = -1; }
+    paint_jar();
+    // glass
+    g.round(jx - 6, jy - 6, GW * K + 12, GH * K + 12, 9 * K + 4, 0xFF5A4A3C); g.round(jx - 3, jy - 3, GW * K + 6, GH * K + 6, 9 * K + 2, 0xFF8C7A68);
+    g.clip = rect_and(full, rect(jx, jy, GW * K, GH * K));
+    var from = 0; var edge = -1;                     // rows with equally round corners go together
+    for y in 0..=GH {
+        var a = 0; if y < GH { while a < GW && cell[y * GW + a] == M.Glass { a++; } }
+        if a == edge { continue; }
+        if edge >= 0 && edge < GW { let old = g.push_clip(rect(jx + edge * K, jy + from * K, (GW - 2 * edge) * K, (y - from) * K)); blit_big(g, jx, jy, &pic, K); g.clip = old; }
+        edge = a; from = y;
+    }
+    for i in 0..5 { veil(g, jx + 5 * K + i, jy + 12 * K, 1, GH * K - 40 * K, 0xFFFFFFFF, 46 - i * 8); }
+    veil(g, jx + GW * K - 4 * K, jy + 16 * K, 2, GH * K / 3, 0xFFFFFFFF, 48);
+    if over && card == 0 { let r = tool == 8 ? 2 : brush; g.round_frame(ui.mx - r * K, ui.my - r * K, r * 2 * K, r * 2 * K, r * K, 0xA0FFFFFF); }
+    g.clip = whole ? full : none;
+    // tools
+    let ty = ui.h - bar + 8;
+    let tw = min(64, (ui.w - 150) / 11);
+    for k in 0..11 {
+        let r = rect(10 + k * tw, ty, tw - 4, 60);
+        let hot = ui.zone(20 + k, r);
+        g.round(r.x, r.y, r.w, r.h, 8, k == tool ? 0xFF5C4A3C : hot ? 0xFF4A3C32 : TH.card);
+        if k == tool { g.round_frame(r.x, r.y, r.w, r.h, 8, TH.accent); }
+        let q = min(28, max(4, r.w - 3) & ~1); swatch(g, k, r.x + (r.w - q) / 2, r.y + (tw < 50 ? 16 : 7), q);
+        if tw >= 50 { ui.label_in(rect(r.x, r.y + 38, r.w, 18), TOOLS[k], font(12, 0), k == tool ? TH.ink : TH.dim, 1); } else { ui.tip(r, TOOLS[k]); }
+        if hot { ui.cursor(Cursor.Hand); }
+        if ui.clicked(20 + k, hot) { tool = k; }
+    }
+    let rx = ui.w - 128;
+    if gm.tool(rx + 2, ty, 'p') { stopped = !stopped; }
+    if stopped { g.round_frame(rx + 2, ty, 28, 28, 7, TH.accent); }
+    if gm.tool(rx + 32, ty, 'r') { card = 3; ui.again = true; }
+    if gm.tool(rx + 62, ty, '?') { card = 5; ui.again = true; }
+    gm.tool(rx + 92, ty, 'm');
+    var sb: StrBuf;
+    format(&sb, "Wonders ", wonders(), "/12");
+    if gm.button(rect(rx, ty + 32, 118, 27), sb.str(), false) { card = 2; ui.again = true; }
+    g.clip = full;
+    if toast_t > 0 && toast >= 0 {
+        let a = min(255, (toast_t * 300) as i32);
+        let w = max(ui.bold.width(FOUND[toast]), ui.fnt.width(FOUND_HOW[toast])) + 40;
+        g.round((ui.w - w) / 2, 26, w, 54, 10, with_alpha(TH.card, a)); g.round_frame((ui.w - w) / 2, 26, w, 54, 10, with_alpha(TH.accent, a));
+        ui.label_in(rect((ui.w - w) / 2, 30, w, 24), FOUND[toast], ui.bold, with_alpha(TH.accent, a), 1); ui.label_in(rect((ui.w - w) / 2, 50, w, 24), FOUND_HOW[toast], ui.fnt, with_alpha(TH.ink, a), 1);
+    }
+    sb.clear();
+    if card == 1 { let b: []str = ["Open the jar"]; if gm.front(PITCH, HELP, "", b) >= 0 { card = 0; ui.focused = true; } }
+    else if card == 5 { if gm.help(HELP) { card = 0; } }
+    else if card == 4 { format(&sb, "The weather waits. ", wonders(), " of 12 wonders found."); let b: []str = ["Go on", "Wonders"]; let r = gm.pause(sb.str(), HELP, "", b); if r == 0 { card = 0; } else if r == 1 { card = 2; ui.again = true; } }
+    else if card == 2 {
+        sb.clear();
+        var more = 12;
+        for k in 0..12 { if gm.get_n("found", k, 0) != 0 { format(&sb, "[", FOUND[k], "] ", FOUND_HOW[k], "\n"); more--; } }
+        if more > 0 { format(&sb, "\n", more, " more to find. Try fire near water, lightning on sand, a hard frost, or simply wait."); } else { sb.add("\nYou have seen them all."); }
+        let b: []str = ["Back"]; if gm.card("Wonders", str_trim(sb.str()), b) >= 0 { card = 0; }
+    }
+    else if card == 3 { let b: []str = ["New landscape", "Empty it", "Leave it"]; let r = gm.card("Start over?", "What is in the jar now will be gone.", b); if r >= 0 { card = 0; if r < 2 { empty(); if r == 0 { landscape(); } } } }
+    sb.free();
+}

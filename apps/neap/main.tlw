@@ -1,0 +1,337 @@
+// Neap: a keeper with a lamp, a coast of rocks, and one tide that moves everything. You steer it.
+// Levels and rules: rules.tlw and levels.txt; every level carries a way that is known to work.
+import "lib/game.tlw";
+import "apps/neap/rules.tlw";
+
+const TH = Theme { bg: 0xFF2C1C12, card: 0xFF46301F, line: 0xFF7A5A42, ink: 0xFFF4F0EA, dim: 0xFFC4AC98, accent: 0xFF60CCFF, on_accent: 0xFF2C2014 };
+const PITCH = "Carry your lamp along the coast, from beacon to beacon. The tide moves everything here, and it turns when you say so. Only don't let the lamp get wet.";
+const HELP = "[Left Right] walk\n[Space] jump, longer for higher\n[X or Down] turn the tide\n[R] begin the level again\n[G] watch how it can be done\n[L] all levels\n\nThe sea rises until you turn it, and falls until you turn it again. Corks float on it. Rafts are pulled along by it, weights go down as the water comes up. Coral swells shut at high water; crust is hard at low water and soft at high. Blowholes blow only while the sea is rising.\n\nEvery level hides one pearl. You don't need it, but it looks at you so.";
+const SONG = Song { step: 180, lw: Wave.Triangle, lv: 24, bw: Wave.Triangle, bv: 26, lead_on: 3, bass_on: 0,
+    lead: "e4:4 f#4:2 a4 b4:4 a4 | f#4:2 e4 c#4:4 e4:8 / a4:4 b4:2 c#5 e5:4 c#5 | b4:2 a4 f#4:4 a4:8 / f#4:6 e4:2 c#4:8 | b3:4 c#4 e4:8", order: "-abac-bca",
+    bass: "a2:8 e2 f#2 e2 / d3:8 a2 b2 e2", under: "aababbaab" };
+const CHAPTERS: [4]str = ["Corks", "Ropes and weights", "Coral and crust", "Blowholes"];
+const SW = LW * TP; const SH = LH * TP;
+enum Mode { Title, Play, Pause, Help, Levels, Done }
+var gm: *Game; var mode: Mode; var L: Level; var s: Sim; var which: i32; var count: i32;
+var stage: Surface; var dry: Surface; var wet: Surface; var man: [4]Surface;
+var left_over: f64; var tap: i32; var clock_t: f64; var end_t: f64; var falls: i32; var clean: i32;      // clean: levels in a row without losing the lamp
+var demo: bool; var demo_at: i32; var demo_only: bool; var told: bool; var cursor: i32;
+struct Drop { x: f64, y: f64, vx: f64, vy: f64, t: f64, c: u32 }
+var drops: Vec<Drop>; var rng: Rng; var last_done: i32 = -1;
+
+const STAND = `
+...aaaa...
+..aaaaaa..
+..aaaaaa..
+..abbbba..
+...bcbc...
+...bbbb...
+..aaaaaa..
+.aaaadaaf.
+.aaaadaae.
+.baaaadagg
+..aaaaaage
+..aaaaaagg
+...dd.dd..
+...dd.dd..`;
+const WALK1 = `
+...aaaa...
+..aaaaaa..
+..aaaaaa..
+..abbbba..
+...bcbc...
+...bbbb...
+..aaaaaa..
+.aaaadaaf.
+.aaaadaae.
+.baaaadagg
+..aaaaaage
+..aaaaaagg
+..dd...dd.
+.dd.....d.`;
+const WALK2 = `
+..........
+...aaaa...
+..aaaaaa..
+..aaaaaa..
+..abbbba..
+...bcbc...
+...bbbb...
+..aaaaaa..
+.aaaadaaf.
+.aaaadaae.
+.baaaadagg
+..aaaaaage
+..aaddaagg
+....dd....`;
+const LEAP = `
+...aaaa...
+..aaaaaa..
+..aaaaaa..
+..abbbba..
+...bcbc...
+b..bbbb..b
+.aaaaaaaa.
+..aaadaa.f
+..aaadaa.e
+..aaaadagg
+.aaaaaaage
+.aaaaaaagg
+.dd...dd..
+dd...dd...`;
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Neap", "neap", 960, 588, WinFlag.Resizable | WinFlag.Centred, &TH);
+    rng = rng_new(random());
+    count = level_count();
+    stage = canvas_new(SW, SH); dry = canvas_new(SW, SH); wet = canvas_new(SW, SH);
+    let pal: [7]u32 = [0xFF30B4F0, 0xFFB0CCF0, 0xFF302820, 0xFF604838, 0xFF90F0FF, 0xFF8C9098, 0xFF50B8FF];
+    man[0] = sprite(STAND, pal[..]); man[1] = sprite(WALK1, pal[..]); man[2] = sprite(WALK2, pal[..]); man[3] = sprite(LEAP, pal[..]);
+    gm.song(&SONG);
+    begin(max(0, min(args.len > 0 ? parse_int(args[0], null) - 1 : gm.get("at", 0), count - 1)));
+    if args.len > 1 && args[1] == "demo" { demo = true; demo_only = true; mode = Mode.Play; } else { mode = Mode.Title; }
+    while gm.next() {
+        let ui = gm.ui;
+        if gm.tick { clock_t += gm.dt; if mode == Mode.Play { advance(gm.dt); } }
+        if mode == Mode.Play { keys(); } else if mode == Mode.Levels { choose(); }
+        if gm.blurred && mode == Mode.Play && !demo_only { mode = Mode.Pause; }
+        gm.animate = (mode == Mode.Play || mode == Mode.Title) && (ui.focused || demo_only);
+        gm.pace = mode == Mode.Title ? 40 : 16;
+        if gm.paint { draw(); gm.done(); }
+    }
+    return 0;
+}
+fn begin(n: i32) {
+    which = n;
+    level_get(n, &L);
+    paint_level();
+    falls = 0; told = false; demo = false;
+    again();
+    gm.put("at", n);
+}
+fn again() { sim_begin(&L, &s); end_t = 0; left_over = 0; tap = 0; drops.clear(); demo_at = 0; }
+fn keys() {
+    let k = gm.hit();
+    if k == 0 { return; }
+    if demo && !demo_only { demo = false; again(); gm.ui.again = true; if k != Key.Escape { return; } }
+    match k {
+        Key.Left, 'a' => tap |= Do.Left, Key.Right, 'd' => tap |= Do.Right,
+        ' ', Key.Up, 'w' => tap |= Do.Jump, 'x', Key.Down, 's', Key.Shift, Key.Enter => tap |= Do.Turn,
+        'r' => { if s.t > 30 { falls++; } again(); }
+        'g' => { demo = true; again(); }
+        'l' => { mode = Mode.Levels; cursor = which; }
+        Key.F1 => mode = Mode.Help, 'p', Key.Escape => mode = Mode.Pause,
+        else => {}
+    }
+}
+fn holds() -> i32 {
+    let h = gm.held[..]; var k = 0;
+    if h[Key.Left] || h['a'] { k |= Do.Left; } if h[Key.Right] || h['d'] { k |= Do.Right; }
+    if h[' '] || h[Key.Up] || h['w'] { k |= Do.Jump; }
+    return k;
+}
+fn spray(x: f64, y: f64, n: i32, c: u32, v: f64) { for i in 0..n { if drops.len < 160 { drops.push(Drop { x: x, y: y, vx: rng.range(-v, v), vy: rng.range(-v * 1.4, v * 0.2), t: rng.range(0.3, 0.8), c: c }); } } }
+fn advance(dt: f64) {
+    for var i = drops.len - 1; i >= 0; i-- { let d = drops.at(i); d.t -= dt; d.vy += 190 * dt; d.x += d.vx * dt; d.y += d.vy * dt; if d.t <= 0 { drops.remove(i); } }
+    if s.over != End.No {
+        end_t += dt;
+        if s.over == End.Dark && end_t > 0.7 { if demo { demo = false; } again(); }
+        else if s.over == End.Out && end_t > 1.3 { if demo { gm.put("watched", which + 1); demo = false; again(); if demo_only { gm.save(); demo = true; demo_at = L.way.len; } } else { finish(); } }
+        return;
+    }
+    left_over = min(left_over + dt * 60, 5.0);
+    while left_over >= 1 && s.over == End.No {
+        left_over -= 1;
+        var k = holds() | tap; tap = 0;
+        if demo { let b = demo_at / BEAT; k = b < L.way.len ? beat_keys(L.way[b]) : 0; if demo_at % BEAT != 0 { k &= ~(Do.Turn as i32); } demo_at++; }
+        let was = s;
+        sim_step(&L, &s, k);
+        if s.turns != was.turns { told = true; gm.play(1, Wave.Sine, 70, s.dir > 0 ? 220 : 330, s.dir > 0 ? 330 : 220, 220); }
+        if was.on != On.Air && s.vy < -40 { gm.play(2, Wave.Triangle, 50, 330, 520, 80); }
+        if was.on == On.Air && s.on != On.Air && was.vy > 40 { gm.play(2, Wave.Noise, 40, 500, 300, 50); spray(s.x / 16.0 + 5, s.y / 16.0 + 14, 4, 0xFFA8A4A0, 20); }
+        if s.pearl && !was.pearl { gm.play(3, Wave.Sine, 90, 1320, 1320, 90); gm.then(3, Wave.Sine, 90, 1760, 1760, 260); spray(L.pearl % LW * 16.0 + 8, L.pearl / LW * 16.0 + 8, 14, 0xFFF8F0FF, 40); }
+        if s.over == End.Dark { falls++; clean = 0; gm.play(1, Wave.Noise, 120, 1400, 250, 420); spray(s.x / 16.0 + 5, s.y / 16.0 + 10, 26, s.y / U + PH > sea(&L, s.tide) ? 0xFFE8D0A0 : 0xFF60C0F0, 60); }
+        if s.over == End.Out { let n: [5]i32 = [24, 28, 31, 36, 40]; gm.tune(3, Wave.Triangle, 100, 100, n[..]); spray(L.door % LW * 16.0 + 8, L.door / LW * 16.0 - 2, 24, 0xFF60C8FF, 50); }
+    }
+}
+fn done_count() -> i32 { var n = 0; for i in 0..count { if gm.get_n("time", i + 1, 0) > 0 { n++; } } return n; }
+fn finish() {
+    let old = gm.get_n("time", which + 1, 0);
+    if old == 0 || s.t < old { gm.put_n("time", which + 1, s.t); }
+    if s.pearl { gm.put_n("pearl", which + 1, 1); }
+    if falls > 0 { clean = 0; last_done = -1; } else if last_done != which { clean++; last_done = which; }      // the same level again is not another one
+    var pearls = 0; for i in 0..count { pearls += gm.get_n("pearl", i + 1, 0); }
+    gm.award("first"); if pearls >= 10 { gm.award("pearls"); } if clean >= 5 { gm.award("dry"); } if which == count - 1 { gm.award("spring"); }
+    gm.save();
+    mode = Mode.Done;
+}
+
+// ---- pictures ------------------------------------------------------------------------------------------
+fn open_at(x: i32, y: i32) -> bool { return x >= 0 && y >= 0 && x < LW && y < LH && !rock(L.tile[y * LW + x]); }
+fn paint_level() {
+    var g = gfx_on(&dry);
+    var r = Rng { s: (which * 7919 + 13) as u32 };
+    let hue = which / 6;
+    let top = hue == 0 ? 0xFF5C3420 : hue == 1 ? 0xFF603048 : hue == 2 ? 0xFF50402C : 0xFF482C38; let low = hue == 0 ? 0xFFB08868 : hue == 1 ? 0xFF90789C : hue == 2 ? 0xFF90A084 : 0xFF7080A8;
+    for y in 0..SH { g.fill(0, y, SW, 1, mix(top, low, y * 256 / SH)); }
+    for i in 0..70 { g.dot(r.below(SW), r.below(SH * 2 / 3), 0xFFFFFFFF, 60 + r.below(150)); }
+    let mx = 90 + r.below(300); g.disc(mx, 52.0, 15, 0xFFD8ECF4); g.disc(mx + 6.0, 48.0, 13, mix(top, low, 48));
+    for k in 0..3 {                                  // far cliffs
+        let c = mix(mix(top, low, 150 + k * 20), 0xFF38241C, 90 + k * 50); let a = r.range(0, 6); let b = r.range(0, 6);
+        for x in 0..SW { let h = 60 - k * 12 + gm_sin(x * (0.012 + k * 0.006) + a) * 22 + gm_sin(x * 0.05 + b) * 6; g.fill(x, (SH - 40 - h + k * 18) as i32, 1, 200, c); }
+    }
+    for y in 0..LH { for x in 0..LW {
+        let c = L.tile[y * LW + x] as i32; let px = x * TP; let py = y * TP;
+        if rock(c) {
+            let base = mix(0xFF5C4838, 0xFF44342A, (x * 37 + y * 91) % 5 * 22);
+            g.fill(px, py, TP, TP, base);
+            for i in 0..5 { let a = r.below(13); let b = r.below(13); g.fill(px + a, py + b, 2 + r.below(3), 1, r.below(2) == 0 ? 0xFF705A48 : 0xFF382A22); }
+            if open_at(x - 1, y) { g.fill(px, py, 2, TP, 0xFF745E4C); } if open_at(x + 1, y) { g.fill(px + 14, py, 2, TP, 0xFF30241C); } if open_at(x, y + 1) { g.fill(px, py + 13, TP, 3, 0xFF2C2018); }
+            if open_at(x, y - 1) { g.fill(px, py, TP, 4, 0xFF8CA888); g.fill(px, py, TP, 1, 0xFFB4D0B0); for i in 0..4 { g.fill(px + r.below(15), py + 4, 1, 1 + r.below(3), 0xFF7C987C); } }
+            if c == 'V' { g.fill(px + 3, py, 10, 4, 0xFF181008); g.fill(px + 4, py + 4, 8, 5, 0xFF1C140C); g.fill(px + 2, py, 1, 3, 0xFFC8E0D0); g.fill(px + 13, py, 1, 3, 0xFFC8E0D0); }
+        }
+        else if c == '=' { g.fill(px, py, TP, 5, 0xFF4C7098); g.fill(px, py, TP, 1, 0xFF78A0C8); g.fill(px + 7, py + 1, 1, 4, 0xFF304C6C); }
+        else if c == '^' || c == 'v' {
+            for i in 0..5 { let a = px + 2.0 + i * 3; let lean = (i - 2) * 1.6; let tip = c == '^' ? py + 5.0 + (i & 1) * 2 : py + 11.0 - (i & 1) * 2; let foot = c == '^' ? py + 16.0 : py + 0.0; g.line(a, foot, a + lean, tip, 1.6, 0xFF502838); g.line(a, foot, a + lean, tip, 0.7, 0xFFB070A0); }
+            g.disc(px + 8.0, c == '^' ? py + 15.0 : py + 1.0, 4.5, 0xFF442034);
+        }
+    } }
+    for i in 0..SW * SH { let p = dry.px[i]; wet.px[i] = mix(scale_rgb(p, 170), 0xFF704418, 120); }
+    for y in 0..SH { if y % 3 == 0 { for x in 0..SW { let i = y * SW + x; if (x * 7 + y * 13) % 61 < 3 { wet.px[i] = mix(wet.px[i], 0xFFE0C080, 40); } } } }
+}
+fn gate(g: *Gfx, x: i32, y: i32, c: i32, shut: bool, near: i32) {      // coral swells, crust hardens; near: how soon it changes, 0..256
+    let a = c == 'A' ? 0xFF6060F0 : 0xFFE0E4E0; let b = c == 'A' ? 0xFF3838B0 : 0xFFA8B0A8;
+    if shut {
+        let e = near > 200 ? (gm_sin(clock_t * 30) > 0 ? 1 : 0) : 0;
+        g.fill(x + e, y + e, TP - 2 * e, TP - 2 * e, b); g.fill(x + e, y + e, TP - 2 * e, 3, a); g.disc(x + 4.5, y + 7.0, 2.6, a); g.disc(x + 11.0, y + 6.0, 2.2, a); g.disc(x + 8.0, y + 11.5, 2.8, a); g.disc(x + 3.0, y + 13.0, 1.5, a); g.disc(x + 13.0, y + 12.0, 1.6, a);
+        return;
+    }
+    let k = near > 200 ? 200 : 90;
+    for i in 0..4 { let cx = x + (i & 1) * 15; let cy = y + (i >> 1) * 15; g.dot(cx, cy, a, k + 50); g.dot(x + (i & 1) * 15, y + 4 + (i >> 1) * 7, a, k); g.dot(x + 4 + (i & 1) * 7, y + (i >> 1) * 15, a, k); }
+    g.disc(x + 8.0, y + 8.0, 1.6, with_alpha(a, k));
+}
+fn draw_stage() {
+    var g = gfx_on(&stage);
+    let top = max(0, min(SH, sea(&L, s.tide)));
+    memcopy(stage.px, dry.px, top * SW * 4);
+    for y in top..SH { let o = (gm_sin(y * 0.35 + clock_t * 2.6) * 1.4 + 1.5) as i32; memcopy(stage.px + y * SW, wet.px + (y * SW + o), (SW - o) * 4); for x in SW - o..SW { stage.px[y * SW + x] = wet.px[y * SW + x]; } }
+    // ropes first
+    for i in 0..L.plats {
+        let p = &L.plat[i]; let x = plat_x(&L, p, s.tide); let y = plat_y(&L, p, s.tide); let c = 0xFF6888A0;
+        if p.kind == Lift.Weight { var k = p.y / TP; while k > 0 && open_at((p.x + p.w / 2) / TP, k - 1) { k--; } var a = k * TP; while a < y { g.fill(p.x + p.w / 2 - 1, a, 2, 2, c); a += 3; } }
+        else if p.kind != Lift.Cork { let a = p.kind == Lift.East ? p.x : p.x - p.way; g.fill(a, y + 9, p.way + p.w, 1, 0xFF405468); g.disc(a + 2.0, y + 9.0, 2.5, c); g.disc(a + p.way + p.w - 2.0, y + 9.0, 2.5, c); }
+    }
+    let half = abs(s.tide * 2 - L.span); let near = max(0, 256 - half * 6);
+    for y in 0..LH { for x in 0..LW { let c = L.tile[y * LW + x] as i32; if c == 'A' || c == 'B' { gate(&g, x * TP, y * TP, c, gate_shut(&L, c, s.tide), near); } } }
+    // blowholes
+    let blow = spouts(&s, &L);
+    for y in 0..LH { for x in 0..LW { if L.tile[y * LW + x] == 'V' {
+        if !blow { if gm_sin(clock_t * 2 + x) > 0.6 { g.dot(x * TP + 5 + (clock_t * 20) as i32 % 7, y * TP - 2 - (clock_t * 12) as i32 % 8, 0xFFFFF0E0, 120); } continue; }
+        var k = 1; while k < SPOUT && open_at(x, y - k) { k++; }
+        for i in 0..k * 9 { let h = hash_of(i * 31 + x * 7); let u = (h & 255) as f64 / 256 + clock_t * 1.7; let t = u - floor(u); let yy = y * TP - t * (k - 1) * TP; let xx = x * TP + 2 + (h >> 8) % 12; g.fill(xx, yy as i32 - 6, 1, 7, with_alpha(0xFFFFF4E4, 200 - (t * 150) as i32)); }
+    } } }
+    // the beacon and the pearl
+    let dx = L.door % LW * TP; let dy = L.door / LW * TP; let lit = s.over == End.Out;
+    g.fill(dx + 7, dy + 4, 2, 12, 0xFF5C7088); g.fill(dx + 4, dy + 14, 8, 2, 0xFF5C7088); g.fill(dx + 3, dy - 6, 10, 2, 0xFF7C90A8); g.fill(dx + 3, dy + 4, 10, 2, 0xFF7C90A8);
+    g.fill(dx + 4, dy - 4, 8, 8, lit ? 0xFF70D8FF : 0xFF483830); g.fill(dx + 4, dy - 4, 1, 8, 0xFF7C90A8); g.fill(dx + 11, dy - 4, 1, 8, 0xFF7C90A8);
+    if lit { glow(&g, dx + 8.0, dy + 0.0, min(90.0, 20 + end_t * 120), 0xFF3C90E0, 220); } else { glow(&g, dx + 8.0, dy + 0.0, 16 + gm_sin(clock_t * 3) * 3, 0xFF604030, 120); }
+    if L.pearl >= 0 && !s.pearl { let x = L.pearl % LW * TP + 8.0; let y = L.pearl / LW * TP + 8 + gm_sin(clock_t * 2.4) * 1.5; glow(&g, x, y, 13, 0xFF705868, 150); g.disc(x, y, 4, 0xFFE8DCF0); g.disc(x - 1.2, y - 1.4, 1.4, 0xFFFFFFFF); }
+    for i in 0..L.plats {
+        let p = &L.plat[i]; let x = plat_x(&L, p, s.tide); let y = plat_y(&L, p, s.tide);
+        match p.kind {
+            Lift.Cork => { g.round(x, y, p.w, 8, 3, 0xFF305078); g.fill(x + 1, y, p.w - 2, 2, 0xFF70A0D0); g.fill(x + 6, y + 3, 2, 4, 0xFF203C5C); g.fill(x + p.w - 9, y + 3, 2, 4, 0xFF203C5C); g.fill(x + 2, y + 5, p.w - 4, 1, 0xFF406890); }
+            Lift.Weight => { g.fill(x, y, p.w, 7, 0xFF706058); g.fill(x, y, p.w, 2, 0xFFA89890); g.fill(x, y + 6, p.w, 1, 0xFF483C38); g.disc(x + p.w * 0.5, y + 3.5, 2, 0xFF403430); }
+            else => { for k in 0..p.w / 8 { g.fill(x + k * 8, y, 7, 6, 0xFF4878A0); g.fill(x + k * 8, y, 7, 1, 0xFF80B0D8); } g.fill(x + 1, y + 6, p.w - 2, 2, 0xFF2C4860); }
+        }
+    }
+    // the surface
+    for x in 0..SW { if open_at(x / TP, min(LH - 1, top / TP)) { let w = gm_sin(x * 0.09 + clock_t * 2.2) + gm_sin(x * 0.23 - clock_t * 3.1) * 0.6; let y = top + w as i32; if y >= 0 && y < SH - 1 { stage.px[y * SW + x] = 0xFFF0E0C0; stage.px[(y + 1) * SW + x] = mix(stage.px[(y + 1) * SW + x], 0xFFE8C890, 110); } } }
+    // the keeper
+    if s.over != End.Dark && !(lit && end_t > 0.9) {
+        let x = s.x / U; let y = s.y / U; let k = s.on == On.Air ? 3 : abs(s.vx) < 4 ? 0 : (s.x / U / 9) & 1 == 0 ? 1 : 2;
+        glow(&g, x + (s.left ? 1.0 : 9.0), y + 9.0, 46 + gm_sin(clock_t * 11) * 2, 0xFF184068, 150);
+        draw_sprite(&g, x, y, &man[k], s.left, 0xFFD8B080, demo ? 90 : 0);
+        glow(&g, x + (s.left ? 1.0 : 9.0), y + 9.0, 8, 0xFF3070B0, 200);
+    }
+    for &d in drops.items() { g.fill(d.x as i32, d.y as i32, d.t > 0.4 ? 2 : 1, d.t > 0.4 ? 2 : 1, d.c); }
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g;
+    ui.clear();
+    g.fill(0, 0, ui.w, ui.h, TH.bg);
+    var sb: StrBuf;
+    if mode == Mode.Levels { draw_levels(); sb.free(); return; }
+    let bar = 40; let k = max(1, min(ui.w / SW, (ui.h - bar) / SH)); let x = (ui.w - SW * k) / 2; let y = bar + max(0, (ui.h - bar - SH * k) / 2);
+    draw_stage();
+    // a window that is too small follows the keeper
+    let sx = SW * k > ui.w ? max(0, min(SW - ui.w, s.x / U - ui.w / 2)) : 0; let sy = SH * k > ui.h - bar ? max(0, min(SH - ui.h + bar, s.y / U - (ui.h - bar) / 2)) : 0;
+    let old = g.push_clip(rect(0, bar, ui.w, ui.h - bar)); blit_big(g, max(x, 0) - sx, y - sy, &stage, k); g.clip = old;
+    // the bar: name, tide, buttons
+    let half = ui.w < 620 ? 40 : 60; let tx = ui.w < 620 ? ui.w - 194 : ui.w / 2;
+    format(&sb, which + 1, "  ", L.title); g.text_fit(16, 27, sb.str(), ui.w < 480 ? max(60, ui.w - 150) : min(300, tx - half - 26), font(18, Face.Bold), TH.ink);
+    if ui.w >= 480 {
+        g.round(tx - half, 14, half * 2, 12, 6, 0xFF4C3426); g.round(tx - half, 14, max(8, half * 2 * s.tide / L.span), 12, 6, 0xFFE0A860); g.fill(tx, 14, 1, 12, 0x80FFFFFF);
+        let up = s.dir > 0; let ax = tx + half + 14.0; let c = TH.accent; if up { tri(g, ax - 7, 25, ax + 7, 25, ax, 13, c); } else { tri(g, ax - 7, 14, ax + 7, 14, ax, 26, c); }
+    }
+    var bx = ui.w - 36;
+    gm.tool(bx, 6, 'm'); bx -= 30; if gm.tool(bx, 6, '?') && mode == Mode.Play { mode = Mode.Help; ui.again = true; }
+    bx -= 30; if gm.tool(bx, 6, 'p') && mode == Mode.Play { mode = Mode.Pause; ui.again = true; }
+    bx -= 30; if gm.tool(bx, 6, 'r') && mode == Mode.Play { again(); }
+    if ui.w >= 760 { bx -= 76; if gm.button(rect(bx, 6, 70, 28), "Levels", false) && mode == Mode.Play { mode = Mode.Levels; cursor = which; ui.again = true; } }
+    if mode == Mode.Play {
+        var note = "";
+        if demo { note = "This is one way to do it. Any key: your turn."; }
+        else if which == 0 && s.t < 400 { note = "Arrows walk, Space jumps. Bring the lamp to the beacon."; }
+        else if which == 1 && !told { note = "X turns the tide. A cork floats."; }
+        else if falls >= 5 && s.t < 200 && s.over == End.No { note = "G shows a way."; }
+        if note.len > 0 { gm.note(note); }
+    }
+    sb.clear();
+    match mode {
+        Mode.Title, Mode.Pause => {
+            format(&sb, "Level ", which + 1, ", ", L.title, falls > 0 ? ", tries: " : ""); if falls > 0 { sb.add_int(falls + 1); }
+            let b: []str = [mode == Mode.Pause || which > 0 ? "Go on" : "Play", "Levels"];
+            if mode == Mode.Title { sb.clear(); sb.add(PITCH); if gm.touch() { sb.add("\n\n*This game needs a keyboard, sorry."); } }
+            let r = mode == Mode.Title ? gm.front(sb.str(), HELP, "", b) : gm.pause(sb.str(), HELP, "", b);
+            if r == 0 { mode = Mode.Play; tap = 0; } else if r == 1 { mode = Mode.Levels; cursor = which; }
+        }
+        Mode.Help => { if gm.help(HELP) { mode = Mode.Play; } }
+        Mode.Done => {
+            let best = gm.get_n("time", which + 1, 0);
+            format(&sb, "The beacon burns.\n\nTime\t"); put_time(&sb, s.t); sb.add("\nBest time\t"); put_time(&sb, best); format(&sb, "\nPearl\t", s.pearl ? "found" : gm.get_n("pearl", which + 1, 0) != 0 ? "found before" : "still there", "\nTries\t", falls + 1);
+            if which + 1 == count { sb.add("\n\n*That was the last level. The whole coast is bright."); }
+            let b: [3]str = [which + 1 < count ? "Next" : "Levels", "Again", "Levels"];
+            let r = gm.card(L.title, sb.str(), b[..(which + 1 < count ? 3 : 2)]);
+            if r == 0 && which + 1 < count { begin(which + 1); mode = Mode.Play; } else if r == 1 { again(); falls = 0; mode = Mode.Play; } else if r >= 0 { mode = Mode.Levels; cursor = which; }
+        }
+        else => {}
+    }
+    sb.free();
+}
+fn put_time(sb: *StrBuf, t: i32) { format(sb, t / 60, ".", t % 60 / 6, " s"); }
+fn open_to() -> i32 { return min(count, done_count() + 3); }       // three levels ahead may be tried
+fn choose() {
+    match gm.key() { Key.Left => cursor = max(0, cursor - 1), Key.Right => cursor = min(count - 1, cursor + 1), Key.Up => cursor = max(0, cursor - 6), Key.Down => cursor = min(count - 1, cursor + 6), else => {} }
+    match gm.hit() { Key.Enter, ' ' => { if cursor < open_to() || gm.get_n("time", cursor + 1, 0) > 0 { begin(cursor); mode = Mode.Play; } } Key.Escape, 'l' => mode = Mode.Play, else => {} }
+}
+fn draw_levels() {
+    let ui = gm.ui; let g = &ui.g; var sb: StrBuf;
+    let top = 56; let rh = max(24, min(96, (ui.h - top - 8) / 4)); let side = ui.w < 560 ? 16 : 190; let cw = min(110, (ui.w - side - 16) / 6); let ahead = open_to();
+    g.text(20, 36, "Levels", font(24, Face.Bold), TH.accent);
+    var pearls = 0; for i in 0..count { pearls += gm.get_n("pearl", i + 1, 0); }
+    if ui.w > 420 { format(&sb, done_count(), " of ", count, " beacons, ", pearls, " pearls"); g.text(124, 34, sb.str(), ui.fnt, TH.dim); }
+    for i in 0..count {
+        let x = side + i % 6 * cw; let y = top + i / 6 * rh; let t = gm.get_n("time", i + 1, 0); let may = i < ahead || t > 0;
+        if i % 6 == 0 && side > 20 { g.text(20, y + rh / 2 + 4, CHAPTERS[i / 6], ui.bold, TH.ink); }
+        let r = rect(x, y, cw - 8, rh - 8); let over = ui.zone(300 + i, r);
+        if over && ui.ev.kind == Ev.MouseMove { cursor = i; }
+        g.round(r.x, r.y, r.w, r.h, 8, t > 0 ? 0xFF5E4430 : TH.card); if i == cursor { g.round_frame(r.x, r.y, r.w, r.h, 8, TH.accent); }
+        sb.clear(); format(&sb, i + 1); ui.label_in(rect(r.x, r.y, r.w, rh < 50 ? r.h : r.h / 2 + 4), sb.str(), font(rh < 50 ? 14 : 20, Face.Bold), t > 0 ? TH.accent : may ? TH.ink : 0xFF7A6250, 1);
+        if rh >= 50 && t > 0 { sb.clear(); put_time(&sb, t); ui.label_in(rect(r.x, r.y + r.h / 2, r.w, r.h / 2 - 4), sb.str(), font(12, 0), TH.dim, 1); }
+        if gm.get_n("pearl", i + 1, 0) != 0 { g.disc(r.x + r.w - 12.0, r.y + 12.0, 4, 0xFFE8DCF0); g.disc(r.x + r.w - 13.2, r.y + 10.6, 1.3, 0xFFFFFFFF); }
+        if over && may { ui.cursor(Cursor.Hand); }
+        if ui.clicked(300 + i, over) && may { begin(i); mode = Mode.Play; ui.again = true; }
+    }
+    if gm.button(rect(ui.w - 98, 14, 80, 30), "Back", false) { mode = Mode.Play; ui.again = true; }
+    sb.free();
+}

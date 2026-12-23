@@ -1,0 +1,448 @@
+// Vesper: glide over an island at dusk and light its beacons before night. The view is a height
+// field drawn column by column, near to far, entirely in software.
+import "lib/game.tlw";
+
+const TH = Theme { bg: 0xFF281814, card: 0xFF44302A, line: 0xFF7C5C50, ink: 0xFFF0F4FC, dim: 0xFFC0B0B0, accent: 0xFF70B8FF, on_accent: 0xFF281C20 };
+const PITCH = "The keepers have gone and night is near. Glide past every beacon to light it before the last daylight is gone.";
+const SONG = Song { step: 260, lw: Wave.Sine, lv: 26, bw: Wave.Triangle, bv: 26, lead_on: 0, bass_on: 1,
+    lead: "e4:6 c#5:2 b4:8 | a4:4 b4 f#4:8 / a4:4 b4 c#5:8 | e5:6 c#5:2 b4:8 / f#4:4 a4 e4:8 | b3:4 c#4 a3:8", order: "-aabcab-c",
+    bass: "a2:12 e3:4 f#2:12 c#3:4 / d3:16 a2 / b2:16 e2", under: "aababcaab" };
+const HELP = "A glider always sinks. Dive to gain speed, pull up to turn speed into height. Birds circle where warm air rises, and so does the air above a burning beacon. Three hard touches with the ground end the evening.\n\n# Keys\n[Left Right] lean into a turn\n[Up Down] nose down, nose up\n[Space] a puff of warm air (few of them)\n[P] pause\n\nOr hold the mouse button and steer with the pointer.";
+const MAP = 512;
+const FAR = 430.0;
+const STEPS = 420;
+enum Mode { Title, Fly, Pause, Done, Over }
+struct Beacon { x: f64, y: f64, h: f64, lit: bool, t: f64 }
+struct Warm { x: f64, y: f64, r: f64, lift: f64, birds: bool }
+
+var gm: *Game; var rng: Rng; var mode: Mode;
+var high: []u8; var ground: []u32; var shine: []u8;  // height in half units, colour by day, light of beacons
+var small: Surface;                                  // the island for the little map
+var view: Surface; var q: i32 = 2;                   // the picture is drawn at 1/q size
+var best_ms: f64 = 1e9; var frames: i32; var q_min: i32 = 1;      // time to draw, to choose q
+var px: f64; var py: f64; var ph: f64;               // the glider
+var head: f64; var speed: f64; var pitch: f64; var bank: f64; var climb: f64;
+var beacons: Vec<Beacon>; var warm: Vec<Warm>;
+var evening: i32; var light_t: f64; var total_t: f64; var score: i32; var puffs: i32; var puff_t: f64; var hits: i32; var hurt: f64;
+var clock_t: f64; var place: i32; var bonus: i32; var seed: i32; var fixed: i32; var demo: bool;       // `vesper SEED demo` flies by itself
+var zs: [STEPS]f64; var fog: [STEPS]u32; var inv: [STEPS]f64;
+var sky: [512]u32;
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Vesper", "vesper", 800, 500, WinFlag.Resizable | WinFlag.Centred, &TH);
+    fixed = args.len > 0 ? parse_int(args[0], null) : 0;
+    demo = args.len > 1 && args[1] == "demo";
+    rng = rng_new(fixed != 0 ? fixed as u32 : random());
+    high = new [MAP * MAP]u8; ground = new [MAP * MAP]u32; shine = new [MAP * MAP]u8;
+    small = canvas_new(96, 96);
+    gm.ui.clear(); gm.ui.g.fill(0, 0, gm.ui.w, gm.ui.h, TH.bg); gm.ui.label_in(rect(0, 0, gm.ui.w, gm.ui.h), "The island rises from the sea…", gm.ui.bold, TH.dim, 1); gm.ui.done();     // a second or two on slow computers
+    gm.song(&SONG);
+    fresh();
+    mode = Mode.Title;
+    while gm.next() {
+        if gm.tick && (mode == Mode.Fly || mode == Mode.Title) { step(gm.dt); }
+        match gm.hit() {
+            'p', Key.Escape, Key.F1 => { if mode == Mode.Fly { mode = Mode.Pause; gm.hush(); gm.ui.eat(); } }
+           
+            ' ' => { if mode == Mode.Fly && puffs > 0 && puff_t <= 0 { puffs--; puff_t = 1.6; gm.play(2, Wave.Noise, 150, 500, 1500, 900); } }
+            else => {}
+        }
+        if gm.blurred && mode == Mode.Fly { mode = Mode.Pause; }
+        gm.animate = (mode == Mode.Fly || mode == Mode.Title) && (gm.ui.focused || mode == Mode.Fly);
+        gm.pace = mode == Mode.Title ? 40 : 16;
+        if gm.paint { draw(); gm.done(); }
+    }
+    if mode != Mode.Title && mode != Mode.Over { keep_score(); }       // who closes the window keeps the points
+    return 0;
+}
+
+// ---- the island ------------------------------------------------------------------------------------------
+fn _hash(x: i32, y: i32, s: i32) -> f64 { var h = (x * 374761393 + y * 668265263 + s * 1274126177) as u32; h = (h ^ h >> 13) * 1274126177; h ^= h >> 16; return (h & 0xFFFF) / 65535.0; }
+fn island(s: i32) {
+    var h = new [MAP * MAP]f32;
+    defer free(h);
+    for o in 0..6 {                                  // six layers of smooth noise
+        let step = 160 >> o; let amp = 0.52 / (1 << o);
+        for y in 0..MAP {
+            let gy = y / step; let ty = (y % step) as f64 / step; let v = ty * ty * (3 - 2 * ty);
+            var gx = -1; var a = 0.0; var b = 0.0;
+            for x in 0..MAP {
+                let k = x / step;
+                if k != gx { gx = k; a = _hash(k, gy, s + o) * (1 - v) + _hash(k, gy + 1, s + o) * v; b = _hash(k + 1, gy, s + o) * (1 - v) + _hash(k + 1, gy + 1, s + o) * v; }
+                let tx = (x % step) as f64 / step; let u = tx * tx * (3 - 2 * tx);
+                h[y * MAP + x] += amp * (a + (b - a) * u);
+            }
+        }
+    }
+    for y in 0..MAP { for x in 0..MAP {
+        let dx = (x - 256) / 236.0; let dy = (y - 256) / 236.0;
+        let e = h[y * MAP + x] * 1.7 - 0.52 - (dx * dx + dy * dy) * 0.72;
+        var v = e <= 0 ? 0.0 : (e * 0.45 + e * e * 1.5) * 250;
+        if v > 1 && v < 4 { v = 2; }                 // beaches
+        high[y * MAP + x] = (v > 110 ? 110 + (min(v, 260.0) - 110) * 0.5 : v) as i32;
+        shine[y * MAP + x] = 0;
+    } }
+    var r = rng_new(s as u32);
+    for i in 0..5200 {                               // trees
+        let x = 2 + r.below(MAP - 4); let y = 2 + r.below(MAP - 4); let v = high[y * MAP + x] as i32;
+        if v < 8 || v > 90 || _hash(x / 24, y / 24, s) < 0.45 { continue; }
+        high[y * MAP + x] = v + 5 + r.below(5); high[y * MAP + x + 1] = v + 3 + r.below(4);
+        shine[y * MAP + x] = 1; shine[y * MAP + x + 1] = 1;       // marks them for the colours below
+    }
+    for y in 0..MAP { for x in 0..MAP {
+        let i = y * MAP + x; let v = high[i] as i32;
+        if v == 0 { ground[i] = 0xFF6C4428; continue; }
+        let n = _hash(x, y, 7) * 60; let wide = _hash(x / 9, y / 9, 3) * 90;
+        var c = v < 5 ? 0xFF90C0DC : v < 70 ? mix(0xFF4C8468, 0xFF5C8C8C, (wide + n) as i32) : v < 120 ? mix(0xFF606C84, 0xFF707888, (n * 4) as i32) : mix(0xFFB8A8A8, 0xFFE8DCDC, (n * 3) as i32);
+        if v >= 60 && v < 78 { c = mix(c, 0xFF60708C, (v - 60) * 13); }
+        if shine[i] == 1 { c = mix(0xFF385838, 0xFF40704C, (n * 4) as i32); shine[i] = 0; }
+        // the sun stands low in the west (towards x = 0)
+        let slope = v - high[y * MAP + max(x - 2, 0)] as i32; let side = v - high[max(y - 1, 0) * MAP + x] as i32;
+        let k = max(60, min(330, 200 + slope * 13 + side * 4));
+        c = k <= 256 ? mix(scale_rgb(c, k as u32), 0xFF603848, (256 - k) / 4) : mix(c, 0xFFA8D8FF, (k - 256));
+        ground[i] = c;
+    } }
+    for y in 0..96 { for x in 0..96 { let v = high[y * MAP / 96 * MAP + x * MAP / 96] as i32; small.px[y * 96 + x] = v == 0 ? 0 : mix(0xFF587068, 0xFFD0D8E0, min(v * 2, 256)); } }
+}
+fn floor_at(x: f64, y: f64) -> f64 { let i = x as i32; let j = y as i32; if x < 0 || y < 0 || i >= MAP || j >= MAP { return 0; } return high[j * MAP + i] * 0.5; }
+fn fresh() { seed = fixed != 0 ? fixed : 1 + rng.below(100000); evening = 1; score = 0; begin(); }
+fn begin() {
+    island(seed);
+    beacons.clear(); warm.clear();
+    let want = min(5 + evening, 12);
+    var near = 105.0;
+    var tries = 0;
+    while beacons.len < want && tries < 6000 {       // hill tops, well apart
+        tries++;
+        if tries % 600 == 0 { near *= 0.8; }
+        var x = 40 + rng.below(MAP - 80); var y = 40 + rng.below(MAP - 80);
+        for k in 0..12 { var bx = x; var by = y; for j in -3..4 { for i in -3..4 { if high[(y + j) * MAP + x + i] > high[by * MAP + bx] { bx = x + i; by = y + j; } } } x = max(8, min(MAP - 9, bx)); y = max(8, min(MAP - 9, by)); }
+        if high[y * MAP + x] < 14 { continue; }
+        var ok = true;
+        for &b in beacons.items() { let dx = b.x - x; let dy = b.y - y; if dx * dx + dy * dy < near * near { ok = false; } }
+        if ok { beacons.push(Beacon { x: x + 0.5, y: y + 0.5, h: high[y * MAP + x] * 0.5 }); }
+    }
+    for i in 0..9 { warm.push(Warm { x: rng.range(90, 420), y: rng.range(90, 420), r: rng.range(13, 20), lift: rng.range(6, 9), birds: true }); }
+    let a = rng.range(0, 6.28);
+    px = 256 + gm_cos(a) * 225; py = 256 + gm_sin(a) * 225; ph = 72; head = a + PI; if head > PI { head -= 2 * PI; }
+    speed = 27; pitch = 0; bank = 0; puffs = 3; puff_t = 0; hits = 0; hurt = 0;
+    total_t = 40.0 + beacons.len * max(6.0, 9.4 - evening * 0.4); light_t = total_t;
+}
+
+// ---- flying ------------------------------------------------------------------------------------------------
+fn step(dt: f64) {
+    clock_t += dt; hurt = max(0.0, hurt - dt * 1.6);
+    for &b in beacons.items() { if b.lit { b.t += dt; } }
+    if mode == Mode.Title {                          // a quiet round above the island
+        head += dt * 0.09; bank = 0.2; pitch = -0.02;
+        px = 256 - gm_sin(head) * -150; py = 256 - gm_cos(head) * 150; ph = 74; light_t = total_t * 0.7;
+        return;
+    }
+    var left = 0.0; var nose = 0.0;
+    let ui = gm.ui;
+    if gm.held[Key.Left] || gm.held['a'] { left = -1; } else if gm.held[Key.Right] || gm.held['d'] { left = 1; }
+    if gm.held[Key.Up] || gm.held['w'] { nose = -1; } else if gm.held[Key.Down] || gm.held['s'] { nose = 1; }
+    if demo { pilot(&left, &nose); }
+    if ui.down && gm.mouse { left = clamp((ui.mx - ui.w / 2.0) / (ui.w * 0.3), -1, 1); nose = clamp((ui.my - ui.h * 0.5) / (ui.h * 0.32), -1, 1); }
+    bank += (left * 0.95 - bank) * min(1.0, dt * 3.2);
+    var want = nose < 0 ? nose * 0.55 : nose * 0.5;
+    if speed < 15 { want = min(want, -0.25); }       // too slow: the nose drops by itself
+    pitch += (want - pitch) * min(1.0, dt * 2.6);
+    head += bank * 1.25 * dt;
+    speed += (-15 * gm_sin(pitch) - 0.22 * (speed - 26) - abs(bank) * 0.7) * dt;
+    speed = clamp(speed, 9, 62);
+    var lift = 0.0;
+    for &w in warm.items() { let dx = w.x - px; let dy = w.y - py; let d = (dx * dx + dy * dy) / (w.r * w.r); if d < 1 { lift = max(lift, w.lift * (1 - d * d)); } }
+    if puff_t > 0 { puff_t -= dt; lift += 15; }
+    climb = speed * gm_sin(pitch) - 1.7 - abs(bank) * 0.9 + lift;
+    px += gm_cos(head) * speed * gm_cos(pitch) * dt; py += gm_sin(head) * speed * gm_cos(pitch) * dt; ph += climb * dt;
+    if ph > 165 { ph = 165; }
+    let far = max(abs(px - 256), abs(py - 256));     // out at sea the wind turns you back
+    if far > 330 { head += turn_to(head, gm_atan2(256 - py, 256 - px)) * dt * 1.5; }
+    let ground_h = floor_at(px, py);
+    if ph < ground_h + 1.8 {
+        ph = ground_h + 2.4; pitch = 0.42; speed = max(24.0, speed * 0.85);
+        puff_t = max(puff_t, 0.7);
+        if hurt <= 0.2 { hits++; hurt = 1; gm.play(1, ground_h <= 0 ? Wave.Noise : Wave.Square, 130, 180, 60, 300); }
+        if hits >= 3 { finish(); return; }
+    }
+    for &b in beacons.items() {
+        if b.lit { continue; }
+        let dx = b.x - px; let dy = b.y - py;
+        if dx * dx + dy * dy < 15 * 15 && ph < b.h + 40 {
+            b.lit = true; b.t = 0; puffs = min(puffs + 1, 5);
+            score += 100 + (light_t / total_t * 50) as i32;
+            warm.push(Warm { x: b.x, y: b.y, r: 17, lift: 10 });
+            for j in -26..27 { for i in -26..27 { let x = b.x as i32 + i; let y = b.y as i32 + j; let d = i * i + j * j; if x >= 0 && y >= 0 && x < MAP && y < MAP && d < 676 { let o = y * MAP + x; shine[o] = max(shine[o], (676 - d) * 200 / 676); } } }
+            var left_n = 0; for &o in beacons.items() { if !o.lit { left_n++; } }
+            gm.award("first");
+            let n: [4]i32 = [24, 28, 31, 36];
+            gm.tune(1, Wave.Triangle, 120, 110, n[..]);
+            if left_n == 0 { gm.hush(); bonus = (light_t * 3) as i32; score += bonus; mode = Mode.Done; gm.award("evening"); if evening >= 3 { gm.award("third"); } if hits == 0 { gm.award("unhurt"); } let m: [7]i32 = [24, 28, 31, 36, 31, 36, 40]; gm.tune(1, Wave.Triangle, 120, 120, m[..]); return; }
+        }
+    }
+    light_t -= dt;
+    if light_t <= 0 { light_t = 0; finish(); return; }
+    gm.drone(3, Wave.Noise, (7 + speed * 0.72) as i32, 260 + speed * 22);
+}
+// Flies towards the nearest dark beacon, or to rising air when it is too low.
+fn pilot(left: *f64, nose: *f64) {
+    var tx = 256.0; var ty = 256.0; var th = 40.0; var near = 1e9;
+    for &b in beacons.items() { let d = (b.x - px) * (b.x - px) + (b.y - py) * (b.y - py); if !b.lit && d < near { near = d; tx = b.x; ty = b.y; th = b.h; } }
+    var need = th + 14;
+    for i in 1..12 { need = max(need, floor_at(px + gm_cos(head) * i * 6, py + gm_sin(head) * i * 6) + 9); }
+    var circle = false;
+    if ph < need {
+        near = 1e9;
+        for &w in warm.items() { let d = (w.x - px) * (w.x - px) + (w.y - py) * (w.y - py); if d < near { near = d; tx = w.x; ty = w.y; } }
+        circle = near < 80;
+        if puffs > 0 && puff_t <= 0 && ph < need - 12 { puffs--; puff_t = 1.6; }
+    }
+    *left = circle ? 1.0 : clamp(turn_to(head, gm_atan2(ty - py, tx - px)) * 1.6, -1, 1);
+    *nose = speed < 21 ? -0.4 : clamp((ph - need) * -0.03, -0.35, 0.6);
+}
+fn keep_score() { place = gm.record("best", score); if evening > gm.get("evening", 0) { gm.put("evening", evening); gm.save(); } }
+fn finish() { gm.hush(); mode = Mode.Over; keep_score(); let n: [5]i32 = [24, 21, 17, 14, 12]; gm.tune(1, Wave.Triangle, 120, 170, n[..]); }
+
+// ---- the view ------------------------------------------------------------------------------------------------
+fn render() {
+    let w = view.w; let h = view.h;
+    let day = clamp(light_t / total_t, 0, 1);
+    let sc = w / 1.5;                                // focal length in pixels
+    let hor0 = h * 0.42 + pitch * sc * 0.55;
+    let tilt = bank * 0.42;
+    let c0 = gm_cos(head); let s0 = gm_sin(head);
+    // colours of this moment
+    let d = (day * 256) as i32;
+    let low = mix(0xFF50302C, 0xFF78B4FF, d); let mid = mix(0xFF402020, 0xFF9880D8, d); let top = mix(0xFF20100C, 0xFFA06840, d);
+    for i in 0..512 { sky[i] = i < 128 ? low : i < 250 ? mix(low, mid, (i - 128) * 256 / 122) : mix(mid, top, (i - 250) * 256 / 262); }
+    let kd = 58 + (day * 198) as i32;
+    var n = 0; var z = 2.5;
+    let grow = 0.010 + 0.0022 * q;
+    while z < FAR && n < STEPS { zs[n] = z; inv[n] = sc / z; let f = z / FAR; fog[n] = (f * f * (1.6 - 0.6 * f) * 256) as u32; z += max(0.55, z * grow); n++; }
+    let sun_a = turn_to(head, PI);                   // the sun sets in the west
+    let sun_x = abs(sun_a) < 1.3 ? w / 2.0 + gm_sin(sun_a) / gm_cos(sun_a) * sc : -9999.0;
+    let sun_up = (day * 0.23 - 0.05) * sc;           // above the horizon
+    let unit = 512.0 / (sc * 1.0);
+    let sea = mix(mix(0xFF482C1C, 0xFF906038, d), low, 60);
+    let pmap = high.ptr; let pcol = ground.ptr; let pshine = shine.ptr;
+    let wave_t = (clock_t * 3) as i32;
+    for x in 0..w {
+        let s = (x + 0.5 - w / 2.0) / sc;
+        let dx = c0 - s0 * s; let dy = s0 + c0 * s;
+        let hor = hor0 + (x - w / 2) * tilt;
+        let glint = max(0, 256 - (abs(x - sun_x) * 900 / w) as i32);
+        var bottom = h;
+        let col = view.px + x;
+        for i in 0..n {
+            let z = zs[i];
+            let mx = px + dx * z; let my = py + dy * z;
+            let ix = floor(mx) as i32; let iy = floor(my) as i32;
+            var hh = 0.0; var at = -1;
+            if (ix | iy) as u32 < 511 {
+                at = iy * MAP + ix;
+                if z < 60 {                          // smooth between the four corners up close
+                    let fx = mx - ix; let fy = my - iy;
+                    let a = pmap[at] + (pmap[at + 1] as i32 - pmap[at]) * fx; let b = pmap[at + MAP] + (pmap[at + MAP + 1] as i32 - pmap[at + MAP]) * fx;
+                    hh = (a + (b - a) * fy) * 0.5;
+                } else { hh = pmap[at] * 0.5; }
+            }
+            var y = (hor + (ph - hh) * inv[i]) as i32;
+            if y >= bottom { continue; }
+            if y < 0 { y = 0; }
+            var c: u32;
+            if hh <= 0.3 {                           // sea, with the low sun on the waves
+                c = sea;
+                let r = (((ix * 73 + iy * 151 + wave_t * 37) * 2654435 as u32 as i32) >> 12) & 255;
+                if glint > 0 && r > 150 { c = mix(c, low, (glint * (r - 100)) >> 8); c = mix(c, 0xFFB0E8FF, glint * d >> 10); } else if r > 236 { c = mix(c, 0xFFFFFFFF, 14); }
+                if at >= 0 && pshine[at] > 0 { c = mix(c, 0xFF50A0F0, pshine[at] / 3); }
+            } else {
+                let g = pshine[at] as i32;
+                c = scale_rgb(pcol[at], kd as u32);
+                if g > 0 { c = mix(c, scale_rgb(pcol[at], 256) | 0xFF000060, g); }
+            }
+            c = blend(c, low, fog[i]);
+            var p = col + y * w;
+            for j in y..bottom { *p = c; p += w; }
+            bottom = y;
+            if y == 0 { break; }
+        }
+        var p = col;
+        let sdx = x - sun_x; let sr = sc * 0.052;
+        let sun_y = hor0 + (sun_x - w / 2) * tilt - sun_up;                                        // round, however the horizon tilts
+        for y in 0..bottom {
+            let e = hor - y;
+            var c = sky[max(0, min(511, 128 + (e * unit) as i32))];
+            if sun_x > -9000 {
+                let sdy = y - sun_y; let dd = sdx * sdx + sdy * sdy;
+                let g = 1 - dd / (sc * sc * 0.16);
+                if dd < sr * sr { c = mix(0xFF60B0FF, 0xFFB0F0FF, d); } else if g > 0 { c = mix(c, 0xFF58A8FF, (g * g * (60 + day * 110)) as i32); }
+            }
+            *p = c; p += w;
+        }
+    }
+    if day < 0.6 {                                   // stars
+        var r = Rng { s: 4242 };
+        var g = gfx_on(&view);
+        for i in 0..170 {
+            let a = r.range(-PI, PI); let e = r.range(0.06, 0.75); let b = r.below(200);
+            let t = turn_to(head, a);
+            if abs(t) > 0.9 { continue; }
+            let sx = w / 2 + gm_sin(t) / gm_cos(t) * sc; let sy = hor0 + (sx - w / 2) * tilt - e * sc;
+            if sx < 0 || sy < 0 || sx >= w || sy >= h || view.px[sy as i32 * w + sx as i32] != sky[max(0, min(511, 128 + ((hor0 + (sx - w / 2) * tilt - sy as i32) * unit) as i32))] { continue; }
+            g.dot(sx as i32, sy as i32, 0xFFFFFFFF, max(0, ((0.6 - day) * 400) as i32 - b));
+        }
+    }
+    let flat = hor0; let mid_x = w / 2.0;
+    for &m in warm.items() { if m.birds { birds(m, sc, flat, tilt, c0, s0); } }
+    for var pass = 0; pass < 2; pass++ { for &b in beacons.items() { if b.lit == (pass == 1) { tower(b, sc, flat, tilt, c0, s0, day); } } }
+}
+// Where a point of the world is on the screen; low = the lowest screen y not hidden by hills.
+fn project(x: f64, y: f64, h: f64, sc: f64, hor: f64, tilt: f64, c0: f64, s0: f64, sx: *f64, sy: *f64, low: *f64) -> f64 {
+    let dx = x - px; let dy = y - py;
+    let z = dx * c0 + dy * s0; let s = dy * c0 - dx * s0;
+    if z < 3 { return -1; }
+    *sx = view.w / 2.0 + s / z * sc;
+    let base = hor + (*sx - view.w / 2) * tilt;
+    *sy = base + (ph - h) / z * sc;
+    var best = -99.0;
+    let n = min(120, (z / 1.5) as i32);
+    for i in 2..n - 2 { let t = i as f64 / n; let k = (floor_at(px + dx * t, py + dy * t) - ph) / (z * t); if k > best { best = k; } }
+    *low = base - best * sc;
+    return z;
+}
+fn tower(b: *Beacon, sc: f64, hor: f64, tilt: f64, c0: f64, s0: f64, day: f64) {
+    var x = 0.0; var y = 0.0; var low = 0.0;
+    let z = project(b.x, b.y, b.h, sc, hor, tilt, c0, s0, &x, &y, &low);
+    if z < 0 || z > FAR { return; }
+    var g = gfx_on(&view);
+    let u = sc / z;
+    let top = y - 9 * u;
+    if b.lit {                                       // a column of light seen from far away
+        let k = 0.5 + 0.5 * gm_sin(clock_t * 3 + b.x);
+        let wide = max(1.0, 1.2 * u);
+        for i in 0..max(1, wide as i32 * 2) { let yy = max(0, (top - 60 * u) as i32); g.fill((x - wide) as i32 + i, yy, 1, max(0, min(low, top) as i32 - yy), with_alpha(0xFF70C8FF, 34 + (k * 14) as i32)); }
+    }
+    g.clip.h = max(0, min(view.h, low as i32 + 1));
+    let f = min(200, (z / FAR * 200) as i32);
+    let stone = mix(scale_rgb(0xFF90A0B0, (80 + day * 176) as u32), sky[128], f); let dark = mix(scale_rgb(0xFF586070, (80 + day * 176) as u32), sky[128], f);
+    let hw = max(0.7, 1.5 * u);
+    g.fill((x - hw) as i32, top as i32, max(1, (hw * 2) as i32), max(1, (y - top) as i32 + 2), stone); g.fill((x + hw * 0.2) as i32, top as i32, max(1, (hw * 0.8) as i32), max(1, (y - top) as i32 + 2), dark);
+    g.fill((x - hw * 1.6) as i32, (top - u) as i32, max(1, (hw * 3.2) as i32), max(1, (1.4 * u) as i32), dark);
+    if b.lit {
+        let k = gm_sin(clock_t * 13 + b.y) * 0.12 + 1; let r = min(max(1.4, 2.2 * u), view.h * 0.07) * k;
+        glow(&g, x, top - r, min(max(9.0, r * 7), view.h * 0.34), 0xFF3888F0, 200);
+        if r < 3 { g.disc(x, top - r * 0.8, r, 0xFF70D0FF); }
+        else { for i in 0..(r * 3) as i32 { let t = i / (r * 3); let fw = r * sqrt(1 - t) * min(1.0, t * 5 + 0.3); let sway = gm_sin(clock_t * 9 + t * 4) * t * r * 0.3; g.fill((x + sway - fw) as i32, (top - i) as i32, max(1, (fw * 2) as i32), 1, mix(0xFFB0F4FF, 0xFF2878F8, (t * 256) as i32)); } }
+    } else {                                         // a pale ring shows where to go
+        let k = (gm_sin(clock_t * 4 + b.x) * 0.5 + 0.5) * 90; let r = max(4.0 * view.w / 400, 3.6 * u);
+        for i in 0..14 { let a = i * 0.449 + clock_t; let b0 = a + 0.26; g.line(x + gm_cos(a) * r, top - 7 * u + gm_sin(a) * r * 0.42, x + gm_cos(b0) * r, top - 7 * u + gm_sin(b0) * r * 0.42, max(1.0, view.w / 420.0), with_alpha(0xFFFFFFFF, 150 + k as i32)); }
+        g.fill(x as i32, (top - 30 * u) as i32, max(1, view.w / 420), (18 * u) as i32, with_alpha(0xFFFFFFFF, 40 + k as i32 / 2));
+    }
+}
+fn birds(m: *Warm, sc: f64, hor: f64, tilt: f64, c0: f64, s0: f64) {
+    var g = gfx_on(&view);
+    let base = floor_at(m.x, m.y);
+    for i in 0..5 {
+        let a = clock_t * (0.7 + i * 0.05) + i * 1.3; let r = m.r * (0.45 + 0.1 * (i % 3));
+        var x = 0.0; var y = 0.0; var low = 0.0;
+        let z = project(m.x + gm_cos(a) * r, m.y + gm_sin(a) * r, base + 24 + i * 9, sc, hor, tilt, c0, s0, &x, &y, &low);
+        if z < 0 || z > 260 || y > low { continue; }
+        let s = max(1.2, 1.6 * sc / z); let f = gm_sin(clock_t * 6 + i * 2) * s * 0.4;
+        let c = mix(0xFF302028, sky[128], min(200, (z * 0.7) as i32));
+        g.line(x - s, y - f, x, y, max(1.0, s * 0.2), c); g.line(x, y, x + s, y - f, max(1.0, s * 0.2), c);
+    }
+}
+
+// ---- everything on top ------------------------------------------------------------------------------------------
+fn glider(g: *Gfx, w: i32, h: i32) {
+    let x = w / 2.0; let y = h * 0.66 - pitch * 26; let k = h / 460.0;
+    let c = gm_cos(bank * 0.8); let s = gm_sin(bank * 0.8);
+    let span = 74 * k; let len = 30 * k; let up = (10 + pitch * 34) * k;
+    let lx = x - c * span; let ly = y - s * span + 6 * k; let rx = x + c * span; let ry = y + s * span + 6 * k;
+    let nx = x; let ny = y - len * 0.6 + up * 0.2; let tx = x - s * len * 0.2; let ty = y + len * 0.55 + up * 0.5;
+    let day = clamp(light_t / total_t, 0, 1);
+    let a = (90 + day * 166) as u32;
+    g.disc(x + s * 20 * k, y + 23 * k, 13 * k, with_alpha(0xFF50B0FF, 60));
+    tri(g, lx, ly, nx, ny, tx, ty, scale_rgb(bank < 0 ? 0xFFC0D0F0 : 0xFFE8F4FF, a)); tri(g, rx, ry, nx, ny, tx, ty, scale_rgb(bank < 0 ? 0xFFE8F4FF : 0xFFC0D0F0, a));
+    tri(g, nx, ny, tx, ty, x + (rx - x) * 0.16, ty + (ry - y) * 0.16, scale_rgb(0xFF98A8D8, a));
+    g.line(x, y + 6 * k, x + s * 20 * k, y + 20 * k, 1.4, 0xFF302830);
+    g.disc(x + s * 20 * k, y + 24 * k, 5 * k, 0xFF60C0FF); g.disc(x + s * 20 * k, y + 24 * k, 2.6 * k, 0xFFD8F8FF);
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g;
+    ui.clear();
+    if view.px == null || view.w != (ui.w + q - 1) / q || view.h != (ui.h + q - 1) / q { canvas_free(&view); view = canvas_new((ui.w + q - 1) / q, (ui.h + q - 1) / q); }
+    let t0 = time_us();
+    render();
+    blit_big(g, 0, 0, &view, q);
+    best_ms = min(best_ms, (time_us() - t0) / 1000.0); frames++;
+    if frames == 3 && best_ms > 32 && q < 6 { q = min(6, q + (best_ms > 90 ? 2 : 1)); q_min = q; best_ms = 1e9; frames = 0; }       // far too slow: don't wait
+    if frames == 24 {                                // as sharp as this computer can manage
+        if best_ms > (q < 3 ? 14.0 : 24.0) && q < 6 { q++; q_min = q; } else if best_ms < (q == 2 ? 3.6 : 6.0) && q > q_min { q--; }
+        best_ms = 1e9; frames = 0;
+    }
+    if mode == Mode.Fly || mode == Mode.Pause { glider(g, ui.w, ui.h); }
+    if hurt > 0 { veil(g, 0, 0, ui.w, ui.h, 0xFF2030C0, (hurt * 90) as i32); }
+    if mode != Mode.Title { panel(g); }
+    if mode == Mode.Fly && evening == 1 && gm.get("best1", 0) == 0 && total_t - light_t < 14 { gm.note_at(ui.w < 760 ? 68 : ui.h - 44, gm.touch() ? "Hold a finger where you want to go. Fly past the white rings." : total_t - light_t < 7 ? "Left Right lean into a turn, Up dives, Down climbs." : "Fly past the white rings to light the beacons."); }
+    gm.tool(ui.w - 38, 8, 'm');
+    if gm.tool(ui.w - 70, 8, 'p') && mode == Mode.Fly { mode = Mode.Pause; gm.hush(); ui.again = true; }
+    var sb: StrBuf;
+    if mode == Mode.Title { let b: []str = ["Take off"]; if gm.front(PITCH, HELP, "best", b) == 0 { fresh(); mode = Mode.Fly; ui.focused = true; } }
+    else if mode == Mode.Pause { let b: []str = ["Fly on", "Land"]; format(&sb, "Evening ", evening, ", ", score, " points, ", light_t as i32, " seconds of daylight left."); let r = gm.pause(sb.str(), HELP, "best", b); if r == 0 { mode = Mode.Fly; } else if r == 1 { finish(); } }
+    else if mode == Mode.Done {
+        format(&sb, "Every beacon burns, with ", light_t as i32, " seconds of daylight to spare: ", bonus, " extra points.\n\nScore ", score, ". The next island has more beacons.");
+        let b: []str = ["Next evening", "Land here"];
+        let r = gm.card("Good night", sb.str(), b);
+        if r == 0 { evening++; seed += 7919; begin(); mode = Mode.Fly; } else if r == 1 { finish(); }
+    }
+    else if mode == Mode.Over {
+        var lit = 0; for &b in beacons.items() { if b.lit { lit++; } }
+        format(&sb, hits >= 3 ? "The glider can't take any more. " : light_t > 0 ? "You have landed. " : "Night has fallen. ", lit, " of ", beacons.len, " beacons burn on evening ", evening, ".\n\n*Score\t", score);
+        let b: []str = ["Fly again", "Start screen"];
+        let r = gm.ending(hits >= 3 ? "Down" : light_t > 0 ? "Home for tonight" : "Too dark", sb.str(), "best", place, b);
+        if r >= 0 { fresh(); mode = r == 0 ? Mode.Fly : Mode.Title; }
+    }
+    sb.free();
+}
+fn panel(g: *Gfx) {
+    let ui = gm.ui; let w = ui.w; let h = ui.h;
+    var sb: StrBuf;
+    // compass with the beacons on it
+    let cw = max(60, min(360, w - 260)); let cx = max(w / 2, 172 + cw / 2);      // beside the panel on the left
+    pane(g, cx - cw / 2, 10, cw, 26, 0xFF201418, 144);
+    let names: [4]str = ["E", "S", "W", "N"];
+    for i in 0..4 { let t = turn_to(head, i * PI / 2); if abs(t) < 1.5 { ui.label_in(rect(cx + (t * cw / 3.2) as i32 - 10, 10, 20, 26), names[i], ui.fnt, 0xB0FFFFFF, 1); } }
+    var lit = 0;
+    for &b in beacons.items() {
+        if b.lit { lit++; }
+        let t = clamp(turn_to(head, gm_atan2(b.y - py, b.x - px)), -1.5, 1.5);
+        let x = cx + t * cw / 3.2;
+        if b.lit { g.disc(x, 23, 3, 0xFF40A0FF); } else { g.disc(x, 23, 5.5, 0xFFFFFFFF); g.disc(x, 23, 3.4, 0xFF503828); }
+    }
+    g.fill(cx, 8, 1, 30, 0xFFFFFFFF);
+    // daylight, beacons, score
+    let day = clamp(light_t / total_t, 0, 1);
+    pane(g, 12, 10, 150, 50, 0xFF201418, 144);
+    g.round(22, 20, 130, 8, 4, 0xFF402C30); g.round(22, 20, max(8, (130 * day) as i32), 8, 4, day < 0.2 && gm_sin(clock_t * 9) > 0 ? 0xFF5060FF : mix(0xFF5070F0, 0xFF80D8FF, (day * 256) as i32));
+    format(&sb, "Beacons ", lit, "/", beacons.len, "  ", score);
+    g.text(22, 50, sb.str(), ui.bold, 0xFFFFFFFF);
+    // height, speed, climbing or sinking
+    pane(g, 12, h - 66, 176, 54, 0xFF201418, 144);
+    sb.clear(); format(&sb, "Height ", max(0.0, ph - floor_at(px, py)) as i32); g.text(22, h - 44, sb.str(), ui.fnt, ph - floor_at(px, py) < 9 ? 0xFF70A0FF : 0xFFFFFFFF);
+    sb.clear(); format(&sb, "Speed ", speed as i32); g.text(22, h - 24, sb.str(), ui.fnt, speed < 16 ? 0xFF70A0FF : 0xFFFFFFFF);
+    let v = clamp(climb * 2.0, -22, 22) as i32;
+    g.fill(112, h - 39, 14, 1, 0xA0FFFFFF); if v > 0 { g.fill(115, h - 39 - v, 8, v, 0xFF90E890); } else { g.fill(115, h - 38, 8, -v, 0xFF7090F0); }
+    for i in 0..5 { let on = i < puffs; g.disc(140 + (i % 3) * 14.0, h - 50 + (i / 3) * 14.0, 4.4, on ? 0xFF50B0FF : 0x60FFFFFF); }
+    for i in 0..3 { let c = i < 3 - hits ? 0xFFE8F4FF : 0x40FFFFFF; tri(g, 134 + i * 16.0, h - 20.0, 146 + i * 16.0, h - 20.0, 140 + i * 16.0, h - 29.0, c); }
+    // little map
+    let mx = w - 108; let my = h - 108;
+    pane(g, mx - 4, my - 4, 104, 104, 0xFF201418, 128);
+    g.blit_alpha(mx, my, &small, rect(0, 0, 96, 96));
+    for &b in beacons.items() { g.disc(mx + b.x * 96 / MAP, my + b.y * 96 / MAP, 2.6, b.lit ? 0xFF40A8FF : 0xFFFFFFFF); }
+    let x = clamp(mx + px * 96 / MAP, mx - 2, mx + 98); let y = clamp(my + py * 96 / MAP, my - 2, my + 98);
+    let c = gm_cos(head); let s = gm_sin(head);
+    tri(g, x + c * 6, y + s * 6, x - c * 4 - s * 3.6, y - s * 4 + c * 3.6, x - c * 4 + s * 3.6, y - s * 4 - c * 3.6, 0xFF50E0FF);
+    sb.free();
+}

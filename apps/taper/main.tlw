@@ -1,0 +1,509 @@
+// Taper: carry a flame through dark vaults. The flame lasts a few steps; every burning lamp
+// renews it. Light them all. Rules and solver: rules.tlw.
+import "lib/game.tlw";
+import "apps/taper/rules.tlw";
+
+const TH = Theme { bg: 0xFF1A100E, card: 0xFF33241F, line: 0xFF5C463C, ink: 0xFFE2F0FA, dim: 0xFF9C98A8, accent: 0xFF52B8FF, on_accent: 0xFF14202E };
+const HELP = "Bring fire to every lamp in the vault. The number beside your taper is how many steps the flame still lasts.\n\n# On the way\n[Lamp] with a flame: lights it. A burning lamp renews your flame\n[Ice] melts when you walk into it with a flame, which goes out\n[Cracks] hold you once, then the slab falls\n[Draught] blows your flame out\n[Shutters] move when the lamp of their colour burns\n\n# Keys\n[Arrows] walk (or click a square)\n[Z] one step back\n[R] start again\n[H] show the next step\n[L] all vaults";
+const PITCH = "Dark vaults, cold lamps, and one small flame that lasts only a few steps. Bring fire to every lamp.";
+const SONG = Song { step: 190, lw: Wave.Sine, lv: 24, bw: Wave.Triangle, bv: 26, lead_on: 3, bass_on: 2,
+    lead: "f#4:6 e4:2 c#4:8 | a3:4 b3 c#4:8 / c#4:4 e4 f#4:8 | e4:4 c#4 b3:8 / a4:6 f#4:2 e4:8 | c#4:4 b3 a3:8", order: "-ab-cbac-b",
+    bass: "f#2:16 a2:8 e2 / a2:16 e2", under: "aabaabba-a" };
+const CHAPTERS: [6]str = ["First sparks", "Cold blocks", "Thin floor", "Draughts", "Shutters", "The deep vault"];
+const TS = 24;                                       // pixels per square of the canvas
+const S = 6;                                         // light samples per square
+enum Mode { Title, Play, Pause, Help, Levels, Won }
+
+var gm: *Game;
+var L: Level;
+var sp: Spot;
+var past: Vec<Spot>;
+var which: i32;
+var steps: i32;
+var count: i32;
+var mode: Mode;
+var facing: i32;
+var from_at: i32; var move_t: f64; var moving: bool;  // the step being shown
+var path: Vec<i32>;                                  // directions still to walk after a click
+var next_d: i32 = -1;                                // key pressed during a step
+var hint_d: i32 = -1; var hint_n: i32;
+var clock_t: f64; var awake: i32;                    // awake: when the player last did something
+var cursor: i32;                                     // the vault marked in the list
+var bump_t: f64; var bump_d: i32;
+var flash: f64;
+
+var base: Surface;                                   // the vault in daylight
+var lit: Surface;                                    // with light
+var fixed: []i32;                                    // light of the lamps, per sample
+var light: []i32;                                    // and of the taper
+var lw: i32; var lh: i32;
+var stale: bool;
+struct Bit { x: f64, y: f64, vx: f64, vy: f64, life: f64, c: u32 }
+var bits: [80]Bit; var bit_n: i32;
+var rng: Rng;
+
+const WALKER = `
+.....aaa......
+....aaaaa.....
+....abbba.....
+....bcbcb.....
+.....bbb......
+....ddddd.....
+...ddddddd....
+...dedddedbb..
+...dedddeddb..
+..ddedddedd...
+..ddddddddd...
+..ddddddddd...
+..ddddddddd...
+...ff...ff....`;
+const WALKER_PAL: [6]u32 = [0xFF3A3A8C, 0xFFB4D0F0, 0xFF281C1C, 0xFF7E5A4A, 0xFFA07C68, 0xFF302428];
+var walker: Surface;
+
+fn col_of(k: i32) -> u32 { return k == 0 ? 0xFFB0B840 : 0xFF8A6CE0; }        // teal and rose
+fn noise(x: i32, y: i32) -> i32 { let h = (x * 374761393 + y * 668265263) as u32; return ((h ^ h >> 13) * 1274126177 >> 24) as i32; }
+
+fn main(args: []str) -> i32 {
+    gm = game_open("Taper", "taper", 680, 560, WinFlag.Resizable | WinFlag.Centred, &TH);
+    walker = sprite(WALKER, WALKER_PAL[..]);
+    rng = rng_new(random());
+    count = level_count();
+    var first = 0;
+    while first < count - 1 && gm.get_n("best", first + 1, 0) > 0 { first++; }
+    start(first);
+    mode = Mode.Title;
+    gm.song(&SONG);
+    while gm.next() {
+        if gm.ui.ev.kind == Ev.KeyDown || gm.ui.ev.kind == Ev.MouseDown { awake = gm.now; }
+        if gm.blurred { awake = gm.now - 60000; }
+        if gm.tick { step(gm.dt); }
+        if mode == Mode.Play { keys(); } else if mode == Mode.Levels { choose(); }
+        gm.animate = mode == Mode.Play && (moving || path.len > 0 || bit_n > 0 || gm.now - awake < 20000);
+        if gm.paint { draw(); gm.done(); }
+    }
+    return 0;
+}
+fn start(n: i32) {
+    which = max(0, min(n, count - 1));
+    level_get(which, &L);
+    sp = spot_start(&L);
+    past.clear(); path.clear();
+    steps = 0; from_at = sp.at; moving = false; hint_d = -1; next_d = -1; facing = 1; bit_n = 0;
+    canvas_free(&base); canvas_free(&lit);
+    base = canvas_new(L.w * TS, L.h * TS); lit = canvas_new(L.w * TS, L.h * TS);
+    free(fixed); free(light);
+    lw = L.w * S + 1; lh = L.h * S + 1;
+    fixed = new [lw * lh]i32; light = new [lw * lh]i32;
+    stale = true;
+    mode = Mode.Play;
+}
+fn keys() {
+    var d = -1;
+    match gm.key() {
+        Key.Left, 'a' => d = 0, Key.Right, 'd' => d = 1, Key.Up, 'w' => d = 2, Key.Down, 's' => d = 3,
+        'z', 'u', Key.Backspace => { back(); return; }
+        else => {}
+    }
+    match gm.hit() {
+        'r' => { start(which); return; }
+        'h' => hint(),
+        'l' => { open_levels(); return; }
+        Key.F1 => { mode = Mode.Help; return; }
+        'p', Key.Escape => { mode = Mode.Pause; return; }
+        else => {}
+    }
+    if d >= 0 { path.clear(); if moving { next_d = d; } else { go(d); } }
+}
+fn back() {
+    if past.len == 0 { return; }
+    let was = sp;
+    sp = past.pop();
+    if past.len == 0 { steps = 0; } else { steps--; }
+    moving = false; path.clear(); next_d = -1; hint_d = -1; from_at = sp.at;
+    if was.lit != sp.lit || was.ice != sp.ice || was.slab != sp.slab { stale = true; }
+    gm.play(1, Wave.Triangle, 65, 330, 260, 70);
+}
+fn go(d: i32) {
+    let was = sp;
+    facing = d == 0 ? 0 : d == 1 ? 1 : facing;
+    let r = walk(&L, &sp, d);
+    hint_d = -1;
+    if r == 0 { bump_t = 0.12; bump_d = d; path.clear(); gm.play(0, Wave.Noise, 65, 300, 150, 50); return; }
+    past.push(was);
+    steps++;
+    from_at = was.at;
+    let x = sp.at % L.w * TS + 12.0; let y = sp.at / L.w * TS + 8.0;
+    if r & Did.Melt {
+        bump_t = 0.12; bump_d = d; stale = true;
+        let q = was.at + (d == 0 ? -1 : d == 1 ? 1 : d == 2 ? -L.w : L.w);
+        sparks(q % L.w * TS + 12.0, q / L.w * TS + 12.0, 22, 0xFFF8E0B0, 40);
+        gm.play(0, Wave.Noise, 130, 5000, 700, 380); gm.play(1, Wave.Sine, 117, 900, 300, 260);
+        return;
+    }
+    moving = true; move_t = 0;
+    gm.play(0, Wave.Noise, 44, (steps & 1) != 0 ? 420 : 520, 260, 40);
+    if r & Did.Fell { stale = true; gm.play(2, Wave.Noise, 117, 420, 90, 260); }
+    if r & Did.Light {
+        stale = true; flash = 1;
+        let n: [3]i32 = [19, 24, 31];
+        gm.tune(1, Wave.Triangle, 120, 90, n[..]);
+        sparks(x, y - 4, 18, 0xFF60C8FF, 34);
+    } else if r & Did.Relit && was.flame < L.burn - 1 { gm.play(1, Wave.Triangle, 91, 520, 780, 90); }
+    else if r & Did.Blown { gm.play(2, Wave.Noise, 110, 2600, 500, 320); sparks(x, y - 4, 8, 0xFFB0A8A0, 26); }
+    else if r & Did.Died { gm.play(1, Wave.Sine, 117, 300, 150, 260); sparks(x, y - 4, 6, 0xFFA09890, 16); }
+    if solved(&L, &sp) { path.clear(); next_d = -1; }
+}
+fn sparks(x: f64, y: f64, n: i32, c: u32, v: f64) {
+    for i in 0..n { if bit_n < 80 { bits[bit_n] = Bit { x: x, y: y, vx: rng.range(-v, v), vy: rng.range(-v * 1.4, v * 0.3), life: rng.range(0.3, 0.8), c: c }; bit_n++; } }
+}
+fn step(dt: f64) {
+    clock_t += dt;
+    if flash > 0 { flash = max(0.0, flash - dt * 2.5); }
+    if bump_t > 0 { bump_t -= dt; }
+    var n = 0;
+    for i in 0..bit_n { var b = bits[i]; b.life -= dt; b.x += b.vx * dt; b.y += b.vy * dt; b.vy += 60 * dt; if b.life > 0 { bits[n] = b; n++; } }
+    bit_n = n;
+    if moving {
+        move_t += dt / 0.12;
+        if move_t >= 1 {
+            moving = false; from_at = sp.at;
+            if solved(&L, &sp) { won(); return; }
+        }
+    }
+    if !moving && mode == Mode.Play && bump_t <= 0 {
+        if next_d >= 0 { let d = next_d; next_d = -1; go(d); }
+        else if path.len > 0 { go(path.remove(0)); }
+    }
+}
+fn won() {
+    mode = Mode.Won;
+    let old = gm.get_n("best", which + 1, 0);
+    if old == 0 || steps < old { gm.put_n("best", which + 1, steps); gm.save(); }
+    gm.award("first");
+    if which >= 40 { gm.award("deep"); }
+    var lit = 0; var best = 0; var one: Level;
+    for i in 0..count { let b = gm.get_n("best", i + 1, 0); if b > 0 { lit++; level_get(i, &one); if b <= one.par { best++; } } }
+    if lit >= 8 { gm.award("eight"); }
+    if best >= 10 { gm.award("perfect"); }
+    let n: [6]i32 = [19, 23, 26, 31, 35, 38];
+    gm.tune(2, Wave.Triangle, 130, 110, n[..]);
+}
+fn hint() {
+    if moving || solved(&L, &sp) { return; }
+    var d = -1;
+    hint_n = solve(&L, &sp, 400000, &d, null);
+    hint_d = hint_n > 0 ? d : 4;
+}
+// Walks to a clicked square over plain floor and burning lamps; other squares only as the last step.
+fn walk_to(to: i32) {
+    var prev: [128]i32;
+    for i in 0..128 { prev[i] = -1; }
+    var q: [128]i32; var n = 1; var i = 0;
+    q[0] = sp.at; prev[sp.at] = 4;
+    path.clear();
+    while i < n && prev[to] < 0 {
+        let p = q[i]; i++;
+        for d in 0..4 {
+            let r = p + (d == 0 ? -1 : d == 1 ? 1 : d == 2 ? -L.w : L.w);
+            let c = L.cell[r];
+            if r < 0 || r >= L.w * L.h || prev[r] >= 0 || c == '#' || shut(&L, &sp, c) || (c == ':' && (sp.slab >> L.idx[r] & 1) != 0) { continue; }
+            let special = c == ':' || c == '~' || (c == 'I' && (sp.ice >> L.idx[r] & 1) == 0);
+            if special && r != to { continue; }
+            prev[r] = d;
+            q[n] = r; n++;
+        }
+    }
+    if prev[to] < 0 || to == sp.at { return; }
+    var p = to;
+    while p != sp.at { let d = prev[p]; path.insert(0, d); p -= d == 0 ? -1 : d == 1 ? 1 : d == 2 ? -L.w : L.w; }
+}
+
+// ---- drawing -----------------------------------------------------------------------------------
+fn wall(x: i32, y: i32) -> bool { return x < 0 || y < 0 || x >= L.w || y >= L.h || L.cell[y * L.w + x] == '#'; }
+fn paint_base() {
+    var g = gfx_on(&base);
+    for y in 0..L.h { for x in 0..L.w {
+        let c = L.cell[y * L.w + x]; let at = y * L.w + x;
+        let px = x * TS; let py = y * TS;
+        if c == '#' {
+            var near = false;                                              // rock far from any floor stays black
+            for j in -1..2 { for i in -1..2 { if !wall(x + i, y + j) { near = true; } } }
+            if !near { g.fill(px, py, TS, TS, 0xFF100A0C); continue; }
+            g.fill(px, py, TS, TS, 0xFF5A4C50);
+            for i in 0..14 { g.fill(px + noise(at, i) % TS, py + noise(i, at) % TS, 2, 1, noise(at, i + 40) & 1 ? 0xFF685A5E : 0xFF4C4044); }
+            if !wall(x, y + 1) {                                           // the side that faces us
+                g.fill(px, py + 13, TS, 11, 0xFF84747C);
+                g.fill(px, py + 13, TS, 1, 0xFFA8989C);
+                g.fill(px, py + 18, TS, 1, 0xFF56484E); g.fill(px, py + 23, TS, 1, 0xFF3A3034);
+                let k = (at * 7) % 9;
+                g.fill(px + 4 + k, py + 14, 1, 4, 0xFF56484E); g.fill(px + 15 + k / 2, py + 19, 1, 4, 0xFF56484E);
+            }
+            continue;
+        }
+        floor_tile(&g, x, y);
+        match c {
+            ':' => {
+                if (sp.slab >> L.idx[at] & 1) != 0 { g.fill(px, py, TS, TS, 0xFF0C0606); g.fill(px, py, TS, 5, 0xFF4A3E44); g.fill(px, py + 5, TS, 2, 0xFF2A2226); }
+                else { crack(&g, px, py); }
+            }
+            '~' => { g.fill(px + 2, py + 2, 20, 20, with_alpha(0xFF605048, 160)); for i in 0..4 { g.fill(px + 4, py + 5 + i * 4, 16, 2, 0xFF2C2224); } }
+            'I' => { if (sp.ice >> L.idx[at] & 1) == 0 { ice(&g, px, py); } else { g.fill(px + 5, py + 9, 14, 9, with_alpha(0xFFE0B890, 90)); g.fill(px + 8, py + 7, 9, 13, with_alpha(0xFFE0B890, 70)); } }
+            'A', 'B', 'a', 'b' => shutter(&g, px, py, col_of((c | 32) - 'a'), shut(&L, &sp, c), y > 0 && wall(x, y - 1) && wall(x, y + 1)),
+            '@' => stand(&g, px, py, 0xFF4878A8, true),
+            'o' => stand(&g, px, py, 0xFF58708C, false),
+            '1', '2' => stand(&g, px, py, col_of(c - '1'), false),
+            else => {}
+        }
+    } }
+}
+fn floor_tile(g: *Gfx, x: i32, y: i32) {
+    let px = x * TS; let py = y * TS;
+    let n = noise(x * 3 + 1, y * 5 + 2);
+    let c = mix(0xFF6E7686, 0xFF828A98, n);
+    g.fill(px, py, TS, TS, c);
+    g.fill(px, py, TS, 1, mix(c, 0xFFFFFFFF, 26)); g.fill(px, py, 1, TS, mix(c, 0xFFFFFFFF, 16));
+    g.fill(px, py + TS - 1, TS, 1, mix(c, 0xFF000000, 90)); g.fill(px + TS - 1, py, 1, TS, mix(c, 0xFF000000, 70));
+    for i in 0..7 { g.fill(px + 2 + noise(n + i, x) % 19, py + 2 + noise(y, n + i) % 19, 1 + (i & 1), 1, mix(c, i & 1 ? 0xFF000000 : 0xFFFFFFFF, 28)); }
+    if wall(x, y - 1) { for i in 0..5 { g.fill(px, py + i, TS, 1, rgba(0, 0, 0, 90 - i * 18)); } }
+}
+fn crack(g: *Gfx, x: i32, y: i32) {
+    let p: [14]i32 = [2, 6, 8, 10, 11, 9, 14, 14, 21, 12, 11, 9, 13, 2];
+    for i in 0..4 { g.line(x + p[i * 2], y + p[i * 2 + 1], x + p[i * 2 + 2], y + p[i * 2 + 3], 1.4, 0xFF241A1C); }
+    g.line(x + 11, y + 9, x + 14, y + 2, 1.3, 0xFF241A1C); g.line(x + 8, y + 10, x + 5, y + 20, 1.3, 0xFF241A1C); g.line(x + 14, y + 14, x + 16, y + 21, 1.3, 0xFF241A1C);
+}
+fn ice(g: *Gfx, x: i32, y: i32) {
+    g.round(x + 1, y + 1, 22, 22, 4, 0xFFA87850);
+    g.round(x + 1, y + 1, 22, 15, 4, 0xFFF0D0A0);
+    g.round(x + 3, y + 3, 18, 10, 3, 0xFFFCEACC);
+    g.fill(x + 5, y + 5, 6, 1, 0xFFFFFFFF); g.fill(x + 5, y + 6, 1, 3, 0xFFFFFFFF);
+    g.line(x + 13, y + 5, x + 9, y + 11, 1, 0xFFE8C898);
+    g.fill(x + 5, y + 17, 1, 4, 0xFFC89868); g.fill(x + 15, y + 18, 1, 3, 0xFFC89868);
+}
+fn shutter(g: *Gfx, x: i32, y: i32, c: u32, closed: bool, upright: bool) {
+    let dark = mix(c, 0xFF000000, 130);
+    if upright {                                      // walls above and below
+        g.fill(x + 8, y, 8, 3, dark); g.fill(x + 8, y + 21, 8, 3, dark);
+        if closed { for i in 0..5 { g.fill(x + 7, y + 2 + i * 4, 10, 3, c); g.fill(x + 7, y + 4 + i * 4, 10, 1, dark); } } else { g.fill(x + 8, y + 3, 8, 2, c); }
+    } else {
+        g.fill(x, y + 6, 3, 14, dark); g.fill(x + 21, y + 6, 3, 14, dark);
+        if closed { for i in 0..5 { g.fill(x + 2 + i * 4, y + 3, 3, 18, c); g.fill(x + 4 + i * 4, y + 3, 1, 18, dark); } g.fill(x + 1, y + 7, 22, 2, dark); } else { g.fill(x + 3, y + 7, 2, 12, c); g.fill(x + 19, y + 7, 2, 12, c); }
+    }
+}
+fn stand(g: *Gfx, x: i32, y: i32, c: u32, hearth: bool) {
+    g.fill(x + 6, y + 18, 13, 4, rgba(0, 0, 0, 80));
+    let dark = mix(c, 0xFF000000, 120);
+    if hearth { g.round(x + 3, y + 12, 18, 9, 3, 0xFF4A5260); for i in 0..4 { g.round(x + 3 + i * 5 - (i & 1), y + 13 + (i & 1) * 2, 5, 6, 2, i & 1 ? 0xFF6C7686 : 0xFF808A98); } return; }
+    g.fill(x + 10, y + 13, 4, 7, dark); g.fill(x + 7, y + 19, 10, 2, dark);
+    g.round(x + 6, y + 9, 12, 6, 3, c);
+    g.fill(x + 7, y + 9, 10, 1, mix(c, 0xFFFFFFFF, 110));
+}
+// Light at sample points; walls in between leave only a faint rest.
+fn shine(to: []i32, x: f64, y: f64, r: f64, power: f64) {
+    let x0 = max(0, ((x - r) * S) as i32); let x1 = min(lw - 1, ((x + r) * S) as i32 + 1);
+    let y0 = max(0, ((y - r) * S) as i32); let y1 = min(lh - 1, ((y + r) * S) as i32 + 1);
+    for j in y0..=y1 { for i in x0..=x1 {
+        let sx = i as f64 / S; let sy = j as f64 / S;
+        let dx = sx - x; let dy = sy - y;
+        let d = (dx * dx + dy * dy) / (r * r);
+        if d >= 1 { continue; }
+        var k = (1 - d) * (1 - d) * power;
+        let n = (sqrt(dx * dx + dy * dy) * 3) as i32;
+        for s in 1..n {
+            let ax = floor(x + dx * s / n) as i32; let ay = floor(y + dy * s / n) as i32;
+            if wall(ax, ay) && (ax != floor(sx) as i32 || ay != floor(sy) as i32) { k *= 0.15; break; }
+        }
+        to[j * lw + i] += k as i32;
+    } }
+}
+fn lamp_light() {
+    memfill32(fixed, 0, fixed.len);
+    shine(fixed, L.start % L.w + 0.5, L.start / L.w + 0.6, 4.2, 190);
+    for p in 0..L.w * L.h { let c = L.cell[p]; if (c == 'o' || c == '1' || c == '2') && (sp.lit >> L.idx[p] & 1) != 0 { shine(fixed, p % L.w + 0.5, p / L.w + 0.6, 4.4, 200); } }
+}
+fn apply_light(more: i32) {                          // lit = base under `light`, smooth between samples
+    let q = TS / S;
+    for sy in 0..lh - 1 {
+        for sx in 0..lw - 1 {
+            let i = sy * lw + sx;
+            let a = min(light[i], 215) + more; let b = min(light[i + 1], 215) + more; let c = min(light[i + lw], 215) + more; let d = min(light[i + lw + 1], 215) + more;
+            for y in 0..q {
+                let l0 = a * (q - y) + c * y; let l1 = b * (q - y) + d * y;
+                var v = l0 * q; let dv = l1 - l0;
+                let from = base.px + ((sy * q + y) * base.stride + sx * q); let to = lit.px + ((sy * q + y) * lit.stride + sx * q);
+                for x in 0..q {
+                    let k = v >> 4;
+                    let p = from[x];
+                    let r = ((p & 255) as i32 * (58 + k)) >> 8; let gg = ((p >> 8 & 255) as i32 * (64 + (k * 205 >> 8))) >> 8; let bb = ((p >> 16 & 255) as i32 * (96 + (k * 120 >> 8))) >> 8;
+                    to[x] = (min(r, 255) | min(gg, 255) << 8 | min(bb, 255) << 16) as u32 | 0xFF000000;
+                    v += dv;
+                }
+            }
+        }
+    }
+}
+fn flame(g: *Gfx, x: f64, y: f64, size: f64, seed: f64) {
+    let f = gm_sin(clock_t * 11 + seed) * 0.5 + gm_sin(clock_t * 17 + seed * 3) * 0.5;
+    glow(g, x, y - size * 0.4, size * 3.4, 0xFF1C5CB0, 110 + (f * 14) as i32);
+    let h = size * (1.25 + f * 0.14);
+    for i in 0..(h * 2) as i32 {
+        let t = i / (h * 2);                         // 0 at the bottom, 1 at the tip
+        let w = size * 0.52 * sqrt(max(0.0, 1 - t)) * min(1.0, t * 5 + 0.35);
+        let sway = f * t * t * size * 0.3;
+        let c = mix(0xFFA8F0FF, 0xFF2C8CF8, (t * 256) as i32);
+        g.fill(rint(x + sway - w) as i32, rint(y - i * 0.5) as i32, max(1, rint(w * 2) as i32), 1, c);
+    }
+}
+fn draw_vault(x: i32, y: i32, k: i32) {
+    if stale { stale = false; paint_base(); lamp_light(); }
+    memcopy(light, fixed, fixed.len * 4);
+    let t = moving ? min(1.0, move_t) : 1.0;
+    let e = t * t * (3 - 2 * t);
+    var px = (from_at % L.w + (sp.at % L.w - from_at % L.w) * e) * TS; var py = (from_at / L.w + (sp.at / L.w - from_at / L.w) * e) * TS;
+    if bump_t > 0 { let b = 3 * gm_sin(bump_t / 0.12 * PI); px += bump_d == 0 ? -b : bump_d == 1 ? b : 0.0; py += bump_d == 2 ? -b : bump_d == 3 ? b : 0.0; }
+    let f = gm_sin(clock_t * 9) * 4 + gm_sin(clock_t * 23) * 3;
+    if sp.flame > 0 { shine(light, px / TS + 0.5, py / TS + 0.5, 2.2 + 2.2 * sp.flame / L.burn, 150 + f); } else { shine(light, px / TS + 0.5, py / TS + 0.5, 1.6, 26); }
+    apply_light((flash * 40) as i32);
+    var g = gfx_on(&lit);
+    for p in 0..L.w * L.h {
+        let c = L.cell[p];
+        let cx = p % L.w * TS + 12.0; let cy = p / L.w * TS;
+        if c == '@' { flame(&g, cx, cy + 14.0, 7, 0); }
+        else if (c == 'o' || c == '1' || c == '2') && (sp.lit >> L.idx[p] & 1) != 0 { flame(&g, cx, cy + 9.0, 5, p); }
+        else if c == '~' {                                                 // moving air
+            for i in 0..3 { let u = clock_t * 0.8 + i * 0.37 + p * 0.21; let w = u - floor(u); let a = (gm_sin(w * PI) * 120) as i32; g.fill(cx as i32 - 7 + i * 6 + (gm_sin(u * 9) * 2) as i32, cy as i32 + 20 - (w * 20) as i32, 2, 4, with_alpha(0xFFE8D8C8, a)); }
+        }
+    }
+    let hop = moving ? (gm_sin(t * PI) * 2) as i32 : 0;
+    let wx = rint(px) as i32 + 5; let wy = rint(py) as i32 + 4 - hop;
+    g.fill(wx + 2, rint(py) as i32 + 17, 10, 3, rgba(0, 0, 0, 90));
+    draw_sprite(&g, wx, wy, &walker, facing == 0, 0xFF201418, sp.flame > 0 ? 0 : 110);
+    let hx = facing == 0 ? wx + 2.0 : wx + 12.0;
+    g.fill(hx as i32 - 1, wy + 3, 2, 5, 0xFFC8E0E8);
+    if sp.flame > 0 { flame(&g, hx, wy + 3.0, 2.4 + 1.6 * sp.flame / L.burn, 9); }
+    for i in 0..bit_n { let b = &bits[i]; g.fill(b.x as i32, b.y as i32, 1, 1, with_alpha(b.c, min(255, (b.life * 500) as i32))); }
+    if hint_d >= 0 && hint_d < 4 {
+        let q = sp.at + (hint_d == 0 ? -1 : hint_d == 1 ? 1 : hint_d == 2 ? -L.w : L.w);
+        g.round_frame(q % L.w * TS + 2, q / L.w * TS + 2, 20, 20, 4, 0xFF60D0FF);
+        g.round_frame(q % L.w * TS + 3, q / L.w * TS + 3, 18, 18, 3, 0xFF60D0FF);
+    }
+    blit_big(&gm.ui.g, x, y, &lit, k);
+}
+fn draw() {
+    let ui = gm.ui; let g = &ui.g;
+    ui.clear();
+    g.fill(0, 0, ui.w, ui.h, 0xFF100A0C);
+    if mode == Mode.Levels { draw_levels(); return; }
+    let big = font(19, Face.Bold);
+    // the vault
+    let room = rect(0, 46, ui.w, ui.h - 46 - 62);
+    let k = max(1, min(room.w / base.w, room.h / base.h));
+    let x = (ui.w - base.w * k) / 2; let y = room.y + (room.h - base.h * k) / 2;
+    let old = g.push_clip(room);
+    draw_vault(x, y, k);
+    g.clip = old;
+    let over = ui.zone(5, rect(x, y, base.w * k, base.h * k));
+    if ui.press && over && mode == Mode.Play {
+        let cx = (ui.mx - x) / (TS * k); let cy = (ui.my - y) / (TS * k);
+        if cx >= 0 && cy >= 0 && cx < L.w && cy < L.h { walk_to(cy * L.w + cx); if !moving && path.len > 0 { go(path.remove(0)); } gm.animate = true; }
+    }
+    // header
+    var sb: StrBuf;
+    if ui.w < 460 { format(&sb, which + 1); } else { format(&sb, which + 1, "  ", CHAPTERS[min(which / 8, 5)]); }
+    g.text(18, 30, sb.str(), big, TH.ink);
+    var bx = ui.w - 40;
+    gm.tool(bx, 9, 'm');
+    bx -= 32; if gm.tool(bx, 9, '?') { mode = Mode.Help; ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'r') { start(which); ui.again = true; }
+    bx -= 32; if gm.tool(bx, 9, 'u') && mode == Mode.Play { back(); ui.again = true; }
+    if gm.button(rect(bx - 78, 9, 70, 28), "Vaults", false) { open_levels(); }
+    if gm.button(rect(bx - 148, 9, 62, 28), "Hint", false) && mode == Mode.Play { hint(); awake = gm.now; }
+    // footer: the taper, step by step
+    let fy = ui.h - 48;
+    g.text(18, fy + 22, "Flame", ui.bold, TH.dim);
+    for i in 0..L.burn {
+        let on = i < sp.flame;
+        g.round(72 + i * 20, fy + 8, 16, 18, 4, on ? mix(0xFF2C8CF8, 0xFFA0E8FF, i * 256 / L.burn) : 0xFF2A1E20);
+        if !on { g.round_frame(72 + i * 20, fy + 8, 16, 18, 4, 0xFF4A3A3C); }
+    }
+    let fx = 72 + L.burn * 20 + 10;
+    sb.clear();
+    if sp.flame > 0 { format(&sb, sp.flame); } else { sb.add("out"); }
+    g.text(fx, fy + 23, sb.str(), big, sp.flame == 0 ? 0xFF6C6CE0 : TH.accent);
+    sb.clear();
+    var lamps = 0;
+    for i in 0..L.lamps { if (sp.lit >> i & 1) != 0 { lamps++; } }
+    if ui.w < 460 { format(&sb, lamps, "/", L.lamps, "   ", steps, " (", L.par, ")"); } else { format(&sb, "Lamps ", lamps, " of ", L.lamps, "     Steps ", steps, "     Fewest ", L.par); }
+    ui.label_in(rect(ui.w - 330, fy, 312, 32), sb.str(), ui.fnt, TH.ink, 2);
+    if hint_d >= 0 && mode == Mode.Play {
+        sb.clear();
+        if hint_n > 0 { format(&sb, hint_n, hint_n == 1 ? " step to go from here" : " steps to go from here"); }
+        else { sb.add(hint_n == -1 ? "This can't be solved from here any more. Go back with Z." : "Too deep to see the end from here."); }
+        let w = ui.bold.width(sb.str()) + 28;
+        g.round((ui.w - w) / 2, 50, w, 28, 8, TH.card);
+        ui.label_in(rect((ui.w - w) / 2, 50, w, 28), sb.str(), ui.bold, TH.accent, 1);
+    }
+    else if mode == Mode.Play && which == 0 && gm.get("best1", 0) == 0 {
+        let s = steps == 0 ? "Arrows walk, or click a square." : "The flame lasts three steps. Every burning lamp renews it.";
+        gm.note_at(50, s);
+    }
+    if mode == Mode.Help { if gm.help(HELP) { mode = Mode.Play; awake = gm.now; } }
+    else if mode == Mode.Title || mode == Mode.Pause {
+        sb.clear(); format(&sb, "Vault ", which + 1, ", ", CHAPTERS[min(which / 8, 5)], ".");
+        let b: []str = [mode == Mode.Pause || which > 0 ? "Go on" : "Play", "Vaults"];
+        let r = mode == Mode.Title ? gm.front(PITCH, HELP, "", b) : gm.pause(sb.str(), HELP, "", b);
+        if r == 0 { mode = Mode.Play; awake = gm.now; } else if r == 1 { open_levels(); }
+    } else if mode == Mode.Won {
+        sb.clear();
+        let best = gm.get_n("best", which + 1, 0);
+        format(&sb, "Every lamp burns after ", steps, " steps.");
+        if steps <= L.par { sb.add(" It can't be done in fewer."); } else { format(&sb, " It can be done in ", L.par, "."); }
+        if best < steps { format(&sb, " Your best is ", best, "."); }
+        let b: [3]str = [which + 1 < count ? "Next vault" : "Vaults", "Again", "Stay"];
+        let r = gm.card(steps <= L.par ? "Perfect" : "The vault is bright", sb.str(), b[..]);
+        if r == 0 { if which + 1 < count { start(which + 1); } else { open_levels(); } awake = gm.now; }
+        else if r == 1 { start(which); awake = gm.now; }
+        else if r == 2 { mode = Mode.Play; }
+    }
+    sb.free();
+}
+fn open_levels() { mode = Mode.Levels; cursor = which; }
+fn choose() {
+    match gm.key() { Key.Left => cursor = max(0, cursor - 1), Key.Right => cursor = min(count - 1, cursor + 1), Key.Up => cursor = max(0, cursor - 8), Key.Down => cursor = min(count - 1, cursor + 8), else => {} }
+    match gm.hit() { Key.Enter, ' ' => { start(cursor); awake = gm.now; gm.ui.eat(); } else => {} }
+}
+fn draw_levels() {
+    let ui = gm.ui; let g = &ui.g;
+    let big = font(24, Face.Bold);
+    var done = 0; var best = 0;
+    var sb: StrBuf;
+    let top = 62; let rh = min(78, (ui.h - top - 12) / 6);
+    let lx = ui.w / 2 - 312;
+    let cw = min(52, (ui.w - 230) / 8);
+    let gx = max(170, (ui.w - 8 * cw) / 2 + 70);
+    g.text(24, 40, "Vaults", big, TH.accent);
+    for i in 0..count {
+        let c = i / 8; let x = gx + i % 8 * cw; let y = top + c * rh;
+        if i % 8 == 0 { g.text(max(24, lx), y + rh / 2 + 5, CHAPTERS[min(c, 5)], ui.bold, TH.ink); }
+        let b = gm.get_n("best", i + 1, 0);
+        var one: Level;
+        level_get(i, &one);
+        let perfect = b > 0 && b <= one.par;
+        if b > 0 { done++; }
+        if perfect { best++; }
+        let r = rect(x, y + (rh - 42) / 2, cw - 8, 42);
+        let over = ui.zone(300 + i, r);
+        if over && ui.ev.kind == Ev.MouseMove { cursor = i; }
+        g.round(r.x, r.y, r.w, r.h, 8, i == which ? 0xFF5A4238 : TH.card);
+        if over { ui.cursor(Cursor.Hand); }
+        if i == cursor { g.round_frame(r.x, r.y, r.w, r.h, 8, TH.accent); }
+        sb.clear(); format(&sb, i + 1);
+        ui.label_in(rect(r.x, r.y + 1, r.w, 24), sb.str(), ui.bold, b > 0 ? TH.accent : TH.ink, 1);
+        if b > 0 { glow(g, r.x + r.w * 0.5, r.y + 31.0, 13, 0xFF1C5CB0, 150); flame(g, r.x + r.w * 0.5, r.y + 36.0, perfect ? 6.5 : 4.0, 0); }
+        else { g.disc(r.x + r.w * 0.5, r.y + 32.0, 2.5, 0xFF5C4A48); }
+        if ui.clicked(300 + i, over) { start(i); awake = gm.now; }
+    }
+    sb.clear(); format(&sb, done, " of ", count, " lit, ", best, " in the fewest steps");
+    g.text(130, 38, sb.str(), ui.fnt, TH.dim);
+    sb.free();
+    if gm.button(rect(ui.w - 100, 16, 80, 30), "Back", false) || gm.hit() == Key.Escape { mode = Mode.Play; ui.again = true; }
+}
