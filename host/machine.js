@@ -1,0 +1,187 @@
+'use strict';
+// The Lantern machine: CPU plus devices. Host independent (browser, Node, or Moth on another
+// Lantern); everything that touches the outside goes through the callbacks in opts:
+//   Cpu, Jit (or null), ram, kernel {code, data, bss, entry} already relocated,
+//   system: Uint8Array (disk 0), user: Store (disk 1), width, height, now() in ms,
+//   onPresent(x, y, w, h), onCursor(n), onPower(mode, status), onSound(voice, wave, vol, hz16),
+//   onConsole(text), onClip(text bytes), net {open(host, port, flags, news) -> conn},
+//   onFile(name, [parts]) = hand a file to the user, onAsk(kind) = let the user choose files, onScreen(what)
+//   outside: name of a page that the browser outside can show in a hole of our screen, or null;
+//   onHole(null or {has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, has: it has the keyboard
+var isa = require('./isa.js');
+var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
+
+// User disk: 64 KiB chunks made on demand. dirty lists chunks changed since the last commit.
+function Store(sectors) { this.sectors = sectors; this.chunks = []; this.dirty = {}; this.onFlush = null; }
+Store.prototype.io = function (write, sector, mem, at, n) {
+  var off = sector * 512, left = n * 512;
+  if (sector < 0 || sector + n > this.sectors) return 1;
+  while (left > 0) {
+    var c = Math.floor(off / 65536), o = off % 65536, k = Math.min(65536 - o, left), d = this.chunks[c];
+    if (write) {
+      if (!d) d = this.chunks[c] = new Uint8Array(65536);
+      d.set(mem.subarray(at, at + k), o); this.dirty[c] = true;
+    } else if (d) mem.set(d.subarray(o, o + k), at); else mem.fill(0, at, at + k);
+    off += k; at += k; left -= k;
+  }
+  return 0;
+};
+Store.prototype.flush = function () { var d = this.dirty; this.dirty = {}; if (this.onFlush) this.onFlush(d, this.chunks); };
+
+function Machine(opts) {
+  var self = this;
+  this.o = opts; this.name = opts.outside ? new TextEncoder().encode(String(opts.outside).slice(0, 60)) : null;
+  this.cpu = new opts.Cpu({ ram: opts.ram, jit: opts.Jit || null, portIn: function (p) { return self.portIn(p); }, portOut: function (p, v) { self.portOut(p, v); } });
+  this.t0 = opts.now();
+  this.width = opts.width; this.height = opts.height;
+  this.fb = 0;
+  this.timer = -1;
+  this.input = []; this.cur = null;
+  this.disk = 0; this.sector = 0; this.addr = 0; this.count = 0; this.status = 0;
+  this.voice = 0; this.snd = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  this.slot = 0; this.conns = []; this.netBuf = 0; this.netGot = 0; this.news = 0;
+  this.testStatus = 0; this.line = ''; this.clip = null;
+  this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
+  this.budget = opts.Jit ? 400000 : 40000;
+  this.on = true;
+  this.cpu.reset(CODE + opts.kernel.entry);
+  this.cpu.M32.set(opts.kernel.code, (CODE - B) >> 2);
+  this.cpu.U8.set(opts.kernel.data, DATA - B);
+}
+var P = Machine.prototype;
+P.time = function () { return this.o.now() - this.t0; };
+// Memory as the machine names it; empty if not all of it is there.
+P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
+P.put = function (addr, data) { var to = this.bytes(addr, data.length); if (to.length === data.length) to.set(data); };
+P.portIn = function (p) {
+  var c;
+  switch (p) {
+    case 0x02: return this.testStatus;
+    case 0x03: return this.cpu.ram;
+    case 0x04: return (Math.random() * 4294967296) | 0;
+    case 0x05: return this.cpu.jit ? 1 : 0;
+    case 0x06: return CODE + this.o.kernel.code.length * 4;
+    case 0x07: return DATA + this.o.kernel.data.length + this.o.kernel.bss;
+    case 0x10: return this.time() | 0;
+    case 0x11: return (this.time() * 1000) % 4294967296 | 0;
+    case 0x12: this.cpu.pending &= ~1; return 0;
+    case 0x13: return this.o.unix ? this.o.unix() : Math.floor(Date.now() / 1000);
+    case 0x14: return this.o.zone !== undefined ? this.o.zone : -new Date().getTimezoneOffset();
+    case 0x20: return this.width;
+    case 0x21: return this.height;
+    case 0x26: return this.look;
+    case 0x30: this.cur = this.input.length ? this.input.shift() : null; if (!this.input.length) this.cpu.pending &= ~2; return this.cur ? this.cur[0] : 0;
+    case 0x31: case 0x32: case 0x33: return this.cur ? this.cur[p - 0x30] : 0;
+    case 0x45: return this.status;
+    case 0x46: return this.disk === 0 ? Math.ceil(this.o.system.length / 512) : this.o.user.sectors;
+    case 0x52: c = this.conns[this.slot]; return c ? c.status() : 0;
+    case 0x55: c = this.conns[this.slot]; return c ? c.waiting() : 0;
+    case 0x57: return this.netGot;
+    case 0x59: c = this.news; this.news = 0; this.cpu.pending &= ~8; return c;
+    case 0x70: return this.clip ? this.clip.length : 0;
+    case 0x80: return this.hatch.length;
+    case 0x81: return this.coming;
+    case 0x82: return this.hatch.length ? this.hatch[0].name.length : 0;
+    case 0x84: return this.hatch.length ? (this.hatch[0].data ? this.hatch[0].data.length : -1) : 0;
+    case 0x89: return this.o.onFile ? 1 : 0;
+    case 0x8a: return this.o.onAsk ? 1 : 0;
+    case 0x90: return this.name ? this.name.length : 0;
+  }
+  return 0;
+};
+P.portOut = function (p, v) {
+  var c, self = this, a, d;
+  switch (p) {
+    case 0x00: if (v === 10) { if (this.o.onConsole) this.o.onConsole(this.line); this.line = ''; } else this.line += String.fromCharCode(v & 255); return;
+    case 0x01: this.on = false; this.cpu.stop = true; if (this.o.onPower) this.o.onPower(v, this.testStatus); return;
+    case 0x02: this.testStatus = v; return;
+    case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
+    case 0x22: this.fb = v; if (this.o.onFrameBuffer) this.o.onFrameBuffer(v, this.width, this.height); return;
+    case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
+    case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); return;
+    case 0x25: if (this.o.onCursor) this.o.onCursor(v); return;
+    case 0x26: if (this.o.onScreen) this.o.onScreen(v); return;
+    case 0x40: this.disk = v; return;
+    case 0x41: this.sector = v; return;
+    case 0x42: this.addr = v; return;
+    case 0x43: this.count = v; return;
+    case 0x44:
+      this.status = 1;
+      if (v === 3) { if (this.disk === 1) this.o.user.flush(); this.status = 0; return; }
+      a = (this.addr - B) >>> 0;
+      if (this.count < 0 || this.sector < 0 || a + this.count * 512 > this.cpu.ram) return;
+      if (this.disk === 1) { this.status = this.o.user.io(v === 2, this.sector, this.cpu.U8, a, this.count); return; }
+      if (this.disk === 0 && v === 1) {
+        d = this.o.system.subarray(this.sector * 512, (this.sector + this.count) * 512);
+        this.cpu.U8.set(d, a);
+        if (d.length < this.count * 512) this.cpu.U8.fill(0, a + d.length, a + this.count * 512);
+        this.status = 0;
+      }
+      return;
+    case 0x50: this.slot = v & 15; return;
+    case 0x51:
+      a = (v - B) >> 2; d = this.cpu.M32; c = this.bytes(d[a], d[a + 1]);
+      var host = '', s = this.slot, i; for (i = 0; i < c.length && i < 1000; i++) host += String.fromCharCode(c[i]);
+      if (this.conns[s]) this.conns[s].close();
+      this.conns[s] = this.o.net ? this.o.net.open(host, d[a + 2], d[a + 3], function () { self.news |= 1 << s; self.cpu.pending |= 8; if (self.o.onWake) self.o.onWake(); }) : null;
+      return;
+    case 0x53: this.netBuf = v; return;
+    case 0x54: c = this.conns[this.slot]; this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
+    case 0x56: c = this.conns[this.slot]; this.netGot = 0; if (c) { d = c.recv(v); this.put(this.netBuf, d); this.netGot = d.length; } return;
+    case 0x58: c = this.conns[this.slot]; if (c) c.close(); this.conns[this.slot] = null; return;
+    case 0x60: this.voice = v & 3; return;
+    case 0x61: this.snd[this.voice][0] = v; return;
+    case 0x62: this.snd[this.voice][1] = v; this.sound(); return;
+    case 0x63: this.snd[this.voice][2] = v; if (this.snd[this.voice][1] > 0) this.sound(); return;
+    case 0x71: if (this.clip) this.put(v, this.clip); return;
+    case 0x72: if (this.o.onClip) this.o.onClip(this.block(v)); return;
+    case 0x83: c = this.hatch[0]; if (c) this.put(v, c.name); return;
+    case 0x85:
+      a = (v - B) >> 2; d = this.cpu.M32; c = this.hatch[0]; if (!c || !c.data) return;
+      this.put(d[a], c.data.subarray(d[a + 1], d[a + 1] + d[a + 2])); return;
+    case 0x86: this.hatch.shift(); return;
+    case 0x87: this.parcel = [this.block(v)]; return;
+    case 0x88: if (this.parcel) this.parcel.push(this.block(v)); return;
+    case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
+    case 0x8a: if (this.o.onAsk) this.o.onAsk(v); return;
+    case 0x90: if (this.name) this.put(v, this.name); return;
+    case 0x91:
+      if (!this.o.onHole || !this.name) return;
+      a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }
+      c = { has: (d[a] & 2) !== 0, x: d[a + 1], y: d[a + 2], w: d[a + 3], h: d[a + 4], parts: [] };
+      for (v = 0; v < d[a + 5] && v < 24; v++) c.parts.push([d[a + 6 + v * 4], d[a + 7 + v * 4], d[a + 8 + v * 4], d[a + 9 + v * 4]]);
+      this.o.onHole(c); return;
+  }
+};
+P.sound = function () { var s = this.snd[this.voice]; if (this.o.onSound) this.o.onSound(this.voice, s[0], s[1], s[2]); };
+P.send = function (t, a, b, c) { // input event; moves are merged
+  var l = this.input.length ? this.input[this.input.length - 1] : null;
+  if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else this.input.push([t, a | 0, b | 0, c | 0]);
+  this.cpu.pending |= 2;
+};
+P.block = function (v) { var a = (v - B) >> 2; return new Uint8Array(this.bytes(this.cpu.M32[a], this.cpu.M32[a + 1])); }; // a copy of what {ptr, len} at v names
+// A file from outside: name in UTF-8 ("folder/a.txt"; a folder ends with /), data or null if it could not be
+// read, the place where it was dropped or -1, -1.
+P.give = function (name, data, x, y) { this.hatch.push({ name: name, data: data }); this.send(9, x, y, 0); };
+P.setClip = function (bytes) { this.clip = bytes; this.send(7, 0, 0, 0); };
+P.resize = function (w, h) { this.width = w; this.height = h; this.send(8, w, h, 0); };
+// Runs for about `ms`; returns how long the machine can be left alone (0 = call again soon,
+// -1 = until input), or null when it stopped.
+P.run = function (ms) {
+  var start = this.o.now(), now = start, before, r;
+  while (this.on) {
+    if (this.timer >= 0 && now - this.t0 >= this.timer) { this.timer = -1; this.cpu.pending |= 1; }
+    before = now;
+    r = this.cpu.run(this.budget);
+    now = this.o.now();
+    if (r === 'halt') { this.on = false; if (this.o.onHalt) this.o.onHalt(this.cpu.halted); return null; }
+    if (r === 'idle') return this.timer < 0 ? -1 : Math.max(0, this.timer - (now - this.t0));
+    if (r === 'budget') { // aim for slices of 1-2 ms so timers stay punctual
+      if (now - before > 2.5 && this.budget > 2000) this.budget = this.budget >> 1;
+      else if (now - before < 0.8 && this.budget < 4000000) this.budget = this.budget * 2;
+    }
+    if (now - start >= ms) return 0;
+  }
+  return null;
+};
+module.exports = { Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };

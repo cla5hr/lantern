@@ -1,0 +1,451 @@
+'use strict';
+// The page around the machine: canvas, input, sound, persistence. Conservative JavaScript:
+// it has to run in Moth too.
+var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, Cpu = require('./cpu.js').Cpu;
+var CURSORS = ['default', 'text', 'pointer', 'move', 'nwse-resize', 'wait', 'ew-resize', 'ns-resize', 'none', 'nesw-resize'];
+var CODES = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, Delete: 127, ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Home: 260, End: 261, PageUp: 262, PageDown: 263, Insert: 264, Shift: 265, Control: 266, Alt: 267, Meta: 268, PrintScreen: 269, ContextMenu: 270 };
+for (var fk = 1; fk <= 12; fk++) CODES['F' + fk] = 270 + fk;
+var SHIFTED = { '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0', '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '<': ',', '>': '.', '?': '/', '~': '`' };
+
+// The key code of a character. 256 to 282 are keys that write nothing (arrows, F1 …), so the letters with these numbers
+// (ą ć č đ ē …) have the code 0: they are known by their character only.
+function codeOf(c) { var n = c.toLowerCase().codePointAt(0); return n > 255 && n < 283 ? 0 : n; }
+// With Ctrl or Cmd held the place of the key counts where a keyboard writes another alphabet: Ctrl+С (Cyrillic) is Ctrl+C.
+function latin(e) { var c = /^Key([A-Z])$/.exec(e.code || ''); return c && !e.altKey && e.key.length === 1 && e.key.charCodeAt(0) > 127 ? c[1].toLowerCase() : e.key; }
+function fromBase64(s) {
+  var t = window.atob(s), n = t.length, out = new Uint8Array(n), i;
+  for (i = 0; i < n; i++) out[i] = t.charCodeAt(i);
+  return out;
+}
+function toBytes(s) { return new TextEncoder().encode(s); }
+
+// Two tabs with this page would share one stored disk and spoil it, so only the first one may save.
+// ready(true) for the first, which keeps the claim as long as it lives. Browsers that refuse the lock (some do
+// for a page opened from a file) are asked by way of a channel between the tabs. Where there is neither (Moth),
+// there is nothing to ask.
+function claim(name, ready) {
+  var L = typeof navigator !== 'undefined' && navigator.locks, tries = 0, told = false;
+  function tell(first) { if (!told) { told = true; ready(first); } }
+  function ask() { // a page that is just being reloaded may hold on for a moment
+    L.request(name, { ifAvailable: true }, function (lock) {
+      if (!lock) { if (++tries < 4) setTimeout(ask, 200); else tell(false); return; }
+      tell(true);
+      return new Promise(function () { });
+    }).catch(call);
+  }
+  function call() {
+    var ch, me = Math.random(), sure = false, free = true;
+    if (told) return;
+    if (typeof BroadcastChannel === 'undefined') { tell(true); return; }
+    try { ch = new BroadcastChannel(name); } catch (e) { tell(true); return; }
+    ch.onmessage = function (e) { // two that start at the same moment: the smaller number wins
+      var d = e.data || {};
+      if (d.ask !== undefined && (sure || d.ask > me)) ch.postMessage({ here: d.ask });
+      else if (d.ask < me || d.here === me) free = false;
+    };
+    ch.postMessage({ ask: me });
+    setTimeout(function () { sure = free; if (!free) ch.close(); tell(free); }, 300);
+  }
+  if (L && L.request) { try { ask(); } catch (e) { call(); } } else call();
+}
+
+// Keeps the user disk in IndexedDB, one record per 64 KiB chunk. All chunks of a commit are
+// written in one transaction, so the stored disk is always one the kernel had flushed. A commit that fails
+// (no room) goes together with the next one: without it the stored disk would be a mixture.
+function openStore(name, sectors, ready) {
+  var store = new Store(sectors), rq;
+  store.persistent = false;
+  try { rq = window.indexedDB.open(name, 1); } catch (e) { ready(store); return; }
+  var done = false;
+  function finish() { if (!done) { done = true; ready(store); } }
+  rq.onupgradeneeded = function () { rq.result.createObjectStore('chunks'); };
+  rq.onerror = finish; rq.onblocked = finish;
+  rq.onsuccess = function () {
+    var db = rq.result, all = db.transaction('chunks').objectStore('chunks').openCursor(), pending = null, busy = false;
+    function save() {
+      var set = pending, tx, os, k; pending = null; busy = true;
+      function failed() {
+        var n; busy = false;
+        if (pending) { for (n in set) if (!(n in pending)) pending[n] = set[n]; } else pending = set;
+        setTimeout(function () { if (pending && !busy) save(); }, 3000);
+        if (store.persistent) { store.persistent = false; if (store.onTrouble) store.onTrouble(); }
+      }
+      try {
+        tx = db.transaction('chunks', 'readwrite'); os = tx.objectStore('chunks');
+        for (k in set) os.put(set[k], +k);
+      } catch (e) { if (tx) { try { tx.abort(); } catch (e2) { } } failed(); return; }
+      tx.oncomplete = function () { busy = false; if (!store.persistent) { store.persistent = true; if (store.onTrouble) store.onTrouble(); } if (pending) save(); };
+      tx.onabort = failed;
+    }
+    all.onerror = finish;
+    all.onsuccess = function () {
+      var c = all.result;
+      if (c) { store.chunks[c.key] = c.value; c.continue(); return; }
+      store.persistent = true;
+      store.onFlush = function (dirty, chunks) {
+        var k; if (!pending) pending = {};
+        for (k in dirty) pending[k] = chunks[k].slice();
+        if (!busy) save();
+      };
+      finish();
+    };
+  };
+}
+
+function Sound() { this.ctx = null; this.v = []; }
+Sound.prototype.unlock = function () {
+  if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+  var A = window.AudioContext || window.webkitAudioContext; if (!A) return;
+  try { this.ctx = new A(); } catch (e) { return; }
+  this.master = this.ctx.createGain(); this.master.gain.value = 0.25; this.master.connect(this.ctx.destination);
+};
+Sound.prototype.set = function (i, wave, vol, hz16) {
+  if (!this.ctx) return;
+  var c = this.ctx, v = this.v[i], t = c.currentTime, hz = Math.max(1, Math.min(hz16 / 16, 20000)), n, d, b;
+  if (!v || v.wave !== wave) {
+    if (v) { v.gain.gain.setTargetAtTime(0, t, 0.005); v.src.stop(t + 0.05); }
+    v = { wave: wave, gain: c.createGain() }; v.gain.gain.value = 0; v.gain.connect(this.master);
+    if (wave === 3) {
+      if (!this.noise) { n = this.noise = c.createBuffer(1, c.sampleRate, c.sampleRate); d = n.getChannelData(0); for (b = 0; b < d.length; b++) d[b] = Math.random() * 2 - 1; }
+      v.src = c.createBufferSource(); v.src.buffer = this.noise; v.src.loop = true;
+    } else { v.src = c.createOscillator(); v.src.type = ['square', 'triangle', 'sawtooth', '', 'sine'][wave] || 'square'; }
+    v.src.connect(v.gain); v.src.start(); this.v[i] = v;
+  }
+  if (wave === 3) v.src.playbackRate.value = Math.max(0.05, Math.min(hz / 2000, 4)); else v.src.frequency.setValueAtTime(hz, t);
+  v.gain.gain.setTargetAtTime(vol / 255 * (wave === 1 || wave === 4 ? 1 : 0.5), t, 0.004);
+};
+
+// cfg: {outside: {url, name} of a page to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
+function start(cfg) {
+  var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
+  var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer; unit: display pixels to one of ours
+  function now() { return performance.now(); }
+  // One of our pixels is always a whole number of the display's pixels, so letters stay sharp at any scaling or zoom.
+  // On a phone that number is as large as leaves room for the desktop, and the on-screen keyboard makes the screen lower.
+  function fit() {
+    var d = window.devicePixelRatio || 1, vw = window.innerWidth, vh = window.innerHeight, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
+    if (vw === lastWidth && touched && unit) k = unit; else while (k > 1 && Math.min(vw, vh) * d / k < 480) k--;
+    unit = k; lastWidth = vw; u = k / d;
+    if (touched && view && view.height > 0) vh = Math.min(vh, view.height);
+    w = Math.max(480, Math.floor(vw / u + 0.01)); h = Math.max(320, Math.floor(vh / u + 0.01));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } // setting it wipes the picture, even to the same size
+    canvas.style.width = w * u + 'px'; canvas.style.height = h * u + 'px'; canvas.style.imageRendering = u * d > 1 ? 'pixelated' : 'auto';
+    return [w, h];
+  }
+  function begin(store) {
+    var s = fit(), mem, seen = false;
+    onHole(null);
+    store.onTrouble = function () { cfg.status(store.persistent ? '' : 'Changes can no longer be saved in this browser.'); look(); };
+    var opts = {
+      Cpu: Cpu, Jit: cfg.Jit, ram: cfg.ram, kernel: cfg.kernel, system: cfg.system, user: store, width: s[0], height: s[1], now: now, net: cfg.net,
+      onFrameBuffer: function (addr, w, h) { image = new ImageData(new Uint8ClampedArray(machine ? machine.cpu.buffer : mem, addr - 65536, w * h * 4), w, h); },
+      onPresent: function (x, y, w, h) { if (!seen && image && !plain()) { seen = true; cfg.status(''); } if (image) ctx.putImageData(image, 0, 0, x, y, w, h); },
+      onCursor: function (n) { shape = n; canvas.style.cursor = CURSORS[n] || 'default'; },
+      onSound: function (v, w, a, f) { sound.set(v, w, a, f); },
+      onConsole: function (l) { if (cfg.log) cfg.log(l); },
+      onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
+      onPower: function (mode) { if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
+      onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
+      onWake: wake, outside: cfg.outside ? cfg.outside.name : null, onHole: onHole, onFile: files ? offer : null, onAsk: files ? choose : null, onScreen: screen
+    };
+    machine = null;
+    while (!machine) { // first without the translator, then with less and less memory
+      try { machine = new Machine(opts); }
+      catch (e) {
+        if (cfg.Jit) { cfg.Jit = null; opts.Jit = null; if (cfg.log) cfg.log('WebAssembly is not available: ' + e.message); }
+        else if (opts.ram > 33554432) { opts.ram /= 2; if (cfg.log) cfg.log('not enough memory (' + e.message + '), trying ' + (opts.ram >> 20) + ' MB'); }
+        else throw e;
+      }
+    }
+    if (cfg.log) cfg.log('engine: ' + (machine.cpu.jit ? 'translator' : 'interpreter') + ', ' + (machine.cpu.ram >> 20) + ' MB');
+    api.machine = machine; api.store = store; unsaved = false; look();
+    wake();
+  }
+  // A page of the browser outside in one of our windows (cfg.outside, from the helper in relay/). It lies on the canvas and
+  // is cut to the parts that no window of ours covers, so there the pointer goes to it by itself, and elsewhere to us.
+  // (The other way round, a hole cut into the canvas above it, looks the same, but browsers then keep the clicks from it.)
+  var hole = null;
+  function onHole(h) {
+    var r, k, f, p, i;
+    if (!h) {
+      if (hole) { document.body.removeChild(hole.frame); hole = null; home(); }
+      return;
+    }
+    if (!cfg.outside) return;
+    if (!hole) {
+      f = document.createElement('iframe');
+      f.title = cfg.outside.name; f.allow = 'autoplay; fullscreen; gamepad; cross-origin-isolated';
+      f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock allow-downloads'); // it can't lead the page around it away
+      f.style.cssText = 'position: fixed; border: 0; background: #000';
+      hole = { frame: f, has: false, ready: false, back: 0, kept: false }; // kept: the user took the keyboard back with Ctrl+Alt+L
+      f.src = cfg.outside.url;
+      f.addEventListener('load', function () { if (!hole) return; hole.ready = true; there(); });
+      document.body.appendChild(f);
+    }
+    r = canvas.getBoundingClientRect(); k = r.width / canvas.width; f = hole.frame.style;
+    f.left = r.left + h.x * k + 'px'; f.top = r.top + h.y * k + 'px'; f.width = h.w * k + 'px'; f.height = h.h * k + 'px';
+    i = f.visibility === 'hidden' && h.parts.length > 0; f.visibility = h.parts.length ? 'visible' : 'hidden';
+    if (i && h.has) there();
+    for (p = '', i = 0; i < h.parts.length; i++) p += 'M' + (h.parts[i][0] - h.x) * k + ' ' + (h.parts[i][1] - h.y) * k + 'h' + h.parts[i][2] * k + 'v' + h.parts[i][3] * k + 'h' + -h.parts[i][2] * k + 'z';
+    f.clipPath = h.parts.length > 1 || h.parts.length && (h.parts[0][2] !== h.w || h.parts[0][3] !== h.h) ? 'path("' + p + '")' : '';
+    if (h.has !== hole.has) { hole.has = h.has; hole.kept = false; if (h.has && h.parts.length) there(); else home(); }
+  }
+  // The keyboard goes over there a moment later, if it is still wanted: when a menu closes and a new window opens, that page
+  // is in front for some milliseconds only, and what it does with the keyboard reaches us late.
+  function there() {
+    setTimeout(function () {
+      if (!hole || !hole.has || hole.kept || hole.frame.style.visibility === 'hidden') return;
+      hole.frame.focus(); if (hole.ready) hole.frame.contentWindow.postMessage('lantern: yours', new URL(cfg.outside.url).origin);
+    }, 120);
+  }
+  function home() { if (hole) { hole.back = now(); if (document.activeElement === hole.frame) hole.frame.blur(); } if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); } // the keyboard comes back to us
+  if (cfg.outside) {
+    window.addEventListener('blur', function () { setTimeout(function () { if (!hole || document.activeElement !== hole.frame) return; if (now() - hole.back > 250) hole.kept = false; if (!hole.has) { if (now() - hole.back < 250) home(); else send(11, 0, 0, 0); } }, 0); }); // a click over there: only the browser saw it
+    window.addEventListener('message', function (e) { if (hole && e.source === hole.frame.contentWindow && e.data === 'lantern: back') { hole.kept = true; window.focus(); home(); } });
+    // while a button is held on our side, a window that is dragged across the page must not lose the pointer to it
+    canvas.addEventListener('mousedown', function () { if (hole) hole.frame.style.pointerEvents = 'none'; });
+    window.addEventListener('mouseup', function () { if (hole) hole.frame.style.pointerEvents = ''; });
+  }
+  var off = null;
+  function plain() { // the screen has only one colour yet: "Starting…" stays on it
+    var p = new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height), i;
+    for (i = 97; i < p.length; i += 97) if (p[i] !== p[0]) return false;
+    return true;
+  }
+  // Text for the clipboard around us. Where a page may not write to it (an address without https, older browsers, a refusal),
+  // the old way still works while a key or a click is fresh: a field with the text, and the command "copy".
+  function copyOut(t) {
+    function field() {
+      var f, was = document.activeElement;
+      if (!document.execCommand) return;
+      f = document.createElement('textarea'); f.value = t; f.readOnly = true;
+      f.style.position = 'fixed'; f.style.left = f.style.top = '0'; f.style.width = f.style.height = '1px'; f.style.opacity = '0';
+      document.body.appendChild(f);
+      try { f.focus({ preventScroll: true }); f.select(); document.execCommand('copy'); } catch (e) { }
+      document.body.removeChild(f);
+      if (was && was.focus) was.focus({ preventScroll: true });
+    }
+    try { navigator.clipboard.writeText(t).catch(field); } catch (e) { field(); }
+  }
+  // Slices of the machine run as separate tasks, so the page stays responsive.
+  function tick() {
+    queued = false;
+    if (!machine) return;
+    var r = machine.run(10);
+    if (r === null) return;
+    if (r === 0) wake(); else if (r > 0) later(r);
+  }
+  function later(ms) { if (wakeAt) clearTimeout(wakeAt); wakeAt = setTimeout(function () { wakeAt = null; wake(); }, ms); }
+  function wake() { if (queued) return; queued = true; if (channel) channel.port2.postMessage(0); else setTimeout(tick, 0); }
+  if (typeof MessageChannel !== 'undefined') { channel = new MessageChannel(); channel.port1.onmessage = tick; }
+  function send(t, a, b, c) { if (machine) { machine.send(t, a, b, c); wake(); } }
+
+  // ---- files from and for the computer around us ----
+  var files = typeof FileReader !== 'undefined' && typeof Blob !== 'undefined' && window.URL && window.URL.createObjectURL;
+  // list: [path, File, or null for a folder]. They are read one after the other and handed over; when the machine
+  // has not taken much of what came before, the next ones wait.
+  function bring(list, x, y) {
+    var m = machine; if (!m || !list.length) return;
+    list = list.slice(0, 5000); m.coming += list.length;
+    function next() {
+      var it, r, n = 0, i;
+      if (!list.length || machine !== m) return;
+      for (i = 0; i < m.hatch.length; i++) n += m.hatch[i].data ? m.hatch[i].data.length : 0;
+      if (n > 40000000) { setTimeout(next, 100); return; }
+      it = list.shift();
+      function done(data) { m.coming--; m.give(toBytes(it[0]), data, x, y); wake(); next(); }
+      if (!it[1]) { done(new Uint8Array(0)); return; }
+      if (it[1].size > 67108864) { done(null); return; }
+      r = new FileReader();
+      r.onload = function () { done(new Uint8Array(r.result)); };
+      r.onerror = function () { done(null); };
+      r.readAsArrayBuffer(it[1]);
+    }
+    next();
+  }
+  function unfold(data, ready) { // what was dropped, with everything in folders
+    var out = [], open = 1, items = data.items || [], i, e;
+    function close() { if (--open === 0) ready(out); }
+    function visit(e, path) {
+      open++;
+      if (e.isFile) { e.file(function (f) { out.push([path + f.name, f]); close(); }, close); return; }
+      out.push([path + e.name + '/', null]);
+      var r = e.createReader();
+      (function more() { r.readEntries(function (l) { var k; if (!l.length || out.length > 5000) { close(); return; } for (k = 0; k < l.length; k++) visit(l[k], path + e.name + '/'); more(); }, close); })();
+    }
+    for (i = 0; i < items.length; i++) {
+      if (items[i].kind !== 'file') continue;
+      e = items[i].webkitGetAsEntry ? items[i].webkitGetAsEntry() : null;
+      if (e) visit(e, ''); else { e = items[i].getAsFile(); if (e) out.push([e.name, e]); }
+    }
+    if (!items.length && data.files) for (i = 0; i < data.files.length; i++) out.push([data.files[i].name, data.files[i]]);
+    close();
+  }
+  function choose(kind) { // 1 files, 2 a folder, 3 one file
+    var f = document.createElement('input'), m = machine, open = 1; m.coming++; // while the question is open something may still come
+    f.type = 'file'; f.multiple = kind === 1; if (kind === 2) f.webkitdirectory = true; f.style.display = 'none';
+    function gone() { m.coming -= open; open = 0; if (f.parentNode) f.parentNode.removeChild(f); }
+    f.onchange = function () { var l = [], i; for (i = 0; i < f.files.length; i++) l.push([f.files[i].webkitRelativePath || f.files[i].name, f.files[i]]); bring(l, -1, -1); gone(); };
+    f.oncancel = gone;
+    window.addEventListener('focus', function back() { window.removeEventListener('focus', back); setTimeout(function () { if (!f.files || !f.files.length) gone(); }, 3000); }); // where nobody tells of a cancel
+    document.body.appendChild(f); f.click();
+  }
+  function offer(name, parts) {
+    var a = document.createElement('a'), u = window.URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
+    a.href = u; a.download = name; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function () { window.URL.revokeObjectURL(u); }, 60000);
+  }
+  window.addEventListener('dragover', function (e) { var p = pos(e); e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; if (!dragAt || dragAt[0] !== p[0] || dragAt[1] !== p[1]) { dragAt = p; send(3, p[0], p[1], 0); } });
+  window.addEventListener('drop', function (e) { var p = pos(e); e.preventDefault(); dragAt = null; if (files && e.dataTransfer) unfold(e.dataTransfer, function (l) { bring(l, p[0], p[1]); }); });
+  var dragAt = null;
+
+  // ---- the page itself ----
+  // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
+  var root = document.documentElement;
+  function look() { if (machine) machine.look = (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
+  function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved
+    var r = null;
+    if (what === 1 && root.requestFullscreen) r = root.requestFullscreen();
+    else if (what === 0 && document.fullscreenElement) r = document.exitFullscreen();
+    else if (what === 2 && cfg.keys) { cfg.keys.blur(); cfg.keys.focus({ preventScroll: true }); }
+    else if (what === 3 && cfg.keys) cfg.keys.blur();
+    else if (what === 4 || what === 5) unsaved = what === 4;
+    if (r && r.catch) r.catch(function () { });
+  }
+  document.addEventListener('fullscreenchange', function () {
+    var k = navigator.keyboard;
+    if (document.fullscreenElement && k && k.lock) k.lock().catch(function () { }); else if (k && k.unlock) k.unlock();
+    look();
+  });
+  window.addEventListener('beforeunload', function (e) { if ((unsaved || hole) && machine && machine.on) { e.preventDefault(); e.returnValue = ''; } });
+
+  function mods(e) { return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (e.repeat ? 16 : 0); }
+  function pos(e) { var r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(canvas.width - 1, Math.floor((e.clientX - r.left) * canvas.width / r.width))), Math.max(0, Math.min(canvas.height - 1, Math.floor((e.clientY - r.top) * canvas.height / r.height)))]; }
+  function held(e) { return (e.buttons & 1) | (e.buttons & 4 ? 2 : 0) | (e.buttons & 2 ? 4 : 0) | mods(e) << 8; }
+  window.addEventListener('mousemove', function (e) { var p = pos(e); send(3, p[0], p[1], held(e)); });
+  canvas.addEventListener('mousedown', function (e) { var p = pos(e); sound.unlock(); if (touched) { touched = false; look(); } if (off) { off(); return; } send(4, p[0], p[1], e.button | mods(e) << 8); e.preventDefault(); });
+  window.addEventListener('mouseup', function (e) { var p = pos(e); send(5, p[0], p[1], e.button | mods(e) << 8); });
+  canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  canvas.addEventListener('wheel', function (e) { var p = pos(e), d = e.deltaY || 0; if (e.deltaMode === 1) d *= 30; else if (e.deltaMode === 2) d *= 400; send(6, p[0], p[1], Math.round(d)); e.preventDefault(); }, { passive: false });
+  var down = {}; // keys held: let go of them when the page loses the keyboard, nobody tells us later
+  window.addEventListener('blur', function () { for (var c in down) send(2, +c, 0, 0); down = {}; });
+  // Another tab is in front: games pause and fall silent as if their window had lost the keyboard.
+  document.addEventListener('visibilitychange', function () { send(10, document.hidden ? 1 : 0, 0, 0); });
+  // A finger is a mouse: a tap clicks, holding it still is the right button, moving drags, two fingers scroll.
+  var finger = null, tapped = [0, 0, 0];
+  function middle(l) { var p = pos(l[0]), q = l.length > 1 ? pos(l[1]) : p; return [(p[0] + q[0]) >> 1, (p[1] + q[1]) >> 1]; }
+  function press(f, b) { f.button = b; send(4, f.x, f.y, b); }
+  function onTouch(e) {
+    var p, f = finger, n = e.touches.length;
+    e.preventDefault();
+    if (!touched) { touched = true; look(); }
+    if (e.type === 'touchstart') {
+      sound.unlock();
+      if (off) { off(); return; }
+      p = middle(e.touches);
+      if (n === 1) {
+        if (Date.now() - tapped[2] < 450 && Math.abs(p[0] - tapped[0]) + Math.abs(p[1] - tapped[1]) < 40) p = [tapped[0], tapped[1]]; // a second tap means the same place
+        f = finger = { x: p[0], y: p[1], button: -1, two: false, hold: null };
+        send(3, p[0], p[1], 0);
+        f.hold = setTimeout(function () { f.hold = null; if (finger === f && f.button < 0 && !f.two) press(f, 2); }, 550);
+      } else if (f && n === 2 && f.button < 0) { f.two = true; f.x = p[0]; f.y = p[1]; if (f.hold) clearTimeout(f.hold); }
+      return;
+    }
+    if (!f) return;
+    if (e.type === 'touchmove') {
+      p = middle(e.touches);
+      if (f.two) { if (n > 1 && p[1] !== f.y) { send(6, p[0], p[1], f.y - p[1]); f.y = p[1]; } return; }
+      if (f.button < 0) { if (Math.abs(p[0] - f.x) + Math.abs(p[1] - f.y) < 9) return; if (f.hold) clearTimeout(f.hold); press(f, 0); }
+      f.x = p[0]; f.y = p[1]; send(3, p[0], p[1], f.button ? 4 : 1);
+      return;
+    }
+    if (n) return; // other fingers are still there
+    finger = null;
+    if (f.hold) clearTimeout(f.hold);
+    if (f.two) return;
+    if (f.button < 0) { tapped = [f.x, f.y, Date.now()]; press(f, 0); }
+    send(5, f.x, f.y, f.button);
+    // The keyboard comes up where the pointer has the shape for text. Browsers only allow that right here, so the machine works first.
+    if (cfg.keys && e.type === 'touchend') { tick(); tick(); if (shape === 1) cfg.keys.focus({ preventScroll: true }); else cfg.keys.blur(); }
+  }
+  ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(function (n) { canvas.addEventListener(n, onTouch, { passive: false }); });
+  function key(e, t) {
+    var k = e.key, code = CODES[k], ch = 0, m = mods(e);
+    if (k === undefined || e.isComposing) return;
+    if (code === undefined) {
+      var n = Array.from(k); if (n.length !== 1) return;
+      ch = n[0].codePointAt(0); code = codeOf(SHIFTED[k] || k);
+      if ((m & 10) && ch > 127) code = codeOf(latin(e));
+      if ((m & 14) === 4 && ch < 128 && !/[a-z0-9 ]/i.test(k) && /^(Key|Digit)/.test(e.code || '')) m &= ~4; // @ [ { and others, written with Option on a Mac
+      if ((m & 10) || ((m & 4) && ch < 128)) ch = 0;
+      if ((m & 6) === 6 && ch === 0 && k.length === 1 && !/[a-z0-9]/i.test(k)) { ch = k.codePointAt(0); m &= ~6; } // AltGr
+    }
+    if (t === 1) { sound.unlock(); if (off) { off(); e.preventDefault(); return; } }
+    if (k === 'F12') return;                                  // the browser's own
+    if (k === 'F11' && root.requestFullscreen) { if (t === 1 && !e.repeat) screen(document.fullscreenElement ? 0 : 1); e.preventDefault(); return; }
+    if (code === 269) { if (t === 2) { send(1, code, 0, m); send(2, code, 0, m); } return; } // some systems tell only that it was let go
+    if (t === 1) down[code] = true; else delete down[code];
+    send(t, code, t === 1 ? ch : 0, m);
+    if (t === 1 && (m & 10) && /^[cCxX]$/.test(latin(e))) tick();    // copies while the browser still knows that a key was pressed
+    if ((m & 10) && /^[vV]$/.test(latin(e))) return;                 // let the browser fire "paste"
+    if ((m & 10) && /^[rR]$/.test(latin(e)) || k === 'F11') return;  // reloading stays possible; F5 is the machine's
+    e.preventDefault();
+  }
+  // Text that arrives without key events (input methods, on-screen keyboards) lands in a
+  // hidden text field that always has the focus.
+  if (cfg.keys) {
+    var focus = function () { if (!touched) cfg.keys.focus({ preventScroll: true }); };
+    // On-screen keyboards change words while they are written, and tell of a backspace only when there is something
+    // to delete. So the field keeps two spaces and what was typed last; each change goes on as backspaces and letters.
+    var had = '', stroke = function (n) { var k = n === 10 ? 13 : codeOf(String.fromCodePoint(n)); send(1, k, n === 10 || n === 8 ? 0 : n, 0); send(2, k, 0, 0); };
+    cfg.keys.addEventListener('focus', function () { if (touched) { cfg.keys.value = had = '  '; cfg.keys.setSelectionRange(2, 2); } });
+    cfg.keys.addEventListener('input', function (e) {
+      if (touched) {
+        var now = Array.from(cfg.keys.value), old = Array.from(had), i = 0, j;
+        while (i < now.length && i < old.length && now[i] === old[i]) i++;
+        for (j = i; j < old.length; j++) stroke(8);
+        for (j = i; j < now.length; j++) stroke(now[j].codePointAt(0));
+        had = cfg.keys.value;
+        if (!e.isComposing && (had.length < 2 || had.length > 60)) { cfg.keys.value = had = '  '; cfg.keys.setSelectionRange(2, 2); }
+        return;
+      }
+      if (e.isComposing) return;
+      Array.from(cfg.keys.value).forEach(function (c) { var n = c.codePointAt(0), k = n === 10 ? 13 : codeOf(c); send(1, k, n === 10 ? 0 : n, 0); send(2, k, 0, 0); });
+      cfg.keys.value = '';
+    });
+    cfg.keys.addEventListener('compositionend', function () { cfg.keys.dispatchEvent(new Event('input')); });
+    canvas.addEventListener('mousedown', function () { setTimeout(focus, 0); });
+    window.addEventListener('focus', function () { if (hole && hole.has && !hole.kept) there(); else focus(); }); focus();
+  }
+  var holdV = null;
+  window.addEventListener('keydown', function (e) {
+    var ins = e.key === 'Insert' && e.shiftKey && !e.ctrlKey;
+    if (((e.ctrlKey || e.metaKey) && /^[vV]$/.test(latin(e))) || ins) { holdV = [ins ? 264 : 118, mods(e)]; setTimeout(function () { if (holdV) { send(1, holdV[0], 0, holdV[1]); holdV = null; } }, 60); return; }
+    key(e, 1);
+  });
+  window.addEventListener('keyup', function (e) { key(e, 2); });
+  window.addEventListener('paste', function (e) { // the text first, then the key press that asks for it
+    var t = e.clipboardData ? e.clipboardData.getData('text') : '';
+    if (machine && t) { machine.setClip(toBytes(t.replace(/\r\n/g, '\n'))); }
+    if (holdV) { send(1, holdV[0], 0, holdV[1]); holdV = null; }
+    e.preventDefault();
+  });
+  var sizing = null;
+  function resized() { if (sizing) clearTimeout(sizing); sizing = setTimeout(function () { if (!machine) return; var s = fit(); if (s[0] === machine.width && s[1] === machine.height) return; machine.resize(s[0], s[1]); wake(); }, 80); }
+  window.addEventListener('resize', resized);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', resized);
+  function watchScale() { // moving to a display with another scaling may come without a "resize"
+    var q; try { q = window.matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)'); } catch (e) { return; }
+    if (q && q.addEventListener) q.addEventListener('change', function () { resized(); watchScale(); }, { once: true });
+  }
+  if (cfg.Jit && window.matchMedia) watchScale();
+  var api = { machine: null, store: null, wake: wake };
+  var first = true;
+  claim(cfg.disk, function (mine) {
+    first = mine;
+    openStore(cfg.disk, 131072, function (store) { if (!mine) { store.persistent = false; store.onFlush = null; } begin(store); });
+  });
+  return api;
+}
+module.exports = { start: start, fromBase64: fromBase64, claim: claim, openStore: openStore };
