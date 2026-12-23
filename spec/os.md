@@ -1,0 +1,231 @@
+# Lantern: machine, system calls and libraries
+
+Names: **Lantern** is the computer, **Wick** its CPU, **Tallow** the language, **Hearth** the
+operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine.
+
+## 1. Devices (kernel only, `port_in`/`port_out`)
+
+| Port | R/W | |
+|---|---|---|
+| 0x00 | W | debug console: write one byte |
+| 0x01 | W | machine: 0 = power off, 1 = restart, 2 = test exit with status in 0x02 |
+| 0x02 | RW | test exit status |
+| 0x03 | R | RAM size in bytes |
+| 0x04 | R | entropy: 32 random bits |
+| 0x05 | R | 1 if the host is much faster than an interpreter (translator active) |
+| 0x06, 0x07 | R | address after the kernel's code; address after its data and bss |
+| 0x10 | R | milliseconds since power-on (u32) |
+| 0x11 | R | microseconds since power-on (u32, wraps) |
+| 0x12 | W | raise timer interrupt in N ms (0 cancels). Reading acknowledges |
+| 0x13 | R | unix time, seconds |
+| 0x14 | R | time zone offset in minutes to add to UTC |
+| 0x20,0x21 | R | display width, height |
+| 0x22 | W | frame buffer address: 32-bit pixels, `0xAABBGGRR` (red in the low byte), row length = width |
+| 0x23 | W | dirty rectangle `x \| y<<16`, then |
+| 0x24 | W | `w \| h<<16`: shows that rectangle |
+| 0x25 | W | mouse pointer shape: 0 arrow, 1 text, 2 hand, 3 move, 4 resize ↘, 5 wait, 6 resize ↔, 7 resize ↕, 8 hidden, 9 resize ↗ |
+| 0x26 | R | what the screen is: 1 whole screen, 2 touched by fingers, 4 could be whole, 8 another tab runs the first Lantern (this one saves nothing), 16 the browser may forget what is saved |
+| 0x26 | W | asks for: 0 no whole screen, 1 whole screen, 2 keyboard on the screen, 3 none, 4 there is unsaved work, 5 there isn't |
+| 0x30 | R | next input event: type (0 = none). Then 0x31, 0x32, 0x33 = a, b, c of that event. Type 10: the page around the machine was hidden (a = 1) or is back (0); the window with the keyboard gets Ev.Blur or Ev.Focus. Type 11: the user clicked into the page of port 0x91; its window comes to the front |
+| 0x40 | W | disk number for the next command (0 system, 1 user) |
+| 0x41 | W | first sector (512 bytes each) |
+| 0x42 | W | memory address |
+| 0x43 | W | sector count |
+| 0x44 | W | command: 1 read, 2 write, 3 flush. Finishes at once |
+| 0x45 | R | status of the last command: 0 ok |
+| 0x46 | R | size in sectors of the selected disk |
+| 0x50.. | | network, see below |
+| 0x60 | W | sound: voice 0–3 for the next three |
+| 0x61 | W | wave: 0 square, 1 triangle, 2 saw, 3 noise, 4 sine |
+| 0x62 | W | volume 0–255 (0 stops) |
+| 0x63 | W | frequency in 1/16 Hz; takes effect immediately |
+| 0x90 | R, W | a page that the browser outside can show in a window of ours (started by the helper in `relay/`): length of its name, 0 = none; writing an address copies the name there |
+| 0x91 | W | address of six numbers and a list: bits (1 it is open, 2 its window has the keyboard), x, y, width, height on our screen, then how many rectangles follow (up to 24) that no window covers, each x, y, width, height. The browser lays the page over our screen, cut to these |
+
+**Input events**: type 1 key down, 2 key up: a = key code, b = character code point (0 if
+none), c = modifiers (1 shift, 2 ctrl, 4 alt, 8 meta, 16 auto-repeat). Type 3 mouse move,
+4 button down, 5 button up: a = x, b = y, c = button (0 left, 1 middle, 2 right) or buttons
+held for moves, plus modifiers << 8. Type 6 wheel: a = x, b = y, c = distance in pixels (positive scrolls down).
+Type 7: the host clipboard changed (read it through
+ports 0x70–0x72). Type 8: the display now has size a × b. Type 9: files from the computer around us
+wait at the ports 0x80–0x86; a, b = where they were dropped, -1, -1 = chosen in a dialog.
+
+Key codes: printable keys use the unshifted ASCII code (letters lower case). Others:
+8 backspace, 9 tab, 13 enter, 27 escape, 127 delete, 256 left, 257 right, 258 up, 259 down,
+260 home, 261 end, 262 page up, 263 page down, 264 insert, 265 shift, 266 ctrl, 267 alt,
+268 meta, 269 print screen, 270 menu, 271–282 F1–F12.
+
+**Clipboard.** 0x70 R: byte length of the text on the host's clipboard side. 0x71 W address: copy it
+there. 0x72 W address of `{ptr, len}`: offer that text to the host clipboard.
+
+**Network.** The card offers byte streams, not packets. 0x50 W selects a connection slot 0–15.
+0x51 W address of a request block `{host_ptr, host_len, port, flags}` (flags bit0 = TLS) and
+opens the slot. 0x52 R status: 0 closed, 1 connecting, 2 open, 3 finished (peer closed, data may
+remain), 4 failed. 0x53 W buffer address, 0x54 W length then *send*; 0x55 R bytes waiting;
+0x56 W max length then *receive* into the buffer, 0x57 R bytes actually received or sent. 0x58 W
+closes. 0x59 R: bitmask of slots with news; reading acknowledges the interrupt.
+
+**Files in and out.** What the user drops on the page or chooses waits in a queue; the next five are about its first
+file. 0x80 R: how many wait. 0x81 R: how many are still being read. 0x82 R: bytes of its name (a path with `/`
+if it came in a folder; an empty folder ends with `/`); 0x83 W address: copy the name there. 0x84 R: its size, -1 if it
+could not be read. 0x85 W address of `{ptr, position, len}`: copy a part of it. 0x86 W: done with it. The other way:
+0x87 W address of `{ptr, len}` begins a file with that name, 0x88 W address of `{ptr, len}` adds a part, 0x89 W 1 hands
+it over (the browser saves it as a download), 0 forgets it; 0x89 R: 1 if somebody takes files. 0x8A W asks the user to choose:
+1 files, 2 a folder, 3 one file.
+
+## 2. Program files (`.lx`)
+
+Header of eight u32: magic `WCK1` (0x314B4357), code bytes, data bytes, bss bytes, entry offset in
+code, relocation count, stack bytes, 0. Then code, data, relocations. The loader puts code in the
+code zone (16-byte aligned) and data+bss anywhere (16-byte aligned, bss zeroed). Each relocation
+names a 32-bit word: bits 0–29 offset, bit 30 set = the word is in data (else in code), bit 31 set =
+add the data base (else the code base).
+
+A program starts at `rt_start(args: []str)` on a fresh thread with `tp` pointing to its thread block
+(word 0 = stack limit, word 1 = upper end of the stack).
+
+## 3. System calls
+
+`sys(n, args…)` in Tallow; use the wrappers in `lib/sys.tlw`. Results ≥ 0 are success,
+negative values are errors: -1 not found, -2 bad argument, -3 exists, -4 no space, -5 is a
+directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 closed, -11 try again,
+-12 not permitted.
+
+| n | Name | |
+|---|---|---|
+| 1 | `exit(code)` | |
+| 2 | `write(handle, ptr, len)` | 1 = standard output, 2 = messages: inherited from the parent; the terminal if handle 1 is one; else the debug log |
+| 3 | `read(handle, ptr, len)` | 0 = standard input. 0 bytes = end. Blocks |
+| 4 | `mem_get(bytes)` | whole pages (4 KiB), zeroed → address, or 0 |
+| 5 | `mem_put(addr)` | give back a block from `mem_get` |
+| 6 | `time_ms()` | since power-on |
+| 7 | `time_us()` | |
+| 8 | `clock(out: *[2]i32)` | unix seconds, zone offset minutes |
+| 9 | `sleep(ms)` | |
+| 10 | `yield()` | |
+| 11 | `random()` | 32 bits (may be negative: no errors) |
+| 12 | `panic(ptr, len)` | report a fatal message and end the process |
+| 13 | `log(ptr, len)` | host debug console |
+| 14 | `drop_next(name, max, out: *DropInfo)` | the first file that waits for this process: length of its name, 0 = none → `DropInfo { size, left, coming }` |
+| 15 | `drop_read(position, buf, len)` | bytes of it |
+| 16 | `drop_done()` | the next one, please |
+| 17 | `host_ask(kind)` | lets the user choose 1 files, 2 a folder, 3 one file; then comes DROP_FILE. -12: nobody there to ask |
+| 18 | `host_give(what, ptr, len)` | 0 a file with this name begins, 1 a part of it, 2 hand it over, 3 forget it |
+| 19 | `host_screen(what)` | -1 only looks, else as port 0x26 → its bits |
+| 20 | `open(path, len, mode)` | 1 read, 2 write (create + truncate), 3 read/write (create), 4 append → handle |
+| 21 | `close(handle)` | |
+| 22 | `seek(handle, pos, whence)` | 0 start, 1 current, 2 end → position |
+| 23 | `stat(path, len, out: *Stat)` | `Stat { kind (1 file, 2 dir), size, mtime, readonly }`, all i32 |
+| 24 | `mkdir(path, len)` | |
+| 25 | `remove(path, len)` | file or empty directory |
+| 26 | `rename(p, plen, q, qlen)` | |
+| 27 | `list(path, len, buf, buflen)` | entries as `kind byte, name, 0` → bytes needed |
+| 28 | `sync()` | writes everything to the disk; closing a written file, `mkdir`, `remove`, `rename` do it too |
+| 29 | `disk_info(path, len, out: *DiskInfo)` | total and free KB, files, most files, of the disk the path is on |
+| 30 | `spawn(path, len, args, nargs, in, out)` | args: `*str`; in/out handles or -1 → pid |
+| 31 | `wait(pid)` | → exit code |
+| 32 | `kill(pid)` | exit code 130 |
+| 33 | `pipe(out: *[2]i32)` | read end, write end |
+| 34 | `ps(buf, max)` | `ProcInfo` records → count |
+| 35 | `getpid()` | |
+| 36 | `poll(handle)` | bytes readable now without blocking; -10 at end. For the writing end of a pipe: bytes it has room for |
+| 37 | `chdir(path, len)` | relative paths start here; children inherit it. Starts as `/home` |
+| 38 | `getcwd(buf, max)` | → length |
+| 39 | `job(pid, what)` | 0 interrupt: ends all descendants of pid and sets its "interrupted" flag; 1 detach: pid leaves its family; 2 was I interrupted? (clears the flag); 3 end pid and its descendants; 4 is pid alive? (0 or -1); 5 pid works in the background: 0 passes it and its descendants by, 3 does not, and it is stopped when it reads from the terminal; 6 it is in front again; 7 stop, 8 continue all descendants of pid (8 also pid) → how many; 9 as `wait`, but -11 when pid was stopped; 10 (pid, 10, out: *[256]i32) where the program that crashed last stood: pc and return address counted from its code, address of its code, number of words that follow, its stack |
+| 40 | `win_open(w, h, title, tlen, flags)` | → window id |
+| 41 | `win_close(id)` | |
+| 42 | `win_surface(id, out: *Surface)` | pixels, w, h, stride (in pixels) |
+| 43 | `win_present(id, x, y, w, h)` | show part of the surface |
+| 44 | `win_title(id, ptr, len)` | |
+| 45 | `event(out: *Event, timeout_ms)` | -1 = wait forever, 0 = poll → 1 if an event was written |
+| 46 | `win_cursor(id, shape)` | |
+| 47 | `win_resize(id, w, h)` | |
+| 48 | `screen(out: *[2]i32)` | usable desktop size |
+| 49 | `win_timer(id, ms)` | periodic EV_TIMER, 0 stops |
+| 50 | `clip_set(ptr, len)` / 51 `clip_get(buf, max)` | clipboard → length |
+| 52 | `win_list(buf, max)` | `WinInfo` records of all framed windows, oldest first → count |
+| 53 | `win_focus(id)` | raise, restore if minimised, and focus |
+| 54 | `win_minimize(id)` | |
+| 55 | `win_move(id, x, y)` | |
+| 56 | `sys_info(out: *SysInfo)` | memory, load, uptime (`lib/sys_types.tlw`) |
+| 57 | `pipe_mark(handle, value)` | a number kept with a pipe, value -1 only reads it. A terminal puts its size on its pipes (columns \| rows << 16), so 0 = this is no terminal |
+| 58 | `handle_copy(from, to)` | handle `to` becomes the same as `from`; from -1 closes it |
+| 59 | `code_mem(what, a, b)` | memory for instructions made at run time: 0 get a bytes → address or 0; 1 give back what is at a; 2 the b bytes of instructions at a changed |
+| 60 | `net_open(host, hlen, port, flags)` | → connection |
+| 61 | `net_send(c, ptr, len)` / 62 `net_recv(c, ptr, len)` | never block; -11 = nothing yet, recv 0 = end |
+| 63 | `net_status(c)` / 64 `net_close(c)` | status as the device's 0x52 |
+| 65 | `notify(ptr, len)` | a message in the corner: title, newline, more, newline, a path that a click opens |
+| 66 | `note_take(buf, max)` | for the dock: the next message → length, 0 = none |
+| 67 | `screen_copy(x, y, w, h, to: *u32)` | the pixels on the screen; black beside it |
+| 68 | `file_watch(slot, path, len)` | FILES comes when something in this directory changes; four slots |
+| 69 | `desk_set(n, win)` | workspaces 0–2: n -1 asks → the shown one \| their number << 8; n, 0 shows it; n, win takes a window there |
+| 70 | `sound(voice, wave, volume, freq16)` | |
+| 71 | `power(mode)` | 0 off, 1 restart, 2 erase the user's disk and restart |
+| 72 | `win_zone(id, zone)` | puts a window at 1 left, 2 right half, 5, 6, 9, 10 a quarter (one of those + 4 above, + 8 below), 15 everything, 0 where it was, 16 closes it |
+| 73 | `win_rect(id, out: *[4]i32)` | x, y, width, height with its frame |
+| 74 | `win_hole(id, x, y, w, h)` | shows a page of the browser outside in that part of the window (w = 0: closes it). One at a time; -1 = there is no such page |
+| 75 | `outside_name(buf, max)` | the name of that page → its length, 0 = there is none |
+
+**Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
+without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
+(code 141); otherwise the call returns -10. Files opened with mode 4 always write at the end. A child shares the position
+of the files it inherits. `/dev/null` can be opened: it reads as empty and swallows what is written. `/dev/keys` is the keyboard of the terminal
+around a program even when its input is something else (a pager in a pipe). A file that is open can't be removed or replaced (-12).
+
+Window flags: 1 resizable, 2 no frame, 4 centred, 8 stays on top, 16 covers the whole screen,
+32 desktop (always at the bottom, never focused by a click on it unless nothing else is), 64 dock
+(sits along the bottom edge, on top; its height is taken off the usable desktop), 128 files can be dropped on it, 256 does not take the
+focus when it opens.
+
+`WinInfo { id, pid, state, title: [52]u8 }` (64 bytes; state bit 0 = focused, bit 1 = minimised, bit 2 = on another workspace, bits 8–15 its workspace, 16–23 its zone; title ends with 0).
+`ProcInfo { pid, state (1 ready, 2 waiting, 3 stopped), mem_kb, cpu_ms, name: [48]u8 }` (64 bytes).
+
+`Event { kind, win, x, y, key, ch, mods, button }` (all i32). Kinds: 1 KEY_DOWN, 2 KEY_UP, 3
+MOUSE_MOVE, 4 MOUSE_DOWN, 5 MOUSE_UP, 6 WHEEL (`button` = distance), 7 CLOSE (the program should
+close the window), 8 RESIZE (x,y = new size; the surface was replaced), 9 FOCUS, 10 BLUR,
+11 TIMER, 12 NET (x = connection), 13 PAINT (redraw everything), 14 MOUSE_LEAVE, 15 DROP_FILE (files wait at `drop_next`; x, y = where they were dropped, -1 if chosen),
+16 WINDOWS (sent to docks: the window list changed), 17 PIPE (x = handle: data or end arrived on a
+pipe this process reads), 18 NOTE (to docks: a message waits), 19 FILES (x = slot of `file_watch`).
+Coordinates are relative to the window's surface. Mouse events keep coming to a window
+while a button pressed inside it is held.
+
+**Keys the system keeps.** Meta alone, or Alt+F1: the launcher. Alt+Tab, Ctrl+\` or Alt+\`: the next window. Alt+F4 closes. Meta or
+Ctrl+Alt with an arrow: zones; with 1–3: workspaces, with Shift the window comes along. Print or Ctrl+Alt+P: a picture of the screen, with
+Alt or Shift of the window. Everything else goes to the focused window, F5 as well. Browsers keep Ctrl+W, Ctrl+N, Ctrl+T and Ctrl+Tab for
+themselves, on Windows also Alt+F4 (it closes the browser): programs need another way for what these do, and texts for users should not name them alone.
+
+**Codes of the terminal** beyond the usual ones for colours and the cursor: `ESC]7;DIR;CODE BEL` the shell waits in DIR, the last command ended
+with CODE; `ESC]8;HZ;MS BEL` plays a note; `ESC]0;TEXT BEL` the title of the tab; `ESC]9;park;N BEL` puts the separate screen of job N aside, `back`
+shows it, `gone` forgets it, `busy` says that a line typed ahead runs now.
+
+**Limits.** 64 programs, 32 handles each, 16 connections, 8 messages waiting for the dock; 16 MB on the clipboard (-4), 64 MB of arguments for
+`spawn` (-4), 255 bytes for the name of a host (-2), 1000 bytes of a panic, 64 KB at a time for the log. **Exit codes** the system gives: 101 stopped by a fault or a panic, 130 by
+`kill` or Ctrl+C, 141 nobody reads the output any more.
+
+## 4. Address space and safety
+
+Hearth runs all programs in one address space. What keeps programs apart is the language: bounds
+checks, null traps, stack checks. A program that traps is ended and its memory, windows and files
+are released; the rest of the system keeps running. This is honest about its limit: a stray raw pointer
+can still damage another program.
+
+## 5. Files
+
+`/sys` is the read-only system disk made by the build (`/sys/apps/*.lx`, `/sys/bin/*.lx` command line
+tools, `/sys/web/**` built-in internet, `/sys/share/**`). `/home` is the user's disk and persists
+between visits. `/tmp` lives in memory. Files dropped on the page go to `/home/Downloads`, or to the folder shown in the
+window under the pointer. `/home/.settings` holds one `key=value` per line. The Daybook keeps `/home/Daybook/YYYY-MM-DD.txt`; the
+desktop says lines of today's page that begin with a time when it is that late.
+
+At every start the kernel walks through the user's disk. If it is damaged it is put in order; files whose directory is lost go to `/home/Recovered` as "file N"
+and "folder N", and a message in the corner says so. `file_write` (`lib/sys.tlw`) writes a new file beside the old one, `.saving-PID`, and renames it, so that a full disk
+or a power cut leaves the old version.
+
+## 6. Running programs without the OS
+
+`node tools/tlw.js run prog.tlw args…` implements these calls on the host: files map to the real
+directory given with `--root DIR` (default: the current directory; `/x` means DIR/x), windows are
+off-screen. Options: `--interp` slow exact engine, `--check` additionally verifies memory use (heap
+overruns, use after free, reads of undefined registers), `--shot FILE.png` saves the last window
+presented, `--events FILE.json` feeds input, `--time` prints statistics. A crash prints a stack
+trace with source lines.
