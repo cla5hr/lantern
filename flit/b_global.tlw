@@ -1,0 +1,264 @@
+// Functions of the global object: isNaN, the URI functions, structuredClone, queueMicrotask, eval …
+import "flit/b_help.tlw";
+import "flit/b_map.tlw";
+import "flit/b_typed.tlw";
+import "flit/b_regexp.tlw";
+import "flit/b_date.tlw";
+import "flit/b_promise.tlw";
+import "flit/b_function.tlw";
+import "flit/engine.tlw";
+
+fn _is_nan(vm: *Vm, this: Val, args: []Val) -> Val { var d = 0.0; return to_num(vm, arg(args, 0), &d) ? js_bool(d != d) : exc(); }
+fn _is_finite(vm: *Vm, this: Val, args: []Val) -> Val { var d = 0.0; return to_num(vm, arg(args, 0), &d) ? js_bool(is_finite(d)) : exc(); }
+
+// ---- URI ----
+const _MARKS = "-_.!~*'()";
+const _RESERVED = ";/?:@&=+$,#";
+fn _hex2(u: *Units, b: i32) { u.put('%'); u.put("0123456789ABCDEF"[(b >> 4) & 15]); u.put("0123456789ABCDEF"[b & 15]); }
+fn _encode(vm: *Vm, v: Val, keep: str) -> Val {
+    let s = to_str(vm, v);
+    if s == null { return exc(); }
+    str_flat(s);
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        let c = str_cp(s, i);
+        if c < 128 && (is_alnum(c) || str_find_char(_MARKS, c, 0) >= 0 || str_find_char(keep, c, 0) >= 0) { u.put(c); i++; continue; }
+        if c >= 0xD800 && c < 0xE000 { u.free(); return throw_error(vm, vm.proto_slots[Ps.UriError], "URI malformed"); }
+        var b: [4]u8;
+        for k in 0..utf8_put(&b[0], c) { _hex2(&u, b[k]); }
+        i += c > 0xFFFF ? 2 : 1;
+    }
+    return js_str(u.str());
+}
+fn _byte(s: *Str, i: i32) -> i32 {               // %XX at i, or -1
+    if i + 2 >= s.len || str_at(s, i) != '%' || str_at(s, i + 1) > 127 || str_at(s, i + 2) > 127 { return -1; }
+    let a = hex_digit(str_at(s, i + 1)); let b = hex_digit(str_at(s, i + 2));
+    return a < 0 || b < 0 ? -1 : a * 16 + b;
+}
+fn _decode(vm: *Vm, v: Val, keep: str) -> Val {
+    let s = to_str(vm, v);
+    if s == null { return exc(); }
+    str_flat(s);
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        if str_at(s, i) != '%' { let from = i; while i < s.len && str_at(s, i) != '%' { i++; } u.add(s, from, i); continue; }
+        let b = _byte(s, i);
+        var n = b < 0 ? 0 : b < 128 ? 1 : b >= 0xC2 && b < 0xE0 ? 2 : b >= 0xE0 && b < 0xF0 ? 3 : b >= 0xF0 && b < 0xF5 ? 4 : 0;
+        var c = n == 1 ? b : b & (0x7F >> n);
+        for k in 1..n { let x = _byte(s, i + k * 3); if x < 0 || (x & 0xC0) != 0x80 { n = 0; break; } c = c << 6 | (x & 63); }
+        if n == 0 || (n == 3 && (c < 0x800 || (c >= 0xD800 && c < 0xE000))) || (n == 4 && (c < 0x10000 || c > 0x10FFFF)) { u.free(); return throw_error(vm, vm.proto_slots[Ps.UriError], "URI malformed"); }
+        if n == 1 && str_find_char(keep, c, 0) >= 0 { u.add(s, i, i + 3); } else { u.put(c); }
+        i += n * 3;
+    }
+    return js_str(u.str());
+}
+fn _encode_uri(vm: *Vm, this: Val, args: []Val) -> Val { return _encode(vm, arg(args, 0), _RESERVED); }
+fn _encode_part(vm: *Vm, this: Val, args: []Val) -> Val { return _encode(vm, arg(args, 0), ""); }
+fn _decode_uri(vm: *Vm, this: Val, args: []Val) -> Val { return _decode(vm, arg(args, 0), _RESERVED); }
+fn _decode_part(vm: *Vm, this: Val, args: []Val) -> Val { return _decode(vm, arg(args, 0), ""); }
+fn _escape(vm: *Vm, this: Val, args: []Val) -> Val {
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    var u: Units;
+    for i in 0..s.len {
+        let c = str_at(s, i);
+        if c < 128 && (is_alnum(c) || str_find_char("@*_+-./", c, 0) >= 0) { u.put(c); }
+        else if c < 256 { _hex2(&u, c); } else { u.put('%'); u.put('u'); for var k = 12; k >= 0; k -= 4 { u.put("0123456789ABCDEF"[(c >> k) & 15]); } }
+    }
+    return js_str(u.str());
+}
+fn _unescape(vm: *Vm, this: Val, args: []Val) -> Val {
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        let c = str_at(s, i);
+        if c == '%' {
+            if i + 5 < s.len && str_at(s, i + 1) == 'u' {
+                var v = 0; var k = 2;
+                while k < 6 { let h = str_at(s, i + k) < 128 ? hex_digit(str_at(s, i + k)) : -1; if h < 0 { break; } v = v * 16 + h; k++; }
+                if k == 6 { u.put(v); i += 6; continue; }
+            }
+            let b = _byte(s, i);
+            if b >= 0 { u.put(b); i += 3; continue; }
+        }
+        u.put(c);
+        i++;
+    }
+    return js_str(u.str());
+}
+
+// ---- structuredClone ----
+struct _Clone { vm: *Vm, seen: *Obj }            // seen: a Map from originals to copies
+fn _cannot(vm: *Vm, v: Val) -> Val {
+    var sb: StrBuf;
+    if callable(v) { str_out(func_text(vm, as_obj(v)), &sb); } else { describe(vm, v, &sb); }
+    sb.add(" could not be cloned.");
+    let c = get(vm, js_obj(vm.global), atom("DOMException"));    // the browser has one
+    var e = undef();
+    if constructor(c) { e = construct(vm, c, [text_val(sb.str()), text_val("DataCloneError")], c); }
+    else if !is_exc(c) { let o = error_new(vm, vm.error_proto, str_utf8(sb.str())); def(o, k_name, text_val("DataCloneError"), Pa.Hidden); e = js_obj(o); }
+    sb.free();
+    return is_exc(c) || is_exc(e) ? exc() : throw_val(vm, e);
+}
+fn _copy(k: *_Clone, v: Val) -> Val {
+    let vm = k.vm;
+    if v.len == Vt.Sym { return _cannot(vm, v); }
+    if !is_obj(v) { return v; }
+    let had = table_find(table_of(k.seen), v);
+    if had != null { return had.val; }
+    if native_deep() { return throw_range(vm, "Maximum call stack size exceeded"); }
+    let o = as_obj(v);
+    var r: *Obj = null;
+    match o.c.cls {
+        Cls.Boolean => r = wrap_new(vm, Cls.Boolean, vm.boolean_proto, prim_of(o)),
+        Cls.Number => r = wrap_new(vm, Cls.Number, vm.number_proto, prim_of(o)),
+        Cls.String => r = wrap_new(vm, Cls.String, vm.string_proto, prim_of(o)),
+        Cls.BigInt => r = wrap_new(vm, Cls.BigInt, vm.bigint_proto, prim_of(o)),
+        Cls.Date => r = date_new(vm, date_value(o)),
+        Cls.RegExp => { let x = regexp_copy(vm, o); if is_exc(x) { return x; } r = as_obj(x); }
+        Cls.ArrayBuffer => {
+            if o.aux != 0 { return _cannot(vm, v); }
+            let b = buffer_of(o);
+            let p = rt_alloc(((b.flex ? b.max : b.len) + 15) & ~7);
+            memcopy(p, b.p, b.len);
+            r = buffer_new(vm, p, b.len);
+            buffer_of(r).flex = b.flex; buffer_of(r).max = b.max;
+        }
+        Cls.TypedArray, Cls.DataView => {
+            if typed_gone(o) { return _cannot(vm, v); }
+            let b = _copy(k, js_obj(o.data as *Obj));
+            if is_exc(b) { return b; }
+            r = typed_like(vm, o, as_obj(b));
+        }
+        Cls.Array => r = arr_new(vm, 0),
+        Cls.Map => r = collection_new(vm, Cls.Map, vm.map_proto),
+        Cls.Set => r = collection_new(vm, Cls.Set, vm.set_proto),
+        Cls.Error => r = _copy_error(vm, o),
+        Cls.Object, Cls.Arguments => { if callable(v) { return _cannot(vm, v); } r = obj_new(vm); }
+        else => return _cannot(vm, v),
+    }
+    if r == null { return exc(); }
+    table_put(table_of(k.seen), v, js_obj(r));
+    match o.c.cls {
+        Cls.Map, Cls.Set => {                    // from a snapshot of the entries: getters may change the original
+            let l = arr_new(vm, 0);
+            var w: Walk;
+            w.epoch = table_of(o).epoch;
+            loop { let e = walk_next(table_of(o), &w); if e == null { break; } arr_push(l, e.key); arr_push(l, e.val); }
+            for var i = 0; i < l.elen; i += 2 {
+                let a = _copy(k, l.elems[i]);
+                if is_exc(a) { return a; }
+                let b = _copy(k, l.elems[i + 1]);
+                if is_exc(b) { return b; }
+                table_put(table_of(r), a, b);
+            }
+        }
+        Cls.Array, Cls.Object, Cls.Arguments => {
+            if o.c.cls == Cls.Array && !set(vm, js_obj(r), k_length, js_num(o.len)) { return exc(); }
+            let ks = own_keys(vm, o, KeysOf.Strings | KeysOf.EnumOnly);
+            if ks == null { return exc(); }
+            for i in 0..ks.elen {
+                var idx: u32 = 0; var d: PropDesc;
+                let key = key_of(vm, ks.elems[i], &idx);
+                let h = get_own(vm, o, key, idx, &d);
+                if h < 0 { return exc(); }
+                if h == 0 { continue; }
+                let x = get_val(vm, v, ks.elems[i]);
+                if is_exc(x) { return x; }
+                let y = _copy(k, x);
+                if is_exc(y) || !create_prop(vm, r, key, idx, y) { return exc(); }
+            }
+        }
+        Cls.Error => {
+            if own_find(o, k_cause) >= 0 { let x = get(vm, v, k_cause); if is_exc(x) { return x; } let y = _copy(k, x); if is_exc(y) { return y; } def(r, k_cause, y, Pa.Hidden); }
+        }
+        else => {}
+    }
+    return js_obj(r);
+}
+fn _copy_error(vm: *Vm, o: *Obj) -> *Obj {
+    let n = get(vm, js_obj(o), k_name);
+    let name = is_exc(n) ? null : is_undef(n) ? str_utf8("Error") : to_str(vm, n);
+    if name == null { return null; }
+    var p = vm.error_proto;
+    for k in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"] {
+        if !str_is(name, k) { continue; }
+        p = k == "TypeError" ? vm.type_error : k == "RangeError" ? vm.range_error : k == "SyntaxError" ? vm.syntax_error : k == "ReferenceError" ? vm.reference_error : k == "EvalError" ? vm.proto_slots[Ps.EvalError] : vm.proto_slots[Ps.UriError];
+    }
+    let r = obj_with(vm, Cls.Error, p);
+    for k in [k_stack, k_message] {
+        let i = own_find(o, k);
+        if i < 0 || (own_attr(o, i) & Pa.Accessor) != 0 { continue; }
+        let s = to_str(vm, o.slots[i]);
+        if s == null { return null; }
+        def(r, k, js_str(s), Pa.Hidden);
+    }
+    return r;
+}
+fn clone_value(vm: *Vm, v: Val, transfer: *Obj) -> Val {         // StructuredSerialize and back; transfer: array of buffers or null. For postMessage and the like too
+    var k = _Clone { vm: vm, seen: collection_new(vm, Cls.Map, vm.map_proto) };
+    let n = transfer == null ? 0 : transfer.elen;
+    for i in 0..n {
+        let t = transfer.elems[i];
+        if !is_obj(t) || as_obj(t).c.cls != Cls.ArrayBuffer || as_obj(t).aux != 0 || table_find(table_of(k.seen), t) != null { return _cannot(vm, t); }
+        let to = buffer_new(vm, null, 0);
+        buffer_of(to).flex = buffer_of(as_obj(t)).flex; buffer_of(to).max = buffer_of(as_obj(t)).max;
+        table_put(table_of(k.seen), t, js_obj(to));
+    }
+    let r = _copy(&k, v);
+    if is_exc(r) { return r; }
+    for i in 0..n {                              // now move the memory, and with it the views made above
+        let from = as_obj(transfer.elems[i]); let to = as_obj(table_find(table_of(k.seen), transfer.elems[i]).val);
+        let b = buffer_of(from);
+        buffer_of(to).p = b.p; buffer_of(to).len = b.len;
+        var w: Walk;
+        w.epoch = table_of(k.seen).epoch;
+        loop {
+            let e = walk_next(table_of(k.seen), &w);
+            if e == null { break; }
+            if !is_obj(e.key) || (as_obj(e.key).c.cls != Cls.TypedArray && as_obj(e.key).c.cls != Cls.DataView) || as_obj(e.key).data != from as *void { continue; }
+            if !typed_placed(as_obj(e.val)) { as_obj(e.val).raw = as_obj(e.key).raw; as_obj(e.val).len = as_obj(e.key).len; }
+        }
+        buffer_detach(from);
+    }
+    return r;
+}
+fn _structured_clone(vm: *Vm, this: Val, args: []Val) -> Val {
+    if args.len == 0 { return throw_type(vm, "The \"value\" argument must be specified"); }
+    var l: *Obj = null;
+    let o = arg(args, 1);
+    if is_obj(o) { let t = get(vm, o, atom("transfer")); if is_exc(t) { return t; } if !is_undef(t) { l = list_from(vm, t); if l == null { return exc(); } } }
+    return clone_value(vm, args[0], l);
+}
+fn _queue(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 0);
+    if !callable(f) { return throw_type(vm, "The \"callback\" argument must be of type function"); }
+    enqueue(vm, _run_queued, f, undef(), undef(), undef());
+    return undef();
+}
+fn _run_queued(vm: *Vm, a: *Val) {               // an exception becomes an unhandled rejection: the embedder reports it
+    if is_exc(call(vm, a[0], undef(), null)) { rejected(vm); }
+}
+
+fn global_init(vm: *Vm) {
+    let g = vm.global;
+    def(g, atom("globalThis"), js_obj(g), Pa.Hidden);
+    constant(g, "Infinity", js_num(infinity())); constant(g, "NaN", js_num(nan())); constant(g, "undefined", undef());
+    method(vm, g, "isFinite", 1, _is_finite);
+    method(vm, g, "isNaN", 1, _is_nan);
+    method(vm, g, "decodeURI", 1, _decode_uri);
+    method(vm, g, "decodeURIComponent", 1, _decode_part);
+    method(vm, g, "encodeURI", 1, _encode_uri);
+    method(vm, g, "encodeURIComponent", 1, _encode_part);
+    method(vm, g, "escape", 1, _escape);
+    method(vm, g, "unescape", 1, _unescape);
+    method(vm, g, "eval", 1, js_eval);
+    method(vm, g, "structuredClone", 1, _structured_clone);
+    method(vm, g, "queueMicrotask", 1, _queue);
+}

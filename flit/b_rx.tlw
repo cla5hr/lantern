@@ -1,0 +1,1188 @@
+// Regular expressions, the engine: pattern -> tree -> code for a small backtracking machine.
+// The matcher keeps its own stack (choices and undo records), so long inputs can't overflow the
+// native one, and counts steps, so hopeless patterns end with an error instead of hanging.
+import "flit/str.tlw";
+import "flit/b_unicode.tlw";
+
+enum Rf { I = 1, M = 2, S = 4, U = 8, V = 16, Y = 32, G = 64, D = 128 }        // flags; V also sets U
+enum _N { Empty, Char, Any, Set, Strs, Cat, Alt, Group, Quant, Look, Bol, Eol, Word, Ref }
+struct _Node {
+    kind: i32, fl: i32,                          // fl: flags in force here (modifiers can change i, m, s)
+    a: i32, b: i32,                              // Char: a = character. Set, Strs: a = index. Group: a = number. Quant: a..b times. Look: a bit 0 not, bit 1 behind. Word: a = 1 for \B. Ref: a = group or first of b in refs
+    lazy: bool, long: bool, least: i32,          // long: a loop whose code is too long to stand there twice. least: shortest match, for loops that must not spin on nothing
+    kid: *_Node, last: *_Node, next: *_Node,     // children are a list
+    cap0: i32, cap1: i32                         // groups cap0..cap1 lie inside
+}
+struct RxSet { bits: [8]u32, r: []i32, not: bool, fold: i32 }                    // bits: final answer for characters < 256. fold: 1 upper, 2 case folding
+struct _Text { p: *i32 }                         // a string of a class: length, characters…
+struct RxList { all: []i32, at: []_Text, fold: i32 }                             // sorted; characters in reverse if used backwards
+struct _Scope { up: *_Scope, id: i32, alt: i32 }                                 // which alternative of which disjunction we are in
+struct RxName { name: *Str, group: i32, at: *_Scope }
+struct Rx {
+    patient: bool,
+    code: Vec<i32>, sets: Vec<RxSet>, lists: Vec<RxList>, names: Vec<RxName>,    // the owner must keep the names' strings alive
+    groups: i32, regs: i32, flags: i32,
+    filter: bool, first: [8]u32, wide_first: bool,                               // characters a match can start with
+    anchored: bool                               // starts with ^ in every way: only a match at 0 is possible
+}
+struct _P {
+    p: []i32, i: i32, fl: i32, rx: *Rx, ar: Arena, err: str, total: i32, named: bool, depth: i32, group: i32,
+    scope: *_Scope, ids: i32, refs: Vec<i32>, pending: Vec<_PendingRef>, set: Vec<i32>, strs: Vec<i32>,
+    back: bool, may: bool                        // inside lookbehind; the last class operand may contain strings, as the grammar sees it
+}
+struct _PendingRef { node: *_Node, name: *Str }
+fn _big_count() -> i32 { return 0x7FFFFFFF; }
+
+fn _bad(p: *_P, msg: str) -> *_Node { if p.err.len == 0 { p.err = msg; } return null; }
+fn _peek(p: *_P) -> i32 { return p.i < p.p.len ? p.p[p.i] : -1; }
+fn _peek2(p: *_P) -> i32 { return p.i + 1 < p.p.len ? p.p[p.i + 1] : -1; }
+fn _eat(p: *_P, c: i32) -> bool { if _peek(p) != c { return false; } p.i++; return true; }
+fn _node(p: *_P, kind: i32) -> *_Node { let n = arena_new(&p.ar, null as *_Node); n.kind = kind; n.fl = p.fl; n.cap0 = p.group; n.cap1 = p.group; return n; }
+fn _append(list: *_Node, n: *_Node) { if list.last == null { list.kid = n; } else { list.last.next = n; } list.last = n; }
+fn _sum(a: i32, b: i32) -> i32 { return a > 0x3FFFFFFF - b ? 0x3FFFFFFF : a + b; }
+
+fn _disjunction(p: *_P) -> *_Node {
+    p.depth++;
+    if p.depth > 500 || native_deep() { return _bad(p, "Regular expression too large"); }
+    p.ids++;
+    let sc = arena_new(&p.ar, null as *_Scope);
+    sc.up = p.scope; sc.id = p.ids;
+    p.scope = sc;
+    var first = _alternative(p);
+    if p.err.len > 0 { return null; }
+    if _peek(p) == '|' {
+        let alt = _node(p, _N.Alt);
+        alt.cap0 = first.cap0; alt.least = first.least;
+        _append(alt, first);
+        while _eat(p, '|') {
+            let s2 = arena_new(&p.ar, null as *_Scope);
+            s2.up = sc.up; s2.id = sc.id; s2.alt = p.scope.alt + 1;
+            p.scope = s2;
+            let n = _alternative(p);
+            if n == null { return null; }
+            _append(alt, n);
+            alt.least = min(alt.least, n.least);
+        }
+        alt.cap1 = p.group;
+        first = alt;
+    }
+    p.scope = sc.up;
+    p.depth--;
+    return first;
+}
+fn _alternative(p: *_P) -> *_Node {
+    let cat = _node(p, _N.Cat);
+    loop {
+        let c = _peek(p);
+        if c < 0 || c == '|' || c == ')' { break; }
+        let t = _term(p);
+        if t == null { return null; }
+        _append(cat, t);
+        cat.least = _sum(cat.least, t.least);
+    }
+    cat.cap1 = p.group;
+    return cat;
+}
+fn _term(p: *_P) -> *_Node {
+    let uni = (p.fl & Rf.U) != 0;
+    let c = _peek(p);
+    var n: *_Node = null;
+    var fixed = false;                           // an assertion: can't be repeated
+    let cap0 = p.group;
+    p.i++;
+    match c {
+        '^' => { n = _node(p, _N.Bol); fixed = true; }
+        '$' => { n = _node(p, _N.Eol); fixed = true; }
+        '.' => { n = _node(p, _N.Any); n.least = 1; }
+        '(' => {
+            n = _group(p, &fixed);
+            if n == null { return null; }
+        }
+        '[' => { n = _class(p); if n == null { return null; } }
+        '\\' => { n = _escape(p, &fixed); if n == null { return null; } }
+        '*', '+', '?' => return _bad(p, "Nothing to repeat"),
+        '{' => {
+            p.i--;
+            var a = 0; var b = 0;
+            if _braces(p, &a, &b) { return _bad(p, "Nothing to repeat"); }
+            if uni { return _bad(p, "Lone quantifier brackets"); }
+            p.i++;
+            n = _char(p, c);
+        }
+        '}', ']' => { if uni { return _bad(p, "Lone quantifier brackets"); } n = _char(p, c); }
+        else => n = _char(p, c),
+    }
+    // quantifier
+    var a = 1; var b = 1;
+    match _peek(p) {
+        '*' => { a = 0; b = _big_count(); p.i++; }
+        '+' => { b = _big_count(); p.i++; }
+        '?' => { a = 0; p.i++; }
+        '{' => { if !_braces(p, &a, &b) { if uni { return _bad(p, fixed && n.kind != _N.Look ? "Lone quantifier brackets" : "Incomplete quantifier"); } return n; } if a > b { return _bad(p, "numbers out of order in {} quantifier"); } }
+        else => return n,
+    }
+    if fixed { return _bad(p, n.kind == _N.Look ? "Invalid quantifier" : "Nothing to repeat"); }
+    let q = _node(p, _N.Quant);
+    q.cap0 = cap0; q.a = a; q.b = b; q.kid = n;
+    q.lazy = _eat(p, '?');
+    q.least = n.least == 0 || a == 0 ? 0 : n.least > 0x3FFFFFFF / a ? 0x3FFFFFFF : n.least * a;
+    return q;
+}
+fn _char(p: *_P, c: i32) -> *_Node {
+    let n = _node(p, _N.Char);
+    n.least = 1;
+    n.a = (p.fl & Rf.I) != 0 ? _canon(c, (p.fl & Rf.U) != 0 ? 2 : 1) : c;
+    return n;
+}
+fn _canon(c: i32, fold: i32) -> i32 {            // fold 0 nothing, 1 upper case, 2 case folding
+    if fold == 0 { return c; }
+    if fold == 2 { return uni_fold(c); }
+    if c < 128 { return to_upper(c); }
+    let u = uni_upper(c);
+    return u < 128 ? c : u;
+}
+fn _braces(p: *_P, a: *i32, b: *i32) -> bool {   // {n} {n,} {n,m}; leaves p.i alone if it is something else
+    let start = p.i;
+    p.i++;
+    let ok = _count(p, a);
+    *b = *a;
+    if ok && _eat(p, ',') { if _peek(p) == '}' { *b = _big_count(); } else if !_count(p, b) { p.i = start; return false; } }
+    if ok && _eat(p, '}') { return true; }
+    p.i = start;
+    return false;
+}
+fn _count(p: *_P, out: *i32) -> bool {
+    var v = 0.0;
+    let s = p.i;
+    while is_digit(_peek(p)) { v = min(v * 10.0 + (p.p[p.i] - '0'), 2147483647.0); p.i++; }
+    *out = v as i32;
+    return p.i > s;
+}
+fn _group(p: *_P, fixed: *bool) -> *_Node {      // after "("
+    let outer = p.fl;
+    if !_eat(p, '?') { return _capture(p, null); }
+    let c = _peek(p);
+    p.i++;
+    if c == ':' { return _inside(p, outer); }
+    if c == '=' || c == '!' { let n = _look(p, c == '!' ? 1 : 0); *fixed = (p.fl & Rf.U) != 0; return n; }
+    if c == '<' {
+        if _peek(p) == '=' || _peek(p) == '!' { let n = _look(p, _peek(p) == '!' ? 3 : 2); *fixed = true; return n; }
+        let name = _group_name(p);
+        if name == null { return null; }
+        return _capture(p, name);
+    }
+    p.i--;                                       // modifiers: (?ims-ims:…)
+    var on = 0; var off = 0; var minus = false;
+    loop {
+        let m = _peek(p);
+        p.i++;
+        if m == ':' { break; }
+        if m == '-' && !minus { minus = true; continue; }
+        let f = m == 'i' ? Rf.I : m == 'm' ? Rf.M : m == 's' ? Rf.S : 0;
+        if f == 0 { return _bad(p, "Invalid group"); }
+        if ((on | off) & f) != 0 { return _bad(p, "Repeated flag in flag group"); }
+        if minus { off |= f; } else { on |= f; }
+    }
+    if (on | off) == 0 { return _bad(p, "Invalid flag group"); }
+    p.fl = (p.fl | on) & ~off;
+    return _inside(p, outer);
+}
+fn _inside(p: *_P, outer: i32) -> *_Node {
+    let n = _disjunction(p);
+    if n == null { return null; }
+    if !_eat(p, ')') { return _bad(p, "Unterminated group"); }
+    p.fl = outer;
+    return n;
+}
+fn _look(p: *_P, kind: i32) -> *_Node {
+    if (kind & 2) != 0 { p.i++; }
+    let n = _node(p, _N.Look);
+    n.a = kind;
+    let was = p.back;
+    p.back = (kind & 2) != 0;
+    n.kid = _inside(p, p.fl);
+    p.back = was;
+    n.cap1 = p.group;
+    return n.kid == null ? null : n;
+}
+fn _capture(p: *_P, name: *Str) -> *_Node {
+    p.group++;
+    let n = _node(p, _N.Group);
+    n.a = p.group; n.cap0 = p.group - 1;
+    if name != null {
+        ticks(p.rx.names.len);
+        for &o in p.rx.names.items() {
+            if !str_same(o.name, name) { continue; }
+            var apart = false;                   // fine only in different alternatives
+            for var x = o.at; x != null; x = x.up { for var y = p.scope; y != null; y = y.up { if x.id == y.id && x.alt != y.alt { apart = true; } } }
+            if !apart { return _bad(p, "Duplicate capture group name"); }
+        }
+        p.rx.names.push(RxName { name: name, group: p.group, at: p.scope });
+    }
+    n.kid = _inside(p, p.fl);
+    if n.kid == null { return null; }
+    n.least = n.kid.least; n.cap1 = p.group;
+    return n;
+}
+fn _group_name(p: *_P) -> *Str {                 // after "<", up to and with ">"
+    var u: Units;
+    loop {
+        var c = _peek(p);
+        p.i++;
+        if c == '>' { break; }
+        if c == '\\' {
+            if !_eat(p, 'u') { _bad(p, "Invalid capture group name"); return null; }
+            c = _unicode(p, true);
+            if c < 0 { _bad(p, "Invalid Unicode escape"); return null; }
+        } else if (c & ~0x3FF) == 0xD800 && (_peek(p) & ~0x3FF) == 0xDC00 { c = 0x10000 + ((c & 1023) << 10) + (_peek(p) & 1023); p.i++; }
+        if c < 0 || !(u.len == 0 ? uni_id_start(c) : uni_id_part(c)) { _bad(p, "Invalid capture group name"); return null; }
+        u.put(c);
+    }
+    if u.len == 0 { _bad(p, "Invalid capture group name"); return null; }
+    return u.str();
+}
+fn _hex(p: *_P, n: i32) -> i32 {                 // exactly n digits, or -1 and nothing is consumed
+    var v = 0;
+    for i in 0..n { let d = p.i + i < p.p.len && p.p[p.i + i] < 128 ? hex_digit(p.p[p.i + i]) : -1; if d < 0 { return -1; } v = v * 16 + d; }
+    p.i += n;
+    return v;
+}
+fn _unicode(p: *_P, uni: bool) -> i32 {          // after "\u"; -1 if malformed
+    if uni && _peek(p) == '{' {
+        p.i++;
+        var v = 0; var any = false;
+        while _peek(p) >= 0 && _peek(p) < 128 && hex_digit(_peek(p)) >= 0 { v = v * 16 + hex_digit(_peek(p)); any = true; p.i++; if v > 0x10FFFF { return -1; } }
+        return any && _eat(p, '}') ? v : -1;
+    }
+    let a = _hex(p, 4);
+    if uni && (a & ~0x3FF) == 0xD800 && _peek(p) == '\\' && _peek2(p) == 'u' {
+        let at = p.i;
+        p.i += 2;
+        let b = _hex(p, 4);
+        if (b & ~0x3FF) == 0xDC00 { return 0x10000 + ((a & 1023) << 10) + (b & 1023); }
+        p.i = at;
+    }
+    return a;
+}
+// The character an escape stands for, common to both contexts. -1: error is set
+fn _char_escape(p: *_P, in_class: bool) -> i32 { // after "\"
+    let uni = (p.fl & Rf.U) != 0;
+    let c = _peek(p);
+    p.i++;
+    match c {
+        -1 => { _bad(p, "\\ at end of pattern"); return -1; }
+        't' => return 9, 'n' => return 10, 'v' => return 11, 'f' => return 12, 'r' => return 13,
+        'c' => {
+            let d = _peek(p);
+            if d >= 0 && d < 128 && (is_alpha(d) || (in_class && !uni && (is_digit(d) || d == '_'))) { p.i++; return d & 31; }
+            if uni { _bad(p, "Invalid Unicode escape"); return -1; }
+            p.i--;
+            return '\\';
+        }
+        'x' => { let v = _hex(p, 2); if v >= 0 { return v; } if uni { _bad(p, "Invalid escape"); return -1; } return 'x'; }
+        'u' => { let v = _unicode(p, uni); if v >= 0 { return v; } if uni { _bad(p, "Invalid Unicode escape"); return -1; } return 'u'; }
+        '0'..='7' => {
+            if c == '0' && !is_digit(_peek(p)) { return 0; }
+            if uni { _bad(p, "Invalid decimal escape"); return -1; }
+            var v = c - '0';
+            for i in 0..2 { let d = _peek(p); if d < '0' || d > '7' || v * 8 + d - '0' > 255 { break; } v = v * 8 + d - '0'; p.i++; }
+            return v;
+        }
+        else => {}
+    }
+    if uni {
+        if c < 128 && str_find_char("^$\\.*+?()[]{}|/", c, 0) >= 0 { return c; }
+        if in_class && (c == '-' || ((p.fl & Rf.V) != 0 && c < 128 && str_find_char("&-!#%,:;<=>@`~", c, 0) >= 0)) { return c; }
+        _bad(p, "Invalid escape");
+        return -1;
+    }
+    if c == 'k' && p.named { _bad(p, "Invalid named reference"); return -1; }
+    return c;
+}
+fn _escape(p: *_P, fixed: *bool) -> *_Node {     // after "\", outside a class
+    let c = _peek(p);
+    if c == 'b' || c == 'B' { p.i++; let n = _node(p, _N.Word); n.a = c == 'B' ? 1 : 0; *fixed = true; return n; }
+    if c >= '1' && c <= '9' {
+        let at = p.i;
+        var v = 0;
+        _count(p, &v);
+        if v <= p.total { let n = _node(p, _N.Ref); n.a = p.refs.len; n.b = 1; p.refs.push(v); return n; }
+        if (p.fl & Rf.U) != 0 { return _bad(p, "Invalid escape"); }
+        p.i = at;
+        if c >= '8' { p.i++; return _char(p, c); }
+    }
+    if c == 'k' && (p.named || (p.fl & Rf.U) != 0) {
+        p.i++;
+        if !_eat(p, '<') { return _bad(p, "Invalid named reference"); }
+        let name = _group_name(p);
+        if name == null { return null; }
+        let n = _node(p, _N.Ref);
+        p.pending.push(_PendingRef { node: n, name: name });
+        return n;
+    }
+    p.set.clear(); p.strs.clear();
+    if _class_escape(p, &p.set, &p.strs, false) { return p.err.len > 0 ? null : _class_node(p, &p.set, &p.strs); }
+    let v = _char_escape(p, false);
+    return v < 0 ? null : _char(p, v);
+}
+// \d \w \s \p{…} and opposites: appends sorted ranges to out (and strings to strs) and says true. Also true when p.err is set.
+fn _class_escape(p: *_P, out: *Vec<i32>, strs: *Vec<i32>, in_class: bool) -> bool {
+    let c = _peek(p);
+    var v: Vec<i32>;
+    defer v.free();
+    var not = false;
+    match c {
+        'd', 'D' => { v.push('0'); v.push('9'); not = c == 'D'; }
+        'w', 'W' => {
+            for x in ['0', '9', 'A', 'Z', '_', '_', 'a', 'z'] { v.push(x); }
+            if (p.fl & (Rf.U | Rf.I)) == (Rf.U | Rf.I) { for x in [0x17F, 0x17F, 0x212A, 0x212A] { v.push(x); } }
+            not = c == 'W';
+        }
+        's', 'S' => { for x in [9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF] { v.push(x); } not = c == 'S'; }
+        'p', 'P' => {
+            if (p.fl & Rf.U) == 0 { return false; }
+            not = c == 'P';
+            p.i++;
+            var sb: StrBuf;
+            defer sb.free();
+            let wrong = in_class ? "Invalid property name in character class" : "Invalid property name";
+            if _peek(p) != '{' { _bad(p, wrong); return true; }
+            p.i++;
+            while _peek(p) >= 0 && _peek(p) != '}' { sb.add_char(p.p[p.i]); p.i++; }
+            if _peek(p) >= 0 && (p.fl & Rf.V) != 0 && !not && uni_strings(sb.str(), &v, strs) { p.may = true; }
+            else if !uni_property(sb.str(), &v) || _peek(p) < 0 { _bad(p, wrong); return true; }
+        }
+        else => return false,
+    }
+    p.i++;
+    let vi = (p.fl & (Rf.V | Rf.I)) == (Rf.V | Rf.I);
+    ticks(vi ? v.len << 5 : v.len);
+    if vi { uni_close(&v, true); _tidy(&v); _folded_only(&v); }
+    if not { _invert(&v); if vi { _folded_only(&v); } }
+    for x in v.items() { out.push(x); }
+    return true;
+}
+fn _folded_only(v: *Vec<i32>) {                  // drops characters that case folding would change (v tidy; flags v and i)
+    var c: Vec<i32>;
+    uni_unfolded(&c);
+    _tidy(&c); _invert(&c);
+    let r = _common(v, &c);
+    v.free(); c.free();
+    *v = r;
+}
+fn _common(v: *Vec<i32>, w: *Vec<i32>) -> Vec<i32> {          // intersection of tidy ranges
+    var r: Vec<i32>;
+    var i = 0; var j = 0;
+    while i < v.len && j < w.len {
+        let x = max(v.get(i), w.get(j)); let y = min(v.get(i + 1), w.get(j + 1));
+        if x <= y { r.push(x); r.push(y); }
+        if v.get(i + 1) < w.get(j + 1) { i += 2; } else { j += 2; }
+    }
+    return r;
+}
+struct _Range { a: i32, b: i32 }
+fn _range_less(x: *_Range, y: *_Range) -> bool { return x.a < y.a; }
+fn _tidy(v: *Vec<i32>) {                         // sorts and joins ranges
+    if v.len == 0 { return; }
+    sort(slice_of(v.data as *_Range, v.len >> 1), _range_less);
+    var n = 2;
+    for var i = 2; i < v.len; i += 2 {
+        if v.data[i] <= v.data[n - 1] + 1 { v.data[n - 1] = max(v.data[n - 1], v.data[i + 1]); } else { v.data[n] = v.data[i]; v.data[n + 1] = v.data[i + 1]; n += 2; }
+    }
+    v.len = n;
+}
+fn _invert(v: *Vec<i32>) {                       // complement of tidy ranges
+    var out: Vec<i32>;
+    var at = 0;
+    for var i = 0; i < v.len; i += 2 { if v.data[i] > at { out.push(at); out.push(v.data[i] - 1); } at = v.data[i + 1] + 1; }
+    if at <= 0x10FFFF { out.push(at); out.push(0x10FFFF); }
+    v.free();
+    *v = out;
+}
+fn _set_node(p: *_P, v: *Vec<i32>, not: bool) -> *_Node {
+    let n = _node(p, _N.Set);
+    n.least = 1;
+    n.a = p.rx.sets.len;
+    let s = p.rx.sets.add();
+    s.not = not;
+    s.fold = (p.fl & Rf.I) == 0 ? 0 : (p.fl & Rf.U) != 0 ? 2 : 1;
+    _tidy(v);
+    if s.fold != 0 { ticks(v.len << 5); uni_close(v, s.fold == 2); _tidy(v); }
+    s.r = new [v.len]i32;
+    memcopy(s.r, v.data, v.len * 4);
+    for c in 0..256 { if ranges_have(s.r, _canon(c, s.fold)) != not { s.bits[c >> 5] |= 1 << (c & 31); } }
+    return n;
+}
+fn _class(p: *_P) -> *_Node {                    // after "["
+    if (p.fl & Rf.V) != 0 { return _class_v(p); }
+    let uni = (p.fl & Rf.U) != 0;
+    let not = _eat(p, '^');
+    var v: Vec<i32>;
+    defer v.free();
+    loop {
+        if _peek(p) < 0 { return _bad(p, "Unterminated character class"); }
+        if _eat(p, ']') { break; }
+        let a = _class_atom(p, &v);
+        if p.err.len > 0 { return null; }
+        if _peek(p) == '-' && _peek2(p) != ']' && _peek2(p) >= 0 {
+            p.i++;
+            let b = _class_atom(p, &v);
+            if p.err.len > 0 { return null; }
+            if a >= 0 && b >= 0 { if a > b { return _bad(p, "Range out of order in character class"); } v.push(a); v.push(b); continue; }
+            if uni { return _bad(p, "Invalid character class"); }
+            v.push('-'); v.push('-');
+            if b >= 0 { v.push(b); v.push(b); }
+        }
+        if a >= 0 { v.push(a); v.push(a); }
+    }
+    return _set_node(p, &v, not);
+}
+fn _class_atom(p: *_P, v: *Vec<i32>) -> i32 {    // a character, or -1 if a whole class was added to v
+    let c = p.p[p.i];
+    p.i++;
+    if c != '\\' { return c; }
+    if _peek(p) == 'b' { p.i++; return 8; }
+    if _class_escape(p, v, null, true) { return -1; }
+    return _char_escape(p, true);
+}
+// Flag v: nested classes, "--" and "&&", \q{…}. Strings (not of one character) go to strs as length, characters…
+fn _class_v(p: *_P) -> *_Node {
+    let not = _eat(p, '^');
+    var v: Vec<i32>; var strs: Vec<i32>;
+    defer v.free();
+    defer strs.free();
+    if !_operands(p, &v, &strs) { return null; }
+    if not && p.may { return _bad(p, "Negated character class may contain strings"); }
+    return not ? _set_node(p, &v, true) : _class_node(p, &v, &strs);
+}
+fn _class_node(p: *_P, v: *Vec<i32>, strs: *Vec<i32>) -> *_Node {        // longest string first, then the single characters, then the empty string
+    if strs.len == 0 { return _set_node(p, v, false); }
+    let alt = _node(p, _N.Alt);
+    alt.least = 1;
+    var empty = false; var longer = false;
+    for var i = 0; i < strs.len; i += strs.get(i) + 1 { if strs.get(i) == 0 { empty = true; } else { longer = true; } }
+    if longer {
+        let n = _node(p, _N.Strs);
+        n.a = p.rx.lists.len; n.least = 2;
+        let l = p.rx.lists.add();
+        l.fold = (p.fl & Rf.I) != 0 ? 2 : 0;
+        l.all = new [strs.len]i32;
+        memcopy(l.all, strs.data, strs.len * 4);
+        if p.back { for var i = 0; i < strs.len; i += strs.get(i) + 1 { let k = strs.get(i); for j in 0..k { l.all[i + 1 + j] = strs.get(i + k - j); } } }
+        l.at = _sorted(l.all);
+        _append(alt, n);
+    }
+    if v.len > 0 { _append(alt, _set_node(p, v, false)); }
+    if empty { _append(alt, _node(p, _N.Empty)); alt.least = 0; }
+    return alt;
+}
+fn _text_less(x: *_Text, y: *_Text) -> bool {
+    let a = x.p; let b = y.p;
+    for i in 1..=min(a[0], b[0]) { if a[i] != b[i] { return a[i] < b[i]; } }
+    return a[0] < b[0];
+}
+fn _sorted(all: []i32) -> []_Text {              // the strings in order, without the empty one and without copies
+    var n = 0;
+    for var i = 0; i < all.len; i += all[i] + 1 { n++; }
+    let t = new [n]_Text;
+    n = 0;
+    for var i = 0; i < all.len; i += all[i] + 1 { if all[i] > 0 { t[n].p = all.ptr + i; n++; } }
+    sort::<_Text>(t[..n], _text_less);
+    var k = 0;
+    for i in 0..n { if k == 0 || _text_less(&t[k - 1], &t[i]) { t[k] = t[i]; k++; } }
+    return t[..k];
+}
+fn _operands(p: *_P, v: *Vec<i32>, strs: *Vec<i32>) -> bool {   // up to and with "]"; v ends up tidy
+    p.depth++;
+    if p.depth > 200 || native_deep() { _bad(p, "Regular expression too large"); return false; }
+    var op = 0;                                  // 0 none yet, 1 union, '-' or '&'
+    var count = 0;
+    var may = false;
+    loop {
+        if _peek(p) < 0 { _bad(p, "Unterminated character class"); return false; }
+        if _eat(p, ']') { break; }
+        p.may = false;
+        let c = _peek(p);
+        if count > 0 && (c == '-' || c == '&') && _peek2(p) == c {
+            if op != 0 && op != c { _bad(p, "Invalid set operation in character class"); return false; }
+            op = c;
+            p.i += 2;
+        } else if count > 0 { if op != 0 && op != 1 { _bad(p, "Invalid set operation in character class"); return false; } op = 1; }
+        var w: Vec<i32>; var ws: Vec<i32>;
+        let a = _operand(p, &w, &ws);
+        if p.err.len > 0 { return false; }
+        if a >= 0 {
+            var b = a;
+            if (op == 0 || op == 1) && _peek(p) == '-' && _peek2(p) != '-' {
+                p.i++;
+                b = _operand(p, &w, &ws);
+                if p.err.len > 0 { return false; }
+                if b < 0 { _bad(p, "Invalid character class"); return false; }
+                if b < a { _bad(p, "Range out of order in character class"); return false; }
+            }
+            if b != a { op = 1; }
+            w.push(a); w.push(b);
+        } else if (op == 0 || op == 1) && _peek(p) == '-' && _peek2(p) != '-' { _bad(p, "Invalid character class"); return false; }
+        if (p.fl & Rf.I) != 0 { uni_close(&w, true); _tidy(&w); _folded_only(&w); }
+        _tidy(&w); _tidy(v);
+        if op == '-' { _invert(&w); }
+        if op == '-' || op == '&' {
+            let r = _common(v, &w);
+            v.free(); *v = r;
+            let list = _sorted(ws.items());
+            var none = false;
+            for var q = 0; q < ws.len; q += ws.get(q) + 1 { if ws.get(q) == 0 { none = true; } }
+            var k = 0; var to = 0;
+            while k < strs.len {
+                let n = strs.get(k) + 1;
+                if (n == 1 ? none : _has_string(list, strs.data + k)) != (op == '-') { for q in 0..n { strs.set(to + q, strs.get(k + q)); } to += n; }
+                k += n;
+            }
+            strs.len = to;
+            free(list);
+        } else { for x in w.items() { v.push(x); } for x in ws.items() { strs.push(x); } }
+        w.free(); ws.free();
+        may = op == '&' ? may && p.may : op == '-' ? may : may || p.may;
+        count++;
+    }
+    _tidy(v);
+    p.may = may;
+    p.depth--;
+    return true;
+}
+fn _has_string(list: []_Text, s: *i32) -> bool {
+    var x = _Text { p: s };
+    var lo = 0; var hi = list.len;
+    while lo < hi { let m = (lo + hi) >> 1; if _text_less(&list[m], &x) { lo = m + 1; } else { hi = m; } }
+    return lo < list.len && !_text_less(&x, &list[lo]);
+}
+fn _operand(p: *_P, v: *Vec<i32>, strs: *Vec<i32>) -> i32 {     // like _class_atom
+    let c = _peek(p);
+    if c < 0 { _bad(p, "Unterminated character class"); return -1; }
+    p.i++;
+    if c == '[' {
+        let not = _eat(p, '^');
+        if !_operands(p, v, strs) { return -1; }
+        if not { if p.may { _bad(p, "Negated character class may contain strings"); return -1; } _invert(v); if (p.fl & Rf.I) != 0 { _folded_only(v); } }
+        return -1;
+    }
+    if c == '\\' {
+        if _peek(p) == 'b' { p.i++; return 8; }
+        if _peek(p) == 'q' && _peek2(p) == '{' {
+            p.i += 2;
+            var at = strs.len;
+            strs.push(0);
+            loop {
+                let d = _peek(p);
+                if d < 0 { _bad(p, "Invalid escape"); return -1; }
+                p.i++;
+                if d == '|' || d == '}' {
+                    if strs.get(at) != 1 { p.may = true; }
+                    if strs.get(at) == 1 { let x = strs.pop(); strs.pop(); v.push(x); v.push(x); }
+                    if d == '}' { return -1; }
+                    at = strs.len; strs.push(0);
+                    continue;
+                }
+                let x = d == '\\' ? _char_escape(p, true) : d;
+                if x < 0 { return -1; }
+                strs.push((p.fl & Rf.I) != 0 ? uni_fold(x) : x); *strs.at(at) += 1;
+            }
+        }
+        if _class_escape(p, v, strs, true) { return -1; }
+        return _char_escape(p, true);
+    }
+    if c < 128 && str_find_char("()[]{}/-|", c, 0) >= 0 { _bad(p, "Invalid character in character class"); return -1; }
+    if c == '&' && p.i >= 3 && p.p[p.i - 2] == '&' && p.p[p.i - 3] == '&' { _bad(p, "Invalid character in character class"); return -1; }
+    if c == _peek(p) && c < 128 && str_find_char("&!#$%*+,.:;<=>?@^`~", c, 0) >= 0 { _bad(p, "Invalid set operation in character class"); return -1; }
+    return c;
+}
+
+// ---- code -------------------------------------------------------------------------------------
+// Jumps are absolute. Bit 6 of a character op: match backwards (inside lookbehind).
+enum Ro {
+    Match, Fail, Char, CharI, CharU, Any, All, Set, Str, Strs,    // Char c · CharI c fold · CharU c (a lone surrogate) · Set index · Str n units… · Strs index
+    Jmp, Split, SplitLazy,                       // Split to: try what follows first, then `to`. SplitLazy: the other way round
+    Save, Clear, Zero, Inc, Mark, Check, CheckN, // Save reg · Clear from to · Zero reg · Inc reg · Mark reg (position) · Check reg (fail if nothing was consumed) · CheckN reg counter min
+    Loop, Run,                                   // Loop counter min max lazy exit · Run min max lazy next exit, then one character op
+    Look, LookEnd, Bol, Eol, Word, Ref,          // Look reg kind exit · LookEnd reg · Bol multi · Eol multi · Word not fold · Ref fold count groups…
+    Back = 64
+}
+struct _E { rx: *Rx, p: *_P, back: bool }
+fn _put(e: *_E, x: i32) -> i32 { e.rx.code.push(x); return e.rx.code.len - 1; }
+fn _put2(e: *_E, a: i32, b: i32) { _put(e, a); _put(e, b); }
+fn _reg(e: *_E) -> i32 { e.rx.regs++; return e.rx.regs - 1; }
+fn _single(n: *_Node) -> bool { return n.kind == _N.Char || n.kind == _N.Any || n.kind == _N.Set; }
+fn _fold_of(n: *_Node) -> i32 { return (n.fl & Rf.I) == 0 ? 0 : (n.fl & Rf.U) != 0 ? 2 : 1; }
+fn _has_case(c: i32) -> bool { return uni_upper(c) != c || uni_lower(c) != c || uni_fold(c) != c || c == 0x73 || c == 0x6B || c == 0xDF || (c >= 0x1F80 && c < 0x2000); }
+fn _emit_one(e: *_E, n: *_Node) {
+    let b = e.back ? Ro.Back : 0;
+    match n.kind {
+        _N.Any => _put(e, ((n.fl & Rf.S) != 0 ? Ro.All : Ro.Any) | b),
+        _N.Set => _put2(e, Ro.Set | b, n.a),
+        else => {
+            let f = _fold_of(n);
+            if f != 0 && _has_case(n.a) { _put2(e, Ro.CharI | b, n.a); _put(e, f); }
+            else if n.a > 0xFFFF || ((n.fl & Rf.U) != 0 && (n.a & 0xF800) == 0xD800) { _put2(e, Ro.CharU | b, n.a); }
+            else { _put2(e, Ro.Char | b, n.a); }
+        }
+    }
+}
+fn _literal(n: *_Node) -> bool { return n.kind == _N.Char && (_fold_of(n) == 0 || !_has_case(n.a)) && !((n.fl & Rf.U) != 0 && (n.a & ~0x7FF) == 0xD800); }
+fn _emit_list(e: *_E, n: *_Node) {               // a sequence: in reverse order when matching backwards
+    if e.back {
+        var v: Vec<*_Node>;
+        for var k = n; k != null; k = k.next { v.push(k); }
+        for var i = v.len - 1; i >= 0; i-- { _emit(e, v.get(i)); }
+        v.free();
+        return;
+    }
+    var k = n;
+    while k != null {
+        if _literal(k) && k.next != null && _literal(k.next) {
+            _put(e, Ro.Str);
+            let at = _put(e, 0);
+            while k != null && _literal(k) {
+                if k.a > 0xFFFF { _put2(e, 0xD800 + ((k.a - 0x10000) >> 10), 0xDC00 + ((k.a - 0x10000) & 1023)); } else { _put(e, k.a); }
+                k = k.next;
+            }
+            e.rx.code.set(at, e.rx.code.len - at - 1);
+            continue;
+        }
+        _emit(e, k);
+        k = k.next;
+    }
+}
+fn _emit(e: *_E, n: *_Node) {
+    let code = &e.rx.code;
+    if code.len > 4000000 || native_deep() { _bad(e.p, "Regular expression too large"); return; }
+    ticks(1);
+    match n.kind {
+        _N.Cat => _emit_list(e, n.kid),
+        _N.Alt => {
+            var ends: Vec<i32>;
+            for var k = n.kid; k != null; k = k.next {
+                if k.next == null { _emit(e, k); break; }
+                _put(e, Ro.Split);
+                let at = _put(e, 0);
+                _emit(e, k);
+                _put(e, Ro.Jmp); ends.push(_put(e, 0));
+                code.set(at, code.len);
+            }
+            for x in ends.items() { code.set(x, code.len); }
+            ends.free();
+        }
+        _N.Group => {
+            _put2(e, Ro.Save, n.a * 2 + (e.back ? 1 : 0));
+            _emit(e, n.kid);
+            _put2(e, Ro.Save, n.a * 2 + (e.back ? 0 : 1));
+        }
+        _N.Look => {
+            let r = _reg(e); let was = e.back;
+            _put(e, Ro.Look); _put2(e, r, n.a & 1);
+            let at = _put(e, 0);
+            e.back = (n.a & 2) != 0;
+            _emit(e, n.kid);
+            e.back = was;
+            _put2(e, Ro.LookEnd, r);
+            code.set(at, code.len);
+        }
+        _N.Bol => _put2(e, Ro.Bol, n.fl & Rf.M),
+        _N.Eol => _put2(e, Ro.Eol, n.fl & Rf.M),
+        _N.Word => { _put2(e, Ro.Word, n.a); _put(e, _fold_of(n)); }
+        _N.Ref => { _put(e, Ro.Ref | (e.back ? Ro.Back : 0)); _put2(e, _fold_of(n), n.b); for i in 0..n.b { _put(e, e.p.refs.get(n.a + i)); } }
+        _N.Quant => _emit_quant(e, n),
+        _N.Strs => _put2(e, Ro.Strs | (e.back ? Ro.Back : 0), n.a),
+        _N.Empty => {}
+        else => _emit_one(e, n),
+    }
+}
+fn _emit_quant(e: *_E, n: *_Node) {
+    let code = &e.rx.code;
+    let kid = n.kid;
+    if n.b == 0 { return; }
+    if n.a == 1 && n.b == 1 { _emit(e, kid); return; }
+    if _single(kid) && !e.back {
+        _put(e, Ro.Run); _put2(e, n.a, n.b); _put(e, n.lazy ? 1 : 0); _put(e, -1);
+        let at = _put(e, 0);
+        _emit_one(e, kid);
+        code.set(at, code.len);
+        return;
+    }
+    let caps = n.cap1 > n.cap0;
+    let many = n.b == _big_count();
+    let start = code.len;
+    if n.a <= 1 && (many || n.b == 1) && !n.long {                               // ? * +
+        if n.a == 1 {                            // x+ is x x*, unless that makes the code explode
+            _emit(e, kid);
+            if code.len - start > 60 { code.len = start; n.long = true; _counted(e, n, caps); return; }          // long: the next time round, inside another x+, it goes straight there
+        }
+        let top = _put(e, n.lazy ? Ro.SplitLazy : Ro.Split);
+        let out = _put(e, 0);
+        if caps { _put(e, Ro.Clear); _put2(e, n.cap0 * 2 + 2, n.cap1 * 2 + 2); }
+        let r = kid.least == 0 ? _reg(e) : -1;
+        if r >= 0 { _put2(e, Ro.Mark, r); }
+        _emit(e, kid);
+        if r >= 0 { _put2(e, Ro.Check, r); }
+        if many { _put2(e, Ro.Jmp, top); }
+        code.set(out, code.len);
+        return;
+    }
+    _counted(e, n, caps);
+}
+fn _counted(e: *_E, n: *_Node, caps: bool) {
+    let code = &e.rx.code;
+    let c = _reg(e);
+    _put2(e, Ro.Zero, c);
+    let top = _put(e, Ro.Loop);
+    _put(e, c); _put2(e, n.a, n.b); _put(e, n.lazy ? 1 : 0);
+    let out = _put(e, 0);
+    _put2(e, Ro.Inc, c);
+    if caps { _put(e, Ro.Clear); _put2(e, n.cap0 * 2 + 2, n.cap1 * 2 + 2); }
+    let r = n.kid.least == 0 ? _reg(e) : -1;
+    if r >= 0 { _put2(e, Ro.Mark, r); }
+    _emit(e, n.kid);
+    if r >= 0 { _put2(e, Ro.CheckN, r); _put2(e, c, n.a); }
+    _put2(e, Ro.Jmp, top);
+    code.set(out, code.len);
+}
+fn _anchored(n: *_Node) -> bool {
+    match n.kind {
+        _N.Bol => return (n.fl & Rf.M) == 0,
+        _N.Group => return _anchored(n.kid),
+        _N.Cat => return n.kid != null && _anchored(n.kid),
+        _N.Alt => { for var k = n.kid; k != null; k = k.next { if !_anchored(k) { return false; } } return n.kid != null; }
+        _N.Quant => return n.a > 0 && _anchored(n.kid),
+        else => return false,
+    }
+}
+// Collects what a match of n can begin with into rx.first. Returns true if n may match without consuming anything.
+fn _first(rx: *Rx, n: *_Node) -> bool {
+    match n.kind {
+        _N.Char => {
+            let f = _fold_of(n);
+            if f == 0 { let c = n.a; if c < 256 { rx.first[c >> 5] |= 1 << (c & 31); } else { rx.wide_first = true; } return false; }
+            for c in 0..256 { if _canon(c, f) == n.a { rx.first[c >> 5] |= 1 << (c & 31); } }
+            rx.wide_first = true;
+            return false;
+        }
+        _N.Any => { for i in 0..8 { rx.first[i] = 0xFFFFFFFF; } rx.wide_first = true; return false; }
+        _N.Set => { let s = rx.sets.at(n.a); for i in 0..8 { rx.first[i] |= s.bits[i]; } rx.wide_first = true; return false; }
+        _N.Strs => {
+            let l = rx.lists.at(n.a);
+            for c in 0..256 { let x = _canon(c, l.fold); let i = _narrow(l.at, 0, 0, x); if i < l.at.len && l.at[i].p[1] == x { rx.first[c >> 5] |= 1 << (c & 31); } }
+            rx.wide_first = true;
+            return false;
+        }
+        _N.Cat => { for var k = n.kid; k != null; k = k.next { if !_first(rx, k) { return false; } } return true; }
+        _N.Alt => { var e = false; for var k = n.kid; k != null; k = k.next { if _first(rx, k) { e = true; } } return e; }
+        _N.Group => return _first(rx, n.kid),
+        _N.Quant => { if n.b == 0 { return true; } let e = _first(rx, n.kid); return e || n.a == 0; }
+        _N.Ref => { for i in 0..8 { rx.first[i] = 0xFFFFFFFF; } rx.wide_first = true; return true; }
+        else => return true,
+    }
+}
+fn _narrow(t: []_Text, from: i32, k: i32, c: i32) -> i32 {       // the first one from `from` on whose character k is c or more (they agree before that)
+    var lo = from; var hi = t.len;
+    while lo < hi { let m = (lo + hi) >> 1; if t[m].p[0] > k && t[m].p[k + 1] < c { lo = m + 1; } else { hi = m; } }
+    return lo;
+}
+fn rx_free(rx: *Rx) {
+    for s in rx.sets.items() { free(s.r); }
+    for l in rx.lists.items() { free(l.all); free(l.at); }
+    rx.sets.free(); rx.lists.free(); rx.code.free(); rx.names.free(); free(rx);
+}
+// null: *err says why (a constant text)
+fn rx_compile(src: *Str, flags: i32, err: *str) -> *Rx {
+    var p: _P;
+    str_flat(src);
+    let rx = new Rx;
+    rx.flags = flags;
+    p.rx = rx; p.fl = flags;
+    var units: Vec<i32>;
+    var i = 0;
+    while i < src.len { let c = (flags & Rf.U) != 0 ? str_cp(src, i) : str_at(src, i); units.push(c); i += c > 0xFFFF ? 2 : 1; }
+    p.p = units.items();
+    var in_class = false;                        // count the groups first: \2 depends on it
+    i = 0;
+    while i < units.len {
+        let c = p.p[i];
+        if c == '\\' { i++; }
+        else if in_class { if c == ']' { in_class = false; } }
+        else if c == '[' { in_class = true; }
+        else if c == '(' {
+            if i + 1 >= units.len || p.p[i + 1] != '?' { p.total++; }
+            else if i + 3 < units.len && p.p[i + 2] == '<' && p.p[i + 3] != '=' && p.p[i + 3] != '!' { p.total++; p.named = true; }
+        }
+        i++;
+    }
+    let tree = _disjunction(&p);
+    if p.err.len == 0 && p.i < p.p.len { p.err = "Unmatched ')'"; }
+    for &q in p.pending.items() {
+        q.node.a = p.refs.len;
+        for &n in rx.names.items() { if str_same(n.name, q.name) { p.refs.push(n.group); q.node.b++; } }
+        if q.node.b == 0 && p.err.len == 0 { p.err = "Invalid named capture referenced"; }
+    }
+    rx.groups = p.group + 1;
+    if p.err.len == 0 {
+        rx.regs = rx.groups * 2;
+        var e = _E { rx: rx, p: &p };
+        _emit(&e, tree);
+        _put(&e, Ro.Match);
+        _follow(rx);
+        rx.filter = !_first(rx, tree);
+        rx.anchored = _anchored(tree);
+    }
+    for &n in rx.names.items() { n.at = null; }
+    p.ar.free(); p.refs.free(); p.pending.free(); p.set.free(); p.strs.free(); units.free();
+    if p.err.len > 0 { *err = p.err; rx_free(rx); return null; }
+    return rx;
+}
+fn _length(code: *i32) -> i32 {                  // words of the instruction at code
+    match code[0] & 63 {
+        Ro.Match, Ro.Fail, Ro.Any, Ro.All => return 1,
+        Ro.CharI, Ro.Clear, Ro.Word => return 3,
+        Ro.Str => return 2 + code[1],
+        Ro.CheckN, Ro.Look => return 4,
+        Ro.Loop, Ro.Run => return 6,
+        Ro.Ref => return 3 + code[2],
+        else => return 2,
+    }
+}
+fn _follow(rx: *Rx) {                            // tells every Run which plain character must come next, if any
+    let c = rx.code.data;
+    var i = 0;
+    while i < rx.code.len {
+        if c[i] == Ro.Run {
+            var j = c[i + 5];
+            while c[j] == Ro.Save || c[j] == Ro.Jmp { j = c[j] == Ro.Jmp ? c[j + 1] : j + 2; }
+            if c[j] == Ro.Char { c[i + 4] = c[j + 1]; } else if c[j] == Ro.Str { c[i + 4] = c[j + 2]; }
+        }
+        i += _length(c + i);
+    }
+}
+
+// ---- matching ---------------------------------------------------------------------------------
+enum _Bk { Choice, Undo, Run, Lazy, Wall }       // Choice pc pos · Undo reg old · Run pc low cur · Lazy pc pos count · Wall exit pos not
+struct _Rec { kind: i32, a: i32, b: i32, c: i32 }
+var _stk: Vec<_Rec>;
+var _regs: Vec<i32>;
+var rx_steps: i32;                               // budget left for the current exec
+const _ROUND = 1000000;                          // steps between two questions whether the script may go on
+// After this many steps the matcher starts to remember, for every Split and position it takes up, that it was there:
+// coming back means the way on has failed already. That turns (a+)+b and friends from exponential into polynomial work.
+// Only right when the way on depends on nothing but place and position: rx.simple.
+const _PATIENCE = 200000;
+var _seen: []u32;
+fn _simple(rx: *Rx) -> bool {
+    let c = rx.code.data;
+    var i = 0;
+    while i < rx.code.len {
+        match c[i] & 63 { Ro.Mark, Ro.Check, Ro.CheckN, Ro.Loop, Ro.Look, Ro.Ref => return false, else => {} }
+        i += _length(c + i);
+    }
+    return true;
+}
+fn _more(rx: *Rx, n: i32) -> bool {              // out of steps: is there more, and shall we start to remember?
+    ticks(20001);                                // asks the host
+    rx_steps = _ROUND;
+    if rx.patient { return true; }
+    rx.patient = true;
+    if _simple(rx) && rx.code.len as f64 * (n + 1) as f64 < 100000000.0 { _seen = new [rx.code.len * (n + 1) / 32 + 1]u32; }
+    return true;
+}
+fn _been(at: i32) -> bool {                      // seen before? Remembers it
+    let w = _seen.ptr + (at >> 5); let b: u32 = 1 << (at & 31);
+    if (*w & b) != 0 { return true; }
+    *w |= b;
+    return false;
+}
+const _STACK_MAX = 6000000;                      // records (96 MB)
+fn _grow(n: i32) -> bool { if n >= _STACK_MAX { return false; } _stk.len = n; _stk.reserve(n + 64); return true; }        // len: so that the records move along
+fn _line_end(c: i32) -> bool { return c == 10 || c == 13 || c == 0x2028 || c == 0x2029; }
+fn _in_set(s: *RxSet, c: i32) -> bool {
+    if c < 256 { return (s.bits[c >> 5] >> (c & 31) & 1) != 0; }
+    return ranges_have(s.r, _canon(c, s.fold)) != s.not;
+}
+fn _is_word(c: i32, fold: i32) -> bool { return c < 128 ? is_alnum(c) || c == '_' : fold == 2 && (c == 0x17F || c == 0x212A); }
+fn _low_half(c: i32) -> bool { return (c & 0xFC00) == 0xDC00; }
+fn _high_half(c: i32) -> bool { return (c & 0xFC00) == 0xD800; }
+
+// Matches one character op at pos; the new position or -1.
+fn _one<T>(rx: *Rx, op: *i32, s: *T, n: i32, pos: i32) -> i32 {
+    var c = 0;
+    var to = 0;
+    let uni = (rx.flags & Rf.U) != 0;
+    if (op[0] & Ro.Back) == 0 {
+        if pos >= n { return -1; }
+        c = s[pos] as i32; to = pos + 1;
+        if uni && _high_half(c) && to < n && _low_half(s[to] as i32) { c = 0x10000 + ((c & 1023) << 10) + (s[to] as i32 & 1023); to++; }
+    } else {
+        if pos <= 0 { return -1; }
+        to = pos - 1; c = s[to] as i32;
+        if uni && _low_half(c) && to > 0 && _high_half(s[to - 1] as i32) { c = 0x10000 + ((s[to - 1] as i32 & 1023) << 10) + (c & 1023); to--; }
+    }
+    match op[0] & 63 {
+        Ro.Char, Ro.CharU => return c == op[1] ? to : -1,
+        Ro.CharI => return _canon(c, op[2]) == op[1] ? to : -1,
+        Ro.Any => return _line_end(c) ? -1 : to,
+        Ro.All => return to,
+        else => return _in_set(rx.sets.data + op[1], c) ? to : -1,
+    }
+}
+fn _next<T>(s: *T, n: i32, pos: i32, back: bool, c: *i32) -> i32 {       // the character after (before) pos, and the position behind it; -1 at the end. Flag u
+    if !back {
+        if pos >= n { return -1; }
+        *c = s[pos] as i32;
+        if _high_half(*c) && pos + 1 < n && _low_half(s[pos + 1] as i32) { *c = 0x10000 + ((*c & 1023) << 10) + (s[pos + 1] as i32 & 1023); return pos + 2; }
+        return pos + 1;
+    }
+    if pos <= 0 { return -1; }
+    *c = s[pos - 1] as i32;
+    if _low_half(*c) && pos > 1 && _high_half(s[pos - 2] as i32) { *c = 0x10000 + ((s[pos - 2] as i32 & 1023) << 10) + (*c & 1023); return pos - 2; }
+    return pos - 1;
+}
+// As many as possible from pos, at most `most`; returns the end, *count = how many.
+fn _many<T>(rx: *Rx, op: *i32, s: *T, n: i32, pos: i32, most: i32, count: *i32) -> i32 {
+    var i = pos;
+    let end = most < n - pos ? pos + most : n;
+    let uni = (rx.flags & Rf.U) != 0;
+    if !uni || sizeof(T) == 1 {
+        match op[0] {
+            Ro.Char => { let c = op[1]; while i < end && s[i] as i32 == c { i++; } *count = i - pos; return i; }
+            Ro.All => { *count = end - pos; return end; }
+            Ro.Any => { while i < end { let c = s[i] as i32; if c == 10 || c == 13 || (c & ~1) == 0x2028 { break; } i++; } *count = i - pos; return i; }
+            Ro.Set => { let x = rx.sets.data + op[1]; while i < end && _in_set(x, s[i] as i32) { i++; } *count = i - pos; return i; }
+            else => {}
+        }
+    }
+    var k = 0;
+    while k < most { let j = _one::<T>(rx, op, s, n, i); if j < 0 { break; } i = j; k++; }
+    *count = k;
+    return i;
+}
+fn _ref<T>(rx: *Rx, s: *T, n: i32, a: i32, b: i32, pos: i32, fold: i32, back: bool) -> i32 {
+    let k = b - a;
+    if back ? pos < k : n - pos < k { return -1; }
+    let at = back ? pos - k : pos;
+    if fold == 2 && sizeof(T) == 2 {
+        var i = 0;
+        while i < k {                            // whole code points
+            var x = s[a + i] as i32; var y = s[at + i] as i32;
+            i++;
+            if i < k && _high_half(x) && _high_half(y) && _low_half(s[a + i] as i32) && _low_half(s[at + i] as i32) {
+                x = 0x10000 + ((x & 1023) << 10) + (s[a + i] as i32 & 1023); y = 0x10000 + ((y & 1023) << 10) + (s[at + i] as i32 & 1023); i++;
+            }
+            if x != y && uni_fold(x) != uni_fold(y) { return -1; }
+        }
+    } else { for i in 0..k { let x = s[a + i] as i32; let y = s[at + i] as i32; if x != y && (fold == 0 || _canon(x, fold) != _canon(y, fold)) { return -1; } } }
+    return back ? at : pos + k;
+}
+fn _run<T>(rx: *Rx, s: *T, n: i32, start: i32) -> i32 {      // 1 match, 0 none, -1 gave up
+    let code = rx.code.data;
+    let reg = _regs.data;
+    var stk = _stk.data;
+    var room = _stk.cap - 8;
+    var sp = 0;
+    var pc = 0;
+    var pos = start;
+    loop {
+        var ok = true;
+        let op = code + pc;
+        match op[0] {
+            Ro.Match => { reg[0] = start; reg[1] = pos; return 1; }
+            Ro.Char => { if pos < n && s[pos] as i32 == op[1] { pos++; pc += 2; } else { ok = false; } }
+            Ro.Str => {
+                let k = op[1];
+                if n - pos < k { ok = false; }
+                else { for i in 0..k { if s[pos + i] as i32 != op[2 + i] { ok = false; break; } } if ok { pos += k; pc += 2 + k; } }
+            }
+            Ro.Set => {
+                if pos < n && (s[pos] as i32 & 0xF800) != 0xD800 { if _in_set(rx.sets.data + op[1], s[pos] as i32) { pos++; pc += 2; } else { ok = false; } }
+                else { let to = _one::<T>(rx, op, s, n, pos); if to < 0 { ok = false; } else { pos = to; pc += 2; } }
+            }
+            Ro.Any, Ro.All, Ro.CharU, Ro.CharI, Ro.Char | Ro.Back, Ro.CharI | Ro.Back, Ro.CharU | Ro.Back, Ro.Any | Ro.Back, Ro.All | Ro.Back, Ro.Set | Ro.Back => {
+                let to = _one::<T>(rx, op, s, n, pos);
+                if to < 0 { ok = false; } else { pos = to; pc += _length(op); }
+            }
+            Ro.Strs, Ro.Strs | Ro.Back => {      // the strings that match here all begin alike: walk through the sorted list, narrowing it to lo..hi
+                let l = rx.lists.data + op[1]; let t = l.at;
+                var lo = 0; var hi = t.len; var k = 0; var at = pos; let base = sp;
+                loop {
+                    if t[lo].p[0] == k {         // one ends here
+                        if sp >= room { if !_grow(sp) { return -1; } stk = _stk.data; room = _stk.cap - 8; }
+                        stk[sp] = _Rec { kind: _Bk.Choice, a: pc + 2, b: at }; sp++; lo++;
+                    }
+                    var c = 0;
+                    let to = lo < hi ? _next::<T>(s, n, at, (op[0] & Ro.Back) != 0, &c) : -1;
+                    if to < 0 { break; }
+                    if l.fold != 0 { c = uni_fold(c); }
+                    lo = _narrow(t[..hi], lo, k, c); hi = _narrow(t[..hi], lo, k, c + 1);
+                    if lo >= hi { break; }
+                    k++; at = to;
+                    rx_steps--;
+                }
+                if sp == base { ok = false; } else { sp--; pos = stk[sp].b; pc += 2; }
+            }
+            Ro.Jmp => pc = op[1],
+            Ro.Split => { if _seen.ptr != null && _been(pc * (n + 1) + pos) { ok = false; } else { stk[sp] = _Rec { kind: _Bk.Choice, a: op[1], b: pos }; sp++; pc += 2; } }
+            Ro.SplitLazy => { if _seen.ptr != null && _been(pc * (n + 1) + pos) { ok = false; } else { stk[sp] = _Rec { kind: _Bk.Choice, a: pc + 2, b: pos }; sp++; pc = op[1]; } }
+            Ro.Save => { stk[sp] = _Rec { kind: _Bk.Undo, a: op[1], b: reg[op[1]] }; sp++; reg[op[1]] = pos; pc += 2; }
+            Ro.Clear => {
+                for r in op[1]..op[2] {
+                    if reg[r] < 0 { continue; }
+                    if sp >= room { if !_grow(sp) { return -1; } stk = _stk.data; room = _stk.cap - 8; }
+                    stk[sp] = _Rec { kind: _Bk.Undo, a: r, b: reg[r] }; sp++;
+                    reg[r] = -1;
+                }
+                pc += 3;
+            }
+            Ro.Zero => { stk[sp] = _Rec { kind: _Bk.Undo, a: op[1], b: reg[op[1]] }; sp++; reg[op[1]] = 0; pc += 2; }
+            Ro.Inc => { stk[sp] = _Rec { kind: _Bk.Undo, a: op[1], b: reg[op[1]] }; sp++; reg[op[1]] += 1; pc += 2; }
+            Ro.Mark => { stk[sp] = _Rec { kind: _Bk.Undo, a: op[1], b: reg[op[1]] }; sp++; reg[op[1]] = pos; pc += 2; }
+            Ro.Check => { if reg[op[1]] == pos { ok = false; } pc += 2; }
+            Ro.CheckN => { if reg[op[1]] == pos && reg[op[2]] > op[3] { ok = false; } pc += 4; }
+            Ro.Loop => {
+                let k = reg[op[1]];
+                if k < op[2] { pc += 6; }
+                else if k >= op[3] { pc = op[5]; }
+                else if op[4] == 0 { stk[sp] = _Rec { kind: _Bk.Choice, a: op[5], b: pos }; sp++; pc += 6; }
+                else { stk[sp] = _Rec { kind: _Bk.Choice, a: pc + 6, b: pos }; sp++; pc = op[5]; }
+            }
+            Ro.Run => {
+                var k = 0;
+                if op[3] == 0 {
+                    let to = _many::<T>(rx, op + 6, s, n, pos, op[2], &k);
+                    if k < op[1] { ok = false; rx_steps -= k >> 4; }
+                    else {
+                        if k > op[1] {
+                            var low = pos + op[1];
+                            if (rx.flags & Rf.U) != 0 && sizeof(T) == 2 && op[1] > 0 { low = _many::<T>(rx, op + 6, s, n, pos, op[1], &k); }
+                            stk[sp] = _Rec { kind: _Bk.Run, a: pc, b: low, c: to }; sp++;
+                            rx_steps -= (to - pos) >> 4;
+                        }
+                        pos = to; pc = op[5];
+                    }
+                } else {
+                    let to = op[1] == 0 ? pos : _many::<T>(rx, op + 6, s, n, pos, op[1], &k);
+                    if k < op[1] { ok = false; }
+                    else { if op[2] > op[1] { stk[sp] = _Rec { kind: _Bk.Lazy, a: pc, b: to, c: k }; sp++; } pos = to; pc = op[5]; }
+                }
+            }
+            Ro.Look => { reg[op[1]] = sp; stk[sp] = _Rec { kind: _Bk.Wall, a: op[3], b: pos, c: op[2] }; sp++; pc += 4; }
+            Ro.LookEnd => {
+                let w = reg[op[1]];
+                if stk[w].c == 0 {               // found: forget the choices inside, keep the undo records
+                    pos = stk[w].b;
+                    var to = w;
+                    for i in w + 1..sp { if stk[i].kind == _Bk.Undo { stk[to] = stk[i]; to++; } }
+                    sp = to;
+                    pc += 2;
+                } else {
+                    while sp > w + 1 { sp--; if stk[sp].kind == _Bk.Undo { reg[stk[sp].a] = stk[sp].b; } }
+                    sp = w;
+                    ok = false;
+                }
+            }
+            Ro.Bol => { if pos == 0 || (op[1] != 0 && _line_end(s[pos - 1] as i32)) { pc += 2; } else { ok = false; } }
+            Ro.Eol => { if pos == n || (op[1] != 0 && _line_end(s[pos] as i32)) { pc += 2; } else { ok = false; } }
+            Ro.Word => {
+                let a = pos > 0 && _is_word(s[pos - 1] as i32, op[2]);
+                let b = pos < n && _is_word(s[pos] as i32, op[2]);
+                if (a != b) == (op[1] == 0) { pc += 3; } else { ok = false; }
+            }
+            Ro.Ref, Ro.Ref | Ro.Back => {
+                var g = -1;
+                for i in 0..op[2] { let r = op[3 + i]; if reg[r * 2] >= 0 && reg[r * 2 + 1] >= 0 { g = r; } }
+                if g >= 0 { let to = _ref::<T>(rx, s, n, reg[g * 2], reg[g * 2 + 1], pos, op[1], (op[0] & Ro.Back) != 0); if to < 0 { ok = false; } else { pos = to; } }
+                pc += 3 + op[2];
+            }
+            else => ok = false,
+        }
+        if ok {
+            if sp >= room { if !_grow(sp) { return -1; } stk = _stk.data; room = _stk.cap - 8; }
+            rx_steps--;
+            if rx_steps < 0 && !_more(rx, n) { return -1; }
+            continue;
+        }
+        // go back to the last choice
+        loop {
+            if sp == 0 { return 0; }
+            sp--;
+            rx_steps--;
+            let t = stk + sp;
+            match t.kind {
+                _Bk.Choice => { pc = t.a; pos = t.b; break; }
+                _Bk.Undo => { reg[t.a] = t.b; continue; }
+                _Bk.Wall => { if t.c != 0 { pc = t.a; pos = t.b; break; } continue; }
+                _Bk.Run => {
+                    let r = code + t.a;
+                    let low = t.b; let next = r[4];
+                    var cur = t.c;
+                    let from = cur;
+                    loop {
+                        cur--;
+                        if cur > low && sizeof(T) == 2 && (rx.flags & Rf.U) != 0 && _low_half(s[cur] as i32) && _high_half(s[cur - 1] as i32) { cur--; }
+                        if next < 0 || cur <= low || s[cur] as i32 == next { break; }
+                    }
+                    rx_steps -= (from - cur) >> 3;
+                    if cur < low { continue; }
+                    if cur > low { t.c = cur; sp++; }
+                    else if next >= 0 && s[cur] as i32 != next { continue; }
+                    pos = cur; pc = r[5];
+                    break;
+                }
+                else => {                        // Lazy: take one more
+                    let r = code + t.a;
+                    let next = r[4];
+                    pos = t.b;
+                    var k = t.c;
+                    loop {
+                        pos = _one::<T>(rx, r + 6, s, n, pos);
+                        k++;
+                        rx_steps--;
+                        if pos < 0 || next < 0 || k >= r[2] || (pos < n && s[pos] as i32 == next) { break; }
+                    }
+                    if pos < 0 { continue; }
+                    if k < r[2] { t.b = pos; t.c = k; sp++; }
+                    pc = r[5];
+                    break;
+                }
+            }
+        }
+        if rx_steps < 0 && !_more(rx, n) { return -1; }
+    }
+}
+fn _search<T>(rx: *Rx, s: *T, n: i32, from: i32, sticky: bool) -> i32 {
+    var i = from;
+    let uni = (rx.flags & Rf.U) != 0 && sizeof(T) == 2;
+    if uni && i > 0 && i < n && _low_half(s[i] as i32) && _high_half(s[i - 1] as i32) { i--; }
+    loop {
+        if rx.filter && !sticky {
+            while i < n { let c = s[i] as i32; if c < 256 ? (rx.first[c >> 5] >> (c & 31) & 1) != 0 : rx.wide_first { break; } i++; }
+            if i >= n { return 0; }
+            if uni && i > from && _low_half(s[i] as i32) && _high_half(s[i - 1] as i32) { i++; continue; }
+        }
+        for k in 0..rx.regs { _regs.data[k] = -1; }
+        let r = _run::<T>(rx, s, n, i);
+        if r != 0 || sticky || rx.anchored { return r; }
+        rx_steps--;
+        if rx_steps < 0 { _more(rx, n); }
+        i += uni && i + 1 < n && _high_half(s[i] as i32) && _low_half(s[i + 1] as i32) ? 2 : 1;
+        if i > n { return 0; }
+    }
+}
+// Looks for a match at or (unless sticky) after unit `from`. 1: positions of group g are rx_cap(2g), rx_cap(2g+1),
+// -1 if it took no part; valid until the next call. 0: none. -1: too much work.
+fn rx_exec(rx: *Rx, s: *Str, from: i32, sticky: bool) -> i32 {
+    str_flat(s);
+    if from > s.len { return 0; }
+    if _seen.ptr != null { free(_seen); _seen = null; }                          // a match that was stopped in the middle
+    _regs.reserve(rx.regs);
+    if _stk.cap < 1024 { _stk.reserve(1024); }
+    rx_steps = _PATIENCE; rx.patient = false;
+    let r = str_wide(s) ? _search::<u16>(rx, s.p as *u16, s.len, from, sticky) : _search::<u8>(rx, s.p, s.len, from, sticky);
+    if _stk.cap > 200000 { _stk.free(); }
+    if _seen.ptr != null { free(_seen); _seen = null; }
+    return r;
+}
+fn rx_cap(i: i32) -> i32 { return _regs.data[i]; }

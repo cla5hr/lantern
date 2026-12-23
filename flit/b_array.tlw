@@ -1,0 +1,799 @@
+// Array: constructor, prototype, array iterators. Dense arrays take short cuts; everything
+// else (holes, array-likes, proxies, subclasses) goes through the general property functions.
+import "flit/b_help.tlw";
+import "flit/b_error.tlw";
+import "flit/engine.tlw";
+
+fn _fast(o: *Obj) -> bool { return o.c.cls == Cls.Array && o.elen as u32 == o.len && (o.c.flags & (OF.Frozen | OF.Sparse | OF.NoExtend)) == 0 && (o.aux & 1) == 0; }      // may be changed directly
+fn _clean(vm: *Vm, o: *Obj) -> bool {             // and nothing it inherits from has elements: holes read as undefined, new elements meet no setter
+    if !_fast(o) { return false; }
+    var p = o.shape.proto;
+    while p != null {
+        if p.elen > 0 || (p.c.flags & (OF.Sparse | OF.HostProps)) != 0 || (p.c.cls != Cls.Object && p.c.cls != Cls.Array) { return false; }
+        p = p.shape.proto;
+    }
+    return true;
+}
+fn _cut(a: *Obj, n: i32) { for i in n..a.elen { a.elems[i] = hole(); } a.elen = n; a.len = n as u32; }       // shortens a fast array
+fn _set_len(vm: *Vm, o: *Obj, n: f64) -> bool { return set(vm, js_obj(o), k_length, js_num(n)); }
+fn _too_long(vm: *Vm, add: i32, n: f64) -> Val {
+    var sb: StrBuf;
+    format(&sb, "Pushing ", add, " elements on an array-like of length "); str_out(num_to_str(n), &sb); sb.add(" is disallowed, as the total surpasses 2**53-1");
+    let r = throw_type(vm, sb.str());
+    sb.free();
+    return r;
+}
+
+fn _self(vm: *Vm, this: Val) -> *Obj {           // ToObject(this)
+    if is_obj(this) { return as_obj(this); }
+    if is_nullish(this) {                        // V8 has two ways to say it
+        let n = data_of(vm.callee, k_name);
+        for k in ["concat", "indexOf", "forEach", "filter", "map", "every", "some", "reduce", "reduceRight", "find", "findIndex", "findLast", "findLastIndex"] { if is_str(n) && str_is(as_str(n), k) { return this_obj(vm, this, "Array.prototype."); } }
+    }
+    return to_obj(vm, this);
+}
+fn array_with(vm: *Vm, n: f64, proto: *Obj) -> *Obj {            // ArrayCreate; null = exception
+    if n > 4294967295.0 { throw_range(vm, "Invalid array length"); return null; }
+    let small = n <= 5000000.0;
+    let a = arr_new(vm, small ? n as i32 : 0);
+    if proto != vm.array_proto { set_proto(a, proto); }
+    if !small && !_set_len(vm, a, n) { return null; }
+    return a;
+}
+fn _array(vm: *Vm, this: Val, args: []Val) -> Val {
+    var p = vm.array_proto;
+    if newing(vm) && as_obj(vm.new_target) != vm.callee { p = proto_from_ctor(vm, p); if p == null { return exc(); } }
+    if args.len == 1 && is_num(args[0]) {
+        let n = as_num(args[0]);
+        if n < 0.0 || n != floor(n) { return throw_range(vm, "Invalid array length"); }
+        let a = array_with(vm, n, p);
+        return a == null ? exc() : js_obj(a);
+    }
+    let a = arr_from(vm, args);
+    if p != vm.array_proto { set_proto(a, p); }
+    return js_obj(a);
+}
+// ArraySpeciesCreate
+fn _species(vm: *Vm, o: *Obj, n: f64) -> *Obj {
+    let is = is_array(vm, js_obj(o));
+    if is < 0 { return null; }
+    if is > 0 {
+        var c = get(vm, js_obj(o), k_constructor);
+        if is_exc(c) { return null; }
+        if is_obj(c) { c = get(vm, c, sym_species as PKey); if is_exc(c) { return null; } if c.len == Vt.Null { c = undef(); } }
+        if !is_undef(c) && !(is_obj(c) && as_obj(c) == vm.proto_slots[Ps.ArrayCtor]) {
+            if !constructor(c) { throw_type(vm, "object.constructor[Symbol.species] is not a constructor"); return null; }
+            var a: [1]Val; a[0] = js_num(n);
+            let r = construct(vm, c, a, c);
+            return is_exc(r) ? null : as_obj(r);
+        }
+    }
+    return array_with(vm, n, vm.array_proto);
+}
+fn _is_array(vm: *Vm, this: Val, args: []Val) -> Val { let r = is_array(vm, arg(args, 0)); return r < 0 ? exc() : js_bool(r > 0); }
+fn _new_for(vm: *Vm, c: Val, n: f64) -> *Obj {   // what Array.from and Array.of fill; n < 0: no length argument
+    if !constructor(c) || as_obj(c) == vm.proto_slots[Ps.ArrayCtor] {
+        if n > 4294967295.0 { throw_range(vm, "Invalid array length"); return null; }
+        return array_with(vm, 0.0, vm.array_proto);
+    }
+    var a: [1]Val; a[0] = js_num(n);
+    let r = construct(vm, c, n < 0.0 ? a[..0] : a[..1], c);
+    return is_exc(r) ? null : as_obj(r);
+}
+fn _of(vm: *Vm, this: Val, args: []Val) -> Val {
+    let a = _new_for(vm, this, args.len);
+    if a == null { return exc(); }
+    for i in 0..args.len { if !at_put(vm, a, i, args[i]) { return exc(); } }
+    return _fast(a) || _set_len(vm, a, args.len) ? js_obj(a) : exc();
+}
+fn _from(vm: *Vm, this: Val, args: []Val) -> Val {
+    let src = arg(args, 0); let f = arg(args, 1); let that = arg(args, 2);
+    let map = !is_undef(f);
+    if map && !need_fn(vm, f) { return exc(); }
+    if is_nullish(src) { return not_iterable(vm, src); }
+    let m = get(vm, src, sym_iterator as PKey);
+    if is_exc(m) { return m; }
+    if !is_nullish(m) && !callable(m) { return throw_type(vm, "%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); }
+    var x: [2]Val;
+    if !is_nullish(m) {
+        let a = _new_for(vm, this, -1.0);
+        var it: Iter;
+        if a == null || !iter_with(vm, src, m, &it) { return exc(); }
+        var n = 0;
+        loop {
+            x[0] = undef();
+            let r = iter_more(vm, &it, &x[0]);
+            if r < 0 { return exc(); }
+            if r == 0 { return _fast(a) || _set_len(vm, a, n) ? js_obj(a) : exc(); }
+            var v = x[0];
+            if map { x[1] = js_int(n); v = call(vm, f, that, x); }
+            if is_exc(v) || !at_put(vm, a, n, v) { iter_close(vm, &it); return exc(); }
+            n++;
+        }
+    }
+    let o = to_obj(vm, src);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let a = _new_for(vm, this, n);
+    if a == null { return exc(); }
+    for var i = 0.0; i < n; i += 1.0 {
+        x[0] = at_get(vm, o, i);
+        if is_exc(x[0]) { return exc(); }
+        var v = x[0];
+        if map { x[1] = js_num(i); v = call(vm, f, that, x); }
+        if is_exc(v) || !at_put(vm, a, i, v) { return exc(); }
+    }
+    return _set_len(vm, a, n) ? js_obj(a) : exc();
+}
+
+// Array.fromAsync is easiest to say in JavaScript; the steps scripts could disturb are done by a native function h
+var _from_async_fn: Val;
+const _FROM_ASYNC = "if(m!==undefined&&typeof m!=='function')h(0,m);var s=h(1,x),k=0,a,v,n;if(s){a=h(2,C);for await(v of s){if(m)v=await h(3,m,t,v,k);h(4,a,k++,v)}}else{x=h(5,x);n=h(6,x);a=h(2,C,n);for(;k<n;k++){v=await x[k];if(m)v=await h(3,m,t,v,k);h(4,a,k,v)}}h(7,a,k);return a";
+fn _mark() { gc_mark_val(_from_async_fn); }
+fn _from_async(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(_from_async_fn) { let f = compile_function(vm, "h,C,x,m,t", _FROM_ASYNC, "fromAsync", 2); if is_exc(f) { return f; } _from_async_fn = f; }
+    return call(vm, _from_async_fn, undef(), [js_obj(native_new(vm, "", 0, _step)), this, arg(args, 0), arg(args, 1), arg(args, 2)]);
+}
+fn _step(vm: *Vm, this: Val, args: []Val) -> Val {
+    let x = arg(args, 1);
+    match as_int(args[0]) {
+        0 => return fail_type(vm, "", x, " is not a function"),
+        1 => {                                   // something for await can walk, or undefined for an array-like
+            let s = obj_with(vm, Cls.Object, null);
+            for k in [sym_async_iterator, sym_iterator] {
+                let f = get(vm, x, k as PKey);
+                if is_exc(f) { return f; }
+                if is_nullish(f) { continue; }
+                if !callable(f) { return throw_type(vm, "Array.fromAsync requires that the property of the first argument, items[Symbol.asyncIterator] or items[Symbol.iterator], when exists, be a function"); }
+                def(s, k as PKey, js_obj(data_fn(vm, "", 0, _start, js_obj(arr_from(vm, [f, x])))), Pa.All);
+                return js_obj(s);
+            }
+            return undef();
+        }
+        2 => { let a = args.len > 2 ? _new_for(vm, x, as_num(args[2])) : _new_for(vm, x, -1.0); return a == null ? exc() : js_obj(a); }
+        3 => return call(vm, x, args[2], args[3..]),
+        4 => return at_put(vm, as_obj(x), as_num(args[2]), args[3]) ? undef() : exc(),
+        5 => { let o = to_obj(vm, x); return o == null ? exc() : js_obj(o); }
+        6 => { var n = 0.0; return js_len_of(vm, as_obj(x), &n) ? js_num(n) : exc(); }
+        else => return _set_len(vm, as_obj(x), as_num(args[2])) ? undef() : exc(),
+    }
+}
+fn _start(vm: *Vm, this: Val, args: []Val) -> Val { let d = as_obj(fn_data(vm)); return call(vm, d.elems[0], d.elems[1], null); }
+
+// ---- adding and removing ----
+fn _push(vm: *Vm, this: Val, args: []Val) -> Val {
+    if is_obj(this) && _clean(vm, as_obj(this)) && as_obj(this).elen < 100000000 { let a = as_obj(this); for v in args { arr_push(a, v); } return js_num(a.len); }
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n + args.len > 9007199254740991.0 { return _too_long(vm, args.len, n); }
+    if o.c.cls == Cls.Array && (o.aux & 1) != 0 && (o.c.flags & OF.NoExtend) == 0 { return throw_type(vm, "Cannot assign to read only property 'length' of object '[object Array]'"); }
+    for i in 0..args.len { if !at_set(vm, o, n + i, args[i]) { return exc(); } }
+    return _set_len(vm, o, n + args.len) ? js_num(n + args.len) : exc();
+}
+fn _pop(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    if _fast(o) && o.elen > 0 && o.elems[o.elen - 1].len != Vt.Hole { let v = o.elems[o.elen - 1]; o.elen--; o.elems[o.elen] = hole(); o.len = o.elen as u32; return v; }
+    var n = 0.0;
+    if !js_len_of(vm, o, &n) { return exc(); }
+    if n == 0.0 { return _set_len(vm, o, 0.0) ? undef() : exc(); }
+    let v = at_get(vm, o, n - 1.0);
+    if is_exc(v) || !at_del(vm, o, n - 1.0) || !_set_len(vm, o, n - 1.0) { return exc(); }
+    return v;
+}
+fn _shift(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    if _clean(vm, o) && o.elen > 0 {
+        let v = o.elems[0];                      // the array begins one place further on: nothing is copied, queues can be long
+        o.elems[0] = hole();
+        o.elems += 1; o.ecap--; o.elen--;
+        o.len = o.elen as u32;
+        if o.elen == 0 { o.elems = null; o.ecap = 0; }
+        return v.len == Vt.Hole ? undef() : v;
+    }
+    var n = 0.0;
+    if !js_len_of(vm, o, &n) { return exc(); }
+    if n == 0.0 { return _set_len(vm, o, 0.0) ? undef() : exc(); }
+    let v = at_get(vm, o, 0.0);
+    if is_exc(v) || !_move(vm, o, 1.0, 0.0, n - 1.0) || !at_del(vm, o, n - 1.0) || !_set_len(vm, o, n - 1.0) { return exc(); }
+    return v;
+}
+fn _move(vm: *Vm, o: *Obj, from: f64, to: f64, n: f64) -> bool {  // moves n properties, holes included, in an order that is safe for overlaps
+    let down = from < to;
+    for var k = 0.0; k < n; k += 1.0 {
+        let i = down ? n - 1.0 - k : k;
+        var v = undef();
+        let h = at_find(vm, o, from + i, &v);
+        if h < 0 || (h > 0 && !at_set(vm, o, to + i, v)) || (h == 0 && !at_del(vm, o, to + i)) { return false; }
+    }
+    return true;
+}
+fn _unshift(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    let k = args.len;
+    if _clean(vm, o) && o.elen < 100000000 {
+        elems_reserve(o, o.elen + k);
+        memcopy(o.elems + k, o.elems, o.elen * 8);
+        for i in 0..k { o.elems[i] = args[i]; }
+        o.elen += k; o.len = o.elen as u32;
+        return js_num(o.len);
+    }
+    var n = 0.0;
+    if !js_len_of(vm, o, &n) { return exc(); }
+    if k > 0 {
+        if n + k > 9007199254740991.0 { return _too_long(vm, args.len, n); }
+        if !_move(vm, o, 0.0, k, n) { return exc(); }
+        for i in 0..k { if !at_set(vm, o, i, args[i]) { return exc(); } }
+    }
+    return _set_len(vm, o, n + k) ? js_num(n + k) : exc();
+}
+fn _splice(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var start = 0.0; var del = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_rel(vm, arg(args, 0), n, 0.0, &start) { return exc(); }
+    let add = max(args.len - 2, 0);
+    if args.len == 1 { del = n - start; } else if args.len > 1 { if !to_int(vm, args[1], &del) { return exc(); } del = max(0.0, min(del, n - start)); }
+    if n + add - del > 9007199254740991.0 { return _too_long(vm, args.len, n); }
+    let out = _species(vm, o, del);
+    if out == null { return exc(); }
+    if _clean(vm, o) && n == o.elen && _clean(vm, out) && out != o && out.elen == del as i32 {
+        let s = start as i32; let d = del as i32; let tail = o.elen - s - d;
+        if d > 0 { memcopy(out.elems, o.elems + s, d * 8); }
+        if add > d { elems_reserve(o, o.elen + add - d); }
+        if tail > 0 && add != d { memcopy(o.elems + s + add, o.elems + s + d, tail * 8); }
+        for i in 0..add { o.elems[s + i] = args[i + 2]; }
+        let len = s + add + tail;
+        if len < o.elen { _cut(o, len); } else { o.elen = len; o.len = len as u32; }
+        return js_obj(out);
+    }
+    for var i = 0.0; i < del; i += 1.0 { var v = undef(); let h = at_find(vm, o, start + i, &v); if h < 0 || (h > 0 && !at_put(vm, out, i, v)) { return exc(); } }
+    if !_set_len(vm, out, del) { return exc(); }
+    if add != del {
+        if !_move(vm, o, start + del, start + add, n - start - del) { return exc(); }
+        for var i = n; i > n - del + add; i -= 1.0 { if !at_del(vm, o, i - 1.0) { return exc(); } }
+    }
+    for i in 0..add { if !at_set(vm, o, start + i, args[i + 2]) { return exc(); } }
+    return _set_len(vm, o, n - del + add) ? js_obj(out) : exc();
+}
+fn _to_spliced(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var start = 0.0; var del = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_rel(vm, arg(args, 0), n, 0.0, &start) { return exc(); }
+    let add = max(args.len - 2, 0);
+    if args.len == 1 { del = n - start; } else if args.len > 1 { if !to_int(vm, args[1], &del) { return exc(); } del = max(0.0, min(del, n - start)); }
+    if n + add - del > 9007199254740991.0 { return throw_type(vm, "Invalid array length"); }
+    if n + add - del > 4294967295.0 { return throw_range(vm, "Invalid array length"); }
+    let out = arr_new(vm, 0);
+    for var i = 0.0; i < start; i += 1.0 { let v = at_get(vm, o, i); if is_exc(v) { return v; } arr_push(out, v); }
+    for i in 0..add { arr_push(out, args[i + 2]); }
+    for var i = start + del; i < n; i += 1.0 { let v = at_get(vm, o, i); if is_exc(v) { return v; } arr_push(out, v); }
+    return js_obj(out);
+}
+fn _with(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var i = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_int(vm, arg(args, 0), &i) { return exc(); }
+    if i < 0.0 { i += n; }
+    if i < 0.0 || i >= n { return fail(vm, vm.range_error, "Invalid index : ", js_num(i), ""); }
+    let out = _copy(vm, o, n, i);
+    if out == null { return exc(); }
+    out.elems[i as i32] = arg(args, 1);
+    return js_obj(out);
+}
+fn _copy(vm: *Vm, o: *Obj, n: f64, but: f64) -> *Obj {           // dense copy, holes become undefined; doesn't read element `but`
+    if n > 4294967295.0 || n > 200000000.0 { throw_range(vm, "Invalid array length"); return null; }
+    let out = arr_new(vm, n as i32);
+    if o.elen as f64 >= n { memcopy(out.elems, o.elems, out.elen * 8); }
+    for i in 0..out.elen { if out.elems[i].len == Vt.Hole && i != but { let v = at_get(vm, o, i); if is_exc(v) { return null; } out.elems[i] = v; } }
+    return out;
+}
+fn _concat(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    let out = _species(vm, o, 0.0);
+    if out == null { return exc(); }
+    var n = 0.0;
+    for k in -1..args.len {
+        let e = k < 0 ? js_obj(o) : args[k];
+        var spread = 0;
+        if is_obj(e) {
+            let s = get(vm, e, sym_is_concat as PKey);
+            if is_exc(s) { return s; }
+            spread = is_undef(s) ? is_array(vm, e) : (to_bool(s) ? 1 : 0);
+            if spread < 0 { return exc(); }
+        }
+        if spread == 0 { if n >= 9007199254740991.0 { return _too_long(vm, args.len, n); } if !at_put(vm, out, n, e) { return exc(); } n += 1.0; continue; }
+        let x = as_obj(e);
+        var m = 0.0;
+        if !js_len_of(vm, x, &m) { return exc(); }
+        if n + m > 9007199254740991.0 { return _too_long(vm, args.len, n); }
+        if _clean(vm, x) && _clean(vm, out) && n == out.elen && n + m < 200000000.0 {
+            elems_reserve(out, out.elen + x.elen);
+            memcopy(out.elems + out.elen, x.elems, x.elen * 8);
+            out.elen += x.elen; out.len = out.elen as u32;
+        } else { for var i = 0.0; i < m; i += 1.0 { var v = undef(); let h = at_find(vm, x, i, &v); if h < 0 || (h > 0 && !at_put(vm, out, n + i, v)) { return exc(); } } }
+        n += m;
+    }
+    return (_fast(out) && out.elen == n) || _set_len(vm, out, n) ? js_obj(out) : exc();
+}
+fn _slice(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var a = 0.0; var b = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_rel(vm, arg(args, 0), n, 0.0, &a) || !to_rel(vm, arg(args, 1), n, n, &b) { return exc(); }
+    let count = max(b - a, 0.0);
+    let out = _species(vm, o, count);
+    if out == null { return exc(); }
+    if _clean(vm, o) && b <= o.elen && _clean(vm, out) && out.elen == count { memcopy(out.elems, o.elems + a as i32, out.elen * 8); return js_obj(out); }
+    var k = 0.0;
+    for var i = a; i < b; i += 1.0 { var v = undef(); let h = at_find(vm, o, i, &v); if h < 0 || (h > 0 && !at_put(vm, out, k, v)) { return exc(); } k += 1.0; }
+    return _set_len(vm, out, k) ? js_obj(out) : exc();
+}
+fn _reverse(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if _clean(vm, o) { var i = 0; var j = o.elen - 1; while i < j { let t = o.elems[i]; o.elems[i] = o.elems[j]; o.elems[j] = t; i++; j--; } return js_obj(o); }
+    let half = floor(n / 2.0);
+    for var i = 0.0; i < half; i += 1.0 {
+        let j = n - 1.0 - i;
+        var x = undef(); var y = undef();
+        let a = at_find(vm, o, i, &x);
+        if a < 0 { return exc(); }
+        let b = at_find(vm, o, j, &y);
+        if b < 0 { return exc(); }
+        if b > 0 { if !at_set(vm, o, i, y) { return exc(); } } else if a > 0 && !at_del(vm, o, i) { return exc(); }
+        if a > 0 { if !at_set(vm, o, j, x) { return exc(); } } else if b > 0 && !at_del(vm, o, j) { return exc(); }
+    }
+    return js_obj(o);
+}
+fn _to_reversed(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n > 4294967295.0 { return throw_range(vm, "Invalid array length"); }
+    let out = arr_new(vm, 0);
+    for var i = n - 1.0; i >= 0.0; i -= 1.0 { let v = at_get(vm, o, i); if is_exc(v) { return v; } arr_push(out, v); }
+    return js_obj(out);
+}
+fn _fill(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    let v = arg(args, 0);
+    var n = 0.0; var a = 0.0; var b = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_rel(vm, arg(args, 1), n, 0.0, &a) || !to_rel(vm, arg(args, 2), n, n, &b) { return exc(); }
+    if o.c.cls == Cls.Array && (o.c.flags & (OF.Frozen | OF.Sparse | OF.NoExtend)) == 0 && (o.aux & 1) == 0 && a <= o.elen && b > o.elen && b < 50000000.0 && b <= o.len as f64 {     // new Array(n).fill(0)
+        if !room(b * 8.0) { return throw_range(vm, "Invalid array length"); }
+        elems_reserve(o, b as i32);
+        o.elen = b as i32;
+    }
+    if o.c.cls == Cls.Array && (o.c.flags & (OF.Frozen | OF.Sparse | OF.NoExtend)) == 0 && (o.aux & 1) == 0 && b <= o.elen { for i in a as i32..b as i32 { o.elems[i] = v; } return js_obj(o); }
+    for var i = a; i < b; i += 1.0 { if !at_set(vm, o, i, v) { return exc(); } }
+    return js_obj(o);
+}
+fn _copy_within(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var to = 0.0; var a = 0.0; var b = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_rel(vm, arg(args, 0), n, 0.0, &to) || !to_rel(vm, arg(args, 1), n, 0.0, &a) || !to_rel(vm, arg(args, 2), n, n, &b) { return exc(); }
+    return _move(vm, o, a, to, max(min(b - a, n - to), 0.0)) ? js_obj(o) : exc();
+}
+
+// ---- searching ----
+fn _at(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var i = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || !to_int(vm, arg(args, 0), &i) { return exc(); }
+    if i < 0.0 { i += n; }
+    return i < 0.0 || i >= n ? undef() : at_get(vm, o, i);
+}
+fn _index_of(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    let x = arg(args, 0);
+    var n = 0.0; var i = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n == 0.0 { return js_int(-1); }
+    if !to_rel(vm, arg(args, 1), n, 0.0, &i) { return exc(); }
+    if _clean(vm, o) && (is_int(x) && as_int(x) != 0 || is_obj(x)) {      // equal bits are what counts (no integer but -0 is stored as a double)
+        for k in i as i32..o.elen { let e = o.elems[k]; if e.ptr == x.ptr && e.len == x.len { return js_int(k); } }
+        return js_int(-1);
+    }
+    while i < n { var v = undef(); let h = at_find(vm, o, i, &v); if h < 0 { return exc(); } if h > 0 && strict_eq(v, x) { return js_num(i); } i += 1.0; }
+    return js_int(-1);
+}
+fn _last_index_of(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var i = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n == 0.0 { return js_int(-1); }
+    if args.len > 1 { if !to_int(vm, args[1], &i) { return exc(); } i = i < 0.0 ? n + i : min(i, n - 1.0); } else { i = n - 1.0; }
+    while i >= 0.0 { var v = undef(); let h = at_find(vm, o, i, &v); if h < 0 { return exc(); } if h > 0 && strict_eq(v, arg(args, 0)) { return js_num(i); } i -= 1.0; }
+    return js_int(-1);
+}
+fn _includes(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var i = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n == 0.0 { return js_bool(false); }
+    if !to_rel(vm, arg(args, 1), n, 0.0, &i) { return exc(); }
+    while i < n { let v = at_get(vm, o, i); if is_exc(v) { return v; } if same_value_zero(v, arg(args, 0)) { return js_bool(true); } i += 1.0; }
+    return js_bool(false);
+}
+enum _W { Each, Map, Filter, Some, Every }
+fn _walk(vm: *Vm, this: Val, args: []Val, what: i32) -> Val {    // the methods that call back for every element there is
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let f = arg(args, 0); let that = arg(args, 1);
+    if !need_fn(vm, f) { return exc(); }
+    var out: *Obj = null;
+    if what == _W.Map || what == _W.Filter { out = _species(vm, o, what == _W.Map ? n : 0.0); if out == null { return exc(); } }
+    var x: [3]Val;
+    var to = 0.0;
+    for var i = 0.0; i < n; i += 1.0 {
+        let h = at_find(vm, o, i, &x[0]);
+        if h == 0 { continue; }
+        if h < 0 { return exc(); }
+        let v = x[0];
+        x[1] = js_num(i); x[2] = js_obj(o);
+        let r = call(vm, f, that, x);
+        if is_exc(r) { return r; }
+        match what {
+            _W.Map => { if i < out.elen && _fast(out) { out.elems[i as i32] = r; } else if !at_put(vm, out, i, r) { return exc(); } }
+            _W.Filter => { if to_bool(r) { if !at_put(vm, out, to, v) { return exc(); } to += 1.0; } }
+            _W.Some => { if to_bool(r) { return js_bool(true); } }
+            _W.Every => { if !to_bool(r) { return js_bool(false); } }
+            else => {}
+        }
+    }
+    return out != null ? js_obj(out) : what == _W.Each ? undef() : js_bool(what == _W.Every);
+}
+fn _for_each(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, _W.Each); }
+fn _map(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, _W.Map); }
+fn _filter(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, _W.Filter); }
+fn _some(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, _W.Some); }
+fn _every(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, _W.Every); }
+fn _search(vm: *Vm, this: Val, args: []Val, back: bool, index: bool) -> Val {      // find and its relatives look at holes too
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let f = arg(args, 0); let that = arg(args, 1);
+    if !need_fn(vm, f) { return exc(); }
+    var x: [3]Val;
+    for var k = 0.0; k < n; k += 1.0 {
+        let i = back ? n - 1.0 - k : k;
+        let v = at_get(vm, o, i);
+        if is_exc(v) { return v; }
+        x[0] = v; x[1] = js_num(i); x[2] = js_obj(o);
+        let r = call(vm, f, that, x);
+        if is_exc(r) { return r; }
+        if to_bool(r) { return index ? js_num(i) : v; }
+    }
+    return index ? js_int(-1) : undef();
+}
+fn _find(vm: *Vm, this: Val, args: []Val) -> Val { return _search(vm, this, args, false, false); }
+fn _find_index(vm: *Vm, this: Val, args: []Val) -> Val { return _search(vm, this, args, false, true); }
+fn _find_last(vm: *Vm, this: Val, args: []Val) -> Val { return _search(vm, this, args, true, false); }
+fn _find_last_index(vm: *Vm, this: Val, args: []Val) -> Val { return _search(vm, this, args, true, true); }
+fn _fold(vm: *Vm, this: Val, args: []Val, back: bool) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let f = arg(args, 0);
+    if !need_fn(vm, f) { return exc(); }
+    var x: [4]Val;
+    var have = args.len > 1;
+    x[0] = arg(args, 1);
+    for var k = 0.0; k < n; k += 1.0 {
+        let i = back ? n - 1.0 - k : k;
+        let h = at_find(vm, o, i, have ? &x[1] : &x[0]);
+        if h == 0 { continue; }
+        if h < 0 { return exc(); }
+        if !have { have = true; continue; }
+        x[2] = js_num(i); x[3] = js_obj(o);
+        let r = call(vm, f, undef(), x);
+        if is_exc(r) { return r; }
+        x[0] = r;
+    }
+    return have ? x[0] : throw_type(vm, "Reduce of empty array with no initial value");
+}
+fn _reduce(vm: *Vm, this: Val, args: []Val) -> Val { return _fold(vm, this, args, false); }
+fn _reduce_right(vm: *Vm, this: Val, args: []Val) -> Val { return _fold(vm, this, args, true); }
+fn _flatten(vm: *Vm, out: *Obj, at: *f64, o: *Obj, n: f64, depth: f64, f: Val, that: Val, level: i32) -> bool {
+    if level > 1500 || native_deep() { throw_range(vm, "Maximum call stack size exceeded"); return false; }
+    var x: [3]Val;
+    for var i = 0.0; i < n; i += 1.0 {
+        let h = at_find(vm, o, i, &x[0]);
+        if h < 0 || !go_on(vm) { return false; }
+        if h == 0 { continue; }
+        var v = x[0];
+        if !is_undef(f) { x[1] = js_num(i); x[2] = js_obj(o); v = call(vm, f, that, x); if is_exc(v) { return false; } }
+        if depth > 0.0 && is_obj(v) {
+            let a = is_array(vm, v);
+            if a < 0 { return false; }
+            if a > 0 {
+                var m = 0.0;
+                if !js_len_of(vm, as_obj(v), &m) || !_flatten(vm, out, at, as_obj(v), m, depth - 1.0, undef(), undef(), level + 1) { return false; }
+                continue;
+            }
+        }
+        if !at_put(vm, out, *at, v) { return false; }
+        *at += 1.0;
+    }
+    return true;
+}
+fn _flat(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var d = 1.0; var at = 0.0;
+    if o == null || !js_len_of(vm, o, &n) || (!is_undef(arg(args, 0)) && !to_int(vm, args[0], &d)) { return exc(); }
+    let out = _species(vm, o, 0.0);
+    return out != null && _flatten(vm, out, &at, o, n, d, undef(), undef(), 0) ? js_obj(out) : exc();
+}
+fn _flat_map(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0; var at = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if !need_fn(vm, arg(args, 0)) { return exc(); }
+    let out = _species(vm, o, 0.0);
+    return out != null && _flatten(vm, out, &at, o, n, 1.0, args[0], arg(args, 1), 0) ? js_obj(out) : exc();
+}
+
+// ---- text ----
+// Arrays being joined right now: a cycle gives an empty string. sp: stack pointer where it is done
+struct _Joining { o: *Obj, sp: i32 }
+var _joining: Vec<_Joining>;
+fn texts_stop(sp: i32) { while _joining.len > 0 && _joining.at(_joining.len - 1).sp < sp { _joining.len--; } }           // native code below sp has been left: it will never finish
+fn array_join(vm: *Vm, o: *Obj, n: f64, sep: *Str, locale: bool) -> Val {
+    for &p in _joining.items() { if p.o == o { return js_str(str_empty); } }
+    if n * sep.len > TEXT_MAX { return throw_range(vm, "Invalid string length"); }
+    if !go_on(vm) { return exc(); }
+    _joining.push(_Joining { o: o, sp: stack_pointer() as i32 });
+    var u: Units;
+    var ok = true;
+    for var i = 0.0; i < n; i += 1.0 {
+        if i > 0.0 { u.add(sep, 0, sep.len); }
+        let v = at_get(vm, o, i);
+        if is_exc(v) { ok = false; break; }
+        if is_nullish(v) { continue; }
+        var s: *Str = null;
+        if locale && !is_str(v) { let t = invoke(vm, v, _k_locale(), null); if is_exc(t) { ok = false; break; } s = to_str(vm, t); } else { s = to_str(vm, v); }
+        if s == null { ok = false; break; }
+        u.add(s, 0, s.len);
+        if u.len > TEXT_MAX { throw_range(vm, "Invalid string length"); ok = false; break; }
+    }
+    _joining.pop();
+    let s = u.str();
+    return ok ? js_str(s) : exc();
+}
+fn _k_locale() -> PKey { return atom("toLocaleString"); }
+fn _join(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let sep = is_undef(arg(args, 0)) ? str_char(',') : to_str(vm, args[0]);
+    return sep == null ? exc() : array_join(vm, o, n, sep, false);
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    let f = get(vm, js_obj(o), k_join);
+    if is_exc(f) { return f; }
+    if !callable(f) { return object_text(vm, js_obj(o)); }
+    return call(vm, f, js_obj(o), args[..0]);
+}
+fn _to_locale_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _self(vm, this);
+    var n = 0.0;
+    return o == null || !js_len_of(vm, o, &n) ? exc() : array_join(vm, o, n, str_char(','), true);
+}
+
+// ---- sorting: a stable merge sort that calls as few comparisons as it can ----
+// p holds n entries of w Vals each. With a comparator w is 1; without one, entries are (key string, value) or just strings.
+fn _before(vm: *Vm, f: Val, a: Val, b: Val) -> i32 {              // 1 if a must come before b, -1 exception
+    if is_undef(f) { return str_order(as_str(a), as_str(b)) < 0 ? 1 : 0; }
+    var x: [2]Val;
+    x[0] = a; x[1] = b;
+    let r = call(vm, f, undef(), x);
+    if is_int(r) { return as_int(r) < 0 ? 1 : 0; }
+    var d = 0.0;
+    if is_exc(r) || !to_num(vm, r, &d) { return -1; }
+    return d < 0.0 ? 1 : 0;
+}
+fn merge_sort(vm: *Vm, p: *Val, n: i32, w: i32, f: Val) -> bool {
+    let run = 6;
+    for var s = 0; s < n; s += run {             // short runs by insertion
+        for i in s + 1..min(s + run, n) {
+            let a = p[i * w]; let b = p[i * w + w - 1];
+            var j = i;
+            while j > s { let r = _before(vm, f, a, p[(j - 1) * w]); if r < 0 { return false; } if r == 0 { break; } j--; }
+            if j == i { continue; }
+            memcopy(p + (j + 1) * w, p + j * w, (i - j) * w * 8);
+            p[j * w] = a; p[j * w + w - 1] = b;
+        }
+    }
+    if n <= run { return true; }
+    let t = vals(gc_vals(n * w));
+    for var k = run; k < n; k *= 2 {
+        for var s = 0; s + k < n; s += 2 * k {
+            let m = s + k; let e = min(m + k, n);
+            let first = _before(vm, f, p[m * w], p[(m - 1) * w]);
+            if first < 0 { return false; }
+            if first == 0 { continue; }          // already in order
+            memcopy(t + s * w, p + s * w, k * w * 8);
+            var a = s; var b = m; var to = s;
+            while a < m && b < e {
+                let r = _before(vm, f, p[b * w], t[a * w]);
+                if r < 0 { memcopy(p + to * w, t + a * w, (m - a) * w * 8); return false; }
+                if r > 0 { p[to * w] = p[b * w]; p[to * w + w - 1] = p[b * w + w - 1]; b++; } else { p[to * w] = t[a * w]; p[to * w + w - 1] = t[a * w + w - 1]; a++; }
+                to++;
+            }
+            memcopy(p + to * w, t + a * w, (m - a) * w * 8);
+        }
+    }
+    return true;
+}
+fn _by_number(f: Val) -> i32 {                    // 1: the function is (a, b) => a - b, -1: b - a, 0: something else
+    if as_obj(f).c.cls != Cls.Function || func_data(as_obj(f)).native != null { return 0; }
+    let c = func_data(as_obj(f)).code as *JCode;
+    if (c.flags & (Jf.Ctor | Jf.Async | Jf.Gen)) != 0 || (c.start[0] & 255) != Bc.Sub || (c.start[1] & 255) != Bc.Ret || (c.start[0] >> 8 & 255) != (c.start[1] >> 8 & 255) { return 0; }
+    let x = c.start[0] >> 16;
+    return x == 0x0201 ? 1 : x == 0x0102 ? -1 : 0;
+}
+fn _after(a: Val, b: Val, up: bool) -> bool {     // must a come after b? A difference that is no number counts as 0
+    if is_int(a) && is_int(b) { return up ? as_int(a) > as_int(b) : as_int(a) < as_int(b); }
+    let d = up ? as_num(a) - as_num(b) : as_num(b) - as_num(a);
+    return d > 0.0;
+}
+fn _sort_numbers(p: *Val, t: *Val, n: i32, up: bool) {           // a stable merge sort; t: room for n
+    for var s = 0; s < n; s += 8 { ticks(6); for i in s + 1..min(s + 8, n) { let v = p[i]; var j = i; while j > s && _after(p[j - 1], v, up) { p[j] = p[j - 1]; j--; } p[j] = v; } }
+    for var w = 8; w < n; w *= 2 {
+        for var s = 0; s + w < n; s += 2 * w {
+            let mid = s + w; let end = min(mid + w, n);
+            if !_after(p[mid - 1], p[mid], up) { ticks(1); continue; }
+            ticks(w);
+            memcopy(t, p + s, w * 8);
+            var i = 0; var j = mid; var k = s;
+            while i < w { if j < end && _after(t[i], p[j], up) { p[k] = p[j]; j++; } else { p[k] = t[i]; i++; } k++; }
+        }
+    }
+}
+fn sort_values(vm: *Vm, a: *Obj, f: Val) -> bool {               // sorts a dense array of our own; undefined goes last
+    var n = 0;
+    for i in 0..a.elen { if !is_undef(a.elems[i]) { a.elems[n] = a.elems[i]; n++; } }
+    for i in n..a.elen { a.elems[i] = undef(); }
+    if !is_undef(f) {
+        let way = n > 6 ? _by_number(f) : 0;     // (a, b) => a - b over numbers calls nothing that a script could notice
+        if way != 0 {
+            var nums = true;
+            for i in 0..n { if !is_num(a.elems[i]) { nums = false; break; } }
+            if nums { _sort_numbers(a.elems, vals(gc_vals(n)), n, way > 0); return true; }
+        }
+        return merge_sort(vm, a.elems, n, 1, f);
+    }
+    var all = true;
+    for i in 0..n { if !is_str(a.elems[i]) { all = false; break; } }
+    if all { return merge_sort(vm, a.elems, n, 1, f); }
+    let p = vals(gc_vals(n * 2));
+    for i in 0..n { let s = to_str(vm, a.elems[i]); if s == null { return false; } p[i * 2] = js_str(s); p[i * 2 + 1] = a.elems[i]; }
+    if !merge_sort(vm, p, n, 2, f) { return false; }
+    for i in 0..n { a.elems[i] = p[i * 2 + 1]; }
+    return true;
+}
+fn _check_cmp(vm: *Vm, f: Val) -> bool {
+    if is_undef(f) || callable(f) { return true; }
+    fail_type(vm, "The comparison function must be either a function or undefined: ", f, "");
+    return false;
+}
+fn _sort(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_check_cmp(vm, arg(args, 0)) { return exc(); }
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    if n < 2.0 { return js_obj(o); }
+    let list = arr_new(vm, 0);
+    for var i = 0.0; i < n; i += 1.0 { var v = undef(); let h = at_find(vm, o, i, &v); if h < 0 { return exc(); } if h > 0 { arr_push(list, v); } }
+    if !sort_values(vm, list, arg(args, 0)) { return exc(); }
+    for i in 0..list.elen { if i < o.elen && _fast(o) && o.elems[i].len != Vt.Hole { o.elems[i] = list.elems[i]; } else if !at_set(vm, o, i, list.elems[i]) { return exc(); } }
+    for var i = list.elen as f64; i < n; i += 1.0 { if !at_del(vm, o, i) { return exc(); } }
+    return js_obj(o);
+}
+fn _to_sorted(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_check_cmp(vm, arg(args, 0)) { return exc(); }
+    let o = _self(vm, this);
+    var n = 0.0;
+    if o == null || !js_len_of(vm, o, &n) { return exc(); }
+    let out = _copy(vm, o, n, -1.0);
+    return out != null && sort_values(vm, out, arg(args, 0)) ? js_obj(out) : exc();
+}
+
+// ---- iterators ----
+// Cls.Iterator objects: data = the array, len = next index, aux = It; data null when finished.
+enum Itk { Keys = 1, Values, Entries, Str, MapKeys, MapValues, MapEntries, SetKeys, SetValues, SetEntries, RegExp, Helper, Wrap, Zip }   // also used by the other iterators
+fn _iterator(vm: *Vm, this: Val, kind: i32) -> Val {
+    let o = _self(vm, this);
+    if o == null { return exc(); }
+    let it = obj_with(vm, Cls.Iterator, vm.array_iterator_proto);
+    it.data = o; it.aux = kind;
+    return js_obj(it);
+}
+fn arr_values(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Itk.Values); }
+fn _keys(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Itk.Keys); }
+fn _entries(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Itk.Entries); }
+fn arr_iter_next(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.Iterator || as_obj(this).aux > Itk.Entries { return wrong_this(vm, "Array Iterator.prototype.next", this); }
+    let it = as_obj(this);
+    let o = it.data as *Obj;
+    if o == null { return iter_result(vm, undef(), true); }
+    let i = it.len;                              // before the length, which can be a getter that uses this iterator
+    let direct = vm.direct; vm.direct = 0;
+    var n = 0.0;
+    if o.c.cls == Cls.TypedArray { if typed_gone(o) { return throw_type(vm, "Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer"); } n = o.len; }
+    else if !js_len_of(vm, o, &n) { return exc(); }
+    if i as f64 >= n { it.data = null; vm.direct = direct; return iter_result(vm, undef(), true); }
+    it.len = i + 1;
+    if it.aux == Itk.Keys { vm.direct = direct; return iter_result(vm, js_num(i), false); }
+    let v = at_get(vm, o, i);
+    if is_exc(v) { return v; }
+    vm.direct = direct;
+    if it.aux == Itk.Values { return iter_result(vm, v, false); }
+    return iter_result(vm, pair(vm, js_num(i), v), false);
+}
+fn pair(vm: *Vm, a: Val, b: Val) -> Val { let e = arr_new(vm, 2); e.elems[0] = a; e.elems[1] = b; return js_obj(e); }
+
+fn array_init(vm: *Vm) {
+    _from_async_fn = undef();
+    gc_tracer(_mark);
+    let p = vm.array_proto;
+    let c = ctor_new(vm, "Array", 1, _array, p);
+    vm.proto_slots[Ps.ArrayCtor] = c;
+    method(vm, c, "isArray", 1, _is_array);
+    method(vm, c, "from", 1, _from);
+    method(vm, c, "fromAsync", 1, _from_async);
+    method(vm, c, "of", 0, _of);
+    species_getter(vm, c);
+    method(vm, p, "at", 1, _at);
+    method(vm, p, "concat", 1, _concat);
+    method(vm, p, "copyWithin", 2, _copy_within);
+    method(vm, p, "fill", 1, _fill);
+    method(vm, p, "find", 1, _find);
+    method(vm, p, "findIndex", 1, _find_index);
+    method(vm, p, "findLast", 1, _find_last);
+    method(vm, p, "findLastIndex", 1, _find_last_index);
+    method(vm, p, "lastIndexOf", 1, _last_index_of);
+    method(vm, p, "pop", 0, _pop);
+    method(vm, p, "push", 1, _push);
+    method(vm, p, "reverse", 0, _reverse);
+    method(vm, p, "shift", 0, _shift);
+    method(vm, p, "unshift", 1, _unshift);
+    method(vm, p, "slice", 2, _slice);
+    method(vm, p, "sort", 1, _sort);
+    method(vm, p, "splice", 2, _splice);
+    method(vm, p, "includes", 1, _includes);
+    method(vm, p, "indexOf", 1, _index_of);
+    method(vm, p, "join", 1, _join);
+    method(vm, p, "keys", 0, _keys);
+    method(vm, p, "entries", 0, _entries);
+    let values = method(vm, p, "values", 0, arr_values);
+    def(p, sym_iterator as PKey, js_obj(values), Pa.Hidden);
+    method(vm, p, "forEach", 1, _for_each);
+    method(vm, p, "filter", 1, _filter);
+    method(vm, p, "flat", 0, _flat);
+    method(vm, p, "flatMap", 1, _flat_map);
+    method(vm, p, "map", 1, _map);
+    method(vm, p, "every", 1, _every);
+    method(vm, p, "some", 1, _some);
+    method(vm, p, "reduce", 1, _reduce);
+    method(vm, p, "reduceRight", 1, _reduce_right);
+    method(vm, p, "toReversed", 0, _to_reversed);
+    method(vm, p, "toSorted", 1, _to_sorted);
+    method(vm, p, "toSpliced", 2, _to_spliced);
+    method(vm, p, "with", 2, _with);
+    vm.proto_slots[Ps.ArrayToString] = method(vm, p, "toString", 0, _to_string);
+    method(vm, p, "toLocaleString", 0, _to_locale_string);
+    let u = obj_with(vm, Cls.Object, null);
+    for k in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] { put(u, k, js_bool(true)); }
+    def(p, sym_unscopables as PKey, js_obj(u), Pa.Config);
+    vm.classes[Cls.Iterator].trace = trace_data;
+    method(vm, vm.array_iterator_proto, "next", 0, arr_iter_next).c.flags |= OF.Quick;
+    tag(vm.array_iterator_proto, "Array Iterator");
+}

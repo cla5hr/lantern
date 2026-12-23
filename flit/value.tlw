@@ -1,0 +1,140 @@
+// Flit, the JavaScript engine: values, heap cells and the engine state.
+//
+// A Val is 8 bytes and travels in two registers. It borrows the slice type for that: .ptr is
+// the payload and .len the tag. Never index a Val. A tag of 0xFFFFFFF0 or more (as u32) marks a
+// special value; anything else is the high word of a double whose low word is .ptr.
+import "lib/std.tlw";
+
+type Val = []Cell;
+enum Vt { Int = -1, Obj = -2, Str = -3, Bool = -4, Null = -5, Undef = -6, Sym = -7, Hole = -8, Exc = -9, Big = -10 }
+// Int: .ptr is an i32. Hole: missing array element / variable not initialised yet. Exc: "an
+// exception is pending in vm.exc"; every function returning Val may return it, and the caller must
+// check with is_exc and pass it on.
+
+fn num_tag(t: i32) -> bool { return t as u32 < 0xFFFFFFF0 || t == Vt.Int; }
+fn is_num(v: Val) -> bool { return v.len as u32 < 0xFFFFFFF0 || v.len == Vt.Int; }
+fn is_int(v: Val) -> bool { return v.len == Vt.Int; }
+fn is_dbl(v: Val) -> bool { return v.len as u32 < 0xFFFFFFF0; }
+fn is_obj(v: Val) -> bool { return v.len == Vt.Obj; }
+fn is_str(v: Val) -> bool { return v.len == Vt.Str; }
+fn is_undef(v: Val) -> bool { return v.len == Vt.Undef; }
+fn is_nullish(v: Val) -> bool { return v.len == Vt.Undef || v.len == Vt.Null; }
+fn is_exc(v: Val) -> bool { return v.len == Vt.Exc; }
+
+fn undef() -> Val { return slice_of(null as *Cell, Vt.Undef); }
+fn js_null() -> Val { return slice_of(null as *Cell, Vt.Null); }
+fn hole() -> Val { return slice_of(null as *Cell, Vt.Hole); }
+fn exc() -> Val { return slice_of(null as *Cell, Vt.Exc); }
+fn js_bool(b: bool) -> Val { return slice_of((b as i32) as *Cell, Vt.Bool); }
+fn js_int(i: i32) -> Val { return slice_of(i as *Cell, Vt.Int); }
+fn js_dbl(d: f64) -> Val {                       // keeps -0 and fractions as doubles, NaN canonical
+    if d != d { return slice_of(null as *Cell, 0x7FF80000); }
+    return slice_of(f64_lo(d) as *Cell, f64_hi(d) as i32);
+}
+fn js_num(d: f64) -> Val {                       // the normal way to return a number
+    let i = d as i32;
+    if i as f64 == d && (i != 0 || f64_hi(d) == 0) { return js_int(i); }
+    return js_dbl(d);
+}
+fn js_obj(o: *Obj) -> Val { return slice_of(o as *Cell, Vt.Obj); }
+fn js_str(s: *Str) -> Val { return slice_of(s as *Cell, Vt.Str); }
+fn js_sym(s: *Sym) -> Val { return slice_of(s as *Cell, Vt.Sym); }
+
+fn as_int(v: Val) -> i32 { return v.ptr as i32; }
+fn as_num(v: Val) -> f64 { return v.len == Vt.Int ? v.ptr as i32 as f64 : f64_make(v.ptr as u32, v.len as u32); }  // v must be a number
+fn as_obj(v: Val) -> *Obj { return v.ptr as *Obj; }
+fn as_str(v: Val) -> *Str { return v.ptr as *Str; }
+fn as_sym(v: Val) -> *Sym { return v.ptr as *Sym; }
+fn same_bits(a: Val, b: Val) -> bool { return a.ptr == b.ptr && a.len == b.len; }
+
+// ---- heap cells ---------------------------------------------------------------------------
+enum Ck { Free = 0, Str, Obj, Shape, Vals, Bytes, Sym, Accessor, Custom }
+struct Cell { kind: u8, mark: u8, flags: u8, cls: u8 }
+struct Vals { c: Cell, n: i32 }                  // header of an array of n values the collector scans: see vals()
+struct Bytes { c: Cell, n: i32 }                 // header of n raw bytes: see raw()
+fn vals(v: *Vals) -> *Val { return (v + 1) as *Val; }
+fn raw(b: *Bytes) -> *u8 { return (b + 1) as *u8; }
+// Custom cells: the word after the header points at a CellType. For anything that isn't an object.
+struct CellType { name: str, trace: fn(*Cell), finish: fn(*Cell) }
+struct Custom { c: Cell, ct: *CellType }
+
+// Strings are sequences of 16-bit units, stored one byte per unit when all are < 256.
+enum SF { Wide = 1, Rope = 2, Atom = 4, Index = 8 }
+struct Str { c: Cell, hash: u32, len: i32, p: *u8, l: *Cell, r: *Cell }  // Rope: l, r are the halves. Else l keeps p alive
+struct Sym { c: Cell, hash: u32, desc: *Str, spare: i32 }
+type PKey = *Cell;                                // property key: an atom (Str) or a Sym. Integer indices are separate
+
+// Property attributes
+enum Pa { Write = 1, Enum = 2, Config = 4, Accessor = 8, All = 7, Hidden = 5 }   // Hidden = write | config, as for built-in methods
+enum Sf { Private = 1 }                          // Sym.c.flags: a private name (#x) of a class; own_keys and proxies never see it
+struct Accessor { c: Cell, spare: i32, get: *Obj, set: *Obj }
+struct Prop { key: PKey, attr: i32 }
+struct Shape {
+    c: Cell, proto: *Obj, n: i32,                // n properties; property i lives in slots[i]
+    parent: *Shape, prop: Prop,                  // the last property added
+    list: *Bytes,                                // n Props in order (built on demand or owned if Dict)
+    index: *Bytes, imask: i32,                   // hash index over list: i32 position + 1
+    kids: *Bytes, nkids: i32                     // shapes made from this one
+}
+enum ShF { Dict = 1 }                            // shape owned by one object and changed in place
+
+// Object classes. Classes >= 32 are for the embedder (DOM wrappers and so on).
+enum Cls {
+    Object = 0, Function, Array, Error, Boolean, Number, String, Symbol, Date, RegExp, Map, Set, WeakMap, WeakSet,
+    ArrayBuffer, TypedArray, DataView, Promise, Generator, Proxy, Arguments, Iterator, WeakRef, BigInt, Namespace, Host = 32
+}
+enum OF { NoExtend = 1, Callable = 2, Ctor = 4, Frozen = 8, HostProps = 16, Proto = 32, Sparse = 64, Quick = 128 }  // in c.flags
+// Quick: a built-in function whose work doesn't grow with the text or array it is called on; as an iterator's `next`, one that knows vm.direct
+// Frozen: dense elements are read-only and permanent. Proto: used as a prototype (changes bump vm.epoch, which empties caches).
+// Sparse: elements live in a table at `raw` (see "sparse elements" in object.tlw) and elen is 0.
+struct Obj {
+    c: Cell, shape: *Shape, slots: *Val, cap: i32,   // named properties; slots points at `own` or into a Vals cell
+    elems: *Val, elen: i32, ecap: i32,               // dense elements 0..elen (Hole = absent); used by arrays and plain objects
+    len: u32,                                        // Array: the length property
+    data: *void,                                     // class specific; traced through vm.classes[cls].trace
+    aux: i32,
+    raw: *u8,                                        // TypedArray: address of element 0 (len = length in elements, aux = kind); sparse elements
+    root: *Shape,                                    // empty shape of the objects that have this one as prototype
+    own: [4]Val
+}
+type Native = fn(*Vm, Val, []Val) -> Val;        // (vm, this, args). vm.callee, vm.new_target are set too
+struct ClassInfo {
+    name: str, trace: fn(*Obj), finish: fn(*Obj),
+    // For objects with OF.HostProps: called before ordinary lookup. Return Hole to fall through.
+    get: fn(*Vm, *Obj, PKey, u32) -> Val,             // key null: index in the last argument
+    set: fn(*Vm, *Obj, PKey, u32, Val) -> i32,        // 1 handled, 0 fall through, -1 exception
+    keys: fn(*Vm, *Obj, *Vec<Val>),                  // extra own enumerable keys
+    del: fn(*Vm, *Obj, PKey, u32) -> i32             // 1 handled, 0 fall through, -1 exception; may be null
+}
+struct JsJob { f: fn(*Vm, *Val), a: [4]Val }       // microtask
+
+struct Vm {
+    global: *Obj, exc: Val, callee: *Obj, new_target: Val,
+    object_proto: *Obj, function_proto: *Obj, array_proto: *Obj, string_proto: *Obj, number_proto: *Obj,
+    boolean_proto: *Obj, symbol_proto: *Obj, error_proto: *Obj, iterator_proto: *Obj, array_iterator_proto: *Obj,
+    generator_proto: *Obj, async_generator_proto: *Obj, promise_proto: *Obj, regexp_proto: *Obj, date_proto: *Obj, map_proto: *Obj, set_proto: *Obj,
+    bigint_proto: *Obj, async_iterator_proto: *Obj, proto_slots: [32]*Obj,       // proto_slots: free for builtins
+    type_error: *Obj, range_error: *Obj, syntax_error: *Obj, reference_error: *Obj,   // constructors' prototypes
+    lex: *Obj,                                   // let, const and class at the top level of scripts: a property each
+    imul: *Obj, char_code: *Obj,                 // the original Math.imul and String.prototype.charCodeAt, which calls do themselves
+    has_instance: *Obj,                          // the original Function.prototype[Symbol.hasInstance]
+    result_shape: *Shape, func_shape: *Shape, class_shape: *Shape, short_shape: *Shape, async_shape: *Shape, gen_shape: *Shape, agen_shape: *Shape, thrower: *Obj,       // see vm.tlw and iter_setup
+    classes: [64]ClassInfo,                      // (from object_proto to here everything is a cell: see gc_run)
+    direct: i32, direct_done: bool,              // see iter_result
+    shape0: *Shape,                              // empty shape with object_proto
+    jobs: Vec<JsJob>, job_at: i32,
+    depth: i32,                                  // nesting of native calls, for "too much recursion"
+    stop: bool,                                  // set by the embedder to abort a running script
+    on_log: fn(*Vm, i32, str),                   // console output: level 0 log 1 warn 2 error
+    host: *void, seed: u32,
+    on_poll: fn(*Vm) -> bool, fuel: i32,         // called now and then while a script runs (about every 50 ms); true = abort the script
+    epoch: i32,                                  // changes whenever a prototype or the global object changes shape
+    fp: *Val, ip: *u32, stack: *Val, stack_end: *Val,     // the interpreter's own stack: see vm.tlw
+    // modules (module.tlw): writes the address of module `spec`, as named in `from`, to out; false = impossible, out may say why
+    on_resolve: fn(*Vm, str, str, *StrBuf) -> bool,
+    on_fetch: fn(*Vm, str, i32),                 // address and kind (0 JavaScript, 1 JSON, 2 else) of a file that is needed: module_arrived or module_failed is the answer
+    import_call: fn(*Vm, Val, Val, *void) -> Val, import_meta: fn(*Vm, *void) -> Val, started: *void, started_env: *void,
+    credit: i32,                                 // units of fuel until the clock is looked at
+    ret: Val, polled: i32, blame: bool, in_jobs: bool, aborted: bool,        // aborted: the pending exception can't be caught
+    again: bool                                  // scripts may declare a name that another one has declared with let or const (for the prompt)
+}

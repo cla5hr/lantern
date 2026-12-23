@@ -1,0 +1,565 @@
+// The rarer instructions, out of the main loop. cold() returns 0: exception, 1: go on at vm.ip (perhaps
+// in another frame), 2: leave run() with vm.ret.
+import "flit/ops.tlw";
+import "flit/vm.tlw";
+import "flit/engine.tlw";
+
+var regexp_make: fn(*Vm, *Str, *Str) -> Val;     // set by builtins: makes a RegExp from source text and flags
+
+fn vm_cold(vm: *Vm, fp: *Val, ip: *u32, w: u32) -> i32 {
+    let bn = ((w >> 16) & 255) as i32; let cn = (w >> 24) as i32;
+    let a = fp + ((w >> 8) & 255) as i32; let b = fp + bn; let c = fp + cn;
+    var next = 1;                                // words of this instruction
+    match (w & 255) as i32 {
+        Bc.Nop => {}
+        Bc.UndefN => { for j in 0..bn { a[j] = undef(); } }
+        Bc.In => {
+            let o = *c;
+            if !is_obj(o) { var sb: StrBuf; sb.add("Cannot use 'in' operator to search for '"); let s = is_str(*b) || is_num(*b) ? to_str(vm, *b) : null; if s != null { str_out(s, &sb); } else { describe_val(vm, *b, &sb); } sb.add("' in "); if is_str(o) { str_out(as_str(o), &sb); } else { describe_val(vm, o, &sb); } throw_type(vm, sb.str()); sb.free(); return 0; }
+            var i: u32 = 0;
+            let k = key_of(vm, *b, &i);
+            if key_bad(k) { return 0; }
+            let r = has_key(vm, as_obj(o), k, i);
+            if r < 0 { return 0; }
+            *a = js_bool(r == 1);
+        }
+        Bc.InstanceOf => { let r = instance_of(vm, *b, *c); if r < 0 { return 0; } *a = js_bool(r == 1); }
+
+        // ---- environments and functions ----
+        Bc.GetEnvW => { *a = vals((*b).ptr as *Vals)[ip[1] as i32]; next = 2; }
+        Bc.SetEnvW => { vals((*b).ptr as *Vals)[ip[1] as i32] = *a; next = 2; }
+        Bc.GetUpW, Bc.SetUpW => {
+            var e = (*(fp - 1)).ptr;
+            for j in 0..bn { e = (*vals(e as *Vals)).ptr; }
+            let p = vals(e as *Vals) + ip[1] as i32;
+            if (w & 255) as i32 == Bc.GetUpW { *a = *p; } else { *p = *a; }
+            next = 2;
+        }
+        Bc.NewEnv => {
+            let n = ip[1] as i32;
+            let e = gc_vals(n + 1);
+            let p = vals(e);
+            p[0] = slice_of(bn == NO_REG ? (*(fp - 1)).ptr : (*b).ptr, Vt.Hole);
+            for j in 1..n + 1 { p[j] = undef(); }
+            *a = slice_of(e as *Cell, Vt.Hole);
+            next = 2;
+        }
+        Bc.CopyEnv => { let old = (*a).ptr as *Vals; let e = gc_vals(old.n); memcopy(vals(e), vals(old), old.n * 8); *a = slice_of(e as *Cell, Vt.Hole); }
+        Bc.Closure => {
+            let code = ip[1] as *JCode;
+            let o = closure_new(vm, code, bn == NO_REG ? (*(fp - 1)).ptr : (*b).ptr);
+            if (code.flags & Jf.Arrow) != 0 { func_data(o).home = func_data(as_obj(*(fp - 3))).home; }
+            *a = js_obj(o);
+            next = 2;
+        }
+        Bc.CallSpread, Bc.NewSpread, Bc.SuperCall, Bc.SuperSpread => {
+            let r = _spread(vm, b, (w & 255) as i32, cn);
+            if r != 2 { return r; }
+            *a = vm.ret;
+        }
+        Bc.CallEval => {                         // followed by an ordinary Call, for when it isn't the real eval
+            let f = *b;
+            next = 3;
+            if is_obj(f) && as_obj(f).c.cls == Cls.Function && func_data(as_obj(f)).native == js_eval {
+                let x = cn == 0 || cn == 255 && as_obj(b[4]).elen == 0 ? undef() : cn == 255 ? as_obj(b[4]).elems[0] : b[4];
+                let e = (ip[2] & 255) as i32;
+                let r = eval_direct(vm, x, ip[1] as *Vals, e == NO_REG ? (*(fp - 1)).ptr : fp[e].ptr, ((ip[2] & 256) != 0 ? Jf.Strict as i32 : 0) | ((ip[2] & 512) != 0 ? Jf.InParams as i32 : 0), fp);
+                if is_exc(r) { return 0; }
+                *a = r;
+                next = 4;
+            }
+        }
+        Bc.Args => {
+            let h = *(fp - 2); let argc = h.len & FF_COUNT;
+            var rest = undef(); var args = undef();
+            if bn != NO_REG { rest = js_obj(arr_from(vm, slice_of(fp + (1 + cn), max(argc - cn, 0)))); }
+            if ((w >> 8) & 255) as i32 != NO_REG { args = js_obj(_arguments(vm, fp, argc)); }
+            if bn != NO_REG { *b = rest; }
+            if !is_undef(args) { *a = args; }
+            next = 2;
+        }
+        Bc.MapArgs => {
+            let o = as_obj(*a); let n = min(bn, o.elen);
+            if n > 0 {
+                let m = gc_vals(n + 1); let p = vals(m);
+                p[0] = slice_of(fp[cn].ptr, Vt.Hole);
+                for j in 0..n { let slot = ip[1 + j] as i32; p[1 + j] = js_int(slot); if slot != 0 { o.elems[j] = hole(); } }
+                o.data = m; o.c.flags |= OF.HostProps;
+            }
+            next = 1 + bn;
+        }
+        Bc.LoadTarget => { let h = *(fp - 2); *a = (h.len & Ff.Construct) == 0 ? undef() : (h.len & Ff.Target) != 0 ? vm.new_target : *(fp - 3); }
+        Bc.LoadFunc => { *a = *(fp - 3); }
+        Bc.CheckThis => {
+            let here = (*a).len != Vt.Hole;
+            if bn == 0 && !here { throw_ref(vm, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); return 0; }
+            if bn == 1 && here { throw_ref(vm, "Super constructor may only be called once"); return 0; }
+        }
+        Bc.CtorRet => {
+            if !is_obj(*a) {                     // thrown after the function is left: no handler of its own sees it
+                let c = frame_code(fp); let end = c.start + c.nwords;
+                if !is_undef(*a) { throw_type(vm, "Derived constructors may only return object or undefined"); vm.ip = end; return 0; }
+                if (*fp).len == Vt.Hole { throw_ref(vm, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"); vm.ip = end; return 0; }
+                *a = *fp;
+            }
+        }
+
+        // ---- names of scripts ----
+        Bc.DeclLex => {
+            let k = ip[1] as PKey;
+            let i = own_find(vm.global, k);
+            if vm.again { let j = own_find(vm.lex, k); if j >= 0 { own_delete(vm.lex, j); } }
+            else if own_find(vm.lex, k) >= 0 || i >= 0 && (own_attr(vm.global, i) & Pa.Config) == 0 { throw_named(vm, vm.syntax_error, "Identifier '", k as *Str, "' has already been declared"); return 0; }
+            if (bn & 4) == 0 { own_add(vm.lex, k, hole(), bn == 1 ? Pa.Enum : Pa.Enum | Pa.Write); }
+            next = 2;
+        }
+        Bc.DeclVar, Bc.DeclFunc => {
+            let k = ip[1] as PKey; let g = vm.global; let fun = (w & 255) as i32 == Bc.DeclFunc; let soft = (bn & 2) != 0;
+            next = 2;
+            if vm.again && !soft { let j = own_find(vm.lex, k); if j >= 0 { own_delete(vm.lex, j); } }
+            if own_find(vm.lex, k) >= 0 { if soft { vm.ip = ip + 2; return 1; } throw_named(vm, vm.syntax_error, "Identifier '", k as *Str, "' has already been declared"); return 0; }
+            let i = own_find(g, k); let attr = (bn & 1) != 0 ? Pa.All as i32 : Pa.Write | Pa.Enum;
+            if i < 0 && (g.c.flags & OF.NoExtend) != 0 { if soft { vm.ip = ip + 2; return 1; } throw_named(vm, vm.type_error, "Cannot define global variable '", k as *Str, "', object is not extensible"); return 0; }
+            if fun && !soft && i >= 0 && (own_attr(g, i) & Pa.Config) == 0 && (own_attr(g, i) & (Pa.Accessor | Pa.Write | Pa.Enum)) != Pa.Write | Pa.Enum { throw_named(vm, vm.type_error, "Identifier '", k as *Str, "' has already been declared"); return 0; }
+            if (bn & 4) != 0 { }
+            else if fun && soft { if !set(vm, js_obj(g), k, *a) { return 0; } }
+            else if (w & 255) as i32 == Bc.DeclVar { if i < 0 { own_add(g, k, undef(), attr); } }
+            else if i >= 0 && (own_attr(g, i) & Pa.Config) == 0 { g.slots[i] = *a; }
+            else { def(g, k, *a, attr); }
+            next = 2;
+        }
+        Bc.InitLex => { vm.lex.slots[own_find(vm.lex, ip[1] as PKey)] = *a; next = 2; }
+        Bc.EvalVar => { let k = ip[1] as PKey; let o = as_obj(*a); if bn != NO_REG { def(o, k, *b, Pa.All); } else if own_find(o, k) < 0 { own_add(o, k, undef(), Pa.All); } next = 2; }
+
+        // ---- exceptions ----
+        Bc.ThrowConst => {
+            match bn { 0 => { throw_type(vm, "Assignment to constant variable."); } 1 => { throw_ref(vm, "Invalid left-hand side in assignment"); } 2 => { throw_ref(vm, "Invalid left-hand side expression in prefix operation"); } 3 => { throw_ref(vm, "Invalid left-hand side expression in postfix operation"); } else => { throw_ref(vm, "Invalid left-hand side in for-loop"); } }
+            return 0;
+        }
+        Bc.Throw => { vm.exc = *a; return 0; }
+        Bc.Catch => { *a = vm.exc; vm.exc = undef(); }
+
+        // ---- literals ----
+        Bc.NewObj => { let o = bn == 1 ? obj_with(vm, Cls.Object, null) : obj_new(vm); if cn > 4 { grow_slots(o, cn); } *a = js_obj(o); }
+        Bc.NewArr => { let o = arr_new(vm, 0); *a = js_obj(o); elems_reserve(o, min(ip[1] as i32, 100000)); next = 2; }
+        Bc.ArrPush => arr_push(as_obj(*a), *b),
+        Bc.ArrHole => arr_push(as_obj(*a), hole()),
+        Bc.ArrSpread => { if !append_all(vm, as_obj(*a), *b, true) { return 0; } }
+        Bc.ObjSpread => { if !copy_props(vm, as_obj(*a), *b, null) { return 0; } }
+        Bc.ObjRest => { let o = obj_new(vm); if !copy_props(vm, o, *b, as_obj(*c)) { return 0; } *a = js_obj(o); }
+        Bc.SetProtoOf => { if is_obj(*b) { set_proto(as_obj(*a), as_obj(*b)); } else if (*b).len == Vt.Null { set_proto(as_obj(*a), null); } }
+        Bc.DefElem => { var i: u32 = 0; let k = key_of(vm, *b, &i); if key_bad(k) || !create_prop(vm, as_obj(*a), k, i, *c) { return 0; } }
+        Bc.DefMethod => { if !_method(vm, as_obj(*a), *b, as_obj(*c), ip[1] as i32) { return 0; } next = 2; }
+        Bc.NameFn => { if is_obj(*a) && as_obj(*a).c.cls == Cls.Function { name_function(vm, as_obj(*a), *b, cn); } }
+        Bc.RegExp => {
+            if regexp_make == null { throw_syntax(vm, "Regular expressions are not available"); return 0; }
+            let r = regexp_make(vm, ip[1] as *Str, ip[2] as *Str);
+            if is_exc(r) { return 0; }
+            *a = r;
+            next = 3;
+        }
+        Bc.TmplObj => { *a = _template(vm, ip[1] as *Vals); next = 2; }
+        Bc.ToStr => { let s = to_str(vm, *b); if s == null { return 0; } *a = js_str(s); }
+        Bc.ToKey => { let v = *b; if v.len == Vt.Int || v.len == Vt.Str || v.len == Vt.Sym { *a = v; } else { if cn != NO_REG && is_nullish(*c) { throw_nullish(vm, *c, "read", v); return 0; } var i: u32 = 0; let k = key_of(vm, v, &i); if key_bad(k) { return 0; } *a = key_val(k, i); } }
+        Bc.NeedObj => { if is_nullish(*a) { _need(vm, *a, bn == 1, ip[1] as *Str); return 0; } next = 2; }
+
+        // ---- super and private names ----
+        Bc.GetSuper => {
+            var i: u32 = 0;
+            let p = func_data(as_obj(*(fp - 3))).home.shape.proto;                   // first: making a key of an object can run anything
+            let k = key_of(vm, *b, &i);
+            if key_bad(k) { return 0; }
+            if p == null { throw_nullish(vm, js_null(), "read", key_val(k, i)); return 0; }
+            let v = get_from(vm, p, k, i, *c);
+            if is_exc(v) { return 0; }
+            *a = v;
+        }
+        Bc.SetSuper => {
+            var i: u32 = 0;
+            let p = func_data(as_obj(*(fp - 3))).home.shape.proto;
+            let k = key_of(vm, *a, &i);
+            if key_bad(k) { return 0; }
+            if p == null { throw_nullish(vm, js_null(), "set", key_val(k, i)); return 0; }
+            let r = set_on(vm, p, k, i, *c, *b);
+            if r < 0 { return 0; }
+            if r == 0 && strict_frame(vm) { throw_named(vm, vm.type_error, "Cannot assign to read only property '", as_str(key_val(k, i)), "' of object"); return 0; }
+        }
+        Bc.PrivNew => { var sb: StrBuf; sb.add("#"); str_out(ip[1] as *Str, &sb); let s = sym_new(str_utf8(sb.str())); s.c.flags |= Sf.Private; sb.free(); *a = js_sym(s); next = 2; }
+        Bc.PrivGet => { let v = priv_get(vm, *b, (*c).ptr); if is_exc(v) { return 0; } *a = v; }
+        Bc.PrivSet => { if !priv_set(vm, *a, (*b).ptr, *c) { return 0; } }
+        Bc.PrivAdd => { if !priv_add(vm, as_obj(*a), (*b).ptr, *c, ip[1] as i32) { return 0; } next = 2; }
+        Bc.PrivHas => {
+            if !is_obj(*b) { var sb: StrBuf; sb.add("Cannot use 'in' operator to search for '"); str_out(as_sym(*c).desc, &sb); sb.add("' in "); if is_str(*b) { str_out(as_str(*b), &sb); } else { describe_val(vm, *b, &sb); } throw_type(vm, sb.str()); sb.free(); return 0; }
+            *a = js_bool(own_find(as_obj(*b), (*c).ptr) >= 0);
+        }
+        Bc.ClassNew => { if !_class(vm, fp, a, bn == NO_REG ? hole() : *b, cn == NO_REG ? (*(fp - 1)).ptr : (*c).ptr, ip[1] as *JCode) { return 0; } next = 2; }
+        Bc.SetFields => { let d = func_data(as_obj(*a)); if cn == 1 { d.home = as_obj(*b); } else { d.data = *b; } }
+        Bc.LoadFields => { *a = func_data(as_obj(*b)).data; if is_undef(*a) { *a = js_obj(vm.function_proto); } }       // nothing to do: a function that does nothing
+
+        // ---- delete ----
+        Bc.DelProp => { let r = _delete(vm, *b, ip[1] as PKey, 0, strict_frame(vm)); if r < 0 { return 0; } *a = js_bool(r == 1); next = 2; }
+        Bc.DelElem => {
+            if (*b).len == Vt.Hole { throw_ref(vm, "Unsupported reference to 'super'"); return 0; }
+            var i: u32 = 0;
+            if is_nullish(*b) { throw_type(vm, "Cannot convert undefined or null to object"); return 0; }
+            let k = key_of(vm, *c, &i);
+            if key_bad(k) { return 0; }
+            let r = _delete(vm, *b, k, i, strict_frame(vm));
+            if r < 0 { return 0; }
+            *a = js_bool(r == 1);
+        }
+        Bc.DelName => { let k = ip[1] as PKey; next = 2; if own_find(vm.lex, k) >= 0 { *a = js_bool(false); } else { let r = del_key(vm, vm.global, k, 0); if r < 0 { return 0; } *a = js_bool(r == 1); } }
+
+        // ---- iteration ----
+        Bc.IterOpen => {
+            vm.blame = cn != 1;
+            let ok = cn == 1 ? iter_open_slow(vm, *b, a as *Iter) : iter_open(vm, *b, a as *Iter);
+            vm.blame = false;
+            if !ok { return 0; }
+        }
+        Bc.IterNext => { let r = iter_next(vm, b as *Iter, a); if r < 0 { return 0; } if r == 0 { vm.ip = jump_at(ip + 1); return 1; } next = 2; }
+        Bc.IterStep => { *a = undef(); let r = iter_next(vm, b as *Iter, a); if r < 0 { return 0; } }
+        Bc.IterRest => {
+            let o = arr_new(vm, 0);
+            var v: Val;
+            loop { let r = iter_next(vm, b as *Iter, &v); if r < 0 { return 0; } if r == 0 { break; } arr_push(o, v); }
+            *a = js_obj(o);
+        }
+        Bc.IterClose => { if !iter_return(vm, a as *Iter, false) { return 0; } }
+        Bc.IterQuiet => iter_close(vm, a as *Iter),
+        Bc.CheckObj => { if !is_obj(*a) { throw_not(vm, *a, " is not an object"); return 0; } }
+        Bc.ForInOpen => { if !_for_in(vm, a, *b) { return 0; } }
+        Bc.ForInNext => {
+            let keys = as_obj(*b);
+            loop {
+                let i = as_int(b[2]);
+                if i >= keys.elen { vm.ip = jump_at(ip + 1); return 1; }
+                b[2] = js_int(i + 1);
+                let k = keys.elems[i];
+                var x: u32 = 0;
+                let r = _enumerable(vm, as_obj(b[1]), str_key(as_str(k), &x), x);    // may have been deleted meanwhile
+                if r < 0 { return 0; }
+                if r == 1 { *a = k; break; }
+            }
+            next = 2;
+        }
+
+        Bc.Import => { *a = vm.import_call(vm, *b, cn == NO_REG ? undef() : *c, frame_code(fp).src); if is_exc(*a) { return 0; } }
+        Bc.Meta => { *a = vm.import_meta(vm, frame_code(fp).src); }
+
+        // ---- with ----
+        Bc.WithObj => { let o = to_obj(vm, *b); if o == null { return 0; } *a = js_obj(o); }
+        Bc.WithFind => {
+            let k = ip[1] as PKey; let o = *b;
+            var r = has_key(vm, as_obj(o), k, 0);
+            if r == 1 && cn == 1 {
+                let u = get(vm, o, sym_unscopables as PKey);
+                if is_exc(u) { return 0; }
+                if is_obj(u) { let x = get(vm, u, k); if is_exc(x) { return 0; } if to_bool(x) { r = 0; } }
+            }
+            if r < 0 { return 0; }
+            if r == 0 { vm.ip = jump_at(ip + 2); return 1; }
+            *a = o;
+            next = 3;
+        }
+        Bc.WithGet, Bc.WithSet => {              // the name may be gone since it was found
+            let k = ip[1] as PKey; let put = (w & 255) as i32 == Bc.WithSet;
+            let o = put ? *a : *b;
+            let r = has_key(vm, as_obj(o), k, 0);
+            if r < 0 { return 0; }
+            if r == 0 && cn == 1 { throw_named(vm, vm.reference_error, "", k as *Str, " is not defined"); return 0; }
+            if put { if !set_key(vm, o, k, 0, *b, cn == 1) { return 0; } }
+            else if r == 0 { *a = undef(); }
+            else { let v = get(vm, o, k); if is_exc(v) { return 0; } *a = v; }
+            next = 2;
+        }
+        else => return co_op(vm, fp, ip, w),
+    }
+    vm.ip = ip + next;
+    return 1;
+}
+
+// f(...list), new f(...list), super(…), super(...list). Results as for call_slow
+fn _spread(vm: *Vm, b: *Val, op: i32, count: i32) -> i32 {
+    var f = *b;
+    var target = f;
+    if op == Bc.SuperCall || op == Bc.SuperSpread {
+        target = b[3];
+        let p = as_obj(f).shape.proto;
+        f = p == null ? js_null() : js_obj(p);
+        if !constructor(f) { var sb: StrBuf; sb.add("Super constructor "); let n1 = p == null ? undef() : data_of(p, k_name); let n2 = data_of(as_obj(target), k_name); if is_str(n1) && as_str(n1).len > 0 { str_out(as_str(n1), &sb); } else { sb.add("null"); } sb.add(" of "); if is_str(n2) && as_str(n2).len > 0 { str_out(as_str(n2), &sb); } else { sb.add("anonymous class"); } sb.add(" is not a constructor"); throw_type(vm, sb.str()); sb.free(); return 0; }
+        *b = f;
+        if op == Bc.SuperCall { return new_with(vm, b, count, target, Ff.Target); }
+    } else if op == Bc.CallSpread { if !callable(f) { throw_blame(vm, f, " is not a function"); return 0; } }
+    else if !constructor(f) { throw_blame(vm, f, " is not a constructor"); return 0; }
+    let list = as_obj(b[4]); let n = list.elen;
+    let o = as_obj(f);
+    if o.c.cls == Cls.Proxy || func_data(o).native != null {
+        let args = slice_of(list.elems, n);
+        vm.ret = op == Bc.CallSpread ? call(vm, f, b[3], args) : construct(vm, f, args, target);
+        return is_exc(vm.ret) ? 0 : 2;
+    }
+    if b + (4 + n + 300) >= vm.stack_end { throw_deep(vm); return 0; }
+    vm.ret = b[4];                               // keeps the list alive until the frame is there
+    memcopy(b + 4, list.elems, n * 8);
+    return op == Bc.CallSpread ? call_slow(vm, b, n) : new_with(vm, b, n, target, op == Bc.SuperSpread ? Ff.Target as i32 : 0);
+}
+fn _need(vm: *Vm, v: Val, nested: bool, name: *Str) {
+    if nested && name != null { throw_nullish(vm, v, "read", js_str(name)); return; }
+    var sb: StrBuf; let what = is_undef(v) ? "undefined" : "null";
+    sb.add("Cannot destructure ");
+    if name != null { sb.add("property '"); str_out(name, &sb); sb.add("' of "); }
+    sb.add("'");
+    vm.blame = true;
+    if !code_text(vm, &sb) { if !is_undef(v) { sb.add("object "); } sb.add(what); }
+    vm.blame = false;
+    sb.add("' as it is "); sb.add(what); sb.add(".");
+    throw_type(vm, sb.str());
+    sb.free();
+}
+fn _arguments(vm: *Vm, fp: *Val, argc: i32) -> *Obj {
+    let o = obj_with(vm, Cls.Arguments, vm.object_proto);
+    if argc > 0 { elems_reserve(o, argc); memcopy(o.elems, fp + 1, argc * 8); o.elen = argc; }
+    def(o, k_length, js_int(argc), Pa.Hidden);
+    let i = own_find(vm.array_proto, sym_iterator as PKey);
+    if i >= 0 { def(o, sym_iterator as PKey, vm.array_proto.slots[i], Pa.Hidden); }
+    let code = frame_code(fp);
+    if (code.flags & (Jf.Strict | Jf.Simple)) == Jf.Simple { def(o, k_callee, *(fp - 3), Pa.Hidden); }
+    else { if vm.thrower == null { vm.thrower = native_new(vm, "", 0, _no_callee); } def_accessor(o, k_callee, vm.thrower, vm.thrower, 0); }
+    return o;
+}
+fn _args_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val { let p = k == null ? args_place(o, i) : null; return p == null ? hole() : *p; }
+fn _args_set(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 { let p = k == null ? args_place(o, i) : null; if p == null { return 0; } *p = v; return 1; }
+fn _args_del(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 {
+    if k != null { return 0; }
+    var attr = Pa.All as i32; if (o.c.flags & OF.Sparse) != 0 { elem_find(o, i, &attr); }
+    if (attr & Pa.Config) != 0 { args_unmap(o, i); }
+    return 0;
+}
+fn args_setup(vm: *Vm) { let c = &vm.classes[Cls.Arguments]; c.trace = trace_data; c.get = _args_get; c.set = _args_set; c.del = _args_del; }
+fn _no_callee(vm: *Vm, this: Val, args: []Val) -> Val { return throw_type(vm, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"); }
+fn append_all(vm: *Vm, a: *Obj, v: Val, blame: bool) -> bool {       // a.push(...v)
+    var it: Iter;
+    vm.blame = blame;
+    let ok = iter_open(vm, v, &it);
+    vm.blame = false;
+    if !ok { return false; }
+    if it.next.len == Vt.Hole {
+        let s = as_obj(v);
+        if s.elen as u32 == s.len {              // straight copy; holes become undefined
+            elems_reserve(a, a.elen + s.elen);
+            for i in 0..s.elen { let x = s.elems[i]; if x.len == Vt.Hole { let y = get_idx(vm, v, i as u32); if is_exc(y) { return false; } arr_push(a, y); } else { arr_push(a, x); } }
+            return true;
+        }
+    }
+    var x: Val;
+    loop {
+        vm.fuel--;
+        if vm.fuel < 0 && !vm_poll(vm) { return false; }
+        let r = iter_next(vm, &it, &x); if r < 0 { return false; } if r == 0 { return true; } if a.elen >= 0x1000000 { throw_range(vm, "Invalid array length"); return false; }
+        arr_push(a, x);
+    }
+}
+fn _copy_plain(vm: *Vm, to: *Obj, o: *Obj, without: *Obj) -> bool {  // the same for an object of named values; false: it isn't one, nothing done
+    let s = o.shape; let n = s.n; var same = without == null && to.shape.n == 0 && to.shape.proto == s.proto && (to.shape.c.flags & ShF.Dict) == 0 && (s.c.flags & ShF.Dict) == 0;
+    if to.c.cls != Cls.Object || (to.c.flags & (OF.NoExtend | OF.HostProps | OF.Proto)) != 0 { return false; }
+    if without != null { for i in 0..without.elen { if !is_str(without.elems[i]) { return false; } } }
+    for i in 0..n { let a = shape_attr(s, i); if (a & Pa.Accessor) != 0 || (shape_key(s, i) as *Cell).kind != Ck.Str { return false; } if a != Pa.All { same = false; } }
+    ticks(n);
+    if same { grow_slots(to, n); memcopy(to.slots, o.slots, n * 8); to.shape = s; return true; }
+    for i in 0..n {
+        let k = shape_key(s, i);
+        if (shape_attr(s, i) & Pa.Enum) == 0 { continue; }
+        if without != null { var out = false; for j in 0..without.elen { if str_same(as_str(without.elems[j]), k as *Str) { out = true; break; } } if out { continue; } }
+        let at = own_find(to, k);
+        if at < 0 { own_add(to, k, o.slots[i], Pa.All); } else if shape_attr(to.shape, at) == Pa.All { to.slots[at] = o.slots[i]; } else if !create_prop(vm, to, k, 0, o.slots[i]) { return false; }
+    }
+    return true;
+}
+fn copy_props(vm: *Vm, to: *Obj, v: Val, without: *Obj) -> bool {    // {...v}: own enumerable properties; `without`: array of keys to leave out
+    if is_nullish(v) || is_num(v) || v.len == Vt.Bool || v.len == Vt.Sym || v.len == Vt.Big { return true; }
+    let o = to_obj(vm, v);
+    if o == null { return false; }
+    if o.c.cls == Cls.Object && (o.c.flags & (OF.HostProps | OF.Sparse)) == 0 && o.elen == 0 && _copy_plain(vm, to, o, without) { return true; }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if keys == null { return false; }
+    for i in 0..keys.elen {
+        let kv = keys.elems[i];
+        var skip = false;
+        if without != null { for j in 0..without.elen { let x = without.elems[j]; if strict_eq(x, kv) || is_num(x) && is_str(kv) && str_same(to_str(vm, x), as_str(kv)) { skip = true; break; } } }
+        if skip { continue; }
+        var x: u32 = 0;
+        let k = key_of(vm, kv, &x);
+        var val: Val; var attr = 0;
+        if o.c.cls == Cls.Proxy {
+            var d: PropDesc;
+            let r = get_own(vm, o, k, x, &d);
+            if r < 0 { return false; }
+            if r == 0 || (d.attr & Pa.Enum) == 0 { continue; }
+            val = get_key(vm, js_obj(o), k, x);
+        } else {
+            let r = own_look(vm, o, k, x, &val, &attr);
+            if r < 0 { return false; }
+            if r != 1 || (attr & Pa.Enum) == 0 { continue; }
+            if (attr & Pa.Accessor) != 0 { val = get_key(vm, js_obj(o), k, x); }
+        }
+        if is_exc(val) || !create_prop(vm, to, k, x, val) { return false; }
+    }
+    return true;
+}
+fn name_function(vm: *Vm, f: *Obj, key: Val, kind: i32) {            // gives an unnamed function the name of a property
+    let i = own_find(f, k_name);
+    if i >= 0 && !(is_str(f.slots[i]) && as_str(f.slots[i]).len == 0) { return; }     // `static name` of a class wins
+    var sb: StrBuf;
+    if kind == Pk.Get { sb.add("get "); } else if kind == Pk.Set { sb.add("set "); }
+    if key.len == Vt.Sym {
+        let s = as_sym(key);
+        if (s.c.flags & Sf.Private) != 0 { str_out(s.desc, &sb); } else if s.desc != null { sb.add("["); str_out(s.desc, &sb); sb.add("]"); }
+    } else { let s = to_str(vm, key); if s != null { str_out(s, &sb); } }
+    def(f, k_name, js_str(str_utf8(sb.str())), Pa.Config);
+    sb.free();
+}
+fn _method(vm: *Vm, o: *Obj, key: Val, f: *Obj, flags: i32) -> bool {
+    let kind = flags & Pf.Kind; let show = (flags & 16) != 0 ? Pa.Enum as i32 : 0;
+    if (flags & 32) != 0 { name_function(vm, f, key, kind); }
+    func_data(f).home = o;
+    var d: PropDesc;
+    d.value = js_obj(f); d.get = undef(); d.set = undef();
+    var i: u32 = 0;
+    let k = key_of(vm, key, &i);
+    if key_bad(k) { return false; }
+    if kind == Pk.Get { d.get = js_obj(f); d.has = Pd.Get | Pd.Enum | Pd.Config; d.attr = show | Pa.Config | Pa.Accessor; }
+    else if kind == Pk.Set { d.set = js_obj(f); d.has = Pd.Set | Pd.Enum | Pd.Config; d.attr = show | Pa.Config | Pa.Accessor; }
+    else {
+        if k != null && own_find(o, k) < 0 { own_add(o, k, d.value, show | Pa.Hidden); return true; }
+        d.has = Pd.Value | Pd.Write | Pd.Enum | Pd.Config; d.attr = show | Pa.Hidden;
+    }
+    return define_own(vm, o, k, i, &d, true) > 0;
+}
+fn _template(vm: *Vm, c: *Vals) -> Val {         // the strings array of a tagged template: made once per place in the source
+    let p = vals(c);
+    if is_obj(p[0]) { return p[0]; }
+    let n = (c.n - 1) / 2;
+    let cooked = arr_new(vm, 0); let raw_ = arr_new(vm, 0);
+    for i in 0..n { arr_push(cooked, p[1 + i * 2]); arr_push(raw_, p[2 + i * 2]); }
+    def(cooked, k_raw, js_obj(raw_), 0);
+    for o in [cooked, raw_] { o.c.flags |= OF.Frozen | OF.NoExtend; o.aux |= 1; }
+    p[0] = js_obj(cooked);
+    return p[0];
+}
+fn _delete(vm: *Vm, v: Val, k: PKey, i: u32, strict: bool) -> i32 {
+    if is_nullish(v) { throw_type(vm, "Cannot convert undefined or null to object"); return -1; }
+    let o = to_obj(vm, v);
+    let r = del_key(vm, o, k, i);
+    if r != 0 || !strict { return r; }
+    var sb: StrBuf;
+    if o.c.cls == Cls.Proxy { sb.add("'deleteProperty' on proxy: trap returned falsish for property '"); key_text(k, i, &sb); sb.add("'"); }
+    else { sb.add("Cannot delete property '"); key_text(k, i, &sb); sb.add("' of "); describe_obj(vm, v, &sb); }
+    throw_type(vm, sb.str());
+    sb.free();
+    return -1;
+}
+
+// ---- classes ------------------------------------------------------------------------------------------------------
+fn _class(vm: *Vm, fp: *Val, out: *Val, base: Val, env: *Cell, code: *JCode) -> bool {      // out: constructor, prototype
+    var up = vm.object_proto; var parent = vm.function_proto;
+    if base.len == Vt.Null { up = null; }
+    else if base.len != Vt.Hole {
+        if !constructor(base) { var sb: StrBuf; sb.add("Class extends value "); describe_val(vm, base, &sb); sb.add(" is not a constructor or null"); throw_type(vm, sb.str()); sb.free(); return false; }
+        let p = get(vm, base, k_prototype);
+        if is_exc(p) { return false; }
+        if !is_obj(p) && p.len != Vt.Null { var sb: StrBuf; sb.add("Class extends value does not have valid prototype property "); describe_val(vm, p, &sb); throw_type(vm, sb.str()); sb.free(); return false; }
+        up = is_obj(p) ? as_obj(p) : null;
+        parent = as_obj(base);
+    }
+    let f = closure_new(vm, code, env);
+    let proto = obj_with(vm, Cls.Object, up);
+    f.c.flags |= OF.Ctor;
+    f.shape = vm.class_shape;
+    f.own[2] = js_obj(proto);
+    if parent != vm.function_proto { set_proto(f, parent); }
+    def(proto, k_constructor, js_obj(f), Pa.Hidden);
+    func_data(f).home = proto;
+    out[0] = js_obj(f); out[1] = js_obj(proto);
+    return true;
+}
+fn priv_get(vm: *Vm, o: Val, k: PKey) -> Val {
+    let name = (k as *Sym).desc;
+    let i = is_obj(o) ? own_find(as_obj(o), k) : -1;
+    if i < 0 { if is_nullish(o) { return throw_nullish(vm, o, "read", js_str(name)); } return throw_named(vm, vm.type_error, "Cannot read private member ", name, " from an object whose class did not declare it"); }
+    let v = as_obj(o).slots[i];
+    if (own_attr(as_obj(o), i) & Pa.Accessor) == 0 { return v; }
+    let g = (v.ptr as *Accessor).get;
+    if g == null { return throw_named(vm, vm.type_error, "'", name, "' was defined without a getter"); }
+    return call(vm, js_obj(g), o, null);
+}
+fn priv_set(vm: *Vm, o: Val, k: PKey, v: Val) -> bool {
+    let name = (k as *Sym).desc;
+    let i = is_obj(o) ? own_find(as_obj(o), k) : -1;
+    if i < 0 { if is_nullish(o) { throw_nullish(vm, o, "set", js_str(name)); } else { throw_named(vm, vm.type_error, "Cannot write private member ", name, " to an object whose class did not declare it"); } return false; }
+    let attr = own_attr(as_obj(o), i);
+    if (attr & Pa.Accessor) != 0 {
+        let s = (as_obj(o).slots[i].ptr as *Accessor).set;
+        if s == null { throw_named(vm, vm.type_error, "'", name, "' was defined without a setter"); return false; }
+        return !is_exc(call1(vm, js_obj(s), o, v));
+    }
+    if (attr & Pa.Write) == 0 { throw_named(vm, vm.type_error, "Private method '", name, "' is not writable"); return false; }
+    as_obj(o).slots[i] = v;
+    return true;
+}
+fn priv_add(vm: *Vm, o: *Obj, k: PKey, v: Val, kind: i32) -> bool {
+    let i = own_find(o, k);
+    if kind == Pk.Get || kind == Pk.Set {
+        var g: *Obj = null; var s: *Obj = null;
+        if i >= 0 { let old = o.slots[i].ptr as *Accessor; g = old.get; s = old.set; }
+        if (kind == Pk.Get ? g : s) == null { if kind == Pk.Get { g = as_obj(v); } else { s = as_obj(v); } def_accessor(o, k, g, s, 0); return true; }
+    }
+    if i >= 0 { throw_named(vm, vm.type_error, "Cannot initialize ", (k as *Sym).desc, " twice on the same object"); return false; }
+    own_add(o, k, v, kind == Pk.Method ? 0 : Pa.Write as i32);
+    return true;
+}
+
+// ---- for (k in o) -------------------------------------------------------------------------------------------------
+fn _enumerable(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 {      // is it still there, and enumerable? -1 exception
+    var p = o;
+    loop {
+        var d: PropDesc;
+        if p.c.cls == Cls.Proxy { let r = get_own(vm, p, k, i, &d); if r != 0 { return r < 0 ? r : (d.attr & Pa.Enum) != 0 ? 1 : 0; } }
+        else { var v: Val; var attr = 0; let r = own_look(vm, p, k, i, &v, &attr); if r != 0 { return r != 1 ? r >> 1 : (attr & Pa.Enum) != 0 ? 1 : 0; } }
+        let up = proto_of(vm, p);
+        if !is_obj(up) { return is_exc(up) ? -1 : 0; }
+        p = as_obj(up);
+    }
+}
+fn _for_in(vm: *Vm, s: *Val, v: Val) -> bool {   // state: array of names, object, position
+    let out = arr_new(vm, 0);
+    s[0] = js_obj(out); s[1] = undef(); s[2] = js_int(0);
+    if is_nullish(v) { return true; }
+    let o = to_obj(vm, v);
+    if o == null { return false; }
+    s[1] = js_obj(o);
+    var p = o;
+    var strange = false;                         // a proxy was there: its names are only looked at when their turn comes
+    loop {
+        let proxy = p.c.cls == Cls.Proxy;
+        let keys = own_keys(vm, p, proxy ? KeysOf.Strings as i32 : KeysOf.Strings | KeysOf.EnumOnly);
+        if keys == null { return false; }
+        if proxy { strange = true; }
+        for i in 0..keys.elen {
+            let k = keys.elems[i];
+            if p != o {                          // hidden behind a property of the same name further down?
+                var x: u32 = 0;
+                let key = str_key(as_str(k), &x);
+                var q = o; var seen = false;
+                if strange { for j in 0..out.elen { if str_same(as_str(out.elems[j]), as_str(k)) { seen = true; break; } } }
+                while q != p && !seen { if q.c.cls == Cls.Proxy { break; } var d: PropDesc; let r = get_own(vm, q, key, x, &d); if r < 0 { return false; } seen = r == 1; let up = proto_of(vm, q); if !is_obj(up) { break; } q = as_obj(up); }
+                if seen { continue; }
+            }
+            arr_push(out, k);
+        }
+        let up = proto_of(vm, p);
+        if is_exc(up) { return false; }
+        if !is_obj(up) { return true; }
+        p = as_obj(up);
+    }
+}

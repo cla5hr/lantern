@@ -1,0 +1,351 @@
+// Objects: shapes, named properties, array elements. Everything here works on own
+// properties and the prototype chain without running user code; getters, setters and proxies
+// are handled one level up, in flit/ops.tlw.
+import "flit/str.tlw";
+
+fn shape_new(proto: *Obj) -> *Shape { let s = gc_alloc(Ck.Shape, sizeof(Shape)) as *Shape; s.proto = proto; return s; }
+fn _props(s: *Shape) -> *Prop {                  // the property list, built when first needed
+    if s.n == 0 { return null; }
+    if s.list == null {
+        let b = gc_bytes(s.n * sizeof(Prop));
+        let p = raw(b) as *Prop;
+        var x = s;
+        while x.n > 0 {
+            p[x.n - 1] = x.prop;
+            x = x.parent;
+            if x.n > 0 && x.list != null { memcopy(p, raw(x.list), x.n * sizeof(Prop)); break; }
+        }
+        s.list = b;
+    }
+    return raw(s.list) as *Prop;
+}
+fn _key_hash(k: PKey) -> u32 { return (k as *Str).hash; }      // Str and Sym keep it at the same place
+fn _index_put(s: *Shape, p: *Prop, i: i32) { let t = raw(s.index) as *i32; var j = _key_hash(p[i].key) as i32 & s.imask; while t[j] != 0 { j = (j + 1) & s.imask; } t[j] = i + 1; }
+fn _build_index(s: *Shape) {
+    let p = _props(s);
+    var size = 16;
+    while size < s.n * 2 + 2 { size *= 2; }
+    s.index = gc_bytes(size * 4);
+    s.imask = size - 1;
+    for i in 0..s.n { _index_put(s, p, i); }
+}
+fn shape_find(s: *Shape, k: PKey) -> i32 {        // slot of property k, or -1
+    if s.n == 0 { return -1; }
+    if s.n <= 8 && s.index == null {
+        let p = _props(s);
+        for i in 0..s.n { if p[i].key == k { return i; } }
+        return -1;
+    }
+    if s.index == null { _build_index(s); }
+    let p = _props(s); let t = raw(s.index) as *i32;
+    var j = _key_hash(k) as i32 & s.imask;
+    while t[j] != 0 { if p[t[j] - 1].key == k { return t[j] - 1; } j = (j + 1) & s.imask; }
+    return -1;
+}
+fn shape_attr(s: *Shape, i: i32) -> i32 { return _props(s)[i].attr; }
+fn shape_key(s: *Shape, i: i32) -> PKey { return _props(s)[i].key; }
+fn shape_add(s: *Shape, k: PKey, attr: i32) -> *Shape {     // the shape after adding a property
+    let h = _key_hash(k) as i32 + attr;
+    if s.kids != null {                          // kids: open addressing, null = empty
+        let p = raw(s.kids) as **Shape; let m = s.kids.n / 4 - 1;
+        var j = h & m;
+        while p[j] != null { let t = p[j]; if t.prop.key == k && t.prop.attr == attr { return t; } j = (j + 1) & m; }
+    }
+    let t = shape_new(s.proto);
+    t.parent = s; t.n = s.n + 1; t.prop = Prop { key: k, attr: attr };
+    if s.nkids >= 1024 { return t; }             // objects used as tables: don't remember every key ever seen
+    if s.kids == null || s.nkids * 8 >= s.kids.n {
+        let old = s.kids;
+        let b = gc_bytes(old == null ? 16 : old.n * 2);
+        s.kids = b;
+        if old != null { let q = raw(old) as **Shape; for i in 0..old.n / 4 { if q[i] != null { _put_kid(b, q[i]); } } }
+    }
+    _put_kid(s.kids, t);
+    s.nkids++;
+    return t;
+}
+fn _put_kid(b: *Bytes, t: *Shape) {
+    let p = raw(b) as **Shape; let m = b.n / 4 - 1;
+    var j = (_key_hash(t.prop.key) as i32 + t.prop.attr) & m;
+    while p[j] != null { j = (j + 1) & m; }
+    p[j] = t;
+}
+fn _replay(base: *Shape, s: *Shape, at: i32, attr: i32) -> *Shape {      // s's properties on top of base; property `at` gets attr
+    let p = _props(s);
+    var t = base;
+    for i in 0..s.n { t = shape_add(t, p[i].key, i == at ? attr : p[i].attr); }
+    return t;
+}
+fn _changed(o: *Obj) { if (o.c.flags & OF.Proto) != 0 { the_vm.epoch++; } }     // call when own properties come, go or change kind
+fn _own_shape(o: *Obj) {                         // a dictionary shape at a new address: caches that know the old one miss
+    if (o.shape.c.flags & ShF.Dict) == 0 { _make_dict(o); return; }
+    let d = gc_alloc(Ck.Shape, sizeof(Shape)) as *Shape;
+    *d = *o.shape;
+    o.shape = d;
+}
+fn _make_dict(o: *Obj) {                         // give o a shape of its own
+    let s = o.shape;
+    if (s.c.flags & ShF.Dict) != 0 { return; }
+    let d = shape_new(s.proto);
+    d.c.flags = ShF.Dict;
+    let b = gc_bytes(max(s.n * 2, 8) * sizeof(Prop));
+    if s.n > 0 { memcopy(raw(b), _props(s), s.n * sizeof(Prop)); }
+    d.list = b; d.n = s.n;
+    o.shape = d;
+    _build_index(d);
+}
+
+fn obj_alloc(cls: i32, shape: *Shape) -> *Obj {
+    let o = gc_alloc(Ck.Obj, sizeof(Obj)) as *Obj;
+    o.c.cls = cls; o.shape = shape; o.slots = &o.own[0]; o.cap = 4;
+    return o;
+}
+fn obj_new(vm: *Vm) -> *Obj { return obj_alloc(Cls.Object, vm.shape0); }
+fn shape_for(proto: *Obj) -> *Shape {            // the empty shape of objects with this prototype
+    if proto == null { return shape_new(null); }
+    if proto.root == null { proto.root = shape_new(proto); proto.c.flags |= OF.Proto; }
+    return proto.root;
+}
+fn obj_with(vm: *Vm, cls: i32, proto: *Obj) -> *Obj { return obj_alloc(cls, proto == vm.object_proto ? vm.shape0 : shape_for(proto)); }
+fn obj_init(vm: *Vm) {                           // after gc_init and str_init
+    func_type.name = "";
+    vm.object_proto = gc_alloc(Ck.Obj, sizeof(Obj)) as *Obj;
+    let o = vm.object_proto;
+    o.shape = shape_new(null); o.slots = &o.own[0]; o.cap = 4;
+    vm.shape0 = shape_for(o);
+}
+fn grow_slots(o: *Obj, n: i32) {
+    if n <= o.cap { return; }
+    let cap = max(n, o.cap * 2);
+    let v = gc_vals(cap);
+    let p = vals(v);
+    let used = min(o.shape.n, o.cap);
+    memcopy(p, o.slots, used * 8);
+    for i in used..cap { p[i] = undef(); }
+    o.slots = p; o.cap = cap;
+}
+
+// ---- own named properties ---------------------------------------------------------------
+fn own_find(o: *Obj, k: PKey) -> i32 { return shape_find(o.shape, k); }
+fn own_attr(o: *Obj, i: i32) -> i32 { return shape_attr(o.shape, i); }
+fn own_add(o: *Obj, k: PKey, v: Val, attr: i32) {  // k must not exist yet
+    let s = o.shape;
+    _changed(o);
+    grow_slots(o, s.n + 1);
+    if (s.c.flags & ShF.Dict) == 0 {
+        if s.n >= 128 { _make_dict(o); own_add(o, k, v, attr); return; }
+        let i = s.n;
+        o.shape = shape_add(s, k, attr);
+        o.slots[i] = v;
+        return;
+    }
+    if (s.n + 1) * sizeof(Prop) > s.list.n { let b = gc_bytes(s.list.n * 2); memcopy(raw(b), raw(s.list), s.n * sizeof(Prop)); s.list = b; }
+    let p = raw(s.list) as *Prop;
+    p[s.n] = Prop { key: k, attr: attr };
+    o.slots[s.n] = v;
+    s.n++;
+    if s.n * 2 > s.imask { _build_index(s); } else { _index_put(s, p, s.n - 1); }
+}
+fn own_set_attr(o: *Obj, i: i32, attr: i32) {
+    let s = o.shape;
+    if shape_attr(s, i) == attr { return; }
+    _changed(o);
+    if (s.c.flags & ShF.Dict) == 0 && s.n <= 32 { o.shape = _replay(shape_for(s.proto), s, i, attr); return; }
+    _own_shape(o);
+    (raw(o.shape.list) as *Prop)[i].attr = attr;
+}
+fn own_delete(o: *Obj, i: i32) {
+    _changed(o);
+    _own_shape(o);
+    let s = o.shape;
+    let p = raw(s.list) as *Prop;
+    memcopy(p + i, p + i + 1, (s.n - i - 1) * sizeof(Prop));
+    memcopy(o.slots + i, o.slots + i + 1, (s.n - i - 1) * 8);
+    s.n--;
+    o.slots[s.n] = undef();
+    s.index = null; s.imask = 0;                 // made again when somebody looks (making it here could fail halfway)
+}
+// Creates or overwrites a data property, whatever was there. The way to set up built-ins.
+fn def(o: *Obj, k: PKey, v: Val, attr: i32) {
+    let i = own_find(o, k);
+    if i < 0 { own_add(o, k, v, attr); } else { own_set_attr(o, i, attr); o.slots[i] = v; }
+}
+fn put(o: *Obj, name: str, v: Val) { def(o, atom(name), v, Pa.All); }      // plain enumerable property
+fn def_accessor(o: *Obj, k: PKey, get: *Obj, set: *Obj, attr: i32) {
+    let a = gc_alloc(Ck.Accessor, sizeof(Accessor)) as *Accessor;
+    a.get = get; a.set = set;
+    def(o, k, slice_of(a as *Cell, Vt.Hole), (attr & (Pa.Enum | Pa.Config)) | Pa.Accessor);   // tag Hole + pointer: only seen through attr
+}
+fn set_proto(o: *Obj, proto: *Obj) {
+    let s = o.shape;
+    if s.proto == proto { return; }
+    _changed(o);
+    if proto != null { proto.c.flags |= OF.Proto; }
+    if (s.c.flags & ShF.Dict) == 0 && s.n <= 32 { o.shape = _replay(shape_for(proto), s, -1, 0); return; }
+    _own_shape(o);
+    o.shape.proto = proto;
+}
+
+// ---- elements -----------------------------------------------------------------------------
+fn arr_new(vm: *Vm, n: i32) -> *Obj {            // length n, all holes
+    let a = obj_with(vm, Cls.Array, vm.array_proto);
+    if n > 0 { elems_reserve(a, n); a.elen = n; }
+    a.len = n as u32;
+    return a;
+}
+fn elems_reserve(o: *Obj, n: i32) {
+    if n <= o.ecap { return; }
+    let cap = max(n, o.ecap + (o.ecap >> (o.ecap < 0x400000 ? 1 : 3)) + 4);
+    let v = gc_vals(cap);
+    let p = vals(v);
+    if o.elen > 0 { memcopy(p, o.elems, o.elen * 8); }
+    for i in o.elen..cap { p[i] = hole(); }
+    o.elems = p; o.ecap = cap;
+}
+fn arr_push(a: *Obj, v: Val) {                   // for arrays being built by native code
+    if a.elen == a.ecap { elems_reserve(a, a.elen + 1); }
+    a.elems[a.elen] = v;
+    a.elen++;
+    a.len = a.elen as u32;
+}
+fn arr_from(vm: *Vm, xs: []Val) -> *Obj {
+    let a = arr_new(vm, xs.len);
+    for i in 0..xs.len { a.elems[i] = xs[i]; }
+    return a;
+}
+
+// Elements of any object, dense or sparse, without user code. attr: Pa bits.
+// Sparse elements: `raw` is a Vals cell of pairs. Pair 0 counts (live entries, used places); the others are an open
+// addressing table: key = { index, tag 0 empty, 1 deleted, attr + 2 }, then the value.
+fn _sp_new(cap: i32) -> *Vals { return gc_vals(cap * 2 + 2); }
+fn _sp_hash(i: u32) -> i32 { return ((i * 0x9E3779B1) >> 7) as i32; }
+fn _sp_slot(o: *Obj, i: u32) -> *Val {           // key place of index i, or null
+    let t = o.raw as *Vals; let p = vals(t) + 2; let m = t.n / 2 - 2;
+    var j = _sp_hash(i) & m;
+    loop {
+        let k = p[j * 2];
+        if k.len == 0 { return null; }
+        if k.len > 1 && k.ptr as u32 == i { return p + j * 2; }
+        j = (j + 1) & m;
+    }
+}
+fn _sp_put(o: *Obj, i: u32, v: Val, attr: i32) {
+    let old = _sp_slot(o, i);
+    if old != null { *old = slice_of(i as *Cell, attr + 2); *(old + 1) = v; return; }
+    let t = o.raw as *Vals; let p = vals(t); let cap = t.n / 2 - 1;
+    let live = p[0].ptr as i32; let used = p[1].ptr as i32;
+    if (used + 1) * 4 > cap * 3 {                // rebuild, bigger if it isn't mostly deleted entries
+        let n = _sp_new(live * 2 >= cap ? cap * 2 : cap);
+        o.raw = n as *u8;
+        for j in 1..cap + 1 { if p[j * 2].len > 1 { _sp_put(o, p[j * 2].ptr as u32, p[j * 2 + 1], p[j * 2].len - 2); } }
+        _sp_put(o, i, v, attr);
+        return;
+    }
+    let e = p + 2; let m = cap - 1;
+    var j = _sp_hash(i) & m;
+    while e[j * 2].len > 1 { j = (j + 1) & m; }
+    if e[j * 2].len == 0 { p[1] = slice_of((used + 1) as *Cell, 0); }
+    p[0] = slice_of((live + 1) as *Cell, 0);
+    e[j * 2] = slice_of(i as *Cell, attr + 2);
+    e[j * 2 + 1] = v;
+}
+// `arguments` of a sloppy function that writes to its parameters: such an element is a hole (or, if there is a table because of
+// its attributes, an outdated value in there), and data = {environment, slot + 1 …}
+fn args_place(o: *Obj, i: u32) -> *Val {         // the variable behind element i, or null
+    let m = o.data as *Vals;
+    if m == null || i >= m.n as u32 - 1 { return null; }
+    let s = as_int(vals(m)[i as i32 + 1]);
+    return s == 0 ? null : vals(vals(m)[0].ptr as *Vals) + s;
+}
+fn args_unmap(o: *Obj, i: u32) { let p = args_place(o, i); if p != null { if (o.c.flags & OF.Sparse) != 0 { *(_sp_slot(o, i) + 1) = *p; } else { o.elems[i as i32] = *p; } vals(o.data as *Vals)[i as i32 + 1] = js_int(0); } }
+fn elems_sparse(o: *Obj) {                       // moves dense elements into a table
+    if (o.c.flags & OF.Sparse) != 0 { return; }
+    let old = o.elems; let n = o.elen; let attr = (o.c.flags & OF.Frozen) != 0 ? Pa.Enum as i32 : Pa.All as i32;
+    o.raw = _sp_new(16) as *u8;
+    o.c.flags = (o.c.flags & ~OF.Frozen) | OF.Sparse;
+    o.elems = null; o.elen = 0; o.ecap = 0;
+    let mapped = o.c.cls == Cls.Arguments && o.data != null;
+    for i in 0..n { let v = old[i]; if v.len != Vt.Hole { _sp_put(o, i as u32, v, attr); } else if mapped { let p = args_place(o, i as u32); if p != null { _sp_put(o, i as u32, *p, attr); } } }
+}
+fn elem_find(o: *Obj, i: u32, attr: *i32) -> *Val {      // place of own element i, or null
+    if (o.c.flags & OF.Sparse) != 0 {
+        let k = _sp_slot(o, i);
+        if k == null { return null; }
+        let t = *k;
+        *attr = t.len - 2;
+        return k + 1;
+    }
+    if i >= o.elen as u32 { return null; }
+    let p = o.elems + i as i32;
+    let v = *p;
+    if v.len == Vt.Hole { return null; }
+    *attr = (o.c.flags & OF.Frozen) != 0 ? Pa.Enum as i32 : Pa.All as i32;
+    return p;
+}
+fn elem_put(o: *Obj, i: u32, v: Val, attr: i32) {        // creates or overwrites, no questions asked; keeps an array's length right
+    if o.c.cls == Cls.Array && i >= o.len { o.len = i + 1; }
+    if (o.c.flags & OF.Sparse) == 0 {
+        if attr == Pa.All && (o.c.flags & OF.Frozen) == 0 && (i <= o.elen as u32 + (o.elen as u32 >> (o.elen < 0x100000 ? 1 : 3)) + 1024 || (i < o.len && o.len < 0x800000)) {
+            let n = i as i32 + 1;
+            if n > o.elen {
+                elems_reserve(o, n);
+                for j in o.elen..n - 1 { o.elems[j] = hole(); }
+                o.elen = n;
+            }
+            o.elems[n - 1] = v;
+            return;
+        }
+        elems_sparse(o);
+    }
+    _sp_put(o, i, v, attr);
+}
+fn elem_delete(o: *Obj, i: u32) {
+    if (o.c.flags & OF.Sparse) == 0 { if i < o.elen as u32 { o.elems[i as i32] = hole(); } return; }
+    let k = _sp_slot(o, i);
+    if k == null { return; }
+    *k = slice_of(null as *Cell, 1); *(k + 1) = undef();
+    let p = vals(o.raw as *Vals);
+    p[0] = slice_of((p[0].ptr as i32 - 1) as *Cell, 0);
+}
+fn elem_keys(o: *Obj, out: *Vec<u32>) {          // indices in use, ascending
+    if (o.c.flags & OF.Sparse) == 0 { for i in 0..o.elen { let v = o.elems[i]; if v.len != Vt.Hole || o.c.cls == Cls.Arguments && args_place(o, i as u32) != null { out.push(i as u32); } } return; }
+    let t = o.raw as *Vals; let p = vals(t); let from = out.len;
+    for j in 1..t.n / 2 { let k = p[j * 2]; if k.len > 1 { out.push(k.ptr as u32); } }
+    sort(out.items()[from..], _u32_less);
+}
+fn _u32_less(a: *u32, b: *u32) -> bool { return *a < *b; }
+
+// ---- functions ------------------------------------------------------------------------------
+var func_type: CellType;
+fn _trace_func(c: *Cell) { let f = c as *FuncCell; gc_mark(f.f.code as *Cell); gc_mark_val(f.f.data); gc_mark(f.f.env); gc_mark(f.f.home as *Cell); gc_mark_val(f.f.this_val); }
+struct FuncCell { c: Cell, ct: *CellType, f: FuncData }
+struct FuncData { native: Native, code: *void, env: *Cell, home: *Obj, data: Val, this_val: Val }
+fn func_data(o: *Obj) -> *FuncData { return &(o.data as *FuncCell).f; }
+fn func_alloc(vm: *Vm, proto: *Obj) -> *Obj {    // Function object with empty data
+    if func_type.name.len == 0 { func_type.name = "function"; func_type.trace = _trace_func; vm.classes[Cls.Function].trace = _trace_func_obj; }
+    let o = obj_with(vm, Cls.Function, proto);
+    let f = gc_alloc(Ck.Custom, sizeof(FuncCell)) as *FuncCell;
+    f.ct = &func_type; f.f.data = undef(); f.f.this_val = undef();
+    o.data = f;
+    o.c.flags |= OF.Callable;
+    return o;
+}
+fn _trace_func_obj(o: *Obj) { gc_mark(o.data as *Cell); }
+fn native_new(vm: *Vm, name: str, argc: i32, f: Native) -> *Obj {
+    let o = func_alloc(vm, vm.function_proto);
+    func_data(o).native = f;
+    def(o, atom("length"), js_int(argc), Pa.Config);
+    def(o, atom("name"), js_str(str_utf8(name)), Pa.Config);
+    return o;
+}
+fn method(vm: *Vm, o: *Obj, name: str, argc: i32, f: Native) -> *Obj {       // hidden method, as on prototypes
+    let m = native_new(vm, name, argc, f);
+    def(o, atom(name), js_obj(m), Pa.Hidden);
+    return m;
+}
+fn getter(vm: *Vm, o: *Obj, name: str, get: Native, set: Native) {           // set may be null
+    var nm: StrBuf; format(&nm, "get ", name);
+    let g = native_new(vm, nm.str(), 0, get);
+    nm.free();
+    def_accessor(o, atom(name), g, set == null ? null : native_new(vm, name, 1, set), Pa.Config);
+}

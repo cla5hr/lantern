@@ -1,0 +1,241 @@
+// Helpers shared by the built-in library (flit/b_*.tlw): defining functions, property access
+// by number, error texts, property descriptors.
+import "flit/ops.tlw";
+import "flit/vm.tlw";
+import "flit/conv.tlw";
+import "flit/b_unicode.tlw";
+import "flit/b_function.tlw";
+
+enum Ps {                                        // what vm.proto_slots holds
+    ArrayCtor, PromiseCtor, RegExpCtor, GenFunc, AsyncFunc, AsyncGenFunc, IterHelper, WrapIter, RegExpIter, Typed, WeakMap, WeakSet, WeakRef, Finreg,
+    Buffer, View, Aggregate, ArrayToString, StrIter, MapIter, SetIter, NumFmt, DateFmt, Collator, Plural, UriError, EvalError, CallSite, RelTime, ListFmt
+}
+
+fn newing(vm: *Vm) -> bool { return is_obj(vm.new_target); }                          // called with new?
+fn global_set(vm: *Vm, name: str, v: Val) { def(vm.global, atom(name), v, Pa.Hidden); }
+fn link_ctor(c: *Obj, proto: *Obj) {
+    c.c.flags |= OF.Ctor;
+    def(c, k_prototype, js_obj(proto), 0);
+    def(proto, k_constructor, js_obj(c), Pa.Hidden);
+}
+fn ctor_new(vm: *Vm, name: str, argc: i32, f: Native, proto: *Obj) -> *Obj {          // a global constructor
+    let c = native_new(vm, name, argc, f);
+    link_ctor(c, proto);
+    global_set(vm, name, js_obj(c));
+    return c;
+}
+fn tag(o: *Obj, name: str) { def(o, sym_to_tag as PKey, js_str(str_utf8(name)), Pa.Config); }   // Symbol.toStringTag
+fn method_at(vm: *Vm, o: *Obj, key: *Sym, name: str, argc: i32, f: Native) { def(o, key as PKey, js_obj(native_new(vm, name, argc, f)), Pa.Hidden); }
+fn alias(o: *Obj, name: str, f: *Obj) { def(o, atom(name), js_obj(f), Pa.Hidden); }
+fn constant(o: *Obj, name: str, v: Val) { def(o, atom(name), v, 0); }
+fn species_getter(vm: *Vm, c: *Obj) { def_accessor(c, sym_species as PKey, native_new(vm, "get [Symbol.species]", 0, return_this), null, Pa.Config); }
+fn return_this(vm: *Vm, this: Val, args: []Val) -> Val { return this; }
+// A native function that carries a value: read it back with fn_data at the very start (before calling anything).
+fn data_fn(vm: *Vm, name: str, argc: i32, f: Native, data: Val) -> *Obj { let o = native_new(vm, name, argc, f); func_data(o).data = data; return o; }
+fn closure(vm: *Vm, name: str, argc: i32, f: Native, data: Val) -> Val { return js_obj(data_fn(vm, name, argc, f, data)); }
+fn fn_data(vm: *Vm) -> Val { return func_data(vm.callee).data; }
+fn cell_val(c: *Cell) -> Val { return slice_of(c, Vt.Hole); }                        // carries any cell in a Val slot: never shown to scripts
+fn text_val(t: str) -> Val { return js_str(str_utf8(t)); }
+fn args_list(vm: *Vm, args: []Val, from: i32) -> *Obj { return arr_from(vm, args.len > from ? args[from..] : args[..0]); }
+
+// ---- errors ----
+// Throws "before v after", with v described in a few words.
+fn fail(vm: *Vm, proto: *Obj, before: str, v: Val, after: str) -> Val {
+    var sb: StrBuf;
+    sb.add(before); describe(vm, v, &sb); sb.add(after);
+    let r = throw_error(vm, proto, sb.str());
+    sb.free();
+    return r;
+}
+fn fail_type(vm: *Vm, before: str, v: Val, after: str) -> Val { return fail(vm, vm.type_error, before, v, after); }
+fn describe(vm: *Vm, v: Val, sb: *StrBuf) {      // as V8 fills in %: strings bare, functions as source text
+    if is_str(v) { str_out(as_str(v), sb); }
+    else if is_obj(v) && as_obj(v).c.cls == Cls.Function { str_out(func_text(vm, as_obj(v)), sb); }
+    else { describe_val(vm, v, sb); }
+}
+fn describe_site(vm: *Vm, v: Val, sb: *StrBuf) { // the other way: "number 5", "string \"a\"", "object null", "object"
+    sb.add(type_of(v));
+    if is_str(v) { sb.add(" \""); str_out(as_str(v), sb); sb.add("\""); }
+    else if v.len == Vt.Null || v.len == Vt.Bool || is_num(v) { sb.add(" "); str_out(to_str(vm, v), sb); }
+}
+fn fail_site(vm: *Vm, v: Val, after: str) -> Val {
+    var sb: StrBuf;
+    describe_site(vm, v, &sb); sb.add(after);
+    let r = throw_type(vm, sb.str());
+    sb.free();
+    return r;
+}
+fn not_iterable(vm: *Vm, v: Val) -> Val { return fail_site(vm, v, " is not iterable (cannot read property Symbol(Symbol.iterator))"); }
+fn open_iter(vm: *Vm, v: Val, it: *Iter) -> bool {               // iter_open with the texts of the library
+    if is_obj(v) && as_obj(v).c.cls == Cls.Array { return iter_open(vm, v, it); }
+    let f = is_nullish(v) ? undef() : get(vm, v, sym_iterator as PKey);
+    if is_exc(f) { return false; }
+    if !callable(f) { not_iterable(vm, v); return false; }
+    return iter_with(vm, v, f, it);
+}
+fn iter_with(vm: *Vm, v: Val, f: Val, it: *Iter) -> bool {       // f: what v[Symbol.iterator] gave
+    if is_obj(v) && as_obj(v).c.cls == Cls.Array { return iter_open(vm, v, it); }
+    it.i = 0; it.done = false;
+    it.obj = call(vm, f, v, null);
+    if is_exc(it.obj) { return false; }
+    if !is_obj(it.obj) { throw_type(vm, "Result of the Symbol.iterator method is not an object"); return false; }
+    it.next = get(vm, it.obj, k_next);
+    return !is_exc(it.next);
+}
+fn this_obj(vm: *Vm, this: Val, name: str) -> *Obj {             // ToObject(this) for the method being called; first thing it does
+    if !is_nullish(this) { return to_obj(vm, this); }
+    let n = data_of(vm.callee, k_name);
+    var sb: StrBuf;
+    sb.add(name); if is_str(n) { str_out(as_str(n), &sb); } sb.add(" called on null or undefined");
+    throw_type(vm, sb.str());
+    sb.free();
+    return null;
+}
+fn throw_wants(vm: *Vm, a: str, name: str, class: str) -> Val {
+    var sb: StrBuf;
+    format(&sb, a, name, " requires that 'this' be a ", class);
+    let r = throw_type(vm, sb.str());
+    sb.free();
+    return r;
+}
+// The callback argument of array methods and the like; null: exception
+fn accessor(vm: *Vm, o: *Obj, name: str, get: *Obj, set: *Obj) { // like getter(), but the setter is called "set name"
+    def(get, k_name, js_str(str_concat(str_utf8("get "), str_utf8(name))), Pa.Config);
+    def(set, k_name, js_str(str_concat(str_utf8("set "), str_utf8(name))), Pa.Config);
+    def_accessor(o, atom(name), get, set, Pa.Config);
+}
+fn need_fn(vm: *Vm, v: Val) -> bool { if callable(v) { return true; } fail_site(vm, v, " is not a function"); return false; }
+fn wrong_this(vm: *Vm, name: str, v: Val) -> Val {
+    var sb: StrBuf;
+    format(&sb, "Method ", name, " called on incompatible receiver ");
+    let r = fail_type(vm, sb.str(), v, "");
+    sb.free();
+    return r;
+}
+
+// ---- properties at numeric positions that may lie beyond the array index range ----
+fn num_key(d: f64) -> PKey { return str_atom(num_to_str(d)) as PKey; }
+const TEXT_MAX = 0x1000000;                      // units in a text put together piece by piece (one made at once may be longer)
+fn room(bytes: f64) -> bool {                    // is there memory for this much in one piece? (An allocation that fails ends the program.)
+    if bytes < 1048576.0 { return true; }
+    if bytes > 1000000000.0 { return false; }
+    for i in 0..2 {
+        let p = rt_pages((bytes as i32 + 8191) & -4096);
+        if p != null { rt_pages_free(p); return true; }
+        if i == 0 { gc_run(); }
+    }
+    return false;
+}
+fn go_on(vm: *Vm) -> bool { vm.fuel--; return vm.fuel >= 0 || vm_poll(vm); }          // for loops that may take forever: false = the script was stopped
+fn iter_more(vm: *Vm, it: *Iter, out: *Val) -> i32 { return go_on(vm) ? iter_next(vm, it, out) : -1; }
+fn at_get(vm: *Vm, o: *Obj, d: f64) -> Val {
+    if d < o.elen { let v = o.elems[d as i32]; if v.len != Vt.Hole { return v; } }
+    if !go_on(vm) { return exc(); }
+    return d < 4294967295.0 ? get_idx(vm, js_obj(o), d as u32) : get(vm, js_obj(o), num_key(d));
+}
+fn at_set(vm: *Vm, o: *Obj, d: f64, v: Val) -> bool { return !go_on(vm) ? false : d < 4294967295.0 ? set_idx(vm, js_obj(o), d as u32, v) : set(vm, js_obj(o), num_key(d), v); }
+fn at_has(vm: *Vm, o: *Obj, d: f64) -> i32 {
+    if d < o.elen && o.elems[d as i32].len != Vt.Hole { return 1; }
+    if !go_on(vm) { return -1; }
+    return d < 4294967295.0 ? has_idx(vm, o, d as u32) : has(vm, o, num_key(d));
+}
+fn at_del(vm: *Vm, o: *Obj, d: f64) -> bool {    // DeletePropertyOrThrow
+    if !go_on(vm) { return false; }
+    let r = d < 4294967295.0 ? del_idx(vm, o, d as u32) : del(vm, o, num_key(d));
+    if r == 0 { fail_type(vm, "Cannot delete property '", js_num(d), o.c.cls == Cls.Array ? "' of [object Array]" : "' of #<Object>"); }
+    return r > 0;
+}
+fn at_put(vm: *Vm, o: *Obj, d: f64, v: Val) -> bool {     // CreateDataPropertyOrThrow
+    if o.c.cls == Cls.Array && d == o.elen && o.elen as u32 == o.len && (o.c.flags & (OF.NoExtend | OF.Frozen | OF.Sparse)) == 0 && (o.aux & 1) == 0 && o.elen < 0x7FFFFFF { arr_push(o, v); return true; }
+    return d < 4294967295.0 ? create_prop(vm, o, null, d as u32, v) : create_prop(vm, o, num_key(d), 0, v);
+}
+// 1 and *out if there is a property at d, 0 if not, -1 exception
+fn at_find(vm: *Vm, o: *Obj, d: f64, out: *Val) -> i32 {
+    if d < o.elen { let v = o.elems[d as i32]; if v.len != Vt.Hole { *out = v; return 1; } }
+    let h = at_has(vm, o, d);
+    if h <= 0 { return h; }
+    let v = at_get(vm, o, d);
+    if is_exc(v) { return -1; }
+    *out = v;
+    return 1;
+}
+fn js_len_of(vm: *Vm, o: *Obj, out: *f64) -> bool { // LengthOfArrayLike
+    if o.c.cls == Cls.Array { *out = o.len; return true; }
+    let v = get(vm, js_obj(o), k_length);
+    return !is_exc(v) && to_len(vm, v, out);
+}
+fn is_array(vm: *Vm, v: Val) -> i32 {            // through proxies; -1 exception
+    var x = v;
+    loop {
+        if !is_obj(x) { return 0; }
+        let o = as_obj(x);
+        if o.c.cls == Cls.Array { return 1; }
+        if o.c.cls != Cls.Proxy { return 0; }
+        if proxy_handler(o) == null { throw_type(vm, "Cannot perform 'IsArray' on a proxy that has been revoked"); return -1; }
+        x = js_obj(proxy_target(o));
+    }
+}
+fn is_regexp(vm: *Vm, v: Val) -> i32 {          // IsRegExp; -1 exception
+    if !is_obj(v) { return 0; }
+    let m = get(vm, v, sym_match as PKey);
+    if is_exc(m) { return -1; }
+    if !is_undef(m) { return to_bool(m) ? 1 : 0; }
+    return as_obj(v).c.cls == Cls.RegExp ? 1 : 0;
+}
+fn list_from(vm: *Vm, v: Val) -> *Obj {          // CreateListFromArrayLike, as a fresh dense array; null = exception
+    if !is_obj(v) { throw_type(vm, "CreateListFromArrayLike called on non-object"); return null; }
+    let o = as_obj(v);
+    var n = 0.0;
+    if !js_len_of(vm, o, &n) { return null; }
+    if n > 10000000.0 { throw_range(vm, "Invalid array length"); return null; }
+    let r = arr_new(vm, n as i32);
+    for i in 0..n as i32 { let x = at_get(vm, o, i); if is_exc(x) { return null; } r.elems[i] = x; }
+    return r;
+}
+// ---- iterators taken apart: the object and its next method ----
+fn step_next(vm: *Vm, it: Val, next: Val, out: *Val) -> i32 {    // 1 a value, 0 finished, -1 exception
+    if !go_on(vm) { return -1; }
+    let r = call(vm, next, it, null);
+    if is_exc(r) { return -1; }
+    if !is_obj(r) { fail_type(vm, "Iterator result ", r, " is not an object"); return -1; }
+    let d = get(vm, r, k_done);
+    if is_exc(d) { return -1; }
+    if to_bool(d) { return 0; }
+    *out = get(vm, r, k_value);
+    return is_exc(*out) ? -1 : 1;
+}
+fn step_close(vm: *Vm, it: Val) -> bool {        // leaving early without an exception
+    let f = get_method(vm, it, k_return);
+    if is_exc(f) { return false; }
+    if is_undef(f) { return true; }
+    let r = call(vm, f, it, null);
+    if is_exc(r) { return false; }
+    if !is_obj(r) { fail_type(vm, "", r, " is not an object"); return false; }
+    return true;
+}
+fn step_abort(vm: *Vm, it: Val) {                // leaving with an exception, which stays pending whatever happens here
+    let e = vm.exc;
+    let f = get_method(vm, it, k_return);
+    if !is_exc(f) && !is_undef(f) { call(vm, f, it, null); }
+    vm.exc = e;
+}
+asm fn _stack_left() -> i32 {
+    lw a0, 0(tp)
+    sub a0, sp, a0
+    ret
+}
+fn native_deep() -> bool { return _stack_left() < 24000; }      // for native recursion: is it time to give up?
+fn elems_of(a: *Obj) -> []Val { return slice_of(a.elems, a.elen); }                  // the values of a dense array: valid until it changes
+
+// ---- property descriptors ----
+fn define_val(vm: *Vm, o: *Obj, key: Val, d: *PropDesc, throw: bool) -> i32 {          // key: any value
+    var i: u32 = 0;
+    let k = key_of(vm, key, &i);
+    if key_bad(k) { return -1; }
+    return define_own(vm, o, k, i, d, throw);
+}
+fn put_val(vm: *Vm, o: *Obj, key: Val, v: Val) -> bool {      // CreateDataPropertyOrThrow with any key
+    var i: u32 = 0;
+    let k = key_of(vm, key, &i);
+    return !key_bad(k) && create_prop(vm, o, k, i, v);
+}

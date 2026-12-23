@@ -1,0 +1,118 @@
+// Bytecode of Flit. An instruction is a 32-bit word: op | a << 8 | b << 16 | c << 24, where a, b, c are
+// register numbers or small numbers, followed by the words given in square brackets below. Offsets of
+// jumps are in bytes, counted from the word that holds them.
+// Registers: R0 = this, R1… = parameters, then variables and temporaries. Each is a Val.
+import "flit/object.tlw";
+import "flit/parse.tlw";
+
+enum Bc {
+    Nop = 0, Mov, LoadInt, LoadK, LoadUndef, LoadNull, LoadBool, LoadHole, UndefN,          // Mov a=b; LoadInt a, signed b..c; LoadK a [ptr][tag]; LoadBool a=b; UndefN a, b registers
+    Add, Sub, Mul, Div, Mod, Pow, BAnd, BOr, BXor, Shl, Shr, Ushr,                         // a = b op c
+    AddI, SubI, MulI, BAndI, BOrI, BXorI,                                                  // a = b op [imm]
+    ShlI, ShrI, UshrI,                                                                     // a = b op number c
+    Neg, Plus, BNot, Not, Inc, Dec, Numeric, Typeof,                                       // a = op b
+    Eq, Ne, Seq, Sne, Lt, Le, Gt, Ge, In, InstanceOf,
+    Jmp, JT, JF, JNullish, JNotNullish, JUndef, JNotUndef,                                 // a [off]
+    JLt, JNLt, JLe, JNLe, JGt, JNGt, JGe, JNGe, JEq, JNe, JSeq, JSne,                      // a, b [off]. JNLt: not (a < b), true for NaN
+    JLtI, JNLtI, JLeI, JNLeI, JGtI, JNGtI, JGeI, JNGeI, JEqI, JNeI, JSeqI, JSneI,          // a [imm][off]
+    Switch,                                                                                // a [low][n][off of default][n offsets]
+    // property access with caches: [atom][shape][x][epoch]. The first form looks up and may turn itself into one of the others
+    GetProp, GetOwn, GetProto, GetStr, GetLen,                                             // a = b.atom. x: slot number; address of the Val (GetProto, GetStr)
+    GetMeth, MethOwn, MethProto, MethStr,                                                  // Ra = b.atom, Ra+3 = b: ready for a call
+    SetProp, SetOwn, SetAdd,                                                               // a.atom = b. SetAdd: x is the new shape
+    InitProp, InitAdd,                                                                     // defines a.atom = b on a new object
+    GetElem, SetElem,                                                                      // a = b[c]; a[b] = c
+    GetGlobal, SetGlobal, GlobalHit, GlobalSet,                                            // a [atom][address of the Val][epoch]; b: 1 = typeof / strict
+    GetEnv, SetEnv, GetUp, SetUp,                                                          // a, environment in Rb, slot c; GetUp: b environments up from the function's own
+    ToKey,                                                                                 // a = property key of b, for uses of b as one more than once; c: the object, 255 = none (yet)
+    CheckHole,                                                                             // a [atom]
+    Call, New,                                                                             // a = result, b = base (Rb callee, Rb+3 this, Rb+4 … arguments), c = count
+    Ret, RetUndef,
+    SloppyThis,
+    LoopLt, LoopLtI, LoopJ,                                                                // a++, then jump if a < b [off]; a [imm][off]; Loop and Jmp in one [off]
+    AddLoop, ShrAnd2, GetElemS, GetElemI, GetElemSI,                                       // more joined ones. AddLoop a [imm][off]: a += imm, LoopJ. ShrAnd2: a second ShrAnd of the same b, [a | c << 8 | mask << 16]. S: a = b[c >> 2]; I: a = b[c] | 0
+    ShrAnd, UshrAnd, SwitchM,                                                              // a = (b >> c) & [imm]; Switch on a & mask, mask in the upper half
+    Loop,                                                                                  // at the end of each round of a loop: time to look at vm.stop?
+    GetImport,                                                                             // a = variable of another module [its record: see JVar.rec]
+    // as without the last letter: the interpreter writes them where it sees doubles (F), texts (AddX), dense elements (A), texts (T), Int32Array (W), Uint8Array (B),
+    // Float64Array (F), anything else (ElemX): hints for jit.tlw. Others have room for that in c: 1. GetElem and SetElem themselves have never been run
+    AddF, AddX, SubF, MulF, GetElemA, GetElemW, GetElemB, GetElemF, GetElemX, SetElemA, SetElemW, SetElemB, SetElemF, SetElemX, GetElemT,
+    // everything from here on is rare enough to be handled out of the main loop
+    Cold,
+    GetEnvW, SetEnvW, GetUpW, SetUpW,                                                      // as above, slot in [slot]
+    NewEnv, CopyEnv,                                                                       // a, parent b (255: the function's) [slots]; a = copy of a
+    Closure,                                                                               // a, environment b [code]
+    CallSpread, NewSpread, SuperCall, SuperSpread, CallEval,                               // Spread: Rb+4 is an array. CallEval [scopes][environment | strict << 8]
+    Args, LoadTarget, LoadFunc, CheckThis,                                                 // Args: a = arguments, b = rest from argument c on (255 = none)
+    DeclLex, DeclVar, DeclFunc, InitLex, EvalVar,                                          // [atom]; DeclLex b: 1 = const; DeclVar, DeclFunc b: 1 = by eval; EvalVar a: holding object, b: function or 255
+    ThrowConst, Throw, Catch, CtorRet,                                                     // CtorRet a: what `return a` gives in the constructor of a derived class
+    NewObj, NewArr, ArrPush, ArrHole, ArrSpread, ObjSpread, ObjRest, SetProtoOf,           // ObjRest a = rest of b without the keys in array c
+    DefElem, DefMethod, NameFn,                                                            // DefMethod a, key b, function c [Pk | 16 enumerable | 32 name it after the key]; NameFn: function a after key b, c = Pk
+    GetSuper, SetSuper,                                                                    // a = super[b] with this c; super[a] = c with this b
+    DelProp, DelElem, DelName,
+    PrivNew, PrivGet, PrivSet, PrivAdd, PrivHas,                                           // PrivAdd a.[b] = c [Pk]
+    ClassNew, SetFields, LoadFields,                                                       // ClassNew a constructor, a+1 prototype, heritage b (255 none), environment c [code]
+    MapArgs, RegExp, TmplObj, ToStr, NeedObj,                                                // NeedObj a, b [atom]: must not be null or undefined as something is taken apart; b: 1 = inside another pattern; name of the first part or 0
+    IterOpen, IterNext, IterStep, IterRest, IterClose, IterQuiet,                          // state in Ra..Ra+2; IterNext b [off when done]
+    AIterOpen, AIterNext, AIterValue, AIterReturn, CheckObj,                               // AIterNext a = promise; AIterValue a = result, b state [off when done]; AIterReturn a, b state [off if nothing to wait for]
+    ForInOpen, ForInNext,                                                                  // ForInOpen a state, object b; ForInNext a, b [off when done]
+    GenStart, AsyncStart, Yield, Await, GenRet, AsyncRet, AsyncFail, Delegate, DelegateDone,
+    ModStart, Import, Meta,                                                                // ModStart a = environment: a module is linked, and waits to be run; Import a = import(b, c), c 255: absent
+    WithFind, WithObj,                                                                     // a = b if object b has the name, else jump [atom][off]
+    WithGet, WithSet,                                                                      // a = b.atom; a.atom = b, for an object that had the name; c: 1 = strict [atom]
+    Count
+}
+const BASE_ARGS = 4;                             // registers in front of the arguments of a call
+const NO_REG = 255;
+
+struct JHandler { start: i32, end: i32, target: i32 }                                      // word numbers; the first that fits counts
+struct JPos { at: i32, pos: i32, end: i32, mark: i32 }                                     // from word `at` on; pos..end: what an error is about, end = 0: unknown; mark: place for stack traces
+struct JSource { c: Cell, ct: *CellType, text: str, file: str, line: i32, whole: *Str, seen: i32, seen_from: i32, seen_line: i32, module: *void, by: *JSource }     // whole: what toString shows for a function made by `new Function`. seen…: the last place looked for (source_at)
+struct JCode {
+    c: Cell, ct: *CellType,
+    start: *u32, frame: i32,                     // first instruction; bytes of registers
+    nparams: i32, flags: i32,                    // Jf bits
+    nregs: i32, nwords: i32, length: i32,
+    words: *Bytes, consts: *Vals, handlers: *Bytes, table: *Bytes,                         // table: JPos entries
+    caches: *Bytes,                              // word numbers of the shape fields of property caches
+    name: *Str, src: *JSource, from: i32, to: i32,                                         // position in the source text
+    shape: *Shape,                               // of objects made with `new`: see vm.tlw
+    // translation into instructions of the machine (jit.tlw): its entry, or null; how much this has run; everything that was made for it; two bytes for each word: see jit_doubt; how often a translation had a wrong guess since it was made
+    jit: *void, heat: i32, nat: *Nat, hints: *u16, tries: i32, miss: i32, renewed: i32
+}
+struct Nat { next: *Nat, mem: i32, size: i32, sites: *Site, nsites: i32, osr: *i32, nosr: i32 }                // next: an older one, perhaps still running. osr: pairs: word number of the start of a loop, address of the entry for it
+struct Site { ip: *u32, kind: i32, s0: u32, x0: i32, s1: u32, x1: i32, epoch: i32, miss: i32 }                 // cache of a property access: two shapes and what the instruction has for them in its third word
+var _code_type: CellType; var _source_type: CellType;
+fn _trace_code(c: *Cell) {
+    let k = c as *JCode;
+    gc_mark(k.words as *Cell); gc_mark(k.consts as *Cell); gc_mark(k.handlers as *Cell); gc_mark(k.table as *Cell); gc_mark(k.caches as *Cell); gc_mark(k.name as *Cell); gc_mark(k.src as *Cell);
+    k.shape = null;
+    // caches don't keep shapes alive: they are simply emptied
+    if k.caches != null { let p = raw(k.caches) as *i32; for i in 0..k.caches.n / 4 { *(k.start + p[i]) = 0; } }
+    var n = k.nat;
+    while n != null { for i in 0..n.nsites { let s = n.sites + i; s.s0 = 0; s.s1 = 0; } n = n.next; }
+}
+fn _finish_code(c: *Cell) { let k = c as *JCode; if k.nat != null { nat_free(k.nat); k.nat = null; } if k.hints != null { free(k.hints); k.hints = null; } }
+fn _trace_source(c: *Cell) { gc_mark((c as *JSource).whole as *Cell); gc_mark((c as *JSource).by as *Cell); }      // by: the code that made this with eval or Function
+fn _finish_source(c: *Cell) { let s = c as *JSource; free(s.text); free(s.file); }
+fn code_new() -> *JCode {
+    _code_type.name = "code"; _code_type.trace = _trace_code; _code_type.finish = _finish_code;
+    let c = gc_alloc(Ck.Custom, sizeof(JCode)) as *JCode;
+    c.ct = &_code_type;
+    return c;
+}
+fn source_new(text: str, file: str, line: i32) -> *JSource {        // copies both
+    _source_type.name = "source"; _source_type.finish = _finish_source; _source_type.trace = _trace_source;
+    let s = gc_alloc(Ck.Custom, sizeof(JSource)) as *JSource;
+    s.ct = &_source_type; s.text = str_dup(text); s.file = str_dup(file); s.line = line;
+    gc_external(text.len);
+    return s;
+}
+fn source_line(s: *JSource, pos: i32) -> i32 { source_at(s, pos); return s.line + s.seen_line; }
+fn source_at(s: *JSource, pos: i32) -> i32 {     // start of the line of pos; s.seen_line: its number from 0. Goes on from the last place, so many errors in one long script don't each read all of it
+    let p = min(pos, s.text.len);
+    if p < s.seen { s.seen = 0; s.seen_from = 0; s.seen_line = 0; }
+    for i in s.seen..p { if s.text.ptr[i] == 10 { s.seen_from = i + 1; s.seen_line++; } }
+    s.seen = p;
+    return s.seen_from;
+}

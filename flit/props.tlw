@@ -1,0 +1,474 @@
+// Property descriptors ([[GetOwnProperty]], [[DefineOwnProperty]], [[OwnPropertyKeys]], prototypes,
+// extensibility) and proxies: the traps, with the checks the language prescribes.
+import "flit/ops.tlw";
+
+fn get_own(vm: *Vm, o: *Obj, k: PKey, i: u32, out: *PropDesc) -> i32 {                // 1 found, 0 no, -1 exception
+    if o.c.cls == Cls.Proxy { return _proxy_get_own(vm, o, k, i, out); }
+    var v: Val; var attr = 0;
+    out.value = undef(); out.get = undef(); out.set = undef(); out.attr = 0; out.has = 0;
+    let r = own_look(vm, o, k, i, &v, &attr);
+    if r != 1 { return r == 2 ? 0 : r; }
+    out.attr = attr;
+    if (attr & Pa.Accessor) != 0 {
+        let a = v.ptr as *Accessor;
+        if a.get != null { out.get = js_obj(a.get); }
+        if a.set != null { out.set = js_obj(a.set); }
+        out.has = Pd.Get | Pd.Set | Pd.Enum | Pd.Config;
+    } else { out.value = v; out.has = Pd.Value | Pd.Write | Pd.Enum | Pd.Config; }
+    return 1;
+}
+fn _is_acc(d: *PropDesc) -> bool { return (d.has & (Pd.Get | Pd.Set)) != 0; }
+fn _is_data(d: *PropDesc) -> bool { return (d.has & (Pd.Value | Pd.Write)) != 0; }
+// May a property described by `cur` be changed to `d`?
+fn _allowed(d: *PropDesc, cur: *PropDesc) -> bool {
+    if (cur.attr & Pa.Config) != 0 { return true; }
+    if (d.has & Pd.Config) != 0 && (d.attr & Pa.Config) != 0 { return false; }
+    if (d.has & Pd.Enum) != 0 && ((d.attr ^ cur.attr) & Pa.Enum) != 0 { return false; }
+    let acc = (cur.attr & Pa.Accessor) != 0;
+    if _is_acc(d) != acc && (_is_acc(d) || _is_data(d)) { return false; }
+    if acc { return ((d.has & Pd.Get) == 0 || same_bits(d.get, cur.get)) && ((d.has & Pd.Set) == 0 || same_bits(d.set, cur.set)); }
+    if (cur.attr & Pa.Write) != 0 { return true; }
+    return !((d.has & Pd.Write) != 0 && (d.attr & Pa.Write) != 0) && ((d.has & Pd.Value) == 0 || same_value(d.value, cur.value));
+}
+fn define_own(vm: *Vm, o: *Obj, k: PKey, i: u32, d: *PropDesc, throw: bool) -> i32 {
+    if o.c.cls == Cls.Proxy { let r = _proxy_define(vm, o, k, i, d); if r == 0 && throw { var sb: StrBuf; sb.add("'defineProperty' on proxy: trap returned falsish for property '"); key_text(k, i, &sb); sb.add("'"); throw_type(vm, sb.str()); sb.free(); return -1; } return r; }
+    let r = _define(vm, o, k, i, d);
+    if r != 0 || !throw { return r; }
+    var sb: StrBuf;
+    var cur: PropDesc;
+    if get_own(vm, o, k, i, &cur) == 1 || (o.c.flags & OF.NoExtend) == 0 { sb.add("Cannot redefine property: "); key_text(k, i, &sb); }
+    else { sb.add("Cannot define property "); key_text(k, i, &sb); sb.add(", object is not extensible"); }
+    throw_type(vm, sb.str());
+    sb.free();
+    return -1;
+}
+fn _define(vm: *Vm, o: *Obj, k: PKey, i: u32, d: *PropDesc) -> i32 {
+    let place = o.c.cls == Cls.Arguments && k == null ? args_place(o, i) : null;
+    if place != null {                           // stands for a parameter: it changes, too, and they part if one of them can't go on like that
+        var cur: PropDesc; get_own(vm, o, k, i, &cur);
+        if !_allowed(d, &cur) { return 0; }
+        if (d.has & Pd.Value) != 0 { *place = d.value; }
+        if _is_acc(d) || (d.has & Pd.Write) != 0 && (d.attr & Pa.Write) == 0 { args_unmap(o, i); }
+    }
+    else if (o.c.flags & OF.HostProps) != 0 && (d.has & Pd.Value) != 0 && (k == null || k.kind != Ck.Sym) { let f = vm.classes[o.c.cls].set; if f != null { let r = f(vm, o, k, i, d.value); if r != 0 { return r; } } }
+    if k == null && o.c.cls == Cls.TypedArray {
+        if i >= o.len || _is_acc(d) || (d.has & Pd.Config) != 0 && (d.attr & Pa.Config) == 0 || (d.has & Pd.Enum) != 0 && (d.attr & Pa.Enum) == 0 || (d.has & Pd.Write) != 0 && (d.attr & Pa.Write) == 0 { return 0; }
+        return (d.has & Pd.Value) == 0 || ta_set(vm, o, i, d.value) ? 1 : -1;
+    }
+    if o.c.cls == Cls.TypedArray && k.kind == Ck.Str && canonical_num(k) { return 0; }
+    if o.c.cls == Cls.Namespace && (k == null || k.kind != Ck.Sym) {
+        var cur: PropDesc;
+        let have = get_own(vm, o, k, i, &cur);
+        if have <= 0 { return have; }
+        return (d.has & Pd.Config) != 0 && (d.attr & Pa.Config) != 0 || (d.has & Pd.Enum) != 0 && (d.attr & Pa.Enum) == 0 || _is_acc(d) || (d.has & Pd.Write) != 0 && (d.attr & Pa.Write) == 0 || (d.has & Pd.Value) != 0 && !same_value(d.value, cur.value) ? 0 : 1;
+    }
+    var cur: PropDesc;
+    var at = 0;
+    let have = get_own(vm, o, k, i, &cur);
+    if have < 0 { return -1; }
+    if k == k_length && o.c.cls == Cls.Array {
+        if (d.has & Pd.Value) != 0 {
+            var n: Val; var len = 0.0; var nn = 0.0;
+            if !to_num(vm, d.value, &nn) || !to_num(vm, d.value, &len) { return -1; }
+            if len != nn || len < 0.0 || len > 4294967295.0 || len != floor(len) { throw_range(vm, "Invalid array length"); return -1; }
+            n = js_num(len);
+            d.value = n;
+            get_own(vm, o, k, i, &cur);          // valueOf may have changed things
+        }
+        if !_allowed(d, &cur) { return 0; }
+        var ok = true;
+        if (d.has & Pd.Value) != 0 { ok = set_length(vm, o, as_num(d.value) as u32); }
+        if (d.has & Pd.Write) != 0 && (d.attr & Pa.Write) == 0 { o.aux |= 1; }
+        return ok ? 1 : 0;
+    }
+    if have == 0 {
+        if (o.c.flags & OF.NoExtend) != 0 { return 0; }
+        if k == null && o.c.cls == Cls.Array && i >= o.len && (o.aux & 1) != 0 { return 0; }
+        cur.attr = 0; cur.value = undef(); cur.get = undef(); cur.set = undef();
+        if _is_acc(d) { cur.attr = Pa.Accessor; }
+    } else {
+        if !_allowed(d, &cur) { return 0; }
+        if _is_acc(d) && (cur.attr & Pa.Accessor) == 0 { cur.attr = (cur.attr & ~Pa.Write) | Pa.Accessor; cur.get = undef(); cur.set = undef(); }
+        else if _is_data(d) && (cur.attr & Pa.Accessor) != 0 { cur.attr &= ~Pa.Accessor; cur.value = undef(); }
+        if k == null && o.c.cls == Cls.String && elem_find(o, i, &at) == null { return 1; }          // characters never change
+        if k == k_length && o.c.cls == Cls.String { return 1; }
+    }
+    if (d.has & Pd.Config) != 0 { cur.attr = (cur.attr & ~Pa.Config) | (d.attr & Pa.Config); }
+    if (d.has & Pd.Enum) != 0 { cur.attr = (cur.attr & ~Pa.Enum) | (d.attr & Pa.Enum); }
+    if (d.has & Pd.Write) != 0 { cur.attr = (cur.attr & ~Pa.Write) | (d.attr & Pa.Write); }
+    var v = cur.value;
+    if (cur.attr & Pa.Accessor) != 0 {
+        let a = gc_alloc(Ck.Accessor, sizeof(Accessor)) as *Accessor;
+        let g = (d.has & Pd.Get) != 0 ? d.get : cur.get; let s = (d.has & Pd.Set) != 0 ? d.set : cur.set;
+        a.get = is_obj(g) ? as_obj(g) : null; a.set = is_obj(s) ? as_obj(s) : null;
+        v = slice_of(a as *Cell, Vt.Hole);
+    } else if (d.has & Pd.Value) != 0 { v = d.value; }
+    if k == null {
+        if cur.attr != Pa.All { elems_sparse(o); }
+        else if place != null && (o.c.flags & OF.Sparse) == 0 && args_place(o, i) != null { return 1; }              // the hole stays
+        elem_put(o, i, v, cur.attr);
+    } else { def(o, k, v, cur.attr); }
+    return 1;
+}
+
+fn own_keys(vm: *Vm, o: *Obj, which: i32) -> *Obj {                                   // array in spec order; which: KeysOf bits; null = exception
+    let out = arr_new(vm, 0);
+    ticks(o.shape.n + (o.elen >> 2));
+    let only = (which & KeysOf.EnumOnly) != 0;
+    if o.c.cls == Cls.Proxy {
+        let all = _proxy_keys(vm, o);
+        if all == null { return null; }
+        for i in 0..all.elen {
+            let v = all.elems[i];
+            if (which & (is_str(v) ? KeysOf.Strings as i32 : KeysOf.Symbols as i32)) == 0 { continue; }
+            if only { var d: PropDesc; var x: u32 = 0; let k = key_of(vm, v, &x); let r = get_own(vm, o, k, x, &d); if r < 0 { return null; } if r == 0 || (d.attr & Pa.Enum) == 0 { continue; } }
+            arr_push(out, v);
+        }
+        return out;
+    }
+    if (which & KeysOf.Strings) != 0 {
+        if o.c.cls == Cls.String { for i in 0..as_str(prim_of(o)).len { ticks(4); arr_push(out, js_str(int_to_str(i))); } }
+        if o.c.cls == Cls.TypedArray { for i in 0..o.len as i32 { ticks(4); arr_push(out, js_str(int_to_str(i))); } }
+        if o.elen > 0 || (o.c.flags & OF.Sparse) != 0 {
+            var idx: Vec<u32>;
+            elem_keys(o, &idx);
+            for x in idx.items() { ticks(4); if only && (o.c.flags & OF.Sparse) != 0 { var attr = 0; elem_find(o, x, &attr); if (attr & Pa.Enum) == 0 { continue; } } arr_push(out, js_str(num_to_str(x as f64))); }
+            idx.free();
+        }
+        if (o.c.flags & OF.HostProps) != 0 && vm.classes[o.c.cls].keys != null {
+            var ks: Vec<Val>;
+            gc_off++;                            // ks isn't seen by the collector
+            vm.classes[o.c.cls].keys(vm, o, &ks);
+            for v in ks.items() { arr_push(out, v); }
+            gc_off--;
+            ks.free();
+        }
+        if !only && (o.c.cls == Cls.Array || o.c.cls == Cls.String) { arr_push(out, js_str(k_length as *Str)); }
+    }
+    let s = o.shape;
+    for pass in 0..2 {
+        if (which & (pass == 0 ? KeysOf.Strings as i32 : KeysOf.Symbols as i32)) == 0 { continue; }
+        for i in 0..s.n {
+            let k = shape_key(s, i);
+            if (k.kind == Ck.Sym) != (pass == 1) || k.kind == Ck.Sym && (k.flags & Sf.Private) != 0 || only && (shape_attr(s, i) & Pa.Enum) == 0 { continue; }
+            if only && pass == 0 && o.c.cls == Cls.Namespace { var v: Val; var attr = 0; if own_look(vm, o, k, 0, &v, &attr) < 0 { return null; } }
+            arr_push(out, key_val(k, 0));
+        }
+    }
+    return out;
+}
+
+// ---- prototype and extensibility -----------------------------------------------------------------------------
+fn proto_of(vm: *Vm, o: *Obj) -> Val {                                                // through proxies; Exc possible
+    if o.c.cls == Cls.Proxy { return _proxy_proto(vm, o); }
+    return o.shape.proto == null ? js_null() : js_obj(o.shape.proto);
+}
+fn proto_set(vm: *Vm, o: *Obj, proto: *Obj) -> i32 {
+    if o.c.cls == Cls.Proxy { return _proxy_set_proto(vm, o, proto); }
+    if o.shape.proto == proto { return 1; }
+    if (o.c.flags & OF.NoExtend) != 0 || o == vm.object_proto { return 0; }
+    for var p = proto; p != null && p.c.cls != Cls.Proxy; p = p.shape.proto { vm.fuel--; if p == o { return 0; } }
+    set_proto(o, proto);
+    vm.epoch++;                                  // caches may have looked past this object
+    return 1;
+}
+fn is_extensible(vm: *Vm, o: *Obj) -> i32 {
+    if o.c.cls != Cls.Proxy { return (o.c.flags & OF.NoExtend) != 0 ? 0 : 1; }
+    var h: Val; let t = _trap(vm, o, "isExtensible", &h);
+    if is_exc(t) { return -1; }
+    let real = is_extensible(vm, proxy_target(o));
+    if is_undef(t) || real < 0 { return real; }
+    let r = call1(vm, t, h, js_obj(proxy_target(o)));
+    if is_exc(r) { return -1; }
+    if to_bool(r) != (real == 1) { throw_type(vm, real == 1 ? "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')" : "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'false')"); return -1; }
+    return real;
+}
+fn prevent_ext(vm: *Vm, o: *Obj) -> i32 {
+    if o.c.cls != Cls.Proxy { if o.c.cls == Cls.TypedArray && typed_flex(o) { return 0; } o.c.flags |= OF.NoExtend; return 1; }
+    var h: Val; let t = _trap(vm, o, "preventExtensions", &h);
+    if is_exc(t) { return -1; }
+    if is_undef(t) { return prevent_ext(vm, proxy_target(o)); }
+    let r = call1(vm, t, h, js_obj(proxy_target(o)));
+    if is_exc(r) { return -1; }
+    if !to_bool(r) { return 0; }
+    if is_extensible(vm, proxy_target(o)) != 0 { throw_type(vm, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible"); return -1; }
+    return 1;
+}
+
+// ---- descriptors as objects ---------------------------------------------------------------------------------------
+fn desc_to_obj(vm: *Vm, d: *PropDesc) -> *Obj {                      // FromPropertyDescriptor
+    let o = obj_new(vm);
+    if (d.has & Pd.Value) != 0 { def(o, k_value, d.value, Pa.All); }
+    if (d.has & Pd.Write) != 0 { def(o, k_writable, js_bool((d.attr & Pa.Write) != 0), Pa.All); }
+    if (d.has & Pd.Get) != 0 { def(o, k_get, d.get, Pa.All); }
+    if (d.has & Pd.Set) != 0 { def(o, k_set, d.set, Pa.All); }
+    if (d.has & Pd.Enum) != 0 { def(o, k_enumerable, js_bool((d.attr & Pa.Enum) != 0), Pa.All); }
+    if (d.has & Pd.Config) != 0 { def(o, k_configurable, js_bool((d.attr & Pa.Config) != 0), Pa.All); }
+    return o;
+}
+fn _field(vm: *Vm, o: Val, k: PKey, out: *Val) -> i32 { let r = has(vm, as_obj(o), k); if r <= 0 { return r; } *out = get(vm, o, k); return is_exc(*out) ? -1 : 1; }
+fn desc_from_obj(vm: *Vm, v: Val, d: *PropDesc) -> bool {            // ToPropertyDescriptor
+    if !is_obj(v) { var sb: StrBuf; sb.add("Property description must be an object: "); describe_val(vm, v, &sb); throw_type(vm, sb.str()); sb.free(); return false; }
+    var x: Val;
+    d.value = undef(); d.get = undef(); d.set = undef(); d.attr = 0; d.has = 0;
+    var r = _field(vm, v, k_enumerable, &x);
+    if r < 0 { return false; }
+    if r == 1 { d.has |= Pd.Enum; if to_bool(x) { d.attr |= Pa.Enum; } }
+    r = _field(vm, v, k_configurable, &x);
+    if r < 0 { return false; }
+    if r == 1 { d.has |= Pd.Config; if to_bool(x) { d.attr |= Pa.Config; } }
+    r = _field(vm, v, k_value, &x);
+    if r < 0 { return false; }
+    if r == 1 { d.has |= Pd.Value; d.value = x; }
+    r = _field(vm, v, k_writable, &x);
+    if r < 0 { return false; }
+    if r == 1 { d.has |= Pd.Write; if to_bool(x) { d.attr |= Pa.Write; } }
+    r = _field(vm, v, k_get, &x);
+    if r < 0 { return false; }
+    if r == 1 { if !is_undef(x) && !callable(x) { return _bad_accessor(vm, "Getter must be a function: ", x); } d.has |= Pd.Get; d.get = x; }
+    r = _field(vm, v, k_set, &x);
+    if r < 0 { return false; }
+    if r == 1 { if !is_undef(x) && !callable(x) { return _bad_accessor(vm, "Setter must be a function: ", x); } d.has |= Pd.Set; d.set = x; }
+    if _is_acc(d) && _is_data(d) { throw_type(vm, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"); return false; }
+    return true;
+}
+fn _bad_accessor(vm: *Vm, a: str, x: Val) -> bool { var sb: StrBuf; sb.add(a); let s = to_str(vm, x); if s != null { str_out(s, &sb); } throw_type(vm, sb.str()); sb.free(); return false; }
+
+// ---- proxies ----------------------------------------------------------------------------------------------------------
+// Finds a trap: undefined if the handler has none, Exc on failure. *h: the handler
+fn _trap(vm: *Vm, p: *Obj, name: str, h: *Val) -> Val {
+    if native_full(vm) { return throw_range(vm, "Maximum call stack size exceeded"); }
+    let o = proxy_handler(p);
+    if o == null { var sb: StrBuf; sb.add("Cannot perform '"); sb.add(name); sb.add("' on a proxy that has been revoked"); throw_type(vm, sb.str()); sb.free(); return exc(); }
+    *h = js_obj(o);
+    let t = get(vm, *h, atom(name));
+    if is_exc(t) || callable(t) { return t; }
+    if is_nullish(t) { return undef(); }
+    var sb: StrBuf;
+    sb.add("'"); _shown(vm, t, &sb); sb.add("' returned for property '"); sb.add(name); sb.add("' of object '"); describe_obj(vm, *h, &sb); sb.add("' is not a function");
+    let e = throw_type(vm, sb.str());
+    sb.free();
+    return e;
+}
+fn _proxy_error(vm: *Vm, trap: str, what: str, k: PKey, i: u32) -> i32 {
+    var sb: StrBuf;
+    let at = str_find(what, "%", 0);             // the property goes there
+    sb.add("'"); sb.add(trap); sb.add("' on proxy: "); sb.add(what[..at]); sb.add("'"); key_text(k, i, &sb); sb.add("'"); sb.add(what[at + 1..]);
+    throw_type(vm, sb.str());
+    sb.free();
+    return -1;
+}
+fn _shown(vm: *Vm, v: Val, sb: *StrBuf) { if is_str(v) { str_out(as_str(v), sb); } else { describe_val(vm, v, sb); } }
+fn proxy_get(vm: *Vm, p: *Obj, k: PKey, i: u32, this: Val) -> Val {
+    if k != null && (k.flags & Sf.Private) != 0 && k.kind == Ck.Sym { return undef(); }
+    var h: Val; let t = _trap(vm, p, "get", &h);
+    if is_exc(t) { return t; }
+    let o = proxy_target(p);
+    if is_undef(t) { return get_from(vm, o, k, i, this); }
+    var a: [3]Val; a[0] = js_obj(o); a[1] = key_val(k, i); a[2] = this;
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return r; }
+    var d: PropDesc;
+    let have = get_own(vm, o, k, i, &d);
+    if have < 0 { return exc(); }
+    if have == 1 && (d.attr & Pa.Config) == 0 {
+        if (d.attr & (Pa.Accessor | Pa.Write)) == 0 && !same_value(r, d.value) {
+            var sb: StrBuf;
+            sb.add("property % is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '"); _shown(vm, d.value, &sb); sb.add("' but got '"); _shown(vm, r, &sb); sb.add("')");
+            _proxy_error(vm, "get", sb.str(), k, i);
+            sb.free();
+            return exc();
+        }
+        if (d.attr & Pa.Accessor) != 0 && is_undef(d.get) && !is_undef(r) { _proxy_error(vm, "get", "property % is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined'", k, i); return exc(); }
+    }
+    return r;
+}
+fn proxy_set(vm: *Vm, p: *Obj, k: PKey, i: u32, v: Val, recv: Val) -> i32 {
+    var h: Val; let t = _trap(vm, p, "set", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return set_on(vm, o, k, i, v, recv); }
+    var a: [4]Val; a[0] = js_obj(o); a[1] = key_val(k, i); a[2] = v; a[3] = recv;
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if !to_bool(r) { return 0; }
+    var d: PropDesc;
+    let have = get_own(vm, o, k, i, &d);
+    if have < 0 { return -1; }
+    if have == 1 && (d.attr & Pa.Config) == 0 {
+        if (d.attr & (Pa.Accessor | Pa.Write)) == 0 && !same_value(v, d.value) { return _proxy_error(vm, "set", "trap returned truish for property % which exists in the proxy target as a non-configurable and non-writable data property with a different value", k, i); }
+        if (d.attr & Pa.Accessor) != 0 && is_undef(d.set) { return _proxy_error(vm, "set", "trap returned truish for property % which exists in the proxy target as a non-configurable and non-writable accessor property without a setter", k, i); }
+    }
+    return 1;
+}
+fn proxy_has(vm: *Vm, p: *Obj, k: PKey, i: u32) -> i32 {
+    var h: Val; let t = _trap(vm, p, "has", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return has_key(vm, o, k, i); }
+    var a: [2]Val; a[0] = js_obj(o); a[1] = key_val(k, i);
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if to_bool(r) { return 1; }
+    var d: PropDesc;
+    let have = get_own(vm, o, k, i, &d);
+    if have < 0 { return -1; }
+    if have == 1 {
+        if (d.attr & Pa.Config) == 0 { return _proxy_error(vm, "has", "trap returned falsish for property % which exists in the proxy target as non-configurable", k, i); }
+        let e = is_extensible(vm, o);
+        if e < 0 { return -1; }
+        if e == 0 { return _proxy_error(vm, "has", "trap returned falsish for property % but the proxy target is not extensible", k, i); }
+    }
+    return 0;
+}
+fn proxy_delete(vm: *Vm, p: *Obj, k: PKey, i: u32) -> i32 {
+    var h: Val; let t = _trap(vm, p, "deleteProperty", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return del_key(vm, o, k, i); }
+    var a: [2]Val; a[0] = js_obj(o); a[1] = key_val(k, i);
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if !to_bool(r) { return 0; }
+    var d: PropDesc;
+    let have = get_own(vm, o, k, i, &d);
+    if have < 0 { return -1; }
+    if have == 1 && (d.attr & Pa.Config) == 0 { return _proxy_error(vm, "deleteProperty", "trap returned truish for property % which is non-configurable in the proxy target", k, i); }
+    if have == 1 { let e = is_extensible(vm, o); if e < 0 { return -1; } if e == 0 { return _proxy_error(vm, "deleteProperty", "trap returned truish for property % but the proxy target is non-extensible", k, i); } }
+    return 1;
+}
+fn _proxy_get_own(vm: *Vm, p: *Obj, k: PKey, i: u32, out: *PropDesc) -> i32 {
+    var h: Val; let t = _trap(vm, p, "getOwnPropertyDescriptor", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return get_own(vm, o, k, i, out); }
+    var a: [2]Val; a[0] = js_obj(o); a[1] = key_val(k, i);
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if !is_obj(r) && !is_undef(r) { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap returned neither object nor undefined for property %", k, i); }
+    var d: PropDesc;
+    let have = get_own(vm, o, k, i, &d);
+    if have < 0 { return -1; }
+    let e = is_extensible(vm, o);
+    if e < 0 { return -1; }
+    if is_undef(r) {
+        if have == 0 { return 0; }
+        if (d.attr & Pa.Config) == 0 { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap returned undefined for property % which is non-configurable in the proxy target", k, i); }
+        if e == 0 { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap returned undefined for property % which exists in the non-extensible proxy target", k, i); }
+        return 0;
+    }
+    if !desc_from_obj(vm, r, out) { return -1; }
+    if _is_acc(out) { out.attr |= Pa.Accessor; out.has |= Pd.Get | Pd.Set; } else { out.has |= Pd.Value | Pd.Write; }
+    out.has |= Pd.Enum | Pd.Config;
+    if have == 0 ? e == 0 : !_allowed(out, &d) { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap returned descriptor for property % that is incompatible with the existing property in the proxy target", k, i); }
+    if (out.attr & Pa.Config) == 0 && (have == 0 || (d.attr & Pa.Config) != 0) { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap reported non-configurability for property % which is either non-existent or configurable in the proxy target", k, i); }
+    if (out.attr & (Pa.Config | Pa.Accessor | Pa.Write)) == 0 && (d.attr & Pa.Write) != 0 { return _proxy_error(vm, "getOwnPropertyDescriptor", "trap reported non-configurable and writable for property % which is non-configurable, non-writable in the proxy target", k, i); }
+    return 1;
+}
+fn _proxy_define(vm: *Vm, p: *Obj, k: PKey, i: u32, d: *PropDesc) -> i32 {
+    var h: Val; let t = _trap(vm, p, "defineProperty", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return define_own(vm, o, k, i, d, false); }
+    var a: [3]Val; a[0] = js_obj(o); a[1] = key_val(k, i); a[2] = js_obj(desc_to_obj(vm, d));
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if !to_bool(r) { return 0; }
+    var cur: PropDesc;
+    var at = 0;
+    let have = get_own(vm, o, k, i, &cur);
+    if have < 0 { return -1; }
+    let fixed = (d.has & Pd.Config) != 0 && (d.attr & Pa.Config) == 0;
+    if have == 0 {
+        let e = is_extensible(vm, o);
+        if e < 0 { return -1; }
+        if e == 0 { return _proxy_error(vm, "defineProperty", "trap returned truish for adding property %  to the non-extensible proxy target", k, i); }
+        if fixed { return _proxy_error(vm, "defineProperty", "trap returned truish for defining non-configurable property % which is either non-existent or configurable in the proxy target", k, i); }
+    } else {
+        if !_allowed(d, &cur) { return _proxy_error(vm, "defineProperty", "trap returned truish for adding property %  that is incompatible with the existing property in the proxy target", k, i); }
+        if fixed && (cur.attr & Pa.Config) != 0 { return _proxy_error(vm, "defineProperty", "trap returned truish for defining non-configurable property % which is either non-existent or configurable in the proxy target", k, i); }
+        if (cur.attr & (Pa.Config | Pa.Accessor | Pa.Write)) == Pa.Write && (d.has & Pd.Write) != 0 && (d.attr & Pa.Write) == 0 { return _proxy_error(vm, "defineProperty", "trap returned truish for defining non-configurable property % which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.", k, i); }
+    }
+    return 1;
+}
+fn _proxy_keys(vm: *Vm, p: *Obj) -> *Obj {
+    var h: Val; let t = _trap(vm, p, "ownKeys", &h);
+    if is_exc(t) { return null; }
+    let o = proxy_target(p);
+    if is_undef(t) { return own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols); }
+    let r = call1(vm, t, h, js_obj(o));
+    if is_exc(r) { return null; }
+    if !is_obj(r) { throw_type(vm, "CreateListFromArrayLike called on non-object"); return null; }
+    let n = get(vm, r, k_length);
+    var len = 0.0;
+    if is_exc(n) || !to_len(vm, n, &len) { return null; }
+    let out = arr_new(vm, 0);
+    for i in 0..len as i32 {
+        let v = get_idx(vm, r, i as u32);
+        if is_exc(v) { return null; }
+        if !is_str(v) && v.len != Vt.Sym { var sb: StrBuf; describe_val(vm, v, &sb); sb.add(" is not a valid property name"); throw_type(vm, sb.str()); sb.free(); return null; }
+        for j in 0..out.elen { if strict_eq(out.elems[j], v) { throw_type(vm, "'ownKeys' on proxy: trap returned duplicate entries"); return null; } }
+        arr_push(out, v);
+    }
+    let e = is_extensible(vm, o);
+    if e < 0 { return null; }
+    let real = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if real == null { return null; }
+    for i in 0..real.elen {
+        let v = real.elems[i];
+        var found = false;
+        for j in 0..out.elen { if strict_eq(out.elems[j], v) { found = true; break; } }
+        if found { continue; }
+        var d: PropDesc; var x: u32 = 0; let k = key_of(vm, v, &x);
+        if get_own(vm, o, k, x, &d) < 0 { return null; }
+        if e == 0 || (d.attr & Pa.Config) == 0 { var sb: StrBuf; sb.add("'ownKeys' on proxy: trap result did not include '"); key_text(k, x, &sb); sb.add("'"); throw_type(vm, sb.str()); sb.free(); return null; }
+    }
+    if e == 0 && out.elen != real.elen { throw_type(vm, "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible"); return null; }
+    return out;
+}
+fn _proxy_proto(vm: *Vm, p: *Obj) -> Val {
+    var h: Val; let t = _trap(vm, p, "getPrototypeOf", &h);
+    if is_exc(t) { return t; }
+    let o = proxy_target(p);
+    if is_undef(t) { return proto_of(vm, o); }
+    let r = call1(vm, t, h, js_obj(o));
+    if is_exc(r) { return r; }
+    if !is_obj(r) && r.len != Vt.Null { return throw_type(vm, "'getPrototypeOf' on proxy: trap returned neither object nor null"); }
+    let e = is_extensible(vm, o);
+    if e < 0 { return exc(); }
+    if e == 0 { let q = proto_of(vm, o); if is_exc(q) { return q; } if !same_bits(q, r) { return throw_type(vm, "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype"); } }
+    return r;
+}
+fn _proxy_set_proto(vm: *Vm, p: *Obj, proto: *Obj) -> i32 {
+    var h: Val; let t = _trap(vm, p, "setPrototypeOf", &h);
+    if is_exc(t) { return -1; }
+    let o = proxy_target(p);
+    if is_undef(t) { return proto_set(vm, o, proto); }
+    let v = proto == null ? js_null() : js_obj(proto);
+    var a: [2]Val; a[0] = js_obj(o); a[1] = v;
+    let r = call(vm, t, h, a);
+    if is_exc(r) { return -1; }
+    if !to_bool(r) { return 0; }
+    let e = is_extensible(vm, o);
+    if e < 0 { return -1; }
+    if e == 0 { let q = proto_of(vm, o); if is_exc(q) { return -1; } if !same_bits(q, v) { throw_type(vm, "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target"); return -1; } }
+    return 1;
+}
+fn proxy_call(vm: *Vm, p: *Obj, this: Val, args: []Val) -> Val {
+    var h: Val; let t = _trap(vm, p, "apply", &h);
+    if is_exc(t) { return t; }
+    let o = js_obj(proxy_target(p));
+    if is_undef(t) { return call(vm, o, this, args); }
+    var a: [3]Val; a[0] = o; a[1] = this; a[2] = js_obj(arr_from(vm, args));
+    return call(vm, t, h, a);
+}
+fn proxy_construct(vm: *Vm, p: *Obj, args: []Val, nt: Val) -> Val {
+    var h: Val; let t = _trap(vm, p, "construct", &h);
+    if is_exc(t) { return t; }
+    let o = js_obj(proxy_target(p));
+    if is_undef(t) { return construct(vm, o, args, nt); }
+    var a: [3]Val; a[0] = o; a[1] = js_obj(arr_from(vm, args)); a[2] = nt;
+    let r = call(vm, t, h, a);
+    if !is_exc(r) && !is_obj(r) { var sb: StrBuf; sb.add("'construct' on proxy: trap returned non-object ('"); _shown(vm, r, &sb); sb.add("')"); let e = throw_type(vm, sb.str()); sb.free(); return e; }
+    return r;
+}

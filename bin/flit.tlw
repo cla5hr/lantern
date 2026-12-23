@@ -1,0 +1,124 @@
+// flit: JavaScript on the command line. The prompt is in flit/prompt.tlw, what scripts can use in flit/tool.tlw. Switches for testing the engine:
+//   --collect  runs the garbage collector all the time and overwrites what it frees
+//   --each     runs every file named, in one engine each, with a line "== name" in front
+//   --parts    the file holds many scripts, each after a line "//# name": runs them like --each. Of an
+//              uncaught exception only the first line is shown, after "Uncaught "
+//   --prompt   the prompt, even if this is no terminal
+//   --nojit    interprets everything; --jit translates every function from its second call on
+import "lib/std.tlw";
+import "lib/cli.tlw";
+import "flit/engine.tlw";
+import "flit/jit.tlw";
+import "flit/jit_run.tlw";
+import "flit/show.tlw";
+import "flit/tool.tlw";
+import "flit/prompt.tlw";
+
+const _HELP = `flit                      a prompt: type JavaScript, see what comes out
+flit FILE.js [words...]   runs a script; the words are in the array scriptArgs
+flit -e 'CODE' [words...] runs CODE and shows its value
+flit - [words...]         runs what comes from standard input
+
+A file with import or export in it, or called .mjs, is a module.
+
+What scripts can use besides the language:
+  console.log(a, b)  warn, error, group, time, count    shows any value
+  print(a, b)                                           only texts, as String() makes them
+  read('notes.txt')  bytes('pict.png')                  a file as a text, as a Uint8Array
+  write('a.txt', text)  append('a.txt', text)           makes a file, adds to it
+  files('docs')                                         [{ name, folder, size, changed }]
+  makeFolder('new')  remove('a.txt')
+  ask('Your name? ')                                    a line from the keyboard
+  await wait(500)  setTimeout(f, ms)  setInterval(f, ms)
+  leave(0)                                              ends the script with this exit code
+`;
+var _short: bool;
+fn _failed(vm: *Vm) {
+    let e = vm.exc;
+    vm.exc = undef();
+    if tool_left { return; }
+    if tool_code == 0 { tool_code = 1; }
+    var sb: StrBuf;
+    if _short || !is_obj(e) { error_text(vm, e, &sb); } else { show_val(vm, e, &sb, tool_colour, tool_width); }
+    var t = sb.str();
+    if _short { if !str_starts(t, "Uncaught ") { print("Uncaught "); } let n = str_find(t, "\n", 0); if n >= 0 { t = t[..n]; } }
+    print(t, "\n");
+    sb.free();
+}
+fn _is_module(vm: *Vm, src: str) -> bool {       // does it only make sense as one?
+    let c = compile_script(vm, source_new(src, "", 1), Jf.Program, null);
+    if c != null { return false; }
+    let m = is_obj(vm.exc) ? data_of(as_obj(vm.exc), k_message) : undef();
+    vm.exc = undef();
+    if !is_str(m) { return false; }
+    var sb: StrBuf; str_out(as_str(m), &sb); let s = sb.str();
+    let yes = str_find(s, "outside a module", 0) >= 0 || str_find(s, "'export'", 0) >= 0 || str_find(s, "await is only valid", 0) >= 0;
+    sb.free();
+    return yes;
+}
+fn _run(src: str, file: str, args: []str, collect: bool, show: bool) -> i32 {
+    if collect { gc_min = 3000; gc_limit = 3000; gc_wipe = true; }
+    let vm = tool_new(args);
+    if !_short && file.len > 0 && (str_ends(file, ".mjs") || _is_module(vm, src)) { tool_module(vm, file, _failed); }
+    else {
+        let r = eval_script(vm, src, file.len > 0 ? file : "script", 1);
+        if is_exc(r) { _failed(vm); }
+        else if show && !is_undef(r) { var sb: StrBuf; show_val(vm, r, &sb, tool_colour, tool_width); sb.add("\n"); tool_say(sb.str()); sb.free(); }
+        tool_finish(vm, _failed);
+    }
+    vm_free(vm);
+    return tool_code;
+}
+fn _file(file: str, args: []str, collect: bool) -> i32 {
+    var err = 0;
+    let src = file_read(file, &err);
+    if err < 0 { print("flit: cannot read ", file, ": ", err_text(err), "\n"); return 1; }
+    let r = _run(src, file, args, collect, false);
+    free(src);
+    return r;
+}
+fn _parts(file: str, collect: bool) -> i32 {
+    var err = 0;
+    let src = file_read(file, &err);
+    if err < 0 { print("flit: cannot read ", file, "\n"); return 1; }
+    _short = true;
+    var at = str_starts(src, "//# ") ? 0 : str_find(src, "\n//# ", 0) + 1;
+    while at < src.len {
+        var end = str_find(src, "\n//# ", at);
+        end = end < 0 ? src.len : end + 1;
+        let line = str_find(src, "\n", at);
+        print("== ", src[at + 4..line], "\n");
+        _run(src[line + 1..end], "test.js", null, collect, false);
+        at = end;
+    }
+    free(src);
+    return 0;
+}
+fn main(args0: []str) -> i32 {
+    var args = args0;
+    var collect = false; var each = false; var parts = false; var ask = false;
+    while args.len > 0 && str_starts(args[0], "--") {
+        match args[0] {
+            "--collect" => { collect = true; } "--each" => { each = true; } "--parts" => { parts = true; } "--prompt" => { ask = true; }
+            "--nojit" => { jit_off = true; } "--jit" => { jit_from = 1; }
+            "--help" => { print(_HELP); return 0; }
+            else => { print("flit: unknown switch ", args[0], "; flit -h helps\n"); return 2; }
+        }
+        args = args[1..];
+    }
+    let size = pipe_mark(1, -1);
+    tool_colour = size > 0; tool_width = size > 0 ? size & 0xFFFF : 80;
+    if parts && args.len > 0 { return _parts(args[0], collect); }
+    if each {
+        var bad = 0;
+        for f in args { print("== ", f, "\n"); if _file(f, null, collect) != 0 { bad++; } }
+        return bad == 0 ? 0 : 1;
+    }
+    if ask || args.len == 0 && pipe_mark(0, -1) > 0 && size > 0 { return prompt_run(); }
+    if args.len == 0 { args = ["-"]; }
+    if args[0] == "-h" { print(_HELP); return 0; }
+    if args[0] == "-e" { if args.len < 2 { print("flit: -e needs some code\n"); return 2; } return _run(args[1], "", args[2..], collect, true); }
+    if args[0] == "-" { var ok = false; let s = cli_slurp("", &ok); return ok ? _run(s, "", args[1..], collect, false) : 1; }
+    if str_starts(args[0], "-") { print("flit: unknown switch ", args[0], "; flit -h helps\n"); return 2; }
+    return _file(args[0], args[1..], collect);
+}

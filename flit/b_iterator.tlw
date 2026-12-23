@@ -1,0 +1,310 @@
+// Iterator with its helper methods, and the prototypes of generators and async generators.
+import "flit/b_help.tlw";
+import "flit/b_array.tlw";
+import "flit/engine.tlw";
+
+fn _this_obj(vm: *Vm, v: Val, name: str) -> bool {
+    if is_obj(v) { return true; }
+    var sb: StrBuf;
+    format(&sb, name, " called on non-object");
+    throw_type(vm, sb.str());
+    sb.free();
+    return false;
+}
+fn _self(vm: *Vm, this: Val, args: []Val) -> Val { return this; }
+fn _iterator(vm: *Vm, this: Val, args: []Val) -> Val {           // only for subclasses
+    if !newing(vm) { return throw_type(vm, "Constructor Iterator requires 'new'"); }
+    if as_obj(vm.new_target) == vm.callee { return throw_type(vm, "Abstract class Iterator not directly constructable"); }
+    let p = proto_from_ctor(vm, vm.iterator_proto);
+    return p == null ? exc() : js_obj(obj_with(vm, Cls.Object, p));
+}
+// ---- helper objects ----
+// Cls.Iterator, aux Itk.Helper; len 1 while running; data = Vals: see enum _F
+enum _F { Kind, It, Next, Fn, Count, Inner, InnerNext, State, N }
+enum _K { Map, Filter, Take, Drop, Flat, Concat }
+fn _helper(vm: *Vm, kind: i32, it: Val, next: Val, f: Val) -> Val {
+    let c = gc_vals(_F.N);
+    let v = vals(c);
+    v[_F.Kind] = js_int(kind); v[_F.It] = it; v[_F.Next] = next; v[_F.Fn] = f; v[_F.Count] = js_int(0);
+    v[_F.Inner] = undef(); v[_F.InnerNext] = undef(); v[_F.State] = js_int(0);
+    let o = obj_with(vm, Cls.Iterator, vm.proto_slots[Ps.IterHelper]);
+    o.data = c; o.aux = Itk.Helper;
+    return js_obj(o);
+}
+fn _count(v: *Val) -> Val { let n = v[_F.Count]; v[_F.Count] = js_num(as_num(n) + 1.0); return n; }
+fn _step_over(vm: *Vm, it: Val, next: Val) -> i32 {              // step_next without looking at the value
+    if !go_on(vm) { return -1; }
+    let r = call(vm, next, it, null);
+    if is_exc(r) { return -1; }
+    if !is_obj(r) { fail_type(vm, "Iterator result ", r, " is not an object"); return -1; }
+    let d = get(vm, r, k_done);
+    return is_exc(d) ? -1 : to_bool(d) ? 0 : 1;
+}
+fn _advance(vm: *Vm, v: *Val) -> Val {           // the next value; Hole = finished
+    var x = undef();
+    let kind = as_int(v[_F.Kind]);
+    while kind == _K.Concat {                    // Fn: array of iterable, method, iterable, method …; Count: how far
+        if is_obj(v[_F.Inner]) {
+            let r = step_next(vm, v[_F.Inner], v[_F.InnerNext], &x);
+            if r != 0 { return r < 0 ? exc() : x; }
+            v[_F.Inner] = undef();
+        }
+        let list = as_obj(v[_F.Fn]); let i = as_int(v[_F.Count]);
+        if i >= list.elen { return hole(); }
+        v[_F.Count] = js_int(i + 2);
+        let it = call(vm, list.elems[i + 1], list.elems[i], null);
+        if is_exc(it) { return it; }
+        if !is_obj(it) { return fail_type(vm, "", it, " is not an object"); }
+        let n = get(vm, it, k_next);
+        if is_exc(n) { return n; }
+        v[_F.Inner] = it; v[_F.InnerNext] = n;
+    }
+    loop {
+        if kind == _K.Flat && is_obj(v[_F.Inner]) {
+            let r = step_next(vm, v[_F.Inner], v[_F.InnerNext], &x);
+            if r < 0 { step_abort(vm, v[_F.It]); return exc(); }
+            if r > 0 { return x; }
+            v[_F.Inner] = undef();
+        }
+        if kind == _K.Take {
+            let left = as_num(v[_F.Fn]);
+            if left == 0.0 { return step_close(vm, v[_F.It]) ? hole() : exc(); }
+            v[_F.Fn] = js_num(left - 1.0);       // infinity stays
+        }
+        let skip = kind == _K.Drop && as_num(v[_F.Fn]) > 0.0;      // the values of what is dropped are never read
+        let r = skip ? _step_over(vm, v[_F.It], v[_F.Next]) : step_next(vm, v[_F.It], v[_F.Next], &x);
+        if r <= 0 { return r < 0 ? exc() : hole(); }
+        match kind {
+            _K.Take => return x,
+            _K.Drop => { if !skip { return x; } v[_F.Fn] = js_num(as_num(v[_F.Fn]) - 1.0); continue; }
+            else => {}
+        }
+        var a: [2]Val;
+        a[0] = x; a[1] = _count(v);
+        let y = call(vm, v[_F.Fn], undef(), a);
+        if is_exc(y) { step_abort(vm, v[_F.It]); return y; }
+        if kind == _K.Map { return y; }
+        if kind == _K.Filter { if to_bool(y) { return x; } continue; }
+        if !flattenable(vm, y, false, &v[_F.Inner], &v[_F.InnerNext]) { v[_F.Inner] = undef(); step_abort(vm, v[_F.It]); return exc(); }
+    }
+}
+// GetIteratorFlattenable
+fn flattenable(vm: *Vm, x: Val, strings: bool, it: *Val, next: *Val) -> bool {
+    if !is_obj(x) && !(strings && is_str(x)) { throw_type(vm, strings ? "Iterator.from called on non-object" : "Iterator.prototype.flatMap called on non-object"); return false; }
+    let m = get_method(vm, x, sym_iterator as PKey);
+    if is_exc(m) { return false; }
+    let i = is_undef(m) ? x : call(vm, m, x, null);
+    if is_exc(i) { return false; }
+    if !is_obj(i) { fail_type(vm, "", i, " is not an object"); return false; }
+    let n = get(vm, i, k_next);
+    if is_exc(n) { return false; }
+    *it = i; *next = n;
+    return true;
+}
+fn _helper_of(vm: *Vm, v: Val, name: str) -> *Obj {
+    if is_obj(v) && as_obj(v).c.cls == Cls.Iterator && as_obj(v).aux == Itk.Helper { if as_obj(v).len == 0 { return as_obj(v); } throw_type(vm, "Generator is already running"); return null; }
+    wrong_this(vm, name, v);
+    return null;
+}
+fn _helper_next(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _helper_of(vm, this, "Iterator Helper.prototype.next");
+    if o == null { return exc(); }
+    let v = vals(o.data as *Vals);
+    if as_int(v[_F.State]) == 2 { return iter_result(vm, undef(), true); }
+    v[_F.State] = js_int(1);
+    o.len = 1;
+    let r = _advance(vm, v);
+    o.len = 0;
+    if is_exc(r) || r.len == Vt.Hole { v[_F.State] = js_int(2); return is_exc(r) ? r : iter_result(vm, undef(), true); }
+    return iter_result(vm, r, false);
+}
+fn _helper_return(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _helper_of(vm, this, "Iterator Helper.prototype.return");
+    if o == null { return exc(); }
+    let v = vals(o.data as *Vals);
+    if as_int(v[_F.State]) == 2 { return iter_result(vm, undef(), true); }
+    o.len = as_int(v[_F.State]) as u32;          // not "running" if it never started: then the iterator may use this object while it closes
+    v[_F.State] = js_int(2);
+    var ok = true;
+    if as_int(v[_F.Kind]) == _K.Concat { ok = !is_obj(v[_F.Inner]) || step_close(vm, v[_F.Inner]); }
+    else if is_obj(v[_F.Inner]) && !step_close(vm, v[_F.Inner]) { step_abort(vm, v[_F.It]); ok = false; } else { ok = step_close(vm, v[_F.It]); }
+    o.len = 0;
+    return ok ? iter_result(vm, undef(), true) : exc();
+}
+fn _with_fn(vm: *Vm, this: Val, args: []Val, name: str, kind: i32) -> Val {
+    if !_this_obj(vm, this, name) { return exc(); }
+    if !callable(arg(args, 0)) { fail_site(vm, arg(args, 0), " is not a function"); step_abort(vm, this); return exc(); }
+    let n = get(vm, this, k_next);
+    return is_exc(n) ? n : _helper(vm, kind, this, n, args[0]);
+}
+fn _map(vm: *Vm, this: Val, args: []Val) -> Val { return _with_fn(vm, this, args, "Iterator.prototype.map", _K.Map); }
+fn _filter(vm: *Vm, this: Val, args: []Val) -> Val { return _with_fn(vm, this, args, "Iterator.prototype.filter", _K.Filter); }
+fn _flat_map(vm: *Vm, this: Val, args: []Val) -> Val { return _with_fn(vm, this, args, "Iterator.prototype.flatMap", _K.Flat); }
+fn _with_limit(vm: *Vm, this: Val, args: []Val, name: str, kind: i32) -> Val {
+    if !_this_obj(vm, this, name) { return exc(); }
+    var d = 0.0;
+    if !to_num(vm, arg(args, 0), &d) { step_abort(vm, this); return exc(); }
+    let t = trunc(d);
+    if d != d || t < 0.0 || (t > 9007199254740991.0 && t - t == 0.0) { fail(vm, vm.range_error, "", arg(args, 0), " must be positive"); step_abort(vm, this); return exc(); }
+    let n = get(vm, this, k_next);
+    return is_exc(n) ? n : _helper(vm, kind, this, n, js_num(t + 0.0));
+}
+fn _concat(vm: *Vm, this: Val, args: []Val) -> Val {             // Iterator.concat(iterable…): one after the other, each opened when its turn comes
+    let list = arr_new(vm, 0);
+    for a in args {
+        if !is_obj(a) { return fail_type(vm, "", a, " is not an object"); }
+        let m = get_method(vm, a, sym_iterator as PKey);
+        if is_exc(m) { return m; }
+        if is_undef(m) { return fail_type(vm, "", a, " is not iterable"); }
+        arr_push(list, a); arr_push(list, m);
+    }
+    return _helper(vm, _K.Concat, undef(), undef(), js_obj(list));
+}
+fn _take(vm: *Vm, this: Val, args: []Val) -> Val { return _with_limit(vm, this, args, "Iterator.prototype.take", _K.Take); }
+fn _drop(vm: *Vm, this: Val, args: []Val) -> Val { return _with_limit(vm, this, args, "Iterator.prototype.drop", _K.Drop); }
+enum _E { Each, Some, Every, Find, Reduce, List }
+fn _consume(vm: *Vm, this: Val, args: []Val, name: str, op: i32) -> Val {
+    if !_this_obj(vm, this, name) { return exc(); }
+    if op != _E.List && !callable(arg(args, 0)) { fail_site(vm, arg(args, 0), " is not a function"); step_abort(vm, this); return exc(); }
+    let next = get(vm, this, k_next);
+    if is_exc(next) { return next; }
+    let list = op == _E.List ? arr_new(vm, 0) : null;
+    var a: [3]Val;
+    var have = args.len > 1;
+    var acc = arg(args, 1);
+    var x = undef();
+    var n = 0.0;
+    loop {
+        let r = step_next(vm, this, next, &x);
+        if r < 0 { return exc(); }
+        if r == 0 { break; }
+        if op == _E.List { arr_push(list, x); continue; }
+        if op == _E.Reduce && !have { have = true; acc = x; n = 1.0; continue; }
+        var k = 0;
+        if op == _E.Reduce { a[0] = acc; k = 1; }
+        a[k] = x; a[k + 1] = js_num(n);
+        n += 1.0;
+        let y = call(vm, args[0], undef(), a[..k + 2]);
+        if is_exc(y) { step_abort(vm, this); return y; }
+        match op {
+            _E.Some => { if to_bool(y) { return step_close(vm, this) ? js_bool(true) : exc(); } }
+            _E.Every => { if !to_bool(y) { return step_close(vm, this) ? js_bool(false) : exc(); } }
+            _E.Find => { if to_bool(y) { return step_close(vm, this) ? x : exc(); } }
+            _E.Reduce => acc = y,
+            else => {}
+        }
+    }
+    match op {
+        _E.Some => return js_bool(false),
+        _E.Every => return js_bool(true),
+        _E.List => return js_obj(list),
+        _E.Reduce => return have ? acc : throw_type(vm, "Reduce of a done iterator with no initial value"),
+        else => return undef(),
+    }
+}
+fn _for_each(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.forEach", _E.Each); }
+fn _some(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.some", _E.Some); }
+fn _every(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.every", _E.Every); }
+fn _find(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.find", _E.Find); }
+fn _reduce(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.reduce", _E.Reduce); }
+fn _to_array(vm: *Vm, this: Val, args: []Val) -> Val { return _consume(vm, this, args, "Iterator.prototype.toArray", _E.List); }
+// ---- Iterator.from ----
+fn _from(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = gc_vals(2); let v = vals(c);
+    if !flattenable(vm, arg(args, 0), true, &v[0], &v[1]) { return exc(); }
+    var p = js_obj(as_obj(v[0]));
+    loop {                                       // already an Iterator?
+        p = proto_of(vm, as_obj(p));
+        if is_exc(p) { return p; }
+        if !is_obj(p) { break; }
+        if as_obj(p) == vm.iterator_proto { return v[0]; }
+    }
+    let o = obj_with(vm, Cls.Iterator, vm.proto_slots[Ps.WrapIter]);
+    o.data = c; o.aux = Itk.Wrap;
+    return js_obj(o);
+}
+fn _wrapped(vm: *Vm, v: Val, name: str) -> *Val { if is_obj(v) && as_obj(v).c.cls == Cls.Iterator && as_obj(v).aux == Itk.Wrap { return vals(as_obj(v).data as *Vals); } wrong_this(vm, name, v); return null; }
+fn _wrap_next(vm: *Vm, this: Val, args: []Val) -> Val { let v = _wrapped(vm, this, "%WrapForValidIteratorPrototype%.next"); return v == null ? exc() : call(vm, v[1], v[0], null); }
+fn _wrap_return(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = _wrapped(vm, this, "%WrapForValidIteratorPrototype%.return");
+    if v == null { return exc(); }
+    let f = get_method(vm, v[0], k_return);
+    if is_exc(f) { return f; }
+    return is_undef(f) ? iter_result(vm, undef(), true) : call(vm, f, v[0], null);
+}
+// Iterator.prototype.constructor and [Symbol.toStringTag] are odd accessors, for the sake of old code that assigns to them
+fn _odd_get(vm: *Vm, this: Val, args: []Val) -> Val { return fn_data(vm); }
+fn _odd_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let key = fn_data(vm);
+    if !is_obj(this) { return throw_type(vm, "Iterator.prototype setter called on non-object"); }
+    if as_obj(this) == vm.iterator_proto { return throw_type(vm, "Cannot assign to this property on Iterator.prototype"); }
+    var i: u32 = 0;
+    var d: PropDesc;
+    let k = key_of(vm, key, &i);
+    let r = get_own(vm, as_obj(this), k, 0, &d);
+    if r < 0 { return exc(); }
+    return (r == 0 ? create_prop(vm, as_obj(this), k, 0, arg(args, 0)) : set(vm, this, k, arg(args, 0))) ? undef() : exc();
+}
+fn _odd(vm: *Vm, name: str, key: Val, v: Val) {
+    var a: StrBuf; var b: StrBuf;
+    format(&a, "get ", name); format(&b, "set ", name);
+    def_accessor(vm.iterator_proto, key.ptr as PKey, data_fn(vm, a.str(), 0, _odd_get, v), data_fn(vm, b.str(), 1, _odd_set, key), Pa.Config);
+    a.free(); b.free();
+}
+// ---- generators ----
+fn _gen(vm: *Vm, this: Val, args: []Val, name: str, mode: i32) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.Generator || as_obj(this).aux != 0 { return wrong_this(vm, name, this); }
+    return gen_resume(vm, as_obj(this), mode, arg(args, 0));
+}
+fn _gen_next(vm: *Vm, this: Val, args: []Val) -> Val { return _gen(vm, this, args, "[Generator].prototype.next", 0); }
+fn _gen_return(vm: *Vm, this: Val, args: []Val) -> Val { return _gen(vm, this, args, "[Generator].prototype.return", 2); }
+fn _gen_throw(vm: *Vm, this: Val, args: []Val) -> Val { return _gen(vm, this, args, "[Generator].prototype.throw", 1); }
+fn _agen(vm: *Vm, this: Val, args: []Val, name: str, mode: i32) -> Val {      // bad receivers reject instead of throwing
+    if !is_obj(this) || as_obj(this).c.cls != Cls.Generator || as_obj(this).aux == 0 { wrong_this(vm, name, this); return rejected(vm); }
+    return agen_resume(vm, as_obj(this), mode, arg(args, 0));
+}
+fn _agen_next(vm: *Vm, this: Val, args: []Val) -> Val { return _agen(vm, this, args, "[AsyncGenerator].prototype.next", 0); }
+fn _agen_return(vm: *Vm, this: Val, args: []Val) -> Val { return _agen(vm, this, args, "[AsyncGenerator].prototype.return", 2); }
+fn _agen_throw(vm: *Vm, this: Val, args: []Val) -> Val { return _agen(vm, this, args, "[AsyncGenerator].prototype.throw", 1); }
+
+fn iterator_init(vm: *Vm) {
+    let p = vm.iterator_proto;
+    let c = native_new(vm, "Iterator", 0, _iterator);
+    c.c.flags |= OF.Ctor;
+    def(c, k_prototype, js_obj(p), 0);
+    global_set(vm, "Iterator", js_obj(c));
+    method(vm, c, "from", 1, _from);
+    method(vm, c, "concat", 0, _concat);
+    _odd(vm, "constructor", js_str(k_constructor as *Str), js_obj(c));
+    method(vm, p, "reduce", 1, _reduce);
+    method(vm, p, "toArray", 0, _to_array);
+    method(vm, p, "forEach", 1, _for_each);
+    method(vm, p, "some", 1, _some);
+    method(vm, p, "every", 1, _every);
+    method(vm, p, "find", 1, _find);
+    method(vm, p, "filter", 1, _filter);
+    method(vm, p, "map", 1, _map);
+    method(vm, p, "take", 1, _take);
+    method(vm, p, "drop", 1, _drop);
+    method(vm, p, "flatMap", 1, _flat_map);
+    method_at(vm, p, sym_iterator, "[Symbol.iterator]", 0, _self);
+    _odd(vm, "[Symbol.toStringTag]", js_sym(sym_to_tag), text_val("Iterator"));
+    method_at(vm, vm.async_iterator_proto, sym_async_iterator, "[Symbol.asyncIterator]", 0, _self);
+    let h = obj_with(vm, Cls.Object, p); vm.proto_slots[Ps.IterHelper] = h;
+    method(vm, h, "next", 0, _helper_next);
+    method(vm, h, "return", 0, _helper_return);
+    tag(h, "Iterator Helper");
+    let w = obj_with(vm, Cls.Object, p); vm.proto_slots[Ps.WrapIter] = w;
+    method(vm, w, "next", 0, _wrap_next);
+    method(vm, w, "return", 0, _wrap_return);
+    let g = vm.generator_proto;
+    method(vm, g, "next", 1, _gen_next).c.flags |= OF.Quick;
+    method(vm, g, "return", 1, _gen_return);
+    method(vm, g, "throw", 1, _gen_throw);
+    tag(g, "Generator");
+    let a = vm.async_generator_proto;
+    method(vm, a, "next", 1, _agen_next);
+    method(vm, a, "return", 1, _agen_return);
+    method(vm, a, "throw", 1, _agen_throw);
+    tag(a, "AsyncGenerator");
+}

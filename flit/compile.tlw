@@ -1,0 +1,1001 @@
+// Third pass: syntax tree to bytecode (flit/vm_code.tlw). One JComp per function.
+// Registers are handed out like a stack: parameters, variables of the scopes around, temporaries.
+// ex(n, dst) evaluates an expression and returns the register with the result: dst if dst >= 0, else
+// anything, possibly the variable itself. Statements and destructuring: flit/compile_st.tlw.
+import "flit/scope.tlw";
+import "flit/vm_code.tlw";
+import "flit/conv.tlw";
+
+struct JLab { at: i32, refs: i32 }                // jump target: word number + 1 once known; list of words that refer to it
+enum JCtlKind { Loop = 0, Switch, Block, ForOf, Finally }
+struct FinTo { ctl: *JCtl, cont: bool, ret: bool }
+struct JCtl {                                     // what break, continue and return have to pass on their way out
+    up: *JCtl, kind: i32, labels: *JNode,         // labels: Label nodes directly around, linked by d
+    brk: JLab, cont: JLab, again: *JLab,         // again: a loop without test and update goes on here
+    base: i32, async_: bool,                     // ForOf: registers of the iterator
+    fin: JLab, kreg: i32, vreg: i32, to: Vec<FinTo>,        // Finally
+    gaps: Vec<i32>                               // code ranges that this construct's handler must not cover
+}
+struct JComp {
+    up: *JComp, vm: *Vm, fn_: *JFn, mem: *Arena, l: *JLex, src: *JSource,
+    scope: *JScope, dynamic: bool,
+    add_: i32, field_: i32, elem_: i32,          // likewise after x += number, (x >> n) & number, and an element read; -1: something jumps to there
+    shift_: i32, mask_: i32,                     // where the code ended after the last shift, and mask, by a constant
+    code: Vec<u32>, consts: Vec<Val>, table: Vec<JPos>, handlers: Vec<JHandler>, caches: Vec<i32>,
+    top: i32, regs: i32,                         // first free register; most ever used
+    pos: i32, pos_end: i32, mark: i32, said: i32, said_end: i32, said_mark: i32, from_: *JNode, nested_: bool,       // source position for the next instruction, and the last one recorded
+    ctl: *JCtl, labels: *JNode, chain: *JLab,      // chain: where the optional chain being compiled ends early
+    result: i32,                                 // register of the value of a script, or -1
+    var_top_: i32, fresh: i32,                   // registers below var_top_ may be variables; fresh: one that nobody can see yet
+    name_: *Str, obj_: i32,                      // second results of helpers
+    ref_: i32,                                   // for the next get or put of a name: the register _ref_of gave, 0: none
+    lexical_: bool,                              // the declaration being compiled is let, const or class
+    over: bool, spill: bool                      // out of registers; second try with all variables in environments
+}
+
+impl JComp {
+    // ---- emitting ----
+    fn at(self, n: *JNode) { self.pos = n.pos; self.pos_end = 0; self.mark = n.pos; }
+    fn about(self, n: *JNode, end: i32, mark: i32) { self.pos = n.pos; self.pos_end = end; self.mark = mark; }     // errors are about n.pos..end
+    fn _called(self, a: *JNode) -> i32 {         // where a call of `a` is, for stack traces: the last name in it or the parenthesis
+        if (a.flag & Nf.Paren) == 0 && a.kind == Jn.Ident { return a.pos; }
+        if (a.flag & Nf.Paren) == 0 && (a.kind == Jn.Member || a.kind == Jn.PrivMember) { return self._name_of(a); }
+        var p = a.end; let t = self.l.src;
+        while p < t.len && t[p] != '(' { p++; }
+        return p;
+    }
+    fn _name_of(self, a: *JNode) -> i32 { var p = a.end; let t = self.l.src; if a.kind == Jn.Index { p = a.b.pos; while p > a.a.end && t[p] != '[' { p--; } return p; } while p > a.a.end && t[p - 1] != '.' { p--; } return p; }
+    fn op(self, op: i32, a: i32, b: i32, c: i32) {
+        if self.pos != self.said || self.pos_end != self.said_end || self.mark != self.said_mark { self.table.push(JPos { at: self.code.len, pos: self.pos, end: self.pos_end, mark: self.mark }); self.said = self.pos; self.said_end = self.pos_end; self.said_mark = self.mark; }
+        self.w(op | (a & 255) << 8 | (b & 255) << 16 | c << 24);
+    }
+    fn w(self, x: i32) { if self.code.len == self.code.cap && self.code.cap > 65536 { need_room(self.code.cap * 8); } self.code.push(x as u32); }
+    fn cell(self, c: *Cell) { self.w(c as i32); self.keep(slice_of(c, Vt.Hole)); }                   // a pointer in the code, kept alive as a constant
+    fn atom(self, s: *Str) { self.w(str_atom(s) as i32); self.keep(js_str(str_atom(s))); }
+    fn keep(self, v: Val) { let n = self.consts.len; if n > 0 && same_bits(self.consts.data[n - 1], v) { return; } self.consts.push(v); }
+    fn opw(self, op: i32, a: i32, b: i32, c: i32, x: i32) { self.op(op, a, b, c); self.w(x); }
+    fn opa(self, op: i32, a: i32, b: i32, c: i32, s: *Str) { self.op(op, a, b, c); self.atom(s); }
+    fn prop(self, op: i32, a: i32, b: i32, c: i32, s: *Str) { self.op(op, a, b, c); self.atom(s); self.caches.push(self.code.len); self.w(0); self.w(0); self.w(0); }
+    fn temp(self) -> i32 {
+        let r = self.top;
+        self.top++;
+        if self.top > self.regs { self.regs = self.top; }
+        if self.top >= 250 { self.over = true; self.top = 200; }
+        return r;
+    }
+    fn temps(self, n: i32) -> i32 { let r = self.top; for i in 0..n { self.temp(); } return r; }
+    fn here(self) -> i32 { self.add_ = -1; self.field_ = -1; self.elem_ = -1; return self.code.len; }       // a place that instructions must not be joined across
+    fn handler(self, start: i32, end: i32) { if end > start { self.handlers.push(JHandler { start: start, end: end, target: self.code.len }); } }      // the code that follows handles exceptions of start..end
+    fn dst(self, d: i32) -> i32 { return d >= 0 ? d : self.temp(); }
+    fn mov(self, a: i32, b: i32) { if a != b { self.op(Bc.Mov, a, b, 0); } }
+    fn to(self, d: i32, r: i32) -> i32 { if d < 0 || d == r { return r; } self.op(Bc.Mov, d, r, 0); return d; }
+    fn ref(self, l: *JLab) { if l.at > 0 { self.w((l.at - 1 - self.code.len) * 4); } else { let old = l.refs; l.refs = self.code.len + 1; self.w(old); } }
+    fn bind(self, l: *JLab) {
+        l.at = self.code.len + 1;
+        self.add_ = -1; self.field_ = -1; self.elem_ = -1;
+        var r = l.refs;
+        while r > 0 { let next = self.code.data[r - 1] as i32; self.code.data[r - 1] = ((self.code.len - (r - 1)) * 4) as u32; r = next; }
+        l.refs = 0;
+    }
+    fn jump(self, op: i32, a: i32, b: i32, l: *JLab) { self.op(op, a, b, 0); self.ref(l); }
+    fn go(self, l: *JLab) { self.jump(Bc.Jmp, 0, 0, l); }
+    fn int(self, r: i32, v: i32) { if v >= -32768 && v < 32768 { self.op(Bc.LoadInt, r, v & 255, v >> 8); } else { self.constant(r, js_int(v)); } }
+    fn constant(self, r: i32, v: Val) { self.op(Bc.LoadK, r, 0, 0); self.w(v.ptr as i32); self.w(v.len); if v.len < -1 && v.len > -16 { self.keep(v); } }
+    fn num(self, r: i32, d: f64) { let v = js_num(d); if is_int(v) { self.int(r, as_int(v)); } else { self.constant(r, v); } }
+    fn is_var(self, r: i32) -> bool { return r < self.var_top_ && r != self.fresh; }
+
+    // ---- variables ----
+    fn env(self) -> i32 {                        // register of the innermost environment, NO_REG = the function's own
+        for var s = self.scope; s != null && s.fn_ == self.fn_; s = s.parent { if s.slots > 0 { return s.reg; } }
+        return NO_REG;
+    }
+    fn _hops(self, v: *JVar) -> i32 {            // environments between the function's own and that of v
+        var d = 0;
+        for var s = (self.fn_.scope as *JScope).parent; s != null && s != v.scope; s = s.parent { if s.slots > 0 { d++; } }
+        return d;
+    }
+    fn hidden(self, name: *Str) -> *JVar {       // this, new.target, the running function
+        for var s = self.scope; s != null; s = s.parent { if s.kind != Sk.Function && s.kind != Sk.Outer { continue; } for var v = s.first; v != null; v = v.next { if v.s == name && v.kind == Dk.Hidden { return v; } } }
+        return null;
+    }
+    fn load(self, v: *JVar, d: i32) -> i32 {
+        if v.kind == Dk.Import { let t = self.dst(d); self.opw(Bc.GetImport, t, 0, 0, v.rec as i32); self.keep(slice_of(v.rec as *Cell, Vt.Hole)); return t; }
+        if (v.flags & Vf.Captured) == 0 { return self.to(d, v.reg); }
+        let t = self.dst(d);
+        if v.scope.fn_ == self.fn_ { if v.slot < 256 { self.op(Bc.GetEnv, t, v.scope.reg, v.slot); } else { self.opw(Bc.GetEnvW, t, v.scope.reg, 0, v.slot); } }
+        else { if v.slot < 256 { self.op(Bc.GetUp, t, self._hops(v), v.slot); } else { self.opw(Bc.GetUpW, t, self._hops(v), 0, v.slot); } }
+        return t;
+    }
+    fn store(self, v: *JVar, r: i32) {
+        if (v.flags & Vf.Captured) == 0 { self.mov(v.reg, r); return; }
+        if v.scope.fn_ == self.fn_ { if v.slot < 256 { self.op(Bc.SetEnv, r, v.scope.reg, v.slot); } else { self.opw(Bc.SetEnvW, r, v.scope.reg, 0, v.slot); } }
+        else { if v.slot < 256 { self.op(Bc.SetUp, r, self._hops(v), v.slot); } else { self.opw(Bc.SetUpW, r, self._hops(v), 0, v.slot); } }
+    }
+    // Names inside `with` or next to a sloppy eval: asks the objects on the way out first. For each, emits a search
+    // that leaves the object in register o and falls through, or jumps on. what: 0 get, 1 typeof, 2 set, 3 delete, 4 call (o = this)
+    fn _dynamic(self, n: *JNode, what: i32, r: i32, o: i32, done: *JLab) {
+        if !self.dynamic { return; }
+        let strict = (self.fn_.flags & Jf.Strict) != 0 ? 1 : 0;
+        let at = self.ref_; self.ref_ = 0;
+        if at > 0 {
+            var no: JLab;
+            self.jump(Bc.JUndef, at, 0, &no);
+            if what == 2 { self.opa(Bc.WithSet, at, r, strict, n.s); } else { self.opa(Bc.WithGet, r, at, strict, n.s); }
+            self.go(done);
+            self.bind(&no);
+            return;
+        }
+        for var s = self.scope; s != null && (n.x == null || s != (n.x as *JVar).scope); s = s.parent {
+            if !s.dynamic || s.obj == null { continue; }
+            let keep = self.top;
+            let h = self.load(s.obj, -1);
+            var no: JLab;
+            let with_ = s.kind == Sk.With || s.with_;
+            self.opa(Bc.WithFind, o, h, with_ ? 1 : 0, n.s);
+            self.ref(&no);
+            if what == 2 { self.opa(Bc.WithSet, o, r, strict, n.s); }
+            else if what == 3 { self.opa(Bc.DelProp, r, o, 0, n.s); }
+            else { self.opa(Bc.WithGet, r, o, strict, n.s); if what == 4 && !with_ { self.op(Bc.LoadUndef, o, 0, 0); } }
+            self.go(done);
+            self.bind(&no);
+            self.top = keep;
+        }
+    }
+    // x = f(), x += f(): which object x belongs to is decided before f runs. A register with it, or undefined; 0: no `with` around
+    fn _ref_of(self, n: *JNode) -> i32 {
+        if !self.dynamic || n.kind != Jn.Ident { return 0; }
+        let o = self.temp(); var done: JLab;
+        for var s = self.scope; s != null && (n.x == null || s != (n.x as *JVar).scope); s = s.parent {
+            if !s.dynamic || s.obj == null { continue; }
+            let keep = self.top; let h = self.load(s.obj, -1); var no: JLab;
+            self.opa(Bc.WithFind, o, h, s.kind == Sk.With || s.with_ ? 1 : 0, n.s); self.ref(&no);
+            self.go(&done);
+            self.bind(&no);
+            self.top = keep;
+        }
+        self.op(Bc.LoadUndef, o, 0, 0);
+        self.bind(&done);
+        return o;
+    }
+    fn get(self, n: *JNode, d: i32, typeof_: bool) -> i32 {       // value of a name
+        let v = n.x as *JVar;
+        if self.dynamic {
+            var done: JLab;
+            let t = self.dst(d);
+            let keep = self.top;
+            let o = self.temp();
+            self._dynamic(n, typeof_ ? 1 : 0, t, o, &done);
+            self.top = keep;
+            if v == null { self._get_global(n, t, typeof_); } else { self.load(v, t); if (n.flag & Nf.Check) != 0 { self.opa(Bc.CheckHole, t, 0, 0, n.s); } }
+            self.bind(&done);
+            return t;
+        }
+        if v == null { let t = self.dst(d); self._get_global(n, t, typeof_); return t; }
+        if (n.flag & Nf.Check) == 0 { return self.load(v, d); }
+        let r = self.load(v, (v.flags & Vf.Captured) != 0 ? d : -1);
+        self.opa(Bc.CheckHole, r, 0, 0, n.s);
+        return self.to(d, r);
+    }
+    fn _get_global(self, n: *JNode, t: i32, typeof_: bool) {
+        if n.s == lex_word(Jt.Undefined) { self.op(Bc.LoadUndef, t, 0, 0); return; }
+        self.at(n);
+        self.opa(Bc.GetGlobal, t, typeof_ ? 1 : 0, 0, n.s);
+        self.w(0); self.w(0);
+    }
+    // Assigns register r to a name. init: it is being declared
+    fn put(self, n: *JNode, r: i32, init: bool) {
+        let v = n.x as *JVar;
+        var done: JLab;
+        let strict = (self.fn_.flags & Jf.Strict) != 0;
+        if self.dynamic && !(init && (v != null && v.kind != Dk.Var || self.lexical_)) { let keep = self.top; let o = self.temp(); self._dynamic(n, 2, r, o, &done); self.top = keep; }
+        self.ref_ = 0;
+        self.at(n);
+        if v == null {
+            if init && self.lexical_ { self.opa(Bc.InitLex, r, 0, 0, n.s); }
+            else { self.opa(Bc.SetGlobal, r, strict ? 1 : 0, 0, n.s); self.w(0); self.w(0); }
+        } else if init { self.store(v, r); }
+        else {
+            if (n.flag & Nf.Check) != 0 { let keep = self.top; let t = self.load(v, -1); self.opa(Bc.CheckHole, t, 0, 0, n.s); self.top = keep; }
+            if v.kind == Dk.Const || v.kind == Dk.Import { self.opa(Bc.ThrowConst, 0, 0, 0, n.s); }
+            else if v.kind == Dk.FnName { if strict { self.opa(Bc.ThrowConst, 0, 0, 0, n.s); } }
+            else { self.store(v, r); }
+        }
+        if self.dynamic { self.bind(&done); }
+    }
+
+    // ---- expressions ----
+    fn list_len(self, n: *JNode) -> i32 { var k = 0; for var p = n; p != null; p = p.next { k++; } return k; }
+    fn ex(self, n: *JNode, d: i32) -> i32 {
+        if self.l.err.len == 0 && native_deep() { self.l.fail("Maximum nesting depth exceeded", n.pos); }
+        if self.l.err.len > 0 { return max(d, 0); }
+        match n.kind {
+            Jn.Num => { let t = self.dst(d); self.num(t, n.num); return t; }
+            Jn.Str => { let t = self.dst(d); self.constant(t, js_str(n.s.len <= 64 ? str_atom(n.s) : n.s)); return t; }
+            Jn.Big => { let t = self.dst(d); self.constant(t, big_parse(n.s)); return t; }
+            Jn.Null => { let t = self.dst(d); self.op(Bc.LoadNull, t, 0, 0); return t; }
+            Jn.True, Jn.False => { let t = self.dst(d); self.op(Bc.LoadBool, t, n.kind == Jn.True ? 1 : 0, 0); return t; }
+            Jn.Ident => return self.get(n, d, false),
+            Jn.This => return self.this_(n.x as *JVar, n, d),
+            Jn.NewTarget => return self.load(n.x as *JVar, d),
+            Jn.Binary => return self._binary(n, d),
+            Jn.Logic => return self._logic(n, d),
+            Jn.Cond => {
+                let t = self.dst(d); let keep = self.top;
+                var no: JLab; var end: JLab;
+                self.branch(n.a, &no, false);
+                self.ex(n.b, t); self.top = keep; self.go(&end);
+                self.bind(&no); self.ex(n.c, t); self.top = keep; self.bind(&end);
+                return t;
+            }
+            Jn.Assign => return self._assign(n, d),
+            Jn.Update => return self._update(n, d, true),
+            Jn.Unary => return self._unary(n, d),
+            Jn.Member, Jn.Index, Jn.PrivMember => return self._member(n, d),
+            Jn.OptChain => {
+                let keep_chain = self.chain; var none: JLab; var end: JLab;
+                let t = self.dst(d); let keep = self.top;
+                self.chain = &none;
+                self.ex(n.a, t);
+                self.chain = keep_chain;
+                self.top = keep;
+                self.go(&end); self.bind(&none); self.op(Bc.LoadUndef, t, 0, 0); self.bind(&end);
+                return t;
+            }
+            Jn.Call => return self._call(n, d),
+            Jn.New => {
+                let keep = self.top;
+                let base = self.temps(BASE_ARGS);
+                self.ex(n.a, base);
+                let count = self._args(n.b, base);
+                self.top = keep;
+                let t = self.dst(d);
+                self.about(n.a, n.a.end, n.pos);
+                if count < 0 { self.op(Bc.NewSpread, t, base, 0); } else { self.op(Bc.New, t, base, count); }
+                return t;
+            }
+            Jn.Func => { let t = self.dst(d); self.closure(n.x as *JFn, t); return t; }
+            Jn.Class => return self.class_(n, d),
+            Jn.Array => return self._array(n, d),
+            Jn.Object => return self._object(n, d),
+            Jn.Seq => {
+                let keep = self.top;
+                var e = n.a;
+                while e.next != null { self.vex(e); self.top = keep; e = e.next; }
+                return self.ex(e, d);
+            }
+            Jn.Tmpl => return self._template(n, d),
+            Jn.TagTmpl => {
+                let keep = self.top;
+                let base = self.temps(BASE_ARGS);
+                self._callee(n.a, base);
+                let o = self.temp();
+                self.op(Bc.TmplObj, o, 0, 0); self._template_parts(n.b);
+                var count = 1;
+                for var e = n.b.a.next; e != null; e = e.next.next { self.ex(e, self.temp()); count++; }
+                self.top = keep;
+                let t = self.dst(d);
+                self.about(n.a, n.a.end, n.a.pos);
+                self.op(Bc.Call, t, base, count);
+                return t;
+            }
+            Jn.Regex => { let t = self.dst(d); self.at(n); self.op(Bc.RegExp, t, 0, 0); self.cell(n.s as *Cell); self.cell(n.x as *Cell); return t; }
+            Jn.PrivIn => {
+                let keep = self.top;
+                let o = self.ex(n.b, -1); let k = self.load(n.x as *JVar, -1);
+                self.top = keep;
+                let t = self.dst(d);
+                self.at(n); self.op(Bc.PrivHas, t, o, k);
+                return t;
+            }
+            Jn.Meta => { let t = self.dst(d); self.at(n); self.op(Bc.Meta, t, 0, 0); return t; }
+            Jn.Import => {
+                let keep = self.top; let r = self.ex(n.a, self.temp()); let o = n.b == null ? NO_REG : self.ex(n.b, -1);
+                self.top = keep;
+                let t = self.dst(d); self.at(n); self.op(Bc.Import, t, r, o); return t;
+            }
+            Jn.Await => { let keep = self.top; let r = self.ex(n.a, -1); self.top = keep; let t = self.dst(d); self.at(n); self.op(Bc.Await, t, r, 0); return t; }
+            Jn.BadRef => { let keep = self.top; self.ex(n.a, -1); self.at(n); self.opa(Bc.ThrowConst, 0, 1 + n.op, 0, str_empty); self.top = keep; return self.dst(d); }
+            Jn.Yield => return self._yield(n, d),
+            Jn.YieldStar => return self._delegate(n, d),
+            Jn.Spread => { self.l.fail("Unexpected token '...'", n.pos); return max(d, 0); }
+            else => { self.l.fail("Unexpected token", n.pos); return max(d, 0); }
+        }
+    }
+    fn this_(self, v: *JVar, n: *JNode, d: i32) -> i32 {
+        if v == null { return self.to(d, 0); }
+        let r = self.load(v, d);
+        if (v.scope.fn_.flags & Jf.Derived) != 0 || v.scope.kind == Sk.Outer { self.at(n); self.op(Bc.CheckThis, r, 0, 0); }
+        return r;
+    }
+    fn vex(self, n: *JNode) {                    // evaluates for the side effects only
+        let keep = self.top;
+        match n.kind {
+            Jn.Update => self._update(n, -1, false),
+            Jn.Num, Jn.Str, Jn.Null, Jn.True, Jn.False => {}
+            else => self.ex(n, -1),
+        }
+        self.top = keep;
+    }
+    fn temp_if(self, r: i32, n: *JNode) -> i32 { // r, or a copy of it if n goes on to assign to variables
+        if (n.flag & Nf.Writes) == 0 || !self.is_var(r) { return r; }
+        let t = self.temp();
+        self.mov(t, r);
+        return t;
+    }
+    fn _fold(self, n: *JNode, depth: i32) {      // arithmetic on literals: 256 * 1024, 1 << 20
+        if n.kind != Jn.Binary || depth > 20 { return; }
+        self._fold(n.a, depth + 1); self._fold(n.b, depth + 1);
+        if n.a.kind != Jn.Num || n.b.kind != Jn.Num { return; }
+        let a = n.a.num; let b = n.b.num;
+        var r = 0.0;
+        match n.op {
+            Jt.Add => { r = a + b; } Jt.Sub => { r = a - b; } Jt.Mul => { r = a * b; }
+            Jt.Shl => { r = to_int32(a) << (to_int32(b) & 31); } Jt.BOr => { r = to_int32(a) | to_int32(b); } Jt.BAnd => { r = to_int32(a) & to_int32(b); }
+            else => return,
+        }
+        n.kind = Jn.Num; n.num = r;
+    }
+    fn _binary(self, n: *JNode, d: i32) -> i32 {
+        self._fold(n, 0);
+        if n.kind == Jn.Num { return self.ex(n, d); }
+        if n.a.kind != Jn.Binary { let keep = self.top; let a = self.ex(n.a, -1); return self._apply(n, a, d, keep); }
+        var spine: Vec<*JNode>;                  // a + b + c + …: from the inside out, without recursion
+        var e = n;
+        while e.kind == Jn.Binary { spine.push(e); e = e.a; }
+        let keep = self.top;
+        var r = self.ex(e, -1);
+        while spine.len > 0 { let x = spine.pop(); r = self._apply(x, r, spine.len == 0 ? d : -1, keep); }
+        spine.free();
+        return r;
+    }
+    fn _apply(self, n: *JNode, a0: i32, d: i32, keep: i32) -> i32 {      // a op n.b; frees registers from `keep` up
+        let k = n.op;
+        var a = a0;
+        var i = 0;
+        if int_lit(n.b, &i) && k >= Jt.BOr {
+            var op = 0; var small = false;
+            match k {
+                Jt.Add => { op = Bc.AddI; } Jt.Sub => { op = Bc.SubI; } Jt.Mul => { op = Bc.MulI; } Jt.BAnd => { op = Bc.BAndI; } Jt.BOr => { op = Bc.BOrI; } Jt.BXor => { op = Bc.BXorI; }
+                Jt.Shl => { op = Bc.ShlI; small = true; } Jt.Shr => { op = Bc.ShrI; small = true; } Jt.Ushr => { op = Bc.UshrI; small = true; }
+                else => {}
+            }
+            if op != 0 {
+                self.top = keep;
+                let t = self.dst(d);
+                self.at(n);
+                if op == Bc.BAndI && self.shift_ == self.code.len && a >= keep && n.a.kind == Jn.Binary && (n.a.op == Jt.Shr || n.a.op == Jt.Ushr) {       // (x >> 8) & 255
+                    let w = self.code.data[self.code.len - 1];
+                    let at = self.code.len - 3;              // a second field of the same number: joined with the first
+                    if n.a.op == Jt.Shr && self.field_ == at + 2 && i >= 0 && i <= 65535 {
+                        let f = self.code.data[at];
+                        if ((f ^ w) & 0xFF0000) == 0 && ((f >> 8) & 255) != ((f >> 16) & 255) {
+                            self.code.data[at] = (f & 0xFFFFFF00) | Bc.ShrAnd2 as u32;
+                            self.code.data[at + 2] = t as u32 | (w >> 24) << 8 | i as u32 << 16;
+                            return t;
+                        }
+                    }
+                    self.code.data[self.code.len - 1] = (w & 0xFFFF0000) | t as u32 << 8 | (n.a.op == Jt.Shr ? Bc.ShrAnd : Bc.UshrAnd) as u32;
+                    self.w(i);
+                    if n.a.op == Jt.Shr { self.field_ = self.code.len; }
+                    return t;
+                }
+                if op == Bc.BOrI && i == 0 && self.elem_ == self.code.len && a >= keep && n.a.kind == Jn.Index {                  // x[i] | 0
+                    let w = self.code.data[self.code.len - 1];
+                    self.code.data[self.code.len - 1] = (w & 0xFFFF0000) | t as u32 << 8 | ((w & 255) as i32 == Bc.GetElem ? Bc.GetElemI : Bc.GetElemSI) as u32;
+                    return t;
+                }
+                if small { self.op(op, t, a, i & 31); if op != Bc.ShlI { self.shift_ = self.code.len; } }
+                else { self.opw(op, t, a, 0, i); if op == Bc.BAndI && i >= 0 && i <= 65535 { self.mask_ = self.code.len; } if op == Bc.AddI && t == a { self.add_ = self.code.len; } }
+                return t;
+            }
+        }
+        a = self.temp_if(a, n);
+        let b = self.ex(n.b, -1);
+        self.top = keep;
+        let t = self.dst(d);
+        self.at(n);
+        self.op(_bin_op(k), t, a, b);
+        return t;
+    }
+    fn _logic(self, n: *JNode, d0: i32) -> i32 {
+        let d = d0 >= 0 && self.is_var(d0) ? -1 : d0;      // the right side may still need the old value
+        let t = self.dst(d); let keep = self.top;
+        var end: JLab;
+        self.ex(n.a, t);
+        self.top = keep;
+        self.jump(n.op == Jt.LAnd ? Bc.JF as i32 : n.op == Jt.LOr ? Bc.JT as i32 : Bc.JNotNullish as i32, t, 0, &end);
+        self.ex(n.b, t);
+        self.top = keep;
+        self.bind(&end);
+        return self.to(d0, t);
+    }
+    // Jumps to l if n is true (sense) or false; otherwise falls through
+    fn branch(self, n: *JNode, l: *JLab, sense: bool) {
+        let keep = self.top;
+        if n.kind == Jn.Unary && n.op == Jt.Not { self.branch(n.a, l, !sense); return; }
+        if n.kind == Jn.True || n.kind == Jn.False { if (n.kind == Jn.True) == sense { self.go(l); } return; }
+        if n.kind == Jn.Logic && n.op != Jt.Nullish {
+            if (n.op == Jt.LAnd) != sense { self.branch(n.a, l, sense); self.branch(n.b, l, sense); return; }       // either one decides
+            var skip: JLab;
+            self.branch(n.a, &skip, !sense);
+            self.branch(n.b, l, sense);
+            self.bind(&skip);
+            return;
+        }
+        if n.kind == Jn.Binary && n.op >= Jt.Eq && n.op <= Jt.Ge {
+            var op = 0;
+            match n.op { Jt.Lt => { op = Bc.JLt; } Jt.Le => { op = Bc.JLe; } Jt.Gt => { op = Bc.JGt; } Jt.Ge => { op = Bc.JGe; } Jt.Eq => { op = Bc.JEq; } Jt.Ne => { op = Bc.JNe; } Jt.Seq => { op = Bc.JSeq; } else => { op = Bc.JSne; } }
+            if !sense { op = n.op == Jt.Ne || n.op == Jt.Sne ? op - 1 : op + 1; }                                  // the opposites stand side by side
+            var a = self.ex(n.a, -1);
+            var i = 0;
+            if int_lit(n.b, &i) { self.at(n); self.op(op + Bc.JLtI - Bc.JLt, a, 0, 0); self.w(i); self.ref(l); }
+            else { a = self.temp_if(a, n); let b = self.ex(n.b, -1); self.at(n); self.jump(op, a, b, l); }
+            self.top = keep;
+            return;
+        }
+        let r = self.ex(n, -1);
+        self.top = keep;
+        self.jump(sense ? Bc.JT as i32 : Bc.JF as i32, r, 0, l);
+    }
+    fn _unary(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        if n.op == Jt.Typeof && n.a.kind == Jn.Ident { let r = self.get(n.a, -1, true); self.top = keep; let t = self.dst(d); self.op(Bc.Typeof, t, r, 0); return t; }
+        if n.op == Jt.Void { self.vex(n.a); let t = self.dst(d); self.op(Bc.LoadUndef, t, 0, 0); return t; }
+        if n.op == Jt.Delete { return self._delete(n.a, d); }
+        let r = self.ex(n.a, -1);
+        self.top = keep;
+        let t = self.dst(d);
+        self.at(n);
+        self.op(n.op == Jt.Not ? Bc.Not as i32 : n.op == Jt.Sub ? Bc.Neg as i32 : n.op == Jt.Add ? Bc.Plus as i32 : n.op == Jt.Tilde ? Bc.BNot as i32 : Bc.Typeof as i32, t, r, 0);
+        return t;
+    }
+    fn _delete(self, n: *JNode, d: i32) -> i32 {
+        let strict = (self.fn_.flags & Jf.Strict) != 0 ? 1 : 0;
+        if n.kind == Jn.OptChain {
+            let was = self.chain; var none: JLab; var end: JLab;
+            let t = self.dst(d);
+            self.chain = &none;
+            self._delete(n.a, t);
+            self.chain = was;
+            self.go(&end); self.bind(&none); self.op(Bc.LoadBool, t, 1, 0); self.bind(&end);
+            return t;
+        }
+        let keep = self.top;
+        if n.kind == Jn.Member || n.kind == Jn.Index {
+            if n.a.kind == Jn.Super { let t = self.dst(d); self.at(n); self.op(Bc.LoadHole, t, 0, 0); self.op(Bc.DelElem, t, t, t); return t; }
+            var o = self.ex(n.a, -1);
+            if (n.flag & Nf.Opt) != 0 { self.jump(Bc.JNullish, o, 0, self.chain); }
+            var k = 0;
+            if n.kind == Jn.Index { o = self.temp_if(o, n); k = self.ex(n.b, -1); }
+            self.top = keep;
+            let t = self.dst(d);
+            self.at(n);
+            if n.kind == Jn.Member { self.opa(Bc.DelProp, t, o, strict, n.s); } else { self.op(Bc.DelElem, t, o, k); }
+            return t;
+        }
+        if n.kind == Jn.Ident {
+            let t = self.dst(d);
+            let keep2 = self.top; let o = self.temp();
+            var done: JLab;
+            self._dynamic(n, 3, t, o, &done);
+            self.top = keep2;
+            if n.x != null { self.op(Bc.LoadBool, t, 0, 0); } else { self.opa(Bc.DelName, t, 0, 0, n.s); }
+            self.bind(&done);
+            return t;
+        }
+        self.vex(n);
+        let t = self.dst(d);
+        self.op(Bc.LoadBool, t, 1, 0);
+        return t;
+    }
+    fn _member(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        if n.a.kind == Jn.Super {
+            let th = self.this_(self.hidden(lex_word(Jt.This)), n, -1); let k = self._super_key(n);
+            self.top = keep;
+            let t = self.dst(d);
+            self.at(n); self.op(Bc.GetSuper, t, k, th);
+            return t;
+        }
+        var o = self.ex(n.a, -1);
+        if (n.flag & Nf.Opt) != 0 { self.jump(Bc.JNullish, o, 0, self.chain); }
+        if n.kind == Jn.Member {
+            self.top = keep;
+            let t = self.dst(d);
+            self.about(n.a, n.end, self._name_of(n));
+            self.prop(n.s as PKey == k_length ? Bc.GetLen as i32 : Bc.GetProp as i32, t, o, 0, n.s);
+            return t;
+        }
+        o = self.temp_if(o, n);
+        let k = n.kind == Jn.Index ? self.ex(n.b, -1) : self.load(n.x as *JVar, -1);
+        self.top = keep;
+        let t = self.dst(d);
+        self.about(n.a, n.end, self._name_of(n));
+        if n.kind != Jn.Index { self.op(Bc.PrivGet, t, o, k); return t; }
+        let last = self.shift_ == self.code.len && k >= keep && n.b.kind == Jn.Binary ? self.code.data[self.code.len - 1] : 0;
+        if (last & 0xFF0000FF) == (2 << 24 | Bc.ShrI) as u32 && ((last >> 8) & 255) as i32 == k {      // x[i >> 2]
+            self.code.len--;
+            self.op(Bc.GetElemS, t, o, ((last >> 16) & 255) as i32);
+        } else { self.op(Bc.GetElem, t, o, k); }
+        if (n.flag & Nf.Opt) == 0 { self.elem_ = self.code.len; }
+        return t;
+    }
+    fn _super_key(self, n: *JNode) -> i32 { if n.kind == Jn.Index { return self.ex(n.b, -1); } let t = self.temp(); self.constant(t, js_str(n.s)); return t; }
+    // Function to be called into Rbase and its `this` into Rbase+3
+    fn _callee(self, n: *JNode, base: i32) {
+        let keep = self.top;
+        match n.kind {
+            Jn.Member, Jn.Index, Jn.PrivMember => {
+                if n.a.kind == Jn.Super {
+                    self.this_(self.hidden(lex_word(Jt.This)), n, base + 3);
+                    let k = self._super_key(n);
+                    self.at(n); self.op(Bc.GetSuper, base, k, base + 3);
+                    self.top = keep;
+                    return;
+                }
+                if n.kind == Jn.Member {
+                    let o = self.ex(n.a, -1);
+                    if (n.flag & Nf.Opt) != 0 { self.jump(Bc.JNullish, o, 0, self.chain); }
+                    self.about(n.a, n.end, self._name_of(n));
+                    self.prop(Bc.GetMeth, base, o, 0, n.s);
+                } else {
+                    self.ex(n.a, base + 3);
+                    if (n.flag & Nf.Opt) != 0 { self.jump(Bc.JNullish, base + 3, 0, self.chain); }
+                    let k = n.kind == Jn.Index ? self.ex(n.b, -1) : self.load(n.x as *JVar, -1);
+                    self.about(n.a, n.end, self._name_of(n));
+                    self.op(n.kind == Jn.Index ? Bc.GetElem as i32 : Bc.PrivGet as i32, base, base + 3, k);
+                }
+            }
+            Jn.OptChain => {                     // (a?.b)()
+                let was = self.chain; var none: JLab; var end: JLab;
+                self.chain = &none;
+                self._callee(n.a, base);
+                self.chain = was;
+                self.go(&end); self.bind(&none); self.op(Bc.LoadUndef, base, 0, 0); self.op(Bc.LoadUndef, base + 3, 0, 0); self.bind(&end);
+            }
+            Jn.Ident => {
+                self.op(Bc.LoadUndef, base + 3, 0, 0);
+                if self.dynamic {
+                    var done: JLab;
+                    self._dynamic(n, 4, base, base + 3, &done);
+                    let v = n.x as *JVar;
+                    if v == null { self._get_global(n, base, false); } else { self.load(v, base); if (n.flag & Nf.Check) != 0 { self.opa(Bc.CheckHole, base, 0, 0, n.s); } }
+                    self.bind(&done);
+                } else { self.get(n, base, false); }
+            }
+            else => { self.ex(n, base); self.op(Bc.LoadUndef, base + 3, 0, 0); }
+        }
+        self.top = keep;
+    }
+    // Arguments into Rbase+4 …; returns how many, or -1 if they were put in an array at Rbase+4
+    fn _args(self, first: *JNode, base: i32) -> i32 {
+        var spread = false; var count = 0;
+        for var e = first; e != null; e = e.next { if e.kind == Jn.Spread { spread = true; } count++; }
+        if !spread && count <= 60 && self.top + count < 220 {
+            for var e = first; e != null; e = e.next { let r = self.temp(); self.ex(e, r); self.top = r + 1; }
+            return count;
+        }
+        let a = self.temp();
+        self._list_into(first, a);
+        return -1;
+    }
+    fn _list_into(self, first: *JNode, a: i32) { // array of the elements of a literal or an argument list
+        let keep = self.top;
+        self.opw(Bc.NewArr, a, 0, 0, self.list_len(first));
+        for var e = first; e != null; e = e.next {
+            if e.kind == Jn.Hole { self.op(Bc.ArrHole, a, 0, 0); continue; }
+            if e.kind == Jn.Spread { let r = self.ex(e.a, -1); self.about(e.a, e.a.end, e.a.pos); self.op(Bc.ArrSpread, a, r, 0); }
+            else { let r = self.ex(e, -1); self.op(Bc.ArrPush, a, r, 0); }
+            self.top = keep;
+        }
+    }
+    fn _call(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        if n.a.kind == Jn.Super { return self._super_call(n, d); }
+        let base = self.temps(BASE_ARGS);
+        self._callee(n.a, base);
+        if (n.flag & Nf.Opt) != 0 { self.jump(Bc.JNullish, base, 0, self.chain); }
+        let count = self._args(n.b, base);
+        self.top = keep;
+        let t = self.dst(d);
+        self.about(n.a, n.a.end, self._called(n.a));
+        if n.x != null {                         // may be a direct eval
+            self.op(Bc.CallEval, t, base, count < 0 ? 255 : count);
+            self.cell(self.describe(n.x as *JScope) as *Cell);
+            self.w(self.env() | ((self.fn_.flags & Jf.Strict) != 0 ? 256 : 0) | ((n.flag & Nf.Check) != 0 ? 512 : 0));
+        }                                        // for when it is some other function
+        if count < 0 { self.op(Bc.CallSpread, t, base, 0); return t; }
+        self.op(Bc.Call, t, base, count);
+        return t;
+    }
+    fn _super_call(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        let base = self.temps(BASE_ARGS);
+        self.load(self.hidden(word_func), base);
+        self.load(self.hidden(word_target), base + 3);
+        let count = self._args(n.b, base);
+        self.top = keep;
+        let t = self.dst(d);
+        self.at(n);
+        self.op(count < 0 ? Bc.SuperSpread as i32 : Bc.SuperCall as i32, t, base, max(count, 0));
+        let v = self.hidden(lex_word(Jt.This));
+        let keep2 = self.top;
+        let old = self.load(v, -1);              // a second super() is an error, but only after it ran
+        self.op(Bc.CheckThis, old, 1, 0);
+        self.top = keep2;
+        self.store(v, t);
+        if (v.flags & Vf.Captured) != 0 && v.scope.fn_ == self.fn_ { self.mov(0, t); }
+        self.top = max(keep2, t + 1);
+        let f = self.temps(BASE_ARGS);
+        self.load(self.hidden(word_func), f);
+        self.op(Bc.LoadFields, f, f, 0); self.mov(f + 3, t); self.op(Bc.Call, f, f, 0);
+        self.top = keep2;
+        return t;
+    }
+    // Is it safe to compute this straight into a variable that the expression itself may read?
+    fn _direct(self, n: *JNode) -> bool { let k = n.kind; return k == Jn.Num || k == Jn.Str || k == Jn.Binary || k == Jn.Unary || k == Jn.Call || k == Jn.Member || k == Jn.Index || k == Jn.New || k == Jn.Ident || k == Jn.Null || k == Jn.True || k == Jn.False || k == Jn.Func || k == Jn.This; }
+    fn _assign(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        let a = n.a;
+        if n.op >= Jt.LAndA && n.op <= Jt.NullA { return self._assign_logic(n, d); }
+        if a.kind == Jn.Ident {
+            let v = a.x as *JVar;
+            let plain = v != null && (v.flags & Vf.Captured) == 0 && !self.dynamic && (a.flag & Nf.Check) == 0 && v.kind != Dk.Const && v.kind != Dk.FnName;
+            let of = self._ref_of(a); let low = self.top;
+            if n.op != Jt.Assign {               // a += b
+                self.ref_ = of;
+                var x = self.get(a, -1, false);
+                let e = self.node(Jn.Binary, n); e.b = n.b; e.flag = n.flag; e.op = _assign_op(n.op);
+                let r = self._apply(e, x, plain ? v.reg : -1, x >= low ? low : self.top);
+                if plain { self.top = keep; return self.to(d, v.reg); }
+                self.top = max(self.top, r + 1);
+                self.ref_ = of;
+                self.put(a, r, false);
+                self.top = keep;
+                if d < 0 && r == keep { self.top = keep + 1; return r; }
+                return self._back(d, r, keep);
+            }
+            if plain && d < 0 && self._direct(n.b) { self.ex(n.b, v.reg); return v.reg; }
+            let r = self.ex(n.b, -1);
+            self.ref_ = of;
+            self.put(a, r, false);
+            return self._back(d, r, keep);
+        }
+        if a.kind == Jn.ArrPat || a.kind == Jn.ObjPat { let r = self.ex(n.b, -1); let keep2 = self.top; self.from_ = n.b; self.pattern(a, r, false); self.top = keep2; return self._back(d, r, keep); }
+        // members: evaluate object and key first
+        var o = 0; var k = 0; var super_ = a.a.kind == Jn.Super;
+        if super_ { o = self.this_(self.hidden(lex_word(Jt.This)), a, -1); k = self._super_key(a); }
+        else {
+            o = self.ex(a.a, -1);
+            o = self.temp_if(o, a);
+            o = self.temp_if(o, n);
+            if a.kind == Jn.Index { k = self.ex(a.b, -1); k = self.temp_if(k, n); if n.op != Jt.Assign && a.b.kind != Jn.Num && a.b.kind != Jn.Str { let t = self.temp(); self.op(Bc.ToKey, t, k, o); k = t; } }
+            else if a.kind == Jn.PrivMember { k = self.load(a.x as *JVar, -1); }
+        }
+        var r = 0;
+        if n.op == Jt.Assign { r = self.ex(n.b, -1); }
+        else {
+            let t = self.temp();
+            self._load_member(a, t, o, k, super_);
+            let e = self.node(Jn.Binary, n); e.op = _assign_op(n.op); e.b = n.b;
+            r = self._apply(e, t, t, self.top);
+        }
+        self._store_member(a, o, k, r, super_);
+        return self._back(d, r, keep);
+    }
+    fn _back(self, d: i32, r: i32, keep: i32) -> i32 {     // result r of an expression whose temporaries start at keep
+        self.top = keep;
+        if d >= 0 { self.mov(d, r); return d; }
+        if self.is_var(r) || r < keep { return r; }
+        let t = self.temp();
+        self.mov(t, r);
+        return t;
+    }
+    fn _load_member(self, a: *JNode, t: i32, o: i32, k: i32, super_: bool) {
+        self.about(a.a, a.end, self._name_of(a));
+        if super_ { self.op(Bc.GetSuper, t, k, o); }
+        else if a.kind == Jn.Member { self.prop(a.s as PKey == k_length ? Bc.GetLen as i32 : Bc.GetProp as i32, t, o, 0, a.s); }
+        else { self.op(a.kind == Jn.Index ? Bc.GetElem as i32 : Bc.PrivGet as i32, t, o, k); }
+    }
+    fn _store_member(self, a: *JNode, o: i32, k: i32, r: i32, super_: bool) {
+        self.about(a.a, a.end, self._name_of(a));
+        if super_ { self.op(Bc.SetSuper, k, o, r); }
+        else if a.kind == Jn.Member { self.prop(Bc.SetProp, o, r, (self.fn_.flags & Jf.Strict) != 0 ? 1 : 0, a.s); }
+        else { self.op(a.kind == Jn.Index ? Bc.SetElem as i32 : Bc.PrivSet as i32, o, k, r); }
+    }
+    fn _assign_logic(self, n: *JNode, d: i32) -> i32 {     // a ||= b
+        let keep = self.top;
+        let a = n.a; let t = self.temp();
+        let jump = n.op == Jt.LAndA ? Bc.JF as i32 : n.op == Jt.LOrA ? Bc.JT as i32 : Bc.JNotNullish as i32;
+        var end: JLab;
+        if a.kind == Jn.Ident {
+            let of = self._ref_of(a);
+            self.ref_ = of; self.get(a, t, false);
+            self.jump(jump, t, 0, &end);
+            self.ex(n.b, t);
+            self.ref_ = of; self.put(a, t, false);
+        } else {
+            var o = 0; var k = 0; let super_ = a.a.kind == Jn.Super;
+            if super_ { o = self.this_(self.hidden(lex_word(Jt.This)), a, -1); k = self._super_key(a); }
+            else {
+                o = self.temp_if(self.temp_if(self.ex(a.a, -1), a), n);
+                if a.kind == Jn.Index { k = self.temp_if(self.ex(a.b, -1), n); if a.b.kind != Jn.Num && a.b.kind != Jn.Str { let kt = self.temp(); self.op(Bc.ToKey, kt, k, o); k = kt; } } else if a.kind == Jn.PrivMember { k = self.load(a.x as *JVar, -1); }
+            }
+            self._load_member(a, t, o, k, super_);
+            self.jump(jump, t, 0, &end);
+            self.ex(n.b, t);
+            self._store_member(a, o, k, t, super_);
+        }
+        self.bind(&end);
+        return self._back(d, t, keep);
+    }
+    fn _update(self, n: *JNode, d: i32, used: bool) -> i32 {      // ++ and --
+        let keep = self.top;
+        let a = n.a; let op = n.op == Jt.Inc ? Bc.Inc as i32 : Bc.Dec as i32; let pre = (n.flag & Nf.Prefix) != 0 || !used;
+        self.at(n);
+        if a.kind == Jn.Ident {
+            let v = a.x as *JVar;
+            if v != null && (v.flags & Vf.Captured) == 0 && !self.dynamic && (a.flag & Nf.Check) == 0 && v.kind != Dk.Const && v.kind != Dk.FnName {
+                if pre { self.op(op, v.reg, v.reg, 0); return self.to(d, v.reg); }
+                let t = self.dst(d);
+                if t == v.reg { self.op(Bc.Numeric, t, v.reg, 0); return t; }        // x = x++
+                self.op(Bc.Numeric, t, v.reg, 0); self.op(op, v.reg, t, 0);
+                return t;
+            }
+            let of = self._ref_of(a);
+            let r = self.temp();
+            self.ref_ = of; self.get(a, r, false);
+            self.at(n);
+            let t = pre ? r : self.temp();
+            if !pre { self.op(Bc.Numeric, r, r, 0); }
+            self.op(op, t, r, 0);
+            self.ref_ = of; self.put(a, t, false);
+            return self._back(d, r, keep);
+        }
+        var o = 0; var k = 0; let super_ = a.a.kind == Jn.Super;
+        if super_ { o = self.this_(self.hidden(lex_word(Jt.This)), a, -1); k = self._super_key(a); }
+        else { o = self.temp_if(self.ex(a.a, -1), a); if a.kind == Jn.Index { k = self.ex(a.b, -1); if a.b.kind != Jn.Num && a.b.kind != Jn.Str { let t = self.temp(); self.op(Bc.ToKey, t, k, o); k = t; } } else if a.kind == Jn.PrivMember { k = self.load(a.x as *JVar, -1); } }
+        let r = self.temp();
+        self._load_member(a, r, o, k, super_);
+        self.at(n);
+        let t = pre ? r : self.temp();
+        if !pre { self.op(Bc.Numeric, r, r, 0); }
+        self.op(op, t, r, 0);
+        self._store_member(a, o, k, t, super_);
+        return self._back(d, r, keep);
+    }
+    fn node(self, kind: i32, like: *JNode) -> *JNode { let n = self.mem.alloc(sizeof(JNode)) as *JNode; n.kind = kind; n.pos = like.pos; n.end = like.end; return n; }
+    fn _template(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        if n.a.next == null { return self.ex(n.a, d); }
+        let t = self.temp(); let x = self.temp();
+        var first = true;
+        var text = true;
+        for var e = n.a; e != null; e = e.next {
+            if text { text = false; if e.s.len == 0 { if first && e.next != null { continue; } continue; } if first { self.ex(e, t); first = false; continue; } self.ex(e, x); }
+            else {
+                text = true;
+                let k = self.top;
+                let r = self.ex(e, -1);
+                self.top = k;
+                self.at(e);
+                if first { self.op(Bc.ToStr, t, r, 0); first = false; continue; }
+                self.op(Bc.ToStr, x, r, 0);
+            }
+            self.op(Bc.Add, t, t, x);
+        }
+        return self._back(d, t, keep);
+    }
+    fn _template_parts(self, n: *JNode) {        // constant of TmplObj: cooked and raw texts in turn; the object is put into it later
+        let v = gc_vals(self.list_len(n.a) + 2);
+        let p = vals(v);
+        p[0] = undef();
+        var i = 1;
+        for var e = n.a; e != null; e = e.next.next { p[i] = e.s == null ? undef() : js_str(e.s); p[i + 1] = js_str(e.x as *Str); i += 2; if e.next == null { break; } }
+        self.cell(v as *Cell);
+    }
+    fn _array(self, n: *JNode, d0: i32) -> i32 {
+        let d = d0 >= 0 && self.is_var(d0) ? -1 : d0;
+        let t = self.dst(d);
+        self.at(n);
+        self._list_into(n.a, t);
+        return self.to(d0, t);
+    }
+    fn _object(self, n: *JNode, d0: i32) -> i32 {
+        let d = d0 >= 0 && self.is_var(d0) ? -1 : d0;
+        let t = self.dst(d); let keep = self.top;
+        self.op(Bc.NewObj, t, 0, min(self.list_len(n.a), 255));
+        for var m = n.a; m != null; m = m.next { self.top = keep; self.at(m); self._member_of(m, t); }
+        self.top = keep;
+        return self.to(d0, t);
+    }
+    fn _member_of(self, m: *JNode, t: i32) {
+        let k = m.op & Pf.Kind;
+        if k == Pk.Spread { let r = self.ex(m.b, -1); self.op(Bc.ObjSpread, t, r, 0); return; }
+        if k == Pk.Proto { let r = self.ex(m.b, -1); self.op(Bc.SetProtoOf, t, r, 0); return; }
+        let simple = (m.op & Pf.Computed) == 0 && m.a.kind == Jn.Str && !index_name(m.a.s);
+        if k == Pk.Init && simple { let r = self.ex(m.b, -1); self.prop(Bc.InitProp, t, r, 0, m.a.s); return; }
+        let key = self._key_reg(m);
+        if k == Pk.Init {
+            let r = self.temp();
+            self.ex(m.b, r);
+            if (m.op & Pf.FuncName) != 0 { self.op(Bc.NameFn, r, key, Pk.Init); }
+            self.op(Bc.DefElem, t, key, r);
+            return;
+        }
+        let r = self.temp();
+        self.opw(Bc.DefMethod, t, key, r, self._method(m, r) | 16);
+    }
+    fn _method(self, m: *JNode, r: i32) -> i32 { // makes the function of a member; returns its Pk, + 32 if its name is still missing
+        let k = m.op & Pf.Kind; let f = m.b.x as *JFn;
+        let named = (m.op & (Pf.Computed | Pf.Private)) == 0 && m.a.kind == Jn.Str;
+        if named { f.name = k == Pk.Method ? m.a.s : str_atom(str_concat(str_utf8(k == Pk.Get ? "get " : "set "), m.a.s)); }
+        self.closure(f, r);
+        return named ? k : k | 32;
+    }
+    fn _key_reg(self, m: *JNode) -> i32 {        // the key of a member, converted
+        let r = self.temp();
+        if (m.op & Pf.Computed) != 0 { self.ex(m.a, r); self.op(Bc.ToKey, r, r, NO_REG); self.top = r + 1; }
+        else if m.a.kind == Jn.Num { self.num(r, m.a.num); }
+        else { self.constant(r, js_str(m.a.s)); }
+        return r;
+    }
+    fn _yield(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        let t = self.temp();
+        if n.a == null { self.op(Bc.LoadUndef, t, 0, 0); } else { self.ex(n.a, t); }
+        self.at(n);
+        if (self.fn_.flags & Jf.Async) != 0 { self.op(Bc.Await, t, t, 0); }
+        self._yield_reg(t);
+        return self._back(d, t, keep);
+    }
+    fn _yield_reg(self, t: i32) {                // hands out Rt and takes in what next() was given; return() goes on as a return statement
+        var on: JLab;
+        self.op(Bc.Yield, t, 0, 0);
+        self.ref(&on);
+        if (self.fn_.flags & Jf.Async) != 0 { self.op(Bc.Await, t, t, 0); }
+        self.return_(t);
+        self.bind(&on);
+    }
+    // yield*: Rbase iterator, +1 its next, +2 mode (0 next, 1 throw, 2 return), +3 value sent in, +4 result
+    fn _delegate(self, n: *JNode, d: i32) -> i32 {
+        let keep = self.top;
+        let base = self.temps(6);
+        let wait = (self.fn_.flags & Jf.Async) != 0;
+        let v = self.ex(n.a, -1);
+        self.at(n);
+        self.op(wait ? Bc.AIterOpen as i32 : Bc.IterOpen as i32, base, v, 1);       // 1: no shortcut for arrays; AIterOpen: +5 tells whether it is an ordinary iterator
+        self.op(Bc.LoadInt, base + 2, 0, 0); self.op(Bc.LoadUndef, base + 3, 0, 0);
+        var again: JLab; var done: JLab; var ret: JLab;
+        self.bind(&again);
+        // calls next, throw or return of the inner iterator. Without a `return` method it goes on to `ret` with the value in +4
+        self.op(Bc.Delegate, base, wait ? 1 : 0, 0); self.ref(&ret);
+        if wait { self.op(Bc.Await, base + 4, base + 4, 0); }
+        self.op(Bc.DelegateDone, base, wait ? 1 : 0, 0); self.ref(&done);                                  // jumps when it is done, value in +4
+        self.op(Bc.Yield, base + 4, wait ? 2 : 1, base + 2);                                    // passes results on as they are; stores the mode
+        self.w(0);
+        if wait {                                // what return(v) was given is awaited first; if that fails, it is throw(error)
+            var plain: JLab;
+            self.op(Bc.JSneI, base + 2, 0, 0); self.w(2); self.ref(&plain);
+            let from = self.here();
+            self.op(Bc.Await, base + 4, base + 4, 0);
+            self.go(&plain);
+            self.handler(from, self.code.len);
+            self.op(Bc.Catch, base + 4, 0, 0); self.op(Bc.LoadInt, base + 2, 1, 0);
+            self.bind(&plain);
+        }
+        self.mov(base + 3, base + 4);
+        self.go(&again);
+        self.bind(&done);
+        var on: JLab;
+        self.op(Bc.JSneI, base + 2, 0, 0); self.w(2); self.ref(&on);
+        if wait { self.return_(base + 4); self.bind(&ret); self.op(Bc.Await, base + 4, base + 4, 0); } else { self.bind(&ret); }
+        self.return_(base + 4);
+        self.bind(&on);
+        return self._back(d, base + 4, keep);
+    }
+
+    // ---- functions and classes as values ----
+    fn closure(self, f: *JFn, t: i32) {
+        let c = compile_fn(self, f);
+        self.op(Bc.Closure, t, self.env(), 0);
+        self.cell(c as *Cell);
+    }
+    fn class_(self, n: *JNode, d0: i32) -> i32 {
+        let keep = self.top;
+        let base = self.temps(2);
+        let c = n.x as *JClass; let s = c.scope as *JScope;
+        self.open(s);
+        for var v = s.first; v != null; v = v.next { if v.kind == Dk.Private { let r = self.temp(); self.opa(Bc.PrivNew, r, 0, 0, v.s); self.store(v, r); self.top = r; } }
+        var h = NO_REG;
+        if n.a != null { h = self.ex(n.a, -1); }
+        var f = c.ctor;
+        if f == null {                           // the constructor nobody wrote
+            f = self.mem.alloc(sizeof(JFn)) as *JFn;
+            f.flags = Jf.Method | Jf.Ctor | Jf.Strict | Jf.Simple | Jf.Default | (n.a != null ? Jf.Derived as i32 : 0);
+            f.start = n.pos; f.end = n.end; f.name_pos = -1;
+            let fs = self.mem.alloc(sizeof(JScope)) as *JScope;
+            fs.parent = self.scope; fs.fn_ = f; fs.reg = -1;
+            f.scope = fs;
+        }
+        f.name = n.s != null ? n.s : n.c != null ? n.c.s : str_empty;
+        f.start = n.pos; f.end = n.end;          // toString shows the class
+        f.info = c;
+        let code = compile_fn(self, f);
+        self.at(n);
+        self.op(Bc.ClassNew, base, h, self.env()); self.cell(code as *Cell);
+        for var m = n.b; m != null; m = m.next {
+            let k = m.op & Pf.Kind; let on = (m.op & Pf.Static) != 0 ? base : base + 1;
+            let keep2 = self.top;
+            self.at(m);
+            if k == Pk.Field || k == Pk.StaticBlock {
+                if (m.op & Pf.Computed) != 0 { let r = self._key_reg(m); self.store(m.x as *JVar, r); }
+            } else if (m.op & Pf.Private) != 0 {      // kept in a hidden variable until objects are made
+                let r = self.temp();
+                self._method(m, r);
+                let key = self.load(m.x as *JVar, -1);
+                self.op(Bc.NameFn, r, key, k);
+                self.op(Bc.SetFields, r, on, 1);      // gives it a home object
+                self.store(m.c.x as *JVar, r);
+            } else {
+                let key = self._key_reg(m); let r = self.temp();
+                let kind = self._method(m, r);
+                self.opw(Bc.DefMethod, on, key, r, kind);
+            }
+            self.top = keep2;
+        }
+        if n.s != null { self.store(s.first, base); }
+        if c.fields != null || c.statics != null {
+            let r = self.temps(BASE_ARGS);
+            if c.fields != null { self.closure(c.fields, r); self.op(Bc.SetFields, r, base + 1, 1); self.op(Bc.SetFields, base, r, 0); }
+            if c.statics != null { self.closure(c.statics, r); self.op(Bc.SetFields, r, base, 1); self.mov(r + 3, base); self.op(Bc.Call, r, r, 0); }
+        }
+        self.close(s);
+        return self._back(d0, base, keep);
+    }
+
+    // ---- scopes ----
+    fn open(self, s: *JScope) {                  // registers and environment for the variables of a scope
+        self.scope = s;
+        s.top = self.top; s.vars = self.var_top_; s.reg = -1;
+        if self.spill { self.spill_scope(s); }
+        for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) == 0 { v.reg = self.temp(); if (v.flags & Vf.Hole) != 0 { self.op(Bc.LoadHole, v.reg, 0, 0); } } }
+        if s.slots > 0 { self.new_env(s); }
+        self.var_top_ = self.top;
+    }
+    fn new_env(self, s: *JScope) {
+        var parent = NO_REG;
+        for var p = s.parent; p != null && p.fn_ == s.fn_; p = p.parent { if p.slots > 0 { parent = p.reg; break; } }
+        if s.reg < 0 { s.reg = self.temp(); }
+        self.opw(Bc.NewEnv, s.reg, parent, 0, s.slots);
+        self.env_holes(s);
+    }
+    fn env_holes(self, s: *JScope) {
+        var t = -1;
+        for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) != 0 && (v.flags & Vf.Hole) != 0 { if t < 0 { t = self.temp(); self.op(Bc.LoadHole, t, 0, 0); } self.store(v, t); } }
+        if t >= 0 { self.top = t; }
+    }
+    fn spill_scope(self, s: *JScope) { for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) == 0 { v.flags |= Vf.Captured; s.slots++; v.slot = s.slots; } } }
+    fn close(self, s: *JScope) { self.scope = s.parent; self.top = s.top; self.var_top_ = s.vars; }
+}
+fn int_lit(n: *JNode, out: *i32) -> bool {
+    if n.kind != Jn.Num { return false; }
+    let v = js_num(n.num);
+    *out = as_int(v);
+    return is_int(v);
+}
+fn index_name(s: *Str) -> bool { var i: u32 = 0; return str_index(s, &i); }
+fn _bin_op(t: i32) -> i32 {
+    match t {
+        Jt.Add => return Bc.Add, Jt.Sub => return Bc.Sub, Jt.Mul => return Bc.Mul, Jt.Div => return Bc.Div, Jt.Mod => return Bc.Mod, Jt.Pow => return Bc.Pow,
+        Jt.BAnd => return Bc.BAnd, Jt.BOr => return Bc.BOr, Jt.BXor => return Bc.BXor, Jt.Shl => return Bc.Shl, Jt.Shr => return Bc.Shr, Jt.Ushr => return Bc.Ushr,
+        Jt.Eq => return Bc.Eq, Jt.Ne => return Bc.Ne, Jt.Seq => return Bc.Seq, Jt.Sne => return Bc.Sne, Jt.Lt => return Bc.Lt, Jt.Le => return Bc.Le, Jt.Gt => return Bc.Gt, Jt.Ge => return Bc.Ge,
+        Jt.In => return Bc.In, else => return Bc.InstanceOf,
+    }
+}
+fn _assign_op(t: i32) -> i32 {
+    match t {
+        Jt.AddA => return Jt.Add, Jt.SubA => return Jt.Sub, Jt.MulA => return Jt.Mul, Jt.DivA => return Jt.Div, Jt.ModA => return Jt.Mod, Jt.PowA => return Jt.Pow,
+        Jt.ShlA => return Jt.Shl, Jt.ShrA => return Jt.Shr, Jt.UshrA => return Jt.Ushr, Jt.AndA => return Jt.BAnd, Jt.OrA => return Jt.BOr, else => return Jt.BXor,
+    }
+}

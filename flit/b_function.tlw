@@ -1,0 +1,149 @@
+// Function, its prototype, bound functions, and the constructors of generator and async functions.
+import "flit/b_help.tlw";
+import "flit/engine.tlw";
+import "flit/vm_code.tlw";
+import "flit/parse.tlw";
+
+fn _nothing(vm: *Vm, this: Val, args: []Val) -> Val { return undef(); }
+fn _make(vm: *Vm, args: []Val, kind: i32) -> Val {               // new Function(p1, p2, …, body)
+    var ps: StrBuf; var body: StrBuf;
+    defer ps.free();
+    defer body.free();
+    let nt = vm.new_target; let self = vm.callee;
+    for i in 0..args.len {
+        if i == args.len - 1 { if !to_utf8(vm, args[i], &body) { return exc(); } break; }
+        if i > 0 { ps.add_byte(','); }
+        if !to_utf8(vm, args[i], &ps) { return exc(); }
+    }
+    let f = compile_function(vm, ps.str(), body.str(), "anonymous", kind);
+    if is_exc(f) { return f; }
+    if is_obj(nt) && as_obj(nt) != self {        // a subclass
+        vm.new_target = nt;
+        let p = proto_from_ctor(vm, as_obj(f).shape.proto);
+        if p == null { return exc(); }
+        set_proto(as_obj(f), p);
+    }
+    return f;
+}
+fn _function(vm: *Vm, this: Val, args: []Val) -> Val { return _make(vm, args, 0); }
+fn _generator(vm: *Vm, this: Val, args: []Val) -> Val { return _make(vm, args, 1); }
+fn _async(vm: *Vm, this: Val, args: []Val) -> Val { return _make(vm, args, 2); }
+fn _async_generator(vm: *Vm, this: Val, args: []Val) -> Val { return _make(vm, args, 3); }
+
+fn _call(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !callable(this) { return throw_type(vm, "Function.prototype.call was called on a value that is not a function"); }
+    return call(vm, this, arg(args, 0), args.len > 1 ? args[1..] : args[..0]);
+}
+fn not_applicable(vm: *Vm, v: Val) -> Val {
+    var sb: StrBuf;
+    let t = type_of(v);
+    format(&sb, ", which is a", t[0] == 'o' ? "n " : " ", t, " and not a function");
+    let r = fail_type(vm, "Function.prototype.apply was called on ", v, sb.str());
+    sb.free();
+    return r;
+}
+fn _apply(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !callable(this) { return not_applicable(vm, this); }
+    if is_nullish(arg(args, 1)) { return call(vm, this, arg(args, 0), args[..0]); }
+    let list = list_from(vm, args[1]);
+    return list == null ? exc() : call(vm, this, args[0], elems_of(list));
+}
+// A bound function is a native one whose data is a Vals cell: target, this, arguments…
+fn bound_target(o: *Obj) -> Val { return o.c.cls == Cls.Function && func_data(o).native == _bound ? vals(func_data(o).data.ptr as *Vals)[0] : undef(); }
+fn _bound(vm: *Vm, this: Val, args: []Val) -> Val {
+    let self = vm.callee; let nt = vm.new_target;
+    let b = func_data(self).data.ptr as *Vals;
+    let v = vals(b);
+    let n = b.n - 2;
+    var all = args;
+    if n > 0 {
+        let c = gc_vals(n + args.len);
+        memcopy(vals(c), v + 2, n * 8);
+        memcopy(vals(c) + n, args, args.len * 8);
+        all = slice_of(vals(c), n + args.len);
+    }
+    if is_obj(nt) { return construct(vm, v[0], all, as_obj(nt) == self ? v[0] : nt); }
+    return call(vm, v[0], v[1], all);
+}
+fn _bind(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !callable(this) { return throw_type(vm, "Bind must be called on a function"); }
+    let t = as_obj(this);
+    let c = gc_vals(max(args.len, 1) + 1);
+    let v = vals(c);
+    v[0] = this; v[1] = arg(args, 0);
+    for i in 1..args.len { v[i + 1] = args[i]; }
+    let p = proto_of(vm, t);
+    if is_exc(p) { return p; }
+    let f = func_alloc(vm, is_obj(p) ? as_obj(p) : null);
+    func_data(f).native = _bound;
+    func_data(f).data = cell_val(c as *Cell);
+    f.c.flags |= t.c.flags & OF.Ctor;
+    var d: PropDesc;
+    var len = 0.0;
+    let r = get_own(vm, t, k_length, 0, &d);
+    if r < 0 { return exc(); }
+    if r > 0 { let l = get(vm, this, k_length); if is_exc(l) { return l; } if is_num(l) { to_int(vm, l, &len); len = max(len - max(args.len - 1, 0), 0.0); } }
+    def(f, k_length, js_num(len), Pa.Config);
+    let nm = get(vm, this, k_name);
+    if is_exc(nm) { return nm; }
+    def(f, k_name, js_str(str_concat(str_utf8("bound "), is_str(nm) ? as_str(nm) : str_empty)), Pa.Config);
+    return js_obj(f);
+}
+fn _speakable(s: *Str) -> bool {                 // could a function be called so in a script? RegExp["$&"] could not
+    for i in 0..s.len { let c = str_at(s, i); if c == '&' || c == '+' || c == '`' || c == '\'' { return false; } }
+    return true;
+}
+fn func_text(vm: *Vm, f: *Obj) -> *Str {         // the source text
+    if f.c.cls == Cls.Function {
+        let s = func_source(vm, f);
+        if s != null { return s; }
+        let i = own_find(f, k_name);
+        if i >= 0 && is_str(f.slots[i]) && is_undef(bound_target(f)) && _speakable(as_str(f.slots[i])) { return str_concat(str_concat(str_utf8("function "), as_str(f.slots[i])), str_utf8("() { [native code] }")); }
+    }
+    return str_utf8("function () { [native code] }");
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    return callable(this) ? js_str(func_text(vm, as_obj(this))) : throw_type(vm, "Function.prototype.toString requires that 'this' be a Function");
+}
+fn _has_instance(vm: *Vm, this: Val, args: []Val) -> Val { let r = ordinary_instance(vm, arg(args, 0), this); return r < 0 ? exc() : js_bool(r > 0); }
+// A kind of function without a global name: its constructor is reached through the prototype of such functions.
+fn _kind(vm: *Vm, slot: i32, name: str, f: Native, ctor: *Obj, objects: *Obj) {
+    let p = obj_with(vm, Cls.Object, vm.function_proto);
+    vm.proto_slots[slot] = p;
+    let c = native_new(vm, name, 1, f);
+    set_proto(c, ctor);
+    if objects != null { def(p, k_prototype, js_obj(objects), Pa.Config); }              // what these functions return inherits from p.prototype
+    link_ctor(c, p);
+    own_set_attr(p, own_find(p, k_constructor), Pa.Config);
+    tag(p, name);
+    if objects != null { def(objects, k_constructor, js_obj(p), Pa.Config); }
+}
+fn _thrower(vm: *Vm, this: Val, args: []Val) -> Val {
+    if callable(this) && as_obj(this).c.cls == Cls.Function {    // old functions have f.caller and f.arguments: always null here
+        let c = func_data(as_obj(this)).code as *JCode;
+        if c != null && (c.flags & (Jf.Strict | Jf.Arrow | Jf.Async | Jf.Gen | Jf.Method | Jf.Get | Jf.Set | Jf.Ctor)) == 0 { return js_null(); }
+    }
+    return throw_type(vm, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
+}
+fn function_init(vm: *Vm) {
+    let p = vm.function_proto;
+    func_data(p).native = _nothing;
+    def(p, k_length, js_int(0), Pa.Config);
+    def(p, k_name, js_str(str_empty), Pa.Config);
+    let c = ctor_new(vm, "Function", 1, _function, p);
+    let t = native_new(vm, "", 0, _thrower);
+    def(t, k_length, js_int(0), 0); def(t, k_name, js_str(str_empty), 0); prevent_ext(vm, t);
+    vm.thrower = t;                              // %ThrowTypeError%, also for `callee`
+    def_accessor(p, atom("arguments"), t, t, Pa.Config);
+    def_accessor(p, atom("caller"), t, t, Pa.Config);
+    method(vm, p, "apply", 2, _apply);
+    method(vm, p, "bind", 1, _bind);
+    method(vm, p, "call", 1, _call);
+    method(vm, p, "toString", 0, _to_string);
+    vm.has_instance = native_new(vm, "[Symbol.hasInstance]", 1, _has_instance);
+    def(p, sym_has_instance as PKey, js_obj(vm.has_instance), 0);
+    bound_find = bound_target;
+    _kind(vm, Ps.GenFunc, "GeneratorFunction", _generator, c, vm.generator_proto);
+    _kind(vm, Ps.AsyncFunc, "AsyncFunction", _async, c, null);
+    _kind(vm, Ps.AsyncGenFunc, "AsyncGeneratorFunction", _async_generator, c, vm.async_generator_proto);
+}

@@ -1,0 +1,296 @@
+// Generators, async functions and async generators. Each call has a coroutine cell. While it waits, its
+// frame (header and registers) is kept there; to go on, the frame is copied back to the top of the stack
+// and run by a nested run(), whose entry frame carries the coroutine in the place of a return address.
+import "flit/ops.tlw";
+import "flit/vm.tlw";
+import "flit/b_promise.tlw";
+
+enum Cs { Start = 0, Yielded, Running, Waiting, Done }               // Waiting: at an await
+enum Cw { None = 0, Yield, Pass, Await, Return }                     // why run() came back: Pass is a yield* handing on a result object
+struct JCo {
+    c: Cell, ct: *CellType,
+    state: i32, why: i32, frame: *Vals, ip: *u32, argc: i32,
+    promise: *Obj,                               // async function: its result
+    self: *Obj,                                  // generators: the object
+    queue: *Obj                                  // async generator: array of requests, three elements each: mode, value, promise
+}
+var _co_type: CellType;
+fn _trace_co(c: *Cell) { let k = c as *JCo; gc_mark(k.frame as *Cell); gc_mark(k.promise as *Cell); gc_mark(k.self as *Cell); gc_mark(k.queue as *Cell); }
+fn co_setup(vm: *Vm) {
+    _co_type.name = "coroutine"; _co_type.trace = _trace_co;
+    vm.classes[Cls.Generator].trace = trace_data;
+}
+fn _co_val(k: *JCo) -> Val { return slice_of(k as *Cell, Vt.Hole); }
+fn _co_new(vm: *Vm, ip: *u32) -> *JCo {          // takes over the running frame; goes on at ip
+    let k = gc_alloc(Ck.Custom, sizeof(JCo)) as *JCo;
+    k.ct = &_co_type;
+    _save(vm, k, ip);
+    return k;
+}
+fn _save(vm: *Vm, k: *JCo, ip: *u32) {
+    let fp = vm.fp; let code = frame_code(fp);
+    let h = *(fp - 2);
+    if k.frame == null { k.frame = gc_vals(code.nregs + 3); k.argc = h.len & FF_COUNT; }
+    memcopy(vals(k.frame), fp - 3, (code.nregs + 3) * 8);
+    let p = vals(k.frame);
+    p[1] = undef();                              // the old return address means nothing here
+    k.ip = ip;
+}
+// Goes on with a coroutine: mode 0 with value v, 1 by throwing v, 2 by returning v. Returns what it yields, awaits or
+// returns (see k.why) or an exception
+fn _resume(vm: *Vm, k: *JCo, mode: i32, v: Val) -> Val {
+    let fp = vm.fp; let ip = vm.ip;
+    let p = vals(k.frame); let n = k.frame.n;
+    let code = p[2].len as *JCode;
+    let top = frame_top(vm);
+    if native_full(vm) || top + (n + 10) >= vm.stack_end { return throw_deep(vm); }
+    if frame_code(fp) == null { vm.aborted = false; }
+    *top = slice_of(fp as *Cell, ip as i32);
+    memcopy(top + 1, p, n * 8);
+    let at = top + 4;
+    *(at - 2) = slice_of(k as *Cell, Ff.Entry | min(k.argc, code.nregs - 1));
+    vm.fp = at; vm.ip = k.ip;
+    let first = k.state == Cs.Start;
+    k.state = Cs.Running; k.why = Cw.None;
+    var ok = true;
+    if !first {                                  // standing at the Yield or Await that stopped it
+        let w = *k.ip;
+        let r = at + ((w >> 8) & 255) as i32;
+        if (w & 255) as i32 == Bc.Await { if mode == 0 { *r = v; vm.ip = k.ip + 1; } }
+        else if ((w >> 16) & 255) != 0 { *r = v; at[(w >> 24) as i32] = js_int(mode); vm.ip = k.ip + 2; }
+        else if mode == 0 { *r = v; vm.ip = jump_at(k.ip + 1); }
+        else if mode == 2 { *r = v; vm.ip = k.ip + 2; }
+        if mode == 1 && !((w & 255) as i32 == Bc.Yield && ((w >> 16) & 255) != 0) { vm.exc = v; ok = vm_unwind(vm); }
+    }
+    let r = ok ? run_frames(vm) : exc();
+    vm.fp = fp; vm.ip = ip;
+    if is_exc(r) || k.why == Cw.Return || k.why == Cw.None { k.state = Cs.Done; k.frame = null; }
+    return r;
+}
+
+// ---- instructions. Results as for cold() ---------------------------------------------------------------------------
+fn _running(fp: *Val) -> *JCo { return (*(fp - 2)).ptr as *JCo; }
+fn _leave(vm: *Vm, k: *JCo, why: i32, v: Val) -> i32 { k.why = why; vm.ret = v; return 2; }
+fn co_op(vm: *Vm, fp: *Val, ip: *u32, w: u32) -> i32 {
+    let bn = ((w >> 16) & 255) as i32; let cn = (w >> 24) as i32;
+    let a = fp + ((w >> 8) & 255) as i32; let b = fp + bn;
+    match (w & 255) as i32 {
+        Bc.GenStart => {
+            let code = frame_code(fp); let wait = (code.flags & Jf.Async) != 0;
+            let p = get(vm, *(fp - 3), k_prototype);
+            if is_exc(p) { return 0; }
+            let k = _co_new(vm, ip + 1);
+            let g = obj_with(vm, Cls.Generator, is_obj(p) ? as_obj(p) : wait ? vm.async_generator_proto : vm.generator_proto);
+            g.data = k; k.self = g; g.aux = wait ? 1 : 0;
+            if wait { k.queue = arr_new(vm, 0); }
+            return ret_slow(vm, js_obj(g));
+        }
+        Bc.AsyncStart => {
+            let k = _co_new(vm, ip + 1);
+            k.promise = promise_new(vm);
+            _async_step(vm, k, 0, undef());
+            if vm.aborted { return 0; }
+            return ret_slow(vm, js_obj(k.promise));
+        }
+        Bc.Yield => { let k = _running(fp); _save(vm, k, ip); k.state = Cs.Yielded; return _leave(vm, k, bn == 1 ? Cw.Pass : Cw.Yield, *a); }
+        Bc.Await => { let k = _running(fp); let v = *b; _save(vm, k, ip); k.state = Cs.Waiting; return _leave(vm, k, Cw.Await, v); }
+        Bc.ModStart => {
+            let k = _running(fp);
+            _save(vm, k, ip + 1); k.state = Cs.Start;
+            vm.started = k; vm.started_env = (*a).ptr;
+            return _leave(vm, k, Cw.Yield, undef());
+        }
+        Bc.GenRet => return _leave(vm, _running(fp), Cw.Return, *a),
+        Bc.AsyncRet => { let k = _running(fp); promise_resolve(vm, k.promise, *a); return _leave(vm, k, Cw.Return, undef()); }
+        Bc.AsyncFail => { let k = _running(fp); promise_reject(vm, k.promise, *a); return _leave(vm, k, Cw.Return, undef()); }
+        Bc.Delegate => return _delegate(vm, a, bn == 1, ip),
+        Bc.DelegateDone => {                     // Ra+4: the result object of the inner iterator
+            let r = a[4];
+            if !is_obj(r) { not_result(vm, r); return 0; }
+            let d = get(vm, r, k_done);
+            if is_exc(d) { return 0; }
+            let done = to_bool(d);
+            if done || bn == 1 { let v = get(vm, r, k_value); if is_exc(v) { return 0; } a[4] = v; }
+            vm.ip = done ? jump_at(ip + 1) : ip + 2;
+            return 1;
+        }
+        Bc.AIterOpen => { vm.blame = true; let ok = _aiter_open(vm, *b, a as *Iter); vm.blame = false; if !ok { return 0; } if cn == 1 { a[5] = js_bool((a as *Iter).i == 1); } vm.ip = ip + 1; return 1; }
+        Bc.AIterNext => {
+            let it = b as *Iter;
+            var r = call(vm, it.next, it.obj, null);
+            if it.i == 1 { r = _from_sync(vm, r, it.obj); }
+            if is_exc(r) { it.done = true; return 0; }
+            *a = r;
+            vm.ip = ip + 1;
+            return 1;
+        }
+        Bc.AIterValue => {
+            let r = fp[cn]; let it = b as *Iter;
+            it.done = true;
+            if !is_obj(r) { not_result(vm, r); return 0; }
+            let d = get(vm, r, k_done);
+            if is_exc(d) { return 0; }
+            if to_bool(d) { vm.ip = jump_at(ip + 1); return 1; }
+            let v = get(vm, r, k_value);
+            if is_exc(v) { return 0; }
+            it.done = false;
+            *a = v;
+            vm.ip = ip + 2;
+            return 1;
+        }
+        Bc.AIterReturn => {                      // c = 1: an exception is on its way, so errors in here don't count
+            let it = b as *Iter;
+            let quiet = cn == 1;
+            var r = undef();
+            if !it.done { it.done = true; r = get_method(vm, it.obj, k_return); }
+            if is_undef(r) { vm.ip = jump_at(ip + 1); return 1; }
+            let f = r;
+            if !is_exc(f) { r = call(vm, f, it.obj, null); }
+            if it.i == 1 { r = _from_sync(vm, r, undef()); }
+            if is_exc(r) { if quiet && !vm.aborted { vm.ip = jump_at(ip + 1); return 1; } return 0; }
+            *a = r;
+            vm.ip = ip + 2;
+            return 1;
+        }
+        else => { panic("bad instruction ", (w & 255) as i32); }
+    }
+    return 0;
+}
+fn _aiter_open(vm: *Vm, v: Val, it: *Iter) -> bool {                 // i = 1: an ordinary iterator, whose values are awaited
+    it.i = 0; it.done = false; it.obj = undef(); it.next = undef();
+    if is_nullish(v) { throw_not_iterable(vm, v); return false; }
+    let f = get_method(vm, v, sym_async_iterator as PKey);
+    if is_exc(f) { return false; }
+    if is_undef(f) { if !iter_open_slow(vm, v, it) { return false; } it.i = 1; return true; }
+    let o = call(vm, f, v, null);
+    if is_exc(o) { return false; }
+    if !is_obj(o) { throw_type(vm, "Result of the Symbol.asyncIterator method is not an object"); return false; }
+    it.obj = o;
+    it.next = get(vm, o, k_next);
+    return !is_exc(it.next);
+}
+// Result object of an ordinary iterator (or an exception) -> promise of one with the value awaited. If that fails, the iterator `it` is closed
+fn _from_sync(vm: *Vm, r: Val, it: Val) -> Val {
+    if !is_exc(r) && !is_obj(r) { not_result(vm, r); return _refused(vm); }
+    if is_exc(r) { return _refused(vm); }
+    let d = get(vm, r, k_done);
+    if is_exc(d) { return _refused(vm); }
+    let v = get(vm, r, k_value);
+    if is_exc(v) { return _refused(vm); }
+    let open = !to_bool(d) && !is_undef(it);
+    let p = promise_try(vm, v);
+    if p == null { if open { _close_sync(vm, it); } return _refused(vm); }
+    let f = native_new(vm, "", 1, _wrap_result);
+    func_data(f).data = js_bool(to_bool(d));
+    var bad = undef();
+    if open { let g = native_new(vm, "", 1, _wrap_failed); func_data(g).data = it; bad = js_obj(g); }
+    return js_obj(promise_then(vm, p, js_obj(f), bad));
+}
+fn _refused(vm: *Vm) -> Val { return vm.aborted ? exc() : rejected(vm); }
+fn _close_sync(vm: *Vm, it: Val) { var x = Iter { obj: it }; iter_close(vm, &x); }
+fn _wrap_failed(vm: *Vm, this: Val, args: []Val) -> Val { let it = func_data(vm.callee).data; vm.exc = arg(args, 0); _close_sync(vm, it); return exc(); }
+fn _wrap_result(vm: *Vm, this: Val, args: []Val) -> Val { return iter_result(vm, arg(args, 0), as_int(func_data(vm.callee).data) != 0); }
+
+// yield*: passes on what came in. State: iterator, its next, mode, value; the result goes to s[4]
+fn _delegate(vm: *Vm, s: *Val, wait: bool, ip: *u32) -> i32 {
+    let mode = as_int(s[2]); let v = s[3]; let it = s[0]; let sync = wait && as_int(s[5]) != 0;
+    var x: [1]Val; x[0] = v;
+    let f = mode == 0 ? s[1] : get_method(vm, it, mode == 1 ? k_throw : k_return);
+    if is_exc(f) && !sync { return 0; }
+    if !is_undef(f) {
+        var r = is_exc(f) ? f : call(vm, f, it, x);
+        if sync { r = _from_sync(vm, r, mode == 2 ? undef() : it); }
+        if is_exc(r) { return 0; }
+        s[4] = r;
+        vm.ip = ip + 2;
+        return 1;
+    }
+    if mode == 2 { s[4] = v; vm.ip = jump_at(ip + 1); return 1; }
+    let g = get_method(vm, it, k_return);        // no `throw` method: close it and complain
+    var r = undef();
+    if !is_exc(g) && !is_undef(g) { r = call(vm, g, it, null); if !is_exc(r) && sync && !is_obj(r) { not_result(vm, r); r = exc(); } }
+    if !is_exc(g) && !is_exc(r) { throw_type(vm, "The iterator does not provide a 'throw' method."); }
+    if sync { let q = _refused(vm); if is_exc(q) { return 0; } s[4] = q; vm.ip = ip + 2; return 1; }
+    if is_exc(r) { return 0; }
+    vm.ip = ip;
+    return 0;
+}
+
+// ---- generators ---------------------------------------------------------------------------------------------------------
+fn gen_resume(vm: *Vm, g: *Obj, mode: i32, v: Val) -> Val {          // mode 0 next, 1 throw, 2 return
+    let k = g.data as *JCo;
+    if k.state == Cs.Running { return throw_type(vm, "Generator is already running"); }
+    if k.state == Cs.Start && mode != 0 { k.state = Cs.Done; k.frame = null; }
+    if k.state == Cs.Done { if mode == 1 { return throw_val(vm, v); } return iter_result(vm, mode == 2 ? v : undef(), true); }
+    let direct = vm.direct; vm.direct = 0;
+    let r = _resume(vm, k, mode, v);
+    if is_exc(r) { return r; }
+    if k.why == Cw.Pass { return r; }
+    vm.direct = direct;
+    return iter_result(vm, r, k.why != Cw.Yield);
+}
+
+// ---- async functions -----------------------------------------------------------------------------------------------------
+fn _async_step(vm: *Vm, k: *JCo, mode: i32, v: Val) {                // runs up to the next await
+    let r = _resume(vm, k, mode, v);
+    if vm.aborted { return; }
+    if is_exc(r) { let e = vm.exc; vm.exc = undef(); promise_reject(vm, k.promise, e); return; }
+    if k.why == Cw.Await { _await(vm, k, r); }
+}
+fn co_start(vm: *Vm, k: *JCo) { _async_step(vm, k, 0, undef()); }              // a module that waits at its ModStart
+fn _await(vm: *Vm, k: *JCo, v: Val) {            // goes on when v is settled
+    let p = promise_of(vm, v);
+    if p == null { let e = vm.exc; vm.exc = undef(); enqueue(vm, _go_on, _co_val(k), js_int(1), e, undef()); return; }
+    let ok = native_new(vm, "", 1, _await_ok); let bad = native_new(vm, "", 1, _await_bad);
+    func_data(ok).data = _co_val(k); func_data(bad).data = _co_val(k);
+    promise_then(vm, p, js_obj(ok), js_obj(bad));
+}
+fn _step(vm: *Vm, k: *JCo, mode: i32, v: Val) { if k.queue != null { _agen_step(vm, k, mode, v); } else { _async_step(vm, k, mode, v); } }
+fn _go_on(vm: *Vm, a: *Val) { _step(vm, a[0].ptr as *JCo, as_int(a[1]), a[2]); }
+fn _await_ok(vm: *Vm, this: Val, args: []Val) -> Val { _step(vm, func_data(vm.callee).data.ptr as *JCo, 0, arg(args, 0)); return vm.aborted ? exc() : undef(); }
+fn _await_bad(vm: *Vm, this: Val, args: []Val) -> Val { _step(vm, func_data(vm.callee).data.ptr as *JCo, 1, arg(args, 0)); return vm.aborted ? exc() : undef(); }
+
+// ---- async generators: requests wait in a queue --------------------------------------------------------------------------
+fn agen_resume(vm: *Vm, g: *Obj, mode: i32, v: Val) -> Val {         // returns a promise of the result
+    let p = promise_new(vm);
+    let k = g.data as *JCo;
+    arr_push(k.queue, js_int(mode)); arr_push(k.queue, v); arr_push(k.queue, js_obj(p));
+    if k.state != Cs.Running && k.state != Cs.Waiting { _agen_next(vm, k); }
+    return vm.aborted ? exc() : js_obj(p);
+}
+fn _answer(vm: *Vm, k: *JCo, v: Val, done: bool, bad: bool) {        // settles the oldest request
+    let q = k.queue;
+    let p = as_obj(q.elems[2]);
+    memcopy(q.elems, q.elems + 3, (q.elen - 3) * 8);
+    q.elen -= 3; q.len = q.elen as u32;
+    if bad { promise_reject(vm, p, v); } else { promise_resolve(vm, p, iter_result(vm, v, done)); }
+}
+fn _agen_next(vm: *Vm, k: *JCo) {                // starts on the oldest request, if there is one
+    while k.queue.elen > 0 {
+        let mode = as_int(k.queue.elems[0]); let v = k.queue.elems[1];
+        if k.state == Cs.Start && mode != 0 { k.state = Cs.Done; k.frame = null; }
+        if k.state != Cs.Done { _agen_step(vm, k, mode, v); return; }
+        if mode == 0 { _answer(vm, k, undef(), true, false); }
+        else if mode == 1 { _answer(vm, k, v, true, true); }
+        else {                                   // return(value) after the end still awaits the value
+            k.state = Cs.Waiting;
+            let p = promise_of(vm, v);
+            if p == null { let e = vm.exc; vm.exc = undef(); k.state = Cs.Done; _answer(vm, k, e, true, true); continue; }
+            let ok = native_new(vm, "", 1, _late_ok); let bad = native_new(vm, "", 1, _late_bad);
+            func_data(ok).data = _co_val(k); func_data(bad).data = _co_val(k);
+            promise_then(vm, p, js_obj(ok), js_obj(bad));
+            return;
+        }
+    }
+}
+fn _late(vm: *Vm, args: []Val, bad: bool) -> Val { let k = func_data(vm.callee).data.ptr as *JCo; k.state = Cs.Done; _answer(vm, k, arg(args, 0), true, bad); _agen_next(vm, k); return undef(); }
+fn _late_ok(vm: *Vm, this: Val, args: []Val) -> Val { return _late(vm, args, false); }
+fn _late_bad(vm: *Vm, this: Val, args: []Val) -> Val { return _late(vm, args, true); }
+fn _agen_step(vm: *Vm, k: *JCo, mode: i32, v: Val) {
+    let r = _resume(vm, k, mode, v);
+    if vm.aborted { return; }
+    if is_exc(r) { let e = vm.exc; vm.exc = undef(); _answer(vm, k, e, true, true); }
+    else if k.why == Cw.Await { _await(vm, k, r); return; }
+    else { _answer(vm, k, r, k.why != Cw.Yield, false); }
+    _agen_next(vm, k);
+}

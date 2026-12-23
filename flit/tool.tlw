@@ -1,0 +1,263 @@
+// What scripts find in bin/flit.tlw besides the language: a console, files, timers, modules.
+//   print(a, …)  console.log(a, …)…        text; the console shows objects, too
+//   read(path)  bytes(path)                a file as a text or a Uint8Array
+//   write(path, data)  append(path, data)  a text, a Uint8Array or an ArrayBuffer
+//   files(folder)                          [{ name, folder, size, changed }]
+//   makeFolder(path)  remove(path)
+//   ask(question)                          a line from the keyboard, null at the end of the input
+//   wait(ms)                               a promise; also setTimeout, setInterval and their clear…
+//   leave(code)  scriptArgs  performance.now()
+//   gc()  parse(text)                      for testing the engine: collects garbage; looks for syntax errors only
+import "lib/std.tlw";
+import "lib/cli.tlw";
+import "flit/engine.tlw";
+import "flit/show.tlw";
+
+struct _Timer { id: i32, at: i32, every: i32, f: Val, args: *Vals, order: i32 }        // every: -1 once, -2 wait()
+var _timers: Vec<_Timer>; var _ids: i32;
+var _began: i32; var _input: Lines; var _reading: bool;
+var _asked: Vec<str>;                            // modules to be loaded: "kind" digit and address
+var tool_out: fn(str);                           // where print and the console write; null: standard output
+var tool_colour: bool; var tool_width: i32;
+var tool_code: i32; var tool_left: bool;         // leave(code) was called
+
+fn tool_say(s: str) { if tool_out != null { tool_out(s); } else { write_all(1, s); } }
+fn _print(vm: *Vm, this: Val, args: []Val) -> Val {                  // texts as String() makes them
+    var sb: StrBuf; var ok = true;
+    for i, a in args {
+        if i > 0 { sb.add(" "); }
+        if a.len == Vt.Sym { key_text(a.ptr, 0, &sb); } else if !to_utf8(vm, a, &sb) { ok = false; break; }
+    }
+    sb.add("\n");
+    if ok { tool_say(sb.str()); }
+    sb.free();
+    return ok ? undef() : exc();
+}
+var _inset: i32;                                 // console.group
+fn _write_line(vm: *Vm, args: []Val, ink: str) {
+    var t: StrBuf; show_line(vm, args, &t, tool_colour, max(tool_width - _inset, 20));
+    var sb: StrBuf; let s = t.str(); var at = 0;
+    while at <= s.len {                          // every line starts at the group's place
+        var n = str_find_char(s, '\n', at); if n < 0 { n = s.len; }
+        for i in 0.._inset { sb.add_byte(' '); }
+        if tool_colour && ink.len > 0 { sb.add(ink); }
+        sb.add(s[at..n]);
+        if tool_colour && ink.len > 0 { sb.add("\x1b[0m"); }
+        sb.add("\n");
+        at = n + 1;
+    }
+    tool_say(sb.str());
+    sb.free(); t.free();
+}
+fn _log(vm: *Vm, this: Val, args: []Val) -> Val { _write_line(vm, args, ""); return undef(); }
+fn _warn(vm: *Vm, this: Val, args: []Val) -> Val { _write_line(vm, args, "\x1b[93m"); return undef(); }
+fn _error(vm: *Vm, this: Val, args: []Val) -> Val { _write_line(vm, args, "\x1b[91m"); return undef(); }
+fn _group(vm: *Vm, this: Val, args: []Val) -> Val { if args.len > 0 { _write_line(vm, args, "\x1b[1m"); } _inset = min(_inset + 2, 40); return undef(); }
+fn _group_end(vm: *Vm, this: Val, args: []Val) -> Val { _inset = max(_inset - 2, 0); return undef(); }
+fn _assert(vm: *Vm, this: Val, args: []Val) -> Val {
+    if to_bool(arg(args, 0)) { return undef(); }
+    var a: [9]Val; a[0] = js_str(str_utf8("Assertion failed:"));
+    let n = min(max(args.len - 1, 0), 8);
+    for i in 0..n { a[i + 1] = args[i + 1]; }
+    _write_line(vm, a[..n + 1], "\x1b[91m");
+    return undef();
+}
+struct _Watch { name: str, at: i32, n: i32 }
+var _watches: Vec<_Watch>;                       // console.time and console.count
+fn _watch(vm: *Vm, args: []Val, k: i32) -> *_Watch {
+    var sb: StrBuf;
+    if args.len == 0 || is_undef(args[0]) { sb.add("default"); } else if !to_utf8(vm, args[0], &sb) { vm.exc = undef(); }
+    sb.add_byte('0' + k);
+    for &w in _watches.items() { if w.name == sb.str() { sb.free(); return w; } }
+    _watches.push(_Watch { name: sb.str(), at: time_us() });
+    return _watches.last();
+}
+fn _time(vm: *Vm, this: Val, args: []Val) -> Val { _watch(vm, args, 0).at = time_us(); return undef(); }
+fn _time_end(vm: *Vm, this: Val, args: []Val) -> Val {
+    let w = _watch(vm, args, 0); var sb: StrBuf;
+    let us = time_us() - w.at;
+    format(&sb, w.name[..w.name.len - 1], ": ", us / 1000, "."); let r = us % 1000; if r < 100 { sb.add("0"); } if r < 10 { sb.add("0"); } format(&sb, r, " ms\n");
+    tool_say(sb.str()); sb.free();
+    return undef();
+}
+fn _count(vm: *Vm, this: Val, args: []Val) -> Val { let w = _watch(vm, args, 1); w.n++; var sb: StrBuf; format(&sb, w.name[..w.name.len - 1], ": ", w.n, "\n"); tool_say(sb.str()); sb.free(); return undef(); }
+
+// ---- files ----------------------------------------------------------------------------------------------------
+fn _bad_file(vm: *Vm, path: *StrBuf, err: i32) -> Val { path.add(": "); path.add(err_text(err)); let r = throw_error(vm, vm.error_proto, path.str()); path.free(); return r; }
+fn _load(vm: *Vm, args: []Val, out: *[]u8) -> bool {
+    var sb: StrBuf;
+    if !to_utf8(vm, arg(args, 0), &sb) { return false; }
+    var err = 0;
+    *out = file_read(sb.str(), &err);
+    if err < 0 { _bad_file(vm, &sb, err); return false; }
+    sb.free();
+    return true;
+}
+fn _read(vm: *Vm, this: Val, args: []Val) -> Val { var t: []u8; if !_load(vm, args, &t) { return exc(); } let s = str_utf8(t); free(t); return js_str(s); }
+fn _bytes(vm: *Vm, this: Val, args: []Val) -> Val {
+    var t: []u8; if !_load(vm, args, &t) { return exc(); }
+    let o = typed_new(vm, 1, t.len);
+    if o != null { memcopy(o.raw, t.ptr, t.len); }
+    free(t);
+    return o == null ? exc() : js_obj(o);
+}
+fn _store(vm: *Vm, args: []Val, more: bool) -> Val {
+    var sb: StrBuf; var d: StrBuf; var data: []u8;
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    var x: TypedInfo;
+    if typed_info(arg(args, 1), &x) { data = slice_of(x.p, x.bytes); } else { if !to_utf8(vm, arg(args, 1), &d) { sb.free(); return exc(); } data = d.str() as []u8; }
+    var err = 0;
+    if !more { err = file_write(sb.str(), data); }
+    else { let h = file_open(sb.str(), 4); if h < 0 { err = h; } else { err = min(write_all(h, data as str), 0); file_close(h); } }
+    d.free();
+    if err < 0 { return _bad_file(vm, &sb, err); }
+    sb.free();
+    return undef();
+}
+fn _write(vm: *Vm, this: Val, args: []Val) -> Val { return _store(vm, args, false); }
+fn _append(vm: *Vm, this: Val, args: []Val) -> Val { return _store(vm, args, true); }
+fn _files(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf;
+    if args.len == 0 || is_undef(args[0]) { sb.add("."); } else if !to_utf8(vm, args[0], &sb) { return exc(); }
+    var v: Vec<DirEntry>;
+    let err = dir_list(sb.str(), &v);
+    if err < 0 { return _bad_file(vm, &sb, err); }
+    let list = arr_new(vm, 0);
+    if sb.data[sb.len - 1] != '/' { sb.add("/"); }
+    let stem = sb.len;
+    for &e in v.items() {
+        sb.len = stem; sb.add(e.name);
+        var st: Stat; file_stat(sb.str(), &st);
+        let o = obj_new(vm);
+        arr_push(list, js_obj(o));
+        def(o, atom("name"), js_str(str_utf8(e.name)), Pa.All); def(o, atom("folder"), js_bool(e.dir), Pa.All); def(o, atom("size"), js_int(st.size), Pa.All);
+        def(o, atom("changed"), js_obj(date_new(vm, st.mtime as f64 * 1000.0)), Pa.All);
+    }
+    dir_free(&v); sb.free();
+    return js_obj(list);
+}
+fn _on_path(vm: *Vm, args: []Val, f: fn(str) -> i32) -> Val {
+    var sb: StrBuf; if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let err = f(sb.str());
+    if err < 0 { return _bad_file(vm, &sb, err); }
+    sb.free();
+    return undef();
+}
+fn _remove(vm: *Vm, this: Val, args: []Val) -> Val { return _on_path(vm, args, file_remove); }
+fn _folder(vm: *Vm, this: Val, args: []Val) -> Val { return _on_path(vm, args, file_mkdir); }
+fn _ask(vm: *Vm, this: Val, args: []Val) -> Val {
+    if args.len > 0 { var sb: StrBuf; if !to_utf8(vm, args[0], &sb) { return exc(); } tool_say(sb.str()); sb.free(); }
+    var s: str;
+    if tool_ask != null { if !tool_ask(&s) { return js_null(); } }
+    else { if !_reading { _reading = true; _input.open(""); } if !_input.next(&s) { return js_null(); } }
+    return js_str(str_utf8(s));
+}
+var tool_ask: fn(*str) -> bool;                  // reads a line; null: from standard input
+
+// ---- time -----------------------------------------------------------------------------------------------------
+fn _now(vm: *Vm, this: Val, args: []Val) -> Val { return js_num((time_us() - _began) as f64 / 1000.0); }
+fn _trace_timers() { for &t in _timers.items() { gc_mark_val(t.f); gc_mark(t.args as *Cell); } }
+fn _timer(vm: *Vm, f: Val, ms: Val, every: bool, rest: []Val) -> i32 {
+    var d = 0.0; if !to_num(vm, ms, &d) { return 0; }
+    let n = d >= 1.0 ? min(d, 2000000000.0) as i32 : 0;
+    _ids++;
+    let v = gc_vals(rest.len); for i, a in rest { vals(v)[i] = a; }
+    _timers.push(_Timer { id: _ids, at: time_ms() + n, every: every ? max(n, 1) : -1, f: f, args: v, order: _ids });
+    return _ids;
+}
+fn _set_timer(vm: *Vm, args: []Val, every: bool) -> Val {
+    let f = arg(args, 0);
+    if !callable(f) { return throw_type(vm, "The first argument must be a function"); }
+    let id = _timer(vm, f, args.len > 1 ? args[1] : js_int(0), every, args.len > 2 ? args[2..] : null);
+    return id == 0 ? exc() : js_int(id);
+}
+fn _timeout(vm: *Vm, this: Val, args: []Val) -> Val { return _set_timer(vm, args, false); }
+fn _interval(vm: *Vm, this: Val, args: []Val) -> Val { return _set_timer(vm, args, true); }
+fn _clear(vm: *Vm, this: Val, args: []Val) -> Val { let v = arg(args, 0); if is_int(v) { for i in 0.._timers.len { if _timers.at(i).id == as_int(v) { _timers.remove(i); break; } } } return undef(); }
+fn _wait(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = js_obj(promise_new(vm));
+    let id = _timer(vm, p, args.len > 0 ? args[0] : js_int(0), false, null);
+    if id == 0 { return exc(); }
+    _timers.last().every = -2;
+    return p;
+}
+// Does what is due: microtasks, modules that are to be loaded, timers. Returns the milliseconds until the next timer, -1 without any.
+// failed(vm) is called with the exception in vm.exc
+fn tool_turn(vm: *Vm, failed: fn(*Vm)) -> i32 {
+    loop {
+        run_jobs(vm);
+        if _asked.len > 0 { let a = _asked.pop(); _bring(vm, a); free(a); continue; }
+        loop { let o = promise_unhandled(vm); if o == null { break; } vm.exc = promise_result(o); failed(vm); }
+        if tool_left { return -1; }
+        var best = -1; let now = time_ms();
+        for i, &t in _timers.items() { if t.at <= now && (best < 0 || t.at < _timers.at(best).at || t.at == _timers.at(best).at && t.order < _timers.at(best).order) { best = i; } }
+        if best < 0 { break; }
+        let t = _timers.get(best);
+        if t.every > 0 { _ids++; let u = _timers.at(best); u.at = max(t.at + t.every, now + 1); u.order = _ids; } else { _timers.remove(best); }
+        if t.every == -2 { promise_resolve(vm, as_obj(t.f), undef()); }
+        else if is_exc(call(vm, t.f, undef(), slice_of(vals(t.args), t.args.n))) { failed(vm); }
+    }
+    var next = -1; let now = time_ms();
+    for &t in _timers.items() { let d = max(t.at - now, 0); if next < 0 || d < next { next = d; } }
+    return next;
+}
+fn tool_finish(vm: *Vm, failed: fn(*Vm)) { loop { let ms = tool_turn(vm, failed); if ms < 0 { return; } sleep(max(ms, 1)); } }
+
+// ---- modules --------------------------------------------------------------------------------------------------
+fn _fetch(vm: *Vm, url: str, kind: i32) { var sb: StrBuf; format(&sb, kind, url); _asked.push(sb.str()); }
+fn _bring(vm: *Vm, a: str) {
+    var err = 0; let url = a[1..]; let kind = (a[0] - '0') as i32;
+    let s = file_read(url, &err);
+    if err < 0 { var sb: StrBuf; format(&sb, "Cannot read ", url, ": ", err_text(err)); module_failed(vm, url, kind, sb.str()); sb.free(); return; }
+    module_arrived(vm, url, kind, s);
+    free(s);
+}
+fn tool_module(vm: *Vm, path: str, failed: fn(*Vm)) -> bool {        // runs a file as a module, to its end
+    let id = module_open(vm, path);
+    loop { run_jobs(vm); if _asked.len == 0 { break; } let a = _asked.pop(); _bring(vm, a); free(a); }
+    if module_state(vm, id) != 1 { vm.exc = module_error(vm, id); failed(vm); return false; }
+    let p = module_run(vm, id);
+    if is_exc(p) { failed(vm); return false; }
+    tool_finish(vm, failed);
+    if !is_obj(p) { return true; }
+    let k = promise_state(as_obj(p));
+    if k == 2 { vm.exc = promise_result(as_obj(p)); failed(vm); }
+    if k == 0 && !tool_left { tool_say("flit: the script waits for something that never comes\n"); }
+    return k == 1 || tool_left;
+}
+
+// ---- all together ---------------------------------------------------------------------------------------------
+fn _gc(vm: *Vm, this: Val, args: []Val) -> Val { gc_run(); return js_int(gc_count); }                        // how many there have been
+fn _parse(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf;
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let c = compile_script(vm, source_new(sb.str(), "parse", 1), Jf.Program, null);
+    sb.free();
+    return c == null ? exc() : undef();
+}
+fn _leave(vm: *Vm, this: Val, args: []Val) -> Val {
+    var d = 0.0; if args.len > 0 && !to_int(vm, args[0], &d) { return exc(); }
+    tool_code = max(0.0, min(d, 255.0)) as i32; tool_left = true;
+    vm.stop = true; vm.fuel = -1;                // the script ends at the next opportunity
+    return undef();
+}
+fn tool_new(args: []str) -> *Vm {
+    let vm = vm_new();
+    if tool_width == 0 { tool_width = 80; }
+    if _began == 0 { _began = time_us(); }
+    _timers.clear(); _asked.clear(); _inset = 0; tool_left = false; tool_code = 0;
+    gc_tracer(_trace_timers);
+    vm.on_resolve = module_file; vm.on_fetch = _fetch;
+    let g = vm.global;
+    method(vm, g, "print", 1, _print); method(vm, g, "read", 1, _read); method(vm, g, "bytes", 1, _bytes); method(vm, g, "write", 2, _write); method(vm, g, "append", 2, _append);
+    method(vm, g, "files", 0, _files); method(vm, g, "makeFolder", 1, _folder); method(vm, g, "remove", 1, _remove); method(vm, g, "ask", 0, _ask);
+    method(vm, g, "wait", 1, _wait); method(vm, g, "setTimeout", 1, _timeout); method(vm, g, "setInterval", 1, _interval); method(vm, g, "clearTimeout", 0, _clear); method(vm, g, "clearInterval", 0, _clear);
+    method(vm, g, "leave", 0, _leave); method(vm, g, "gc", 0, _gc); method(vm, g, "parse", 1, _parse);
+    let c = obj_new(vm); def(g, atom("console"), js_obj(c), Pa.Hidden);
+    method(vm, c, "log", 0, _log); method(vm, c, "info", 0, _log); method(vm, c, "debug", 0, _log); method(vm, c, "dir", 0, _log); method(vm, c, "warn", 0, _warn); method(vm, c, "error", 0, _error);
+    method(vm, c, "group", 0, _group); method(vm, c, "groupEnd", 0, _group_end); method(vm, c, "assert", 0, _assert); method(vm, c, "time", 0, _time); method(vm, c, "timeEnd", 0, _time_end); method(vm, c, "count", 0, _count);
+    let p = obj_new(vm); def(g, atom("performance"), js_obj(p), Pa.Hidden); method(vm, p, "now", 0, _now);
+    let list = arr_new(vm, 0); def(g, atom("scriptArgs"), js_obj(list), Pa.Hidden);
+    for a in args { arr_push(list, js_str(str_utf8(a))); }
+    return vm;
+}

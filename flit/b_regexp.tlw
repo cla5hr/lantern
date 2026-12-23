@@ -1,0 +1,624 @@
+// RegExp objects on top of the engine in b_rx.tlw. lastIndex is always the first own property
+// (slot 0). While nobody has tampered with RegExp.prototype, the string methods run the engine directly
+// instead of going through exec and its result arrays.
+import "flit/b_help.tlw";
+import "flit/b_array.tlw";
+import "flit/b_string.tlw";
+import "flit/b_rx.tlw";
+
+struct RxCell { c: Cell, ct: *CellType, rx: *Rx, source: *Str, flags: i32, names: *Vals }     // names: name strings, in order of rx.names
+var _type: CellType;
+fn _trace(c: *Cell) { let r = c as *RxCell; gc_mark(r.source as *Cell); gc_mark(r.names as *Cell); }
+fn _finish(c: *Cell) { let r = c as *RxCell; if r.rx != null { rx_free(r.rx); r.rx = null; } }
+struct _Known { src: *Str, flags: i32, cell: *RxCell }
+var _known: [64]_Known;                          // recently compiled patterns
+var _exec_fn: *Obj;
+var _proto_was: *Vals; var _proto_shape: *Shape; // RegExp.prototype as built, to notice changes
+var _last: [20]i32; var _last_groups: i32; var _last_str: *Str;  // for RegExp.$1 and friends
+fn _mark() {
+    for &k in _known { gc_mark(k.src as *Cell); gc_mark(k.cell as *Cell); }
+    gc_mark(_exec_fn as *Cell); gc_mark(_proto_was as *Cell); gc_mark(_proto_shape as *Cell); gc_mark(_last_str as *Cell);
+}
+const _LETTERS = "dgimsuvy";
+fn _flag_of(c: i32) -> i32 { match c { 'd' => return Rf.D, 'g' => return Rf.G, 'i' => return Rf.I, 'm' => return Rf.M, 's' => return Rf.S, 'u' => return Rf.U, 'v' => return Rf.V, 'y' => return Rf.Y, else => return 0 } }
+fn _flag_text(fl: i32) -> *Str {
+    var t: [8]u8; var n = 0;
+    for c in _LETTERS { if (fl & _flag_of(c)) != 0 && !(c == 'u' && (fl & Rf.V) != 0) { t[n] = c; n++; } }
+    return str_ascii(t[..n]);
+}
+fn _error(vm: *Vm, src: *Str, flags: *Str, why: str) {
+    var sb: StrBuf;
+    sb.add("Invalid regular expression: /"); str_out(src, &sb); sb.add("/");
+    for c in _LETTERS { for i in 0..flags.len { if str_at(flags, i) == c as i32 { sb.add_byte(c); } } }
+    format(&sb, ": ", why);
+    throw_syntax(vm, sb.str());
+    sb.free();
+}
+fn _compile(vm: *Vm, src: *Str, flags: *Str) -> *RxCell {        // null = exception
+    var fl = 0;
+    str_flat(src); str_flat(flags);
+    for i in 0..flags.len {
+        let f = _flag_of(str_at(flags, i));
+        if f == 0 || (fl & f) != 0 { fail(vm, vm.syntax_error, "Invalid flags supplied to RegExp constructor '", js_str(flags), "'"); return null; }
+        fl |= f;
+    }
+    if (fl & (Rf.U | Rf.V)) == (Rf.U | Rf.V) { fail(vm, vm.syntax_error, "Invalid flags supplied to RegExp constructor '", js_str(flags), "'"); return null; }
+    if (fl & Rf.V) != 0 { fl |= Rf.U; }
+    let k = &_known[(str_hash_of(src) ^ fl as u32 * 7) & 63];
+    if k.cell != null && k.flags == fl && str_same(k.src, src) { return k.cell; }
+    var why = "";
+    let c = gc_alloc(Ck.Custom, sizeof(RxCell)) as *RxCell;
+    c.ct = &_type;
+    gc_off++;                                    // the names of groups are only in rx, where the collector doesn't see them, until c.names has them
+    let rx = rx_compile(src, fl, &why);
+    if rx == null { gc_off--; _error(vm, src, flags, why); return null; }
+    c.source = src; c.flags = fl; c.rx = rx;
+    if rx.names.len > 0 { let v = gc_vals(rx.names.len); for i, &n in rx.names.items() { vals(v)[i] = js_str(str_atom(n.name)); } c.names = v; }
+    gc_off--;
+    k.src = src; k.flags = fl; k.cell = c;
+    return c;
+}
+fn _object(vm: *Vm, c: *RxCell, proto: *Obj) -> *Obj {
+    let o = obj_with(vm, Cls.RegExp, proto);
+    o.data = c;
+    own_add(o, k_last_index, js_int(0), Pa.Write);
+    return o;
+}
+fn regexp_new(vm: *Vm, source: *Str, flags: *Str) -> Val {
+    let c = _compile(vm, source, flags);
+    return c == null ? exc() : js_obj(_object(vm, c, vm.regexp_proto));
+}
+fn regexp_copy(vm: *Vm, o: *Obj) -> Val { return js_obj(_object(vm, _rx(o), vm.regexp_proto)); }       // lastIndex 0
+fn _rx(o: *Obj) -> *RxCell { return o.data as *RxCell; }
+fn _is_rx(v: Val) -> bool { return is_obj(v) && as_obj(v).c.cls == Cls.RegExp && as_obj(v).data != null; }
+
+fn _regexp(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = arg(args, 0); let f = arg(args, 1);
+    let nt = vm.new_target; let self = vm.callee;
+    let like = is_regexp(vm, p);
+    if like < 0 { return exc(); }
+    if !is_obj(nt) && like > 0 && is_undef(f) {
+        let c = get(vm, p, k_constructor);
+        if is_exc(c) { return c; }
+        if is_obj(c) && as_obj(c) == self { return p; }
+    }
+    var src = undef(); var flags = f;
+    if _is_rx(p) { src = js_str(_rx(as_obj(p)).source); if is_undef(f) { flags = js_str(_flag_text(_rx(as_obj(p)).flags)); } }
+    else if like > 0 {
+        src = get(vm, p, atom("source"));
+        if is_exc(src) { return src; }
+        if is_undef(f) { flags = get(vm, p, k_flags); if is_exc(flags) { return flags; } }
+    } else { src = p; }
+    vm.new_target = is_obj(nt) ? nt : js_obj(self);
+    let proto = is_obj(nt) && as_obj(nt) != self ? proto_from_ctor(vm, vm.regexp_proto) : vm.regexp_proto;
+    if proto == null { return exc(); }
+    let s = is_undef(src) ? str_empty : to_str(vm, src);
+    let fs = s == null ? null : is_undef(flags) ? str_empty : to_str(vm, flags);
+    let c = fs == null ? null : _compile(vm, s, fs);
+    return c == null ? exc() : js_obj(_object(vm, c, proto));
+}
+fn _compile_method(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_is_rx(this) { return wrong_this(vm, "RegExp.prototype.compile", this); }
+    let p = arg(args, 0);
+    var c: *RxCell = null;
+    if _is_rx(p) { if !is_undef(arg(args, 1)) { return throw_type(vm, "Invalid regular expression flags"); } c = _rx(as_obj(p)); }
+    else {
+        let s = is_undef(p) ? str_empty : to_str(vm, p);
+        let f = s == null ? null : is_undef(arg(args, 1)) ? str_empty : to_str(vm, args[1]);
+        c = f == null ? null : _compile(vm, s, f);
+    }
+    if c == null { return exc(); }
+    as_obj(this).data = c;
+    return _put_last(vm, as_obj(this), 0) ? this : exc();
+}
+
+// ---- exec ----
+fn _get_last(vm: *Vm, o: *Obj, out: *f64) -> bool {
+    let v = o.slots[0];
+    if is_int(v) { *out = max(as_int(v), 0); return true; }
+    return to_len(vm, v, out);
+}
+fn _put_last(vm: *Vm, o: *Obj, i: i32) -> bool {
+    if (own_attr(o, 0) & Pa.Write) == 0 { throw_type(vm, "Cannot assign to read only property 'lastIndex' of object"); return false; }
+    o.slots[0] = js_int(i);
+    return true;
+}
+fn _remember(s: *Str, groups: i32) { _last_str = s; _last_groups = min(groups, 10); for i in 0.._last_groups * 2 { _last[i] = rx_cap(i); } }
+// 1 found (see rx_cap), 0 not, -1 exception. Handles lastIndex as exec does.
+fn _step(vm: *Vm, o: *Obj, s: *Str) -> i32 {
+    let c = _rx(o);
+    let moving = (c.flags & (Rf.G | Rf.Y)) != 0;
+    var from = 0.0;
+    if !_get_last(vm, o, &from) { return -1; }
+    if !moving { from = 0.0; }
+    if from > s.len { return !_put_last(vm, o, 0) ? -1 : 0; }
+    let r = rx_exec(c.rx, s, from as i32, (c.flags & Rf.Y) != 0);
+    if r < 0 { throw_range(vm, "Regular expression too complex"); return -1; }
+    if r == 0 { if moving && !_put_last(vm, o, 0) { return -1; } return 0; }
+    _remember(s, c.rx.groups);
+    if moving && !_put_last(vm, o, rx_cap(1)) { return -1; }
+    return 1;
+}
+fn _cap(s: *Str, g: i32) -> Val { let a = rx_cap(g * 2); let b = rx_cap(g * 2 + 1); return a < 0 || b < 0 ? undef() : js_str(str_sub(s, a, b)); }
+fn _named(vm: *Vm, c: *RxCell, list: *Obj) -> Val {              // the groups object; list[g] = value of group g
+    if c.names == null { return undef(); }
+    let o = obj_with(vm, Cls.Object, null);
+    for i, &n in c.rx.names.items() {
+        let k = vals(c.names)[i].ptr as PKey;
+        let v = list.elems[n.group];
+        if own_find(o, k) >= 0 && is_undef(v) { continue; }      // the same name twice: the one that took part
+        def(o, k, v, Pa.All);
+    }
+    return js_obj(o);
+}
+fn _result(vm: *Vm, c: *RxCell, s: *Str) -> Val {
+    let n = c.rx.groups;
+    let a = arr_new(vm, n);
+    for g in 0..n { a.elems[g] = _cap(s, g); }
+    var pos: *Obj = null;
+    if (c.flags & Rf.D) != 0 {
+        pos = arr_new(vm, n);
+        for g in 0..n { pos.elems[g] = rx_cap(g * 2) < 0 || rx_cap(g * 2 + 1) < 0 ? undef() : pair(vm, js_int(rx_cap(g * 2)), js_int(rx_cap(g * 2 + 1))); }
+    }
+    own_add(a, k_index, js_int(rx_cap(0)), Pa.All);
+    own_add(a, k_input, js_str(s), Pa.All);
+    own_add(a, k_groups, _named(vm, c, a), Pa.All);
+    if pos != null { own_add(pos, k_groups, _named(vm, c, pos), Pa.All); own_add(a, k_indices, js_obj(pos), Pa.All); }
+    return js_obj(a);
+}
+fn _exec(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_is_rx(this) { return wrong_this(vm, "RegExp.prototype.exec", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    let r = _step(vm, as_obj(this), str_flat(s));
+    return r < 0 ? exc() : r == 0 ? js_null() : _result(vm, _rx(as_obj(this)), s);
+}
+fn _native_exec(f: Val) -> bool { return is_obj(f) && as_obj(f) == _exec_fn; }
+fn _call_exec(vm: *Vm, r: Val, s: *Str) -> Val {                 // RegExpExec
+    if !go_on(vm) { return exc(); }
+    let f = get(vm, r, k_exec);
+    if is_exc(f) { return f; }
+    if callable(f) && !(_native_exec(f) && _is_rx(r)) {
+        var a: [1]Val; a[0] = js_str(s);
+        let v = call(vm, f, r, a);
+        if is_exc(v) || is_obj(v) || v.len == Vt.Null { return v; }
+        return throw_type(vm, "RegExp exec method returned something other than an Object or null");
+    }
+    if !_is_rx(r) { return wrong_this(vm, "RegExp.prototype.exec", r); }
+    let k = _step(vm, as_obj(r), str_flat(s));
+    return k < 0 ? exc() : k == 0 ? js_null() : _result(vm, _rx(as_obj(r)), s);
+}
+fn _pristine(vm: *Vm, v: Val) -> bool {          // behaves exactly as built in?
+    if !_is_rx(v) { return false; }
+    let o = as_obj(v); let p = vm.regexp_proto;
+    if o.shape.proto != p || o.shape.n != 1 || p.shape != _proto_shape || !is_int(o.slots[0]) { return false; }
+    let was = vals(_proto_was);
+    for i in 0.._proto_was.n { if p.slots[i].ptr != was[i].ptr { return false; } }
+    return true;
+}
+fn _test(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype.test", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    if _pristine(vm, this) { let r = _step(vm, as_obj(this), str_flat(s)); return r < 0 ? exc() : js_bool(r > 0); }
+    let r = _call_exec(vm, this, s);
+    return is_exc(r) ? r : js_bool(is_obj(r));
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype.toString", this); }
+    let a = get(vm, this, atom("source"));
+    let s = is_exc(a) ? null : to_str(vm, a);
+    if s == null { return exc(); }
+    let b = get(vm, this, k_flags);
+    let f = is_exc(b) ? null : to_str(vm, b);
+    return f == null ? exc() : js_str(str_concat(str_concat(str_char('/'), s), str_concat(str_char('/'), f)));
+}
+fn _source(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_is_rx(this) { if is_obj(this) && as_obj(this) == vm.regexp_proto { return text_val("(?:)"); } return throw_type(vm, "RegExp.prototype.source getter called on non-RegExp object"); }
+    let s = str_flat(_rx(as_obj(this)).source);
+    if s.len == 0 { return text_val("(?:)"); }
+    var plain = true;
+    for i in 0..s.len { let c = str_at(s, i); if c == '/' || c == 10 || c == 13 || (c & ~1) == 0x2028 { plain = false; break; } }
+    if plain { return js_str(s); }
+    var u: Units;
+    var in_class = false; var i = 0;
+    while i < s.len {
+        let c = str_at(s, i);
+        i++;
+        if c == '\\' && i < s.len {              // an escaped line end becomes its short name; anything else stays
+            let d = str_at(s, i);
+            if d != 10 && d != 13 && (d & ~1) != 0x2028 { u.put(c); u.put(d); i++; continue; }
+            continue;
+        }
+        if c == '[' { in_class = true; } else if c == ']' { in_class = false; }
+        if c == '/' && !in_class { u.put('\\'); u.put('/'); }
+        else if c == 10 { u.put('\\'); u.put('n'); } else if c == 13 { u.put('\\'); u.put('r'); }
+        else if (c & ~1) == 0x2028 { for d in c == 0x2028 ? "\\u2028" : "\\u2029" { u.put(d); } }
+        else { u.put(c); }
+    }
+    return js_str(u.str());
+}
+fn _flag(vm: *Vm, this: Val, args: []Val) -> Val {               // one getter for all; data = the flag's letter
+    let c = as_int(fn_data(vm));
+    if !_is_rx(this) {
+        if is_obj(this) && as_obj(this) == vm.regexp_proto { return undef(); }
+        var sb: StrBuf;
+        for i in 0..8 { if _flag_of(c) == _flag_of("dgimsuvy"[i]) { sb.add("RegExp.prototype."); sb.add(_FLAG_NAMES[i]); } }
+        sb.add(" getter called on non-RegExp object");
+        let e = throw_type(vm, sb.str());
+        sb.free();
+        return e;
+    }
+    let fl = _rx(as_obj(this)).flags;
+    return js_bool((fl & _flag_of(c)) != 0 && !(c == 'u' && (fl & Rf.V) != 0));
+}
+const _FLAG_NAMES: []str = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"];
+fn _flags(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype.flags getter", this); }
+    if _pristine(vm, this) { return js_str(_flag_text(_rx(as_obj(this)).flags)); }
+    var t: [8]u8; var n = 0;
+    for i, k in _FLAG_NAMES { let v = get(vm, this, atom(k)); if is_exc(v) { return v; } if to_bool(v) { t[n] = _LETTERS[i]; n++; } }
+    return js_str(str_ascii(t[..n]));
+}
+
+// ---- Symbol.match, matchAll, replace, search, split ----
+fn _advance(s: *Str, i: i32, uni: bool) -> i32 { return i + (uni && i < s.len && str_cp(s, i) > 0xFFFF ? 2 : 1); }
+fn _bump(vm: *Vm, r: Val, s: *Str, uni: bool) -> bool {          // after an empty match
+    let v = get(vm, r, k_last_index);
+    var d = 0.0;
+    if is_exc(v) || !to_len(vm, v, &d) { return false; }
+    return set(vm, r, k_last_index, js_num(d < s.len ? _advance(s, d as i32, uni) : d + 1.0));
+}
+fn _flag_text_of(vm: *Vm, r: Val) -> *Str {      // ToString(Get(r, "flags")), flat; null = exception
+    let f = get(vm, r, k_flags);
+    let s = is_exc(f) ? null : to_str(vm, f);
+    return s == null ? null : str_flat(s);
+}
+fn _has(f: *Str, c: i32) -> bool { for i in 0..f.len { if str_at(f, i) == c { return true; } } return false; }
+fn _match_sym(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype[Symbol.match]", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    if _pristine(vm, this) {
+        let o = as_obj(this); let c = _rx(o);
+        if (c.flags & Rf.G) == 0 { let r = _step(vm, o, s); return r < 0 ? exc() : r == 0 ? js_null() : _result(vm, c, s); }
+        let out = arr_new(vm, 0);
+        if !_put_last(vm, o, 0) { return exc(); }
+        loop {
+            let r = _step(vm, o, s);
+            if r < 0 { return exc(); }
+            if r == 0 { return out.elen == 0 ? js_null() : js_obj(out); }
+            arr_push(out, js_str(str_sub(s, rx_cap(0), rx_cap(1))));
+            if rx_cap(0) == rx_cap(1) { o.slots[0] = js_int(_advance(s, rx_cap(1), (c.flags & Rf.U) != 0)); }
+        }
+    }
+    let f = _flag_text_of(vm, this);
+    if f == null { return exc(); }
+    if !_has(f, 'g') { return _call_exec(vm, this, s); }
+    let uni = _has(f, 'u') || _has(f, 'v');
+    if !set(vm, this, k_last_index, js_int(0)) { return exc(); }
+    let out = arr_new(vm, 0);
+    loop {
+        let r = _call_exec(vm, this, s);
+        if is_exc(r) { return r; }
+        if !is_obj(r) { return out.elen == 0 ? js_null() : js_obj(out); }
+        let v = get_idx(vm, r, 0);
+        let m = is_exc(v) ? null : to_str(vm, v);
+        if m == null { return exc(); }
+        arr_push(out, js_str(m));
+        if m.len == 0 && !_bump(vm, this, s, uni) { return exc(); }
+    }
+}
+fn _species_rx(vm: *Vm, r: Val, flags: *Str) -> Val {            // new C(r, flags)
+    let c = species(vm, as_obj(r), get(vm, js_obj(vm.regexp_proto), k_constructor));
+    if is_exc(c) { return c; }
+    var a: [2]Val; a[0] = r; a[1] = js_str(flags);
+    return construct(vm, c, a, c);
+}
+fn _match_all_sym(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype[Symbol.matchAll]", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    let f = _flag_text_of(vm, this);
+    if f == null { return exc(); }
+    let m = _species_rx(vm, this, f);
+    if is_exc(m) { return m; }
+    let l = get(vm, this, k_last_index);
+    var d = 0.0;
+    if is_exc(l) || !to_len(vm, l, &d) || !set(vm, m, k_last_index, js_num(d)) { return exc(); }
+    let it = obj_with(vm, Cls.Iterator, vm.proto_slots[Ps.RegExpIter]);
+    let c = gc_vals(2);
+    vals(c)[0] = m; vals(c)[1] = js_str(str_flat(s));
+    it.data = c; it.aux = Itk.RegExp;
+    it.len = (_has(f, 'g') ? 1 : 0) | (_has(f, 'u') || _has(f, 'v') ? 2 : 0);
+    return js_obj(it);
+}
+fn _iter_next(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.Iterator || as_obj(this).aux != Itk.RegExp { return wrong_this(vm, "RegExp String Iterator.prototype.next", this); }
+    let it = as_obj(this);
+    if it.data == null { return iter_result(vm, undef(), true); }
+    let v = vals(it.data as *Vals);
+    let r = _call_exec(vm, v[0], as_str(v[1]));
+    if is_exc(r) { return r; }
+    if !is_obj(r) { it.data = null; return iter_result(vm, undef(), true); }
+    if (it.len & 1) == 0 { it.data = null; return iter_result(vm, r, false); }
+    let x = get_idx(vm, r, 0);
+    let m = is_exc(x) ? null : to_str(vm, x);
+    if m == null || (m.len == 0 && !_bump(vm, v[0], as_str(v[1]), (it.len & 2) != 0)) { return exc(); }
+    return iter_result(vm, r, false);
+}
+fn _search_sym(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype[Symbol.search]", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    let was = get(vm, this, k_last_index);
+    if is_exc(was) { return was; }
+    if !same_value(was, js_int(0)) && !set(vm, this, k_last_index, js_int(0)) { return exc(); }
+    let r = _call_exec(vm, this, s);
+    if is_exc(r) { return r; }
+    let now = get(vm, this, k_last_index);
+    if is_exc(now) || (!same_value(now, was) && !set(vm, this, k_last_index, was)) { return exc(); }
+    return is_obj(r) ? get(vm, r, k_index) : js_int(-1);
+}
+fn _replace_sym(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype[Symbol.replace]", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    let f = arg(args, 1);
+    let with = callable(f) ? null : to_str(vm, f);
+    if with == null && !callable(f) { return exc(); }
+    if with != null { str_flat(with); }
+    if _pristine(vm, this) { return _replace_fast(vm, as_obj(this), s, f, with); }
+    let fl = _flag_text_of(vm, this);
+    if fl == null { return exc(); }
+    let global = _has(fl, 'g'); let uni = _has(fl, 'u') || _has(fl, 'v');
+    if global && !set(vm, this, k_last_index, js_int(0)) { return exc(); }
+    let found = arr_new(vm, 0);
+    loop {
+        let r = _call_exec(vm, this, s);
+        if is_exc(r) { return r; }
+        if !is_obj(r) { break; }
+        arr_push(found, r);
+        if !global { break; }
+        let x = get_idx(vm, r, 0);
+        let m = is_exc(x) ? null : to_str(vm, x);
+        if m == null || (m.len == 0 && !_bump(vm, this, s, uni)) { return exc(); }
+    }
+    var u: Units;
+    var end = 0;
+    for i in 0..found.elen {
+        let r = found.elems[i];
+        let caps = arr_new(vm, 0);               // match, groups, position, string, names
+        var n = 0.0; var d = 0.0;
+        if !js_len_of(vm, as_obj(r), &n) { u.free(); return exc(); }
+        let x = get_idx(vm, r, 0);
+        let m = is_exc(x) ? null : to_str(vm, x);
+        if m == null { u.free(); return exc(); }
+        let p = get(vm, r, k_index);
+        if is_exc(p) || !to_int(vm, p, &d) { u.free(); return exc(); }
+        let at = max(0.0, min(d, s.len)) as i32;
+        arr_push(caps, js_str(m));
+        for var g = 1.0; g < n; g += 1.0 {
+            var v = at_get(vm, as_obj(r), g);
+            if !is_exc(v) && !is_undef(v) { let t = to_str(vm, v); v = t == null ? exc() : js_str(t); }
+            if is_exc(v) { u.free(); return v; }
+            arr_push(caps, v);
+        }
+        let names = get(vm, r, k_groups);
+        if is_exc(names) { u.free(); return names; }
+        let groups = caps.elen;
+        var ok = true;
+        var t: Units;
+        if with == null {
+            arr_push(caps, js_int(at)); arr_push(caps, js_str(s));
+            if !is_undef(names) { arr_push(caps, names); }
+            let v = call(vm, f, undef(), elems_of(caps));
+            let y = is_exc(v) ? null : to_str(vm, v);
+            if y == null { ok = false; } else { t.add(y, 0, y.len); }
+        } else {
+            let no = is_undef(names) ? null : to_obj(vm, names);
+            ok = !(no == null && !is_undef(names)) && substitute(vm, &t, with, s, at, m, elems_of(caps)[1..groups], no == null ? undef() : js_obj(no));
+        }
+        if !ok { t.free(); u.free(); return exc(); }
+        let ts = t.str();
+        if at >= end { u.add(s, end, at); u.add(ts, 0, ts.len); end = at + m.len; }
+    }
+    if end < s.len { u.add(s, end, s.len); }
+    return js_str(u.str());
+}
+fn _replace_fast(vm: *Vm, o: *Obj, s: *Str, f: Val, with: *Str) -> Val {
+    let c = _rx(o);
+    let global = (c.flags & Rf.G) != 0; let uni = (c.flags & Rf.U) != 0;
+    if global && !_put_last(vm, o, 0) { return exc(); }
+    let plain = with != null && !_has(with, '$');
+    let n = c.rx.groups;
+    var u: Units;
+    var end = 0; var any = false;
+    loop {
+        let r = _step(vm, o, s);
+        if r < 0 { u.free(); return exc(); }
+        if r == 0 { break; }
+        any = true;
+        if !go_on(vm) { u.free(); return exc(); }
+        let a = rx_cap(0); let b = rx_cap(1);
+        u.add(s, end, a);
+        end = b;
+        if a == b && global { o.slots[0] = js_int(_advance(s, b, uni)); }
+        if plain { u.add(with, 0, with.len); }
+        else {
+            let caps = arr_new(vm, n);
+            for g in 0..n { caps.elems[g] = _cap(s, g); }
+            let names = _named(vm, c, caps);
+            if with != null { if !substitute(vm, &u, with, s, a, str_sub(s, a, b), elems_of(caps)[1..], names) { u.free(); return exc(); } }
+            else {
+                let at = o.slots[0];
+                arr_push(caps, js_int(a)); arr_push(caps, js_str(s));
+                if !is_undef(names) { arr_push(caps, names); }
+                let v = call(vm, f, undef(), elems_of(caps));
+                let t = is_exc(v) ? null : to_str(vm, v);
+                if t == null { u.free(); return exc(); }
+                u.add(t, 0, t.len);
+                if global { o.slots[0] = at; }   // the callback may have used the same expression; all matches count as found beforehand
+            }
+        }
+        if u.len > TEXT_MAX { u.free(); return throw_range(vm, "Invalid string length"); }
+        if !global { break; }
+    }
+    if !any { return js_str(s); }
+    u.add(s, end, s.len);
+    return js_str(u.str());
+}
+fn _split_sym(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "RegExp.prototype[Symbol.split]", this); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    let out = arr_new(vm, 0);
+    if _pristine(vm, this) && _native_ctor(vm) && !is_obj(arg(args, 1)) {
+        var lim = -1;
+        if !is_undef(arg(args, 1)) && !to_i32(vm, args[1], &lim) { return exc(); }
+        if lim == 0 { return js_obj(out); }
+        let c = _rx(as_obj(this)); let uni = (c.flags & Rf.U) != 0;
+        var p = 0; var q = 0;
+        if s.len == 0 {
+            let r = rx_exec(c.rx, s, 0, true);
+            if r < 0 { return throw_range(vm, "Regular expression too complex"); }
+            if r == 0 { arr_push(out, js_str(s)); }
+            return js_obj(out);
+        }
+        while q < s.len {
+            let r = rx_exec(c.rx, s, q, false);
+            if r < 0 { return throw_range(vm, "Regular expression too complex"); }
+            if r == 0 || rx_cap(0) >= s.len { break; }
+            if !go_on(vm) { return exc(); }
+            let a = rx_cap(0); let b = rx_cap(1);
+            if b == p { q = _advance(s, a, uni); continue; }
+            arr_push(out, js_str(str_sub(s, p, a)));
+            if out.len == lim as u32 { return js_obj(out); }
+            for g in 1..c.rx.groups { arr_push(out, _cap(s, g)); if out.len == lim as u32 { return js_obj(out); } }
+            p = b;
+            q = b == a ? _advance(s, b, uni) : b;
+        }
+        arr_push(out, js_str(str_sub(s, p, s.len)));
+        return js_obj(out);
+    }
+    let f = _flag_text_of(vm, this);
+    if f == null { return exc(); }
+    let uni = _has(f, 'u') || _has(f, 'v');
+    let r = _species_rx(vm, this, _has(f, 'y') ? f : str_concat(f, str_char('y')));
+    if is_exc(r) { return r; }
+    var lim = -1;
+    if !is_undef(arg(args, 1)) && !to_i32(vm, args[1], &lim) { return exc(); }
+    if lim == 0 { return js_obj(out); }
+    if s.len == 0 {
+        let z = _call_exec(vm, r, s);
+        if is_exc(z) { return z; }
+        if !is_obj(z) { arr_push(out, js_str(s)); }
+        return js_obj(out);
+    }
+    var p = 0; var q = 0;
+    while q < s.len {
+        if !set(vm, r, k_last_index, js_int(q)) { return exc(); }
+        let z = _call_exec(vm, r, s);
+        if is_exc(z) { return z; }
+        if !is_obj(z) { q = _advance(s, q, uni); continue; }
+        let l = get(vm, r, k_last_index);
+        var d = 0.0;
+        if is_exc(l) || !to_len(vm, l, &d) { return exc(); }
+        let e = min(d, s.len) as i32;
+        if e == p { q = _advance(s, q, uni); continue; }
+        arr_push(out, js_str(str_sub(s, p, q)));
+        if out.len == lim as u32 { return js_obj(out); }
+        p = e;
+        var n = 0.0;
+        if !js_len_of(vm, as_obj(z), &n) { return exc(); }
+        for var g = 1.0; g < n; g += 1.0 { let v = at_get(vm, as_obj(z), g); if is_exc(v) { return v; } arr_push(out, v); if out.len == lim as u32 { return js_obj(out); } }
+        q = p;
+    }
+    arr_push(out, js_str(str_sub(s, p, s.len)));
+    return js_obj(out);
+}
+fn _native_ctor(vm: *Vm) -> bool { let i = own_find(vm.regexp_proto, k_constructor); return i >= 0 && is_obj(vm.regexp_proto.slots[i]) && as_obj(vm.regexp_proto.slots[i]) == vm.proto_slots[Ps.RegExpCtor]; }
+
+// RegExp.$1 and friends: what the last successful match was. data: 1-9 a group, else a letter
+fn _legacy(vm: *Vm, this: Val, args: []Val) -> Val {
+    let k = as_int(fn_data(vm));
+    let s = _last_str;
+    if s == null { return js_str(str_empty); }
+    if k == '_' { return js_str(s); }
+    if k == '`' { return js_str(str_sub(s, 0, _last[0])); }
+    if k == '\'' { return js_str(str_sub(s, _last[1], s.len)); }
+    let g = k == '&' ? 0 : k == '+' ? _last_groups - 1 : k;
+    if g >= _last_groups || (k == '+' && g == 0) || _last[g * 2] < 0 { return js_str(str_empty); }
+    return js_str(str_sub(s, _last[g * 2], _last[g * 2 + 1]));
+}
+fn _legacy_set(vm: *Vm, this: Val, args: []Val) -> Val { return undef(); }
+fn _legacy_prop(vm: *Vm, c: *Obj, name: str, k: i32) { accessor(vm, c, name, data_fn(vm, name, 0, _legacy, js_int(k)), native_new(vm, name, 1, _legacy_set)); }
+
+fn _escape(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_str(arg(args, 0)) { return throw_type(vm, "Regular expression source to escape must be a string"); }
+    let s = str_flat(as_str(args[0]));
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        let c = str_cp(s, i);
+        let hex = i == 0 && is_alnum(c);
+        i += c > 0xFFFF ? 2 : 1;
+        if hex || str_find_char(",-=<>#&!%:;@~'`\"", c, 0) >= 0 && c < 128 || c == ' ' || (c == 0xA0) { _hex(&u, c); continue; }
+        if c < 128 && str_find_char("^$\\.*+?()[]{}|/", c, 0) >= 0 { u.put('\\'); u.put(c); continue; }
+        let k = c >= 9 && c <= 13 ? "tnvfr"[c - 9] as i32 : 0;
+        if k != 0 { u.put('\\'); u.put(k); continue; }
+        if c > 127 && js_space(c) || (c >= 0xD800 && c < 0xE000) { u.put('\\'); u.put('u'); for var j = 12; j >= 0; j -= 4 { u.put("0123456789abcdef"[(c >> j) & 15]); } continue; }
+        u.put(c);
+    }
+    return js_str(u.str());
+}
+fn _hex(u: *Units, c: i32) { u.put('\\'); u.put('x'); u.put("0123456789abcdef"[c >> 4]); u.put("0123456789abcdef"[c & 15]); }
+fn regexp_init(vm: *Vm) {
+    _type.name = "regexp"; _type.trace = _trace; _type.finish = _finish;
+    memfill(&_known, 0, sizeof([64]_Known));
+    _exec_fn = null; _proto_was = null; _proto_shape = null; _last_str = null;
+    gc_tracer(_mark);
+    vm.classes[Cls.RegExp].trace = trace_data;
+    let p = vm.regexp_proto;
+    let c = ctor_new(vm, "RegExp", 2, _regexp, p);
+    vm.proto_slots[Ps.RegExpCtor] = c;
+    regexp_make = regexp_new;
+    method(vm, c, "escape", 1, _escape);
+    species_getter(vm, c);
+    for i in 1..10 { var nm: [2]u8; nm[0] = '$'; nm[1] = '0' + i; _legacy_prop(vm, c, nm, i); }
+    _legacy_prop(vm, c, "input", '_'); _legacy_prop(vm, c, "$_", '_'); _legacy_prop(vm, c, "lastMatch", '&'); _legacy_prop(vm, c, "$&", '&');
+    _legacy_prop(vm, c, "lastParen", '+'); _legacy_prop(vm, c, "$+", '+'); _legacy_prop(vm, c, "leftContext", '`'); _legacy_prop(vm, c, "$`", '`');
+    _legacy_prop(vm, c, "rightContext", '\''); _legacy_prop(vm, c, "$'", '\'');
+    _exec_fn = method(vm, p, "exec", 1, _exec);
+    for i, k in _FLAG_NAMES { getter(vm, p, k, _flag, null); let a = p.slots[own_find(p, atom(k))].ptr as *Accessor; func_data(a.get).data = js_int(_LETTERS[i]); }
+    getter(vm, p, "flags", _flags, null);
+    getter(vm, p, "source", _source, null);
+    method(vm, p, "compile", 2, _compile_method);
+    method(vm, p, "toString", 0, _to_string);
+    method(vm, p, "test", 1, _test);
+    method_at(vm, p, sym_match, "[Symbol.match]", 1, _match_sym);
+    method_at(vm, p, sym_match_all, "[Symbol.matchAll]", 1, _match_all_sym);
+    method_at(vm, p, sym_replace, "[Symbol.replace]", 2, _replace_sym);
+    method_at(vm, p, sym_search, "[Symbol.search]", 1, _search_sym);
+    method_at(vm, p, sym_split, "[Symbol.split]", 2, _split_sym);
+    let v = gc_vals(p.shape.n);
+    for i in 0..v.n { vals(v)[i] = p.slots[i]; }
+    _proto_was = v; _proto_shape = p.shape;
+    let it = obj_with(vm, Cls.Object, vm.iterator_proto);
+    vm.proto_slots[Ps.RegExpIter] = it;
+    method(vm, it, "next", 0, _iter_next);
+    tag(it, "RegExp String Iterator");
+}
+fn regexp_text(o: *Obj) -> *Str {                // /source/flags, without asking its properties
+    let r = _rx(o);
+    if r == null { return str_utf8("/(?:)/"); }
+    var sb: StrBuf;
+    sb.add("/"); if r.source.len == 0 { sb.add("(?:)"); } else { str_out(r.source, &sb); } sb.add("/");
+    str_out(_flag_text(r.flags), &sb);
+    let s = str_utf8(sb.str());
+    sb.free();
+    return s;
+}

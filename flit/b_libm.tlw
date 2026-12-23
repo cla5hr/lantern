@@ -1,0 +1,439 @@
+// Elementary functions, almost always correctly rounded: tables with extra digits, short series, and
+// sums kept in two doubles (h + l) where it matters. Tables: tests/js/lib/mklibm.js.
+import "lib/std.tlw";
+
+const _BIN = embed("flit/b_libm.bin");
+var _t: [877]f64; var _two_over_pi: [40]u32;
+enum _At { Exp = 20, Log = 148, Trig = 535, Atan = 747 }         // where the tables start in _t
+struct Dd { h: f64, l: f64 }                                     // a number as an unevaluated sum
+fn libm_init() { memcopy(&_t[0], _BIN.ptr, 877 * 8); memcopy(&_two_over_pi[0], _BIN.ptr + 877 * 8, 160); }
+
+fn _sum(a: f64, b: f64, r: *Dd) { let s = a + b; let t = s - a; r.l = (a - (s - t)) + (b - t); r.h = s; }        // exact
+fn _norm(r: *Dd) { let s = r.h + r.l; r.l = (r.h - s) + r.l; r.h = s; }
+fn _err(a: f64, b: f64, p: f64) -> f64 {         // a*b - p exactly, p = a*b rounded
+    let t = 134217729.0 * a; let ah = t - (t - a); let al = a - ah;
+    let u = 134217729.0 * b; let bh = u - (u - b); let bl = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+fn _mul(a: *Dd, b: *Dd, r: *Dd) { let p = a.h * b.h; let e = _err(a.h, b.h, p) + (a.h * b.l + a.l * b.h); r.h = p; r.l = e; _norm(r); }
+fn _div(a: *Dd, b: *Dd, r: *Dd) { let q = a.h / b.h; let p = q * b.h; let e = _err(q, b.h, p); let l = (((a.h - p) - e) + a.l - q * b.l) / b.h; r.h = q; r.l = l; _norm(r); }
+fn _sqrt(a: *Dd, r: *Dd) { let s = sqrt(a.h); if s == 0.0 { r.h = 0.0; r.l = 0.0; return; } let p = s * s; let e = _err(s, s, p); let l = (((a.h - p) - e) + a.l) / (2.0 * s); r.h = s; r.l = l; _norm(r); }
+fn _pow2(k: i32) -> f64 { return f64_make(0, (k + 1023) as u32 << 20); }              // -1022 <= k <= 1023
+fn _scale(a: *Dd, k: i32) -> f64 {               // (h + l) * 2^k, rounded once; h is about 1
+    let v = a.h + a.l;
+    if k > 1022 { return v * _pow2(1022) * _pow2(min(k - 1022, 1000)); }
+    if k > -1021 { return v * _pow2(k); }
+    if k < -1080 { return v * 0.0; }
+    let c = _pow2(-1022 - k) * (v < 0.0 ? -1.0 : 1.0);           // the last digit of c is the last one there is room for
+    if abs(v) >= abs(c) * 2.0 { return v * _pow2(k + 200) * _pow2(-200); }
+    let t = c + v;
+    let s = t + ((v - (t - c)) + ((a.h - v) + a.l));
+    return (s - c) * _pow2(k + 200) * _pow2(-200);
+}
+
+// ---- exponentials and logarithms ----
+fn _exp(h: f64, l: f64, r: *Dd) -> i32 {         // e^(h+l) = r * 2^result, |h| < 800
+    let n = rint(h * 92.33248261893598);
+    let a = h - n * _t[0];
+    let b = n * _t[1];
+    let x = a - b;
+    let y = ((a - x) - b) + (l - n * _t[2]);
+    let q = x * x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x * (1.0 / 720.0 + x / 5040.0))))) + y + x * y;
+    let i = n as i32;
+    let j = _At.Exp + (i & 63) * 2;
+    let th = _t[j]; let tl = _t[j + 1];
+    let p = th * x;
+    let e = _err(th, x, p);
+    _sum(th, p, r);
+    r.l += tl + (th * q + (tl * x + e));
+    _norm(r);
+    return i >> 6;
+}
+fn _log_part(rh: f64, rl: f64, s0: f64, l0: f64, r: *Dd) {       // s0 + l0 + log(1 + rh + rl), |rh| < 2^-7
+    let p = rh * rh;
+    let e = _err(rh, rh, p);
+    let t = p * rh * (1.0 / 3.0 - rh * (0.25 - rh * (0.2 - rh * (1.0 / 6.0 - rh * (1.0 / 7.0 - rh * (0.125 - rh / 9.0))))));
+    var a: Dd; var b: Dd;
+    _sum(s0, rh, &a);
+    _sum(a.h, p * -0.5, &b);
+    r.h = b.h;
+    r.l = (a.l + b.l) + (l0 + ((rl - rh * rl) - e * 0.5 + t));
+    _norm(r);
+}
+fn _log(x0: f64, tail: f64, r: *Dd) {            // log(x0 + tail), 0 < x0 < infinity
+    var x = x0; var y = tail; var e = 0;
+    if x < 2.2250738585072014e-308 { x *= 18014398509481984.0; y *= 18014398509481984.0; e = -54; }
+    let hi = f64_hi(x) as i32;
+    let k = (hi - 0x3FE60000) >> 20;
+    let mh = f64_make(0, (hi - (k << 20)) as u32);               // x = m * 2^k, 0.6875 <= m < 1.375
+    let m = f64_make(f64_lo(x), (hi - (k << 20)) as u32);
+    let i = _At.Log + 3 * (((m - 0.6875) * 186.1818181818182) as i32);
+    let c = _t[i];                               // near 1/m, 9 bits
+    var a: Dd;
+    _sum(mh * c - 1.0, (m - mh) * c, &a);
+    if y != 0.0 && k < 1000 { a.l += y * _pow2(-k) * c; _norm(&a); }
+    e += k;
+    var s: Dd;
+    _sum(e * _t[15], _t[i + 1], &s);
+    _log_part(a.h, a.l, s.h, s.l + (_t[i + 2] + e * _t[16]), r);
+}
+fn _log1p(h: f64, l: f64, r: *Dd) {              // log(1 + h + l)
+    if abs(h) < 0.001953125 { _log_part(h, l, 0.0, 0.0, r); return; }
+    var u: Dd;
+    _sum(1.0, h, &u);
+    _log(u.h, u.l + l, r);
+}
+fn _nan() -> f64 { return f64_make(0, 0x7FF80000); }
+fn _inf() -> f64 { return f64_make(0, 0x7FF00000); }
+fn _huge(x: f64) -> bool { return !(abs(x) < _inf()); }          // infinite or NaN
+
+fn m_exp(x: f64) -> f64 {
+    if x != x { return x; }
+    if x > 709.79 { return _inf(); }
+    if x < -745.2 { return 0.0; }
+    var r: Dd;
+    let k = _exp(x, 0.0, &r);
+    return _scale(&r, k);
+}
+fn m_log(x: f64) -> f64 {
+    if x != x || x == _inf() { return x; }
+    if x <= 0.0 { return x == 0.0 ? -_inf() : _nan(); }
+    var r: Dd;
+    _log(x, 0.0, &r);
+    return r.h;
+}
+fn _log_by(x: f64, i: i32) -> f64 { if x != x || x == _inf() || x <= 0.0 { return m_log(x); } var r: Dd; _log(x, 0.0, &r); _mul(&r, (&_t[i]) as *Dd, &r); return r.h; }
+fn m_log2(x: f64) -> f64 { return _log_by(x, 11); }
+fn m_log10(x: f64) -> f64 { return _log_by(x, 13); }
+fn m_log1p(x: f64) -> f64 {
+    if x != x || x == _inf() || x == 0.0 { return x; }
+    if x <= -1.0 { return x == -1.0 ? -_inf() : _nan(); }
+    if abs(x) < 1e-290 { return x; }
+    var r: Dd;
+    _log1p(x, 0.0, &r);
+    return r.h;
+}
+fn m_expm1(x: f64) -> f64 {
+    if x != x || x == 0.0 { return x; }
+    if x > 709.79 { return _inf(); }
+    if x < -60.0 { return -1.0; }
+    if abs(x) < 0.03 {
+        if abs(x) < 1e-290 { return x; }
+        let p = x * x;
+        return x + (p * 0.5 + p * x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x * (1.0 / 720.0 + x * (1.0 / 5040.0 + x * (1.0 / 40320.0 + x / 362880.0)))))));
+    }
+    var r: Dd; var s: Dd;
+    let k = _exp(x, 0.0, &r);
+    if k > 200 { return _scale(&r, k); }
+    let f = _pow2(k);
+    _sum(r.h * f, -1.0, &s);
+    return s.h + (s.l + r.l * f);
+}
+fn _exp_pair(x: f64, a: *Dd, b: *Dd) -> i32 {    // a = e^x / 2^k, b = e^-x / 2^k
+    let k = _exp(x, 0.0, a);
+    b.h = 0.0; b.l = 0.0;
+    if k < 60 { let j = _exp(-x, 0.0, b); let f = _pow2(j - k); b.h *= f; b.l *= f; }
+    return k;
+}
+fn _sinh_small(x: f64) -> f64 { let z = x * x; return x * z * (1.0 / 6.0 + z * (1.0 / 120.0 + z * (1.0 / 5040.0 + z * (1.0 / 362880.0 + z / 39916800.0)))); }       // sinh x - x, |x| < 1/8
+fn m_sinh(x: f64) -> f64 {
+    let a = abs(x);
+    if _huge(x) || a < 1e-9 { return x; }
+    if a < 0.125 { return x + _sinh_small(x); }
+    if a > 711.0 { return x * _inf(); }
+    var p: Dd; var q: Dd; var r: Dd;
+    let k = _exp_pair(a, &p, &q);
+    _sum(p.h, -q.h, &r);
+    r.l += p.l - q.l;
+    let v = _scale(&r, k - 1);
+    return x < 0.0 ? -v : v;
+}
+fn m_cosh(x: f64) -> f64 {
+    let a = abs(x);
+    if _huge(a) { return a; }
+    if a > 711.0 { return _inf(); }
+    var p: Dd; var q: Dd; var r: Dd;
+    let k = _exp_pair(a, &p, &q);
+    _sum(p.h, q.h, &r);
+    r.l += p.l + q.l;
+    return _scale(&r, k - 1);
+}
+fn m_tanh(x: f64) -> f64 {
+    let a = abs(x);
+    if x != x || a < 1e-9 { return x; }
+    if a > 22.0 { return x < 0.0 ? -1.0 : 1.0; }
+    var p: Dd; var q: Dd; var s: Dd; var c: Dd;
+    _exp_pair(a, &p, &q);
+    _sum(p.h, q.h, &c); c.l += p.l + q.l; _norm(&c);
+    if a < 0.125 {                               // e^x + e^-x = 2 cosh x, scaled by 2^-k with k = 0 here
+        s.h = 2.0 * a; s.l = 2.0 * _sinh_small(a);
+        c.h *= _exp_scale(a); c.l *= _exp_scale(a);
+    } else { _sum(p.h, -q.h, &s); s.l += p.l - q.l; }
+    _norm(&s);
+    _div(&s, &c, &s);
+    return x < 0.0 ? -s.h : s.h;
+}
+fn _exp_scale(a: f64) -> f64 { return _pow2(rint(a * 92.33248261893598) as i32 >> 6); }
+fn m_asinh(x: f64) -> f64 {
+    let a = abs(x);
+    if _huge(x) || a < 1e-9 { return x; }
+    var r: Dd; var s: Dd;
+    if a > 268435456.0 { _log(a, 0.0, &r); r.l += _t[16]; _sum(r.h, _t[15], &s); r.h = s.h + (s.l + r.l); return x < 0.0 ? -r.h : r.h; }
+    let p = a * a;
+    _sum(p, 1.0, &s); s.l += _err(a, a, p); _norm(&s);
+    _sqrt(&s, &s);
+    if a < 0.5 { _sum(a, s.h - 1.0, &r); _log1p(r.h, r.l + s.l, &r); } else { _sum(s.h, a, &r); _log(r.h, r.l + s.l, &r); }
+    return x < 0.0 ? -r.h : r.h;
+}
+fn m_acosh(x: f64) -> f64 {
+    if x != x || x < 1.0 { return _nan(); }
+    if x == _inf() { return x; }
+    var r: Dd; var s: Dd;
+    if x > 268435456.0 { _log(x, 0.0, &r); r.l += _t[16]; _sum(r.h, _t[15], &s); return s.h + (s.l + r.l); }
+    let t = x - 1.0; let p = t * t;
+    _sum(2.0 * t, p, &s); s.l += _err(t, t, p); _norm(&s);
+    _sqrt(&s, &s);
+    _sum(s.h, t, &r); r.l += s.l; _norm(&r);
+    _log1p(r.h, r.l, &r);
+    return r.h;
+}
+fn m_atanh(x: f64) -> f64 {
+    let a = abs(x);
+    if x != x || a > 1.0 { return _nan(); }
+    if a == 1.0 { return x * _inf(); }
+    if a < 1e-9 { return x; }
+    var n = Dd { h: 2.0 * a, l: 0.0 }; var d: Dd; var r: Dd;
+    _sum(1.0, -a, &d);
+    _div(&n, &d, &r);
+    _log1p(r.h, r.l, &r);
+    return x < 0.0 ? r.h * -0.5 : r.h * 0.5;
+}
+fn m_cbrt(x: f64) -> f64 {
+    if _huge(x) || x == 0.0 { return x; }
+    var r: Dd; var s = Dd { h: 1.0 / 3.0, l: 1.850371707708594e-17 };
+    _log(abs(x), 0.0, &r);
+    _mul(&r, &s, &r);
+    let k = _exp(r.h, r.l, &s);
+    let v = _scale(&s, k);
+    return x < 0.0 ? -v : v;
+}
+fn _odd(y: f64) -> i32 {                         // 0 not an integer, 1 odd, 2 even
+    let a = abs(y);
+    if a >= 9007199254740992.0 { return 2; }
+    if floor(a) != a { return 0; }
+    return a - floor(a * 0.5) * 2.0 == 1.0 ? 1 : 2;
+}
+fn m_pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 1.0; }
+    if x != x || y != y { return _nan(); }
+    let a = abs(x);
+    if _huge(y) { return a == 1.0 ? _nan() : (a > 1.0) == (y > 0.0) ? _inf() : 0.0; }
+    if y == 1.0 { return x; }
+    if y == 2.0 { return x * x; }
+    let odd = _odd(y);
+    if a == 0.0 || a == _inf() { let v = (a == 0.0) == (y > 0.0) ? 0.0 : _inf(); return odd == 1 && f64_hi(x) >> 31 != 0 ? -v : v; }
+    if x < 0.0 && odd == 0 { return _nan(); }
+    let neg = x < 0.0 && odd == 1;
+    if a == 1.0 { return neg ? -1.0 : 1.0; }
+    if abs(y) > 1e21 { let v = (a > 1.0) == (y > 0.0) ? _inf() : 0.0; return neg ? -v : v; }
+    if abs(y) < 1e-21 { return 1.0; }
+    var r: Dd; var e: Dd;
+    _log(a, 0.0, &r);
+    let p = y * r.h;
+    if p > 709.79 || p < -745.2 { let v = p > 0.0 ? _inf() : 0.0; return neg ? -v : v; }
+    let l = _err(y, r.h, p) + y * r.l;
+    let k = _exp(p, l, &e);
+    let v = _scale(&e, k);
+    return neg ? -v : v;
+}
+
+// ---- trigonometry ----
+fn _reduce(x: f64, r: *Dd) -> i32 {              // x = n * pi/2 + r, |r| <= pi/4; gives n (only its last two bits count)
+    let a = abs(x);
+    if a <= 0.7853981633974483 { r.h = x; r.l = 0.0; return 0; }
+    if a < 1048576.0 {
+        let n = rint(x * 0.6366197723675814);
+        var s: Dd; var t: Dd;
+        _sum(x - n * _t[3], -(n * _t[4]), &s);
+        let c = n * _t[5];
+        _sum(s.h, -c, &t);
+        r.h = t.h; r.l = t.l + (s.l - _err(n, _t[5], c) - n * _t[6]);
+        _norm(r);
+        return n as i32;
+    }
+    return _reduce_big(x, r);
+}
+fn _reduce_big(x: f64, r: *Dd) -> i32 {          // multiplies with the digits of 2/pi that matter
+    let e = (f64_hi(x) as i32 >> 20 & 0x7FF) - 1075;             // |x| = m * 2^e
+    let m0 = f64_lo(x); let m1 = (f64_hi(x) & 0xFFFFF) | 0x100000;
+    let s = max(0, (e - 2) >> 5);
+    var p: [10]u32;                              // m * eight words of 2/pi, least significant word first
+    for i in 0..8 {
+        let w = s + 7 - i < 40 ? _two_over_pi[s + 7 - i] : 0;
+        for j in 0..2 {
+            let m = j == 0 ? m0 : m1;
+            let lo = m * w; var hi = mulhu(m, w);
+            var q = p[i + j] + lo;
+            if q < lo { hi++; }
+            p[i + j] = q;
+            var k = i + j + 1;
+            q = p[k] + hi;
+            var carry = q < hi;
+            p[k] = q;
+            while carry && k < 9 { k++; p[k]++; carry = p[k] == 0; }
+        }
+    }
+    let f = 32 * (s + 8) - e;                    // the binary point is f bits from the right
+    let fw = f >> 5; let fb = f & 31;
+    let top = fb == 0 ? p[fw] : (p[fw] >> fb as u32) | (fw + 1 < 10 ? p[fw + 1] << (32 - fb) as u32 : 0);
+    var n = (top & 3) as i32;
+    var w: [6]u32;                               // the fraction, most significant word first
+    for i in 0..6 { let k = fw - 1 - i; w[i] = k < 0 ? 0 : fb == 0 ? p[k] : (p[k] >> fb as u32) | (p[k + 1] << (32 - fb) as u32); }
+    let neg = (w[0] >> 31) != 0;
+    if neg { n++; for i in 0..6 { w[i] = ~w[i]; } }              // the missing 1 is far below what counts
+    var i = 0;
+    while i < 3 && w[i] == 0 { i++; }
+    let u = _pow2(-32 * (i + 1));
+    var a: Dd; var b: Dd;
+    _sum(w[i] * u, w[i + 1] * u * 2.3283064365386963e-10, &a);
+    _sum(a.h, w[i + 2] * u * 5.421010862427522e-20, &b);
+    b.l += a.l; _norm(&b);
+    _mul(&b, (&_t[9]) as *Dd, r);
+    if neg != (x < 0.0) { r.h = -r.h; r.l = -r.l; }
+    return x < 0.0 ? -n : n;
+}
+fn _sin(x: *Dd, r: *Dd) {
+    let h = x.h; let a = abs(h);
+    if a < 0.25 {
+        let z = h * h;
+        let p = z * h * (-1.0 / 6.0 + z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0 + z * (-1.0 / 39916800.0 + z / 6227020800.0)))));
+        r.h = h; r.l = p + x.l * (1.0 - 0.5 * z); _norm(r);
+        return;
+    }
+    _table(x, r, false);
+    if h < 0.0 { r.h = -r.h; r.l = -r.l; }
+}
+fn _cos(x: *Dd, r: *Dd) {
+    let h = x.h;
+    if abs(h) >= 0.25 { _table(x, r, true); return; }
+    let z = h * h; let q = 0.5 * z;
+    let p = z * z * (1.0 / 24.0 + z * (-1.0 / 720.0 + z * (1.0 / 40320.0 + z * (-1.0 / 3628800.0 + z / 479001600.0))));
+    let w = 1.0 - q;
+    r.h = w; r.l = ((1.0 - w) - q) + (p - h * x.l); _norm(r);
+}
+fn _table(x: *Dd, r: *Dd, cosine: bool) {        // of |x|
+    let a = abs(x.h);
+    let n = rint(a * 64.0);
+    let d = (a - n * 0.015625) + (x.h < 0.0 ? -x.l : x.l);
+    let z = d * d;
+    let s = d + d * z * (-1.0 / 6.0 + z * (1.0 / 120.0 - z / 5040.0));
+    let c = z * (-0.5 + z * (1.0 / 24.0 - z / 720.0));
+    let i = _At.Trig + n as i32 * 4;
+    if cosine { r.h = _t[i + 2]; r.l = _t[i + 3] + (_t[i + 2] * c - _t[i] * s); } else { r.h = _t[i]; r.l = _t[i + 1] + (_t[i] * c + _t[i + 2] * s); }
+    _norm(r);
+}
+fn m_sin(x: f64) -> f64 {
+    if _huge(x) { return _nan(); }
+    if abs(x) < 1e-9 { return x; }
+    var y: Dd; var r: Dd;
+    let n = _reduce(x, &y);
+    if (n & 1) != 0 { _cos(&y, &r); } else { _sin(&y, &r); }
+    return (n & 2) != 0 ? -r.h : r.h;
+}
+fn m_cos(x: f64) -> f64 {
+    if _huge(x) { return _nan(); }
+    var y: Dd; var r: Dd;
+    let n = _reduce(x, &y);
+    if (n & 1) != 0 { _sin(&y, &r); } else { _cos(&y, &r); }
+    return ((n + 1) & 2) != 0 ? -r.h : r.h;
+}
+fn m_tan(x: f64) -> f64 {
+    if _huge(x) { return _nan(); }
+    if abs(x) < 1e-9 { return x; }
+    var y: Dd; var s: Dd; var c: Dd;
+    let n = _reduce(x, &y);
+    _sin(&y, &s); _cos(&y, &c);
+    if (n & 1) != 0 { _div(&c, &s, &s); return -s.h; }
+    _div(&s, &c, &s);
+    return s.h;
+}
+fn _angle(y: *Dd, x: *Dd, r: *Dd) {              // the angle of the point (x, y) in the first quarter; both of moderate size, not both 0
+    if y.h > x.h { _angle(x, y, r); let h = r.h; let l = r.l; _sum(_t[9], -h, r); r.l += _t[10] - l; _norm(r); return; }
+    var q: Dd;
+    let j = rint(y.h / x.h * 64.0);
+    if j < 8.0 {
+        _div(y, x, &q);
+        let t = q.h; let z = t * t;
+        let p = t * z * (-1.0 / 3.0 + z * (0.2 + z * (-1.0 / 7.0 + z * (1.0 / 9.0 + z * (-1.0 / 11.0 + z * (1.0 / 13.0 + z * (-1.0 / 15.0 + z * (1.0 / 17.0 - z / 19.0))))))));
+        r.h = t; r.l = q.l * (1.0 - z) + p; _norm(r);
+        return;
+    }
+    let c = j * 0.015625;
+    let p = c * x.h;
+    let t = ((y.h - p) - _err(c, x.h, p) + (y.l - c * x.l)) / (x.h + c * y.h);
+    let z = t * t;
+    let i = _At.Atan + j as i32 * 2;
+    r.h = _t[i]; r.l = _t[i + 1] + (t + t * z * (-1.0 / 3.0 + z * (0.2 - z / 7.0)));
+    _norm(r);
+}
+fn m_atan(x: f64) -> f64 {
+    let a = abs(x);
+    if x != x || a < 1e-9 { return x; }
+    if a > 1e19 { return x < 0.0 ? -_t[9] : _t[9]; }
+    var y = Dd { h: a, l: 0.0 }; var o = Dd { h: 1.0, l: 0.0 }; var r: Dd;
+    _angle(&y, &o, &r);
+    return x < 0.0 ? -r.h : r.h;
+}
+fn _one_minus_square(x: f64, r: *Dd) { let p = x * x; let e = _err(x, x, p); _sum(1.0, -p, r); r.l -= e; _norm(r); }
+fn m_asin(x: f64) -> f64 {
+    let a = abs(x);
+    if x != x || a > 1.0 { return _nan(); }
+    if a < 1e-9 { return x; }
+    var y = Dd { h: a, l: 0.0 }; var c: Dd; var r: Dd;
+    _one_minus_square(a, &c); _sqrt(&c, &c);
+    _angle(&y, &c, &r);
+    return x < 0.0 ? -r.h : r.h;
+}
+fn m_acos(x: f64) -> f64 {
+    let a = abs(x);
+    if x != x || a > 1.0 { return _nan(); }
+    if x == 1.0 { return 0.0; }
+    var y: Dd; var c = Dd { h: a, l: 0.0 }; var r: Dd;
+    _one_minus_square(a, &y); _sqrt(&y, &y);
+    _angle(&y, &c, &r);
+    if x < 0.0 { let h = r.h; let l = r.l; _sum(_t[7], -h, &r); r.h += r.l + (_t[8] - l); }
+    return r.h;
+}
+fn m_atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return _nan(); }
+    let ny = f64_hi(y) >> 31 != 0; let nx = f64_hi(x) >> 31 != 0;
+    var a = abs(y); var b = abs(x);
+    var r: Dd;
+    if a == 0.0 { r.h = nx ? _t[7] : 0.0; }
+    else if b == 0.0 || (a == _inf() && b != a) { r.h = _t[9]; }
+    else if a == _inf() { r.h = nx ? 2.356194490192345 : 0.7853981633974483; }
+    else if b == _inf() { r.h = nx ? _t[7] : 0.0; }
+    else {
+        let big = max(a, b);
+        if big > 1e150 { a *= 1e-200; b *= 1e-200; } else if big < 1e-150 { a *= 1e200; b *= 1e200; }        // the angle is off by less than its last digit
+        if big > 1e150 && !nx && a < 1e-100 { return y / x; }
+        if !nx && a / b < 1e-20 { return y / x; }
+        var p = Dd { h: a, l: 0.0 }; var q = Dd { h: b, l: 0.0 };
+        if a / b < 1e-30 { r.h = 0.0; r.l = 0.0; } else if b / a < 1e-30 { r.h = _t[9]; r.l = _t[10]; } else { _angle(&p, &q, &r); }
+        if nx { let h = r.h; let l = r.l; _sum(_t[7], -h, &r); r.h += r.l + (_t[8] - l); }
+    }
+    return ny ? -r.h : r.h;
+}
+fn m_hypot(xs: []f64) -> f64 {
+    var top = 0.0;
+    for x in xs { if abs(x) == _inf() { return _inf(); } }
+    for x in xs { if x != x { return x; } top = max(top, abs(x)); }
+    if top == 0.0 { return 0.0; }
+    let k = max(-1022, min(1022, (f64_hi(top) as i32 >> 20) - 1023));
+    let f = _pow2(-k);
+    var s: Dd; var t: Dd;
+    for x in xs { let v = x * f; if abs(v) < 1e-140 { continue; } let p = v * v; let e = _err(v, v, p); _sum(s.h, p, &t); s.h = t.h; s.l += t.l + e; }
+    _norm(&s);
+    _sqrt(&s, &s);
+    return s.h * _pow2(k);
+}

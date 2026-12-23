@@ -1,0 +1,394 @@
+// Character data: upper and lower case, case folding, properties for \p{…}, normalization.
+// The tables in b_unicode.bin are made by tests/js/lib/mkunicode.js, which describes their
+// layout. Each is unpacked the first time it is needed and then kept.
+import "flit/str.tlw";
+
+const _BIN = embed("flit/b_unicode.bin");
+struct _Rd { p: *u8 }                            // reads varints
+impl _Rd {
+    fn n(self) -> i32 {
+        var v = 0; var s = 0;
+        loop { let b = *self.p as i32; self.p += 1; v |= (b & 127) << s; if b < 128 { return v; } s += 7; }
+    }
+    fn s(self) -> i32 { let v = self.n(); return (v & 1) != 0 ? -(v >> 1) - 1 : v >> 1; }
+    fn p_is(self, t: str) -> bool { return slice_of(self.p + 1, *self.p as i32) == t; }
+    fn text(self) -> str { let n = *self.p as i32; let t = slice_of(self.p + 1, n); self.p += n + 1; return t; }
+}
+fn _section(i: i32) -> _Rd { let q = _BIN.ptr; return _Rd { p: q + *((q + i * 4) as *i32) }; }
+
+// ---- case ----
+struct _Case { a: i32, end: i32, stride: i32, d: i32 }           // c in a..=end in steps of stride maps to c + d
+var _maps: [3][]_Case;                           // upper, lower, fold
+fn _case_table(k: i32) -> []_Case {
+    if _maps[k].len == 0 {
+        var r = _section(3 + k);
+        let t = new [r.n()]_Case;
+        var at = 0;
+        for &e in t { e.a = at + r.n(); let n = r.n(); e.stride = r.n(); e.end = e.a + (n - 1) * e.stride; e.d = r.s(); at = e.end; }
+        _maps[k] = t;
+    }
+    return _maps[k];
+}
+fn _mapped(k: i32, c: i32) -> i32 {
+    let t = _case_table(k);
+    var lo = 0; var hi = t.len;
+    while lo < hi { let m = (lo + hi) >> 1; if t[m].end < c { lo = m + 1; } else { hi = m; } }
+    if lo < t.len && c >= t[lo].a && (c - t[lo].a) % t[lo].stride == 0 { return c + t[lo].d; }
+    return c;
+}
+fn uni_upper(c: i32) -> i32 { return c < 128 ? to_upper(c) : _mapped(0, c); }      // simple mapping: one character to one
+fn uni_lower(c: i32) -> i32 { return c < 128 ? to_lower(c) : _mapped(1, c); }
+fn uni_fold(c: i32) -> i32 { return c < 128 ? to_lower(c) : _mapped(2, c); }       // simple case folding
+// Adds the partner of every character of the sorted ranges (pairs a..=b) that has one: for case-insensitive classes.
+fn uni_close(set: *Vec<i32>, fold: bool) {
+    let n = set.len;
+    for var i = 0; i < n; i += 2 {
+        let a = set.get(i); let b = set.get(i + 1);
+        for var c = max(a, 'A'); c <= min(b, 'z'); c++ { let u = fold ? to_lower(c) : to_upper(c); if u != c { set.push(u); set.push(u); } }
+        if b < 128 { continue; }
+        for &e in _case_table(fold ? 2 : 0) {
+            if e.end < a || e.a > b { continue; }
+            for var c = e.a; c <= e.end; c += e.stride { if c >= a && c <= b && (fold || c + e.d >= 128) { set.push(c + e.d); set.push(c + e.d); } }
+        }
+    }
+}
+fn uni_unfolded(out: *Vec<i32>) {                // every character that case folding changes, as unsorted ranges
+    out.push('A'); out.push('Z');
+    for &e in _case_table(2) { if e.stride == 1 { out.push(e.a); out.push(e.end); } else { for var c = e.a; c <= e.end; c += e.stride { out.push(c); out.push(c); } } }
+}
+struct _Many { c: i32, n: i32, u: [3]u16 }
+var _special: []_Many;                           // characters whose capital form is longer, such as ß
+fn _find_special(c: i32) -> *_Many {
+    if _special.len == 0 {
+        var r = _section(6);
+        _special = new [r.n()]_Many;
+        var at = 0;
+        for &e in _special { e.c = at + r.n(); e.n = r.n(); for i in 0..e.n { e.u[i] = r.n(); } at = e.c; }
+    }
+    var lo = 0; var hi = _special.len;
+    while lo < hi { let m = (lo + hi) >> 1; if _special[m].c < c { lo = m + 1; } else { hi = m; } }
+    return lo < _special.len && _special[lo].c == c ? &_special[lo] : null;
+}
+struct Units { p: *u8, len: i32, cap: i32, wide: bool }              // collects the units of a string: bytes as long as they will do. cap: in units
+impl Units {
+    fn _grow(self, more: i32, wide: bool) {
+        let w = wide || self.wide;
+        if self.len + more <= self.cap && w == self.wide { return; }
+        var cap = max(self.cap, 24);
+        while cap < self.len + more { cap *= 2; }
+        let n = w ? cap * 2 : cap;
+        if n > 1 << 20 { need_room(n); }
+        let p = rt_alloc(n);
+        if w && !self.wide { let q = p as *u16; for i in 0..self.len { q[i] = self.p[i]; } } else { memcopy(p, self.p, w ? self.len * 2 : self.len); }
+        free(self.p);
+        self.p = p; self.cap = cap; self.wide = w;
+    }
+    fn put(self, c: i32) {                       // a code point
+        if self.len + 2 > self.cap || c > 255 && !self.wide { self._grow(2, c > 255); }
+        if !self.wide { self.p[self.len] = c; self.len++; return; }
+        let q = self.p as *u16 + self.len;
+        if c > 0xFFFF { *q = 0xD800 + ((c - 0x10000) >> 10); *(q + 1) = 0xDC00 + ((c - 0x10000) & 1023); self.len += 2; return; }
+        *q = c; self.len++;
+    }
+    fn ascii(self, t: str) { self._grow(t.len, false); if self.wide { let q = self.p as *u16 + self.len; for i in 0..t.len { q[i] = t[i]; } } else { memcopy(self.p + self.len, t.ptr, t.len); } self.len += t.len; }
+    fn add(self, s: *Str, a: i32, b: i32) {      // units a..b of s
+        if a >= b { return; }
+        str_flat(s);
+        let n = b - a; let w = str_wide(s);
+        self._grow(n, w);
+        if !self.wide { memcopy(self.p + self.len, s.p + a, n); }
+        else { let q = self.p as *u16 + self.len; if w { memcopy(q, s.p as *u16 + a, n * 2); } else { let p = s.p + a; for i in 0..n { q[i] = p[i]; } } }
+        self.len += n;
+    }
+    fn free(self) { free(self.p); self.p = null; self.len = 0; self.cap = 0; self.wide = false; }
+    fn str(self) -> *Str {                       // the string; frees the buffer
+        let n = self.len; let q = self.p as *u16;
+        var wide = self.wide;
+        if wide { var t: u32 = 0; for i in 0..n { t |= q[i]; } wide = t > 255; }
+        var s = str_empty;
+        if n == 1 { s = str_char(self.wide ? q[0] as i32 : self.p[0] as i32); }
+        else if n > 0 { s = str_new(n, wide); if wide == self.wide { memcopy(s.p, self.p, wide ? n * 2 : n); } else { for i in 0..n { s.p[i] = q[i]; } } }
+        self.free();
+        return s;
+    }
+}
+fn str_cp(s: *Str, i: i32) -> i32 {              // code point at unit i of a flat string
+    let c = str_at(s, i);
+    if (c & 0xFC00) == 0xD800 && i + 1 < s.len { let d = str_at(s, i + 1); if (d & 0xFC00) == 0xDC00 { return 0x10000 + ((c & 1023) << 10) + (d & 1023); } }
+    return c;
+}
+fn str_upper(s: *Str) -> *Str {
+    str_flat(s);
+    if !str_wide(s) {
+        var i = 0;
+        while i < s.len { let c = s.p[i]; if (c >= 'a' && c <= 'z') || c > 127 { break; } i++; }
+        if i == s.len { return s; }
+        var high = false;
+        for k in i..s.len { let c = s.p[k]; if c == 0xB5 || c == 0xDF || c == 0xFF { high = true; } }
+        if !high {
+            let r = str_new(s.len, false);
+            for k in 0..s.len { let c = s.p[k] as i32; r.p[k] = c < 128 ? to_upper(c) : c >= 0xE0 && c != 0xF7 ? c - 32 : c; }
+            return r;
+        }
+    }
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        let c = str_cp(s, i);
+        i += c > 0xFFFF ? 2 : 1;
+        let m = c > 127 ? _find_special(c) : null;
+        if m != null { for k in 0..m.n { u.put(m.u[k]); } } else { u.put(uni_upper(c)); }
+    }
+    return u.str();
+}
+fn str_lower(s: *Str) -> *Str {
+    str_flat(s);
+    if !str_wide(s) {
+        var i = 0;
+        while i < s.len { let c = s.p[i]; if (c >= 'A' && c <= 'Z') || c >= 0xC0 { break; } i++; }
+        if i == s.len { return s; }
+        let r = str_new(s.len, false);
+        for k in 0..s.len { let c = s.p[k] as i32; r.p[k] = c < 128 ? to_lower(c) : c >= 0xC0 && c < 0xDF && c != 0xD7 ? c + 32 : c; }
+        return r;
+    }
+    var u: Units;
+    var i = 0;
+    while i < s.len {
+        let c = str_cp(s, i);
+        if c == 0x130 { u.put('i'); u.put(0x307); }
+        else if c == 0x3A3 { u.put(_final_sigma(s, i) ? 0x3C2 : 0x3C3); }
+        else { u.put(uni_lower(c)); }
+        i += c > 0xFFFF ? 2 : 1;
+    }
+    return u.str();
+}
+fn _final_sigma(s: *Str, at: i32) -> bool {      // a letter before, none after (ignoring marks and the like)
+    var i = at - 1;
+    var before = false;
+    while i >= 0 {
+        var c = str_at(s, i);
+        if (c & 0xFC00) == 0xDC00 && i > 0 { i--; c = str_cp(s, i); }
+        if !uni_is(UP_IGNORABLE, c) { before = uni_is(UP_CASED, c); break; }
+        i--;
+    }
+    if !before { return false; }
+    i = at + 1;
+    while i < s.len { let c = str_cp(s, i); if !uni_is(UP_IGNORABLE, c) { return !uni_is(UP_CASED, c); } i += c > 0xFFFF ? 2 : 1; }
+    return true;
+}
+// ---- properties ----
+const UP_ID_START = 0; const UP_ID_CONTINUE = 1; const UP_CASED = 6; const UP_IGNORABLE = 7;      // positions in the generator's list
+var _props: [64][]i32;                           // sorted ranges as pairs a, b (b included)
+fn _prop_at(k: i32) -> _Rd {                     // positioned at the ranges of property k
+    var r = _section(2);
+    r.n();
+    for i in 0..k { r.text(); let n = r.n(); for j in 0..n * 2 { r.n(); } }
+    return r;
+}
+fn _prop(k: i32) -> []i32 {
+    if _props[k].len == 0 {
+        var r = _prop_at(k);
+        r.text();
+        let t = new [r.n() * 2]i32;
+        var at = 0;
+        for var i = 0; i < t.len; i += 2 { t[i] = at + r.n(); at = t[i] + r.n(); t[i + 1] = at - 1; }
+        _props[k] = t;
+    }
+    return _props[k];
+}
+fn uni_is(k: i32, c: i32) -> bool { return ranges_have(_prop(k), c); }
+fn ranges_have(t: []i32, c: i32) -> bool {       // sorted pairs a, b (b included)
+    var lo = 0; var hi = t.len >> 1;
+    while lo < hi { let m = (lo + hi) >> 1; if t.ptr[m * 2 + 1] < c { lo = m + 1; } else { hi = m; } }
+    return lo * 2 < t.len && c >= t.ptr[lo * 2];
+}
+fn uni_id_start(c: i32) -> bool { return c < 128 ? is_alpha(c) || c == '$' || c == '_' : uni_is(UP_ID_START, c); }
+fn uni_id_part(c: i32) -> bool { return c < 128 ? is_alnum(c) || c == '$' || c == '_' : uni_is(UP_ID_CONTINUE, c) || c == 0x200C || c == 0x200D; }
+const _CATS: []str = ["Cn Unassigned", "Lu Uppercase_Letter", "Ll Lowercase_Letter", "Lt Titlecase_Letter", "Lm Modifier_Letter", "Lo Other_Letter", "Mn Nonspacing_Mark",
+    "Mc Spacing_Mark", "Me Enclosing_Mark", "Nd Decimal_Number digit", "Nl Letter_Number", "No Other_Number", "Pc Connector_Punctuation", "Pd Dash_Punctuation", "Ps Open_Punctuation",
+    "Pe Close_Punctuation", "Pi Initial_Punctuation", "Pf Final_Punctuation", "Po Other_Punctuation", "Sm Math_Symbol", "Sc Currency_Symbol", "Sk Modifier_Symbol", "So Other_Symbol",
+    "Zs Space_Separator", "Zl Line_Separator", "Zp Paragraph_Separator", "Cc Control cntrl", "Cf Format", "Cs Surrogate", "Co Private_Use"];
+const _GROUPS: []str = ["L Letter", "M Mark Combining_Mark", "N Number", "P Punctuation punct", "S Symbol", "Z Separator", "C Other"];
+fn _has_word(list: str, w: str) -> bool {
+    var a = 0;
+    while a < list.len { var b = str_find_char(list, ' ', a); if b < 0 { b = list.len; } if list[a..b] == w { return true; } a = b + 1; }
+    return false;
+}
+fn _add_range(out: *Vec<i32>, a: i32, b: i32) { if out.len > 0 && *out.last() == a - 1 { *out.last() = b; } else { out.push(a); out.push(b); } }
+// Appends the characters with a property as sorted ranges: name "Lu", "Script=Greek", "Alphabetic"… false if unknown.
+fn uni_property(name: str, out: *Vec<i32>) -> bool {
+    let eq = str_find_char(name, '=', 0);
+    if eq == 0 { return false; }
+    let key = eq < 0 ? "" : name[..eq]; let v = eq < 0 ? name : name[eq + 1..];
+    if key == "Script" || key == "sc" || key == "Script_Extensions" || key == "scx" {
+        var r = _section(1);
+        let n = r.n(); var k = -1;
+        for i in 0..n { if _has_word(r.text(), v) { k = i; } }
+        if k < 0 || v.len == 0 { return false; }
+        if key[key.len - 1] == 'x' || key.len > 6 { _extended(&r, k, out); } else { _runs(&r, 1 << (k & 31), k >> 5, out); }
+        return true;
+    }
+    if key != "" && key != "General_Category" && key != "gc" { return false; }
+    var want: u32 = 0;
+    for i, c in _CATS { if _has_word(c, v) { want = 1 << i; } }
+    for g in _GROUPS { if _has_word(g, v) { for i, c in _CATS { if c[0] == g[0] { want |= 1 << i; } } } }
+    if v == "LC" || v == "Cased_Letter" { want = 1 << 1 | 1 << 2 | 1 << 3; }
+    if want != 0 { var r = _section(0); _runs(&r, want, 0, out); return true; }
+    if key != "" { return false; }
+    if v == "Any" { out.push(0); out.push(0x10FFFF); return true; }
+    if v == "ASCII" { out.push(0); out.push(127); return true; }
+    if v == "Assigned" { var r = _section(0); _runs(&r, ~(1 as u32), 0, out); return true; }
+    var r = _section(2);
+    let n = r.n();
+    for i in 0..n {
+        if _has_word(r.text(), v) && v.len > 0 { for x in _prop(i) { out.push(x); } return true; }
+        let m = r.n();
+        for j in 0..m * 2 { r.n(); }
+    }
+    return false;
+}
+fn _runs(r: *_Rd, want: u32, word: i32, out: *Vec<i32>) {        // ranges whose value is in the bit set `want` (values word * 32 …)
+    var c = 0;
+    while c < 0x110000 { let n = r.n(); let k = r.n(); if k >> 5 == word && (want >> (k & 31) & 1) != 0 { _add_range(out, c, c + n - 1); } c += n; }
+}
+// Characters with the script extension k: those of the script that have no entry of their own, and the entries that name it.
+fn _extended(r: *_Rd, k: i32, out: *Vec<i32>) {
+    var sets: Vec<bool>;
+    defer sets.free();
+    var x = _section(11);
+    for i in 0..x.n() { var has = false; for j in 0..x.n() { if x.n() == k { has = true; } } sets.push(has); }
+    var left = x.n();
+    var a = 0; var b = 0; var has = false;       // the current entry: a..b
+    if left > 0 { a = x.n(); b = a + x.n(); has = sets.get(x.n()); }
+    var c = 0;
+    while c < 0x110000 {
+        let end = c + r.n(); let same = r.n() == k;
+        while c < end {
+            if c >= b && left > 0 { left--; if left > 0 { a = b + x.n(); b = a + x.n(); has = sets.get(x.n()); } }
+            let inside = left > 0 && c >= a;
+            let to = left == 0 ? end : inside ? min(b, end) : min(a, end);
+            if inside ? has : same { _add_range(out, c, to - 1); }
+            c = to;
+        }
+    }
+}
+// Properties of strings ("RGI_Emoji"): single characters as ranges, longer ones as length, characters… false if unknown.
+fn uni_strings(name: str, out: *Vec<i32>, strs: *Vec<i32>) -> bool {
+    var r = _section(10);
+    let chars = new [r.n()]i32;
+    defer free(chars);
+    var at = 0;
+    for &c in chars { at += r.n(); *c = at; }
+    var found = false;
+    for i in 0..r.n() {
+        let me = name == "RGI_Emoji" || r.p_is(name);
+        r.text();
+        found |= me;
+        var c = 0;
+        for j in 0..r.n() { c += r.n(); let n = r.n(); if me { out.push(c); out.push(c + n - 1); } c += n; }
+        var last: [16]i32;
+        for j in 0..r.n() {
+            let keep = r.n(); let n = r.n();
+            for q in 0..n { last[keep + q] = chars[r.n()]; }
+            if me { strs.push(keep + n); for q in 0..keep + n { strs.push(last[q]); } }
+        }
+    }
+    return found;
+}
+// ---- normalization ----
+struct _Dec { c: i32, kind: i32, a: i32, b: i32 }
+var _decs: []_Dec;
+struct _Pair { a: i32, b: i32, c: i32 }
+var _pairs: []_Pair;                             // sorted: a + b composes to c
+var _ccc: []i32;                                 // triples: first, last, rank
+var _compat: []_Dec;                             // c; a = first position in _compat_to, b = count
+var _compat_to: Vec<i32>;
+fn _pair_less(x: *_Pair, y: *_Pair) -> bool { return x.a != y.a ? x.a < y.a : x.b < y.b; }
+fn _norm_init() {
+    if _decs.len > 0 { return; }
+    var r = _section(7);
+    _decs = new [r.n()]_Dec;
+    var at = 0; var np = 0;
+    for &e in _decs { e.c = at + r.n(); at = e.c; e.kind = r.n(); e.a = e.c + r.s(); if e.kind != 0 { e.b = r.n(); } if e.kind == 1 { np++; } }
+    _pairs = new [np]_Pair;
+    np = 0;
+    for &e in _decs { if e.kind == 1 { _pairs[np] = _Pair { a: e.a, b: e.b, c: e.c }; np++; } }
+    sort(_pairs, _pair_less);
+    r = _section(8);
+    _ccc = new [r.n() * 3]i32;
+    at = 0;
+    for var i = 0; i < _ccc.len; i += 3 { _ccc[i] = at + r.n(); at = _ccc[i]; _ccc[i + 1] = at + r.n() - 1; _ccc[i + 2] = r.n(); }
+}
+fn _rank(c: i32) -> i32 {                        // 0: a starter
+    if c < 0x300 { return 0; }
+    var lo = 0; var hi = _ccc.len / 3;
+    while lo < hi { let m = (lo + hi) >> 1; if _ccc[m * 3 + 1] < c { lo = m + 1; } else { hi = m; } }
+    return lo * 3 < _ccc.len && c >= _ccc[lo * 3] ? _ccc[lo * 3 + 2] : 0;
+}
+fn _dec_find(t: []_Dec, c: i32) -> *_Dec {
+    var lo = 0; var hi = t.len;
+    while lo < hi { let m = (lo + hi) >> 1; if t[m].c < c { lo = m + 1; } else { hi = m; } }
+    return lo < t.len && t[lo].c == c ? &t[lo] : null;
+}
+fn _put_dec(out: *Vec<i32>, c: i32, compat: bool) {
+    if c < 128 { out.push(c); return; }
+    if c >= 0xAC00 && c < 0xD7A4 {               // Hangul syllables are computed
+        let s = c - 0xAC00;
+        out.push(0x1100 + s / 588); out.push(0x1161 + s % 588 / 28);
+        if s % 28 != 0 { out.push(0x11A7 + s % 28); }
+        return;
+    }
+    if compat { let e = _dec_find(_compat, c); if e != null { for i in 0..e.b { out.push(_compat_to.get(e.a + i)); } return; } }
+    let e = _dec_find(_decs, c);
+    if e == null { out.push(c); return; }
+    _put_dec(out, e.a, compat);                  // at most a few levels deep
+    if e.kind != 0 { _put_dec(out, e.b, compat); }
+}
+fn str_normalize(s: *Str, compose: bool, compat: bool) -> *Str {
+    str_flat(s);
+    var plain = true;
+    for i in 0..s.len { if str_at(s, i) > (compose && !compat ? 0x2FF : 127) { plain = false; break; } }
+    if plain { return s; }
+    _norm_init();
+    if compat && _compat.len == 0 {
+        var r = _section(9);
+        _compat = new [r.n()]_Dec;
+        var at = 0; var prev = 0;
+        for &e in _compat { e.c = at + r.n(); at = e.c; e.b = r.n(); e.a = _compat_to.len; for i in 0..e.b { prev += r.s(); _compat_to.push(prev); } }
+    }
+    var v: Vec<i32>;
+    var i = 0;
+    while i < s.len { let c = str_cp(s, i); i += c > 0xFFFF ? 2 : 1; _put_dec(&v, c, compat); }
+    for k in 1..v.len {                          // canonical order: sort runs of marks by rank
+        let c = v.data[k]; let rk = _rank(c);
+        if rk == 0 { continue; }
+        var j = k;
+        while j > 0 && _rank(v.data[j - 1]) > rk { v.data[j] = v.data[j - 1]; j--; }
+        v.data[j] = c;
+    }
+    if compose {
+        var n = 0; var start = -1; var last = 0;             // last: rank of the previous character kept after `start`
+        for k in 0..v.len {
+            let c = v.data[k]; let rk = _rank(c);
+            if start >= 0 && (last < rk || (last == 0 && start == n - 1)) {
+                let x = _compose(v.data[start], c);
+                if x != 0 { v.data[start] = x; continue; }
+            }
+            if rk == 0 { start = n; }
+            last = rk;
+            v.data[n] = c; n++;
+        }
+        v.len = n;
+    }
+    var u: Units;
+    for c in v.items() { u.put(c); }
+    v.free();
+    return u.str();
+}
+fn _compose(a: i32, b: i32) -> i32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28; }
+    if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return a + b - 0x11A7; }
+    var lo = 0; var hi = _pairs.len;
+    while lo < hi { let m = (lo + hi) >> 1; let p = &_pairs[m]; if p.a < a || (p.a == a && p.b < b) { lo = m + 1; } else { hi = m; } }
+    return lo < _pairs.len && _pairs[lo].a == a && _pairs[lo].b == b ? _pairs[lo].c : 0;
+}

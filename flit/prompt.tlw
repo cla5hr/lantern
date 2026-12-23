@@ -1,0 +1,537 @@
+// The prompt of bin/flit.tlw: a line editor with history, colours and completion on the terminal's separate screen (only there do
+// all keys arrive). What was written is kept here, line by line, and goes to the normal screen at the end.
+import "lib/std.tlw";
+import "lib/cli.tlw";
+import "flit/engine.tlw";
+import "flit/show.tlw";
+import "flit/tool.tlw";
+
+const _PAST = "/home/.flit_history";             // one entry per line; a newline within one is the character 30
+const _KEEP = 3000;                              // lines of output, entries of the history
+const _WORDS = ["await", "async", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield"];
+const _HELP = `Type JavaScript and press Enter; what comes out is shown. A line that is not
+finished goes on in the next one. _ is the last value.
+
+  Up, Down        what you typed before, beginning with what is there
+  Tab             completes names of variables, properties and files
+  Page Up, Down   looks back
+  Esc             stops a running script, empties the line
+  Ctrl+L          clears the screen
+  Ctrl+D          leaves, as does leave()
+
+Besides the language there are read, write, append, files, remove, makeFolder,
+ask, wait and console. For example:
+  files().filter(f => f.size > 10000).map(f => f.name)
+  write('squares.txt', [1, 2, 3].map(x => x * x).join('\n'))
+flit -h in the terminal tells more.`;
+
+var _vm: *Vm;
+var _cols: i32; var _high: i32;
+var _lines: Vec<str>; var _rows: Vec<str>;       // the output: as it was written; as it fits into the width
+var _open: bool;                                 // the last line has no end yet
+var _shown: Vec<str>;                            // what each row of the screen shows
+var _line: Vec<u8>; var _at: i32;                // what is being typed, the cursor in it
+var _mark: str; var _code: bool; var _typing: bool;
+var _hints: Vec<str>;
+var _past: Vec<str>; var _here: i32; var _stem: i32;                 // the history, the place in it, how much of the line was typed
+var _back: i32;                                  // rows scrolled back
+var _ahead: Vec<i32>;                            // keys that came while a script was running
+var _since: i32; var _drawn: i32; var _halt: bool;
+
+// ---- the screen -----------------------------------------------------------------------------------------------
+fn _wrap(s: str, out: *Vec<str>) {               // cuts a line into rows; colours go on in the next one
+    var sb: StrBuf; var ink: StrBuf; var n = 0; var i = 0;
+    while i < s.len {
+        if s[i] == 27 {
+            var j = i; while j < s.len && s[j] != 'm' { j++; }
+            j = min(j + 1, s.len);
+            if s[i..j] == "\x1b[0m" { ink.clear(); } else { ink.add(s[i..j]); }
+            sb.add(s[i..j]); i = j;
+            continue;
+        }
+        if n == _cols { if ink.len > 0 { sb.add("\x1b[0m"); } out.push(str_dup(sb.str())); sb.clear(); sb.add(ink.str()); n = 0; }
+        let c = s[i] as i32;
+        if c == 9 { let k = min(8 - n % 8, _cols - n); for t in 0..k { sb.add_byte(' '); } n += k; i++; continue; }
+        if c < 32 || c == 127 { sb.add_byte('?'); i++; n++; continue; }
+        sb.add_byte(c); i++; n++;
+        while i < s.len && (s[i] & 0xC0) == 0x80 { sb.add_byte(s[i]); i++; }
+    }
+    out.push(sb.str());
+    ink.free();
+}
+fn _drop(v: *Vec<str>) { for t in v.items() { free(t); } v.clear(); }
+fn _out(s: str) {
+    var at = 0;
+    while at < s.len {
+        var n = str_find_char(s, '\n', at); let whole = n >= 0; if !whole { n = s.len; }
+        if _open {
+            var sb: StrBuf; let old = _lines.pop(); sb.add(old); sb.add(s[at..n]); free(old); _lines.push(sb.str());
+            _drop(&_rows); for t in _lines.items() { _wrap(t, &_rows); }
+        }
+        else { _lines.push(str_dup(s[at..n])); _wrap(s[at..n], &_rows); }
+        _open = !whole;
+        at = n + 1;
+    }
+    if _lines.len > _KEEP + 500 {
+        for i in 0..500 { free(_lines.get(i)); }
+        memcopy(_lines.data, _lines.data + 500, (_lines.len - 500) * sizeof(str)); _lines.len -= 500;
+        _drop(&_rows); for t in _lines.items() { _wrap(t, &_rows); }
+    }
+    if _since != 0 && time_ms() - _drawn > 60 { _draw(); }
+}
+fn _size() {
+    let c = max(cli_cols(), 20);
+    _high = max(cli_rows(), 4);
+    if _shown.len != _high || c != _cols { _drop(&_shown); for i in 0.._high { _shown.push(str_dup("\x01")); } cli_out.add("\x1b[2J"); }
+    if c != _cols { _cols = c; _drop(&_rows); for t in _lines.items() { _wrap(t, &_rows); } }
+}
+fn _word(c: i32) -> bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128; }
+// Colours a script. Returns what is open at its end: 0 nothing, a quote, '*' a comment
+fn _paint(s: str, sb: *StrBuf) -> i32 {
+    var i = 0; var value = false; var braces: Vec<i32>; var open = 0;                   // value: something stands before that can be divided
+    while i < s.len {
+        let c = s[i] as i32; let from = i;
+        if c == '/' && i + 1 < s.len && s[i + 1] == '/' { while i < s.len && s[i] != 10 { i++; } _bit(sb, 8, s[from..i]); continue; }
+        if c == '/' && i + 1 < s.len && s[i + 1] == '*' {
+            let n = str_find(s, "*/", i + 2); i = n < 0 ? s.len : n + 2;
+            if n < 0 { open = '*'; }
+            _bit(sb, 8, s[from..i]); continue;
+        }
+        if c == '"' || c == '\'' || c == '`' || c == '}' && braces.len > 0 && *braces.last() == 1 || c == '/' && !value {
+            let q = c == '}' ? '`' as i32 : c; var inside = false; var shut = false;
+            if c == '}' { braces.pop(); }
+            i++;
+            while i < s.len {
+                let d = s[i] as i32;
+                if d == '\\' { i = min(i + 2, s.len); continue; }
+                if d == 10 && q != '`' { break; }
+                if q == '/' { if d == '[' { inside = true; } if d == ']' { inside = false; } }
+                i++;
+                if d == q && !inside { shut = true; break; }
+                if q == '`' && d == '$' && i < s.len && s[i] == '{' { i++; braces.push(1); shut = true; break; }
+            }
+            if q == '/' && shut { while i < s.len && s[i] >= 'a' && s[i] <= 'z' { i++; } }
+            if !shut && (q == '`' || i >= s.len) && q != '/' { open = q; }
+            _bit(sb, 10, s[from..i]);
+            value = braces.len == 0 || *braces.last() != 1 || s[i - 1] != '{';
+            continue;
+        }
+        if is_digit(c) { while i < s.len && (_word(s[i]) || s[i] == '.') { i++; } _bit(sb, 11, s[from..i]); value = true; continue; }
+        if _word(c) {
+            while i < s.len && _word(s[i]) { i++; }
+            let w = s[from..i]; var known = false;
+            if from == 0 || s[from - 1] != '.' { for k in _WORDS { if k == w { known = true; } } }
+            if known { _bit(sb, 13, w); } else { sb.add(w); }
+            value = !known || w == "this" || w == "true" || w == "false" || w == "null" || w == "undefined" || w == "super";
+            continue;
+        }
+        if c == '{' { braces.push(0); } else if c == '}' && braces.len > 0 { braces.pop(); }
+        if c > 32 { value = c == ')' || c == ']' || c == '}'; }
+        sb.add_byte(c); i++;
+    }
+    braces.free();
+    return open;
+}
+fn _bit(sb: *StrBuf, ink: i32, s: str) {         // a colour ends with its line, so that every line can stand alone
+    var at = 0;
+    loop {
+        var n = str_find_char(s, '\n', at); if n < 0 { n = s.len; }
+        if n > at { format(sb, "\x1b[38;5;", ink, "m", s[at..n], "\x1b[0m"); }
+        if n >= s.len { return; }
+        sb.add("\n"); at = n + 1;
+    }
+}
+// The text being typed as rows, with the mark in front; where the cursor is
+fn _typed(out: *Vec<str>, y: *i32, x: *i32) {
+    let s = _line.items() as str;
+    var sb: StrBuf;
+    if _code { _paint(s, &sb); } else { sb.add(s); }
+    let t = sb.str(); let w = utf8_len(_mark);
+    var at = 0; var plain = 0;
+    loop {
+        var n = str_find_char(t, '\n', at); if n < 0 { n = t.len; }
+        var end = str_find_char(s, '\n', plain); if end < 0 { end = s.len; }
+        var r: StrBuf;
+        format(&r, "\x1b[38;5;14m", plain == 0 ? _mark : "… ", "\x1b[0m", t[at..n]);
+        if _at >= plain && _at <= end { let k = w + utf8_len(s[plain.._at]); *y = out.len + k / _cols; *x = k % _cols; }
+        _wrap(r.str(), out);
+        r.free();
+        if n >= t.len { break; }
+        at = n + 1; plain = end + 1;
+    }
+    while *y >= out.len { out.push(str_dup("")); }                    // the cursor behind a full row
+    sb.free();
+}
+fn _draw() {
+    _size();
+    _drawn = time_ms();
+    var v: Vec<str>; var y = 0; var x = 0;
+    if _typing { _typed(&v, &y, &x); for h in _hints.items() { v.push(str_dup(h)); } }
+    else if _since != 0 && _drawn - _since > 400 { v.push(str_dup("\x1b[38;5;8mrunning; Esc stops it\x1b[0m")); }
+    let all = _rows.len + v.len;
+    _back = max(0, min(_back, all - _high));
+    var top = max(0, all - _high) - _back;
+    if _typing && _back == 0 && _rows.len + y < top { top = _rows.len + y; }
+    for i in 0.._high {
+        let k = top + i;
+        let s = k < _rows.len ? _rows.get(k) : k < all ? v.get(k - _rows.len) : "";
+        if s == _shown.get(i) { continue; }
+        cli_at(i, 0); cli_out.add("\x1b[2K\x1b[0m"); cli_out.add(s); cli_out.add("\x1b[0m");
+        free(_shown.get(i)); *_shown.at(i) = str_dup(s);
+    }
+    y += _rows.len - top;
+    if _typing && y < _high { cli_at(y, x); cli_out.add("\x1b[?25h"); } else { cli_out.add("\x1b[?25l"); }
+    cli_flush();
+    _drop(&v); v.free();
+}
+
+// ---- typing ---------------------------------------------------------------------------------------------------
+fn _key(ms: i32) -> i32 { if _ahead.len > 0 { let k = _ahead.get(0); _ahead.remove(0); return k; } return cli_key(ms); }
+fn _put(s: str) { for i in 0..s.len { _line.insert(_at + i, s[i]); } _at += s.len; }
+fn _cut(from: i32, to: i32) { for i in from..to { _line.remove(from); } _at = from; }
+fn _set(s: str) { _line.clear(); _at = 0; _put(s); }
+fn _left(i: i32) -> i32 { var k = i - 1; while k > 0 && (_line.get(k) & 0xC0) == 0x80 { k--; } return max(k, 0); }
+fn _right(i: i32) -> i32 { var k = i + 1; while k < _line.len && (_line.get(k) & 0xC0) == 0x80 { k++; } return min(k, _line.len); }
+fn _start(i: i32) -> i32 { return str_rfind_char((_line.items() as str)[..i], '\n') + 1; }
+fn _end(i: i32) -> i32 { let n = str_find_char(_line.items() as str, '\n', i); return n < 0 ? _line.len : n; }
+fn _walk(d: i32) {                               // up or down: within the text, then through the history
+    let a = _start(_at); let b = _end(_at); let col = _at - a;
+    if d < 0 && a > 0 { let c = _start(a - 1); _at = min(c + col, a - 1); return; }
+    if d > 0 && b < _line.len { _at = min(b + 1 + col, _end(b + 1)); return; }
+    if !_code { return; }
+    if _here == _past.len { _stem = _line.len; }
+    let stem = str_dup((_line.items() as str)[..min(_stem, _line.len)]);
+    var k = _here + d;
+    while k >= 0 && k < _past.len && !str_starts(_past.get(k), stem) { k += d; }
+    if k >= 0 && k < _past.len { _here = k; _set(_past.get(k)); } else if d > 0 { _here = _past.len; _set(stem); }
+    free(stem);
+}
+fn _remember(s: str) {
+    if str_trim(s).len == 0 || _past.len > 0 && *_past.last() == s { return; }
+    _past.push(str_dup(s));
+    var sb: StrBuf; for c in s { sb.add_byte(c == 10 ? 30 : c); } sb.add("\n");
+    let h = file_open(_PAST, 4);
+    if h >= 0 { write_all(h, sb.str()); file_close(h); }
+    sb.free();
+}
+fn _recall() {
+    let t = file_read(_PAST, null) as str;
+    var at = 0;
+    while at < t.len {
+        var n = str_find_char(t, '\n', at); if n < 0 { n = t.len; }
+        if n > at { let s = str_dup(t[at..n]); for i in 0..s.len { if s[i] == 30 { s.ptr[i] = 10; } } _past.push(s); }
+        at = n + 1;
+    }
+    free(t);
+    if _past.len > _KEEP {                       // the file must not grow for ever
+        let k = _past.len - _KEEP / 2; var sb: StrBuf;
+        for i in k.._past.len { for c in _past.get(i) { sb.add_byte(c == 10 ? 30 : c); } sb.add("\n"); }
+        file_write(_PAST, sb.str() as []u8); sb.free();
+    }
+    _here = _past.len;
+}
+// Lets a text be typed into _line. false: the input has ended. turn: timers and promises go on meanwhile
+fn _edit(mark: str, code: bool, turn: bool) -> bool {
+    let old = _mark; let was = _code;
+    _mark = mark; _code = code; _typing = true; _line.clear(); _at = 0; _here = _past.len; _back = 0;
+    var r = false;
+    loop {
+        var ms = 500;
+        if turn { let n = tool_turn(_vm, _failed); if tool_left { break; } if n >= 0 { ms = max(1, min(n, 500)); } }
+        if _ahead.len == 0 && pipe_ready(0) <= 0 { _draw(); }
+        let k = _key(ms);
+        if k == 0 { continue; }
+        if k < 0 { break; }
+        if k != Key.PageUp && k != Key.PageDown { _back = 0; }
+        if _hints.len > 0 { _drop(&_hints); }
+        if k != Key.Up && k != Key.Down { if k != Key.Left && k != Key.Right && k != Key.Enter { _here = _past.len; } }
+        match k {
+            Key.Enter, 10 => { if !code || _whole() { r = true; break; } _at = _line.len; _put("\n"); _indent(); }
+            Key.Up => _walk(-1), Key.Down => _walk(1),
+            Key.Left => _at = _left(_at), Key.Right => _at = _right(_at),
+            Key.Home, 1 => _at = _start(_at), Key.End, 5 => _at = _end(_at),
+            Key.Backspace => { if _at > 0 { _cut(_left(_at), _at); } }
+            Key.Delete => { if _at < _line.len { _cut(_at, _right(_at)); } }
+            4 => { if _line.len == 0 { break; } if _at < _line.len { _cut(_at, _right(_at)); } }
+            21 => _cut(_start(_at), _at), 11 => { let a = _at; _cut(a, _end(a)); }
+            23 => { var a = _at; while a > 0 && !_word(_line.get(a - 1)) { a--; } while a > 0 && _word(_line.get(a - 1)) { a--; } _cut(a, _at); }
+            12 => { _drop(&_lines); _drop(&_rows); _open = false; }
+            Key.PageUp => _back += _high - 1, Key.PageDown => _back = max(0, _back - _high + 1),
+            Key.Escape => _set(""),
+            Key.Tab => { if code { _complete(); } }
+            else => {
+                if k < 32 || k == 127 || k >= 256 && k <= 300 { continue; }
+                if code && (k == '}' || k == ')' || k == ']') {        // back by one step if only space is in front
+                    let a = _start(_at); var blank = a > 0; for i in a.._at { if _line.get(i) != ' ' { blank = false; } }
+                    if blank && _at - a >= 2 { _cut(_at - 2, _at); }
+                }
+                var b: [4]u8; _put(b[..utf8_put(&b[0], k & 0x1FFFFF)]);           // characters that have the number of a key come with 0x200000 added
+            }
+        }
+    }
+    _typing = false;
+    _drop(&_hints);
+    _mark = old; _code = was;
+    return r;
+}
+fn _indent() {                                   // a new line starts two places further in for every line that opens more than it closes
+    var n = 0; var k = 0;
+    for c in _line.items() {
+        if c == '{' || c == '(' || c == '[' { k++; } else if c == '}' || c == ')' || c == ']' { k--; }
+        else if c == 10 { n = max(0, n + (k > 0 ? 1 : k < 0 ? -1 : 0)); k = 0; }
+    }
+    for i in 0..max(0, min(n, 20)) { _put("  "); }
+}
+fn _message(sb: *StrBuf) { let e = _vm.exc; _vm.exc = undef(); let m = is_obj(e) ? data_of(as_obj(e), k_message) : undef(); if is_str(m) { str_out(as_str(m), sb); } }
+fn _fits(a: str, s: str, z: str) -> bool {       // is a + s + z a script?
+    var sb: StrBuf; format(&sb, a, s, z);
+    let c = compile_script(_vm, source_new(sb.str(), "", 1), Jf.Program, null);
+    sb.free(); _vm.exc = undef();
+    return c != null;
+}
+fn _whole() -> bool {                            // is it finished, or is something missing at the end?
+    let s = _line.items() as str;
+    var sb: StrBuf; let open = _paint(s, &sb); sb.free();
+    if open == '*' || open == '`' { return false; }
+    if _start(_at) > 0 && _at == _line.len && _start(_at) == _line.len { return true; }           // an empty line ends it in any case
+    if compile_script(_vm, source_new(s, "", 1), Jf.Program, null) != null { return true; }
+    var m: StrBuf; _message(&m);
+    let more = m.str() == "Unexpected end of input" || m.str() == "missing ) after argument list" && _open_at_end(s);
+    m.free();
+    return !more;
+}
+fn _open_at_end(s: str) -> bool { return !_fits("", s, ")") && _fits("", s, " 0)") || _fits("", s, ")"); }
+
+// ---- completion -----------------------------------------------------------------------------------------------
+fn _look(vm: *Vm, o0: *Obj, name: str) -> Val {  // a property without running anything; undefined if that isn't possible
+    var o = o0; let k = str_utf8(name); var i: u32 = 0;
+    let p = key_of(vm, js_str(k), &i);
+    while o != null && o.c.cls != Cls.Proxy {
+        var v: Val; var attr = 0;
+        if own_look(vm, o, p, i, &v, &attr) == 1 { return (attr & Pa.Accessor) != 0 ? undef() : v; }
+        o = o.shape.proto;
+    }
+    return undef();
+}
+fn _home(vm: *Vm, v: Val) -> *Obj {              // where the properties of a value are
+    if is_obj(v) { return as_obj(v); }
+    if is_num(v) { return vm.number_proto; }
+    match v.len { Vt.Str => return vm.string_proto, Vt.Bool => return vm.boolean_proto, Vt.Sym => return vm.symbol_proto, Vt.Big => return vm.bigint_proto, else => return null, }
+}
+fn _offer(v: *Vec<str>, name: str, stem: str) {
+    if !str_starts(name, stem) || name.len == 0 || is_digit(name[0]) { return; }
+    for c in name { if !_word(c) && c != '.' && c != '/' && c != '-' && c != ' ' { return; } }
+    for t in v.items() { if t == name { return; } }
+    v.push(str_dup(name));
+}
+fn _offer_keys(vm: *Vm, o0: *Obj, stem: str, v: *Vec<str>) {
+    var o = o0;
+    while o != null && o.c.cls != Cls.Proxy {
+        let keys = own_keys(vm, o, KeysOf.Strings);
+        if keys == null { vm.exc = undef(); return; }
+        for i in 0..min(keys.elen, 5000) { var sb: StrBuf; str_out(as_str(keys.elems[i]), &sb); if _is_name(sb.str()) { _offer(v, sb.str(), stem); } sb.free(); }
+        if stem.len == 0 && v.len > 0 && o.shape.proto == vm.object_proto { return; }    // what every object has only when it is asked for
+        o = o.shape.proto;
+    }
+}
+fn _is_name(s: str) -> bool { for c in s { if !_word(c) { return false; } } return true; }
+fn _complete() {
+    let vm = _vm; let s = (_line.items() as str)[.._at];
+    var v: Vec<str>; var stem = "";
+    var sb: StrBuf; let open = _paint(s, &sb); sb.free();
+    if open == '\'' || open == '"' {              // within a text: a file
+        let from = str_rfind_char(s, open) + 1; let cut = str_rfind_char(s, '/') + 1;
+        let dir = cut > from ? s[from..cut] : ".";
+        stem = s[max(from, cut)..];
+        var list: Vec<DirEntry>;
+        if dir_list(dir, &list) >= 0 { for &e in list.items() { var n: StrBuf; n.add(e.name); if e.dir { n.add("/"); } _offer(&v, n.str(), stem); n.free(); } dir_free(&list); }
+    } else {
+        var a = _at; while a > 0 && _word(s[a - 1]) { a--; }
+        stem = s[a..];
+        if a > 0 && s[a - 1] == '.' && !(a > 1 && s[a - 2] == '.') {
+            var names: Vec<str>; var e = a - 1; var root = -1; var o: *Obj = null;
+            loop {
+                if e > 0 && s[e - 1] == '?' { e--; }
+                if e > 0 && (s[e - 1] == '\'' || s[e - 1] == '"' || s[e - 1] == '`') { o = vm.string_proto; break; }
+                if e > 0 && s[e - 1] == ']' && names.len == 0 { o = vm.array_proto; break; }
+                var b = e; while b > 0 && _word(s[b - 1]) { b--; }
+                if b == e { break; }
+                names.push(s[b..e]);
+                if b > 0 && s[b - 1] == '.' { e = b - 1; continue; }
+                root = b; break;
+            }
+            if root >= 0 {
+                let n = names.pop();
+                if n == "this" { o = vm.global; }
+                else { let j = own_find(vm.lex, str_atom(str_utf8(n)) as PKey); o = _home(vm, j >= 0 ? vm.lex.slots[j] : _look(vm, vm.global, n)); }
+            }
+            while o != null && names.len > 0 { o = _home(vm, _look(vm, o, names.pop())); }
+            names.free();
+            if o != null { _offer_keys(vm, o, stem, &v); }
+        }
+        else if stem.len > 0 { _offer_keys(vm, vm.lex, stem, &v); _offer_keys(vm, vm.global, stem, &v); for k in _WORDS { _offer(&v, k, stem); } }
+    }
+    if v.len == 0 { cli_beep(330, 60); return; }
+    sort(v.items(), _less);
+    var same = v.get(0).len;                     // how far they all agree
+    for t in v.items() { var k = 0; while k < min(same, t.len) && t[k] == v.get(0)[k] { k++; } same = k; }
+    if same > stem.len { let t = str_dup(v.get(0)[stem.len..same]); _put(t); free(t); }
+    else if v.len > 1 {
+        var wide = 0; for t in v.items() { wide = max(wide, utf8_len(t) + 2); }
+        let n = max(1, _cols / wide); let high = min((v.len + n - 1) / n, max(3, _high / 2));
+        for y in 0..high {
+            var r: StrBuf; r.add("\x1b[38;5;8m");
+            for x in 0..n { let k = y + x * ((v.len + n - 1) / n); if k < v.len { cli_pad(&r, v.get(k), wide); } }
+            if y == high - 1 && high < (v.len + n - 1) / n { r.clear(); format(&r, "\x1b[38;5;8m… ", v.len, " in all"); }
+            r.add("\x1b[0m"); _hints.push(r.str());
+        }
+    }
+    _drop(&v); v.free();
+}
+fn _less(a: *str, b: *str) -> bool { return str_cmp(*a, *b) < 0; }
+
+// ---- running --------------------------------------------------------------------------------------------------
+fn _poll(vm: *Vm) -> bool {                      // now and then while a script runs
+    while pipe_ready(0) > 0 { let k = cli_key(0); if k == Key.Escape || k == 3 { _halt = true; _ahead.clear(); return true; } if k > 0 { _ahead.push(k); } }
+    if time_ms() - _drawn > 200 { _draw(); }
+    return false;
+}
+fn _failed(vm: *Vm) {
+    let e = vm.exc; vm.exc = undef();
+    if tool_left { return; }
+    if _halt { _halt = false; _out("\x1b[38;5;8mstopped\x1b[0m\n"); return; }
+    var sb: StrBuf;
+    if is_obj(e) && as_obj(e).c.cls == Cls.Error { show_val(vm, e, &sb, true, _cols); } else { sb.add("\x1b[38;5;9mthrown:\x1b[0m "); show_val(vm, e, &sb, true, _cols); }
+    sb.add("\n");
+    _out(sb.str());
+    sb.free();
+}
+fn _has_word(s: str, w: str) -> bool {
+    var i = 0;
+    loop { i = str_find(s, w, i); if i < 0 { return false; } if (i == 0 || !_word(s[i - 1])) && (i + w.len >= s.len || !_word(s[i + w.len])) { return true; } i += w.len; }
+}
+// Statements with await outside of any function: they become the body of an async function, which returns the value of the last
+// one. What they declare is to stay: "const a = await f(); a.b" turns into "var a; (async () => { a = await f(); return (a.b)})()"
+fn _async_body(s: str, src: *StrBuf) -> bool {
+    var body: StrBuf; var names: StrBuf; var depth = 0; var i = 0; var fresh = true; var paren = false; var named = false;
+    var last = 0;                                // where the last statement begins in body; -1: it is a declaration
+    while i < s.len {
+        let c = s[i] as i32;
+        if c == '"' || c == '\'' || c == '`' { let from = i; i++; while i < s.len && s[i] != c { i += s[i] == '\\' ? 2 : 1; } i = min(i + 1, s.len); body.add(s[from..i]); fresh = false; continue; }
+        if c == '/' && i + 1 < s.len && (s[i + 1] == '/' || s[i + 1] == '*') {
+            let n = s[i + 1] == '/' ? str_find_char(s, '\n', i) : str_find(s, "*/", i + 2) + 2;
+            i = n < i ? s.len : n; body.add(" ");
+            continue;
+        }
+        if depth == 0 && (c == ';' || c == '\n') { if paren { paren = false; body.add(")"); } body.add_byte(c); if paren { body.add(";"); } fresh = true; i++; continue; }
+        if c <= ' ' { body.add_byte(c); i++; continue; }
+        if fresh && depth == 0 {
+            fresh = false; last = body.len;
+            let k = str_starts(s[i..], "const ") ? 6 : str_starts(s[i..], "let ") || str_starts(s[i..], "var ") ? 4 : 0;
+            if k > 0 {
+                last = -1; i += k;
+                while i < s.len && s[i] == ' ' { i++; }
+                var j = i; while j < s.len && _word(s[j]) { j++; }
+                if j > i { format(&names, "var ", s[i..j], "; "); } else { paren = true; body.add("("); }
+                continue;
+            }
+            var j = i + (str_starts(s[i..], "async function") ? 14 : str_starts(s[i..], "function") ? 8 : str_starts(s[i..], "class") ? 5 : 0);
+            while j > i && j < s.len && (s[j] == ' ' || s[j] == '*') { j++; }
+            var e = j; while e < s.len && _word(s[e]) { e++; }
+            if e > j && j > i { format(&names, "var ", s[j..e], "; "); format(&body, s[j..e], " = "); last = -1; named = true; }
+        }
+        if c == '(' || c == '[' || c == '{' { depth++; } else if c == ')' || c == ']' || c == '}' { depth--; if depth == 0 && c == '}' && !paren { fresh = true; } }
+        body.add_byte(c); i++;
+        if named && fresh { body.add(";"); named = false; }
+    }
+    if paren { body.add(")"); }
+    let b = body.str();
+    var done = false;
+    if last >= 0 {
+        var e = b.len; while e > last && (b[e - 1] <= ' ' || b[e - 1] == ';') { e--; }
+        var t: StrBuf; format(&t, names.str(), "(async () => {", b[..last], "return (", b[last..e], "\n)})()");
+        if _fits("", t.str(), "") { src.add(t.str()); done = true; }
+        t.free();
+    }
+    if !done { format(src, names.str(), "(async () => {", b, "\n})()"); if !_fits("", src.str(), "") { src.clear(); } else { done = true; } }
+    body.free(); names.free();
+    return done;
+}
+fn _run(s: str) {
+    let vm = _vm; let t = str_trim(s);
+    var src: StrBuf; var waits = false;
+    if t.len > 1 && t[0] == '{' && t[t.len - 1] == '}' && _fits("(", s, "\n)") { format(&src, "(", s, "\n)"); }       // an object, not a block
+    else if _has_word(s, "await") && !(_fits("", s, "") && _fits("class _ { static { ", s, "\n} }")) {       // not only within functions (a static block knows no other await)
+        // await at the outermost level: the text becomes the body of an async function; a declaration stays one
+        if _fits("(async () => (", s, "\n))()") { format(&src, "(async () => (", s, "\n))()"); waits = true; }
+        else { waits = _async_body(s, &src); }
+    }
+    if src.len == 0 { src.add(s); }
+    _since = max(time_ms(), 1); _drawn = _since; _halt = false;
+    vm.fuel = 0;
+    var r = eval_script(vm, src.str(), "prompt", 1);
+    src.free();
+    if is_exc(r) { _failed(vm); }
+    else {
+        if waits && is_obj(r) && as_obj(r).c.cls == Cls.Promise {
+            let p = as_obj(r); promise_handled(p);
+            vm.ret = r;                          // keeps it from being collected
+            def(vm.global, atom("_") as PKey, r, Pa.Hidden);
+            loop {
+                let ms = tool_turn(vm, _failed);
+                if promise_state(p) != 0 || tool_left { break; }
+                if ms < 0 { _out("\x1b[38;5;8mwaits for something that never comes\x1b[0m\n"); break; }
+                let k = cli_key(max(1, min(ms, 200)));
+                if k < 0 { sleep(max(1, min(ms, 200))); }              // the input has ended, but the script has not
+                if k == Key.Escape { _out("\x1b[38;5;8mnot waiting any more\x1b[0m\n"); break; }
+                if k > 0 { _ahead.push(k); }
+                if time_ms() - _drawn > 200 { _draw(); }
+            }
+            r = undef();
+            if promise_state(p) == 1 { r = promise_result(p); } else if promise_state(p) == 2 { vm.exc = promise_result(p); _failed(vm); }
+        }
+        if _open { _out("\n"); }
+        if !is_undef(r) {
+            def(vm.global, atom("_") as PKey, r, Pa.Hidden);
+            var sb: StrBuf; show_val(vm, r, &sb, true, _cols); sb.add("\n"); _out(sb.str()); sb.free();
+        }
+    }
+    _since = 0;
+}
+fn _ask_here(out: *str) -> bool {                // ask() in a script
+    if _open { let q = _lines.pop(); _drop(&_rows); for t in _lines.items() { _wrap(t, &_rows); } _open = false; _mark = q; } else { _mark = str_dup(""); }
+    let q = _mark; let since = _since;
+    _since = 0;
+    let ok = _edit(q, false, false);
+    var sb: StrBuf; format(&sb, q, _line.items() as str, "\n"); _out(sb.str()); sb.free();
+    free(q); _since = since;
+    *out = _line.items() as str;
+    return ok;
+}
+fn prompt_run() -> i32 {
+    tool_out = _out; tool_ask = _ask_here; tool_colour = true;
+    _cols = max(cli_cols(), 20); tool_width = _cols; _high = max(cli_rows(), 4);
+    let none: []str = null;
+    _vm = tool_new(none);
+    _vm.on_poll = _poll; _vm.again = true;
+    _recall();
+    cli_screen(true);
+    _out("\x1b[1mFlit\x1b[0m\x1b[38;5;8m: type JavaScript. help explains, Tab completes, Ctrl+D leaves.\x1b[0m\n");
+    while !tool_left && _edit("> ", true, true) {
+        let s = str_dup(_line.items() as str); let t = str_trim(s);
+        tool_width = _cols;
+        var sb: StrBuf; var p: StrBuf; _paint(s, &p);
+        var at = 0; let x = p.str();
+        loop { var n = str_find_char(x, '\n', at); if n < 0 { n = x.len; } format(&sb, "\x1b[38;5;14m", at == 0 ? "> " : "… ", "\x1b[0m", x[at..n], "\n"); if n >= x.len { break; } at = n + 1; }
+        _out(sb.str()); sb.free(); p.free();
+        _remember(s);
+        if (t == "help" || t == ".help" || t == "help()" || t == "?") && is_undef(_look(_vm, _vm.global, "help")) { _out(_HELP); _out("\n"); }
+        else if t == "exit" || t == "quit" || t == ".exit" || t == "leave" { free(s); break; }
+        else if t.len > 0 { _run(s); }
+        free(s);
+    }
+    cli_screen(false);
+    for t in _lines.items() { cli_out.add(t); cli_out.add("\n"); cli_spill(); }          // stays to be read on the normal screen
+    cli_flush();
+    return tool_code;
+}

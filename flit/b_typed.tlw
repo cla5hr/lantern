@@ -1,0 +1,820 @@
+// ArrayBuffer, the typed arrays, DataView, and their interface for native code.
+// ArrayBuffer: data = *Buffer. Typed array: data = its ArrayBuffer object, raw = address of element 0,
+// len = elements, aux = kind; after the buffer was detached raw is null and len 0. DataView: the same, len in bytes.
+import "flit/b_help.tlw";
+import "flit/b_array.tlw";
+import "flit/b_libm.tlw";
+
+enum Tk { I8 = 0, U8, U8C, I16, U16, I32, U32, F32, F64, BI64, BU64, F16, Count }
+struct Buffer { p: *u8, len: i32, own: bool, max: i32, flex: bool }                    // Obj.data of an ArrayBuffer; memory from rt_alloc. flex: resizable, all of max is there from the start
+struct TypedInfo { p: *u8, len: i32, bytes: i32, kind: i32, buffer: *Obj }             // len in elements
+const _SIZE: [12]u8 = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 2];
+const _NAMES: []str = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Float16Array"];
+var _protos: [12]*Obj; var _ctors: [12]*Obj;
+fn _mark() { for p in _protos { gc_mark(p as *Cell); } for p in _ctors { gc_mark(p as *Cell); } }
+fn typed_size(kind: i32) -> i32 { return _SIZE[kind]; }
+
+// ---- single elements ----
+fn _half(h: i32) -> f64 {
+    let e = (h >> 10) & 31; let m = h & 1023;
+    let v = e == 31 ? (m == 0 ? infinity() : nan()) : e == 0 ? m * 5.960464477539063e-8 : f64_make(0, (e + 1008) as u32 << 20 | m as u32 << 10);
+    return (h & 0x8000) != 0 ? -v : v;
+}
+fn _to_half(d: f64) -> i32 {
+    let s = (f64_hi(d) >> 31) as i32 << 15;
+    if d != d { return 0x7E00; }
+    let a = abs(d);
+    if a >= 65520.0 { return s | 0x7C00; }
+    let e = max((f64_hi(a) as i32 >> 20) - 1023, -14);
+    let r = rint(a * f64_make(0, (10 - e + 1023) as u32 << 20)) as i32;              // 0 … 2048 units of 2^(e-10)
+    return s | ((e + 14) << 10) + r;
+}
+fn elem_load(p: *u8, kind: i32) -> Val {         // p must be aligned
+    match kind {
+        Tk.I8 => return js_int(*(p as *i8)), Tk.U8, Tk.U8C => return js_int(*p), Tk.I16 => return js_int(*(p as *i16)), Tk.U16 => return js_int(*(p as *u16)),
+        Tk.I32 => return js_int(*(p as *i32)), Tk.U32 => return js_num(*(p as *u32)), Tk.F32 => return js_num(*(p as *f32)), Tk.F64 => return js_num(*(p as *f64)),
+        Tk.F16 => return js_num(_half(*(p as *u16))),
+        else => return big_from_64(*(p as *u32), *(p as *u32 + 1), kind == Tk.BI64),
+    }
+}
+fn is_big_kind(kind: i32) -> bool { return kind == Tk.BI64 || kind == Tk.BU64; }
+fn elem_convert(vm: *Vm, v: Val, kind: i32) -> Val {             // to a number or BigInt as the kind needs; Exc
+    if is_big_kind(kind) { return to_big(vm, v); }
+    if is_num(v) { return v; }
+    var d = 0.0;
+    return to_num(vm, v, &d) ? js_num(d) : exc();
+}
+fn elem_store(p: *u8, kind: i32, v: Val) {       // v from elem_convert
+    if is_int(v) {
+        let i = as_int(v);
+        match kind {
+            Tk.I8, Tk.U8 => { *p = i; return; }
+            Tk.U8C => { *p = max(0, min(255, i)); return; }
+            Tk.I16, Tk.U16 => { *(p as *u16) = i; return; }
+            Tk.I32, Tk.U32 => { *(p as *i32) = i; return; }
+            else => {}
+        }
+    }
+    if is_big_kind(kind) { var lo: u32 = 0; var hi: u32 = 0; big_to_64(v, &lo, &hi); *(p as *u32) = lo; *(p as *u32 + 1) = hi; return; }
+    let d = as_num(v);
+    match kind {
+        Tk.F64 => *(p as *f64) = d,
+        Tk.F32 => *(p as *f32) = d,
+        Tk.F16 => *(p as *u16) = _to_half(d),
+        Tk.U8C => *p = d != d ? 0 : rint(max(0.0, min(255.0, d))) as i32,
+        Tk.I8, Tk.U8 => *p = to_int32(d),
+        Tk.I16, Tk.U16 => *(p as *u16) = to_int32(d),
+        else => *(p as *i32) = to_int32(d),
+    }
+}
+fn typed_get(o: *Obj, i: i32) -> Val { return i as u32 < o.len ? elem_load(o.raw + i * _SIZE[o.aux], o.aux) : undef(); }
+fn typed_put(vm: *Vm, o: *Obj, i: i32, v: Val) -> bool {         // false = exception. Writes outside are ignored
+    let x = elem_convert(vm, v, o.aux);
+    if is_exc(x) { return false; }
+    if i as u32 < o.len { elem_store(o.raw + i * _SIZE[o.aux], o.aux, x); }
+    return true;
+}
+
+// ---- buffers ----
+fn buffer_of(o: *Obj) -> *Buffer { return o.data as *Buffer; }
+fn _finish_buffer(o: *Obj) { let b = buffer_of(o); if b != null { if b.own && b.p != null { free(b.p); } free(b); o.data = null; } }
+fn _wrap(vm: *Vm, proto: *Obj, p: *u8, len: i32) -> *Obj {
+    let o = obj_with(vm, Cls.ArrayBuffer, proto);
+    o.data = new Buffer { p: p, len: len, own: true };
+    gc_external(len);
+    return o;
+}
+fn buffer_new(vm: *Vm, p: *u8, len: i32) -> *Obj { return _wrap(vm, vm.proto_slots[Ps.Buffer], p, len); }     // takes over p, which came from rt_alloc
+// Views of a resizable buffer: where they begin and how long they are meant to be (-1: up to its end, whatever that is). raw and
+// len are set again whenever the buffer changes its size; raw = null while a view lies outside, as for a detached buffer.
+struct _Flex { off: i32, len: i32, buffer: *Obj }
+var _flex: Map<*Obj, _Flex>;
+fn _finish_view(o: *Obj) { if _flex.len > 0 { _flex.remove(o); } }
+fn _place(o: *Obj, f: *_Flex) {
+    let b = buffer_of(f.buffer); let size = o.c.cls == Cls.DataView ? 1 : _SIZE[o.aux] as i32;
+    if b.p == null || f.off > b.len || f.len >= 0 && f.off + f.len * size > b.len { o.raw = null; o.len = 0; return; }
+    o.raw = b.p + f.off;
+    o.len = (f.len >= 0 ? f.len : (b.len - f.off) / size) as u32;
+}
+fn _follow(o: *Obj, buffer: *Obj, off: i32, len: i32) { let f = _flex.slot(o); *f = _Flex { off: off, len: len, buffer: buffer }; _place(o, f); }
+fn typed_flex(o: *Obj) -> bool { return _flex.len > 0 && _flex.has(o); }               // may its length change?
+fn typed_placed(o: *Obj) -> bool { let f = _flex.len > 0 ? _flex.get(o) : null; if f == null { return false; } _place(o, f); return true; }
+fn _start(o: *Obj) -> i32 { let f = _flex.len > 0 ? _flex.get(o) : null; return f != null ? f.off : _offset(o); }
+fn _tracks(o: *Obj) -> bool { let f = _flex.len > 0 ? _flex.get(o) : null; return f != null && f.len < 0; }
+fn _alloc(vm: *Vm, proto: *Obj, len: f64) -> *Obj {              // zeroed; null = exception
+    if !(len >= 0.0 && room(len)) { throw_range(vm, len > 9000000000000.0 ? "Invalid array buffer length" : "Array buffer allocation failed"); return null; }
+    let n = len as i32;
+    if n > 65536 && !gc_can((n + 15) & ~7) { throw_range(vm, "Array buffer allocation failed"); return null; }
+    ticks(n >> 8);                               // here and below: so that a loop of few but large steps looks at the clock
+    let p = rt_alloc((n + 15) & ~7);
+    memfill(p, 0, (n + 15) & ~7);
+    return _wrap(vm, proto, p, n);
+}
+var _gone: *Obj;
+fn _detach_view(c: *Cell) { if c.kind == Ck.Obj && (c.cls == Cls.TypedArray || c.cls == Cls.DataView) { let o = c as *Obj; if o.data == _gone as *void { o.raw = null; o.len = 0; } } }
+fn buffer_detach(o: *Obj) { let b = buffer_of(o); b.p = null; b.len = 0; o.aux = 1; _gone = o; gc_each(_detach_view); _gone = null; }                 // the memory now belongs to the caller
+fn _index_arg(vm: *Vm, v: Val, out: *f64, what: str) -> bool {   // ToIndex with the given complaint
+    var d = 0.0;
+    if !to_int(vm, v, &d) { return false; }
+    if d < 0.0 || d > 9007199254740991.0 { if what.len > 0 { throw_range(vm, what); } else { fail(vm, vm.range_error, "Invalid typed array length: ", js_num(d), ""); } return false; }
+    *out = d;
+    return true;
+}
+fn _array_buffer(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor ArrayBuffer requires 'new'"); }
+    let nt = vm.new_target;
+    var n = 0.0;
+    if !_index_arg(vm, arg(args, 0), &n, "Invalid array buffer length") { return exc(); }
+    var most = -1.0;
+    if is_obj(arg(args, 1)) {
+        let m = get(vm, args[1], atom("maxByteLength"));
+        if is_exc(m) || !is_undef(m) && !_index_arg(vm, m, &most, "Invalid array buffer max length") { return exc(); }
+    }
+    if most >= 0.0 && n > most { return throw_range(vm, "Invalid array buffer max length"); }
+    vm.new_target = nt;
+    let p = proto_from_ctor(vm, vm.proto_slots[Ps.Buffer]);
+    let o = p == null ? null : most < 0.0 ? _alloc(vm, p, n) : _alloc_flex(vm, p, n as i32, most);
+    return o == null ? exc() : js_obj(o);
+}
+fn _alloc_flex(vm: *Vm, proto: *Obj, len: i32, most: f64) -> *Obj {
+    let o = _alloc(vm, proto, most);
+    if o != null { let b = buffer_of(o); b.len = len; b.max = most as i32; b.flex = true; }
+    return o;
+}
+fn _buf_most(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this_buffer(vm, this, "ArrayBuffer.prototype.maxByteLength"); if o == null { return exc(); } let b = buffer_of(o); return js_int(b.flex && o.aux == 0 ? b.max : b.len); }
+fn _buf_resize(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this_buffer(vm, this, "ArrayBuffer.prototype.resize");
+    if o == null { return exc(); }
+    let b = buffer_of(o);
+    if !b.flex { return wrong_this(vm, "ArrayBuffer.prototype.resize", this); }
+    var n = 0.0;
+    if !_index_arg(vm, arg(args, 0), &n, "ArrayBuffer.prototype.resize: Invalid length parameter") { return exc(); }
+    if o.aux != 0 { return throw_type(vm, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer"); }
+    if n > b.max { return throw_range(vm, "ArrayBuffer.prototype.resize: Invalid length parameter"); }
+    ticks(abs(b.len - n as i32) >> 8);
+    if n < b.len { memfill(b.p + n as i32, 0, b.len - n as i32); }
+    b.len = n as i32;
+    for &e in _flex.entries() { if e.used && e.val.buffer == o { _place(e.key, &e.val); } }
+    return undef();
+}
+fn _this_buffer(vm: *Vm, v: Val, name: str) -> *Obj { if is_obj(v) && as_obj(v).c.cls == Cls.ArrayBuffer && as_obj(v).data != null { return as_obj(v); } wrong_this(vm, name, v); return null; }
+fn _is_view(vm: *Vm, this: Val, args: []Val) -> Val { let v = arg(args, 0); return js_bool(is_obj(v) && (as_obj(v).c.cls == Cls.TypedArray || as_obj(v).c.cls == Cls.DataView)); }
+fn _buf_length(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this_buffer(vm, this, "ArrayBuffer.prototype.byteLength"); return o == null ? exc() : js_int(buffer_of(o).len); }
+fn _buf_detached(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this_buffer(vm, this, "ArrayBuffer.prototype.detached"); return o == null ? exc() : js_bool(o.aux != 0); }
+fn _buf_fixed(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this_buffer(vm, this, "ArrayBuffer.prototype.resizable"); return o == null ? exc() : js_bool(buffer_of(o).flex); }
+fn _buf_slice(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this_buffer(vm, this, "ArrayBuffer.prototype.slice");
+    if o == null { return exc(); }
+    if o.aux != 0 { return throw_type(vm, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer"); }
+    let n = buffer_of(o).len;
+    var a = 0.0; var b = 0.0;
+    if !to_rel(vm, arg(args, 0), n, 0.0, &a) || !to_rel(vm, arg(args, 1), n, n, &b) { return exc(); }
+    let len = max(b - a, 0.0);
+    let dflt = get(vm, js_obj(vm.proto_slots[Ps.Buffer]), k_constructor);
+    let c = species(vm, o, dflt);
+    if is_exc(c) { return c; }
+    var r: *Obj = null;
+    if same_bits(c, dflt) { r = _alloc(vm, vm.proto_slots[Ps.Buffer], len); if r == null { return exc(); } }
+    else {
+        let v = construct(vm, c, [js_num(len)], c);
+        if is_exc(v) { return v; }
+        r = _this_buffer(vm, v, "ArrayBuffer.prototype.slice");
+        if r == null { return exc(); }
+        if r == o { return throw_type(vm, "ArrayBuffer subclass returned this from species constructor"); }
+        if r.aux != 0 || buffer_of(r).len < len { return throw_type(vm, "Species constructor returned a too small ArrayBuffer"); }
+    }
+    if o.aux != 0 { return throw_type(vm, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer"); }
+    memcopy(buffer_of(r).p, buffer_of(o).p + a as i32, max(min(len as i32, buffer_of(o).len - a as i32), 0));
+    return js_obj(r);
+}
+fn _buf_transfer(vm: *Vm, this: Val, args: []Val) -> Val { return _transfer(vm, this, args, true); }
+fn _buf_transfer_fixed(vm: *Vm, this: Val, args: []Val) -> Val { return _transfer(vm, this, args, false); }
+fn _transfer(vm: *Vm, this: Val, args: []Val, keep: bool) -> Val {
+    let o = _this_buffer(vm, this, "ArrayBuffer.prototype.transfer");
+    if o == null { return exc(); }
+    var n = buffer_of(o).len as f64;
+    if !is_undef(arg(args, 0)) && !_index_arg(vm, args[0], &n, "Invalid array buffer length") { return exc(); }
+    if o.aux != 0 { return throw_type(vm, "Cannot perform ArrayBuffer.prototype.transfer on a detached ArrayBuffer"); }
+    let b = buffer_of(o);
+    let flex = b.flex && keep;
+    if n == b.len && flex == b.flex { let p = b.p; let most = b.max; buffer_detach(o); let r = buffer_new(vm, p, n as i32); buffer_of(r).flex = flex; buffer_of(r).max = most; return js_obj(r); }
+    if flex && n > b.max { return throw_range(vm, "Invalid array buffer length"); }
+    let r = flex ? _alloc_flex(vm, vm.proto_slots[Ps.Buffer], n as i32, b.max) : _alloc(vm, vm.proto_slots[Ps.Buffer], n);
+    if r == null { return exc(); }
+    memcopy(buffer_of(r).p, b.p, min(b.len, n as i32));
+    let p = b.p;
+    buffer_detach(o);
+    free(p);
+    return js_obj(r);
+}
+
+// ---- making typed arrays ----
+fn _over(vm: *Vm, proto: *Obj, kind: i32, buffer: *Obj, offset: i32, len: i32) -> *Obj {
+    let o = obj_with(vm, Cls.TypedArray, proto);
+    o.data = buffer; o.aux = kind; o.raw = buffer_of(buffer).p + offset; o.len = len as u32;
+    if buffer_of(buffer).flex { _follow(o, buffer, offset, len); }
+    return o;
+}
+fn _fresh(vm: *Vm, proto: *Obj, kind: i32, len: f64) -> *Obj {
+    if len * _SIZE[kind] > 1000000000.0 { if len > 4294967296.0 { fail(vm, vm.range_error, "Invalid typed array length: ", js_num(len), ""); } else { throw_range(vm, "Array buffer allocation failed"); } return null; }
+    let b = _alloc(vm, vm.proto_slots[Ps.Buffer], len * _SIZE[kind]);
+    return b == null ? null : _over(vm, proto, kind, b, 0, len as i32);
+}
+fn typed_new(vm: *Vm, kind: i32, len: i32) -> *Obj { return _fresh(vm, _protos[kind], kind, len); }          // zeroed, with a buffer of its own; null = exception
+fn typed_over(vm: *Vm, kind: i32, buffer: *Obj, offset: i32, len: i32) -> *Obj { return _over(vm, _protos[kind], kind, buffer, offset, len); }    // offset must be a multiple of the element size
+fn typed_info(v: Val, out: *TypedInfo) -> bool { // also for DataView (kind U8) and ArrayBuffer
+    if !is_obj(v) { return false; }
+    let o = as_obj(v);
+    match o.c.cls {
+        Cls.TypedArray => { *out = TypedInfo { p: o.raw, len: o.len as i32, bytes: o.len as i32 * _SIZE[o.aux], kind: o.aux, buffer: o.data as *Obj }; return true; }
+        Cls.DataView => { *out = TypedInfo { p: o.raw, len: o.len as i32, bytes: o.len as i32, kind: Tk.U8, buffer: o.data as *Obj }; return true; }
+        Cls.ArrayBuffer => { let b = buffer_of(o); if b == null { return false; } *out = TypedInfo { p: b.p, len: b.len, bytes: b.len, kind: Tk.U8, buffer: o }; return true; }
+        else => return false,
+    }
+}
+fn canonical_num(k: PKey) -> bool {              // is this key a number as text ("1.5", "-0", "NaN")? A typed array has no such properties
+    if k == null || k.kind != Ck.Str { return false; }
+    let s = k as *Str;
+    if s.len == 0 { return false; }
+    let c = str_at(s, 0);
+    if !is_digit(c) && c != '-' && c != 'I' && c != 'N' { return false; }
+    return str_is(s, "-0") || str_same(num_to_str(str_to_num(s)), s);
+}
+fn typed_like(vm: *Vm, o: *Obj, buffer: *Obj) -> *Obj {         // the same view of another buffer
+    let r = obj_with(vm, o.c.cls, o.c.cls == Cls.DataView ? vm.proto_slots[Ps.View] : _protos[o.aux]);
+    r.data = buffer; r.aux = o.aux; r.raw = buffer_of(buffer).p + _offset(o); r.len = o.len;
+    if buffer_of(buffer).flex { _follow(r, buffer, _start(o), _tracks(o) ? -1 : o.len as i32); }
+    return r;
+}
+fn typed_gone(o: *Obj) -> bool { return o.raw == null; }
+fn _abstract(vm: *Vm, this: Val, args: []Val) -> Val { return throw_type(vm, "Abstract class TypedArray not directly constructable"); }
+fn _copy_into(vm: *Vm, to: *Obj, at: i32, from: *Obj) -> bool {  // all of `from`, converted; the space was checked
+    if is_big_kind(to.aux) != is_big_kind(from.aux) { throw_type(vm, "Cannot mix BigInt and other types, use explicit conversions"); return false; }
+    let n = from.len as i32; let a = _SIZE[to.aux] as i32; let b = _SIZE[from.aux] as i32;
+    let d = to.raw + at * a;
+    ticks(n >> 3);
+    if to.aux == from.aux || (is_big_kind(to.aux)) || (to.aux != Tk.U8C && to.aux < Tk.F32 && from.aux < Tk.F32 && a == b) { memcopy(d, from.raw, n * a); return true; }
+    var s = from.raw;
+    var t: *u8 = null;
+    if d < s + n * b && s < d + n * a { t = rt_alloc(max(n * b, 8)); memcopy(t, s, n * b); s = t; }          // overlapping
+    for i in 0..n { elem_store(d + i * a, to.aux, elem_load(s + i * b, from.aux)); }
+    if t != null { free(t); }
+    return true;
+}
+fn _typed(vm: *Vm, this: Val, args: []Val) -> Val {
+    let kind = as_int(fn_data(vm));
+    let name = _NAMES[kind]; let size = _SIZE[kind] as i32;
+    if !newing(vm) { var sb: StrBuf; format(&sb, "Constructor ", name, " requires 'new'"); let e = throw_type(vm, sb.str()); sb.free(); return e; }
+    var proto = _protos[kind];
+    let x = arg(args, 0);
+    var count = 0.0;                             // a bad length is reported before newTarget.prototype is looked at
+    if !is_obj(x) && !_index_arg(vm, x, &count, "") { return exc(); }
+    if as_obj(vm.new_target) != vm.callee { proto = proto_from_ctor(vm, proto); if proto == null { return exc(); } }
+    if !is_obj(x) {
+        let o = _fresh(vm, proto, kind, count);
+        return o == null ? exc() : js_obj(o);
+    }
+    let src = as_obj(x);
+    if src.c.cls == Cls.ArrayBuffer && src.data != null {
+        var off = 0.0; var n = 0.0;
+        if !_index_arg(vm, arg(args, 1), &off, "Start offset is too large:") { return exc(); }
+        if num_rem(off, size) != 0.0 { return _align(vm, "start offset of ", name, size); }
+        let given = !is_undef(arg(args, 2));
+        if given && !_index_arg(vm, args[2], &n, "") { return exc(); }
+        if src.aux != 0 { return throw_type(vm, "Cannot perform Construct on a detached ArrayBuffer"); }
+        let bytes = buffer_of(src).len;
+        if !given && buffer_of(src).flex {
+            if off > bytes { return fail(vm, vm.range_error, "Start offset ", js_num(off), " is outside the bounds of the buffer"); }
+            n = -1.0;
+        } else if !given {
+            if bytes % size != 0 { return _align(vm, "byte length of ", name, size); }
+            if off > bytes { return fail(vm, vm.range_error, "Start offset ", js_num(off), " is outside the bounds of the buffer"); }
+            n = (bytes - off) / size;
+        } else if off + n * size > bytes { return fail(vm, vm.range_error, "Invalid typed array length: ", js_num(n), ""); }
+        return js_obj(_over(vm, proto, kind, src, off as i32, n as i32));
+    }
+    if src.c.cls == Cls.TypedArray {
+        if typed_gone(src) { return throw_type(vm, "Cannot perform Construct on a detached ArrayBuffer"); }
+        let o = _fresh(vm, proto, kind, src.len);
+        return o == null || !_copy_into(vm, o, 0, src) ? exc() : js_obj(o);
+    }
+    let list = _listed(vm, x, "TypedArray's constructor");
+    if list == null { return exc(); }
+    let o = _fresh(vm, proto, kind, list.elen);
+    if o == null { return exc(); }
+    for i in 0..list.elen { if !typed_put(vm, o, i, list.elems[i]) { return exc(); } }
+    return js_obj(o);
+}
+fn _align(vm: *Vm, what: str, name: str, size: i32) -> Val { var sb: StrBuf; format(&sb, what, name, " should be a multiple of ", size); let e = throw_range(vm, sb.str()); sb.free(); return e; }
+fn _listed(vm: *Vm, x: Val, what: str) -> *Obj {            // the values of an iterable or array-like
+    let m = get(vm, x, sym_iterator as PKey);
+    if is_exc(m) { return null; }
+    if is_nullish(m) { let o = to_obj(vm, x); return o == null ? null : list_from(vm, js_obj(o)); }
+    if !callable(m) { var sb: StrBuf; format(&sb, what, " requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); throw_type(vm, sb.str()); sb.free(); return null; }
+    let l = arr_new(vm, 0);
+    var it: Iter;
+    if !iter_with(vm, x, m, &it) { return null; }
+    loop { var v = undef(); let r = iter_more(vm, &it, &v); if r < 0 { return null; } if r == 0 { return l; } arr_push(l, v); }
+}
+fn _this(vm: *Vm, v: Val, name: str) -> *Obj {   // ValidateTypedArray; null = exception
+    if !is_obj(v) || as_obj(v).c.cls != Cls.TypedArray { throw_type(vm, "this is not a typed array."); return null; }
+    if typed_gone(as_obj(v)) { var sb: StrBuf; format(&sb, "Cannot perform ", name, " on a detached ArrayBuffer"); throw_type(vm, sb.str()); sb.free(); return null; }
+    return as_obj(v);
+}
+fn _create(vm: *Vm, c: Val, args: []Val, need: f64, name: str) -> *Obj {          // TypedArrayCreate; need < 0: no check
+    let v = construct(vm, c, args, c);
+    if !is_exc(v) && name.len > 0 && !(is_obj(v) && as_obj(v).c.cls == Cls.TypedArray) { wrong_this(vm, name, v); return null; }
+    let o = is_exc(v) ? null : _this(vm, v, "%TypedArray%.prototype.constructor");
+    if o == null { return null; }
+    if need >= 0.0 && (o.len as f64) < need { throw_type(vm, "Derived TypedArray constructor created an array which was too small"); return null; }
+    return o;
+}
+fn _species(vm: *Vm, o: *Obj, args: []Val, need: f64) -> *Obj {
+    let d = js_obj(_ctors[o.aux]);
+    let c = species(vm, o, d);
+    if is_exc(c) { return null; }
+    if same_bits(c, d) && need >= 0.0 { return _fresh(vm, _protos[o.aux], o.aux, need); }
+    let r = _create(vm, c, args, need, "");
+    if r != null && is_big_kind(r.aux) != is_big_kind(o.aux) { throw_type(vm, "Content type of source and derived typed arrays differ"); return null; }
+    return r;
+}
+fn _from(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !constructor(this) { return fail_type(vm, "", this, " is not a constructor"); }
+    let f = arg(args, 1);
+    if !is_undef(f) && !need_fn(vm, f) { return exc(); }
+    if is_nullish(arg(args, 0)) { return not_iterable(vm, arg(args, 0)); }
+    let l = _listed(vm, args[0], "%TypedArray%.from");
+    if l == null { return exc(); }
+    let r = _create(vm, this, [js_int(l.elen)], l.elen, "%TypedArray%.from");
+    if r == null { return exc(); }
+    for i in 0..l.elen {
+        var v = l.elems[i];
+        if !is_undef(f) { v = call(vm, f, arg(args, 2), [v, js_int(i)]); if is_exc(v) { return v; } }
+        if !typed_put(vm, r, i, v) { return exc(); }
+    }
+    return js_obj(r);
+}
+fn _of(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !constructor(this) { return fail_type(vm, "", this, " is not a constructor"); }
+    let r = _create(vm, this, [js_int(args.len)], args.len, "%TypedArray%.of");
+    if r == null { return exc(); }
+    for i in 0..args.len { if !typed_put(vm, r, i, args[i]) { return exc(); } }
+    return js_obj(r);
+}
+
+// ---- %TypedArray%.prototype ----
+fn _view(vm: *Vm, v: Val, name: str) -> *Obj { if is_obj(v) && as_obj(v).c.cls == Cls.TypedArray { return as_obj(v); } wrong_this(vm, name, v); return null; }
+fn _buffer(vm: *Vm, this: Val, args: []Val) -> Val { let o = _view(vm, this, "get TypedArray.prototype.buffer"); return o == null ? exc() : js_obj(o.data as *Obj); }
+fn _byte_length(vm: *Vm, this: Val, args: []Val) -> Val { let o = _view(vm, this, "get TypedArray.prototype.byteLength"); return o == null ? exc() : js_int(o.len as i32 * _SIZE[o.aux]); }
+fn _offset(o: *Obj) -> i32 { return o.raw == null ? 0 : o.raw - buffer_of(o.data as *Obj).p; }
+fn _byte_offset(vm: *Vm, this: Val, args: []Val) -> Val { let o = _view(vm, this, "get TypedArray.prototype.byteOffset"); return o == null ? exc() : js_int(_offset(o)); }
+fn _length(vm: *Vm, this: Val, args: []Val) -> Val { let o = _view(vm, this, "get TypedArray.prototype.length"); return o == null ? exc() : js_int(o.len as i32); }
+fn _tag(vm: *Vm, this: Val, args: []Val) -> Val { return is_obj(this) && as_obj(this).c.cls == Cls.TypedArray ? text_val(_NAMES[as_obj(this).aux]) : undef(); }
+fn _at(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.at");
+    if o == null { return exc(); }
+    let n = o.len;
+    var i = 0.0;
+    if !to_int(vm, arg(args, 0), &i) { return exc(); }
+    if i < 0.0 { i += n; }
+    return i >= 0.0 && i < n ? typed_get(o, i as i32) : undef();
+}
+fn _set(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.TypedArray { return throw_type(vm, "this is not a typed array."); }
+    let o = as_obj(this);
+    var at = 0.0;
+    if !to_int(vm, arg(args, 1), &at) { return exc(); }
+    if at < 0.0 { return throw_range(vm, "offset is out of bounds"); }
+    if _this(vm, this, "%TypedArray%.prototype.set") == null { return exc(); }
+    let x = arg(args, 0);
+    if is_obj(x) && as_obj(x).c.cls == Cls.TypedArray {
+        let s = as_obj(x);
+        if typed_gone(s) { return throw_type(vm, "Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer"); }
+        if s.len + at > o.len { return throw_range(vm, "offset is out of bounds"); }
+        return _copy_into(vm, o, at as i32, s) ? undef() : exc();
+    }
+    let s = to_obj(vm, x);
+    var n = 0.0;
+    let all = o.len;
+    if s == null || !js_len_of(vm, s, &n) { return exc(); }
+    if n + at > all { return throw_range(vm, "offset is out of bounds"); }
+    for i in 0..n as i32 { let v = at_get(vm, s, i); if is_exc(v) || !typed_put(vm, o, at as i32 + i, v) { return exc(); } }
+    return undef();
+}
+fn _range(vm: *Vm, args: []Val, n: i32, a: *f64, b: *f64) -> bool { return to_rel(vm, arg(args, 0), n, 0.0, a) && to_rel(vm, arg(args, 1), n, n, b); }
+fn _subarray(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _view(vm, this, "%TypedArray%.prototype.subarray");
+    if o == null { return exc(); }
+    var a = 0.0; var b = 0.0;
+    let off = _start(o); let size = _SIZE[o.aux] as i32;
+    if _tracks(o) && is_undef(arg(args, 1)) {    // to the end stays to the end
+        if !to_rel(vm, arg(args, 0), o.len as i32, 0.0, &a) { return exc(); }
+        let r = _species(vm, o, [js_obj(o.data as *Obj), js_num(off + a * size)], -1.0);
+        return r == null ? exc() : js_obj(r);
+    }
+    if !_range(vm, args, o.len as i32, &a, &b) { return exc(); }
+    let r = _species(vm, o, [js_obj(o.data as *Obj), js_num(off + a * size), js_num(max(b - a, 0.0))], -1.0);
+    return r == null ? exc() : js_obj(r);
+}
+fn _slice(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.slice");
+    var a = 0.0; var b = 0.0;
+    if o == null || !_range(vm, args, o.len as i32, &a, &b) { return exc(); }
+    var n = max(b - a, 0.0);
+    let r = _species(vm, o, [js_num(n)], n);
+    if r == null { return exc(); }
+    if n == 0.0 { return js_obj(r); }
+    if _this(vm, this, "%TypedArray%.prototype.slice") == null { return exc(); }
+    n = min(b, o.len) - a;                       // it may be shorter now
+    if n <= 0.0 { return js_obj(r); }
+    let size = _SIZE[o.aux] as i32;
+    if r.aux == o.aux {
+        let from = o.raw + a as i32 * size; let bytes = n as i32 * size;
+        if r.data == o.data && r.raw > from { for i in 0..bytes { *(r.raw + i) = *(from + i); } } else { memcopy(r.raw, from, bytes); }          // a view of the same memory: byte after byte, as the standard has it
+        return js_obj(r);
+    }
+    for i in 0..n as i32 { if !typed_put(vm, r, i, typed_get(o, a as i32 + i)) { return exc(); } }
+    return js_obj(r);
+}
+fn _fill(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.fill");
+    if o == null { return exc(); }
+    let n = o.len as i32;                        // as it was before anything of the page ran
+    let v = elem_convert(vm, arg(args, 0), o.aux);
+    var a = 0.0; var b = 0.0;
+    if is_exc(v) || !_range(vm, args.len > 1 ? args[1..] : args[..0], n, &a, &b) || _this(vm, this, "%TypedArray%.prototype.fill") == null { return exc(); }
+    let size = _SIZE[o.aux] as i32; let from = a as i32; let to = min(b as i32, o.len as i32);
+    if from >= to { return this; }
+    ticks((to - from) >> 5);
+    let p = o.raw + from * size;
+    elem_store(p, o.aux, v);
+    if size == 1 { memfill(p, *p, to - from); } else if size == 4 { memfill32(p as *u32, *(p as *u32), to - from); }
+    else { var done = size; let all = (to - from) * size; while done < all { let k = min(done, all - done); memcopy(p + done, p, k); done += k; } }
+    return this;
+}
+fn _copy_within(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.copyWithin");
+    if o == null { return exc(); }
+    let n = o.len;
+    var to = 0.0; var a = 0.0; var b = 0.0;
+    if !to_rel(vm, arg(args, 0), n, 0.0, &to) || !to_rel(vm, arg(args, 1), n, 0.0, &a) || !to_rel(vm, arg(args, 2), n, n, &b) { return exc(); }
+    if min(b - a, n - to) <= 0.0 { return this; }
+    if _this(vm, this, "%TypedArray%.prototype.copyWithin") == null { return exc(); }
+    let k = min(min(b - a, n - to), min(o.len - a, o.len - to)); let size = _SIZE[o.aux] as i32;
+    ticks(k as i32 >> 5);
+    if k > 0.0 { memcopy(o.raw + to as i32 * size, o.raw + a as i32 * size, k as i32 * size); }
+    return this;
+}
+fn _swap(o: *Obj) {
+    let size = _SIZE[o.aux] as i32;
+    ticks(o.len as i32);
+    var i = 0; var j = o.len as i32 - 1;
+    var t: [2]u32;
+    while i < j { memcopy(&t, o.raw + i * size, size); memcopy(o.raw + i * size, o.raw + j * size, size); memcopy(o.raw + j * size, &t, size); i++; j--; }
+}
+fn _reverse(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this(vm, this, "%TypedArray%.prototype.reverse"); if o == null { return exc(); } _swap(o); return this; }
+fn _clone(vm: *Vm, o: *Obj) -> *Obj { let r = _fresh(vm, _protos[o.aux], o.aux, o.len); if r != null { memcopy(r.raw, o.raw, o.len as i32 * _SIZE[o.aux]); } return r; }
+fn _to_reversed(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this(vm, this, "%TypedArray%.prototype.toReversed"); let r = o == null ? null : _clone(vm, o); if r == null { return exc(); } _swap(r); return js_obj(r); }
+fn _with(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.with");
+    if o == null { return exc(); }
+    let n = o.len;
+    var i = 0.0;
+    if !to_int(vm, arg(args, 0), &i) { return exc(); }
+    if i < 0.0 { i += n; }
+    let v = elem_convert(vm, arg(args, 1), o.aux);
+    if is_exc(v) { return v; }
+    if i < 0.0 || i >= o.len { return throw_range(vm, "Invalid typed array index"); }
+    let r = o.len == n ? _clone(vm, o) : _fresh(vm, _protos[o.aux], o.aux, n);
+    if r == null { return exc(); }
+    if o.len != n { for j in 0..n as i32 { if j != i as i32 && !typed_put(vm, r, j, typed_get(o, j)) { return exc(); } } if i >= n { return js_obj(r); } }
+    elem_store(r.raw + i as i32 * _SIZE[r.aux], r.aux, v);
+    return js_obj(r);
+}
+fn _less(a: *f64, b: *f64) -> bool { let x = *a; let y = *b; if x < y { return true; } if x == y { return x == 0.0 && f64_hi(x) >> 31 > f64_hi(y) >> 31; } return x == x && y != y; }
+fn _less_big(a: *[2]u32, b: *[2]u32) -> bool { return (*a)[1] != (*b)[1] ? (*a)[1] < (*b)[1] : (*a)[0] < (*b)[0]; }
+fn _sort_in_place(vm: *Vm, o: *Obj, f: Val) -> bool {
+    let n = o.len as i32; let size = _SIZE[o.aux] as i32;
+    if n < 2 { return true; }
+    ticks(n);
+    if !is_undef(f) {
+        let l = arr_new(vm, n);
+        for i in 0..n { l.elems[i] = typed_get(o, i); }
+        if !merge_sort(vm, l.elems, n, 1, f) { return false; }
+        for i in 0..min(n, o.len as i32) { elem_store(o.raw + i * size, o.aux, l.elems[i]); }
+        return true;
+    }
+    if size == 1 {                               // count them
+        var c: [256]i32;
+        for i in 0..n { c[o.raw[i]]++; }
+        var at = 0;
+        for k in 0..256 { let b = o.aux == Tk.I8 ? (k + 128) & 255 : k; memfill(o.raw + at, b, c[b]); at += c[b]; }
+        return true;
+    }
+    if is_big_kind(o.aux) {
+        let p = slice_of(o.raw as *[2]u32, n);
+        let flip: u32 = o.aux == Tk.BI64 ? 0x80000000 : 0;
+        for &x in p { (*x)[1] ^= flip; }
+        sort(p, _less_big);
+        for &x in p { (*x)[1] ^= flip; }
+        return true;
+    }
+    if o.aux == Tk.F64 { sort(slice_of(o.raw as *f64, n), _less); return true; }
+    let t = new [n]f64;
+    for i in 0..n { t[i] = as_num(elem_load(o.raw + i * size, o.aux)); }
+    sort(t, _less);
+    for i in 0..n { elem_store(o.raw + i * size, o.aux, js_num(t[i])); }
+    free(t);
+    return true;
+}
+fn _cmp_ok(vm: *Vm, f: Val) -> bool { if is_undef(f) || callable(f) { return true; } fail_type(vm, "The comparison function must be either a function or undefined: ", f, ""); return false; }
+fn _sort(vm: *Vm, this: Val, args: []Val) -> Val { if !_cmp_ok(vm, arg(args, 0)) { return exc(); } let o = _this(vm, this, "%TypedArray%.prototype.sort"); return o == null || !_sort_in_place(vm, o, arg(args, 0)) ? exc() : this; }
+fn _to_sorted(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_cmp_ok(vm, arg(args, 0)) { return exc(); }
+    let o = _this(vm, this, "%TypedArray%.prototype.toSorted");
+    let r = o == null ? null : _clone(vm, o);
+    return r == null || !_sort_in_place(vm, r, arg(args, 0)) ? exc() : js_obj(r);
+}
+enum _S { Index, Last, Includes }
+fn _seek(vm: *Vm, this: Val, args: []Val, name: str, op: i32) -> Val {
+    let o = _this(vm, this, name);
+    if o == null { return exc(); }
+    let n = o.len; let x = arg(args, 0);
+    let no = op == _S.Includes ? js_bool(false) : js_int(-1);
+    if n == 0 { return no; }
+    var i = 0.0;
+    if op == _S.Last {
+        i = n - 1.0;
+        if args.len > 1 { if !to_int(vm, args[1], &i) { return exc(); } i = i < 0.0 ? i + n : min(i, n - 1.0); }
+        if is_num(x) && !is_big_kind(o.aux) { let k = _seek_num(o, i as i32, -1, -1, as_num(x)); return k < 0 ? no : js_int(k); }
+        while i >= 0.0 { if i < o.len && strict_eq(typed_get(o, i as i32), x) { return js_num(i); } i -= 1.0; }
+        return no;
+    }
+    if !to_rel(vm, arg(args, 1), n, 0.0, &i) { return exc(); }
+    if is_num(x) && !is_big_kind(o.aux) {
+        let d = as_num(x);
+        if d == d { let k = _seek_num(o, i as i32, min(n as i32, o.len as i32), 1, d); return k < 0 ? no : op == _S.Includes ? js_bool(true) : js_int(k); }
+    }
+    for k in i as i32..n as i32 {
+        if op == _S.Includes { if same_value_zero(typed_get(o, k), x) { return js_bool(true); } } else if k as u32 < o.len && strict_eq(typed_get(o, k), x) { return js_int(k); }
+    }
+    return no;
+}
+fn _seek_num(o: *Obj, from: i32, end: i32, step: i32, d: f64) -> i32 {                 // a number that is not NaN
+    var k = step < 0 ? min(from, o.len as i32 - 1) : from;
+    if step < 0 ? k <= end : k >= end { return -1; }
+    ticks(abs(end - k) >> 3);
+    let whole = d >= -2147483648.0 && d <= 4294967295.0 && d == floor(d);
+    if o.aux < Tk.F32 {                          // compare as the type has it
+        if !whole { return -1; }
+        let want = d >= 2147483648.0 ? (d - 4294967296.0) as i32 : d as i32;
+        if as_num(elem_of(o.aux, want)) != d { return -1; }
+        match _SIZE[o.aux] {
+            1 => { let p = o.raw; let b = (want & 255) as u8; while k != end { if p[k] == b { return k; } k += step; } }
+            2 => { let p = o.raw as *u16; let b = (want & 0xFFFF) as u16; while k != end { if p[k] == b { return k; } k += step; } }
+            else => { let p = o.raw as *i32; while k != end { if p[k] == want { return k; } k += step; } }
+        }
+        return -1;
+    }
+    if o.aux == Tk.F64 { let p = o.raw as *f64; while k != end { if p[k] == d { return k; } k += step; } return -1; }
+    while k != end { if as_num(typed_get(o, k)) == d { return k; } k += step; }
+    return -1;
+}
+fn elem_of(kind: i32, i: i32) -> Val { var t: [2]u32; elem_store(&t[0] as *u8, kind, js_int(i)); return elem_load(&t[0] as *u8, kind); }          // i as an element of this kind
+fn _index_of(vm: *Vm, this: Val, args: []Val) -> Val { return _seek(vm, this, args, "%TypedArray%.prototype.indexOf", _S.Index); }
+fn _last_index_of(vm: *Vm, this: Val, args: []Val) -> Val { return _seek(vm, this, args, "%TypedArray%.prototype.lastIndexOf", _S.Last); }
+fn _includes(vm: *Vm, this: Val, args: []Val) -> Val { return _seek(vm, this, args, "%TypedArray%.prototype.includes", _S.Includes); }
+enum _W { Each, Map, Filter, Some, Every, Find, FindIndex, FindLast, FindLastIndex }
+fn _walk(vm: *Vm, this: Val, args: []Val, name: str, op: i32) -> Val {
+    let o = _this(vm, this, name);
+    let f = arg(args, 0);
+    if o == null { return exc(); }
+    if op == _W.Map && !callable(f) { return fail_type(vm, "", f, " is not a function"); }
+    if !need_fn(vm, f) { return exc(); }
+    let n = o.len as i32;
+    let back = op == _W.FindLast || op == _W.FindLastIndex;
+    var out: *Obj = null;
+    if op == _W.Map { out = _species(vm, o, [js_int(n)], n); if out == null { return exc(); } }
+    let kept = op == _W.Filter ? arr_new(vm, 0) : null;
+    for k in 0..n {
+        let i = back ? n - 1 - k : k;
+        let v = typed_get(o, i);
+        let r = call(vm, f, arg(args, 1), [v, js_int(i), this]);
+        if is_exc(r) { return r; }
+        match op {
+            _W.Map => { if !typed_put(vm, out, i, r) { return exc(); } }
+            _W.Filter => { if to_bool(r) { arr_push(kept, v); } }
+            _W.Some => { if to_bool(r) { return js_bool(true); } }
+            _W.Every => { if !to_bool(r) { return js_bool(false); } }
+            _W.Find, _W.FindLast => { if to_bool(r) { return v; } }
+            _W.FindIndex, _W.FindLastIndex => { if to_bool(r) { return js_int(i); } }
+            else => {}
+        }
+    }
+    match op {
+        _W.Map => return js_obj(out),
+        _W.Filter => {
+            out = _species(vm, o, [js_int(kept.elen)], kept.elen);
+            if out == null { return exc(); }
+            for i in 0..kept.elen { if !typed_put(vm, out, i, kept.elems[i]) { return exc(); } }
+            return js_obj(out);
+        }
+        _W.Some => return js_bool(false),
+        _W.Every => return js_bool(true),
+        _W.FindIndex, _W.FindLastIndex => return js_int(-1),
+        else => return undef(),
+    }
+}
+fn _for_each(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.forEach", _W.Each); }
+fn _map(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.map", _W.Map); }
+fn _filter(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.filter", _W.Filter); }
+fn _some(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.some", _W.Some); }
+fn _every(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.every", _W.Every); }
+fn _find(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.find", _W.Find); }
+fn _find_index(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.findIndex", _W.FindIndex); }
+fn _find_last(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.findLast", _W.FindLast); }
+fn _find_last_index(vm: *Vm, this: Val, args: []Val) -> Val { return _walk(vm, this, args, "%TypedArray%.prototype.findLastIndex", _W.FindLastIndex); }
+fn _fold(vm: *Vm, this: Val, args: []Val, name: str, back: bool) -> Val {
+    let o = _this(vm, this, name);
+    if o == null || !need_fn(vm, arg(args, 0)) { return exc(); }
+    let n = o.len as i32;
+    var k = 0; var acc = arg(args, 1);
+    if args.len < 2 { if n == 0 { return throw_type(vm, "Reduce of empty array with no initial value"); } acc = typed_get(o, back ? n - 1 : 0); k = 1; }
+    while k < n {
+        let i = back ? n - 1 - k : k;
+        acc = call(vm, args[0], undef(), [acc, typed_get(o, i), js_int(i), this]);
+        if is_exc(acc) { return acc; }
+        k++;
+    }
+    return acc;
+}
+fn _reduce(vm: *Vm, this: Val, args: []Val) -> Val { return _fold(vm, this, args, "%TypedArray%.prototype.reduce", false); }
+fn _reduce_right(vm: *Vm, this: Val, args: []Val) -> Val { return _fold(vm, this, args, "%TypedArray%.prototype.reduceRight", true); }
+fn _join(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _this(vm, this, "%TypedArray%.prototype.join");
+    if o == null { return exc(); }
+    let n = o.len;
+    let sep = is_undef(arg(args, 0)) ? str_char(',') : to_str(vm, args[0]);
+    return sep == null ? exc() : array_join(vm, o, n, sep, false);
+}
+fn _locale(vm: *Vm, this: Val, args: []Val) -> Val { let o = _this(vm, this, "%TypedArray%.prototype.toLocaleString"); return o == null ? exc() : array_join(vm, o, o.len, str_char(','), true); }
+fn _iter(vm: *Vm, this: Val, name: str, kind: i32) -> Val {
+    let o = _this(vm, this, name);
+    if o == null { return exc(); }
+    let it = obj_with(vm, Cls.Iterator, vm.array_iterator_proto);
+    it.data = o; it.aux = kind;
+    return js_obj(it);
+}
+fn _keys(vm: *Vm, this: Val, args: []Val) -> Val { return _iter(vm, this, "%TypedArray%.prototype.keys", Itk.Keys); }
+fn typed_values(vm: *Vm, this: Val, args: []Val) -> Val { return _iter(vm, this, "%TypedArray%.prototype.values", Itk.Values); }
+fn _entries(vm: *Vm, this: Val, args: []Val) -> Val { return _iter(vm, this, "%TypedArray%.prototype.entries", Itk.Entries); }
+
+// ---- DataView ----
+fn _data_view(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor DataView requires 'new'"); }
+    let nt = vm.new_target;
+    let x = arg(args, 0);
+    if !is_obj(x) || as_obj(x).c.cls != Cls.ArrayBuffer || as_obj(x).data == null { return throw_type(vm, "First argument to DataView constructor must be an ArrayBuffer"); }
+    let b = as_obj(x);
+    var off = 0.0; var n = 0.0;
+    if !to_int(vm, arg(args, 1), &off) { return exc(); }
+    if off < 0.0 || off > 9007199254740991.0 { return fail(vm, vm.range_error, "Start offset ", js_num(off), " is outside the bounds of the buffer"); }
+    if b.aux != 0 { return throw_type(vm, "Cannot perform DataView on a detached ArrayBuffer"); }
+    let bytes = buffer_of(b).len;
+    if off > bytes { return fail(vm, vm.range_error, "Start offset ", js_num(off), " is outside the bounds of the buffer"); }
+    n = bytes - off;
+    let open = buffer_of(b).flex && is_undef(arg(args, 2));
+    if !is_undef(arg(args, 2)) { if !to_int(vm, args[2], &n) { return exc(); } if n < 0.0 || off + n > bytes { return fail(vm, vm.range_error, "Invalid DataView length ", js_num(n), ""); } }
+    vm.new_target = nt;
+    let p = proto_from_ctor(vm, vm.proto_slots[Ps.View]);
+    if p == null { return exc(); }
+    if b.aux != 0 { return throw_type(vm, "Cannot perform DataView on a detached ArrayBuffer"); }
+    if off > buffer_of(b).len { return fail(vm, vm.range_error, "Start offset ", js_num(off), " is outside the bounds of the buffer"); }
+    if !open && off + n > buffer_of(b).len { return fail(vm, vm.range_error, "Invalid DataView length ", js_num(n), ""); }
+    let o = obj_with(vm, Cls.DataView, p);
+    o.data = b; o.raw = buffer_of(b).p + off as i32; o.len = n as u32;
+    if buffer_of(b).flex { _follow(o, b, off as i32, open ? -1 : n as i32); }
+    return js_obj(o);
+}
+fn _this_view(vm: *Vm, v: Val, name: str) -> *Obj {
+    if !is_obj(v) || as_obj(v).c.cls != Cls.DataView { wrong_this(vm, name, v); return null; }
+    if as_obj(v).raw == null { var sb: StrBuf; format(&sb, "Cannot perform ", name, " on a detached ArrayBuffer"); throw_type(vm, sb.str()); sb.free(); return null; }
+    return as_obj(v);
+}
+fn _view_buffer(vm: *Vm, this: Val, args: []Val) -> Val { if !is_obj(this) || as_obj(this).c.cls != Cls.DataView { return wrong_this(vm, "DataView.prototype.buffer", this); } return js_obj(as_obj(this).data as *Obj); }
+fn _a_view(vm: *Vm, v: Val, name: str) -> *Obj { if !is_obj(v) || as_obj(v).c.cls != Cls.DataView { wrong_this(vm, name, v); return null; } return as_obj(v); }          // out of bounds or detached: 0 (what the standard says now; it used to be an error)
+fn _view_length(vm: *Vm, this: Val, args: []Val) -> Val { let o = _a_view(vm, this, "DataView.prototype.byteLength"); return o == null ? exc() : js_int(o.raw == null ? 0 : o.len as i32); }
+fn _view_offset(vm: *Vm, this: Val, args: []Val) -> Val { let o = _a_view(vm, this, "DataView.prototype.byteOffset"); return o == null ? exc() : js_int(o.raw == null ? 0 : _offset(o)); }
+const _VIEW_NAMES: []str = ["Int8", "Uint8", "", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64", "BigInt64", "BigUint64", "Float16"];
+fn _view_do(vm: *Vm, this: Val, args: []Val, write: bool) -> Val {
+    let kind = as_int(fn_data(vm)); let size = _SIZE[kind] as i32;
+    if !is_obj(this) || as_obj(this).c.cls != Cls.DataView { var sb: StrBuf; format(&sb, "DataView.prototype.", write ? "set" : "get", _VIEW_NAMES[kind]); wrong_this(vm, sb.str(), this); sb.free(); return exc(); }
+    var at = 0.0;
+    if !_index_arg(vm, arg(args, 0), &at, "Offset is outside the bounds of the DataView") { return exc(); }
+    var v = undef();
+    if write { v = elem_convert(vm, arg(args, 1), kind); if is_exc(v) { return v; } }
+    let little = to_bool(arg(args, write ? 2 : 1));
+    let o = _this_view(vm, this, "DataView method");
+    if o == null { return exc(); }
+    if at + size > o.len { return throw_range(vm, "Offset is outside the bounds of the DataView"); }
+    let p = o.raw + at as i32;
+    var t: [2]u32;                               // an aligned copy in machine order
+    let q = &t[0] as *u8;
+    if write {
+        elem_store(q, kind, v);
+        if little { memcopy(p, q, size); } else { for i in 0..size { p[i] = q[size - 1 - i]; } }
+        return undef();
+    }
+    if little { memcopy(q, p, size); } else { for i in 0..size { q[i] = p[size - 1 - i]; } }
+    return elem_load(q, kind);
+}
+fn _view_get(vm: *Vm, this: Val, args: []Val) -> Val { return _view_do(vm, this, args, false); }
+fn _view_set(vm: *Vm, this: Val, args: []Val) -> Val { return _view_do(vm, this, args, true); }
+
+fn typed_init(vm: *Vm) {
+    for i in 0..12 { _protos[i] = null; _ctors[i] = null; }
+    _flex.free();
+    gc_tracer(_mark);
+    vm.classes[Cls.ArrayBuffer].finish = _finish_buffer;
+    vm.classes[Cls.TypedArray].trace = trace_data; vm.classes[Cls.TypedArray].finish = _finish_view;
+    vm.classes[Cls.DataView].trace = trace_data; vm.classes[Cls.DataView].finish = _finish_view;
+    var p = obj_new(vm); vm.proto_slots[Ps.Buffer] = p;
+    var c = ctor_new(vm, "ArrayBuffer", 1, _array_buffer, p);
+    method(vm, c, "isView", 1, _is_view);
+    species_getter(vm, c);
+    getter(vm, p, "byteLength", _buf_length, null);
+    method(vm, p, "slice", 2, _buf_slice);
+    getter(vm, p, "maxByteLength", _buf_most, null);
+    getter(vm, p, "resizable", _buf_fixed, null);
+    method(vm, p, "resize", 1, _buf_resize);
+    method(vm, p, "transfer", 0, _buf_transfer);
+    method(vm, p, "transferToFixedLength", 0, _buf_transfer_fixed);
+    getter(vm, p, "detached", _buf_detached, null);
+    tag(p, "ArrayBuffer");
+    p = obj_new(vm); vm.proto_slots[Ps.Typed] = p;
+    let base = native_new(vm, "TypedArray", 0, _abstract);
+    link_ctor(base, p);
+    species_getter(vm, base);
+    method(vm, base, "of", 0, _of);
+    method(vm, base, "from", 1, _from);
+    getter(vm, p, "buffer", _buffer, null);
+    getter(vm, p, "byteLength", _byte_length, null);
+    getter(vm, p, "byteOffset", _byte_offset, null);
+    getter(vm, p, "length", _length, null);
+    method(vm, p, "entries", 0, _entries);
+    method(vm, p, "keys", 0, _keys);
+    def(p, sym_iterator as PKey, js_obj(method(vm, p, "values", 0, typed_values)), Pa.Hidden);
+    method(vm, p, "at", 1, _at);
+    method(vm, p, "copyWithin", 2, _copy_within);
+    method(vm, p, "every", 1, _every);
+    method(vm, p, "fill", 1, _fill);
+    method(vm, p, "filter", 1, _filter);
+    method(vm, p, "find", 1, _find);
+    method(vm, p, "findIndex", 1, _find_index);
+    method(vm, p, "findLast", 1, _find_last);
+    method(vm, p, "findLastIndex", 1, _find_last_index);
+    method(vm, p, "forEach", 1, _for_each);
+    method(vm, p, "includes", 1, _includes);
+    method(vm, p, "indexOf", 1, _index_of);
+    method(vm, p, "join", 1, _join);
+    method(vm, p, "lastIndexOf", 1, _last_index_of);
+    method(vm, p, "map", 1, _map);
+    method(vm, p, "reverse", 0, _reverse);
+    method(vm, p, "reduce", 1, _reduce);
+    method(vm, p, "reduceRight", 1, _reduce_right);
+    method(vm, p, "set", 1, _set);
+    method(vm, p, "slice", 2, _slice);
+    method(vm, p, "some", 1, _some);
+    method(vm, p, "sort", 1, _sort);
+    method(vm, p, "subarray", 2, _subarray);
+    method(vm, p, "toReversed", 0, _to_reversed);
+    method(vm, p, "toSorted", 1, _to_sorted);
+    method(vm, p, "with", 2, _with);
+    method(vm, p, "toLocaleString", 0, _locale);
+    alias(p, "toString", vm.proto_slots[Ps.ArrayToString]);
+    def_accessor(p, sym_to_tag as PKey, native_new(vm, "get [Symbol.toStringTag]", 0, _tag), null, Pa.Config);
+    for k in 0..12 {
+        let q = obj_with(vm, Cls.Object, p);
+        _protos[k] = q;
+        let d = ctor_new(vm, _NAMES[k], 3, _typed, q);
+        func_data(d).data = js_int(k);
+        _ctors[k] = d;
+        set_proto(d, base);
+        constant(d, "BYTES_PER_ELEMENT", js_int(_SIZE[k])); constant(q, "BYTES_PER_ELEMENT", js_int(_SIZE[k]));
+    }
+    p = obj_new(vm); vm.proto_slots[Ps.View] = p;
+    ctor_new(vm, "DataView", 1, _data_view, p);
+    getter(vm, p, "buffer", _view_buffer, null);
+    getter(vm, p, "byteLength", _view_length, null);
+    getter(vm, p, "byteOffset", _view_offset, null);
+    for k in 0..12 {
+        if k == Tk.U8C { continue; }
+        var sb: StrBuf;
+        format(&sb, "get", _VIEW_NAMES[k]);
+        func_data(method(vm, p, sb.str(), 1, _view_get)).data = js_int(k);
+        sb.data[0] = 's';
+        func_data(method(vm, p, sb.str(), 2, _view_set)).data = js_int(k);
+        sb.free();
+    }
+    tag(p, "DataView");
+}

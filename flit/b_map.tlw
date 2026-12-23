@@ -1,0 +1,525 @@
+// Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry.
+import "flit/b_help.tlw";
+import "flit/b_array.tlw";
+import "flit/b_symbol.tlw";
+
+// A hash table that remembers insertion order. Every entry has a serial number, so an iterator
+// can find its place again after deleted entries were squeezed out (`epoch` counts those moments).
+struct Ent { key: Val, val: Val, hash: u32, seq: u32 }           // deleted: key is a Hole
+struct MapTable { ents: Vec<Ent>, index: []i32, live: i32, epoch: i32, seq: u32 }       // index: entry + 1, 0 empty, -1 deleted
+fn _hash(k: Val) -> u32 {
+    var h: u32 = 0;
+    match k.len {
+        Vt.Str => return str_hash_of(as_str(k)),
+        Vt.Big => { h = 7; for i in 0..big_words(k) { h = h * 31 + big_ptr(k)[i]; } }
+        else => h = k.ptr as u32 ^ k.len as u32 * 0x9E3779B1,
+    }
+    h *= 0x9E3779B1;
+    return h ^ (h >> 15);
+}
+fn _norm(k: Val) -> Val { return is_dbl(k) && as_num(k) == 0.0 ? js_int(0) : k; }      // -0 is stored as 0
+fn _same(a: Val, b: Val) -> bool {
+    if a.ptr == b.ptr && a.len == b.len { return true; }
+    if a.len != b.len { return false; }
+    return a.len == Vt.Str ? str_same(as_str(a), as_str(b)) : a.len == Vt.Big && big_cmp(a, b) == 0;
+}
+fn _slot(t: *MapTable, k: Val, h: u32) -> i32 {     // position in index, or -1
+    if t.live == 0 { return -1; }
+    let mask = t.index.len - 1;
+    var i = h as i32 & mask;
+    loop {
+        let e = t.index.ptr[i];
+        if e == 0 { return -1; }
+        if e > 0 && t.ents.data[e - 1].hash == h && _same(t.ents.data[e - 1].key, k) { return i; }
+        i = (i + 1) & mask;
+    }
+}
+fn table_find(t: *MapTable, key: Val) -> *Ent { let k = _norm(key); let i = _slot(t, k, _hash(k)); return i < 0 ? null : t.ents.data + (t.index.ptr[i] - 1); }
+fn _rebuild(t: *MapTable, size: i32) {
+    if t.index.len != size { let x = new [size]i32; if t.index.len > 0 { free(t.index); } t.index = x; } else { memfill32(t.index, 0, size); }          // new first: without memory it does not come back
+    var n = 0;
+    for i in 0..t.ents.len { let e = t.ents.data + i; if e.key.len != Vt.Hole { if n != i { t.ents.data[n] = *e; } n++; } }
+    if n != t.ents.len { t.epoch++; }
+    t.ents.len = n;
+    for i in 0..n { var j = t.ents.data[i].hash as i32 & (size - 1); while t.index.ptr[j] != 0 { j = (j + 1) & (size - 1); } t.index.ptr[j] = i + 1; }
+}
+fn table_put(t: *MapTable, key: Val, v: Val) {
+    let k = _norm(key); let h = _hash(k);
+    let i = _slot(t, k, h);
+    if i >= 0 { t.ents.data[t.index.ptr[i] - 1].val = v; return; }
+    if (t.ents.len + 1) * 4 > t.index.len * 3 { _rebuild(t, max(8, t.live * 2 >= t.index.len ? t.index.len * 2 : t.index.len)); }
+    let mask = t.index.len - 1;
+    var j = h as i32 & mask;
+    while t.index.ptr[j] > 0 { j = (j + 1) & mask; }
+    if t.ents.len == t.ents.cap { gc_external(max(t.ents.cap, 4) * sizeof(Ent)); }
+    t.ents.push(Ent { key: k, val: v, hash: h, seq: t.seq });
+    t.seq++;
+    t.index.ptr[j] = t.ents.len;
+    t.live++;
+}
+fn _drop(t: *MapTable, i: i32) { let e = t.ents.data + (t.index.ptr[i] - 1); e.key = hole(); e.val = undef(); t.index.ptr[i] = -1; t.live--; }
+fn table_remove(t: *MapTable, key: Val) -> bool {
+    let k = _norm(key);
+    let i = _slot(t, k, _hash(k));
+    if i < 0 { return false; }
+    _drop(t, i);
+    if t.ents.len > 32 && t.live * 4 < t.ents.len { _rebuild(t, max(8, t.index.len / 2)); }
+    return true;
+}
+fn table_clear(t: *MapTable) { t.ents.free(); if t.index.len > 0 { free(t.index); } t.index = null; t.live = 0; t.epoch++; }
+// Walking: start with a zeroed Walk; walk_next gives the next living entry or null. Entries added meanwhile are seen.
+struct Walk { i: i32, epoch: i32, seq: u32 }
+fn walk_next(t: *MapTable, w: *Walk) -> *Ent {
+    if w.epoch != t.epoch {                      // look up where we were
+        var lo = 0; var hi = t.ents.len;
+        while lo < hi { let m = (lo + hi) >> 1; if t.ents.data[m].seq < w.seq { lo = m + 1; } else { hi = m; } }
+        w.i = lo; w.epoch = t.epoch;
+    }
+    while w.i < t.ents.len { let e = t.ents.data + w.i; w.i++; if e.key.len != Vt.Hole { w.seq = e.seq + 1; return e; } }
+    return null;
+}
+fn table_of(o: *Obj) -> *MapTable { return o.data as *MapTable; }
+fn _trace_table(o: *Obj) { let t = table_of(o); if t != null { for &e in t.ents.items() { gc_mark_val(e.key); gc_mark_val(e.val); } } }
+fn _finish_table(o: *Obj) { let t = table_of(o); if t != null { table_clear(t); free(t); o.data = null; } }
+
+fn collection_new(vm: *Vm, cls: i32, proto: *Obj) -> *Obj {
+    let o = obj_with(vm, cls, proto);
+    o.data = new MapTable;
+    if cls == Cls.WeakMap || cls == Cls.WeakSet { _weaks.push(o); }
+    return o;
+}
+fn _table(vm: *Vm, v: Val, cls: i32, name: str) -> *MapTable {      // null = exception
+    if is_obj(v) && as_obj(v).c.cls == cls && as_obj(v).data != null { return table_of(as_obj(v)); }
+    wrong_this(vm, name, v);
+    return null;
+}
+fn _construct(vm: *Vm, args: []Val, cls: i32, name: str, proto: *Obj) -> Val {
+    if !newing(vm) { var sb: StrBuf; format(&sb, "Constructor ", name, " requires 'new'"); let e = throw_type(vm, sb.str()); sb.free(); return e; }
+    let p = proto_from_ctor(vm, proto);
+    if p == null { return exc(); }
+    let o = collection_new(vm, cls, p);
+    let src = arg(args, 0);
+    if is_nullish(src) { return js_obj(o); }
+    let map = cls == Cls.Map || cls == Cls.WeakMap;
+    let add = get(vm, js_obj(o), map ? k_set : k_add);
+    if is_exc(add) { return add; }
+    if !callable(add) { var sb: StrBuf; format(&sb, "'", map ? "set" : "add", "' returned for property of object is not a function"); let e = throw_type(vm, sb.str()); sb.free(); return e; }
+    let direct = as_obj(add).c.cls == Cls.Function && (func_data(as_obj(add)).native == _map_set || func_data(as_obj(add)).native == _set_add);
+    var it: Iter;
+    if !open_iter(vm, src, &it) { return exc(); }
+    loop {
+        var a: [2]Val;
+        a[0] = undef();
+        let r = iter_more(vm, &it, &a[0]);
+        if r <= 0 { return r < 0 ? exc() : js_obj(o); }
+        if map {
+            let e = a[0];
+            if !is_obj(e) { fail_type(vm, "Iterator value ", e, " is not an entry object"); break; }
+            a[0] = get_idx(vm, e, 0);
+            if is_exc(a[0]) { break; }
+            a[1] = get_idx(vm, e, 1);
+            if is_exc(a[1]) { break; }
+        }
+        if direct { table_put(table_of(o), a[0], map ? a[1] : undef()); continue; }
+        if is_exc(call(vm, add, js_obj(o), map ? a[..2] : a[..1])) { break; }
+    }
+    iter_close(vm, &it);
+    return exc();
+}
+fn _map(vm: *Vm, this: Val, args: []Val) -> Val { return _construct(vm, args, Cls.Map, "Map", vm.map_proto); }
+fn _set(vm: *Vm, this: Val, args: []Val) -> Val { return _construct(vm, args, Cls.Set, "Set", vm.set_proto); }
+fn _weak_map(vm: *Vm, this: Val, args: []Val) -> Val { return _construct(vm, args, Cls.WeakMap, "WeakMap", vm.proto_slots[Ps.WeakMap]); }
+fn _weak_set(vm: *Vm, this: Val, args: []Val) -> Val { return _construct(vm, args, Cls.WeakSet, "WeakSet", vm.proto_slots[Ps.WeakSet]); }
+
+fn _map_get(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "Map.prototype.get"); if t == null { return exc(); } let e = table_find(t, arg(args, 0)); return e == null ? undef() : e.val; }
+fn _map_set(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "Map.prototype.set"); if t == null { return exc(); } table_put(t, arg(args, 0), arg(args, 1)); return this; }
+fn _map_has(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "Map.prototype.has"); return t == null ? exc() : js_bool(table_find(t, arg(args, 0)) != null); }
+fn _map_delete(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "Map.prototype.delete"); return t == null ? exc() : js_bool(table_remove(t, arg(args, 0))); }
+fn _map_clear(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "Map.prototype.clear"); if t == null { return exc(); } table_clear(t); return undef(); }
+fn _map_size(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Map, "get Map.prototype.size"); return t == null ? exc() : js_int(t.live); }
+fn _set_add(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Set, "Set.prototype.add"); if t == null { return exc(); } table_put(t, arg(args, 0), undef()); return this; }
+fn _set_has(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Set, "Set.prototype.has"); return t == null ? exc() : js_bool(table_find(t, arg(args, 0)) != null); }
+fn _set_delete(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Set, "Set.prototype.delete"); return t == null ? exc() : js_bool(table_remove(t, arg(args, 0))); }
+fn _set_clear(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Set, "Set.prototype.clear"); if t == null { return exc(); } table_clear(t); return undef(); }
+fn _set_size(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.Set, "get Set.prototype.size"); return t == null ? exc() : js_int(t.live); }
+fn _each(vm: *Vm, t: *MapTable, this: Val, args: []Val) -> Val {
+    if t == null || !need_fn(vm, arg(args, 0)) { return exc(); }
+    var w: Walk;
+    w.epoch = t.epoch;
+    loop {
+        let e = walk_next(t, &w);
+        if e == null { return undef(); }
+        var a: [3]Val;
+        a[1] = e.key; a[0] = as_obj(this).c.cls == Cls.Set ? e.key : e.val; a[2] = this;
+        if is_exc(call(vm, args[0], arg(args, 1), a)) { return exc(); }
+    }
+}
+fn _map_each(vm: *Vm, this: Val, args: []Val) -> Val { return _each(vm, _table(vm, this, Cls.Map, "Map.prototype.forEach"), this, args); }
+fn _set_each(vm: *Vm, this: Val, args: []Val) -> Val { return _each(vm, _table(vm, this, Cls.Set, "Set.prototype.forEach"), this, args); }
+fn _map_group(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 1);
+    if is_nullish(arg(args, 0)) { return throw_type(vm, "Map.groupBy called on null or undefined"); }
+    if !callable(f) { return fail_type(vm, "", f, " is not a function"); }
+    var it: Iter;
+    if !open_iter(vm, args[0], &it) { return exc(); }
+    let o = collection_new(vm, Cls.Map, vm.map_proto);
+    let t = table_of(o);
+    var n = 0;
+    loop {
+        var a: [2]Val;
+        a[0] = undef();
+        let r = iter_more(vm, &it, &a[0]);
+        if r <= 0 { return r < 0 ? exc() : js_obj(o); }
+        a[1] = js_int(n);
+        n++;
+        let k = call(vm, f, undef(), a);
+        if is_exc(k) { iter_close(vm, &it); return exc(); }
+        let e = table_find(t, k);
+        if e != null { arr_push(as_obj(e.val), a[0]); continue; }
+        let list = arr_new(vm, 0);
+        arr_push(list, a[0]);
+        table_put(t, k, js_obj(list));
+    }
+}
+// ---- iterators ----
+// Cls.Iterator with a Vals cell: collection, then the fields of a Walk
+fn _iterator(vm: *Vm, this: Val, cls: i32, kind: i32, name: str) -> Val {
+    let t = _table(vm, this, cls, name);
+    if t == null { return exc(); }
+    let it = obj_with(vm, Cls.Iterator, vm.proto_slots[cls == Cls.Map ? Ps.MapIter : Ps.SetIter]);
+    let c = gc_vals(4);
+    let v = vals(c);
+    v[0] = this; v[1] = js_int(0); v[2] = js_int(t.epoch); v[3] = js_int(0);
+    it.data = c; it.aux = kind;
+    return js_obj(it);
+}
+fn _next(vm: *Vm, this: Val, low: i32, high: i32, name: str) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.Iterator || as_obj(this).aux < low || as_obj(this).aux > high { return wrong_this(vm, name, this); }
+    let it = as_obj(this);
+    if it.data == null { return iter_result(vm, undef(), true); }
+    let v = vals(it.data as *Vals);
+    var w = Walk { i: as_int(v[1]), epoch: as_int(v[2]), seq: as_int(v[3]) as u32 };
+    let e = walk_next(table_of(as_obj(v[0])), &w);
+    if e == null { it.data = null; return iter_result(vm, undef(), true); }
+    v[1] = js_int(w.i); v[2] = js_int(w.epoch); v[3] = js_int(w.seq as i32);
+    match it.aux {
+        Itk.MapKeys, Itk.SetValues => return iter_result(vm, e.key, false),
+        Itk.MapValues => return iter_result(vm, e.val, false),
+        Itk.SetEntries => return iter_result(vm, pair(vm, e.key, e.key), false),
+        else => return iter_result(vm, pair(vm, e.key, e.val), false),
+    }
+}
+fn _map_next(vm: *Vm, this: Val, args: []Val) -> Val { return _next(vm, this, Itk.MapKeys, Itk.MapEntries, "Map Iterator.prototype.next"); }
+fn _set_next(vm: *Vm, this: Val, args: []Val) -> Val { return _next(vm, this, Itk.SetKeys, Itk.SetEntries, "Set Iterator.prototype.next"); }
+fn _map_entries(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Cls.Map, Itk.MapEntries, "Map.prototype.entries"); }
+fn _map_keys(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Cls.Map, Itk.MapKeys, "Map.prototype.keys"); }
+fn _map_values(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Cls.Map, Itk.MapValues, "Map.prototype.values"); }
+fn _set_entries(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Cls.Set, Itk.SetEntries, "Set.prototype.entries"); }
+fn _set_values(vm: *Vm, this: Val, args: []Val) -> Val { return _iterator(vm, this, Cls.Set, Itk.SetValues, "Set.prototype.values"); }
+
+// ---- set algebra ----
+struct _Other { obj: Val, size: f64, has: Val, keys: Val }       // GetSetRecord
+fn _other(vm: *Vm, name: str, v: Val, r: *_Other) -> bool {
+    if !is_obj(v) { var sb: StrBuf; sb.add(name); sb.add(" argument must be an object"); throw_type(vm, sb.str()); sb.free(); return false; }
+    r.obj = v;
+    let s = get(vm, v, k_size);
+    if is_exc(s) || !to_num(vm, s, &r.size) { return false; }
+    if r.size != r.size { throw_type(vm, "The .size property is NaN"); return false; }
+    r.size = trunc(r.size);
+    if r.size < 0.0 { fail(vm, vm.range_error, "'", s, "' is an invalid size"); return false; }
+    r.has = get(vm, v, k_has);
+    if is_exc(r.has) { return false; }
+    if !callable(r.has) { throw_type(vm, "string \"has\" is not a function"); return false; }
+    r.keys = get(vm, v, k_keys);
+    if is_exc(r.keys) { return false; }
+    if !callable(r.keys) { throw_type(vm, "string \"keys\" is not a function"); return false; }
+    return true;
+}
+fn _other_has(vm: *Vm, r: *_Other, k: Val) -> i32 { let x = call1(vm, r.has, r.obj, k); return is_exc(x) ? -1 : to_bool(x) ? 1 : 0; }
+fn _other_keys(vm: *Vm, r: *_Other, it: *Val, next: *Val) -> bool {
+    *it = call(vm, r.keys, r.obj, null);
+    if is_exc(*it) { return false; }
+    if !is_obj(*it) { throw_type(vm, "Result of the keys method is not an object"); return false; }
+    *next = get(vm, *it, k_next);
+    return !is_exc(*next);
+}
+enum _A { Union, Inter, Diff, Sym, Subset, Superset, Disjoint }
+const _A_NAMES: []str = ["Set.prototype.union", "Set.prototype.intersection", "Set.prototype.difference", "Set.prototype.symmetricDifference", "Set.prototype.isSubsetOf", "Set.prototype.isSupersetOf", "Set.prototype.isDisjointFrom"];
+fn _algebra(vm: *Vm, this: Val, args: []Val, op: i32) -> Val {
+    let t = _table(vm, this, Cls.Set, _A_NAMES[op]);
+    var r: _Other;
+    if t == null || !_other(vm, _A_NAMES[op], arg(args, 0), &r) { return exc(); }
+    var out: *Obj = null; var to: *MapTable = null;
+    var w: Walk;
+    w.epoch = t.epoch;
+    if op <= _A.Sym {
+        out = collection_new(vm, Cls.Set, vm.set_proto);
+        to = table_of(out);
+        if op != _A.Inter { loop { let e = walk_next(t, &w); if e == null { break; } table_put(to, e.key, undef()); } w = Walk { epoch: t.epoch }; }
+    }
+    // walk over ourselves and ask the other, or the other way round, whichever is shorter
+    let own = op == _A.Subset || ((op == _A.Inter || op == _A.Diff || op == _A.Disjoint) && t.live as f64 <= r.size);
+    if op == _A.Subset && t.live as f64 > r.size { return js_bool(false); }
+    if op == _A.Superset && (t.live as f64) < r.size { return js_bool(false); }
+    if own {
+        loop {
+            let e = walk_next(t, &w);
+            if e == null { break; }
+            let k = e.key;
+            let h = _other_has(vm, &r, k);
+            if h < 0 { return exc(); }
+            match op {
+                _A.Inter => { if h > 0 { table_put(to, k, undef()); } }
+                _A.Diff => { if h > 0 { table_remove(to, k); } }
+                _A.Subset => { if h == 0 { return js_bool(false); } }
+                else => { if h > 0 { return js_bool(false); } }
+            }
+        }
+        return out != null ? js_obj(out) : js_bool(true);
+    }
+    var it = undef(); var next = undef();
+    if !_other_keys(vm, &r, &it, &next) { return exc(); }
+    loop {
+        var k = undef();
+        let m = step_next(vm, it, next, &k);
+        if m < 0 { return exc(); }
+        if m == 0 { return out != null ? js_obj(out) : js_bool(true); }
+        let here = table_find(t, k) != null;
+        match op {
+            _A.Union => table_put(to, k, undef()),
+            _A.Inter => { if here { table_put(to, k, undef()); } }
+            _A.Diff => table_remove(to, k),
+            _A.Sym => { if here { table_remove(to, k); } else { table_put(to, k, undef()); } }
+            _A.Superset => { if !here { return step_close(vm, it) ? js_bool(false) : exc(); } }
+            else => { if here { return step_close(vm, it) ? js_bool(false) : exc(); } }
+        }
+    }
+}
+fn _union(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Union); }
+fn _intersection(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Inter); }
+fn _difference(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Diff); }
+fn _symmetric(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Sym); }
+fn _subset(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Subset); }
+fn _superset(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Superset); }
+fn _disjoint(vm: *Vm, this: Val, args: []Val) -> Val { return _algebra(vm, this, args, _A.Disjoint); }
+
+// ---- weak things ----
+// The collector doesn't see what they hold (their classes have no trace for it). _sweep_weak tells it: values of
+// living keys while marking, and in the end it forgets what died.
+var _weaks: Vec<*Obj>;                           // every WeakMap, WeakSet, WeakRef and FinalizationRegistry
+var _the_vm: *Vm;
+var _alive: Vec<*Cell>;                          // targets seen through a WeakRef stay until the current job ends
+struct _FinEnt { target: *Cell, held: Val, token: *Cell }
+struct _Fin { f: Val, ents: Vec<_FinEnt> }
+fn _mark_alive() { for c in _alive.items() { gc_mark(c); } }
+fn _sweep_weak(last: bool) -> bool {
+    var more = false;
+    if !last {
+        for o in _weaks.items() {
+            if o.c.cls != Cls.WeakMap || !gc_marked(o as *Cell) { continue; }
+            for &e in table_of(o).ents.items() { if e.key.len != Vt.Hole && gc_marked(e.key.ptr) && e.val.len <= Vt.Obj && e.val.len >= Vt.Big && e.val.len != Vt.Bool && e.val.ptr != null && !gc_marked(e.val.ptr) { gc_mark_val(e.val); more = true; } }
+        }
+        return more;
+    }
+    var n = 0;
+    for o in _weaks.items() {
+        if !gc_marked(o as *Cell) { continue; }
+        _weaks.data[n] = o; n++;
+        match o.c.cls {
+            Cls.WeakRef => { if o.aux == 0 { if o.data != null && !gc_marked(o.data as *Cell) { o.data = null; } continue; }
+                let f = o.data as *_Fin;
+                var k = 0;
+                for &e in f.ents.items() {
+                    if e.token != null && !gc_marked(e.token) { e.token = null; }
+                    if e.target == null || !gc_marked(e.target) {
+                        let j = &_the_vm.jobs;
+                        if j.len < j.cap || gc_can(j.cap * 2 * sizeof(JsJob)) { enqueue(_the_vm, _finalize, f.f, e.held, undef(), undef()); continue; }
+                        e.target = null;             // no memory: next time
+                    }
+                    f.ents.data[k] = *e; k++;
+                }
+                f.ents.len = k;
+            }
+            else => {
+                let t = table_of(o);
+                for i in 0..t.index.len { let x = t.index.ptr[i]; if x > 0 && !gc_marked(t.ents.data[x - 1].key.ptr) { _drop(t, i); } }
+            }
+        }
+    }
+    _weaks.len = n;
+    return false;
+}
+fn _finalize(vm: *Vm, a: *Val) { if is_exc(call1(vm, a[0], undef(), a[1])) { vm.exc = undef(); } }
+fn _can_hold(v: Val) -> bool { return is_obj(v) || (v.len == Vt.Sym && !sym_registered(as_sym(v))); }
+fn _weak_get(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.WeakMap, "WeakMap.prototype.get"); if t == null { return exc(); } if !_can_hold(arg(args, 0)) { return undef(); } let e = table_find(t, args[0]); return e == null ? undef() : e.val; }
+// getOrInsert(key, value) and getOrInsertComputed(key, function)
+fn _or_put(vm: *Vm, this: Val, args: []Val, cls: i32, name: str, made: bool) -> Val {
+    let t = _table(vm, this, cls, name);
+    if t == null { return exc(); }
+    if cls == Cls.WeakMap && !_can_hold(arg(args, 0)) { return throw_type(vm, "Invalid value used as weak map key"); }
+    if made && !need_fn(vm, arg(args, 1)) { return exc(); }
+    let k = _norm(arg(args, 0)); let e = table_find(t, k);
+    if e != null { return e.val; }
+    let v = made ? call1(vm, args[1], undef(), k) : arg(args, 1);
+    if !is_exc(v) { table_put(t, k, v); }        // also if the function has put something there in the meantime
+    return v;
+}
+fn _map_or(vm: *Vm, this: Val, args: []Val) -> Val { return _or_put(vm, this, args, Cls.Map, "Map.prototype.getOrInsert", false); }
+fn _map_or_made(vm: *Vm, this: Val, args: []Val) -> Val { return _or_put(vm, this, args, Cls.Map, "Map.prototype.getOrInsertComputed", true); }
+fn _weak_or(vm: *Vm, this: Val, args: []Val) -> Val { return _or_put(vm, this, args, Cls.WeakMap, "WeakMap.prototype.getOrInsert", false); }
+fn _weak_or_made(vm: *Vm, this: Val, args: []Val) -> Val { return _or_put(vm, this, args, Cls.WeakMap, "WeakMap.prototype.getOrInsertComputed", true); }
+fn _weak_put(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _table(vm, this, Cls.WeakMap, "WeakMap.prototype.set");
+    if t == null { return exc(); }
+    if !_can_hold(arg(args, 0)) { return throw_type(vm, "Invalid value used as weak map key"); }
+    table_put(t, args[0], arg(args, 1));
+    return this;
+}
+fn _weak_has(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.WeakMap, "WeakMap.prototype.has"); return t == null ? exc() : js_bool(_can_hold(arg(args, 0)) && table_find(t, args[0]) != null); }
+fn _weak_delete(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.WeakMap, "WeakMap.prototype.delete"); return t == null ? exc() : js_bool(_can_hold(arg(args, 0)) && table_remove(t, args[0])); }
+fn _wset_add(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _table(vm, this, Cls.WeakSet, "WeakSet.prototype.add");
+    if t == null { return exc(); }
+    if !_can_hold(arg(args, 0)) { return throw_type(vm, "Invalid value used in weak set"); }
+    table_put(t, args[0], undef());
+    return this;
+}
+fn _wset_has(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.WeakSet, "WeakSet.prototype.has"); return t == null ? exc() : js_bool(_can_hold(arg(args, 0)) && table_find(t, args[0]) != null); }
+fn _wset_delete(vm: *Vm, this: Val, args: []Val) -> Val { let t = _table(vm, this, Cls.WeakSet, "WeakSet.prototype.delete"); return t == null ? exc() : js_bool(_can_hold(arg(args, 0)) && table_remove(t, args[0])); }
+fn _keep(vm: *Vm, c: *Cell) {                    // until the current job is over
+    if _alive.len == 0 { enqueue(vm, _release, undef(), undef(), undef(), undef()); }
+    if _alive.len == 0 || *_alive.last() != c { _alive.push(c); }
+}
+fn _release(vm: *Vm, a: *Val) { _alive.clear(); }
+// WeakRef: aux 0, data = the target. FinalizationRegistry shares the class: aux 1, data = a _Fin.
+fn _weak_ref(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor WeakRef requires 'new'"); }
+    let v = arg(args, 0);
+    if !_can_hold(v) { return throw_type(vm, "WeakRef: invalid target"); }
+    let p = proto_from_ctor(vm, vm.proto_slots[Ps.WeakRef]);
+    if p == null { return exc(); }
+    let o = obj_with(vm, Cls.WeakRef, p);
+    o.data = v.ptr;
+    _weaks.push(o);
+    _keep(vm, v.ptr);
+    return js_obj(o);
+}
+fn _deref(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) || as_obj(this).c.cls != Cls.WeakRef || as_obj(this).aux != 0 { return wrong_this(vm, "WeakRef.prototype.deref", this); }
+    let c = as_obj(this).data as *Cell;
+    if c == null { return undef(); }
+    _keep(vm, c);
+    return slice_of(c, c.kind == Ck.Sym ? Vt.Sym : Vt.Obj);
+}
+fn _registry(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor FinalizationRegistry requires 'new'"); }
+    if !callable(arg(args, 0)) { return throw_type(vm, "FinalizationRegistry: cleanup must be callable"); }
+    let p = proto_from_ctor(vm, vm.proto_slots[Ps.Finreg]);
+    if p == null { return exc(); }
+    let o = obj_with(vm, Cls.WeakRef, p);
+    o.aux = 1;
+    o.data = new _Fin { f: args[0] };
+    _weaks.push(o);
+    return js_obj(o);
+}
+fn _trace_fin(o: *Obj) { if o.aux == 1 && o.data != null { let f = o.data as *_Fin; gc_mark_val(f.f); for &e in f.ents.items() { gc_mark_val(e.held); } } }
+fn _finish_fin(o: *Obj) { if o.aux == 1 && o.data != null { let f = o.data as *_Fin; f.ents.free(); free(f); o.data = null; } }
+fn _fin(vm: *Vm, v: Val, name: str) -> *_Fin { if is_obj(v) && as_obj(v).c.cls == Cls.WeakRef && as_obj(v).aux == 1 { return as_obj(v).data as *_Fin; } wrong_this(vm, name, v); return null; }
+fn _register(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = _fin(vm, this, "FinalizationRegistry.prototype.register");
+    if f == null { return exc(); }
+    let t = arg(args, 0); let k = arg(args, 2);
+    if !_can_hold(t) { return throw_type(vm, "FinalizationRegistry.prototype.register: invalid target"); }
+    if same_value(t, arg(args, 1)) { return throw_type(vm, "FinalizationRegistry.prototype.register: target and holdings must not be same"); }
+    if !_can_hold(k) && !is_undef(k) { return fail_type(vm, "Invalid unregisterToken ('", k, "')"); }
+    f.ents.push(_FinEnt { target: t.ptr, held: arg(args, 1), token: is_undef(k) ? null : k.ptr });
+    return undef();
+}
+fn _unregister(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = _fin(vm, this, "FinalizationRegistry.prototype.unregister");
+    if f == null { return exc(); }
+    let k = arg(args, 0);
+    if !_can_hold(k) { return fail_type(vm, "Invalid unregisterToken ('", k, "')"); }
+    var n = 0;
+    for &e in f.ents.items() { if e.token != k.ptr { f.ents.data[n] = *e; n++; } }
+    let any = n < f.ents.len;
+    f.ents.len = n;
+    return js_bool(any);
+}
+
+fn map_init(vm: *Vm) {
+    _the_vm = vm;
+    _weaks.clear(); _alive.clear();
+    gc_tracer(_mark_alive);
+    gc_weak(_sweep_weak);
+    for c in [Cls.Map, Cls.Set] { vm.classes[c].trace = _trace_table; vm.classes[c].finish = _finish_table; }
+    for c in [Cls.WeakMap, Cls.WeakSet] { vm.classes[c].finish = _finish_table; }
+    vm.classes[Cls.WeakRef].trace = _trace_fin; vm.classes[Cls.WeakRef].finish = _finish_fin;
+    var p = vm.map_proto;
+    var c = ctor_new(vm, "Map", 0, _map, p);
+    species_getter(vm, c);
+    method(vm, c, "groupBy", 2, _map_group);
+    method(vm, p, "get", 1, _map_get);
+    method(vm, p, "getOrInsert", 2, _map_or); method(vm, p, "getOrInsertComputed", 2, _map_or_made);
+    method(vm, p, "set", 2, _map_set);
+    method(vm, p, "has", 1, _map_has);
+    method(vm, p, "delete", 1, _map_delete);
+    method(vm, p, "clear", 0, _map_clear);
+    var f = method(vm, p, "entries", 0, _map_entries);
+    def(p, sym_iterator as PKey, js_obj(f), Pa.Hidden);
+    method(vm, p, "forEach", 1, _map_each);
+    method(vm, p, "keys", 0, _map_keys);
+    getter(vm, p, "size", _map_size, null);
+    method(vm, p, "values", 0, _map_values);
+    tag(p, "Map");
+    p = vm.set_proto;
+    c = ctor_new(vm, "Set", 0, _set, p);
+    species_getter(vm, c);
+    method(vm, p, "has", 1, _set_has);
+    method(vm, p, "add", 1, _set_add);
+    method(vm, p, "delete", 1, _set_delete);
+    method(vm, p, "clear", 0, _set_clear);
+    method(vm, p, "entries", 0, _set_entries);
+    method(vm, p, "forEach", 1, _set_each);
+    getter(vm, p, "size", _set_size, null);
+    f = method(vm, p, "values", 0, _set_values);
+    alias(p, "keys", f);
+    def(p, sym_iterator as PKey, js_obj(f), Pa.Hidden);
+    method(vm, p, "union", 1, _union);
+    method(vm, p, "intersection", 1, _intersection);
+    method(vm, p, "difference", 1, _difference);
+    method(vm, p, "symmetricDifference", 1, _symmetric);
+    method(vm, p, "isSubsetOf", 1, _subset);
+    method(vm, p, "isSupersetOf", 1, _superset);
+    method(vm, p, "isDisjointFrom", 1, _disjoint);
+    tag(p, "Set");
+    p = obj_with(vm, Cls.Object, vm.iterator_proto); vm.proto_slots[Ps.MapIter] = p;
+    method(vm, p, "next", 0, _map_next).c.flags |= OF.Quick;
+    tag(p, "Map Iterator");
+    p = obj_with(vm, Cls.Object, vm.iterator_proto); vm.proto_slots[Ps.SetIter] = p;
+    method(vm, p, "next", 0, _set_next).c.flags |= OF.Quick;
+    tag(p, "Set Iterator");
+    p = obj_new(vm); vm.proto_slots[Ps.WeakMap] = p;
+    ctor_new(vm, "WeakMap", 0, _weak_map, p);
+    method(vm, p, "delete", 1, _weak_delete);
+    method(vm, p, "get", 1, _weak_get);
+    method(vm, p, "getOrInsert", 2, _weak_or); method(vm, p, "getOrInsertComputed", 2, _weak_or_made);
+    method(vm, p, "set", 2, _weak_put);
+    method(vm, p, "has", 1, _weak_has);
+    tag(p, "WeakMap");
+    p = obj_new(vm); vm.proto_slots[Ps.WeakSet] = p;
+    ctor_new(vm, "WeakSet", 0, _weak_set, p);
+    method(vm, p, "delete", 1, _wset_delete);
+    method(vm, p, "has", 1, _wset_has);
+    method(vm, p, "add", 1, _wset_add);
+    tag(p, "WeakSet");
+    p = obj_new(vm); vm.proto_slots[Ps.WeakRef] = p;
+    ctor_new(vm, "WeakRef", 1, _weak_ref, p);
+    method(vm, p, "deref", 0, _deref);
+    tag(p, "WeakRef");
+    p = obj_new(vm); vm.proto_slots[Ps.Finreg] = p;
+    ctor_new(vm, "FinalizationRegistry", 1, _registry, p);
+    method(vm, p, "register", 2, _register);
+    method(vm, p, "unregister", 1, _unregister);
+    tag(p, "FinalizationRegistry");
+}

@@ -1,0 +1,1012 @@
+// The interpreter. Frames live on a stack of Vals of our own, so script calls don't nest natively:
+//   fp[-3] the function   fp[-2] { return address, number of arguments | Ff }   fp[-1] { environment, JCode }
+//   fp[0] this   fp[1] … parameters, variables, temporaries
+// The caller builds this in its own registers: Rb callee, Rb+3 this, Rb+4 … arguments. The return address is
+// that of the Call itself; its b field tells where the caller's frame is, its a field where the result goes.
+// An entry frame (Ff.Entry) was started by native code. Below it, fp[-4] holds the outer { fp, ip }, and its
+// return address slot holds the coroutine it runs, if any (flit/gen.tlw).
+// This file has the frames and the main loop; what the loop calls when a fast path fails is in
+// flit/vm_help.tlw, the rare instructions are in flit/vm_cold.tlw.
+import "flit/ops.tlw";
+import "flit/vm_code.tlw";
+import "flit/vm_help.tlw";
+import "flit/vm_cold.tlw";
+import "flit/gen.tlw";
+import "flit/jit_run.tlw";
+
+enum Ff { Entry = 0x1000000, Construct = 0x2000000, Target = 0x4000000, Native = 0x8000000 }             // Target: new.target is vm.new_target, not the function itself. Native: translated code (jit.tlw) waits for this frame's result
+const FF_COUNT = 0xFFFFFF;
+
+fn vm_start(vm: *Vm) {                           // after builtins_init
+    let bytes = 2 << 20;
+    vm.stack = rt_alloc(bytes) as *Val;
+    memfill(vm.stack, 0, 64);
+    vm.stack_end = vm.stack + (bytes / 8 - 512);
+    vm.fp = vm.stack + 4; vm.ip = null;
+    vm.epoch = 1; vm.fuel = 10000; vm.ret = undef();
+    gc_tracer(_mark_stack);
+    gc_full = _memory_full; rt_full = gc_heap_full; _guard = 0;
+    _tell_full(vm, null); _spare = vm.exc; vm.exc = undef(); gc_root(&_spare);
+    vm.lex = obj_with(vm, Cls.Object, null);
+    vm.lex.c.flags |= OF.Proto; vm.global.c.flags |= OF.Proto;           // so that changes bump vm.epoch
+    let s = shape_add(shape_add(shape_for(vm.function_proto), k_length, Pa.Config), k_name, Pa.Config);
+    vm.short_shape = s;
+    vm.func_shape = shape_add(s, k_prototype, Pa.Write);
+    vm.class_shape = shape_add(s, k_prototype, 0);
+    vm.async_shape = _func_shape(vm, Ps.AsyncFunc); vm.gen_shape = shape_add(_func_shape(vm, Ps.GenFunc), k_prototype, Pa.Write); vm.agen_shape = shape_add(_func_shape(vm, Ps.AsyncGenFunc), k_prototype, Pa.Write);
+    iter_setup(vm);
+    co_setup(vm);
+    args_setup(vm);
+}
+fn _func_shape(vm: *Vm, which: i32) -> *Shape { let p = vm.proto_slots[which]; return shape_add(shape_add(shape_for(p == null ? vm.function_proto : p), k_length, Pa.Config), k_name, Pa.Config); }
+fn vm_end(vm: *Vm) { rt_free(vm.stack as *u8); vm.stack = null; }
+fn _mark_stack() {
+    let end = frame_top(the_vm);
+    for var p = the_vm.stack; p < end; p += 1 { let v = *p; gc_mark(gc_find(v.ptr as i32)); if v.len > 0 { gc_mark(gc_find(v.len)); } }
+}
+fn frame_code(fp: *Val) -> *JCode { let v = *(fp - 1); return v.len as *JCode; }
+fn frame_top(vm: *Vm) -> *Val {                  // first free place above the running frame
+    let code = frame_code(vm.fp);
+    if code == null { return vm.fp + 1; }
+    let h = *(vm.fp - 2);
+    return vm.fp + max(code.nregs, (h.len & FF_COUNT) + 1);
+}
+asm fn _stack_limit() -> i32 {
+    lw a0, 0(tp)
+    ret
+}
+fn native_full(vm: *Vm) -> bool { return stack_pointer() as i32 - _stack_limit() < 40000; }
+fn jit_deep() -> i32 { return _stack_limit() + 200000; }              // below that, no translated code is entered: see jit_ready
+fn native_low() -> bool { return stack_pointer() as i32 < jit_deep(); }
+fn throw_deep(vm: *Vm) -> Val { return throw_range(vm, "Maximum call stack size exceeded"); }
+
+// ---- out of memory ------------------------------------------------------------------------------------------
+// When the collector can't get memory for a cell, there may be any amount of native code between that and the script. It is
+// left in one jump: guard() notes the stack pointer and the registers its caller relies on, then calls f; _bail goes
+// back to the innermost guard, whose `after` says what comes of it. For the interpreter that is a RangeError in the script it
+// was running, which the script can catch. (What the native code in between had taken with `new` is lost; that is rare enough.)
+var _guard: i32;                                 // stack pointer of the innermost guard; 0: none
+asm fn guard(vm: *Vm, x: *void, f: fn(*Vm, *void) -> Val, after: fn(*Vm) -> Val) -> Val {
+    addi sp, sp, -136
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw s1, 8(sp)
+    sw s2, 12(sp)
+    sw s3, 16(sp)
+    sw s4, 20(sp)
+    sw s5, 24(sp)
+    sw s6, 28(sp)
+    sw s7, 32(sp)
+    sw s8, 36(sp)
+    sw s9, 40(sp)
+    sw s10, 44(sp)
+    sw s11, 48(sp)
+    li t0, &_guard
+    lw t1, 0(t0)
+    sw t1, 52(sp)
+    li t2, &gc_off
+    lw t1, 0(t2)
+    sw t1, 56(sp)
+    sw a3, 60(sp)
+    fst f8, 64(sp)
+    fst f9, 72(sp)
+    fst f10, 80(sp)
+    fst f11, 88(sp)
+    fst f12, 96(sp)
+    fst f13, 104(sp)
+    fst f14, 112(sp)
+    fst f15, 120(sp)
+    sw sp, 0(t0)
+    callr a2
+    j &_guard_end
+}
+asm fn _bail(vm: *Vm) {
+    li t0, &_guard
+    lw sp, 0(t0)
+    lw t1, 56(sp)
+    li t2, &gc_off
+    sw t1, 0(t2)
+    lw t1, 60(sp)
+    callr t1
+    j &_guard_end
+}
+asm fn _guard_end() {                            // jumped to, with the guard's frame on the stack
+    li t0, &_guard
+    lw t1, 52(sp)
+    sw t1, 0(t0)
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw s1, 8(sp)
+    lw s2, 12(sp)
+    lw s3, 16(sp)
+    lw s4, 20(sp)
+    lw s5, 24(sp)
+    lw s6, 28(sp)
+    lw s7, 32(sp)
+    lw s8, 36(sp)
+    lw s9, 40(sp)
+    lw s10, 44(sp)
+    lw s11, 48(sp)
+    fld f8, 64(sp)
+    fld f9, 72(sp)
+    fld f10, 80(sp)
+    fld f11, 88(sp)
+    fld f12, 96(sp)
+    fld f13, 104(sp)
+    fld f14, 112(sp)
+    fld f15, 120(sp)
+    addi sp, sp, 136
+    ret
+}
+var _pending: bool;                              // the reason for leaving: false: no memory, true: vm.exc is set already
+fn _memory_full() { if _guard != 0 { _pending = false; _bail(the_vm); } }            // the collector's gc_full
+fn _no_memory(vm: *Vm) -> Val {                  // the RangeError
+    texts_stop(_guard);
+    vm.direct = 0; vm.blame = false;             // an iter_next that has been left had asked for something
+    if _pending { _pending = false; return exc(); }
+    vm.credit = 0; vm.fuel = 0;                  // a script that does this again and again looks at the clock each time
+    if gc_off == 0 && gc_since > 65536 { gc_tidy(); }                        // what was left behind in the middle is garbage now
+    gc_dire = true;
+    let r = guard(vm, null, _tell_full, _tell_spare);
+    gc_dire = false;
+    return r;
+}
+var _spare: Val;                                 // the RangeError for when there is not even memory for a new one
+fn _tell_full(vm: *Vm, x: *void) -> Val { return throw_range(vm, "Out of memory"); }
+fn _tell_spare(vm: *Vm) -> Val { vm.exc = _spare; return exc(); }
+// For native loops that may take long and know nothing of exceptions (big integers, the regular expression matcher, sorting …): counts
+// n units of work of about 20 ns; does not come back if the script is to be stopped
+fn ticks(n: i32) {
+    let vm = the_vm;
+    vm.fuel -= n;
+    if vm.fuel < 0 && !vm_poll(vm) && _guard != 0 { _pending = true; _bail(vm); }
+}
+fn guard_exc(vm: *Vm) -> Val { return _no_memory(vm); }                              // an `after` that only passes the exception on
+fn _run_on(vm: *Vm) -> Val {
+    _no_memory(vm);
+    var fp = vm.fp;                              // the translated code between here and the entry frame is gone
+    loop { let h = fp - 2; (*h).len &= ~Ff.Native; if ((*h).len & Ff.Entry) != 0 { break; } fp -= 3 + ((*((*h).ptr as *u32) >> 16) & 255) as i32; }
+    if !vm_unwind(vm) { return exc(); }
+    return vm_run(vm, null);
+}
+fn _run_first(vm: *Vm, x: *void) -> Val {        // from the start of a function or the middle of one
+    let code = frame_code(vm.fp);
+    code.heat++;
+    if code.heat > jit_from && vm.ip == code.start && jit_ready(vm, code) { return jit_run(vm, code); }
+    return vm_run(vm, null);
+}
+fn _run_jit(vm: *Vm, f: *void) -> Val { return (f as fn(*Val) -> Val)(vm.fp); }
+fn run_frames(vm: *Vm) -> Val { return guard(vm, null, _run_first, _run_on); }           // runs from vm.fp, vm.ip until that entry frame returns
+
+// ---- calling from native code -------------------------------------------------------------------------------
+fn call(vm: *Vm, f: Val, this: Val, args: []Val) -> Val {
+    if !callable(f) { return throw_not(vm, f, " is not a function"); }
+    let o = as_obj(f);
+    if o.c.cls == Cls.Proxy { return proxy_call(vm, o, this, args); }
+    let d = func_data(o);
+    vm.fuel--;                                   // a native that calls back for ever must be stoppable, too
+    if vm.fuel < 0 && !vm_poll(vm) { return exc(); }
+    if d.native != null { return call_native(vm, o, this, args, undef()); }
+    let code = d.code as *JCode;
+    if (code.flags & Jf.Ctor) != 0 { return throw_class(vm, code); }
+    return _enter(vm, o, this, args, 0);
+}
+fn throw_class(vm: *Vm, code: *JCode) -> Val { if code.name.len == 0 { return throw_type(vm, "Class constructors cannot be invoked without 'new'"); } return throw_named(vm, vm.type_error, "Class constructor ", code.name, " cannot be invoked without 'new'"); }
+fn throw_not(vm: *Vm, v: Val, what: str) -> Val { var sb: StrBuf; describe_val(vm, v, &sb); sb.add(what); let r = throw_type(vm, sb.str()); sb.free(); return r; }
+fn call_native(vm: *Vm, o: *Obj, this: Val, args: []Val, target: Val) -> Val {
+    if native_full(vm) { return throw_deep(vm); }
+    // long texts and arrays keep a native busy for a while: let the host look at the clock in time
+    if (o.c.flags & OF.Quick) == 0 {
+        if this.len <= Vt.Obj && this.len >= Vt.Str { vm.fuel -= _bulk(this); }
+        if args.len > 0 && args[0].len <= Vt.Obj && args[0].len >= Vt.Str { vm.fuel -= _bulk(args[0]); }
+    }
+    if vm.fuel < 0 && !vm_poll(vm) { return exc(); }
+    let c = vm.callee; let t = vm.new_target;
+    vm.callee = o; vm.new_target = target;
+    let r = func_data(o).native(vm, this, args);
+    vm.callee = c; vm.new_target = t;
+    return r;
+}
+fn _bulk(v: Val) -> i32 { return v.len == Vt.Str ? as_str(v).len >> 3 : as_obj(v).elen >> 2; }
+fn construct(vm: *Vm, f: Val, args: []Val, new_target: Val) -> Val {
+    if !constructor(f) { return throw_not(vm, f, " is not a constructor"); }
+    let o = as_obj(f);
+    if o.c.cls == Cls.Proxy { return proxy_construct(vm, o, args, new_target); }
+    let d = func_data(o);
+    if d.native != null { return call_native(vm, o, undef(), args, new_target); }
+    let this = _new_this(vm, d.code as *JCode, new_target);
+    if is_exc(this) { return this; }
+    let keep = vm.new_target;
+    vm.new_target = new_target;
+    let r = _enter(vm, o, this, args, Ff.Construct | Ff.Target);
+    vm.new_target = keep;
+    return r;
+}
+fn _new_this(vm: *Vm, code: *JCode, target: Val) -> Val {            // the object a constructor starts with
+    if (code.flags & Jf.Derived) != 0 { return hole(); }
+    let t = as_obj(target);
+    var p = t.shape == vm.func_shape || t.shape == vm.class_shape ? t.own[2] : hole();
+    if p.len == Vt.Hole { p = get(vm, target, k_prototype); if is_exc(p) { return p; } if !is_obj(p) && proxy_revoked(t) { return throw_type(vm, "Cannot perform 'get' on a proxy that has been revoked"); } }
+    return js_obj(obj_with(vm, Cls.Object, is_obj(p) ? as_obj(p) : vm.object_proto));
+}
+fn _enter(vm: *Vm, o: *Obj, this: Val, args: []Val, flags: i32) -> Val {
+    let d = func_data(o); let code = d.code as *JCode;
+    let top = frame_top(vm);
+    if stack_pointer() as i32 < _stack_limit() + 40000 || top + (5 + max(args.len, code.nparams) + code.nregs) >= vm.stack_end { return throw_deep(vm); }
+    let fp = vm.fp; let ip = vm.ip;
+    if frame_code(fp) == null { vm.aborted = false; }
+    *top = slice_of(fp as *Cell, ip as i32);
+    let b = top + 1;
+    b[0] = js_obj(o); b[1] = slice_of(null as *Cell, args.len | Ff.Entry | flags); b[2] = slice_of(d.env, code as i32); b[3] = this;
+    for i in 0..args.len { b[4 + i] = args[i]; }
+    for i in args.len..code.nparams { b[4 + i] = undef(); }
+    vm.fp = b + 3; vm.ip = code.start;
+    let t = vm.new_target;                       // natives may still want to look at theirs
+    let r = guard(vm, code.jit, code.jit != null && stack_pointer() as i32 >= jit_floor ? _run_jit : _run_first, _run_on);
+    vm.fp = fp; vm.ip = ip; vm.new_target = t;
+    return r;
+}
+// Runs a script or eval: code without a function object
+fn run_code(vm: *Vm, code: *JCode, env: *Cell, this: Val, func: Val, target: Val) -> Val {
+    let o = func_alloc(vm, vm.function_proto);
+    let d = func_data(o);
+    d.code = code; d.env = env;
+    if is_obj(func) { d.home = func_data(as_obj(func)).home; d.data = func; }
+    vm.new_target = target;
+    return _enter(vm, o, this, null, Ff.Construct | Ff.Target);
+}
+// ---- calling from bytecode: 0 exception, 1 a new frame was started, 2 done, result in vm.ret ---------------------
+fn _push(vm: *Vm, b: *Val, o: *Obj, argc: i32, flags: i32) -> i32 {
+    let d = func_data(o); let code = d.code as *JCode;
+    if b + (4 + max(argc, code.nparams) + code.nregs) >= vm.stack_end { throw_deep(vm); return 0; }
+    b[1] = slice_of(vm.ip as *Cell, argc | flags); b[2] = slice_of(d.env, code as i32);
+    for i in argc..code.nparams { b[4 + i] = undef(); }
+    vm.fp = b + 3; vm.ip = code.start;
+    return 1;
+}
+fn call_slow(vm: *Vm, b: *Val, argc: i32) -> i32 {
+    let f = *b;
+    if !callable(f) { throw_blame(vm, f, " is not a function"); return 0; }
+    let o = as_obj(f);
+    var r: Val;
+    if o.c.cls == Cls.Proxy { r = proxy_call(vm, o, b[3], slice_of(b + 4, argc)); }
+    else if func_data(o).native != null { r = call_native(vm, o, b[3], slice_of(b + 4, argc), undef()); }
+    else {
+        let code = func_data(o).code as *JCode;
+        if (code.flags & Jf.Ctor) != 0 { throw_class(vm, code); return 0; }
+        return _push(vm, b, o, argc, 0);
+    }
+    vm.ret = r;
+    return is_exc(r) ? 0 : 2;
+}
+fn new_slow(vm: *Vm, b: *Val, argc: i32) -> i32 {
+    let f = *b;
+    if !constructor(f) { throw_blame(vm, f, " is not a constructor"); return 0; }
+    return new_with(vm, b, argc, f, 0);
+}
+fn new_with(vm: *Vm, b: *Val, argc: i32, target: Val, flags: i32) -> i32 {
+    let o = as_obj(*b);
+    var r: Val;
+    if o.c.cls == Cls.Proxy { r = proxy_construct(vm, o, slice_of(b + 4, argc), target); }
+    else if func_data(o).native != null { r = call_native(vm, o, undef(), slice_of(b + 4, argc), target); }
+    else {
+        let this = _new_this(vm, func_data(o).code as *JCode, target);
+        if is_exc(this) { return 0; }
+        b[3] = this;
+        if flags != 0 { vm.new_target = target; }
+        return _push(vm, b, o, argc, Ff.Construct | flags);
+    }
+    vm.ret = r;
+    return is_exc(r) ? 0 : 2;
+}
+// Returns v from the running frame: 1 back in the caller's frame, 2 leaves run() with vm.ret
+fn ret_slow(vm: *Vm, v0: Val) -> i32 {
+    var v = v0;
+    let fp = vm.fp; let h = *(fp - 2);
+    let code = frame_code(fp);
+    if (h.len & Ff.Construct) != 0 && !is_obj(v) && (code.flags & (Jf.Program | Jf.Eval)) == 0 { v = *fp; }
+    if (h.len & (Ff.Entry | Ff.Native)) != 0 { vm.ret = v; return 2; }
+    let ip = h.ptr as *u32; let w = *ip;
+    let up = fp - (3 + ((w >> 16) & 255) as i32);
+    up[((w >> 8) & 255) as i32] = v;
+    vm.fp = up; vm.ip = ip + 1;
+    return 1;
+}
+fn vm_unwind(vm: *Vm) -> bool {                     // finds the handler of the pending exception; false: leave run()
+    loop {
+        let fp = vm.fp; let code = frame_code(fp);
+        if code.handlers != null && !vm.aborted {
+            let pc = (vm.ip as i32 - code.start as i32) >> 2;
+            let h = raw(code.handlers) as *JHandler;
+            for i in 0..code.handlers.n / sizeof(JHandler) { if pc >= h[i].start && pc < h[i].end { vm.ip = code.start + h[i].target; return true; } }
+        }
+        let s = *(fp - 2);
+        if (s.len & (Ff.Entry | Ff.Native)) != 0 { return false; }
+        vm.ip = s.ptr as *u32;
+        vm.fp = fp - (3 + ((*vm.ip >> 16) & 255) as i32);
+    }
+}
+fn vm_poll(vm: *Vm) -> bool {                       // now and then: may the script go on?
+    vm.credit -= 1000 - vm.fuel;
+    vm.fuel = 1000;                              // so that jit_hot is asked now and then, too
+    if vm.credit > 0 && !vm.stop { return true; }
+    vm.credit = 20000;
+    let t = time_ms();
+    if t - vm.polled >= 50 || vm.stop { vm.polled = t; if vm.on_poll != null && vm.on_poll(vm) { vm.stop = true; } }
+    if !vm.stop { return true; }
+    vm.stop = false;
+    throw_error(vm, vm.error_proto, "Script stopped");
+    vm.aborted = true;
+    return false;
+}
+
+fn reg_a(fp: *u8, w: u32) -> *Val { return (fp + ((w >> 5) & 0x7F8) as i32) as *Val; }
+fn reg_b(fp: *u8, w: u32) -> *Val { return (fp + ((w >> 13) & 0x7F8) as i32) as *Val; }
+fn reg_c(fp: *u8, w: u32) -> *Val { return (fp + ((w >> 21) & 0x7F8) as i32) as *Val; }
+fn num_put(p: *Val, d: f64) { let i = d as i32; if i as f64 == d && (i != 0 || f64_hi(d) == 0) { *p = js_int(i); } else if d == d { *(p as *f64) = d; } else { *p = js_dbl(d); } }
+fn jump_at(ip: *u32) -> *u32 { return ((ip as *u8) + *ip as i32) as *u32; }          // follows the offset stored at ip
+fn _env(v: Val, slot: i32) -> *Val { return ((v.ptr as *u8) + (8 + slot * 8)) as *Val; }
+
+fn vm_run(vm: *Vm, unused: *void) -> Val {
+    loop {
+        var ip = vm.ip;
+        var fp = vm.fp as *u8;
+        loop {
+            let w = *ip;
+            match (w & 255) as i32 {
+                Bc.Mov => { *reg_a(fp, w) = *reg_b(fp, w); ip += 1; }
+                Bc.LoadInt => { *reg_a(fp, w) = js_int(w as i32 >> 16); ip += 1; }
+                Bc.LoadK => { *reg_a(fp, w) = slice_of(ip[1] as *Cell, ip[2] as i32); ip += 3; }
+                Bc.LoadUndef => { *reg_a(fp, w) = undef(); ip += 1; }
+                Bc.LoadNull => { *reg_a(fp, w) = js_null(); ip += 1; }
+                Bc.LoadBool => { *reg_a(fp, w) = slice_of(((w >> 16) & 255) as *Cell, Vt.Bool); ip += 1; }
+                Bc.LoadHole => { *reg_a(fp, w) = hole(); ip += 1; }
+                Bc.Add, Bc.AddF, Bc.AddX => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { let x = as_int(b); let y = as_int(c); let r = x + y; if ((x ^ r) & (y ^ r)) >= 0 { *reg_a(fp, w) = js_int(r); ip += 1; continue; } }
+                    else if b.len == Vt.Str && c.len == Vt.Str { vm.ip = ip; *ip = (w & 0xFFFFFF00) | Bc.AddX as u32; let s = str_concat(as_str(b), as_str(c)); if s != null { *reg_a(fp, w) = js_str(s); ip += 1; continue; } }
+                    if is_num(b) && is_num(c) { if (b.len & c.len) != -1 { *ip = (w & 0xFFFFFF00) | Bc.AddF as u32; } num_put(reg_a(fp, w), as_num(b) + as_num(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Sub, Bc.SubF => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { let x = as_int(b); let y = as_int(c); let r = x - y; if ((x ^ y) & (x ^ r)) >= 0 { *reg_a(fp, w) = js_int(r); ip += 1; continue; } }
+                    if is_num(b) && is_num(c) { if (b.len & c.len) != -1 { *ip = (w & 0xFFFFFF00) | Bc.SubF as u32; } num_put(reg_a(fp, w), as_num(b) - as_num(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Mul, Bc.MulF => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { let x = as_int(b); let y = as_int(c); let d = x as f64 * y as f64; let r = d as i32; if r as f64 == d && (r != 0 || (x | y) >= 0) { *reg_a(fp, w) = js_int(r); ip += 1; continue; } }
+                    if is_num(b) && is_num(c) { *ip = (w & 0xFFFFFF00) | Bc.MulF as u32; num_put(reg_a(fp, w), as_num(b) * as_num(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Div => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if is_num(b) && is_num(c) { num_put(reg_a(fp, w), as_num(b) / as_num(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Pow => { vm.ip = ip; if !js_binary(vm, w, reg_a(fp, w), *reg_b(fp, w), *reg_c(fp, w)) { break; } ip += 1; }
+                Bc.Mod => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 && as_int(b) >= 0 && as_int(c) > 0 { *reg_a(fp, w) = js_int(as_int(b) % as_int(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.BAnd => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { *reg_a(fp, w) = js_int(as_int(b) & as_int(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.BOr => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { *reg_a(fp, w) = js_int(as_int(b) | as_int(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.BXor => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { *reg_a(fp, w) = js_int(as_int(b) ^ as_int(c)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Shl => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { *reg_a(fp, w) = js_int(as_int(b) << (as_int(c) & 31)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Shr => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { *reg_a(fp, w) = js_int(as_int(b) >> (as_int(c) & 31)); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.Ushr => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if (b.len & c.len) == -1 { let r = as_int(b) as u32 >> (as_int(c) & 31); if r as i32 >= 0 { *reg_a(fp, w) = js_int(r as i32); } else { *(reg_a(fp, w) as *f64) = r as f64; } ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.AddI => {
+                    let b = *reg_b(fp, w); let y = ip[1] as i32;
+                    if b.len == Vt.Int { let x = as_int(b); let r = x + y; if ((x ^ r) & (y ^ r)) >= 0 { *reg_a(fp, w) = js_int(r); ip += 2; continue; } }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(y)) { break; }
+                    ip += 2;
+                }
+                Bc.SubI => {
+                    let b = *reg_b(fp, w); let y = ip[1] as i32;
+                    if b.len == Vt.Int { let x = as_int(b); let r = x - y; if ((x ^ y) & (x ^ r)) >= 0 { *reg_a(fp, w) = js_int(r); ip += 2; continue; } }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(y)) { break; }
+                    ip += 2;
+                }
+                Bc.MulI => {
+                    let b = *reg_b(fp, w); let y = ip[1] as i32;
+                    if b.len == Vt.Int { let x = as_int(b); let d = x as f64 * y as f64; let r = d as i32; if r as f64 == d && (r != 0 || (x | y) >= 0) { *reg_a(fp, w) = js_int(r); ip += 2; continue; } }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(y)) { break; }
+                    ip += 2;
+                }
+                Bc.BAndI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int(as_int(b) & ip[1] as i32); ip += 2; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(ip[1] as i32)) { break; }
+                    ip += 2;
+                }
+                Bc.BOrI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int(as_int(b) | ip[1] as i32); ip += 2; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(ip[1] as i32)) { break; }
+                    ip += 2;
+                }
+                Bc.BXorI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int(as_int(b) ^ ip[1] as i32); ip += 2; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int(ip[1] as i32)) { break; }
+                    ip += 2;
+                }
+                Bc.ShlI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int(as_int(b) << (w >> 24) as i32); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int((w >> 24) as i32)) { break; }
+                    ip += 1;
+                }
+                Bc.ShrAnd => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int((as_int(b) >> (w >> 24) as i32) & ip[1] as i32); ip += 2; continue; }
+                    vm.ip = ip;
+                    if !shift_and(vm, w, reg_a(fp, w), b, ip[1] as i32) { break; }
+                    ip += 2;
+                }
+                Bc.ShrAnd2 => {
+                    let b = *reg_b(fp, w); let y = ip[2];
+                    if b.len == Vt.Int {
+                        *reg_a(fp, w) = js_int((as_int(b) >> (w >> 24) as i32) & ip[1] as i32);
+                        *reg_a(fp, y << 8) = js_int((as_int(b) >> ((y >> 8) & 31) as i32) & (y >> 16) as i32);
+                        ip += 3;
+                        continue;
+                    }
+                    vm.ip = ip;
+                    if !shift_and(vm, w, reg_a(fp, w), b, ip[1] as i32) || !shift_and(vm, Bc.ShrAnd as u32 | (y >> 8 & 31) << 24, reg_a(fp, y << 8), b, (y >> 16) as i32) { break; }
+                    ip += 3;
+                }
+                Bc.AddLoop => {
+                    let a = *reg_a(fp, w); let y = ip[1] as i32;
+                    vm.fuel--;
+                    if a.len == Vt.Int && vm.fuel >= 0 { let x = as_int(a); let r = x + y; if ((x ^ r) & (y ^ r)) >= 0 { *reg_a(fp, w) = js_int(r); ip = jump_at(ip + 2); continue; } }
+                    vm.ip = ip;
+                    if !js_binary(vm, Bc.AddI as u32, reg_a(fp, w), a, js_int(y)) { break; }
+                    ip = jump_at(ip + 2);
+                    if vm.fuel < 0 { if !vm_poll(vm) { break; } vm.ip = ip; let r = jit_hot(vm, true); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8; }
+                }
+                Bc.GetElemS => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if c.len == Vt.Int && b.len == Vt.Obj {
+                        let o = as_obj(b); let i = as_int(c) >> 2;
+                        if o.c.cls == Cls.TypedArray && i as u32 < o.len && o.aux == 5 { *reg_a(fp, w) = js_int(*((o.raw as *i32) + i)); ip += 1; continue; }
+                    }
+                    vm.ip = ip;
+                    if !elem_joined(vm, fp, w) { break; }
+                    ip += 1;
+                }
+                Bc.GetElemI, Bc.GetElemSI => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if c.len == Vt.Int && b.len == Vt.Obj {
+                        let o = as_obj(b); let i = as_int(c) >> ((w & 255) as i32 == Bc.GetElemI ? 0 : 2);
+                        if o.c.cls == Cls.TypedArray && i as u32 < o.len {
+                            if o.aux == 5 || o.aux == 6 { *reg_a(fp, w) = js_int(*((o.raw as *i32) + i)); ip += 1; continue; }
+                            if o.aux == 1 { *reg_a(fp, w) = js_int(*(o.raw + i)); ip += 1; continue; }
+                        } else if i as u32 < o.elen as u32 { let v = *(o.elems + i); if v.len == Vt.Int { *reg_a(fp, w) = v; ip += 1; continue; } }
+                    }
+                    vm.ip = ip;
+                    if !elem_joined(vm, fp, w) { break; }
+                    ip += 1;
+                }
+                Bc.UshrAnd => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int((as_int(b) as u32 >> (w >> 24) as i32) as i32 & ip[1] as i32); ip += 2; continue; }
+                    vm.ip = ip;
+                    if !shift_and(vm, w, reg_a(fp, w), b, ip[1] as i32) { break; }
+                    ip += 2;
+                }
+                Bc.ShrI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { *reg_a(fp, w) = js_int(as_int(b) >> (w >> 24) as i32); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int((w >> 24) as i32)) { break; }
+                    ip += 1;
+                }
+                Bc.UshrI => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int { let r = as_int(b) as u32 >> (w >> 24) as i32; if r as i32 >= 0 { *reg_a(fp, w) = js_int(r as i32); } else { *(reg_a(fp, w) as *f64) = r as f64; } ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_binary(vm, w, reg_a(fp, w), b, js_int((w >> 24) as i32)) { break; }
+                    ip += 1;
+                }
+                Bc.Inc => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int && as_int(b) != 0x7FFFFFFF { *reg_a(fp, w) = js_int(as_int(b) + 1); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_unary(vm, w, reg_a(fp, w), b) { break; }
+                    ip += 1;
+                }
+                Bc.Dec => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int && as_int(b) - 1 < as_int(b) { *reg_a(fp, w) = js_int(as_int(b) - 1); ip += 1; continue; }
+                    vm.ip = ip;
+                    if !js_unary(vm, w, reg_a(fp, w), b) { break; }
+                    ip += 1;
+                }
+                Bc.Neg, Bc.Plus, Bc.BNot, Bc.Typeof => { vm.ip = ip; if !js_unary(vm, w, reg_a(fp, w), *reg_b(fp, w)) { break; } ip += 1; }
+                Bc.Numeric => { let b = *reg_b(fp, w); if b.len == Vt.Int { *reg_a(fp, w) = b; ip += 1; continue; } vm.ip = ip; if !js_unary(vm, w, reg_a(fp, w), b) { break; } ip += 1; }
+                Bc.Not => { *reg_a(fp, w) = slice_of((!to_bool(*reg_b(fp, w)) as i32) as *Cell, Vt.Bool); ip += 1; }
+                Bc.Eq, Bc.Ne, Bc.Seq, Bc.Sne, Bc.Lt, Bc.Le, Bc.Gt, Bc.Ge => {
+                    vm.ip = ip;
+                    let r = js_compare(vm, (w & 255) as i32 - Bc.Eq, *reg_b(fp, w), *reg_c(fp, w));
+                    if r < 0 { break; }
+                    *reg_a(fp, w) = slice_of(r as *Cell, Vt.Bool);
+                    ip += 1;
+                }
+                Bc.Jmp => { ip = jump_at(ip + 1); }
+                Bc.JT => {
+                    let a = *reg_a(fp, w);
+                    var yes = a.ptr != null;
+                    if a.len != Vt.Bool && a.len != Vt.Int { yes = to_bool(a); }
+                    if yes { ip = jump_at(ip + 1); } else { ip += 2; }
+                }
+                Bc.JF => {
+                    let a = *reg_a(fp, w);
+                    var yes = a.ptr != null;
+                    if a.len != Vt.Bool && a.len != Vt.Int { yes = to_bool(a); }
+                    if yes { ip += 2; } else { ip = jump_at(ip + 1); }
+                }
+                Bc.JNullish => { let a = *reg_a(fp, w); if is_nullish(a) { ip = jump_at(ip + 1); } else { ip += 2; } }
+                Bc.JNotNullish => { let a = *reg_a(fp, w); if is_nullish(a) { ip += 2; } else { ip = jump_at(ip + 1); } }
+                Bc.JUndef => { let a = *reg_a(fp, w); if a.len == Vt.Undef { ip = jump_at(ip + 1); } else { ip += 2; } }
+                Bc.JNotUndef => { let a = *reg_a(fp, w); if a.len == Vt.Undef { ip += 2; } else { ip = jump_at(ip + 1); } }
+                Bc.JLt => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) < as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JNLt => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) >= as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JLe => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) <= as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JNLe => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) > as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JGt => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) > as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JNGt => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) <= as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JGe => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) >= as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JNGe => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if as_int(a) < as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JEq, Bc.JSeq => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if a.ptr == b.ptr { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JNe, Bc.JSne => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if (a.len & b.len) == -1 { if a.ptr != b.ptr { ip = jump_at(ip + 1); } else { ip += 2; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, b); if ip == null { break; }
+                }
+                Bc.JLtI, Bc.JNGeI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) < ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.JNLtI, Bc.JGeI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) >= ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.JLeI, Bc.JNGtI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) <= ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.JNLeI, Bc.JGtI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) > ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.JEqI, Bc.JSeqI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) == ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.JNeI, Bc.JSneI => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Int { if as_int(a) != ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; } continue; }
+                    vm.ip = ip; ip = compare_jump(vm, ip, a, js_int(ip[1] as i32)); if ip == null { break; }
+                }
+                Bc.SwitchM => {
+                    var a = *reg_a(fp, w);
+                    if a.len != Vt.Int { vm.ip = ip; if !js_binary(vm, Bc.BAndI as u32, &a, a, js_int(-1)) { break; } }
+                    let i = (as_int(a) & (w >> 16) as i32) as u32 - ip[1];
+                    if i < ip[2] { ip = jump_at(ip + (4 + i as i32)); } else { ip = jump_at(ip + 3); }
+                }
+                Bc.Switch => {
+                    let a = *reg_a(fp, w);
+                    var i = as_int(a) as u32 - ip[1];
+                    if a.len != Vt.Int { i = is_num(a) && as_num(a) == 0.0 ? 0 - ip[1] : 0xFFFFFFFF; }       // -0
+                    if i < ip[2] { ip = jump_at(ip + (4 + i as i32)); } else { ip = jump_at(ip + 3); }
+                }
+                Bc.GetOwn => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Obj && as_obj(b).shape as u32 == ip[2] {
+                        let v = *(((as_obj(b).slots as *u8) + ip[3] as i32) as *Val);
+                        if v.len != Vt.Hole { *reg_a(fp, w) = v; ip += 5; continue; }
+                    }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.GetProto => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Obj && as_obj(b).shape as u32 == ip[2] && vm.epoch as u32 == ip[4] {
+                        let v = *(ip[3] as *Val);
+                        if v.len != Vt.Hole { *reg_a(fp, w) = v; ip += 5; continue; }
+                    }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.GetLen => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Str { *reg_a(fp, w) = js_int(as_str(b).len); ip += 5; continue; }
+                    if b.len == Vt.Obj && (as_obj(b).c.cls == Cls.Array || as_obj(b).c.cls == Cls.TypedArray) && as_obj(b).len as i32 >= 0 { *reg_a(fp, w) = js_int(as_obj(b).len as i32); ip += 5; continue; }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.GetProp, Bc.GetStr, Bc.GetMeth => { vm.ip = ip; if !get_prop(vm, fp, ip) { break; } ip += 5; }
+                Bc.MethOwn => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Obj && as_obj(b).shape as u32 == ip[2] {
+                        let v = *(((as_obj(b).slots as *u8) + ip[3] as i32) as *Val);
+                        if v.len != Vt.Hole { let a = reg_a(fp, w); a[0] = v; a[3] = b; ip += 5; continue; }
+                    }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.MethProto => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Obj && as_obj(b).shape as u32 == ip[2] && vm.epoch as u32 == ip[4] {
+                        let v = *(ip[3] as *Val);
+                        if v.len != Vt.Hole { let a = reg_a(fp, w); a[0] = v; a[3] = b; ip += 5; continue; }
+                    }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.MethStr => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Str && vm.epoch as u32 == ip[4] {
+                        let v = *(ip[3] as *Val);
+                        if v.len != Vt.Hole { let a = reg_a(fp, w); a[0] = v; a[3] = b; ip += 5; continue; }
+                    }
+                    vm.ip = ip;
+                    if !get_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.SetOwn => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Obj && as_obj(a).shape as u32 == ip[2] { *(((as_obj(a).slots as *u8) + ip[3] as i32) as *Val) = *reg_b(fp, w); ip += 5; continue; }
+                    vm.ip = ip;
+                    if !set_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.SetAdd => {
+                    let a = *reg_a(fp, w);
+                    if a.len == Vt.Obj {
+                        let o = as_obj(a);
+                        if o.shape as u32 == ip[2] && vm.epoch as u32 == ip[4] && (o.c.flags & (OF.NoExtend | OF.Proto)) == 0 {
+                            let n = o.shape.n;
+                            if n < o.cap { *(o.slots + n) = *reg_b(fp, w); o.shape = ip[3] as *Shape; ip += 5; continue; }
+                        }
+                    }
+                    vm.ip = ip;
+                    if !set_prop(vm, fp, ip) { break; }
+                    ip += 5;
+                }
+                Bc.InitAdd => {
+                    let a = *reg_a(fp, w);
+                    let o = as_obj(a);
+                    let n = o.shape.n;
+                    if o.shape as u32 == ip[2] && n < o.cap { *(o.slots + n) = *reg_b(fp, w); o.shape = ip[3] as *Shape; ip += 5; continue; }
+                    vm.ip = ip;
+                    init_prop(vm, fp, ip);
+                    ip += 5;
+                }
+                Bc.SetProp => { vm.ip = ip; if !set_prop(vm, fp, ip) { break; } ip += 5; }
+                Bc.InitProp => { vm.ip = ip; init_prop(vm, fp, ip); ip += 5; }
+                Bc.GetElem, Bc.GetElemA, Bc.GetElemW, Bc.GetElemB, Bc.GetElemF, Bc.GetElemX, Bc.GetElemT => {
+                    let b = *reg_b(fp, w); let c = *reg_c(fp, w);
+                    if c.len == Vt.Int && b.len == Vt.Obj {
+                        let o = as_obj(b); let i = as_int(c);
+                        if i as u32 < o.elen as u32 { let v = *(o.elems + i); if v.len != Vt.Hole { if (w & 255) as i32 == Bc.GetElem { *ip = (w & 0xFFFFFF00) | Bc.GetElemA as u32; } *reg_a(fp, w) = v; ip += 1; continue; } }
+                        else if o.c.cls == Cls.TypedArray && i as u32 < o.len {
+                            if o.aux == 5 { *ip = (w & 0xFFFFFF00) | Bc.GetElemW as u32; *reg_a(fp, w) = js_int(*((o.raw as *i32) + i)); ip += 1; continue; }
+                            if o.aux == 1 { *ip = (w & 0xFFFFFF00) | Bc.GetElemB as u32; *reg_a(fp, w) = js_int(*(o.raw + i)); ip += 1; continue; }
+                            if o.aux == 8 { *ip = (w & 0xFFFFFF00) | Bc.GetElemF as u32; num_put(reg_a(fp, w), *((o.raw as *f64) + i)); ip += 1; continue; }
+                            *ip = (w & 0xFFFFFF00) | Bc.GetElemX as u32;
+                            *reg_a(fp, w) = ta_get(o, i);
+                            ip += 1;
+                            continue;
+                        }
+                    }
+                    vm.ip = ip;
+                    if b.len == Vt.Str && c.len == Vt.Int && as_int(c) as u32 < as_str(b).len as u32 && (as_str(b).c.flags & (SF.Rope | SF.Wide)) == 0 {
+                        *ip = (w & 0xFFFFFF00) | Bc.GetElemT as u32; *reg_a(fp, w) = js_str(str_char(as_str(b).p[as_int(c)])); ip += 1; continue;
+                    }
+                    if (w & 255) as i32 == Bc.GetElem { *ip = (w & 0xFFFFFF00) | (b.len == Vt.Str ? Bc.GetElemT : Bc.GetElemX) as u32; }
+                    if !get_elem(vm, reg_a(fp, w), b, c) { break; }
+                    ip += 1;
+                }
+                Bc.SetElem, Bc.SetElemA, Bc.SetElemW, Bc.SetElemB, Bc.SetElemF, Bc.SetElemX => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    if b.len == Vt.Int && a.len == Vt.Obj {
+                        let o = as_obj(a); let i = as_int(b);
+                        if i as u32 < o.elen as u32 { let p = o.elems + i; let old = *p; if old.len != Vt.Hole && (o.c.flags & OF.Frozen) == 0 { if (w & 255) as i32 == Bc.SetElem { *ip = (w & 0xFFFFFF00) | Bc.SetElemA as u32; } *p = *reg_c(fp, w); ip += 1; continue; } }
+                        else if o.c.cls == Cls.TypedArray && i as u32 < o.len {
+                            let c = *reg_c(fp, w);
+                            if c.len == Vt.Int {
+                                if o.aux == 5 || o.aux == 6 { *ip = (w & 0xFFFFFF00) | Bc.SetElemW as u32; *((o.raw as *i32) + i) = as_int(c); ip += 1; continue; }
+                                if o.aux <= 1 { *ip = (w & 0xFFFFFF00) | Bc.SetElemB as u32; *(o.raw + i) = as_int(c); ip += 1; continue; }
+                                if o.aux == 8 { *ip = (w & 0xFFFFFF00) | Bc.SetElemF as u32; *((o.raw as *f64) + i) = as_int(c) as f64; ip += 1; continue; }
+                            } else if o.aux == 8 && is_num(c) { *ip = (w & 0xFFFFFF00) | Bc.SetElemF as u32; *((o.raw as *f64) + i) = *(reg_c(fp, w) as *f64); ip += 1; continue; }
+                        }
+                    }
+                    vm.ip = ip;
+                    if (w & 255) as i32 == Bc.SetElem { *ip = (w & 0xFFFFFF00) | (a.len == Vt.Obj && as_obj(a).c.cls == Cls.Array ? Bc.SetElemA : Bc.SetElemX) as u32; }
+                    if !set_elem(vm, a, b, *reg_c(fp, w)) { break; }
+                    ip += 1;
+                }
+                Bc.GlobalHit => {
+                    if vm.epoch as u32 == ip[3] { let v = *(ip[2] as *Val); if v.len != Vt.Hole { *reg_a(fp, w) = v; ip += 4; continue; } }
+                    vm.ip = ip;
+                    if !get_global(vm, fp, ip) { break; }
+                    ip += 4;
+                }
+                Bc.GlobalSet => {
+                    if vm.epoch as u32 == ip[3] { *(ip[2] as *Val) = *reg_a(fp, w); ip += 4; continue; }
+                    vm.ip = ip;
+                    if !set_global(vm, fp, ip) { break; }
+                    ip += 4;
+                }
+                Bc.GetGlobal => { vm.ip = ip; if !get_global(vm, fp, ip) { break; } ip += 4; }
+                Bc.SetGlobal => { vm.ip = ip; if !set_global(vm, fp, ip) { break; } ip += 4; }
+                Bc.GetEnv => { *reg_a(fp, w) = *_env(*reg_b(fp, w), (w >> 24) as i32); ip += 1; }
+                Bc.SetEnv => { *_env(*reg_b(fp, w), (w >> 24) as i32) = *reg_a(fp, w); ip += 1; }
+                Bc.GetUp => {
+                    var e = *((fp - 8) as **u8);
+                    for var n = (w >> 16) & 255; n != 0; n-- { e = *((e + 8) as **u8); }
+                    *reg_a(fp, w) = *((e + (8 + ((w >> 21) & 0x7F8) as i32)) as *Val);
+                    ip += 1;
+                }
+                Bc.SetUp => {
+                    var e = *((fp - 8) as **u8);
+                    for var n = (w >> 16) & 255; n != 0; n-- { e = *((e + 8) as **u8); }
+                    *((e + (8 + ((w >> 21) & 0x7F8) as i32)) as *Val) = *reg_a(fp, w);
+                    ip += 1;
+                }
+                Bc.ToKey => {
+                    let b = *reg_b(fp, w);
+                    if b.len == Vt.Int || b.len == Vt.Str { *reg_a(fp, w) = b; ip += 1; continue; }
+                    vm.ip = ip;
+                    if vm_cold(vm, fp as *Val, ip, w) == 0 { break; }
+                    ip = vm.ip;
+                }
+                Bc.GetImport => {
+                    let p = vals(ip[1] as *Vals); let v = p[0].ptr == null ? hole() : vals(p[0].ptr as *Vals)[p[1].ptr as i32];
+                    if v.len == Vt.Hole { vm.ip = ip; throw_named(vm, vm.reference_error, "Cannot access '", as_str(p[2]), "' before initialization"); break; }
+                    *reg_a(fp, w) = v;
+                    ip += 2;
+                }
+                Bc.CheckHole => { let a = *reg_a(fp, w); if a.len == Vt.Hole { vm.ip = ip; throw_named(vm, vm.reference_error, "Cannot access '", ip[1] as *Str, "' before initialization"); break; } ip += 2; }
+                Bc.Call => {
+                    let b = reg_b(fp, w); let argc = (w >> 24) as i32;
+                    let f = *b;
+                    vm.ip = ip;
+                    if f.len == Vt.Obj && as_obj(f).c.cls == Cls.Function {
+                        let d = func_data(as_obj(f)); let code = d.code as *JCode;
+                        if code != null && (code.flags & Jf.Ctor) == 0 && (b as *u8) + (32 + argc * 8 + code.frame) < vm.stack_end as *u8 {
+                            *(b + 1) = slice_of(ip as *Cell, argc);
+                            *(b + 2) = slice_of(d.env, code as i32);
+                            for var i = argc; i < code.nparams; i++ { *(b + (4 + i)) = undef(); }
+                            fp = (b + 3) as *u8;
+                            vm.fp = b + 3;
+                            ip = code.start;
+                            vm.fuel--;
+                            if vm.fuel < 0 { vm.ip = ip; if !vm_poll(vm) { break; } }
+                            code.heat++;
+                            if code.heat > jit_from { vm.ip = ip; let r = jit_hot(vm, false); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8; }
+                            continue;
+                        }
+                    }
+                    if argc == 2 && f.len == Vt.Obj && as_obj(f) == vm.imul && (b[4].len & b[5].len) == -1 { *reg_a(fp, w) = js_int(as_int(b[4]) * as_int(b[5])); ip += 1; continue; }
+                    let r = call_slow(vm, b, argc);
+                    if r == 0 { break; }
+                    if r == 2 { *reg_a(fp, w) = vm.ret; ip += 1; continue; }
+                    ip = vm.ip; fp = vm.fp as *u8;
+                }
+                Bc.New => {
+                    let b = reg_b(fp, w); let argc = (w >> 24) as i32; let f = *b;
+                    vm.ip = ip;
+                    if f.len == Vt.Obj && (as_obj(f).shape == vm.func_shape || as_obj(f).shape == vm.class_shape) && as_obj(f).own[2].len == Vt.Obj {
+                        let d = func_data(as_obj(f)); let code = d.code as *JCode; let root = as_obj(as_obj(f).own[2]).root;
+                        if code != null && root != null && (code.flags & Jf.Derived) == 0 && (as_obj(f).c.flags & OF.Ctor) != 0 && (b as *u8) + (32 + argc * 8 + code.frame) < vm.stack_end as *u8 {
+                            *(b + 1) = slice_of(ip as *Cell, argc | Ff.Construct);
+                            *(b + 2) = slice_of(d.env, code as i32);
+                            *(b + 3) = js_obj(obj_alloc(Cls.Object, root));
+                            for var i = argc; i < code.nparams; i++ { *(b + (4 + i)) = undef(); }
+                            fp = (b + 3) as *u8;
+                            vm.fp = b + 3;
+                            ip = code.start;
+                            continue;
+                        }
+                    }
+                    let r = new_slow(vm, b, argc);
+                    if r == 0 { break; }
+                    if r == 2 { *reg_a(fp, w) = vm.ret; ip += 1; continue; }
+                    ip = vm.ip; fp = vm.fp as *u8;
+                }
+                Bc.Ret => {
+                    var v = *reg_a(fp, w);
+                    let h = *((fp - 16) as *Val);
+                    if (h.len & (Ff.Entry | Ff.Native)) == 0 {
+                        if h.len >= Ff.Construct && v.len != Vt.Obj && (h.len & Ff.Construct) != 0 { v = *(fp as *Val); }
+                        ip = h.ptr as *u32;
+                        let cw = *ip;
+                        fp = fp - (24 + ((cw >> 13) & 0x7F8) as i32);
+                        vm.fp = fp as *Val;
+                        *reg_a(fp, cw) = v;
+                        ip += 1;
+                        continue;
+                    }
+                    vm.ip = ip;
+                    if ret_slow(vm, v) == 2 { return vm.ret; }
+                    ip = vm.ip; fp = vm.fp as *u8;
+                }
+                Bc.RetUndef => {
+                    let h = *((fp - 16) as *Val);
+                    if (h.len & (Ff.Entry | Ff.Native)) == 0 {
+                        let v = (h.len & Ff.Construct) != 0 ? *(fp as *Val) : undef();
+                        ip = h.ptr as *u32;
+                        let cw = *ip;
+                        fp = fp - (24 + ((cw >> 13) & 0x7F8) as i32);
+                        vm.fp = fp as *Val;
+                        *reg_a(fp, cw) = v;
+                        ip += 1;
+                        continue;
+                    }
+                    vm.ip = ip;
+                    if ret_slow(vm, undef()) == 2 { return vm.ret; }
+                    ip = vm.ip; fp = vm.fp as *u8;
+                }
+                Bc.SloppyThis => {
+                    let t = fp as *Val;
+                    if (*t).len != Vt.Obj { vm.ip = ip; *t = is_nullish(*t) ? js_obj(vm.global) : js_obj(to_obj(vm, *t)); }
+                    ip += 1;
+                }
+                Bc.LoopLt => {
+                    let a = *reg_a(fp, w); let b = *reg_b(fp, w);
+                    vm.fuel--;
+                    if (a.len & b.len) == -1 && as_int(a) != 0x7FFFFFFF && vm.fuel >= 0 {
+                        let x = as_int(a) + 1;
+                        *reg_a(fp, w) = js_int(x);
+                        if x < as_int(b) { ip = jump_at(ip + 1); } else { ip += 2; }
+                        continue;
+                    }
+                    vm.ip = ip; let cold = vm.fuel < 0; ip = loop_slow(vm, fp, w, ip + 1, b); if ip == null { break; }
+                    if cold { vm.ip = ip; let r = jit_hot(vm, true); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8; }
+                }
+                Bc.LoopLtI => {
+                    let a = *reg_a(fp, w);
+                    vm.fuel--;
+                    if a.len == Vt.Int && as_int(a) != 0x7FFFFFFF && vm.fuel >= 0 {
+                        let x = as_int(a) + 1;
+                        *reg_a(fp, w) = js_int(x);
+                        if x < ip[1] as i32 { ip = jump_at(ip + 2); } else { ip += 3; }
+                        continue;
+                    }
+                    vm.ip = ip; let cold = vm.fuel < 0; ip = loop_slow(vm, fp, w, ip + 2, js_int(ip[1] as i32)); if ip == null { break; }
+                    if cold { vm.ip = ip; let r = jit_hot(vm, true); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8; }
+                }
+                Bc.LoopJ => {
+                    vm.fuel--;
+                    if vm.fuel >= 0 { ip = jump_at(ip + 1); continue; }
+                    vm.ip = ip; if !vm_poll(vm) { break; }
+                    vm.ip = jump_at(ip + 1);
+                    let r = jit_hot(vm, true); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8;
+                }
+                Bc.Loop => {
+                    vm.fuel--;
+                    if vm.fuel < 0 { vm.ip = ip; if !vm_poll(vm) { break; } vm.ip = ip + 1; let r = jit_hot(vm, true); if r == 0 { break; } if r == 2 { return vm.ret; } ip = vm.ip; fp = vm.fp as *u8; continue; }
+                    ip += 1;
+                    let x = *ip; let k = (x & 255) as i32;       // the test usually comes next: i < n or i <= n
+                    if k == Bc.JLt || k == Bc.JLe {
+                        let a = *reg_a(fp, x); let b = *reg_b(fp, x);
+                        if (a.len & b.len) == -1 { if as_int(a) < as_int(b) || k == Bc.JLe && a.ptr == b.ptr { ip = jump_at(ip + 1); } else { ip += 2; } }
+                    }
+                }
+                else => {
+                    vm.ip = ip;
+                    let r = vm_cold(vm, fp as *Val, ip, w);
+                    if r == 0 { break; }
+                    if r == 2 { return vm.ret; }
+                    ip = vm.ip; fp = vm.fp as *u8;
+                }
+            }
+        }
+        if !vm_unwind(vm) { return exc(); }
+    }
+    return undef();
+}

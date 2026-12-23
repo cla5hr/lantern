@@ -1,0 +1,692 @@
+// A small Intl: American English only. NumberFormat, DateTimeFormat, Collator, PluralRules, RelativeTimeFormat, ListFormat, and the
+// toLocaleString methods of numbers and dates that share them.
+import "flit/b_help.tlw";
+import "flit/b_string.tlw";
+import "flit/b_date.tlw";
+
+var _slot: *Sym;                                 // private key under which the objects keep their settings (a Bytes cell)
+fn _keep_opts(o: *Obj, p: *void, n: i32) { let b = gc_bytes(n); memcopy(raw(b), p, n); def(o, _slot as PKey, cell_val(b as *Cell), 0); }
+fn _opts_of(vm: *Vm, v: Val, proto: *Obj, name: str) -> *u8 {
+    if is_obj(v) { let i = own_find(as_obj(v), _slot as PKey); if i >= 0 && as_obj(v).aux == proto.aux { return raw(as_obj(v).slots[i].ptr as *Bytes); } }
+    wrong_this(vm, name, v);
+    return null;
+}
+fn _object(vm: *Vm, slot: i32, p: *void, n: i32) -> Val {
+    let proto = vm.proto_slots[slot];
+    var use = proto;
+    if newing(vm) { use = proto_from_ctor(vm, proto); if use == null { return exc(); } }
+    let o = obj_with(vm, Cls.Object, use);
+    o.aux = proto.aux;
+    _keep_opts(o, p, n);
+    return js_obj(o);
+}
+fn _opt(vm: *Vm, o: Val, name: str, sb: *StrBuf) -> i32 {        // 1 given (text in sb), 0 not, -1 exception
+    sb.clear();
+    if !is_obj(o) { return 0; }
+    let v = get(vm, o, atom(name));
+    if is_exc(v) { return -1; }
+    if is_undef(v) { return 0; }
+    return to_utf8(vm, v, sb) ? 1 : -1;
+}
+fn _choice(vm: *Vm, o: Val, name: str, list: []str, dflt: i32, out: *i32) -> bool {  // position in the list
+    var sb: StrBuf;
+    defer sb.free();
+    *out = dflt;
+    let r = _opt(vm, o, name, &sb);
+    if r <= 0 { return r == 0; }
+    for i, x in list { if x == sb.str() { *out = i; return true; } }
+    var m: StrBuf;
+    format(&m, "Value ", sb.str(), " out of range for Intl options property ", name);
+    throw_range(vm, m.str());
+    m.free();
+    return false;
+}
+fn _digits_opt(vm: *Vm, o: Val, name: str, lo: i32, hi: i32, out: *i32) -> i32 {     // 1 given, 0 not, -1 exception
+    if !is_obj(o) { return 0; }
+    let v = get(vm, o, atom(name));
+    if is_exc(v) { return -1; }
+    if is_undef(v) { return 0; }
+    var d = 0.0;
+    if !to_num(vm, v, &d) { return -1; }
+    if !(d >= lo && d <= hi) { var m: StrBuf; format(&m, name, " value is out of range."); throw_range(vm, m.str()); m.free(); return -1; }
+    *out = d as i32;
+    return 1;
+}
+fn _locale_ok(vm: *Vm, v: Val) -> bool {         // only looks whether the tag is well formed
+    if is_undef(v) { return true; }
+    if v.len == Vt.Null { throw_type(vm, "Cannot convert undefined or null to object"); return false; }
+    if is_str(v) {
+        let s = str_flat(as_str(v));
+        var k = 0;
+        while k < s.len && str_at(s, k) < 128 && is_alpha(str_at(s, k)) { k++; }
+        if k < 2 || k > 8 || (k < s.len && str_at(s, k) != '-') { fail(vm, vm.range_error, "Incorrect locale information provided: ", v, ""); return false; }
+    }
+    return true;
+}
+
+// ---- numbers ----
+struct NumOpts { style: i32, minf: i32, maxf: i32, mini: i32, mins: i32, maxs: i32, group: bool, compact: i32, plus: i32, cur: [4]u8, display: i32 }   // mins/maxs 0: no limit on significant digits
+struct _Parts { vm: *Vm, sb: StrBuf, list: *Obj }                // text, and if list is set the parts too
+fn _emit(p: *_Parts, kind: str, text: str) {
+    if text.len == 0 { return; }
+    p.sb.add(text);
+    if p.list == null { return; }
+    let o = obj_new(p.vm);
+    put(o, "type", text_val(kind)); put(o, "value", text_val(text));
+    arr_push(p.list, js_obj(o));
+}
+fn _num_opts(vm: *Vm, o: Val, n: *NumOpts) -> bool {
+    n.group = true; n.mini = 1;
+    if !is_undef(o) && !is_obj(o) { if is_nullish(o) { throw_type(vm, "Cannot convert undefined or null to object"); return false; } }
+    var sb: StrBuf;
+    defer sb.free();
+    if !_choice(vm, o, "style", ["decimal", "percent", "currency", "unit"], 0, &n.style) { return false; }
+    let c = _opt(vm, o, "currency", &sb);
+    if c < 0 { return false; }
+    if c > 0 { if sb.len != 3 { fail(vm, vm.range_error, "Invalid currency code : ", text_val(sb.str()), ""); return false; } for i in 0..3 { n.cur[i] = to_upper(sb.str()[i]); } }
+    else if n.style == 2 { throw_type(vm, "Currency code is required with currency style."); return false; }
+    if !_choice(vm, o, "currencyDisplay", ["symbol", "narrowSymbol", "code", "name"], 0, &n.display) { return false; }
+    if !_choice(vm, o, "notation", ["standard", "compact", "scientific", "engineering"], 0, &n.compact) { return false; }
+    if !_choice(vm, o, "signDisplay", ["auto", "always", "exceptZero", "never", "negative"], 0, &n.plus) { return false; }
+    if is_obj(o) { let g = get(vm, o, atom("useGrouping")); if is_exc(g) { return false; } n.group = is_undef(g) || (to_bool(g) && !(is_str(g) && str_is(as_str(g), "false"))); }
+    let cents = n.style == 2 ? (rt_same(&n.cur[0], "JPY".ptr, 3) || rt_same(&n.cur[0], "KRW".ptr, 3) ? 0 : 2) : 0;
+    var a = cents; var b = n.style == 2 ? cents : n.style == 1 ? 0 : 3;
+    var x = 0; var y = 0;
+    if _digits_opt(vm, o, "minimumIntegerDigits", 1, 21, &n.mini) < 0 { return false; }
+    let ha = _digits_opt(vm, o, "minimumFractionDigits", 0, 100, &x); let hb = ha < 0 ? -1 : _digits_opt(vm, o, "maximumFractionDigits", 0, 100, &y);
+    if hb < 0 { return false; }
+    if ha > 0 { a = x; b = max(b, a); }
+    if hb > 0 { b = y; if ha > 0 && a > b { throw_range(vm, "maximumFractionDigits value is out of range."); return false; } a = min(a, b); }
+    n.minf = a; n.maxf = b;
+    x = 1; y = 21;
+    let hs = _digits_opt(vm, o, "minimumSignificantDigits", 1, 21, &x); let ht = hs < 0 ? -1 : _digits_opt(vm, o, "maximumSignificantDigits", 1, 21, &y);
+    if ht < 0 { return false; }
+    if hs > 0 || ht > 0 { if x > y { throw_range(vm, "maximumSignificantDigits value is out of range."); return false; } n.mins = x; n.maxs = y; }
+    else if n.compact == 1 && ha == 0 && hb == 0 { n.maxf = -1; }                    // two digits, or all of the whole number
+    return true;
+}
+// Rounds decimal digits d (value 0.d0 d1 d2 … * 10^point) to `keep` digits, halves away from zero.
+fn _round(d: *Vec<u8>, point: *i32, keep: i32) {
+    if keep >= d.len { return; }
+    if keep < 0 { d.clear(); return; }
+    let up = d.get(keep) >= '5';
+    d.len = keep;
+    if up {
+        var i = keep - 1;
+        while i >= 0 && d.data[i] == '9' { d.data[i] = '0'; i--; }
+        if i >= 0 { d.data[i]++; } else { d.push('0'); for var k = d.len - 1; k > 0; k-- { d.data[k] = d.data[k - 1]; } d.data[0] = '1'; *point += 1; }
+    }
+    while d.len > 0 && d.data[d.len - 1] == '0' { d.len--; }
+}
+fn _num_text(p: *_Parts, n: *NumOpts, v: Val) {  // v: number or BigInt
+    var d: Vec<u8>; var point = 0; var neg = false; var special = "";
+    if v.len == Vt.Big {
+        let s = str_flat(big_str(v, 10));
+        for i in 0..s.len { if s.p[i] == '-' { neg = true; } else { d.push(s.p[i]); } }
+        point = d.len;
+        if d.len == 1 && d.get(0) == '0' { d.clear(); point = 0; }
+        while d.len > 0 && *d.last() == '0' { d.len--; }
+    } else {
+        let x = as_num(v);
+        neg = f64_hi(x) >> 31 != 0 && x == x;
+        if x != x { special = "NaN"; } else if !is_finite(x) { special = "\u{221E}"; }
+        else if x != 0.0 { var t: [40]u8; let k = f64_digits(abs(x), &t[0], &point); for i in 0..k { d.push(t[i]); } }
+    }
+    if n.style == 1 && d.len > 0 { point += 2; }
+    var suffix = "";
+    var minf = n.minf; var maxf = n.maxf;
+    if n.compact == 1 && d.len > 0 {
+        loop {
+            let e = point > 3 ? min((point - 1) / 3, 4) : 0;
+            let q = point - e * 3;
+            if maxf < 0 { let keep = q >= 2 ? point - e * 3 : 2 + min(0, q); var pt = point; _round(&d, &pt, max(keep, 0)); if pt != point { point = pt; if min((point - 1) / 3, 4) != e { continue; } } }
+            suffix = ["", "K", "M", "B", "T"][e];
+            point -= e * 3;
+            break;
+        }
+        if maxf < 0 { maxf = 20; }
+    } else if maxf < 0 { maxf = 0; }
+    if n.maxs > 0 { _round(&d, &point, n.maxs); minf = d.len == 0 ? n.mins - 1 : max(0, n.mins - point); maxf = 100; }
+    else { _round(&d, &point, point + maxf); }
+    if d.len == 0 { point = 0; }
+    let zero = d.len == 0 && special.len == 0;
+    let sign = n.plus == 3 ? "" : neg && !(zero && (n.plus == 2 || n.plus == 4)) ? "-" : !neg && (n.plus == 1 || (n.plus == 2 && !zero)) ? "+" : "";
+    _emit(p, sign == "+" ? "plusSign" : "minusSign", sign);
+    if n.style == 2 && n.display < 3 {
+        let c = slice_of(&n.cur[0], 3);
+        var s = c;
+        if n.display < 2 { match c { "USD" => s = "$", "EUR" => s = "\u{20AC}", "GBP" => s = "\u{A3}", "JPY" => s = "\u{A5}", "INR" => s = "\u{20B9}", "KRW" => s = "\u{20A9}", "CNY" => s = "CN\u{A5}", "BRL" => s = "R$", "CAD" => s = "CA$", "AUD" => s = "A$", "MXN" => s = "MX$", "ILS" => s = "\u{20AA}", "VND" => s = "\u{20AB}", else => {} } }
+        _emit(p, "currency", s);
+        if s == c { _emit(p, "literal", "\u{A0}"); }
+    }
+    if special.len > 0 { _emit(p, special == "NaN" ? "nan" : "infinity", special); }
+    else {
+        let whole = max(max(point, 0), n.mini);
+        var t: StrBuf;
+        for i in 0..whole {
+            let k = i - (whole - point);
+            t.add_byte(k >= 0 && k < d.len && point > 0 ? d.get(k) as i32 : '0');
+            let left = whole - i - 1;
+            if n.group && left > 0 && left % 3 == 0 && !(n.compact == 1 && whole < 5) { _emit(p, "integer", t.str()); t.clear(); _emit(p, "group", ","); }
+        }
+        _emit(p, "integer", t.str());
+        t.clear();
+        let nf = max(minf, d.len - point);
+        for i in 0..nf { let k = point + i; t.add_byte(k >= 0 && k < d.len ? d.get(k) as i32 : '0'); }
+        if nf > 0 { _emit(p, "decimal", "."); _emit(p, "fraction", t.str()); }
+        t.free();
+    }
+    _emit(p, "compact", suffix);
+    if n.style == 1 { _emit(p, "percentSign", "%"); }
+    if n.style == 2 && n.display == 3 { _emit(p, "literal", " "); _emit(p, "currency", slice_of(&n.cur[0], 3)); }
+    d.free();
+}
+fn _finish(p: *_Parts) -> Val { let r = p.list != null ? js_obj(p.list) : text_val(p.sb.str()); p.sb.free(); return r; }
+fn _num_format(vm: *Vm, this: Val, args: []Val) -> Val {
+    var n: NumOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_num_opts(vm, arg(args, 1), &n) { return exc(); }
+    return _object(vm, Ps.NumFmt, &n, sizeof(NumOpts));
+}
+fn _num_run(vm: *Vm, o: *NumOpts, v: Val, parts: bool) -> Val {
+    let x = is_str(v) ? js_num(str_to_num(as_str(v))) : to_numeric(vm, v);
+    if is_exc(x) { return x; }
+    var n = *o;
+    var p = _Parts { vm: vm, list: parts ? arr_new(vm, 0) : null };
+    _num_text(&p, &n, x);
+    return _finish(&p);
+}
+fn _num_do(vm: *Vm, this: Val, args: []Val) -> Val { let o = fn_data(vm); return _num_run(vm, raw(o.ptr as *Bytes) as *NumOpts, arg(args, 0), false); }
+fn _settings(o: Val) -> Val { let i = own_find(as_obj(o), _slot as PKey); return as_obj(o).slots[i]; }
+fn _bound(vm: *Vm, this: Val, slot: i32, name: str, argc: i32, f: Native) -> Val {   // the getter `format`: a function bound to the settings
+    if _opts_of(vm, this, vm.proto_slots[slot], name) == null { return exc(); }
+    return js_obj(data_fn(vm, "", argc, f, _settings(this)));
+}
+fn _num_get(vm: *Vm, this: Val, args: []Val) -> Val { return _bound(vm, this, Ps.NumFmt, "get Intl.NumberFormat.prototype.format", 1, _num_do); }
+fn _num_parts(vm: *Vm, this: Val, args: []Val) -> Val { let o = _opts_of(vm, this, vm.proto_slots[Ps.NumFmt], "Intl.NumberFormat.prototype.formatToParts"); return o == null ? exc() : _num_run(vm, o as *NumOpts, arg(args, 0), true); }
+fn _num_resolved(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _opts_of(vm, this, vm.proto_slots[Ps.NumFmt], "Intl.NumberFormat.prototype.resolvedOptions") as *NumOpts;
+    if o == null { return exc(); }
+    let r = obj_new(vm);
+    put(r, "locale", text_val("en-US")); put(r, "numberingSystem", text_val("latn")); put(r, "style", text_val(["decimal", "percent", "currency", "unit"][o.style]));
+    if o.style == 2 { put(r, "currency", text_val(slice_of(&o.cur[0], 3))); }
+    put(r, "minimumIntegerDigits", js_int(o.mini));
+    if o.maxs > 0 { put(r, "minimumSignificantDigits", js_int(o.mins)); put(r, "maximumSignificantDigits", js_int(o.maxs)); }
+    else { put(r, "minimumFractionDigits", js_int(o.minf)); put(r, "maximumFractionDigits", js_int(max(o.maxf, 0))); }
+    put(r, "useGrouping", o.group ? text_val("auto") : js_bool(false));
+    put(r, "notation", text_val(["standard", "compact", "scientific", "engineering"][o.compact]));
+    return js_obj(r);
+}
+fn _num_locale(vm: *Vm, this: Val, args: []Val) -> Val {         // Number.prototype.toLocaleString, also of BigInt
+    var x = this;
+    if is_obj(x) && (as_obj(x).c.cls == Cls.Number || as_obj(x).c.cls == Cls.BigInt) { x = as_obj(x).data == null ? js_int(0) : prim_of(as_obj(x)); }
+    if !is_num(x) && x.len != Vt.Big { return wrong_this(vm, "Number.prototype.toLocaleString", this); }
+    var n: NumOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_num_opts(vm, arg(args, 1), &n) { return exc(); }
+    return _num_run(vm, &n, x, false);
+}
+
+// ---- dates ----
+fn _zone(s: str, minutes: *i32) -> bool {       // "UTC", "+05:30", "Etc/GMT-3" (which is three hours ahead)
+    *minutes = 0;
+    if str_eq_fold(s, "UTC") || str_eq_fold(s, "GMT") || str_eq_fold(s, "Etc/UTC") || str_eq_fold(s, "Etc/GMT") { return true; }
+    if s.len > 8 && str_eq_fold(s[..7], "Etc/GMT") && (s[7] == '+' || s[7] == '-') {
+        var h = 0;
+        for c in s[8..] { if !is_digit(c) || h > 1 { return false; } h = h * 10 + c - '0'; }
+        *minutes = s[7] == '+' ? -h * 60 : h * 60;
+        return h <= (s[7] == '+' ? 12 : 14);
+    }
+    if s.len < 3 || (s[0] != '+' && s[0] != '-') { return false; }
+    var n = 0; var v = 0;
+    for i in 1..s.len { if s[i] == ':' && i == 3 && s.len == 6 { continue; } if !is_digit(s[i]) { return false; } v = v * 10 + s[i] - '0'; n++; }
+    if n == 2 { v *= 100; } else if n != 4 { return false; }
+    *minutes = (v / 100 * 60 + v % 100) * (s[0] == '-' ? -1 : 1);
+    return v < 2400 && v % 100 < 60;
+}
+// Places pages ask for by name. minutes: ahead of UTC in winter; rule: when summer time is (enum _Summer); short: letter of the American abbreviation
+enum _Summer { None = 0, America, Europe, Sydney, Auckland }
+struct _Place { names: str, minutes: i32, rule: i32, short: str }
+const _PLACES: []_Place = [
+    _Place { names: "America/New_York America/Toronto America/Detroit US/Eastern", minutes: -300, rule: 1, short: "E" }, _Place { names: "America/Chicago America/Winnipeg US/Central", minutes: -360, rule: 1, short: "C" },
+    _Place { names: "America/Denver America/Edmonton America/Boise US/Mountain", minutes: -420, rule: 1, short: "M" }, _Place { names: "America/Los_Angeles America/Vancouver US/Pacific", minutes: -480, rule: 1, short: "P" },
+    _Place { names: "America/Phoenix", minutes: -420, short: "M" }, _Place { names: "America/Anchorage US/Alaska", minutes: -540, rule: 1, short: "AK" }, _Place { names: "Pacific/Honolulu US/Hawaii", minutes: -600, short: "H" }, _Place { names: "America/Halifax", minutes: -240, rule: 1, short: "A" },
+    _Place { names: "America/Mexico_City America/Costa_Rica America/Guatemala", minutes: -360, short: "C" }, _Place { names: "America/Bogota America/Lima America/Panama America/Jamaica", minutes: -300 }, _Place { names: "America/Caracas America/Puerto_Rico America/La_Paz", minutes: -240 },
+    _Place { names: "America/Sao_Paulo America/Argentina/Buenos_Aires America/Buenos_Aires America/Montevideo", minutes: -180 },
+    _Place { names: "Europe/London Europe/Dublin Europe/Lisbon", rule: 2 }, _Place { names: "Atlantic/Reykjavik Africa/Accra Africa/Abidjan Africa/Dakar" },
+    _Place { names: "Europe/Berlin Europe/Paris Europe/Madrid Europe/Rome Europe/Amsterdam Europe/Brussels Europe/Vienna Europe/Zurich Europe/Stockholm Europe/Oslo Europe/Copenhagen Europe/Prague Europe/Warsaw Europe/Budapest Europe/Belgrade Europe/Luxembourg", minutes: 60, rule: 2 },
+    _Place { names: "Europe/Athens Europe/Helsinki Europe/Kiev Europe/Kyiv Europe/Bucharest Europe/Sofia Europe/Riga Europe/Vilnius Europe/Tallinn", minutes: 120, rule: 2 },
+    _Place { names: "Africa/Lagos Africa/Algiers Africa/Tunis", minutes: 60 }, _Place { names: "Africa/Johannesburg Africa/Maputo", minutes: 120 }, _Place { names: "Europe/Istanbul Europe/Moscow Europe/Minsk Asia/Riyadh Asia/Baghdad Asia/Kuwait Asia/Qatar Africa/Nairobi", minutes: 180 },
+    _Place { names: "Asia/Tehran", minutes: 210 }, _Place { names: "Asia/Dubai Asia/Baku Asia/Tbilisi", minutes: 240 }, _Place { names: "Asia/Karachi Asia/Tashkent", minutes: 300 }, _Place { names: "Asia/Kolkata Asia/Calcutta Asia/Colombo", minutes: 330 }, _Place { names: "Asia/Kathmandu", minutes: 345 },
+    _Place { names: "Asia/Dhaka", minutes: 360 }, _Place { names: "Asia/Bangkok Asia/Jakarta Asia/Ho_Chi_Minh Asia/Saigon", minutes: 420 }, _Place { names: "Asia/Shanghai Asia/Hong_Kong Asia/Singapore Asia/Taipei Asia/Manila Asia/Kuala_Lumpur Australia/Perth", minutes: 480 },
+    _Place { names: "Asia/Tokyo Asia/Seoul", minutes: 540 }, _Place { names: "Australia/Brisbane", minutes: 600 }, _Place { names: "Australia/Darwin", minutes: 570 }, _Place { names: "Australia/Adelaide", minutes: 570, rule: 3 },
+    _Place { names: "Australia/Sydney Australia/Melbourne Australia/Hobart Australia/Canberra", minutes: 600, rule: 3 }, _Place { names: "Pacific/Auckland", minutes: 720, rule: 4 }];
+fn _place(s: str, d: *DateOpts) -> bool {        // finds a name; case doesn't matter
+    for i, &p in _PLACES {
+        var a = 0;
+        while a < p.names.len {
+            var b = str_find_char(p.names, ' ', a); if b < 0 { b = p.names.len; }
+            if str_eq_fold(p.names[a..b], s) { d.place = i + 1; d.named = p.names[a..b]; return true; }
+            a = b + 1;
+        }
+    }
+    return false;
+}
+fn _sunday(year: f64, month: i32, nth: i32) -> f64 {             // UTC midnight of the nth Sunday (0: the last one) of a month from 0
+    let first = utc_midnight(year, nth == 0 ? month + 1 : month, 1);
+    var c: Civil; civil_of(first, &c);
+    return first + (nth == 0 ? -(c.wday == 0 ? 7 : c.wday) : (7 - c.wday) % 7 + (nth - 1) * 7) * 86400000.0;
+}
+fn _summer(p: *_Place, t: f64) -> bool {         // is it summer time there? The rules as they have been since 2008
+    if p.rule == _Summer.None { return false; }
+    var c: Civil; civil_of(t + p.minutes * 60000.0, &c);
+    let y = c.year; let hour = 3600000.0; let ahead = p.minutes * 60000.0;
+    match p.rule {
+        _Summer.America => return t >= _sunday(y, 2, 2) + 2.0 * hour - ahead && t < _sunday(y, 10, 1) + hour - ahead,
+        _Summer.Europe => return t >= _sunday(y, 2, 0) + hour && t < _sunday(y, 9, 0) + hour,
+        _Summer.Sydney => return t >= _sunday(y, 9, 1) + 2.0 * hour - ahead || t < _sunday(y, 3, 1) + 2.0 * hour - ahead,
+        else => return t >= _sunday(y, 8, 0) + 2.0 * hour - ahead || t < _sunday(y, 3, 1) + 2.0 * hour - ahead,
+    }
+}
+struct DateOpts {
+    place: i32, named: str,                      // number in _PLACES + 1, and what it was called
+    weekday: i32, era: i32, year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, frac: i32, h12: i32, fixed: bool, minutes: i32, zone: i32, dstyle: i32, tstyle: i32, at: bool, form: i32 }
+// weekday 1 long 2 short 3 narrow; year, day, hour … 1 numeric 2 two digits; month 1 numeric 2 two digits 3 long 4 short 5 narrow; h12 0 no matter 1 yes 2 no
+// How numeric dates and times look elsewhere (names stay English). order: d day first, y year first; hour: 0 one digit, 1 two, 2 twelve hours; gap: between date and time
+struct _Form { tags: str, order: u8, sep: str, day2: bool, month2: bool, hour: i32, gap: str }
+const _FORMS: []_Form = [
+    _Form { tags: "", order: 'm', sep: "/", hour: 2, gap: ", " },               // the first one is en-US and whatever is not in this list
+    _Form { tags: " en-gb it pt ga ", order: 'd', sep: "/", day2: true, month2: true, hour: 1, gap: ", " },
+    _Form { tags: " en-au ", order: 'd', sep: "/", day2: true, month2: true, hour: 2, gap: ", " },
+    _Form { tags: " en-nz ", order: 'd', sep: "/", month2: true, hour: 2, gap: ", " },
+    _Form { tags: " en-ca ", order: 'y', sep: "-", day2: true, month2: true, hour: 2, gap: ", " },
+    _Form { tags: " en-za ", order: 'y', sep: "/", day2: true, month2: true, hour: 1, gap: ", " },
+    _Form { tags: " en-in hi bn ms el es-mx ar ", order: 'd', sep: "/", hour: 2, gap: ", " },
+    _Form { tags: " en-ie es-ar gl cy id ", order: 'd', sep: "/", hour: 1, gap: ", " },
+    _Form { tags: " es ", order: 'd', sep: "/", gap: ", " },
+    _Form { tags: " ca th vi ", order: 'd', sep: "/", hour: 1, gap: " " },
+    _Form { tags: " fr ", order: 'd', sep: "/", day2: true, month2: true, hour: 1, gap: " " },
+    _Form { tags: " de nb no et is da he fi ", order: 'd', sep: ".", hour: 1, gap: ", " },
+    _Form { tags: " ru uk ro ", order: 'd', sep: ".", day2: true, month2: true, hour: 1, gap: ", " },
+    _Form { tags: " fr-ch tr ", order: 'd', sep: ".", day2: true, month2: true, hour: 1, gap: " " },
+    _Form { tags: " pl bg lv ", order: 'd', sep: ".", month2: true, hour: 1, gap: ", " },
+    _Form { tags: " nl ", order: 'd', sep: "-", hour: 1, gap: ", " },
+    _Form { tags: " cs sk ", order: 'd', sep: ". ", gap: " " },
+    _Form { tags: " sl sr hr ", order: 'd', sep: ". ", hour: 1, gap: ", " },
+    _Form { tags: " sv lt fr-ca ", order: 'y', sep: "-", day2: true, month2: true, hour: 1, gap: " " },
+    _Form { tags: " ja fa hu ", order: 'y', sep: "/", gap: " " },
+    _Form { tags: " zh eu ", order: 'y', sep: "/", hour: 1, gap: " " },
+    _Form { tags: " zh-tw ko ", order: 'y', sep: "/", hour: 2, gap: " " }];
+fn _form_of(loc: Val) -> i32 {                   // of a tag or the first one of a list: the whole tag first, then its language
+    var v = loc;
+    if is_obj(v) && as_obj(v).c.cls == Cls.Array && as_obj(v).len > 0 && (as_obj(v).c.flags & OF.Sparse) == 0 && as_obj(v).elen > 0 { v = as_obj(v).elems[0]; }
+    if !is_str(v) { return 0; }
+    let s = str_flat(as_str(v));
+    if s.len > 32 { return 0; }
+    var tag: [34]u8; var n = 0; var lang = 0;
+    for i in 0..s.len { let c = str_at(s, i); if c >= 128 { return 0; } if c == '-' && lang == 0 { lang = i; } tag[1 + i] = to_lower(c as u8); }
+    n = s.len; tag[0] = ' ';
+    loop {
+        tag[n + 1] = ' ';
+        for i in 1.._FORMS.len { if str_find(_FORMS[i].tags, slice_of(&tag[0], n + 2), 0) >= 0 { return i; } }
+        if lang == 0 || n == lang { return 0; }
+        n = lang;
+    }
+}
+const _WDAYS: []str = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const _MNAMES: []str = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+fn _date_opts(vm: *Vm, loc: Val, o: Val, d: *DateOpts, dflt: i32) -> bool {
+    if is_nullish(o) && !is_undef(o) { throw_type(vm, "Cannot convert undefined or null to object"); return false; }
+    let dig = ["", "numeric", "2-digit"]; let names = ["", "long", "short", "narrow"];
+    if !_choice(vm, o, "weekday", names, 0, &d.weekday) || !_choice(vm, o, "era", names, 0, &d.era) || !_choice(vm, o, "year", dig, 0, &d.year)
+        || !_choice(vm, o, "month", ["", "numeric", "2-digit", "long", "short", "narrow"], 0, &d.month) || !_choice(vm, o, "day", dig, 0, &d.day) || !_choice(vm, o, "hour", dig, 0, &d.hour)
+        || !_choice(vm, o, "minute", dig, 0, &d.minute) || !_choice(vm, o, "second", dig, 0, &d.second) || !_choice(vm, o, "timeZoneName", ["", "short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"], 0, &d.zone)
+        || !_choice(vm, o, "dateStyle", ["", "full", "long", "medium", "short"], 0, &d.dstyle) || !_choice(vm, o, "timeStyle", ["", "full", "long", "medium", "short"], 0, &d.tstyle)
+        || _digits_opt(vm, o, "fractionalSecondDigits", 1, 3, &d.frac) < 0 { return false; }
+    d.form = _form_of(loc);
+    var hc = 0;
+    if !_choice(vm, o, "hourCycle", ["", "h12", "h11", "h23", "h24"], 0, &hc) { return false; }
+    d.h12 = hc == 0 ? 0 : hc < 3 ? 1 : 2;
+    if is_obj(o) { let h = get(vm, o, atom("hour12")); if is_exc(h) { return false; } if !is_undef(h) { d.h12 = to_bool(h) ? 1 : 2; } }
+    if d.h12 == 0 && _FORMS[d.form].hour < 2 { d.h12 = 2; }
+    var sb: StrBuf;
+    defer sb.free();
+    let z = _opt(vm, o, "timeZone", &sb);
+    if z < 0 { return false; }
+    if z > 0 {
+        let s = sb.str();
+        d.fixed = true;
+        if !_zone(s, &d.minutes) && !_place(s, d) { fail(vm, vm.range_error, "Invalid time zone specified: ", text_val(s), ""); return false; }
+    }
+    if d.dstyle + d.tstyle > 0 {
+        if d.weekday + d.year + d.month + d.day + d.hour + d.minute + d.second > 0 { throw_type(vm, "Can't set option when dateStyle or timeStyle is used"); return false; }
+        if d.dstyle > 0 { d.weekday = d.dstyle == 1 ? 1 : 0; d.year = d.dstyle == 4 ? 2 : 1; d.month = d.dstyle == 4 ? 1 : d.dstyle == 3 ? 4 : 3; d.day = 1; }
+        if d.tstyle > 0 { d.hour = 1; d.minute = 2; if d.tstyle < 4 { d.second = 2; } if d.tstyle < 3 { d.zone = 1; } }
+        d.at = d.dstyle > 0 && d.dstyle < 3;
+        return true;
+    }
+    d.at = d.month == 3;
+    let has_date = d.weekday + d.year + d.month + d.day > 0; let has_time = d.hour + d.minute + d.second + d.frac > 0;
+    if (dflt == 1 && !has_date) || (dflt == 3 && !has_date && !has_time) || (dflt == 0 && !has_date && !has_time) { d.year = 1; d.month = 1; d.day = 1; }
+    if (dflt == 2 && !has_time) || (dflt == 3 && !has_date && !has_time) { d.hour = 1; d.minute = 2; d.second = 2; }
+    return true;
+}
+fn _two(p: *_Parts, kind: str, v: i32, two: bool) { var t: StrBuf; if two { fmt_pad(&t, v, 2, '0'); } else { fmt_int(&t, v); } _emit(p, kind, t.str()); t.free(); }
+fn _date_out(p: *_Parts, d: *DateOpts, t: f64) {
+    var c: Civil;
+    let place: *_Place = d.place > 0 ? &_PLACES[d.place - 1] : null; let summer = place != null && _summer(place, t);
+    let zone = place != null ? place.minutes + (summer ? 60 : 0) : d.fixed ? d.minutes : zone_minutes();
+    civil_of(t + zone * 60000.0, &c);
+    var any = false; let form = &_FORMS[d.form];
+    if d.weekday > 0 { let w = _WDAYS[c.wday]; _emit(p, "weekday", d.weekday == 1 ? w : w[..(d.weekday == 2 ? 3 : 1)]); any = true; }
+    let y = c.year as i32;
+    if d.year + d.month + d.day > 0 {
+        if any { _emit(p, "literal", ", "); }
+        any = true;
+        if form.order != 'm' && d.month < 3 {
+            let y0 = y <= 0 ? 1 - y : y; var first = true;
+            for i in 1..4 {
+                let what = form.order == 'd' ? i : 4 - i;           // 1 day 2 month 3 year
+                if what == 1 && d.day == 0 || what == 2 && d.month == 0 || what == 3 && d.year == 0 { continue; }
+                if !first { _emit(p, "literal", form.sep); }
+                first = false;
+                let alone = min(d.day, 1) + min(d.month, 1) + min(d.year, 1) < 2;
+                if what == 1 { _two(p, "day", c.day, d.day == 2 || form.day2 && !alone); } else if what == 2 { _two(p, "month", c.month + 1, d.month == 2 || form.month2 && !alone); }
+                else { _two(p, "year", d.year == 2 ? y0 % 100 : y0, d.year == 2); }
+            }
+        } else if form.order != 'm' && d.month >= 3 && (form.order == 'd' || d.day == 0) {
+            let m = _MNAMES[c.month];
+            if d.day > 0 { _two(p, "day", c.day, d.day == 2); _emit(p, "literal", " "); }
+            _emit(p, "month", d.month == 3 ? m : m[..(d.month == 4 ? 3 : 1)]);
+            if d.year > 0 { _emit(p, "literal", " "); }
+        } else if d.month >= 3 {
+            let m = _MNAMES[c.month];
+            _emit(p, "month", d.month == 3 ? m : m[..(d.month == 4 ? 3 : 1)]);
+            if d.day > 0 { _emit(p, "literal", " "); _two(p, "day", c.day, d.day == 2); }
+            if d.year > 0 { _emit(p, "literal", d.day > 0 ? ", " : " "); }
+        } else {
+            if d.month > 0 { _two(p, "month", c.month + 1, d.month == 2); if d.day + d.year > 0 { _emit(p, "literal", "/"); } }
+            if d.day > 0 { _two(p, "day", c.day, d.day == 2); if d.year > 0 { _emit(p, "literal", "/"); } }
+        }
+        if d.year > 0 && (form.order == 'm' || d.month >= 3) { let ay = y <= 0 ? 1 - y : y; _two(p, "year", d.year == 2 ? ay % 100 : ay, d.year == 2); if d.era > 0 { _emit(p, "literal", " "); _emit(p, "era", d.era == 1 ? (y <= 0 ? "Before Christ" : "Anno Domini") : d.era == 3 ? (y <= 0 ? "B" : "A") : y <= 0 ? "BC" : "AD"); } }
+    }
+    if d.hour + d.minute + d.second + d.frac > 0 {
+        if any { _emit(p, "literal", d.at ? " at " : d.day + d.month + d.year == 0 ? " " : form.gap); }
+        let h12 = d.h12 != 2;
+        var need = false;
+        if d.hour > 0 { let h = h12 ? (c.hour + 11) % 12 + 1 : c.hour; _two(p, "hour", h, d.hour == 2 || !h12 && (form.hour > 0)); need = true; }
+        if d.minute > 0 { if need { _emit(p, "literal", ":"); } _two(p, "minute", c.min, need || d.second > 0 || d.minute == 2 && need); need = true; }
+        if d.second > 0 { if need { _emit(p, "literal", ":"); } _two(p, "second", c.sec, need); }
+        if d.frac > 0 { if d.second > 0 { _emit(p, "literal", "."); } var f: StrBuf; fmt_pad(&f, c.ms, 3, '0'); _emit(p, "fractionalSecond", f.str()[..d.frac]); f.free(); }
+        if d.hour > 0 && h12 { _emit(p, "literal", " "); _emit(p, "dayPeriod", form.order == 'd' ? (c.hour < 12 ? "am" : "pm") : c.hour < 12 ? "AM" : "PM"); }
+        any = true;
+    }
+    if d.zone > 0 {
+        _emit(p, "literal", any ? (d.hour > 0 ? " " : ", ") : "");
+        var z: StrBuf;
+        let a = abs(zone);
+        if place != null && place.short.len > 0 && d.zone == 1 && d.tstyle != 1 { z.add(place.short); z.add(summer ? "DT" : "ST"); }
+        else if zone == 0 && place != null { z.add("GMT"); }
+        else if zone == 0 { z.add(d.zone == 1 || d.tstyle > 1 ? "UTC" : d.zone == 2 ? "Coordinated Universal Time" : "GMT"); }
+        else if d.zone == 2 || d.tstyle == 1 { z.add(zone < 0 ? "GMT-" : "GMT+"); fmt_pad(&z, a / 60, 2, '0'); z.add_byte(':'); fmt_pad(&z, a % 60, 2, '0'); }
+        else { z.add(zone < 0 ? "GMT-" : "GMT+"); fmt_int(&z, a / 60); if a % 60 != 0 { z.add_byte(':'); fmt_pad(&z, a % 60, 2, '0'); } }
+        _emit(p, "timeZoneName", d.tstyle == 1 && zone == 0 ? "Coordinated Universal Time" : z.str());
+        z.free();
+    }
+}
+fn date_locale(vm: *Vm, t: f64, loc: Val, opts: Val, dflt: i32) -> Val {             // dflt: 1 date, 2 time, 3 both
+    var d: DateOpts;
+    if !_locale_ok(vm, loc) || !_date_opts(vm, loc, opts, &d, dflt) { return exc(); }
+    var p = _Parts { vm: vm };
+    _date_out(&p, &d, t);
+    return _finish(&p);
+}
+fn _date_format(vm: *Vm, this: Val, args: []Val) -> Val {
+    var d: DateOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_date_opts(vm, arg(args, 0), arg(args, 1), &d, 0) { return exc(); }
+    return _object(vm, Ps.DateFmt, &d, sizeof(DateOpts));
+}
+fn _date_run(vm: *Vm, o: *DateOpts, v: Val, parts: bool) -> Val {
+    var t = floor(date_now());
+    if is_date(v) { t = date_value(as_obj(v)); } else if !is_undef(v) && !to_num(vm, v, &t) { return exc(); }
+    if !(abs(t) <= 8.64e15) { return throw_range(vm, "Invalid time value"); }
+    var d = *o;
+    var p = _Parts { vm: vm, list: parts ? arr_new(vm, 0) : null };
+    _date_out(&p, &d, trunc(t));
+    return _finish(&p);
+}
+fn _date_do(vm: *Vm, this: Val, args: []Val) -> Val { let o = fn_data(vm); return _date_run(vm, raw(o.ptr as *Bytes) as *DateOpts, arg(args, 0), false); }
+fn _date_get(vm: *Vm, this: Val, args: []Val) -> Val { return _bound(vm, this, Ps.DateFmt, "get Intl.DateTimeFormat.prototype.format", 1, _date_do); }
+fn _date_parts(vm: *Vm, this: Val, args: []Val) -> Val { let o = _opts_of(vm, this, vm.proto_slots[Ps.DateFmt], "Intl.DateTimeFormat.prototype.formatToParts"); return o == null ? exc() : _date_run(vm, o as *DateOpts, arg(args, 0), true); }
+fn _date_resolved(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _opts_of(vm, this, vm.proto_slots[Ps.DateFmt], "Intl.DateTimeFormat.prototype.resolvedOptions") as *DateOpts;
+    if o == null { return exc(); }
+    let r = obj_new(vm);
+    put(r, "locale", text_val("en-US")); put(r, "calendar", text_val("gregory")); put(r, "numberingSystem", text_val("latn"));
+    var z: StrBuf;
+    let m = o.fixed ? o.minutes : zone_minutes();
+    if o.place > 0 { z.add(o.named); } else if m == 0 { z.add("UTC"); } else { z.add_byte(m < 0 ? '-' : '+'); fmt_pad(&z, abs(m) / 60, 2, '0'); z.add_byte(':'); fmt_pad(&z, abs(m) % 60, 2, '0'); }
+    put(r, "timeZone", text_val(z.str()));
+    z.free();
+    if o.hour > 0 { put(r, "hourCycle", text_val(o.h12 == 2 ? "h23" : "h12")); put(r, "hour12", js_bool(o.h12 != 2)); }
+    let dig = ["", "numeric", "2-digit"];
+    if o.weekday > 0 { put(r, "weekday", text_val(["", "long", "short", "narrow"][o.weekday])); }
+    if o.year > 0 { put(r, "year", text_val(dig[o.year])); }
+    if o.month > 0 { put(r, "month", text_val(["", "numeric", "2-digit", "long", "short", "narrow"][o.month])); }
+    if o.day > 0 { put(r, "day", text_val(dig[o.day])); }
+    if o.hour > 0 { put(r, "hour", text_val(dig[o.hour])); }
+    if o.minute > 0 { put(r, "minute", text_val("2-digit")); }
+    if o.second > 0 { put(r, "second", text_val("2-digit")); }
+    return js_obj(r);
+}
+
+// ---- comparing and counting ----
+struct CollOpts { level: i32, numeric: bool, upper: bool }
+fn _coll_opts(vm: *Vm, o: Val, c: *CollOpts) -> bool {
+    var k = 0; var f = 0;
+    if !_choice(vm, o, "sensitivity", ["variant", "base", "accent", "case"], 0, &k) || !_choice(vm, o, "caseFirst", ["false", "upper", "lower"], 0, &f) { return false; }
+    c.level = k == 0 ? 3 : k == 3 ? 4 : k;
+    c.upper = f == 1;
+    if is_obj(o) { let v = get(vm, o, atom("numeric")); if is_exc(v) { return false; } c.numeric = to_bool(v); }
+    return true;
+}
+fn collator_new(vm: *Vm, opts: Val) -> Val {
+    var c: CollOpts;
+    if !_coll_opts(vm, opts, &c) { return exc(); }
+    let nt = vm.new_target;
+    vm.new_target = undef();
+    let r = _object(vm, Ps.Collator, &c, sizeof(CollOpts));
+    vm.new_target = nt;
+    return r;
+}
+fn collator_compare(o: *Obj, a: *Str, b: *Str) -> i32 { let c = raw(_settings(js_obj(o)).ptr as *Bytes) as *CollOpts; return str_collate(a, b, c.level, c.numeric, c.upper); }
+fn _collator(vm: *Vm, this: Val, args: []Val) -> Val {
+    var c: CollOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_coll_opts(vm, arg(args, 1), &c) { return exc(); }
+    return _object(vm, Ps.Collator, &c, sizeof(CollOpts));
+}
+fn _coll_do(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = fn_data(vm);
+    let a = to_str(vm, arg(args, 0));
+    let b = a == null ? null : to_str(vm, arg(args, 1));
+    if b == null { return exc(); }
+    let c = raw(d.ptr as *Bytes) as *CollOpts;
+    return js_int(str_collate(a, b, c.level, c.numeric, c.upper));
+}
+fn _coll_get(vm: *Vm, this: Val, args: []Val) -> Val { return _bound(vm, this, Ps.Collator, "get Intl.Collator.prototype.compare", 2, _coll_do); }
+fn _coll_resolved(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _opts_of(vm, this, vm.proto_slots[Ps.Collator], "Intl.Collator.prototype.resolvedOptions") as *CollOpts;
+    if c == null { return exc(); }
+    let r = obj_new(vm);
+    put(r, "locale", text_val("en-US")); put(r, "usage", text_val("sort")); put(r, "sensitivity", text_val(["", "base", "accent", "variant", "case"][c.level]));
+    put(r, "ignorePunctuation", js_bool(false)); put(r, "collation", text_val("default")); put(r, "numeric", js_bool(c.numeric)); put(r, "caseFirst", text_val(c.upper ? "upper" : "false"));
+    return js_obj(r);
+}
+struct PlurOpts { ordinal: i32 }
+fn _plural(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor Intl.PluralRules requires 'new'"); }
+    let nt = vm.new_target;
+    var p: PlurOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_choice(vm, arg(args, 1), "type", ["cardinal", "ordinal"], 0, &p.ordinal) { return exc(); }
+    vm.new_target = nt;
+    return _object(vm, Ps.Plural, &p, sizeof(PlurOpts));
+}
+fn _plural_select(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = _opts_of(vm, this, vm.proto_slots[Ps.Plural], "Intl.PluralRules.prototype.select") as *PlurOpts;
+    var d = 0.0;
+    if p == null { return exc(); }
+    let ordinal = p.ordinal != 0;
+    if !to_num(vm, arg(args, 0), &d) { return exc(); }
+    d = abs(d);
+    if !ordinal { return text_val(d == 1.0 ? "one" : "other"); }
+    if floor(d) != d || !is_finite(d) { return text_val("other"); }
+    let t = num_rem(d, 100.0) as i32;
+    if t >= 11 && t <= 13 { return text_val("other"); }
+    return text_val(t % 10 == 1 ? "one" : t % 10 == 2 ? "two" : t % 10 == 3 ? "few" : "other");
+}
+// ---- "3 days ago", "a, b, and c" ----
+struct RelOpts { style: i32, auto: i32 }
+const _UNITS: []str = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
+fn _rel(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor Intl.RelativeTimeFormat requires 'new'"); }
+    let nt = vm.new_target;
+    var r: RelOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_choice(vm, arg(args, 1), "style", ["long", "short", "narrow"], 0, &r.style) || !_choice(vm, arg(args, 1), "numeric", ["always", "auto"], 0, &r.auto) { return exc(); }
+    vm.new_target = nt;
+    return _object(vm, Ps.RelTime, &r, sizeof(RelOpts));
+}
+fn _rel_run(vm: *Vm, this: Val, args: []Val, name: str, parts: bool) -> Val {
+    let o = _opts_of(vm, this, vm.proto_slots[Ps.RelTime], name) as *RelOpts;
+    if o == null { return exc(); }
+    let r = *o;
+    var d = 0.0;
+    if !to_num(vm, arg(args, 0), &d) { return exc(); }
+    let s = to_str(vm, arg(args, 1));
+    if s == null { return exc(); }
+    var unit = -1;
+    for i, u in _UNITS { if str_is(s, u) || s.len == u.len + 1 && str_at(str_flat(s), u.len) == 's' && str_is(str_sub(s, 0, u.len), u) { unit = i; } }
+    if unit < 0 || !is_finite(d) {
+        var sb: StrBuf; sb.add(unit < 0 ? "Invalid unit argument for " : "Value need to be finite number for "); sb.add(name); sb.add("()");
+        if unit < 0 { sb.add(" '"); str_out(s, &sb); sb.add("'"); }
+        let e = throw_range(vm, sb.str()); sb.free();
+        return e;
+    }
+    let u = _UNITS[unit];
+    let short = r.style > 0; let ago = f64_hi(d) >> 31 != 0;
+    var p = _Parts { vm: vm, list: parts ? arr_new(vm, 0) : null };
+    if r.auto == 1 && abs(d) <= 1.0 && d == floor(d) {
+        var t: StrBuf; let which = d as i32;
+        if unit == 3 { t.add(which == 0 ? "today" : which < 0 ? "yesterday" : "tomorrow"); }
+        else if unit == 0 { if which == 0 { t.add("now"); } }
+        else if unit > 3 || which == 0 { t.add(which == 0 ? "this " : which < 0 ? "last " : "next "); t.add(short && unit > 3 ? ["wk.", "mo.", "qtr.", "yr."][unit - 4] : u); }
+        if t.len > 0 { _emit(&p, "literal", t.str()); t.free(); return _finish(&p); }
+        t.free();
+    }
+    let one = abs(d) == 1.0;
+    if !ago { _emit(&p, "literal", "in "); }
+    var n: NumOpts; if !_num_opts(vm, undef(), &n) { return exc(); }
+    let from = parts ? p.list.elen : 0;
+    _num_text(&p, &n, js_num(abs(d)));
+    if parts { for i in from..p.list.elen { put(as_obj(p.list.elems[i]), "unit", text_val(u)); } }
+    var t: StrBuf;
+    if r.style == 2 { t.add(["s", "m", "h", "d", "w", "mo", "q", "y"][unit]); }
+    else if short { t.add(" "); t.add(unit == 3 ? (one ? "day" : "days") : unit == 6 && !one ? "qtrs." : ["sec.", "min.", "hr.", "", "wk.", "mo.", "qtr.", "yr."][unit]); }
+    else { t.add(" "); t.add(u); if !one { t.add("s"); } }
+    if ago { t.add(" ago"); }
+    _emit(&p, "literal", t.str());
+    t.free();
+    return _finish(&p);
+}
+fn _rel_format(vm: *Vm, this: Val, args: []Val) -> Val { return _rel_run(vm, this, args, "Intl.RelativeTimeFormat.prototype.format", false); }
+fn _rel_parts(vm: *Vm, this: Val, args: []Val) -> Val { return _rel_run(vm, this, args, "Intl.RelativeTimeFormat.prototype.formatToParts", true); }
+fn _rel_resolved(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _opts_of(vm, this, vm.proto_slots[Ps.RelTime], "Intl.RelativeTimeFormat.prototype.resolvedOptions") as *RelOpts;
+    if o == null { return exc(); }
+    let r = obj_new(vm);
+    put(r, "locale", text_val("en-US")); put(r, "style", text_val(["long", "short", "narrow"][o.style])); put(r, "numeric", text_val(["always", "auto"][o.auto])); put(r, "numberingSystem", text_val("latn"));
+    return js_obj(r);
+}
+struct ListOpts { kind: i32, style: i32 }
+fn _list(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor Intl.ListFormat requires 'new'"); }
+    let nt = vm.new_target;
+    var l: ListOpts;
+    if !_locale_ok(vm, arg(args, 0)) || !_choice(vm, arg(args, 1), "type", ["conjunction", "disjunction", "unit"], 0, &l.kind) || !_choice(vm, arg(args, 1), "style", ["long", "short", "narrow"], 0, &l.style) { return exc(); }
+    vm.new_target = nt;
+    return _object(vm, Ps.ListFmt, &l, sizeof(ListOpts));
+}
+fn _list_run(vm: *Vm, this: Val, args: []Val, name: str, parts: bool) -> Val {
+    let o = _opts_of(vm, this, vm.proto_slots[Ps.ListFmt], name) as *ListOpts;
+    if o == null { return exc(); }
+    let l = *o;
+    let xs = is_undef(arg(args, 0)) ? arr_new(vm, 0) : list_iter(vm, args[0]);
+    if xs == null { return exc(); }
+    for x in elems_of(xs) { if !is_str(x) { return fail_type(vm, "Iterable yielded ", x, " which is not a string"); } }
+    let word = l.kind == 1 ? "or" : l.kind == 2 ? "" : l.style == 0 ? "and" : l.style == 1 ? "&" : "";
+    let comma = l.kind == 2 && l.style == 2 ? " " : ", ";
+    var p = _Parts { vm: vm, list: parts ? arr_new(vm, 0) : null };
+    for i in 0..xs.elen {
+        if i > 0 {
+            var t: StrBuf; let last = i == xs.elen - 1 && word.len > 0;
+            t.add(!last ? comma : xs.elen > 2 ? ", " : " "); if last { t.add(word); t.add(" "); }
+            _emit(&p, "literal", t.str());
+            t.free();
+        }
+        var t: StrBuf; str_out(as_str(xs.elems[i]), &t);
+        _emit(&p, "element", t.str());
+        t.free();
+    }
+    return _finish(&p);
+}
+fn _list_format(vm: *Vm, this: Val, args: []Val) -> Val { return _list_run(vm, this, args, "Intl.ListFormat.prototype.format", false); }
+fn _list_parts(vm: *Vm, this: Val, args: []Val) -> Val { return _list_run(vm, this, args, "Intl.ListFormat.prototype.formatToParts", true); }
+fn _supported(vm: *Vm, this: Val, args: []Val) -> Val {          // whatever was asked for: it all looks the same here
+    let v = arg(args, 0);
+    let a = arr_new(vm, 0);
+    if is_undef(v) { return js_obj(a); }
+    if is_str(v) { if !_locale_ok(vm, v) { return exc(); } arr_push(a, v); return js_obj(a); }
+    let l = list_from(vm, v);
+    return l == null ? exc() : js_obj(l);
+}
+fn _canonical(vm: *Vm, this: Val, args: []Val) -> Val { return _supported(vm, this, args); }
+
+fn _kind(vm: *Vm, intl: *Obj, name: str, slot: i32, f: Native) -> *Obj {
+    let p = obj_new(vm);
+    p.aux = 0x100 + slot;                        // the objects carry the same number
+    vm.proto_slots[slot] = p;
+    let c = native_new(vm, name, 0, f);
+    link_ctor(c, p);
+    def(intl, atom(name), js_obj(c), Pa.Hidden);
+    method(vm, c, "supportedLocalesOf", 1, _supported);
+    var sb: StrBuf;
+    format(&sb, "Intl.", name);
+    tag(p, sb.str());
+    sb.free();
+    return p;
+}
+fn intl_init(vm: *Vm) {
+    _slot = sym_new(null);
+    _slot.c.flags |= Sf.Private;
+    keep_cell(_slot as *Cell);
+    let o = obj_new(vm);
+    global_set(vm, "Intl", js_obj(o));
+    tag(o, "Intl");
+    method(vm, o, "getCanonicalLocales", 1, _canonical);
+    var p = _kind(vm, o, "NumberFormat", Ps.NumFmt, _num_format);
+    getter(vm, p, "format", _num_get, null);
+    method(vm, p, "formatToParts", 1, _num_parts);
+    method(vm, p, "resolvedOptions", 0, _num_resolved);
+    p = _kind(vm, o, "DateTimeFormat", Ps.DateFmt, _date_format);
+    getter(vm, p, "format", _date_get, null);
+    method(vm, p, "formatToParts", 1, _date_parts);
+    method(vm, p, "resolvedOptions", 0, _date_resolved);
+    p = _kind(vm, o, "Collator", Ps.Collator, _collator);
+    getter(vm, p, "compare", _coll_get, null);
+    method(vm, p, "resolvedOptions", 0, _coll_resolved);
+    p = _kind(vm, o, "PluralRules", Ps.Plural, _plural);
+    method(vm, p, "select", 1, _plural_select);
+    p = _kind(vm, o, "RelativeTimeFormat", Ps.RelTime, _rel);
+    method(vm, p, "format", 2, _rel_format); method(vm, p, "formatToParts", 2, _rel_parts); method(vm, p, "resolvedOptions", 0, _rel_resolved);
+    p = _kind(vm, o, "ListFormat", Ps.ListFmt, _list);
+    method(vm, p, "format", 1, _list_format); method(vm, p, "formatToParts", 1, _list_parts);
+    method(vm, vm.number_proto, "toLocaleString", 0, _num_locale);
+    method(vm, vm.bigint_proto, "toLocaleString", 0, _num_locale);
+}

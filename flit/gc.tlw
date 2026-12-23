@@ -1,0 +1,349 @@
+// The collector: mark and sweep. The heap is traced exactly; the native stack and saved
+// registers are scanned conservatively, so native code may keep Vals and cell pointers in
+// locals without any ceremony. (Pointers stored in ordinary heap memory or globals are NOT seen:
+// register those with gc_root.)
+import "flit/value.tlw";
+
+const _CLASSES: [18]i32 = [16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 2048, 3072, 4096, 8192];
+struct _Block { base: *u8, size: i32, n: i32, big: bool, next: *_Block }
+const _TABLES = 256;                             // memory up to 1 GB
+var _page: [_TABLES]**_Block;                    // address / 4 MB -> table, there (address / 4096) & 1023 -> block: for finding cells from any address
+fn _set_pages(a: i32, bytes: i32, b: *_Block) { for i in a >> 12..(a + bytes) >> 12 { *(_page[i >> 10] + (i & 1023)) = b; } }
+fn _tables(p: *u8, bytes: i32) -> *u8 {          // makes the tables for what has just been taken; null: no room for them, it was given back
+    for i in p as i32 >> 22..=(p as i32 + bytes - 1) >> 22 {
+        if _page[i] != null { continue; }
+        let t = rt_pages(4096);
+        if t == null { rt_pages_free(p); return null; }
+        mem_hint(t, 4096, 1);
+        _page[i] = t as **_Block;
+    }
+    return p;
+}
+var _free: [18]*_FreeCell;
+struct _FreeCell { c: Cell, next: *_FreeCell }
+var _cls: [513]u8;                               // (bytes + 15) / 16 -> size class
+var _blocks: *_Block;
+var _nblocks: i32;
+var _vm: *Vm;
+var the_vm: *Vm;                                 // the same, for everyone (there is one engine per program at a time)
+var _stack_base: i32;
+var _roots: Vec<*Val>; var _tracers: Vec<fn()>;
+// Cells that are marked and must still be looked into. When the list can't grow, _over says that some are missing in it (see _trace_all):
+// collecting must work above all when there is no memory left
+var _todo: **Cell; var _todo_n: i32; var _todo_cap: i32; var _over: bool;
+var _weak: Vec<fn(bool) -> bool>;
+var gc_since: i32;                               // bytes allocated since the last collection
+var gc_limit: i32 = 24 << 20;
+var gc_min: i32 = 24 << 20;                      // smallest gc_limit. Tests set it (and gc_limit) very low to collect all the time
+var gc_wipe: bool;                               // tests: overwrite freed cells, so that stale pointers show
+var gc_live: i32;
+var gc_count: i32;
+var gc_off: i32;                                 // > 0: collection forbidden
+
+fn gc_init(vm: *Vm) {
+    _vm = vm; the_vm = vm; _stack_base = stack_top();
+    _more_todo();
+    var k = 0;
+    for i in 0..513 { while _CLASSES[k] < i * 16 { k++; } _cls[i] = k; }
+}
+fn gc_root(p: *Val) { _roots.push(p); }          // a variable outside the GC heap that holds a Val
+fn gc_tracer(f: fn()) { _tracers.push(f); }      // called while marking; calls gc_mark on what it knows
+// For weak tables. f(false) is called when everything reachable is marked: it marks what that makes reachable and says
+// whether it did; it is called again until nothing changes. f(true) comes last and forgets entries that gc_marked denies.
+fn gc_weak(f: fn(bool) -> bool) { _weak.push(f); }
+fn gc_marked(c: *Cell) -> bool { return c.mark != 0; }
+fn gc_external(bytes: i32) {                     // memory outside the heap owned by cells (buffers). May not come back, like gc_alloc
+    gc_since += bytes; _taken += bytes;
+    if _ext < 1 << 30 { _ext += bytes; }
+    if _room() || gc_dire { return; }
+    if gc_off == 0 { gc_tidy(); }
+    if !_room() && gc_full != null { gc_full(); }
+}
+
+// When the memory is full: gc_full, set by the interpreter, leaves the running native code and makes a RangeError in the script that called
+// it (see "out of memory" in vm.tlw). It comes back only when no script is running: then the host uses what was kept free for it.
+var gc_full: fn(); var gc_dire: bool;            // gc_dire: that RangeError is being made, take what there is
+const _ROOM = 6;                                 // MB that the heap leaves to everything that is not in it: texts being put together, the collector's own lists, the rest of the program, other programs
+var _last: *u8;                                  // a block for the error object itself, when there is really nothing left
+var _held: i32; var _ext: i32; var _taken: i32;  // bytes of all blocks; all there has ever been outside; what was taken since _room last looked
+fn _room() -> bool {                             // is there still that much? Looks once every 2 MB
+    if _taken < 2 << 20 || _held < 32 << 20 && _ext < 32 << 20 { return true; }
+    var p: [_ROOM]*u8; var n = 0;                // not in one piece
+    while n < _ROOM { p[n] = rt_pages(1 << 20); if p[n] == null { break; } n++; }
+    for i in 0..n { rt_pages_free(p[i]); }
+    if n == _ROOM { _taken = 0; }
+    return n == _ROOM;
+}
+fn _take(n: i32) -> *u8 {                        // n bytes, if there is enough left after that
+    let p = rt_pages(n);
+    if p == null { return null; }
+    _taken += n;
+    if !_room() { rt_pages_free(p); return null; }
+    return p;
+}
+fn _pages(n: i32) -> *u8 { let p = _some_pages(n); return p == null ? null : _tables(p, n); }
+fn _some_pages(n: i32) -> *u8 {                  // when the memory is full, much of it may be garbage: gc_limit only follows what was alive last time
+    if n < 0 { return null; }
+    if gc_dire { let p = rt_pages(n); if p != null || n > 65536 || _last == null { return p; } let q = _last; _last = null; return q; }
+    if _last == null && _held > 8 << 20 { _last = rt_pages(65536); }
+    if _store == null && _held > 8 << 20 { _store = rt_pages(1 << 20); }
+    var p = _take(n);
+    if p == null && gc_off == 0 { gc_tidy(); p = _take(n); }
+    return p;
+}
+// The same for `new`, Vec and StrBuf, which don't come through here: what the ordinary heap asks when there is nothing left (rt_full). If no
+// script is running that could be told, the host gets what was laid by for it
+var _store: *u8;
+fn gc_heap_full(n: i32) -> bool {
+    if !_running && gc_full != null { gc_full(); }
+    if _store == null { return false; }
+    rt_pages_free(_store); _store = null;
+    return true;
+}
+// Before the ordinary heap is asked for many bytes: if they aren't there, this doesn't come back while a script runs
+fn need_room(n: i32) { if n < 0 || !gc_can(n) { _too_much(n); } }
+fn gc_can(n0: i32) -> bool {                     // are there n0 bytes for the ordinary heap? Tries just what rt_alloc will do
+    let n = n0 + 8 > 65536 ? n0 + 8 : 262144;
+    var p = rt_pages(n);
+    if p == null && gc_off == 0 { gc_tidy(); p = rt_pages(n); }
+    if p == null { return false; }
+    rt_pages_free(p);
+    return true;
+}
+fn _too_much(n: i32) { if gc_full != null { gc_full(); } panic("out of memory (", n, " bytes)"); }
+fn _reserve(n: i32) -> *u8 {                     // no memory for n bytes of cells. If no script is running, they come from what _room keeps free: it is there for the host
+    if gc_full != null { gc_full(); }
+    let p = rt_pages(n);
+    return p == null ? null : _tables(p, n);
+}
+fn _new_block(k: i32) {
+    let size = _CLASSES[k];
+    let bytes = size <= 512 ? 65536 : 262144;
+    var b = new _Block { size: size, n: bytes / size };                      // before the pages: `new` may not come back
+    b.base = _pages(bytes);
+    if _free[k] != null { if b.base != null { rt_pages_free(b.base); } free(b); return; }          // the collection has found some
+    if b.base == null { free(b); let p = _reserve(bytes); if p == null { _too_much(bytes); } b = new _Block { base: p, size: size, n: bytes / size }; }
+    _held += bytes;
+    mem_hint(b.base, bytes, 1);
+    b.next = _blocks; _blocks = b; _nblocks++;
+    _set_pages(b.base as i32, bytes, b);
+    var list = _free[k];
+    for var i = b.n - 1; i >= 0; i-- { let c = (b.base + i * size) as *_FreeCell; c.next = list; list = c; }
+    _free[k] = list;
+}
+fn gc_alloc(kind: i32, bytes: i32) -> *Cell {    // zeroed except for the kind
+    if gc_since > gc_limit && gc_off == 0 { gc_run(); }
+    if bytes as u32 > 8192 {
+        let n = (bytes + 4095) & -4096;
+        var b = new _Block { size: n, n: 1, big: true };
+        b.base = _pages(n);
+        if b.base == null { free(b); let p = _reserve(n); if p == null { _too_much(n); } b = new _Block { base: p, size: n, n: 1, big: true }; }
+        _held += n;
+        mem_hint(b.base, n, 1);
+        b.next = _blocks; _blocks = b;
+        _set_pages(b.base as i32, n, b);
+        gc_since += n; _vm.fuel -= n >> 6;       // work: see _spent in str.tlw
+        let c = b.base as *Cell;
+        c.kind = kind;
+        return c;
+    }
+    let k = _cls[(bytes + 15) >> 4];
+    if _free[k] == null { _new_block(k); }
+    let c = _free[k];
+    _free[k] = c.next;
+    let size = _CLASSES[k];
+    memfill32(c as *u32, 0, size >> 2);
+    c.c.kind = kind;
+    gc_since += size;
+    return c as *Cell;
+}
+fn gc_vals(n: i32) -> *Vals { let v = gc_alloc(Ck.Vals, n as u32 > 0xFFFFFFF ? -1 : 8 + n * 8) as *Vals; v.n = n; return v; }   // all +0.0: fill them
+fn gc_bytes(n: i32) -> *Bytes { let b = gc_alloc(Ck.Bytes, 8 + n) as *Bytes; b.n = n; return b; }
+
+fn gc_mark(c: *Cell) {
+    if c == null || c.mark != 0 { return; }
+    c.mark = 1;
+    if c.kind == Ck.Bytes { return; }
+    if _todo_n == _todo_cap && !_more_todo() { _over = true; return; }
+    _todo[_todo_n] = c; _todo_n++;
+}
+fn _more_todo() -> bool {
+    let n = max(_todo_cap * 2, 16384);
+    let p = rt_pages(n * 4) as **Cell;
+    if p == null { return false; }
+    mem_hint(p, n * 4, 1);
+    if _todo != null { memcopy(p, _todo, _todo_n * 4); rt_pages_free(_todo as *u8); }
+    _todo = p; _todo_cap = n;
+    return true;
+}
+fn gc_mark_val(v: Val) { if v.len <= Vt.Obj && v.len >= Vt.Big && v.len != Vt.Bool { gc_mark(v.ptr); } }   // Hole with a pointer: an Accessor
+fn gc_find(a: i32) -> *Cell { return _find(a); }
+fn gc_each(f: fn(*Cell)) {                       // visits every cell in use; f must not allocate
+    for var b = _blocks; b != null; b = b.next { for i in 0..b.n { let c = (b.base + i * b.size) as *Cell; if c.kind != Ck.Free { f(c); } } }
+}
+fn _find(a: i32) -> *Cell {                      // cell containing address a, or null
+    let t = a as u32 >= _TABLES << 22 ? null : _page[a >> 22];
+    if t == null { return null; }
+    let b = *(t + ((a >> 12) & 1023));
+    if b == null { return null; }
+    let k = b.big ? 0 : (a - b.base as i32) / b.size;
+    if k >= b.n { return null; }
+    let c = (b.base + k * b.size) as *Cell;
+    return c.kind == Ck.Free ? null : c;
+}
+asm fn _regs(out: *i32) {
+    sw s0, 0(a0)
+    sw s1, 4(a0)
+    sw s2, 8(a0)
+    sw s3, 12(a0)
+    sw s4, 16(a0)
+    sw s5, 20(a0)
+    sw s6, 24(a0)
+    sw s7, 28(a0)
+    sw s8, 32(a0)
+    sw s9, 36(a0)
+    sw s10, 40(a0)
+    sw s11, 44(a0)
+    ret
+}
+fn _trace(c: *Cell) {
+    match c.kind {
+        Ck.Str => { let s = c as *Str; gc_mark(s.l); gc_mark(s.r); }
+        Ck.Vals => { let v = c as *Vals; if v.n > _PART { if _longs == _long.len { _over = true; } else { _long[_longs] = _Part { v: v }; _longs++; } } else { _trace_vals(v, 0, v.n); } }
+        Ck.Sym => gc_mark((c as *Sym).desc as *Cell),
+        Ck.Accessor => { let a = c as *Accessor; gc_mark(a.get as *Cell); gc_mark(a.set as *Cell); }
+        Ck.Shape => {
+            let s = c as *Shape;
+            gc_mark(s.proto as *Cell); gc_mark(s.parent as *Cell); gc_mark(s.prop.key); gc_mark(s.list as *Cell); gc_mark(s.index as *Cell); gc_mark(s.kids as *Cell);
+            if s.list != null { let p = raw(s.list) as *Prop; for i in 0..s.n { gc_mark(p[i].key); } }
+            if s.kids != null { let p = raw(s.kids) as **Shape; for i in 0..s.kids.n / 4 { gc_mark(p[i] as *Cell); } }
+        }
+        Ck.Obj => {
+            let o = c as *Obj;
+            gc_mark(o.shape as *Cell); gc_mark(o.root as *Cell);
+            if o.slots == &o.own[0] { for i in 0..min(o.shape.n, 4) { gc_mark_val(o.own[i]); } } else { gc_mark((o.slots as *u8 - 8) as *Cell); }
+            if o.elems != null { gc_mark(_find(o.elems as i32)); }
+            if (c.flags & OF.Sparse) != 0 { gc_mark(o.raw as *Cell); }
+            let f = _vm.classes[c.cls].trace;
+            if f != null { f(o); }
+        }
+        Ck.Custom => { let t = (c as *Custom).ct; if t != null && t.trace != null { t.trace(c); } }
+        else => {}
+    }
+}
+// Long arrays are gone through in parts, so that the list of cells to look at stays short
+struct _Part { v: *Vals, at: i32 }
+const _PART = 1024;
+var _long: [128]_Part; var _longs: i32;
+fn _trace_vals(v: *Vals, a: i32, b: i32) { let p = vals(v); for i in a..b { let x = p[i]; if x.len < -1 { gc_mark_val(x); } } }
+fn _trace_some() {
+    loop {
+        while _todo_n > 0 { _todo_n--; _trace(_todo[_todo_n]); }
+        if _longs == 0 { return; }
+        let l = &_long[_longs - 1]; let v = l.v; let a = l.at;
+        if a + _PART >= v.n { _longs--; } else { l.at = a + _PART; }
+        _trace_vals(v, a, min(a + _PART, v.n));
+    }
+}
+fn _trace_all() {
+    _trace_some();
+    while _over {                                // look into everything that is marked once more: at least what was missing leads on
+        _over = false;
+        for var b = _blocks; b != null; b = b.next { for i in 0..b.n { let c = (b.base + i * b.size) as *Cell; if c.mark != 0 && c.kind != Ck.Bytes { _trace(c); _trace_some(); } } }
+    }
+}
+var _running: bool;                              // a collection is under way
+var _tidy: bool;                                 // give empty blocks back
+fn gc_tidy() { _tidy = true; gc_run(); _tidy = false; }
+fn gc_run() {
+    var regs: [12]i32;
+    _regs(&regs[0]);
+    gc_off++;
+    _running = true;
+    let vm = _vm;
+    for r in regs { gc_mark(_find(r)); }
+    for var p = stack_pointer() as i32 & -4; p < _stack_base; p += 4 { gc_mark(_find(*(p as *i32))); }
+    for r in _roots.items() { gc_mark_val(*r); }
+    gc_mark(vm.global as *Cell); gc_mark_val(vm.exc); gc_mark(vm.callee as *Cell); gc_mark_val(vm.new_target); gc_mark(vm.shape0 as *Cell);
+    gc_mark_val(vm.ret); gc_mark(vm.lex as *Cell); gc_mark(vm.has_instance as *Cell); gc_mark(vm.imul as *Cell); gc_mark(vm.char_code as *Cell); gc_mark(vm.thrower as *Cell);
+    gc_mark(vm.result_shape as *Cell); gc_mark(vm.func_shape as *Cell); gc_mark(vm.class_shape as *Cell); gc_mark(vm.short_shape as *Cell); gc_mark(vm.async_shape as *Cell); gc_mark(vm.gen_shape as *Cell); gc_mark(vm.agen_shape as *Cell);
+    let protos = (&vm.object_proto) as **Cell;
+    for i in 0..((&vm.classes[0]) as i32 - protos as i32) / 4 { gc_mark(protos[i]); }
+    for i in vm.job_at..vm.jobs.len { let j = vm.jobs.at(i); for k in 0..4 { gc_mark_val(j.a[k]); } }
+    for f in _tracers.items() { f(); }
+    _trace_all();
+    loop {
+        var more = false;
+        for f in _weak.items() { if f(false) { more = true; } _trace_all(); }
+        if !more { break; }
+    }
+    for f in _weak.items() { f(true); }
+    str_sweep_atoms();                           // forget unmarked atoms before their cells go
+    _sweep();
+    gc_count++;
+    gc_since = 0; vm.fuel -= gc_live >> 8;
+    gc_limit = max(gc_min, gc_min < 65536 ? 0 : gc_live);
+    if _todo_cap > 1 << 18 { rt_pages_free(_todo as *u8); _todo = null; _todo_cap = 0; _more_todo(); }
+    _running = false;
+    gc_off--;
+}
+fn _sweep() {
+    memfill32(&_free, 0, 18);
+    gc_live = 0;
+    var link = &_blocks;
+    var b = _blocks;
+    while b != null {
+        let next = b.next;
+        let k = b.big ? 0 : _cls[(b.size + 15) >> 4];
+        var list = _free[k];
+        var used = 0;
+        for i in 0..b.n {
+            let c = (b.base + i * b.size) as *Cell;
+            if c.mark != 0 { c.mark = 0; used++; continue; }
+            if c.kind != Ck.Free {
+                if c.kind == Ck.Obj { let f = _vm.classes[c.cls].finish; if f != null { f(c as *Obj); } }
+                else if c.kind == Ck.Custom { let t = (c as *Custom).ct; if t != null && t.finish != null { t.finish(c); } }
+                *(c as *u32) = 0;
+                if gc_wipe && !b.big { memfill32((c as *u32) + 1, 0xDEADBEEF, b.size / 4 - 1); }
+            }
+            if !b.big { let f = c as *_FreeCell; f.next = list; list = f; }
+        }
+        gc_live += used * b.size;
+        if used == 0 && (b.big || _tidy) {
+            let bytes = b.big ? b.size : b.size <= 512 ? 65536 : 262144;
+            _held -= bytes;
+            if !b.big { _nblocks--; }
+            _set_pages(b.base as i32, bytes, null);
+            rt_pages_free(b.base);
+            *link = next;
+            free(b);
+        } else { if !b.big { _free[k] = list; } link = &b.next; }
+        b = next;
+    }
+}
+// Gives back the whole heap (when a page is closed). Start again with gc_init.
+fn gc_shutdown() {
+    var b = _blocks;
+    while b != null {
+        let next = b.next;
+        for i in 0..b.n {
+            let c = (b.base + i * b.size) as *Cell;
+            if c.kind == Ck.Obj { let f = _vm.classes[c.cls].finish; if f != null { f(c as *Obj); } }
+            else if c.kind == Ck.Custom { let t = (c as *Custom).ct; if t != null && t.finish != null { t.finish(c); } }
+        }
+        let pages = (b.big ? b.size : b.size <= 512 ? 65536 : 262144) / 4096;
+        _set_pages(b.base as i32, pages * 4096, null);
+        rt_pages_free(b.base);
+        free(b);
+        b = next;
+    }
+    _blocks = null; _nblocks = 0;
+    for i in 0.._TABLES { if _page[i] != null { rt_pages_free(_page[i] as *u8); _page[i] = null; } }
+    rt_pages_free(_todo as *u8); _todo = null; _todo_n = 0; _todo_cap = 0; _over = false;
+    memfill32(&_free, 0, 18);
+    if _last != null { rt_pages_free(_last); _last = null; }
+    if _store != null { rt_pages_free(_store); _store = null; }
+    _held = 0; _ext = 0; _taken = 0; gc_full = null; gc_dire = false; _running = false; _longs = 0;
+    _roots.clear(); _tracers.clear(); _weak.clear();
+    gc_since = 0; gc_live = 0; gc_limit = 24 << 20;
+}

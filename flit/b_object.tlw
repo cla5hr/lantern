@@ -1,0 +1,387 @@
+// Object and Object.prototype.
+import "flit/b_help.tlw";
+
+fn _object(vm: *Vm, this: Val, args: []Val) -> Val {
+    if newing(vm) && as_obj(vm.new_target) != vm.callee {
+        let p = proto_from_ctor(vm, vm.object_proto);
+        return p == null ? exc() : js_obj(obj_with(vm, Cls.Object, p));
+    }
+    let v = arg(args, 0);
+    if is_nullish(v) { return js_obj(obj_new(vm)); }
+    return js_obj(to_obj(vm, v));
+}
+// Plain enough that its keys can be listed straight from shape and elements?
+fn _simple(o: *Obj) -> bool { return (o.c.cls == Cls.Object || o.c.cls == Cls.Array) && (o.c.flags & (OF.HostProps | OF.Sparse)) == 0; }
+
+fn _plain(o: *Obj) -> bool {                      // simple, and reading it runs no code
+    if !_simple(o) { return false; }
+    for i in 0..o.shape.n { if (shape_attr(o.shape, i) & Pa.Accessor) != 0 { return false; } }
+    return true;
+}
+fn _still(vm: *Vm, o: *Obj, key: Val) -> i32 {    // 1: has this enumerable property (now), 0 no, -1 exception
+    var i: u32 = 0; var d: PropDesc;
+    let k = key_of(vm, key, &i);
+    let r = get_own(vm, o, k, i, &d);
+    return r <= 0 ? r : (d.attr & Pa.Enum) != 0 ? 1 : 0;
+}
+fn _assign(vm: *Vm, this: Val, args: []Val) -> Val {
+    let to = to_obj(vm, arg(args, 0));
+    if to == null { return exc(); }
+    for i in 1..args.len {
+        if is_nullish(args[i]) { continue; }
+        if !go_on(vm) { return exc(); }
+        let from = to_obj(vm, args[i]);
+        let plain = _plain(from);
+        let keys = own_keys(vm, from, KeysOf.Strings | KeysOf.Symbols | (plain ? KeysOf.EnumOnly as i32 : 0));
+        if keys == null { return exc(); }
+        for j in 0..keys.elen {
+            if !plain { let r = _still(vm, from, keys.elems[j]); if r < 0 { return exc(); } if r == 0 { continue; } }
+            let v = get_val(vm, js_obj(from), keys.elems[j]);
+            if is_exc(v) || !set_val(vm, js_obj(to), keys.elems[j], v) { return exc(); }
+        }
+    }
+    return js_obj(to);
+}
+fn _create(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = arg(args, 0);
+    if !is_obj(p) && p.len != Vt.Null { return fail_type(vm, "Object prototype may only be an Object or null: ", p, ""); }
+    let o = obj_with(vm, Cls.Object, is_obj(p) ? as_obj(p) : null);
+    return is_undef(arg(args, 1)) ? js_obj(o) : _define_all(vm, o, args[1]);
+}
+fn _define_all(vm: *Vm, o: *Obj, props: Val) -> Val {
+    let from = to_obj(vm, props);
+    if from == null { return exc(); }
+    let keys = own_keys(vm, from, KeysOf.Strings | KeysOf.Symbols | KeysOf.EnumOnly);
+    if keys == null { return exc(); }
+    let hold = gc_vals(keys.elen * 3);           // read all descriptors before defining any
+    let h = vals(hold);
+    let ds = new [keys.elen]PropDesc;
+    defer free(ds);
+    for i in 0..keys.elen {
+        let v = get_val(vm, js_obj(from), keys.elems[i]);
+        if is_exc(v) || !desc_from_obj(vm, v, &ds[i]) { return exc(); }
+        h[i * 3] = ds[i].value; h[i * 3 + 1] = ds[i].get; h[i * 3 + 2] = ds[i].set;
+    }
+    for i in 0..keys.elen { if define_val(vm, o, keys.elems[i], &ds[i], true) < 0 { return exc(); } }
+    return js_obj(o);
+}
+fn _define_property(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(arg(args, 0)) { return throw_type(vm, "Object.defineProperty called on non-object"); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    var d: PropDesc;
+    if key_bad(k) || !desc_from_obj(vm, arg(args, 2), &d) { return exc(); }
+    let r = define_own(vm, as_obj(args[0]), k, i, &d, true);
+    if r < 0 && as_obj(args[0]).c.cls == Cls.TypedArray && k == null && i as f64 >= as_obj(args[0]).len as f64 { vm.exc = undef(); return throw_type(vm, "Invalid typed array index"); }
+    return r < 0 ? exc() : args[0];
+}
+fn _define_properties(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(arg(args, 0)) { return throw_type(vm, "Object.defineProperties called on non-object"); }
+    return _define_all(vm, as_obj(args[0]), arg(args, 1));
+}
+fn _list(vm: *Vm, args: []Val, what: i32) -> Val {               // 1 keys, 2 values, 3 entries
+    let o = to_obj(vm, arg(args, 0));
+    if o == null { return exc(); }
+    let plain = what == 1 || _plain(o);
+    let keys = own_keys(vm, o, KeysOf.Strings | (plain ? KeysOf.EnumOnly as i32 : 0));
+    if keys == null { return exc(); }
+    if what == 1 { return js_obj(keys); }
+    let out = arr_new(vm, 0);
+    elems_reserve(out, keys.elen);
+    for i in 0..keys.elen {
+        let k = keys.elems[i];
+        if !plain { let r = _still(vm, o, k); if r < 0 { return exc(); } if r == 0 { continue; } }
+        let v = get_val(vm, js_obj(o), k);
+        if is_exc(v) { return v; }
+        if what == 2 { arr_push(out, v); continue; }
+        let e = arr_new(vm, 2);
+        e.elems[0] = k; e.elems[1] = v;
+        arr_push(out, js_obj(e));
+    }
+    return js_obj(out);
+}
+fn _keys(vm: *Vm, this: Val, args: []Val) -> Val { return _list(vm, args, 1); }
+fn _values(vm: *Vm, this: Val, args: []Val) -> Val { return _list(vm, args, 2); }
+fn _entries(vm: *Vm, this: Val, args: []Val) -> Val { return _list(vm, args, 3); }
+fn _from_entries(vm: *Vm, this: Val, args: []Val) -> Val {
+    if is_nullish(arg(args, 0)) { return throw_type(vm, "undefined is not iterable"); }
+    var it: Iter;
+    if !open_iter(vm, args[0], &it) { return exc(); }
+    let o = obj_new(vm);
+    loop {
+        var e = undef();
+        let r = iter_more(vm, &it, &e);
+        if r <= 0 { return r < 0 ? exc() : js_obj(o); }
+        if !is_obj(e) { fail_type(vm, "Iterator value ", e, " is not an entry object"); break; }
+        let k = get_idx(vm, e, 0);
+        if is_exc(k) { break; }
+        let v = get_idx(vm, e, 1);
+        if is_exc(v) || !put_val(vm, o, k, v) { break; }
+    }
+    iter_close(vm, &it);
+    return exc();
+}
+fn _group_by(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 1);
+    if is_nullish(arg(args, 0)) { return throw_type(vm, "Object.groupBy called on null or undefined"); }
+    if !callable(f) { return fail_type(vm, "", f, " is not a function"); }
+    var it: Iter;
+    if !open_iter(vm, args[0], &it) { return exc(); }
+    let o = obj_with(vm, Cls.Object, null);
+    var n = 0;
+    loop {
+        var a: [2]Val;
+        a[0] = undef();
+        let r = iter_more(vm, &it, &a[0]);
+        if r <= 0 { return r < 0 ? exc() : js_obj(o); }
+        a[1] = js_int(n);
+        n++;
+        let k = call(vm, f, undef(), a);
+        if is_exc(k) { break; }
+        var i: u32 = 0;
+        let key = key_of(vm, k, &i);
+        if key_bad(key) { break; }
+        let g = key == null ? get_idx(vm, js_obj(o), i) : get(vm, js_obj(o), key);
+        if is_obj(g) { arr_push(as_obj(g), a[0]); continue; }
+        let list = arr_new(vm, 0);
+        arr_push(list, a[0]);
+        create_prop(vm, o, key, i, js_obj(list));
+    }
+    iter_close(vm, &it);
+    return exc();
+}
+fn _own_desc(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = to_obj(vm, arg(args, 0));
+    if o == null { return exc(); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) { return exc(); }
+    var d: PropDesc;
+    let r = get_own(vm, o, k, i, &d);
+    return r < 0 ? exc() : r == 0 ? undef() : js_obj(desc_to_obj(vm, &d));
+}
+fn _own_descs(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = to_obj(vm, arg(args, 0));
+    if o == null { return exc(); }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if keys == null { return exc(); }
+    let out = obj_new(vm);
+    for j in 0..keys.elen {
+        var i: u32 = 0; var d: PropDesc;
+        let k = key_of(vm, keys.elems[j], &i);
+        let r = get_own(vm, o, k, i, &d);
+        if r < 0 || (r > 0 && !create_prop(vm, out, k, i, js_obj(desc_to_obj(vm, &d)))) { return exc(); }
+    }
+    return js_obj(out);
+}
+fn _own_names(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = to_obj(vm, arg(args, 0));
+    let r = o == null ? null : own_keys(vm, o, KeysOf.Strings);
+    return r == null ? exc() : js_obj(r);
+}
+fn _own_symbols(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = to_obj(vm, arg(args, 0));
+    let r = o == null ? null : own_keys(vm, o, KeysOf.Symbols);
+    return r == null ? exc() : js_obj(r);
+}
+fn _get_proto(vm: *Vm, this: Val, args: []Val) -> Val { let o = to_obj(vm, arg(args, 0)); return o == null ? exc() : proto_of(vm, o); }
+fn _set_proto(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = arg(args, 0); let p = arg(args, 1);
+    if is_nullish(o) { return throw_type(vm, "Object.setPrototypeOf called on null or undefined"); }
+    if !is_obj(p) && p.len != Vt.Null { return fail_type(vm, "Object prototype may only be an Object or null: ", p, ""); }
+    if !is_obj(o) { return o; }
+    return change_proto(vm, as_obj(o), p) ? o : exc();
+}
+fn change_proto(vm: *Vm, o: *Obj, p: Val) -> bool {              // throws when refused
+    let r = proto_set(vm, o, is_obj(p) ? as_obj(p) : null);
+    if r != 0 { return r > 0; }
+    if is_extensible(vm, o) == 1 { if o == vm.object_proto { throw_type(vm, "Immutable prototype object 'Object.prototype' cannot have their prototype set"); } else { throw_type(vm, "Cyclic __proto__ value"); } } else { fail_type(vm, "", js_obj(o), " is not extensible"); }
+    return false;
+}
+fn _has_own(vm: *Vm, o: *Obj, key: Val) -> Val {
+    var i: u32 = 0;
+    let k = key_of(vm, key, &i);
+    if key_bad(k) { return exc(); }
+    if k != null && _simple(o) { return js_bool(own_find(o, k) >= 0 || (k == k_length && o.c.cls == Cls.Array)); }
+    var d: PropDesc;
+    let r = get_own(vm, o, k, i, &d);
+    return r < 0 ? exc() : js_bool(r > 0);
+}
+fn _has_own_static(vm: *Vm, this: Val, args: []Val) -> Val { let o = to_obj(vm, arg(args, 0)); return o == null ? exc() : _has_own(vm, o, arg(args, 1)); }
+fn _is(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(same_value(arg(args, 0), arg(args, 1))); }
+fn _is_extensible(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(arg(args, 0)) { return js_bool(false); }
+    let r = is_extensible(vm, as_obj(args[0]));
+    return r < 0 ? exc() : js_bool(r > 0);
+}
+fn _prevent_extensions(vm: *Vm, this: Val, args: []Val) -> Val { return _restrict(vm, arg(args, 0), 0); }
+fn _seal(vm: *Vm, this: Val, args: []Val) -> Val { return _restrict(vm, arg(args, 0), 1); }
+fn _freeze(vm: *Vm, this: Val, args: []Val) -> Val { return _restrict(vm, arg(args, 0), 2); }
+fn _restrict(vm: *Vm, v: Val, level: i32) -> Val {               // 0 not extensible, 1 sealed, 2 frozen
+    if !is_obj(v) { return v; }
+    let o = as_obj(v);
+    if level > 0 && o.c.cls == Cls.TypedArray && o.len > 0 { return throw_type(vm, level == 2 ? "Cannot freeze array buffer views with elements" : "Cannot seal array buffer views with elements"); }
+    let r = prevent_ext(vm, o);
+    if r <= 0 { return r < 0 ? exc() : throw_type(vm, "Cannot prevent extensions"); }
+    if level == 0 { return v; }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if keys == null { return exc(); }
+    for j in 0..keys.elen {
+        var i: u32 = 0; var d: PropDesc;
+        let k = key_of(vm, keys.elems[j], &i);
+        var want = PropDesc { value: undef(), get: undef(), set: undef(), has: Pd.Config };
+        if level == 2 {
+            let g = get_own(vm, o, k, i, &d);
+            if g < 0 { return exc(); }
+            if g == 0 { continue; }
+            if (d.attr & Pa.Accessor) == 0 { want.has |= Pd.Write; } else { want.attr = Pa.Accessor; }
+        }
+        if define_own(vm, o, k, i, &want, true) < 0 { return exc(); }
+    }
+    return v;
+}
+fn _test(vm: *Vm, v: Val, frozen: bool) -> Val {
+    if !is_obj(v) { return js_bool(true); }
+    let o = as_obj(v);
+    let e = is_extensible(vm, o);
+    if e != 0 { return e < 0 ? exc() : js_bool(false); }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if keys == null { return exc(); }
+    for j in 0..keys.elen {
+        var i: u32 = 0; var d: PropDesc;
+        let k = key_of(vm, keys.elems[j], &i);
+        let g = get_own(vm, o, k, i, &d);
+        if g < 0 { return exc(); }
+        if g > 0 && ((d.attr & Pa.Config) != 0 || (frozen && (d.attr & (Pa.Accessor | Pa.Write)) == Pa.Write)) { return js_bool(false); }
+    }
+    return js_bool(true);
+}
+fn _is_sealed(vm: *Vm, this: Val, args: []Val) -> Val { return _test(vm, arg(args, 0), false); }
+fn _is_frozen(vm: *Vm, this: Val, args: []Val) -> Val { return _test(vm, arg(args, 0), true); }
+
+// ---- prototype ----
+fn _has_own_property(vm: *Vm, this: Val, args: []Val) -> Val {
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 0), &i);        // the key first, as the standard has it
+    if key_bad(k) { return exc(); }
+    let o = to_obj(vm, this);
+    return o == null ? exc() : _has_own(vm, o, key_val(k, i));
+}
+fn _is_prototype_of(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(arg(args, 0)) { return js_bool(false); }
+    let o = to_obj(vm, this);
+    if o == null { return exc(); }
+    var v = args[0];
+    loop { v = proto_of(vm, as_obj(v)); if is_exc(v) { return v; } if !is_obj(v) { return js_bool(false); } if as_obj(v) == o { return js_bool(true); } }
+}
+fn _is_enumerable(vm: *Vm, this: Val, args: []Val) -> Val {
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 0), &i);
+    if key_bad(k) { return exc(); }
+    let o = to_obj(vm, this);
+    if o == null { return exc(); }
+    var d: PropDesc;
+    let r = get_own(vm, o, k, i, &d);
+    return r < 0 ? exc() : js_bool(r > 0 && (d.attr & Pa.Enum) != 0);
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val { return object_text(vm, this); }
+fn object_text(vm: *Vm, this: Val) -> Val {      // "[object Name]"
+    if is_undef(this) { return text_val("[object Undefined]"); }
+    if is_nullish(this) { return text_val("[object Null]"); }
+    let o = to_obj(vm, this);
+    let a = is_array(vm, js_obj(o));
+    if a < 0 { return exc(); }
+    var name = "Object";
+    if a > 0 { name = "Array"; }
+    else if callable(js_obj(o)) { name = "Function"; }
+    else { match o.c.cls { Cls.Arguments => name = "Arguments", Cls.Error => name = "Error", Cls.Boolean => name = "Boolean", Cls.Number => name = "Number", Cls.String => name = "String", Cls.Date => name = "Date", Cls.RegExp => name = "RegExp", else => {} } }
+    let t = get(vm, js_obj(o), sym_to_tag as PKey);
+    if is_exc(t) { return t; }
+    var sb: StrBuf;
+    sb.add("[object ");
+    if is_str(t) {
+        let s = str_concat(str_concat(str_utf8(sb.str()), as_str(t)), str_utf8("]"));
+        sb.free();
+        return js_str(s);
+    }
+    sb.add(name); sb.add("]");
+    let r = text_val(sb.str());
+    sb.free();
+    return r;
+}
+fn _to_locale_string(vm: *Vm, this: Val, args: []Val) -> Val { return invoke(vm, this, k_to_string, null); }
+fn _value_of(vm: *Vm, this: Val, args: []Val) -> Val { let o = to_obj(vm, this); return o == null ? exc() : js_obj(o); }
+fn _proto_get(vm: *Vm, this: Val, args: []Val) -> Val { let o = to_obj(vm, this); return o == null ? exc() : proto_of(vm, o); }
+fn _proto_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    if is_nullish(this) { return throw_type(vm, "Object.prototype.__proto__ called on null or undefined"); }
+    let p = arg(args, 0);
+    if (!is_obj(p) && p.len != Vt.Null) || !is_obj(this) { return undef(); }
+    return change_proto(vm, as_obj(this), p) ? undef() : exc();
+}
+fn _define_half(vm: *Vm, this: Val, args: []Val, set: bool) -> Val {
+    let o = to_obj(vm, this);
+    if o == null { return exc(); }
+    let f = arg(args, 1);
+    if !callable(f) { return throw_type(vm, set ? "Object.prototype.__defineSetter__: Expecting function" : "Object.prototype.__defineGetter__: Expecting function"); }
+    var d = PropDesc { value: undef(), get: set ? undef() : f, set: set ? f : undef(), attr: Pa.Enum | Pa.Config | Pa.Accessor, has: Pd.Enum | Pd.Config | (set ? Pd.Set : Pd.Get) };
+    return define_val(vm, o, arg(args, 0), &d, true) < 0 ? exc() : undef();
+}
+fn _define_getter(vm: *Vm, this: Val, args: []Val) -> Val { return _define_half(vm, this, args, false); }
+fn _define_setter(vm: *Vm, this: Val, args: []Val) -> Val { return _define_half(vm, this, args, true); }
+fn _lookup(vm: *Vm, this: Val, args: []Val, set: bool) -> Val {
+    var o = to_obj(vm, this);
+    if o == null { return exc(); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 0), &i);
+    if key_bad(k) { return exc(); }
+    loop {
+        var d: PropDesc;
+        let r = get_own(vm, o, k, i, &d);
+        if r < 0 { return exc(); }
+        if r > 0 { return (d.attr & Pa.Accessor) == 0 ? undef() : set ? d.set : d.get; }
+        let p = proto_of(vm, o);
+        if !is_obj(p) { return is_exc(p) ? p : undef(); }
+        o = as_obj(p);
+    }
+}
+fn _lookup_getter(vm: *Vm, this: Val, args: []Val) -> Val { return _lookup(vm, this, args, false); }
+fn _lookup_setter(vm: *Vm, this: Val, args: []Val) -> Val { return _lookup(vm, this, args, true); }
+
+fn object_init(vm: *Vm) {
+    let p = vm.object_proto;
+    let c = ctor_new(vm, "Object", 1, _object, p);
+    method(vm, c, "assign", 2, _assign);
+    method(vm, c, "getOwnPropertyDescriptor", 2, _own_desc);
+    method(vm, c, "getOwnPropertyDescriptors", 1, _own_descs);
+    method(vm, c, "getOwnPropertyNames", 1, _own_names);
+    method(vm, c, "getOwnPropertySymbols", 1, _own_symbols);
+    method(vm, c, "hasOwn", 2, _has_own_static);
+    method(vm, c, "is", 2, _is);
+    method(vm, c, "preventExtensions", 1, _prevent_extensions);
+    method(vm, c, "seal", 1, _seal);
+    method(vm, c, "create", 2, _create);
+    method(vm, c, "defineProperties", 2, _define_properties);
+    method(vm, c, "defineProperty", 3, _define_property);
+    method(vm, c, "freeze", 1, _freeze);
+    method(vm, c, "getPrototypeOf", 1, _get_proto);
+    method(vm, c, "setPrototypeOf", 2, _set_proto);
+    method(vm, c, "isExtensible", 1, _is_extensible);
+    method(vm, c, "isFrozen", 1, _is_frozen);
+    method(vm, c, "isSealed", 1, _is_sealed);
+    method(vm, c, "keys", 1, _keys);
+    method(vm, c, "entries", 1, _entries);
+    method(vm, c, "fromEntries", 1, _from_entries);
+    method(vm, c, "values", 1, _values);
+    method(vm, c, "groupBy", 2, _group_by);
+    method(vm, p, "__defineGetter__", 2, _define_getter);
+    method(vm, p, "__defineSetter__", 2, _define_setter);
+    method(vm, p, "hasOwnProperty", 1, _has_own_property);
+    method(vm, p, "__lookupGetter__", 1, _lookup_getter);
+    method(vm, p, "__lookupSetter__", 1, _lookup_setter);
+    method(vm, p, "isPrototypeOf", 1, _is_prototype_of);
+    method(vm, p, "propertyIsEnumerable", 1, _is_enumerable);
+    method(vm, p, "toString", 0, _to_string);
+    method(vm, p, "valueOf", 0, _value_of);
+    accessor(vm, p, "__proto__", native_new(vm, "", 0, _proto_get), native_new(vm, "", 1, _proto_set));
+    method(vm, p, "toLocaleString", 0, _to_locale_string);
+}

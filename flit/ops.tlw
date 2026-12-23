@@ -1,0 +1,657 @@
+// Operations of the JavaScript language on values: property access with getters, setters, proxies and
+// the special behaviour of arrays, strings, typed arrays and host objects; operators; iteration; errors.
+// Property descriptors and proxies are in flit/props.tlw, calls in flit/vm.tlw.
+import "flit/object.tlw";
+import "flit/conv.tlw";
+import "flit/props.tlw";
+import "flit/pow.tlw";
+import "flit/builtins.tlw";
+import "flit/vm.tlw";
+
+struct PropDesc { value: Val, get: Val, set: Val, attr: i32, has: i32 }              // attr: Pa bits; has: enum Pd, which fields are given
+enum Pd { Value = 1, Write = 2, Get = 4, Set = 8, Enum = 16, Config = 32 }
+enum KeysOf { Strings = 1, Symbols = 2, EnumOnly = 4 }
+struct Iter { obj: Val, next: Val, i: i32, done: bool }                              // keep it in a local. next = Hole: an array read directly
+
+// ---- keys ----------------------------------------------------------------------------------------
+// ToPropertyKey. null and *idx set for an array index; KEY_BAD if an exception is pending
+const KEY_BAD = 1;
+fn key_bad(k: PKey) -> bool { return k as i32 == KEY_BAD; }
+fn key_of(vm: *Vm, v: Val, idx: *u32) -> PKey {
+    match v.len {
+        Vt.Int => { if as_int(v) >= 0 { *idx = as_int(v) as u32; return null; } return str_atom(int_to_str(as_int(v))) as PKey; }
+        Vt.Str => return str_key(as_str(v), idx),
+        Vt.Sym => return v.ptr,
+        Vt.Obj => { let p = to_prim(vm, v, 2); if is_exc(p) { return KEY_BAD as PKey; } return key_of(vm, p, idx); }
+        else => { let s = to_str(vm, v); if s == null { return KEY_BAD as PKey; } return str_key(s, idx); }
+    }
+}
+fn str_key(s: *Str, idx: *u32) -> PKey { if str_index(s, idx) { return null; } return str_atom(s) as PKey; }
+fn key_val(k: PKey, idx: u32) -> Val {                                                // back to a string or symbol
+    if k == null { return js_str(num_to_str(idx as f64)); }
+    return slice_of(k, k.kind == Ck.Sym ? Vt.Sym as i32 : Vt.Str as i32);
+}
+fn key_text(k: PKey, idx: u32, sb: *StrBuf) {
+    if k == null { str_out(num_to_str(idx as f64), sb); }
+    else if k.kind == Ck.Sym { let s = k as *Sym; if (k.flags & Sf.Private) != 0 { str_out(s.desc, sb); return; } sb.add("Symbol("); if s.desc != null { str_out(s.desc, sb); } sb.add(")"); }
+    else { str_out(k as *Str, sb); }
+}
+
+// ---- own properties of every kind of object ------------------------------------------------------------
+// Finds an own property without running script code (host hooks aside). *v: the value, or Hole + pointer for an accessor.
+// 1 found, 0 no, -1 exception, 2 no and the search ends here (typed arrays)
+fn own_look(vm: *Vm, o: *Obj, k: PKey, i: u32, v: *Val, attr: *i32) -> i32 {
+    if (o.c.flags & OF.HostProps) != 0 && (k == null || (k.kind != Ck.Sym)) {
+        let f = vm.classes[o.c.cls].get;
+        if f != null { let r = f(vm, o, k, i); if is_exc(r) { return -1; } if r.len != Vt.Hole { *v = r; *attr = Pa.All; if (o.c.flags & OF.Sparse) != 0 && k == null { elem_find(o, i, attr); } return 1; } }
+    }
+    if o.c.cls == Cls.Namespace && (k == null || k.kind != Ck.Sym) {
+        let at = ns_cell(o, k, i);
+        if at == null { return 0; }
+        *v = *at; *attr = Pa.Write | Pa.Enum;
+        if (*at).len != Vt.Hole { return 1; }
+        throw_named(vm, vm.reference_error, "Cannot access '", k == null ? num_to_str(i as f64) : k as *Str, "' before initialization");
+        return -1;
+    }
+    if k == null {
+        if o.c.cls == Cls.TypedArray { if i >= o.len { return 2; } *v = ta_get(o, i as i32); *attr = Pa.All; return 1; }
+        let p = elem_find(o, i, attr);
+        if p != null { *v = *p; return 1; }
+        if o.c.cls == Cls.String { let s = str_flat(as_str(prim_of(o))); if i < s.len as u32 { *v = js_str(str_char(str_at(s, i as i32))); *attr = Pa.Enum; return 1; } }
+        return 0;
+    }
+    if o.c.cls == Cls.TypedArray && k.kind == Ck.Str && canonical_num(k) { return 2; }          // "1.5", "-0"
+    if k == k_length {
+        if o.c.cls == Cls.Array { *v = js_num(o.len as f64); *attr = (o.aux & 1) != 0 ? 0 : Pa.Write as i32; return 1; }
+        if o.c.cls == Cls.String { *v = js_int(as_str(prim_of(o)).len); *attr = 0; return 1; }
+    }
+    let j = own_find(o, k);
+    if j < 0 { return 0; }
+    *attr = own_attr(o, j);
+    let x = o.slots[j];
+    *v = x;
+    if x.len == Vt.Hole && x.ptr == null { *v = lazy_prop(vm, o, k); }
+    return 1;
+}
+fn ns_cell(o: *Obj, k: PKey, i: u32) -> *Val {   // where the variable behind an export of a module namespace is; null: no such export
+    let j = own_find(o, k == null ? str_atom(num_to_str(i as f64)) as PKey : k);
+    if j < 0 { return null; }
+    let p = vals(o.data as *Vals) + j * 2;
+    return vals(p[0].ptr as *Vals) + p[1].ptr as i32;
+}
+// Typed array elements. Kinds as in enum Tk of builtins.tlw
+fn ta_get(o: *Obj, i: i32) -> Val {
+    let p = o.raw;
+    match o.aux {
+        0 => return js_int((*(p + i) as i32) << 24 >> 24),
+        1, 2 => return js_int(*(p + i)),
+        3 => return js_int((*((p as *u16) + i) as i32) << 16 >> 16),
+        4 => return js_int(*((p as *u16) + i)),
+        5 => return js_int(*((p as *i32) + i)),
+        6 => return js_num(*((p as *u32) + i) as f64),
+        7 => return js_num(*((p as *f32) + i) as f64),
+        8 => return js_num(*((p as *f64) + i)),
+        11 => return elem_load(p + i * 2, 11),       // half precision
+        else => return big_from_64(*((p as *u32) + i * 2), *((p as *u32) + i * 2 + 1), o.aux == 9),
+    }
+}
+// Converts first, then stores if i is (still) in range. false = exception
+fn ta_set(vm: *Vm, o: *Obj, i: u32, v: Val) -> bool {
+    if o.aux == 9 || o.aux == 10 {
+        let b = to_big(vm, v);
+        if is_exc(b) { return false; }
+        if i < o.len { let p = (o.raw as *u32) + i as i32 * 2; big_to_64(b, p, p + 1); }
+        return true;
+    }
+    var d: f64;
+    if !to_num(vm, v, &d) { return false; }
+    if i >= o.len { return true; }
+    ta_put(o, i as i32, d);
+    return true;
+}
+fn ta_put(o: *Obj, i: i32, d: f64) {             // number kinds only
+    let p = o.raw;
+    match o.aux {
+        2 => { *(p + i) = d >= 255.0 ? 255 : d > 0.0 ? _half_even(d) : 0; }
+        7 => { *((p as *f32) + i) = d as f32; }
+        8 => { *((p as *f64) + i) = d; }
+        11 => { elem_store(p + i * 2, 11, js_num(d)); }
+        0, 1 => { *(p + i) = to_int32(d); }
+        3, 4 => { *((p as *u16) + i) = to_int32(d); }
+        else => { *((p as *i32) + i) = to_int32(d); }
+    }
+}
+fn _half_even(d: f64) -> i32 { let f = floor(d); let i = f as i32; let r = d - f; return r > 0.5 || r == 0.5 && (i & 1) == 1 ? i + 1 : i; }
+
+// ---- reading ---------------------------------------------------------------------------------------------
+fn get(vm: *Vm, o: Val, k: PKey) -> Val { return get_key(vm, o, k, 0); }              // o may be a primitive
+fn get_idx(vm: *Vm, o: Val, i: u32) -> Val {
+    if is_obj(o) { let p = as_obj(o); if i < p.elen as u32 && (p.c.flags & OF.HostProps) == 0 { let v = p.elems[i as i32]; if v.len != Vt.Hole { return v; } } }
+    return get_key(vm, o, null, i);
+}
+fn get_val(vm: *Vm, o: Val, key: Val) -> Val {
+    var i: u32 = 0;
+    if is_nullish(o) && is_obj(key) { return throw_nullish(vm, o, "read", key); }
+    let k = key_of(vm, key, &i);
+    if key_bad(k) { return exc(); }
+    return get_key(vm, o, k, i);
+}
+fn get_named(vm: *Vm, o: Val, name: str) -> Val { return get(vm, o, atom(name)); }
+fn get_method(vm: *Vm, o: Val, k: PKey) -> Val {                                      // undefined if absent; TypeError if not callable
+    let f = get(vm, o, k);
+    if is_exc(f) || callable(f) { return f; }
+    if is_nullish(f) { return undef(); }
+    var sb: StrBuf;
+    describe_val(vm, f, &sb); sb.add(" is not a function");
+    return _throw_buf(vm, vm.type_error, &sb);
+}
+fn proto_for(vm: *Vm, v: Val) -> *Obj {          // where properties of a primitive are looked up; null for undefined and null
+    match v.len {
+        Vt.Obj => return as_obj(v), Vt.Str => return vm.string_proto, Vt.Bool => return vm.boolean_proto, Vt.Sym => return vm.symbol_proto, Vt.Big => return vm.bigint_proto,
+        Vt.Undef, Vt.Null, Vt.Hole, Vt.Exc => return null,
+        else => return vm.number_proto,
+    }
+}
+fn get_key(vm: *Vm, o: Val, k: PKey, i: u32) -> Val {
+    if o.len == Vt.Str {
+        let s = as_str(o);
+        if k == null { if i < s.len as u32 { return js_str(str_char(str_at(str_flat(s), i as i32))); } }
+        else if k == k_length { return js_int(s.len); }
+    }
+    let p = proto_for(vm, o);
+    if p == null { return throw_nullish(vm, o, "read", key_val(k, i)); }
+    return get_from(vm, p, k, i, o);
+}
+fn get_from(vm: *Vm, o: *Obj, k: PKey, i: u32, this: Val) -> Val {   // the lookup along the prototypes
+    var p = o;
+    var v: Val; var attr = 0;
+    loop {
+        if p.c.cls == Cls.Proxy { return proxy_get(vm, p, k, i, this); }
+        let r = own_look(vm, p, k, i, &v, &attr);
+        if r == 1 {
+            if (attr & Pa.Accessor) == 0 { return v; }
+            let g = (v.ptr as *Accessor).get;
+            return g == null ? undef() : call(vm, js_obj(g), this, null);
+        }
+        if r != 0 { return r < 0 ? exc() : undef(); }
+        p = p.shape.proto; vm.fuel--;            // there may be hundreds of thousands
+        if p == null { return undef(); }
+    }
+}
+
+// ---- writing ---------------------------------------------------------------------------------------------
+fn set(vm: *Vm, o: Val, k: PKey, v: Val) -> bool { return set_key(vm, o, k, 0, v, true); }     // throws when refused, as strict code does; false = exception
+fn set_idx(vm: *Vm, o: Val, i: u32, v: Val) -> bool { return set_key(vm, o, null, i, v, true); }
+fn set_val(vm: *Vm, o: Val, key: Val, v: Val) -> bool { return set_value(vm, o, key, v, true); }
+fn set_value(vm: *Vm, o: Val, key: Val, v: Val, strict: bool) -> bool {
+    var i: u32 = 0;
+    if is_nullish(o) { throw_nullish(vm, o, "set", key); return false; }
+    let k = key_of(vm, key, &i);
+    if key_bad(k) { return false; }
+    return set_key(vm, o, k, i, v, strict);
+}
+fn set_key(vm: *Vm, o: Val, k: PKey, i: u32, v: Val, strict: bool) -> bool {
+    let p = proto_for(vm, o);
+    if p == null { throw_nullish(vm, o, "set", key_val(k, i)); return false; }
+    let r = set_on(vm, p, k, i, v, o);
+    if r > 0 { return true; }
+    if r == 0 && strict { return _refused(vm, o, k, i); }
+    return r == 0;
+}
+fn set_length(vm: *Vm, a: *Obj, n: u32) -> bool {                    // of an array; false if an element refuses to go
+    if n == a.len { return true; }
+    if (a.aux & 1) != 0 { return false; }
+    if n > a.len { a.len = n; return true; }
+    if (a.c.flags & OF.Sparse) != 0 {
+        var keys: Vec<u32>;
+        elem_keys(a, &keys);
+        for var j = keys.len - 1; j >= 0 && keys.data[j] >= n; j-- {
+            var attr = 0;
+            elem_find(a, keys.data[j], &attr);
+            if (attr & Pa.Config) == 0 { a.len = keys.data[j] + 1; keys.free(); return false; }
+            elem_delete(a, keys.data[j]);
+        }
+        keys.free();
+    } else {
+        if (a.c.flags & OF.Frozen) != 0 && n < a.elen as u32 { return false; }
+        for var j = n as i32; j < a.elen; j++ { a.elems[j] = hole(); }
+        if n < a.elen as u32 { a.elen = n as i32; }
+    }
+    a.len = n;
+    return true;
+}
+fn _length_of(vm: *Vm, v: Val, out: *u32) -> bool {                  // a value on its way to an array's length
+    if is_int(v) && as_int(v) >= 0 { *out = as_int(v) as u32; return true; }
+    var d: f64; var e: f64;
+    if !to_num(vm, v, &d) || !to_num(vm, v, &e) { return false; }
+    if d != e || d < 0.0 || d > 4294967295.0 || d != floor(d) { throw_range(vm, "Invalid array length"); return false; }
+    *out = d as u32;
+    return true;
+}
+fn array_set_length(vm: *Vm, a: *Obj, v: Val) -> i32 { var n: u32 = 0; if !_length_of(vm, v, &n) { return -1; } return set_length(vm, a, n) ? 1 : 0; }
+// 1 done, 0 refused, -1 exception. recv: the object the assignment was made on (differs from o for super.x = 1 and Reflect.set)
+fn set_on(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val, recv: Val) -> i32 {
+    var p = o;
+    var old: Val; var attr = 0;
+    let own = is_obj(recv) && as_obj(recv) == o;
+    loop {
+        if p.c.cls == Cls.Proxy { return proxy_set(vm, p, k, i, v, recv); }
+        if p.c.cls == Cls.Namespace { return 0; }
+        if own && p == o && (p.c.flags & OF.HostProps) != 0 && (k == null || k.kind != Ck.Sym) {
+            let f = vm.classes[p.c.cls].set;
+            if f != null { let r = f(vm, p, k, i, v); if r != 0 { return r; } }
+        }
+        let r = own_look(vm, p, k, i, &old, &attr);
+        if r < 0 { return -1; }
+        if r == 2 { if is_obj(recv) && as_obj(recv) == p { return ta_set(vm, p, k == null ? i : 0xFFFFFFFF, v) ? 1 : -1; } return 1; }
+        if r == 1 {
+            if (attr & Pa.Accessor) != 0 {
+                let s = (old.ptr as *Accessor).set;
+                if s == null { return 0; }
+                var x: [1]Val; x[0] = v;
+                return is_exc(call(vm, js_obj(s), recv, x)) ? -1 : 1;
+            }
+            if (attr & Pa.Write) == 0 { return 0; }
+            if own && p == o {
+                if k == null { if o.c.cls == Cls.TypedArray { return ta_set(vm, o, i, v) ? 1 : -1; } let e = elem_find(o, i, &attr); if e == null { return 0; } *e = v; return 1; }          // null: only a host hook knows it
+                if k == k_length && o.c.cls == Cls.Array { return array_set_length(vm, o, v); }
+                let j = own_find(o, k);
+                if j >= 0 { o.slots[j] = v; return 1; }
+            }
+            break;
+        }
+        p = p.shape.proto; vm.fuel--;
+        if p == null { break; }
+    }
+    if !is_obj(recv) { return 0; }
+    let t = as_obj(recv);
+    if !own || (t.c.flags & OF.HostProps) != 0 && own_look(vm, t, k, i, &old, &attr) == 1 {
+        var d: PropDesc;
+        let r = get_own(vm, t, k, i, &d);
+        if r < 0 { return -1; }
+        if r == 1 {
+            if (d.attr & (Pa.Accessor | Pa.Write)) != Pa.Write { return 0; }
+            d.value = v; d.has = Pd.Value;
+            return define_own(vm, t, k, i, &d, false);
+        }
+        if t.c.cls == Cls.Proxy || k == null && t.c.cls == Cls.TypedArray { d.value = v; d.attr = Pa.All; d.has = Pd.Value | Pd.Write | Pd.Enum | Pd.Config; return define_own(vm, t, k, i, &d, false); }
+    }
+    if (t.c.flags & OF.NoExtend) != 0 { return 0; }
+    if k != null { own_add(t, k, v, Pa.All); return 1; }
+    if t.c.cls == Cls.Array && i >= t.len && (t.aux & 1) != 0 { return 0; }
+    elem_put(t, i, v, Pa.All);
+    return 1;
+}
+fn _refused(vm: *Vm, o: Val, k: PKey, i: u32) -> bool {              // why did an assignment fail?
+    var sb: StrBuf;
+    var v: Val; var attr = 0;
+    var p = proto_for(vm, o);
+    if p.c.cls == Cls.Proxy { sb.add("'set' on proxy: trap returned falsish for property '"); key_text(k, i, &sb); sb.add("'"); _throw_buf(vm, vm.type_error, &sb); return false; }
+    if is_str(o) && (k == k_length || k == null && i < as_str(o).len as u32) { p = null; sb.add("Cannot assign to read only property '"); key_text(k, i, &sb); sb.add("' of "); _kind_of(vm, o, &sb); _throw_buf(vm, vm.type_error, &sb); return false; }
+    while p != null && p.c.cls != Cls.Proxy && own_look(vm, p, k, i, &v, &attr) != 1 { p = p.shape.proto; }
+    if p != null && (attr & Pa.Accessor) != 0 { sb.add("Cannot set property "); key_text(k, i, &sb); sb.add(" of "); describe_obj(vm, o, &sb); sb.add(" which has only a getter"); }
+    else if p != null && ((attr & Pa.Write) == 0 || p.c.cls == Cls.Namespace) { sb.add("Cannot assign to read only property '"); key_text(k, i, &sb); sb.add("' of "); if is_obj(o) { sb.add("object '"); describe_obj(vm, o, &sb); sb.add("'"); } else { _kind_of(vm, o, &sb); } }
+    else if !is_obj(o) { sb.add("Cannot create property '"); key_text(k, i, &sb); sb.add("' on "); _kind_of(vm, o, &sb); }
+    else { sb.add("Cannot add property "); key_text(k, i, &sb); sb.add(", object is not extensible"); }
+    _throw_buf(vm, vm.type_error, &sb);
+    return false;
+}
+fn _kind_of(vm: *Vm, v: Val, sb: *StrBuf) { sb.add(type_of(v)); sb.add(" '"); if v.len == Vt.Sym { key_text(v.ptr, 0, sb); } else { let s = to_str(vm, v); if s != null { str_out(s, sb); } } sb.add("'"); }
+
+// ---- existence and deletion --------------------------------------------------------------------------------
+fn has(vm: *Vm, o: *Obj, k: PKey) -> i32 { return has_key(vm, o, k, 0); }             // 1, 0, -1 exception
+fn has_idx(vm: *Vm, o: *Obj, i: u32) -> i32 { return has_key(vm, o, null, i); }
+fn has_key(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 {
+    var p = o;
+    var v: Val; var attr = 0;
+    loop {
+        if p.c.cls == Cls.Proxy { return proxy_has(vm, p, k, i); }
+        if p.c.cls == Cls.Namespace && (k == null || k.kind != Ck.Sym) { return ns_cell(p, k, i) != null ? 1 : 0; }
+        let r = own_look(vm, p, k, i, &v, &attr);
+        if r != 0 { return r == 2 ? 0 : r; }
+        p = p.shape.proto; vm.fuel--;
+        if p == null { return 0; }
+    }
+}
+fn del(vm: *Vm, o: *Obj, k: PKey) -> i32 { return del_key(vm, o, k, 0); }             // 0: refused
+fn del_idx(vm: *Vm, o: *Obj, i: u32) -> i32 { return del_key(vm, o, null, i); }
+fn del_key(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 {
+    if o.c.cls == Cls.Proxy { return proxy_delete(vm, o, k, i); }
+    if o.c.cls == Cls.Namespace && (k == null || k.kind != Ck.Sym) { return ns_cell(o, k, i) != null ? 0 : 1; }
+    if (o.c.flags & OF.HostProps) != 0 && (k == null || k.kind != Ck.Sym) { let f = vm.classes[o.c.cls].del; if f != null { let r = f(vm, o, k, i); if r != 0 { return r; } } }
+    var v: Val; var attr = 0;
+    let r = own_look(vm, o, k, i, &v, &attr);
+    if r != 1 { return r == 2 ? 1 : 1 + r * 2; }                     // absent: fine
+    if (attr & Pa.Config) == 0 || k == null && o.c.cls == Cls.TypedArray { return 0; }
+    if k == null { elem_delete(o, i); return 1; }
+    let j = own_find(o, k);
+    if j >= 0 { own_delete(o, j); }
+    return 1;
+}
+fn create_prop(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> bool {                   // CreateDataPropertyOrThrow
+    if (o.c.flags & (OF.NoExtend | OF.HostProps)) == 0 && o.c.cls != Cls.Proxy && o.c.cls != Cls.TypedArray {
+        if k == null { if (o.c.flags & (OF.Sparse | OF.Frozen)) == 0 && !(o.c.cls == Cls.Array && ((o.aux & 1) != 0)) && o.c.cls != Cls.String { elem_put(o, i, v, Pa.All); return true; } }
+        else if own_find(o, k) < 0 && k != k_length { own_add(o, k, v, Pa.All); return true; }
+    }
+    var d: PropDesc;
+    d.value = v; d.attr = Pa.All; d.has = Pd.Value | Pd.Write | Pd.Enum | Pd.Config;
+    return define_own(vm, o, k, i, &d, true) > 0;
+}
+
+// ---- calls ------------------------------------------------------------------------------------------------
+fn callable(v: Val) -> bool { return is_obj(v) && (as_obj(v).c.flags & OF.Callable) != 0; }
+fn constructor(v: Val) -> bool { return is_obj(v) && (as_obj(v).c.flags & OF.Ctor) != 0; }
+fn call1(vm: *Vm, f: Val, this: Val, a: Val) -> Val { var x: [1]Val; x[0] = a; return call(vm, f, this, x); }
+fn invoke(vm: *Vm, o: Val, name: PKey, args: []Val) -> Val {
+    let f = get(vm, o, name);
+    if is_exc(f) { return f; }
+    if !callable(f) { var sb: StrBuf; describe_val(vm, o, &sb); sb.add("."); key_text(name, 0, &sb); sb.add(" is not a function"); return _throw_buf(vm, vm.type_error, &sb); }
+    return call(vm, f, o, args);
+}
+// For native constructors: the prototype for a new object, from vm.new_target.prototype or else the default. null = exception
+fn proxy_revoked(o: *Obj) -> bool { var t = o; while t != null && t.c.cls == Cls.Proxy { t = proxy_target(t); } return t == null; }
+fn proto_from_ctor(vm: *Vm, dflt: *Obj) -> *Obj {
+    if !is_obj(vm.new_target) { return dflt; }
+    let p = get(vm, vm.new_target, k_prototype);
+    if is_exc(p) { return null; }
+    let t = as_obj(vm.new_target);
+    if !is_obj(p) && proxy_revoked(t) { throw_type(vm, "Cannot perform 'get' on a proxy that has been revoked"); return null; }
+    return is_obj(p) ? as_obj(p) : dflt;
+}
+fn species(vm: *Vm, o: *Obj, dflt: Val) -> Val {                                      // SpeciesConstructor; Exc
+    let c = get(vm, js_obj(o), k_constructor);
+    if is_exc(c) { return c; }
+    if is_undef(c) { return dflt; }
+    if !is_obj(c) { return throw_type(vm, "The .constructor property is not an object"); }
+    let s = get(vm, c, sym_species as PKey);
+    if is_exc(s) { return s; }
+    if is_nullish(s) { return dflt; }
+    if !constructor(s) { return throw_type(vm, "object.constructor[Symbol.species] is not a constructor"); }
+    return s;
+}
+
+// ---- errors ------------------------------------------------------------------------------------------------
+fn throw_val(vm: *Vm, v: Val) -> Val { vm.exc = v; return exc(); }
+fn throw_error(vm: *Vm, proto: *Obj, msg: str) -> Val {
+    let m = str_utf8(msg);
+    let e = error_new(vm, proto, m);
+    stack_capture(vm, e);
+    vm.exc = js_obj(e);
+    return exc();
+}
+fn _throw_buf(vm: *Vm, proto: *Obj, sb: *StrBuf) -> Val { let r = throw_error(vm, proto, sb.str()); sb.free(); return r; }
+fn throw_named(vm: *Vm, proto: *Obj, a: str, name: *Str, b: str) -> Val { var sb: StrBuf; sb.add(a); str_out(name, &sb); sb.add(b); return _throw_buf(vm, proto, &sb); }
+fn throw_type(vm: *Vm, msg: str) -> Val { return throw_error(vm, vm.type_error, msg); }
+fn throw_range(vm: *Vm, msg: str) -> Val { return throw_error(vm, vm.range_error, msg); }
+fn throw_syntax(vm: *Vm, msg: str) -> Val { return throw_error(vm, vm.syntax_error, msg); }
+fn throw_ref(vm: *Vm, msg: str) -> Val { return throw_error(vm, vm.reference_error, msg); }
+fn throw_nullish(vm: *Vm, o: Val, what: str, key: Val) -> Val {      // Cannot read properties of undefined (reading 'x')
+    var sb: StrBuf;
+    sb.add("Cannot "); sb.add(what); sb.add(" properties of "); sb.add(o.len == Vt.Null ? "null" : "undefined");
+    if key.len != Vt.Obj { sb.add(what == "set" ? " (setting '" : " (reading '"); if key.len == Vt.Sym { key_text(key.ptr, 0, &sb); } else { let s = to_str(vm, key); if s != null { str_out(s, &sb); } } sb.add("')"); }
+    return _throw_buf(vm, vm.type_error, &sb);
+}
+fn describe_obj(vm: *Vm, v: Val, sb: *StrBuf) {
+    if is_obj(v) && as_obj(v).c.cls == Cls.Namespace { sb.add("[object Module]"); return; }                      // #<Point>, [object Array]
+    if !is_obj(v) { describe_val(vm, v, sb); return; }
+    if as_obj(v).c.cls == Cls.Array { sb.add("[object Array]"); return; }
+    sb.add("#<"); class_name(vm, as_obj(v), sb); sb.add(">");
+}
+fn class_name(vm: *Vm, o: *Obj, sb: *StrBuf) {   // name of the constructor, without running any code
+    var p = o;
+    while p != null && p.c.cls != Cls.Proxy {
+        let j = own_find(p, k_constructor);
+        if j >= 0 && is_obj(p.slots[j]) {
+            let c = as_obj(p.slots[j]);
+            let n = own_find(c, k_name);
+            if n >= 0 && is_str(c.slots[n]) && as_str(c.slots[n]).len > 0 { str_out(as_str(c.slots[n]), sb); return; }
+        }
+        p = p.shape.proto;
+    }
+    sb.add("Object");
+}
+fn describe_val(vm: *Vm, v: Val, sb: *StrBuf) {                      // a value as error messages show it
+    if is_obj(v) { let o = as_obj(v); if callable(v) && o.c.cls == Cls.Function { let s = func_source(vm, o); if s != null { str_out(s, sb); return; } } describe_obj(vm, v, sb); }
+    else if is_str(v) { sb.add("\""); str_out(as_str(v), sb); sb.add("\""); }
+    else if v.len == Vt.Sym { key_text(v.ptr, 0, sb); }
+    else { let s = to_str(vm, v); if s != null { str_out(s, sb); } }
+}
+
+// ---- operators ----------------------------------------------------------------------------------------------
+fn strict_eq(a: Val, b: Val) -> bool {
+    if a.len == b.len && a.ptr == b.ptr { return !(a.len == 0x7FF80000 && a.ptr == null); }
+    if a.len == Vt.Str { return b.len == Vt.Str && str_same(as_str(a), as_str(b)); }
+    if is_num(a) { return is_num(b) && as_num(a) == as_num(b); }
+    if a.len == Vt.Big { return b.len == Vt.Big && big_cmp(a, b) == 0; }
+    return false;
+}
+fn same_value(a: Val, b: Val) -> bool {
+    if a.len == b.len && a.ptr == b.ptr { return true; }
+    if is_num(a) { return false; }                // numbers have one representation each
+    return strict_eq(a, b);
+}
+fn same_value_zero(a: Val, b: Val) -> bool { return same_value(a, b) || is_num(a) && is_num(b) && as_num(a) == as_num(b); }
+fn loose_eq(vm: *Vm, a0: Val, b0: Val) -> i32 {                      // 1, 0, -1 exception
+    var a = a0; var b = b0;
+    loop {
+        if is_num(a) && is_num(b) || a.len == b.len { return strict_eq(a, b) ? 1 : 0; }
+        if is_nullish(a) || is_nullish(b) { return is_nullish(a) && is_nullish(b) ? 1 : 0; }
+        if is_obj(a) { let p = to_prim(vm, a, 0); if is_exc(p) { return -1; } a = p; continue; }
+        if is_obj(b) { let p = to_prim(vm, b, 0); if is_exc(p) { return -1; } b = p; continue; }
+        if a.len == Vt.Sym || b.len == Vt.Sym { return 0; }
+        if a.len == Vt.Bool { a = js_int(as_int(a)); continue; }
+        if b.len == Vt.Bool { b = js_int(as_int(b)); continue; }
+        if a.len == Vt.Big || b.len == Vt.Big {
+            let g = a.len == Vt.Big ? a : b; let x = a.len == Vt.Big ? b : a;
+            if is_str(x) { let y = big_text_val(as_str(x)); return !is_undef(y) && big_cmp(g, y) == 0 ? 1 : 0; }
+            return big_cmp_num(g, as_num(x)) == 0 ? 1 : 0;
+        }
+        // a number and a string
+        let x = is_str(a) ? str_to_num(as_str(a)) : as_num(a); let y = is_str(b) ? str_to_num(as_str(b)) : as_num(b);
+        return x == y ? 1 : 0;
+    }
+}
+fn big_text_val(s: *Str) -> Val { var sb: StrBuf; str_out(s, &sb); let v = big_text(sb.str()); sb.free(); return v; }
+fn less(vm: *Vm, a0: Val, b0: Val, left_first: bool) -> i32 {        // 1, 0, 2 undefined (NaN), -1 exception
+    var a = a0; var b = b0;
+    if left_first { a = to_prim(vm, a, 1); if is_exc(a) { return -1; } b = to_prim(vm, b, 1); if is_exc(b) { return -1; } }
+    else { b = to_prim(vm, b, 1); if is_exc(b) { return -1; } a = to_prim(vm, a, 1); if is_exc(a) { return -1; } }
+    if is_str(a) && is_str(b) { return str_order(as_str(a), as_str(b)) < 0 ? 1 : 0; }
+    if a.len == Vt.Big || b.len == Vt.Big {
+        if a.len == Vt.Big && b.len == Vt.Big { return big_cmp(a, b) < 0 ? 1 : 0; }
+        let left = a.len == Vt.Big;
+        var x = left ? b : a;
+        if is_str(x) { x = big_text_val(as_str(x)); if is_undef(x) { return 2; } return (left ? big_cmp(a, x) : big_cmp(x, b)) < 0 ? 1 : 0; }
+        var d: f64;
+        if !to_num(vm, x, &d) { return -1; }
+        let c = big_cmp_num(left ? a : b, d);
+        return c == 2 ? 2 : (left ? c < 0 : c > 0) ? 1 : 0;
+    }
+    var x: f64; var y: f64;
+    if left_first { if !to_num(vm, a, &x) || !to_num(vm, b, &y) { return -1; } } else { if !to_num(vm, b, &y) || !to_num(vm, a, &x) { return -1; } }
+    return x < y ? 1 : x != x || y != y ? 2 : 0;
+}
+fn js_add(vm: *Vm, a0: Val, b0: Val) -> Val {
+    if is_num(a0) && is_num(b0) { return js_num(as_num(a0) + as_num(b0)); }
+    let a = to_prim(vm, a0, 0);
+    if is_exc(a) { return a; }
+    let b = to_prim(vm, b0, 0);
+    if is_exc(b) { return b; }
+    if is_str(a) || is_str(b) {
+        let x = to_str(vm, a); if x == null { return exc(); }
+        let y = to_str(vm, b); if y == null { return exc(); }
+        let s = str_concat(x, y);
+        if s == null { return throw_range(vm, "Invalid string length"); }
+        return js_str(s);
+    }
+    return arith(vm, '+', a, b);
+}
+// Any operator but + on strings: '+' '-' '*' '/' '%' 'p' '&' '|' '^' '<' '>' and 'u' for >>>
+fn arith(vm: *Vm, op: i32, a0: Val, b0: Val) -> Val {
+    let a = to_numeric(vm, a0);
+    if is_exc(a) { return a; }
+    let b = to_numeric(vm, b0);
+    if is_exc(b) { return b; }
+    if a.len == Vt.Big || b.len == Vt.Big {
+        if a.len != b.len { return throw_type(vm, "Cannot mix BigInt and other types, use explicit conversions"); }
+        if op == 'u' { return throw_type(vm, "BigInts have no unsigned right shift, use >> instead"); }
+        return big_op(vm, op, a, b);
+    }
+    let x = as_num(a); let y = as_num(b);
+    match op {
+        '+' => return js_num(x + y), '-' => return js_num(x - y), '*' => return js_num(x * y), '/' => return js_num(x / y),
+        '%' => return js_num(num_rem(x, y)),
+        'p' => return js_num(num_pow(x, y)),
+        '&' => return js_int(to_int32(x) & to_int32(y)), '|' => return js_int(to_int32(x) | to_int32(y)), '^' => return js_int(to_int32(x) ^ to_int32(y)),
+        '<' => return js_int(to_int32(x) << (to_int32(y) & 31)), '>' => return js_int(to_int32(x) >> (to_int32(y) & 31)),
+        else => return js_num((to_int32(x) as u32 >> (to_int32(y) & 31)) as f64),
+    }
+}
+fn type_of(v: Val) -> str {
+    match v.len {
+        Vt.Obj => return (as_obj(v).c.flags & OF.Callable) != 0 ? "function" : "object",
+        Vt.Str => return "string", Vt.Bool => return "boolean", Vt.Null => return "object", Vt.Undef, Vt.Hole, Vt.Exc => return "undefined", Vt.Sym => return "symbol", Vt.Big => return "bigint",
+        else => return "number",
+    }
+}
+fn instance_of(vm: *Vm, v: Val, f: Val) -> i32 {
+    if !is_obj(f) { throw_type(vm, "Right-hand side of 'instanceof' is not an object"); return -1; }
+    let h = get_method(vm, f, sym_has_instance as PKey);
+    if is_exc(h) { return -1; }
+    if !is_undef(h) && !(is_obj(h) && as_obj(h) == vm.has_instance) { let r = call1(vm, h, f, v); return is_exc(r) ? -1 : to_bool(r) ? 1 : 0; }
+    if !callable(f) { throw_type(vm, "Right-hand side of 'instanceof' is not callable"); return -1; }
+    return ordinary_instance(vm, v, f);
+}
+var bound_find: fn(*Obj) -> Val;                 // set by builtins: the target of a bound function, else undefined
+fn ordinary_instance(vm: *Vm, v: Val, f0: Val) -> i32 {              // what Function.prototype[Symbol.hasInstance] does
+    if !callable(f0) { return 0; }
+    let t = bound_find == null ? undef() : bound_find(as_obj(f0));
+    if is_obj(t) { if native_full(vm) { throw_deep(vm); return -1; } return instance_of(vm, v, t); }
+    if !is_obj(v) { return 0; }
+    let p = get(vm, f0, k_prototype);
+    if is_exc(p) { return -1; }
+    if !is_obj(p) { var sb: StrBuf; sb.add("Function has non-object prototype '"); if is_str(p) { str_out(as_str(p), &sb); } else { describe_val(vm, p, &sb); } sb.add("' in instanceof check"); throw_type(vm, sb.str()); sb.free(); return -1; }
+    var o = as_obj(v);
+    loop {
+        if o.c.cls == Cls.Proxy { let q = proto_of(vm, o); if is_exc(q) { return -1; } if !is_obj(q) { return 0; } o = as_obj(q); }
+        else { o = o.shape.proto; vm.fuel--; if o == null { return 0; } }
+        if o == as_obj(p) { return 1; }
+    }
+}
+
+// ---- iteration ----------------------------------------------------------------------------------------------
+var _arr_iter: *Obj; var _arr_next: *Obj;        // the original Array.prototype[Symbol.iterator] and its iterators' next
+var _it_epoch: i32; var _it_a: *Val; var _it_b: *Val;     // where they are found, valid for one epoch
+fn iter_setup(vm: *Vm) {                         // once the built-ins exist
+    vm.array_proto.c.flags |= OF.Proto; vm.array_iterator_proto.c.flags |= OF.Proto;
+    _arr_iter = null; _arr_next = null; _it_epoch = 0;
+    let i = own_find(vm.array_proto, sym_iterator as PKey); let j = own_find(vm.array_iterator_proto, k_next);
+    if i >= 0 && j >= 0 { _arr_iter = as_obj(vm.array_proto.slots[i]); _arr_next = as_obj(vm.array_iterator_proto.slots[j]); }
+}
+fn plain_iteration(vm: *Vm) -> bool {            // do arrays still iterate the way they were born to?
+    if _it_epoch != vm.epoch {
+        if _arr_iter == null { return false; }
+        let i = own_find(vm.array_proto, sym_iterator as PKey); let j = own_find(vm.array_iterator_proto, k_next);
+        if i < 0 || j < 0 { return false; }
+        _it_a = vm.array_proto.slots + i; _it_b = vm.array_iterator_proto.slots + j; _it_epoch = vm.epoch;
+    }
+    return (*_it_a).ptr as *Obj == _arr_iter && (*_it_b).ptr as *Obj == _arr_next;
+}
+fn iter_plain(vm: *Vm, a: *Obj) -> bool { return a.c.cls == Cls.Array && a.shape.proto == vm.array_proto && a.shape.n == 0 && plain_iteration(vm); }
+fn iter_open(vm: *Vm, v: Val, it: *Iter) -> bool {
+    it.i = 0; it.done = false;
+    if is_obj(v) && iter_plain(vm, as_obj(v)) { it.obj = v; it.next = hole(); return true; }
+    return iter_open_slow(vm, v, it);
+}
+fn iter_open_slow(vm: *Vm, v: Val, it: *Iter) -> bool {
+    it.i = 0; it.done = false; it.obj = undef(); it.next = undef();
+    if is_nullish(v) { throw_not_iterable(vm, v); return false; }
+    let f = get(vm, v, sym_iterator as PKey);
+    if is_exc(f) { return false; }
+    if !callable(f) { throw_not_iterable(vm, v); return false; }
+    let o = call(vm, f, v, null);
+    if is_exc(o) { return false; }
+    if !is_obj(o) { throw_type(vm, "Result of the Symbol.iterator method is not an object"); return false; }
+    it.obj = o;
+    let n = get(vm, o, k_next);
+    if is_exc(n) { return false; }
+    it.next = n;
+    return true;
+}
+fn throw_not_iterable(vm: *Vm, v: Val) -> Val {
+    var sb: StrBuf;
+    let known = code_text(vm, &sb);
+    if !known || str_eq(sb.str(), "undefined") || str_eq(sb.str(), "null") { sb.clear(); if is_undef(v) || v.len == Vt.Null { sb.add(is_undef(v) ? "undefined" : known ? "null" : "object null"); } else { if !is_obj(v) { sb.add(type_of(v)); sb.add(" "); } describe_val(vm, v, &sb); } }
+    sb.add(" is not iterable");
+    if !known { sb.add(" (cannot read property Symbol(Symbol.iterator))"); }
+    return _throw_buf(vm, vm.type_error, &sb);
+}
+fn iter_next(vm: *Vm, it: *Iter, out: *Val) -> i32 {                                  // 1 value, 0 done, -1 exception
+    if it.done { return 0; }
+    if it.next.len == Vt.Hole {
+        let a = as_obj(it.obj);
+        if it.i as u32 >= a.len { it.done = true; return 0; }
+        let v = get_idx(vm, it.obj, it.i as u32);
+        if is_exc(v) { it.done = true; return -1; }
+        it.i++;
+        *out = v;
+        return 1;
+    }
+    it.done = true;                              // stays so if any of this throws
+    let quick = is_obj(it.next) && (as_obj(it.next).c.flags & OF.Quick) != 0;
+    if quick { vm.direct = 1; }
+    let r = call(vm, it.next, it.obj, null);
+    let plain = vm.direct == 2;
+    if quick { vm.direct = 0; }
+    if is_exc(r) { return -1; }
+    if plain && quick { if vm.direct_done { return 0; } it.done = false; *out = r; return 1; }
+    if !is_obj(r) { var sb: StrBuf; sb.add("Iterator result "); describe_val(vm, r, &sb); sb.add(" is not an object"); _throw_buf(vm, vm.type_error, &sb); return -1; }
+    let d = get(vm, r, k_done);
+    if is_exc(d) { return -1; }
+    if to_bool(d) { return 0; }
+    let v = get(vm, r, k_value);
+    if is_exc(v) { return -1; }
+    it.done = false;
+    *out = v;
+    return 1;
+}
+fn not_result(vm: *Vm, r: Val) -> Val { var sb: StrBuf; sb.add("Iterator result "); describe_val(vm, r, &sb); sb.add(" is not an object"); return _throw_buf(vm, vm.type_error, &sb); }
+// Leaving early. Keeps a pending exception; without one, returns false if closing itself throws
+fn iter_return(vm: *Vm, it: *Iter, quiet: bool) -> bool {
+    if it.done || it.next.len == Vt.Hole { it.done = true; return true; }
+    it.done = true;
+    let keep = vm.exc;
+    let f = get_method(vm, it.obj, k_return);
+    var r = f;
+    if !is_exc(f) && !is_undef(f) { r = call(vm, f, it.obj, null); if !is_exc(r) && !is_obj(r) && !quiet { r = not_result(vm, r); } }
+    if quiet { vm.exc = keep; return true; }
+    return !is_exc(r);
+}
+fn iter_close(vm: *Vm, it: *Iter) { iter_return(vm, it, true); }                      // call after leaving early; keeps a pending exception
+// { value: v, done }. For iter_next, which asks with vm.direct = 1, there is no need for an object: direct = 2, and v itself is the result.
+// A `next` marked OF.Quick must be done with everything else before it calls this, or keep vm.direct at 0 meanwhile
+fn iter_result(vm: *Vm, v: Val, done: bool) -> Val {
+    if vm.direct == 1 { vm.direct = 2; vm.direct_done = done; return v; }
+    let o = obj_new(vm);
+    if vm.result_shape == null { vm.result_shape = shape_add(shape_add(vm.shape0, k_value, Pa.All), k_done, Pa.All); }
+    o.shape = vm.result_shape;
+    o.own[0] = v; o.own[1] = js_bool(done);
+    return js_obj(o);
+}
+
+// ---- microtasks -----------------------------------------------------------------------------------------------
+fn enqueue(vm: *Vm, f: fn(*Vm, *Val), a: Val, b: Val, c: Val, d: Val) { vm.jobs.push(JsJob { f: f, a: [a, b, c, d] }); }
+fn _run_job(vm: *Vm, j: *void) -> Val { var a = (j as *JsJob).a; (j as *JsJob).f(vm, &a[0]); return undef(); }
+fn run_jobs(vm: *Vm) {                                                                // microtasks until none are left
+    if vm.in_jobs { return; }
+    vm.in_jobs = true;
+    while vm.job_at < vm.jobs.len {
+        let j = vm.jobs.data[vm.job_at];
+        vm.job_at++;
+        if vm.job_at > 1024 && vm.job_at * 2 > vm.jobs.len { let n = vm.jobs.len - vm.job_at; memcopy(vm.jobs.data, vm.jobs.data + vm.job_at, n * sizeof(JsJob)); vm.jobs.len = n; vm.job_at = 0; }
+        guard(vm, &j, _run_job, guard_exc);
+        if vm.aborted { break; }
+    }
+    vm.in_jobs = false;
+    if vm.job_at >= vm.jobs.len || vm.aborted { vm.jobs.len = 0; vm.job_at = 0; }
+}

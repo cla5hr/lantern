@@ -1,0 +1,570 @@
+// Big integers. A BigInt value has tag Vt.Big and points at a Ck.Bytes cell: the magnitude as
+// little-endian u32 words without leading zeros; flag bit 0 = negative; zero has no words.
+import "flit/ops.tlw";
+import "flit/conv.tlw";
+import "flit/b_help.tlw";
+
+const BIG_MAX = 1 << 16;                         // words (two million bits); more is a RangeError, so that nothing takes minutes
+fn is_big(v: Val) -> bool { return v.len == Vt.Big; }
+fn big_words(v: Val) -> i32 { return (v.ptr as *Bytes).n >> 2; }
+fn big_ptr(v: Val) -> *u32 { return raw(v.ptr as *Bytes) as *u32; }
+fn big_neg_p(v: Val) -> bool { return (v.ptr.flags & 1) != 0; }
+fn _big_new(words: i32) -> Val { return slice_of(gc_bytes(words * 4) as *Cell, Vt.Big); }
+fn _big_done(v: Val, neg: bool) -> Val {         // drops leading zeros, sets the sign
+    let p = big_ptr(v);
+    var n = big_words(v);
+    while n > 0 && p[n - 1] == 0 { n--; }
+    (v.ptr as *Bytes).n = n * 4;
+    v.ptr.flags = neg && n > 0 ? 1 : 0;
+    return v;
+}
+fn big_from_u32(x: u32, neg: bool) -> Val { let v = _big_new(1); big_ptr(v)[0] = x; return _big_done(v, neg); }
+fn big_from_i32(x: i32) -> Val { return x < 0 ? big_from_u32((0 - x) as u32, true) : big_from_u32(x as u32, false); }
+fn big_from_64(lo: u32, hi: u32, signed: bool) -> Val {
+    let neg = signed && (hi >> 31) != 0;
+    let v = _big_new(2);
+    let l = neg ? (0 - lo as i32) as u32 : lo;
+    big_ptr(v)[0] = l;
+    big_ptr(v)[1] = neg ? ~hi + (l == 0 ? 1 : 0) : hi;
+    return _big_done(v, neg);
+}
+fn big_to_64(v: Val, lo: *u32, hi: *u32) {       // modulo 2^64
+    let n = big_words(v); let p = big_ptr(v);
+    var l: u32 = n > 0 ? p[0] : 0;
+    var h: u32 = n > 1 ? p[1] : 0;
+    if big_neg_p(v) { l = ~l + 1; h = ~h + (l == 0 ? 1 : 0); }
+    *lo = l; *hi = h;
+}
+fn big_from_num(d: f64) -> Val {                 // d must be a whole number
+    let hi = f64_hi(d);
+    let e = (hi >> 20 & 0x7FF) as i32 - 1075;
+    if d == 0.0 { return _big_new(0); }
+    let m = _big_new(2);
+    big_ptr(m)[0] = f64_lo(d); big_ptr(m)[1] = (hi & 0xFFFFF) | 0x100000;
+    return _shift(_big_done(m, d < 0.0), e);
+}
+fn big_to_num(v: Val) -> f64 {                   // rounds to even
+    let n = big_words(v); let p = big_ptr(v);
+    if n == 0 { return 0.0; }
+    var d = 0.0;
+    if n <= 1 { d = p[0]; }
+    else {
+        let z = clz(p[n - 1]);                   // top 64 bits, then one rounding by the addition below
+        let a = p[n - 1]; let b = p[n - 2]; let c: u32 = n > 2 ? p[n - 3] : 0;
+        var hi = z == 0 ? a : (a << z) | (b >> (32 - z));
+        var lo = z == 0 ? b : (b << z) | (c >> (32 - z));
+        var rest = z == 0 ? c != 0 : (c << z) != 0;
+        for var i = n - 4; i >= 0 && !rest; i-- { rest = p[i] != 0; }
+        let half = (lo & 0x400) != 0;
+        let up = half && (rest || (lo & 0x3FF) != 0 || (lo & 0x800) != 0);
+        d = hi as f64 * 4294967296.0 + (lo & 0xFFFFF800) as f64 + (up ? 2048.0 : 0.0);
+        var e = (n - 2) * 32 - z;
+        if e > 1023 { return big_neg_p(v) ? -infinity() : infinity(); }
+        while e > 0 { let k = min(e, 30); d *= (1 << k); e -= k; }
+        while e < 0 { let k = min(-e, 30); d /= (1 << k); e += k; }
+    }
+    return big_neg_p(v) ? -d : d;
+}
+// ---- magnitudes ----
+fn _mcmp(a: *u32, n: i32, b: *u32, m: i32) -> i32 {
+    if n != m { return n < m ? -1 : 1; }
+    for var i = n - 1; i >= 0; i-- { if a[i] != b[i] { return a[i] < b[i] ? -1 : 1; } }
+    return 0;
+}
+fn _madd(a: Val, b: Val, neg: bool) -> Val {
+    let n = big_words(a); let m = big_words(b);
+    if n < m { return _madd(b, a, neg); }
+    let r = _big_new(n + 1);
+    let p = big_ptr(r); let x = big_ptr(a); let y = big_ptr(b);
+    var c: u32 = 0;
+    for i in 0..n {
+        let s = x[i] + c;
+        c = s < c ? 1 : 0;
+        if i < m { let t = s + y[i]; if t < s { c = 1; } p[i] = t; } else { p[i] = s; }
+    }
+    p[n] = c;
+    return _big_done(r, neg);
+}
+fn _msub(a: Val, b: Val, neg: bool) -> Val {     // |a| - |b|; the sign is flipped if |a| < |b|
+    let n = big_words(a); let m = big_words(b);
+    if _mcmp(big_ptr(a), n, big_ptr(b), m) < 0 { return _msub(b, a, !neg); }
+    let r = _big_new(n);
+    let p = big_ptr(r); let x = big_ptr(a); let y = big_ptr(b);
+    var c: u32 = 0;
+    for i in 0..n {
+        let u: u32 = i < m ? y[i] : 0;
+        let d = x[i] - u;
+        p[i] = d - c;
+        c = (x[i] < u ? 1 : 0) + (d < c ? 1 : 0);
+    }
+    return _big_done(r, neg);
+}
+fn _mmul(r: *u32, a: *u32, n: i32, b: *u32, m: i32) {     // r: n + m words, zeroed
+    for i in 0..n {
+        let x = a[i];
+        if x == 0 { continue; }
+        ticks(m >> 3);
+        var c: u32 = 0;
+        let q = r + i;
+        for j in 0..m {
+            var lo = x * b[j];
+            var hi = mulhu(x, b[j]);
+            lo += c; if lo < c { hi++; }
+            let t = q[j] + lo; if t < lo { hi++; }
+            q[j] = t; c = hi;
+        }
+        q[m] = c;
+    }
+}
+// Karatsuba: three products of half the size instead of four. r: 2n words, any contents; t: room for 6n + 200 words.
+fn _kmul(r: *u32, a: *u32, b: *u32, n: i32, t: *u32) {
+    if n < 48 { for i in 0..n * 2 { r[i] = 0; } _mmul(r, a, n, b, n); return; }
+    let h = n / 2; let k = n - h;                // the low halves have h words, the high ones k >= h
+    _kmul(r, a, b, h, t);
+    _kmul(r + h * 2, a + h, b + h, k, t);
+    let x = t; let y = t + (k + 1); let z = y + (k + 1);
+    _sum(x, a + h, k, a, h); _sum(y, b + h, k, b, h);
+    _kmul(z, x, y, k + 1, z + (k + 1) * 2);
+    _take(z, (k + 1) * 2, r, h * 2); _take(z, (k + 1) * 2, r + h * 2, k * 2);
+    var c: u32 = 0;                              // r += z << 32h
+    for i in 0..n * 2 - h {
+        let s = r[h + i] + c;
+        c = s < c ? 1 : 0;
+        if i < (k + 1) * 2 { let u = s + z[i]; if u < s { c = 1; } r[h + i] = u; } else { r[h + i] = s; if c == 0 { break; } }
+    }
+}
+fn _sum(r: *u32, a: *u32, n: i32, b: *u32, m: i32) {             // n >= m; r gets n + 1 words
+    var c: u32 = 0;
+    for i in 0..n { let s = a[i] + c; c = s < c ? 1 : 0; let u = s + (i < m ? b[i] : 0); if u < s { c = 1; } r[i] = u; }
+    r[n] = c;
+}
+fn _take(a: *u32, n: i32, b: *u32, m: i32) {                     // a -= b
+    var c: u32 = 0;
+    for i in 0..n {
+        let u: u32 = i < m ? b[i] : 0;
+        if i >= m && c == 0 { break; }
+        let d = a[i] - u; let e = d - c;
+        c = (a[i] < u ? 1 : 0) + (d < c ? 1 : 0);
+        a[i] = e;
+    }
+}
+fn _mul(a0: Val, b0: Val) -> Val {
+    var a = a0; var b = b0;
+    if big_words(a) < big_words(b) { a = b0; b = a0; }
+    let n = big_words(a); let m = big_words(b);
+    let r = _big_new(n + m);
+    let p = big_ptr(r); let x = big_ptr(a); let y = big_ptr(b);
+    if m < 48 { _mmul(p, x, n, y, m); }
+    else {                                       // the longer one in pieces as long as the shorter one
+        let t = new [m * 8 + 200]u32;
+        let part = t.ptr + (m * 6 + 200);
+        for var at = 0; at < n; at += m {
+            let k = min(m, n - at);
+            if k == m { _kmul(part, x + at, y, m, t.ptr); } else { for i in 0..m + k { part[i] = 0; } _mmul(part, y, m, x + at, k); }
+            var c: u32 = 0;
+            for i in 0..m + k { let s = p[at + i] + c; c = s < c ? 1 : 0; let u = s + part[i]; if u < s { c = 1; } p[at + i] = u; }
+        }
+        free(t);
+    }
+    return _big_done(r, big_neg_p(a) != big_neg_p(b));
+}
+fn _div21(hi: u32, lo: u32, d: u32, rem: *u32) -> u32 {          // hi:lo / d, for hi < d: a floating point guess, at most one off
+    let f = (hi as f64 * 4294967296.0 + lo as f64) / d as f64;
+    var q: u32 = f >= 4294967295.0 ? 0xFFFFFFFF as u32 : f as u32;
+    let l = q * d;
+    var rl = lo - l; var rh = hi - mulhu(q, d) - (lo < l ? 1 as u32 : 0);
+    if rh as i32 < 0 { q--; let s = rl + d; if s < rl { rh++; } rl = s; }
+    if rh != 0 || rl >= d { q++; rl -= d; }
+    *rem = rl;
+    return q;
+}
+// Division of large numbers by dividing halves (Burnikel and Ziegler), so that most of the work is multiplication.
+const _HALVE = 70;                               // words from which this pays
+fn _words(v: Val, from: i32, n: i32) -> Val {    // the number made of n words of v
+    let k = max(0, min(big_words(v) - from, n));
+    let r = _big_new(k);
+    memcopy(big_ptr(r), big_ptr(v) + from, k * 4);
+    return _big_done(r, false);
+}
+fn _join(high: Val, low: Val, n: i32) -> Val {   // high * 2^32n + low, for low < 2^32n
+    let k = big_words(high);
+    if k == 0 { return low; }
+    let r = _big_new(k + n);
+    memcopy(big_ptr(r), big_ptr(low), big_words(low) * 4);
+    memcopy(big_ptr(r) + n, big_ptr(high), k * 4);
+    return r;
+}
+fn _div2(a: Val, b: Val, n: i32, rem: *Val) -> Val {             // b has n words and its top bit set, a < b * 2^32n
+    if n < _HALVE || big_words(a) - n < _HALVE { return _divmod(a, b, rem); }
+    if (n & 1) != 0 {                            // one word more on both sides
+        let z = _big_new(0);
+        let q = _div2(_join(a, z, 1), _join(b, z, 1), n + 1, rem);
+        *rem = _words(*rem, 1, n);
+        return q;
+    }
+    let h = n / 2;
+    let b1 = _words(b, h, h); let b2 = _words(b, 0, h);
+    var r = undef();
+    let q1 = _div3(_words(a, n, n), _words(a, h, h), b, b1, b2, h, &r);
+    let q2 = _div3(r, _words(a, 0, h), b, b1, b2, h, rem);
+    return _join(q1, q2, h);
+}
+fn _div3(a12: Val, a3: Val, b: Val, b1: Val, b2: Val, n: i32, rem: *Val) -> Val {              // (a12, a3) / (b1, b2), all in pieces of n words
+    var q: Val; var r = undef();
+    let top = _words(a12, n, n);
+    if big_words(top) == n && _mcmp(big_ptr(top), n, big_ptr(b1), n) == 0 {     // the quotient would need one bit more: all ones instead
+        q = _big_new(n);
+        for i in 0..n { big_ptr(q)[i] = 0xFFFFFFFF; }
+        r = _madd(_words(a12, 0, n), b1, false);
+    } else { q = _div2(a12, b1, n, &r); }
+    r = _msub(_join(r, a3, n), _mul(q, b2), false);
+    while big_neg_p(r) { q = _msub(q, big_from_u32(1, false), false); r = _msub(b, r, false); }                // r + b, for r < 0
+    *rem = r;
+    return q;
+}
+fn _divide(a: Val, b: Val, rem: *Val) -> Val {   // quotient and remainder of any two numbers, b != 0; truncates
+    let n = big_words(b);
+    if n < _HALVE || big_words(a) - n < _HALVE { return _divmod(a, b, rem); }
+    let s = clz(big_ptr(b)[n - 1]) as i32;
+    let x = _shift(_words(a, 0, big_words(a)), s); let y = _shift(_words(b, 0, n), s);
+    var r = _big_new(0); var q = r;
+    for var at = (big_words(x) - 1) / n * n; at >= 0; at -= n { let d = _div2(_join(r, _words(x, at, n), n), y, n, &r); q = _join(q, d, n); }
+    if rem != null { *rem = _shift(r, -s); if big_neg_p(a) { *rem = big_neg(*rem); } }
+    return big_neg_p(a) != big_neg_p(b) ? big_neg(q) : q;
+}
+// Long division (Knuth's algorithm D on 32-bit words). Truncates; *rem may be null.
+fn _divmod(a: Val, b: Val, rem: *Val) -> Val {
+    let n = big_words(a); let m = big_words(b);
+    let ap = big_ptr(a); let bp = big_ptr(b);
+    if _mcmp(ap, n, bp, m) < 0 { if rem != null { *rem = a; } return _big_new(0); }
+    let sign = big_neg_p(a) != big_neg_p(b);
+    let q = _big_new(n);
+    let qp = big_ptr(q);
+    if m == 1 {
+        var r: u32 = 0;
+        for var i = n - 1; i >= 0; i-- { qp[i] = _div21(r, ap[i], bp[0], &r); }
+        if rem != null { *rem = big_from_u32(r, big_neg_p(a)); }
+        return _big_done(q, sign);
+    }
+    let s = clz(bp[m - 1]) as i32;               // make the divisor's top bit a one
+    let u = _big_new(n + 1); let w = _big_new(m);
+    let up = big_ptr(u); let vp = big_ptr(w);
+    var c: u32 = 0;
+    for i in 0..n { up[i] = ap[i] << s | c; c = s == 0 ? 0 as u32 : ap[i] >> (32 - s); }
+    up[n] = c;
+    c = 0;
+    for i in 0..m { vp[i] = bp[i] << s | c; c = s == 0 ? 0 as u32 : bp[i] >> (32 - s); }
+    let v1 = vp[m - 1]; let v2 = vp[m - 2];
+    for var j = n - m; j >= 0; j-- {
+        let z = up + j;
+        ticks(m >> 2);
+        var e: u32 = 0xFFFFFFFF; var r: u32 = 0; var over = false;                 // over: the remainder has more than 32 bits
+        if z[m] < v1 { e = _div21(z[m], z[m - 1], v1, &r); } else { r = z[m - 1] + v1; over = r < v1; }
+        while !over {
+            let h = mulhu(e, v2); let l = e * v2;
+            if h < r || (h == r && l <= z[m - 2]) { break; }
+            e--; r += v1; over = r < v1;
+        }
+        var carry: u32 = 0;                      // z -= e * v
+        for i in 0..m {
+            let l = e * vp[i] + carry;
+            carry = mulhu(e, vp[i]) + (l < carry ? 1 : 0);
+            let t = z[i];
+            z[i] = t - l;
+            if t < l { carry++; }
+        }
+        let t = z[m];
+        z[m] = t - carry;
+        if t < carry {                           // one too many: add the divisor back
+            e--;
+            c = 0;
+            for i in 0..m { let y = z[i] + c; c = y < c ? 1 : 0; let x = y + vp[i]; if x < y { c = 1; } z[i] = x; }
+            z[m] += c;
+        }
+        qp[j] = e;
+    }
+    if rem != null {
+        for i in 0..m { up[i] = up[i] >> s | (s == 0 ? 0 as u32 : up[i + 1] << (32 - s)); }
+        for i in m..n + 1 { up[i] = 0; }
+        *rem = _big_done(u, big_neg_p(a));
+    }
+    return _big_done(q, sign);
+}
+fn _shift(a: Val, by: i32) -> Val {              // left if positive; right rounds down
+    let n = big_words(a); let p = big_ptr(a);
+    if n == 0 || by == 0 { return a; }
+    let neg = big_neg_p(a);
+    if by > 0 {
+        let w = by >> 5; let s = by & 31;
+        let r = _big_new(n + w + 1);
+        let q = big_ptr(r);
+        var c: u32 = 0;
+        for i in 0..n { q[i + w] = (p[i] << s) | c; c = s == 0 ? 0 as u32 : p[i] >> (32 - s); }
+        q[n + w] = c;
+        return _big_done(r, neg);
+    }
+    let w = -by >> 5; let s = -by & 31;
+    if w >= n { return neg ? big_from_i32(-1) : _big_new(0); }
+    let r = _big_new(n - w);
+    let q = big_ptr(r);
+    for i in w..n { q[i - w] = (p[i] >> s) | (s == 0 || i + 1 == n ? 0 as u32 : p[i + 1] << (32 - s)); }
+    if !neg { return _big_done(r, false); }
+    var lost = s != 0 && (p[w] << (32 - s)) != 0;
+    for i in 0..w { if p[i] != 0 { lost = true; } }
+    let t = _big_done(r, true);
+    return lost ? _madd(t, big_from_u32(1, false), true) : t;
+}
+fn _twos(a: Val, n: i32) -> *u32 {               // n words of two's complement in a fresh cell
+    let r = _big_new(n);
+    let q = big_ptr(r); let p = big_ptr(a);
+    let m = min(n, big_words(a));
+    for i in 0..m { q[i] = p[i]; }
+    if big_neg_p(a) { _negate(q, n); }
+    return q;
+}
+fn _negate(q: *u32, n: i32) { var c: u32 = 1; for i in 0..n { let x = ~q[i] + c; c = c != 0 && x == 0 ? 1 : 0; q[i] = x; } }
+fn _bits(op: i32, a: Val, b: Val) -> Val {
+    let n = max(big_words(a), big_words(b)) + 1;
+    let x = _twos(a, n); let y = _twos(b, n);
+    let r = _big_new(n);
+    let q = big_ptr(r);
+    for i in 0..n { q[i] = op == '&' ? x[i] & y[i] : op == '|' ? x[i] | y[i] : x[i] ^ y[i]; }
+    let neg = (q[n - 1] >> 31) != 0;
+    if neg { _negate(q, n); }
+    return _big_done(r, neg);
+}
+// ---- what the interpreter and the built-ins use ----
+fn big_cmp(a: Val, b: Val) -> i32 {
+    let na = big_neg_p(a);
+    if na != big_neg_p(b) { return na ? -1 : 1; }
+    let c = _mcmp(big_ptr(a), big_words(a), big_ptr(b), big_words(b));
+    return na ? -c : c;
+}
+fn big_cmp_num(a: Val, d: f64) -> i32 {          // -1 0 1, 2 = NaN
+    if d != d { return 2; }
+    if !is_finite(d) { return d > 0.0 ? -1 : 1; }
+    let f = floor(d);
+    let c = big_cmp(a, big_from_num(f));
+    return c == 0 && f != d ? -1 : c;
+}
+fn big_neg(a: Val) -> Val {
+    if big_words(a) == 0 { return a; }
+    let r = _big_new(big_words(a));
+    memcopy(big_ptr(r), big_ptr(a), big_words(a) * 4);
+    return _big_done(r, !big_neg_p(a));
+}
+fn big_not(a: Val) -> Val {                      // -a - 1
+    let one = big_from_u32(1, false);
+    return big_neg_p(a) ? _msub(a, one, false) : _madd(a, one, true);
+}
+fn big_op(vm: *Vm, op: i32, a: Val, b: Val) -> Val {
+    let sa = big_neg_p(a); let sb = big_neg_p(b);
+    match op {
+        '+' => return sa == sb ? _madd(a, b, sa) : _msub(a, b, sa),
+        '-' => return sa != sb ? _madd(a, b, sa) : _msub(a, b, sa),
+        '*' => { if big_words(a) + big_words(b) > BIG_MAX { return _too_big(vm); } return _mul(a, b); }
+        '/' => { if big_words(b) == 0 { return throw_range(vm, "Division by zero"); } return _divide(a, b, null); }
+        '%' => { if big_words(b) == 0 { return throw_range(vm, "Division by zero"); } var r = undef(); _divide(a, b, &r); return r; }
+        '&', '|', '^' => return _bits(op, a, b),
+        '<', '>' => {
+            if big_words(b) == 0 || big_words(a) == 0 { return a; }
+            let left = (op == '<') != sb;
+            if big_words(b) > 1 || big_ptr(b)[0] > 0x3FFFFFFF || (left && big_ptr(b)[0] as i32 / 32 + big_words(a) > BIG_MAX) {
+                if left { return _too_big(vm); }
+                return sa ? big_from_i32(-1) : _big_new(0);
+            }
+            let k = big_ptr(b)[0] as i32;
+            return _shift(a, left ? k : -k);
+        }
+        'p' => {
+            if sb { return throw_range(vm, "Exponent must be non-negative"); }
+            if big_words(b) == 0 { return big_from_i32(1); }
+            if big_words(a) == 0 { return a; }
+            let k = big_ptr(b)[0];
+            if big_words(a) == 1 && big_ptr(a)[0] == 1 { return sa && (k & 1) == 0 ? big_neg(a) : a; }
+            let bits = big_words(a) * 32 - clz(big_ptr(a)[big_words(a) - 1]);
+            if big_words(b) > 1 || (bits - 1) as f64 * k as f64 > BIG_MAX as f64 * 32.0 { return _too_big(vm); }
+            var r = big_from_i32(1); var x = a; var e = k;
+            loop { if (e & 1) != 0 { r = _mul(r, x); } e >>= 1; if e == 0 { return r; } x = _mul(x, x); }
+        }
+        else => return undef(),
+    }
+}
+fn _too_big(vm: *Vm) -> Val { return throw_range(vm, "Maximum BigInt size exceeded"); }
+fn big_as_n(a: Val, bits: i32, signed: bool) -> Val {      // BigInt.asIntN / asUintN
+    if bits == 0 { return _big_new(0); }
+    let n = (bits + 31) >> 5;
+    if n > big_words(a) + 1 && !(big_neg_p(a) && !signed) { return a; }
+    let q = _twos(a, n);
+    let r = _big_new(n);
+    let p = big_ptr(r);
+    for i in 0..n { p[i] = q[i]; }
+    let s = bits & 31;
+    if s != 0 { p[n - 1] &= (1 << s) - 1; }
+    let neg = signed && (p[n - 1] >> ((bits - 1) & 31) & 1) != 0;
+    if neg { if s != 0 { p[n - 1] |= ~((1 << s) - 1); } _negate(p, n); }
+    return _big_done(r, neg);
+}
+const _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
+struct _Text { out: *u8, radix: i32, chunk: u32, k: i32, pow: [20]Val, len: [20]i32 }       // chunk = radix^k fits a word; pow[i] = chunk^(8 * 2^i), which has len[i] digits
+// Writes the digits of v >= 0 so that they end at `end`, with zeros in front up to `pad` digits. Returns where they start.
+fn _write(t: *_Text, v: Val, level: i32, end: i32, pad: i32) -> i32 {
+    var at = end;
+    if level >= 0 && big_words(v) > 8 {
+        if _mcmp(big_ptr(v), big_words(v), big_ptr(t.pow[level]), big_words(t.pow[level])) < 0 { return _write(t, v, level - 1, end, pad); }
+        var low = undef();
+        let high = _divide(v, t.pow[level], &low);
+        let n = t.len[level];
+        _write(t, low, level - 1, end, n);
+        return _write(t, high, level - 1, end - n, pad - n);
+    }
+    let w = _big_new(big_words(v)); let p = big_ptr(w);
+    var m = big_words(v);
+    memcopy(p, big_ptr(v), m * 4);
+    while m > 0 {
+        var r: u32 = 0;
+        for var i = m - 1; i >= 0; i-- { p[i] = _div21(r, p[i], t.chunk, &r); }
+        while m > 0 && p[m - 1] == 0 { m--; }
+        for i in 0..t.k { if m == 0 && r == 0 { break; } at--; t.out[at] = _DIGITS[(r % t.radix as u32) as i32]; r /= t.radix as u32; }
+    }
+    while end - at < pad { at--; t.out[at] = '0'; }
+    return at;
+}
+fn big_str(a: Val, radix: i32) -> *Str {
+    let n = big_words(a);
+    if n == 0 { return str_char('0'); }
+    let size = n * 32 / (31 - clz(radix)) + 2;
+    let out = new [size]u8;
+    var at = size;
+    let p = big_ptr(a);
+    if (radix & (radix - 1)) == 0 {              // each digit is a few bits
+        let b = ctz(radix); let bits = n * 32 - clz(p[n - 1]);
+        for var i = 0; i < bits; i += b {
+            let k = i >> 5; let s = i & 31;
+            var d = p[k] >> s;
+            if s + b > 32 && k + 1 < n { d |= p[k + 1] << (32 - s); }
+            at--; out[at] = _DIGITS[(d & (radix as u32 - 1)) as i32];
+        }
+    } else {
+        var t: _Text;
+        t.out = out.ptr; t.radix = radix; t.chunk = radix; t.k = 1;
+        while t.chunk <= 0xFFFFFFFF as u32 / radix as u32 { t.chunk *= radix; t.k++; }
+        var level = -1;
+        if n > 8 {
+            var x = big_from_u32(t.chunk, false); var len = t.k;
+            for i in 0..3 { x = _mul(x, x); len *= 2; }
+            loop { level++; t.pow[level] = x; t.len[level] = len; if big_words(x) * 2 > n + 1 { break; } x = _mul(x, x); len *= 2; }
+        }
+        at = _write(&t, big_neg_p(a) ? big_neg(a) : a, level, size, 0);
+    }
+    if big_neg_p(a) { at--; out[at] = '-'; }
+    let s = str_ascii(out[at..]);
+    free(out);
+    return s;
+}
+fn big_digits(t: str, radix: i32, neg: bool) -> Val {      // t: digits only; Undef if not
+    if t.len == 0 || t.len as f64 * (32 - clz(radix - 1)) as f64 > BIG_MAX as f64 * 40.0 { return undef(); }
+    let r = _big_new((t.len * (32 - clz(radix - 1)) + 31) / 32 + 1);
+    let p = big_ptr(r);
+    var n = 0;
+    var i = 0;
+    while i < t.len {                            // several digits at a time
+        var acc: u32 = 0; var mul: u32 = 1;
+        while i < t.len && mul < 0x7000000 { let d = hex36(t[i]); if d >= radix { return undef(); } acc = acc * radix + d; mul *= radix; i++; }
+        var c = acc;
+        for j in 0..n { let lo = p[j] * mul; let s = lo + c; c = mulhu(p[j], mul) + (s < lo ? 1 : 0); p[j] = s; }
+        if c != 0 { p[n] = c; n++; }
+    }
+    return _big_done(r, neg);
+}
+fn big_text(s: str) -> Val {                     // StringToBigInt, also the text of a literal without its n
+    let t = str_trim(s);
+    if t.len == 0 { return _big_new(0); }
+    if t.len > 2 && t[0] == '0' {
+        let r = (t[1] | 32) == 'x' ? 16 : (t[1] | 32) == 'o' ? 8 : (t[1] | 32) == 'b' ? 2 : 0;
+        if r != 0 { return big_digits(t[2..], r, false); }
+    }
+    if t[0] == '-' || t[0] == '+' { return big_digits(t[1..], 10, t[0] == '-'); }
+    return big_digits(t, 10, false);
+}
+fn big_parse(s: *Str) -> Val {
+    var a = 0; var b = s.len;
+    str_flat(s);
+    while a < b && js_space(str_at(s, a)) { a++; }
+    while b > a && js_space(str_at(s, b - 1)) { b--; }
+    let t = str_sub(s, a, b);
+    if str_wide(t) { let n = str_new(t.len, false); for i in 0..t.len { let c = str_at(t, i); if c > 127 { return undef(); } n.p[i] = c; } return big_text(slice_of(n.p, n.len)); }
+    return big_text(slice_of(t.p, t.len));
+}
+fn to_big(vm: *Vm, v: Val) -> Val {              // ToBigInt
+    let p = is_obj(v) ? to_prim(vm, v, 1) : v;
+    match p.len {
+        Vt.Exc, Vt.Big => return p,
+        Vt.Bool => return big_from_i32(as_int(p)),
+        Vt.Str => {
+            let r = big_parse(as_str(p));
+            if !is_undef(r) { return r; }
+            return _fail(vm, vm.syntax_error, p);
+        }
+        else => return _fail(vm, vm.type_error, p),
+    }
+}
+fn _fail(vm: *Vm, proto: *Obj, v: Val) -> Val {
+    var sb: StrBuf;
+    sb.add("Cannot convert ");
+    if v.len == Vt.Sym { key_text(v.ptr, 0, &sb); } else { to_utf8(vm, v, &sb); }
+    sb.add(" to a BigInt");
+    let e = throw_error(vm, proto, sb.str());
+    sb.free();
+    return e;
+}
+
+// ---- the BigInt constructor and prototype ----
+fn _ctor(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_undef(vm.new_target) { return throw_type(vm, "BigInt is not a constructor"); }
+    let v = to_prim(vm, arg(args, 0), 1);
+    if is_exc(v) { return v; }
+    if !is_num(v) { return to_big(vm, v); }
+    let d = as_num(v);
+    if is_finite(d) && floor(d) == d { return big_from_num(d); }
+    var sb: StrBuf;
+    format(&sb, "The number ", d, " cannot be converted to a BigInt because it is not an integer");
+    let e = throw_range(vm, sb.str());
+    sb.free();
+    return e;
+}
+fn _this(vm: *Vm, v: Val, name: str) -> Val {
+    if is_big(v) { return v; }
+    if is_obj(v) && as_obj(v).c.cls == Cls.BigInt { return prim_of(as_obj(v)); }
+    return throw_wants(vm, "BigInt.prototype.", name, "BigInt");
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = _this(vm, this, "toString");
+    if is_exc(v) { return v; }
+    var r = 10.0;
+    if !is_undef(arg(args, 0)) && !to_int(vm, arg(args, 0), &r) { return exc(); }
+    if r < 2.0 || r > 36.0 { return throw_range(vm, "toString() radix argument must be between 2 and 36"); }
+    return js_str(big_str(v, r as i32));
+}
+fn _value_of(vm: *Vm, this: Val, args: []Val) -> Val { return _this(vm, this, "valueOf"); }
+fn _as_n(vm: *Vm, args: []Val, signed: bool) -> Val {
+    var n = 0.0;
+    if !to_int(vm, arg(args, 0), &n) { return exc(); }
+    if n < 0.0 || n > 9007199254740991.0 { return throw_range(vm, "Invalid value: not (convertible to) a safe integer"); }
+    let bits = n > 2147483647.0 ? 2147483647 : n as i32;
+    let v = to_big(vm, arg(args, 1));
+    if is_exc(v) { return v; }
+    if !signed && big_neg_p(v) && bits > BIG_MAX * 32 { return _too_big(vm); }
+    return big_as_n(v, bits, signed);
+}
+fn _as_int(vm: *Vm, this: Val, args: []Val) -> Val { return _as_n(vm, args, true); }
+fn _as_uint(vm: *Vm, this: Val, args: []Val) -> Val { return _as_n(vm, args, false); }
+fn bigint_init(vm: *Vm) {
+    let c = ctor_new(vm, "BigInt", 1, _ctor, vm.bigint_proto);
+    method(vm, c, "asIntN", 2, _as_int);
+    method(vm, c, "asUintN", 2, _as_uint);
+    let p = vm.bigint_proto;
+    method(vm, p, "toString", 0, _to_string);
+    method(vm, p, "valueOf", 0, _value_of);
+    tag(p, "BigInt");
+}

@@ -1,0 +1,468 @@
+// JavaScript tokens. The lexer reads UTF-8 and is driven by the parser, which knows when a
+// slash starts a regular expression and when a brace goes on with a template.
+// Nothing here is seen by the collector: it stays off while a script is parsed and compiled.
+import "flit/str.tlw";
+import "flit/b_unicode.tlw";
+
+enum Jt {
+    Eof = 0, Ident, Private, Num, Big, Str, Tmpl,
+    LBrace, RBrace, LParen, RParen, LBrack, RBrack, Dot, Dots, Semi, Comma, Quest, QDot, Colon, Arrow, Tilde, Not, Inc, Dec,
+    Assign, AddA, SubA, MulA, DivA, ModA, PowA, ShlA, ShrA, UshrA, AndA, OrA, XorA, LAndA, LOrA, NullA,
+    Nullish, LOr, LAnd, BOr, BXor, BAnd, Eq, Ne, Seq, Sne, Lt, Gt, Le, Ge, Shl, Shr, Ushr, Add, Sub, Mul, Div, Mod, Pow,
+    // reserved words, in the order of _WORDS
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False, Finally, For,
+    Function, If, Import, In, InstanceOf, New, Null, Return, Super, Switch, This, Throw, True, Try, Typeof, Var, Void, While, With,
+    // words that are only sometimes special: token Ident, .word says which
+    Let, Static, Yield, Implements, Interface, Package, PrivateW, Protected, Public,      // reserved in strict code
+    Await, Async, Of, Get, Set, Eval, Arguments, Target, Meta, Constructor, Prototype, Proto, UseStrict, Accessor, As, From, Undefined
+}
+const _WORDS: []str = ["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
+    "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    "let", "static", "yield", "implements", "interface", "package", "private", "protected", "public",
+    "await", "async", "of", "get", "set", "eval", "arguments", "target", "meta", "constructor", "prototype", "__proto__", "use strict", "accessor", "as", "from", "undefined"];
+struct _Word { a: *Str, t: i32 }
+var _word_tab: [256]_Word;
+var _word_atoms: [80]*Str;
+
+fn _mark_words() { for a in _word_atoms { gc_mark(a as *Cell); } }
+fn lex_init() {                                  // once per Vm, after str_init
+    memfill(&_word_tab, 0, sizeof(_Word) * 256);
+    for i in 0.._WORDS.len {
+        let a = str_atom(str_utf8(_WORDS[i]));
+        _word_atoms[i] = a;
+        var j = a.hash as i32 & 255;
+        while _word_tab[j].a != null { j = (j + 1) & 255; }
+        _word_tab[j].a = a; _word_tab[j].t = Jt.Break + i;
+    }
+    gc_tracer(_mark_words);
+}
+fn lex_word(t: i32) -> *Str { return _word_atoms[t - Jt.Break]; }          // the atom of a word token
+fn _word_of(a: *Str) -> i32 {
+    var j = a.hash as i32 & 255;
+    while _word_tab[j].a != null { if _word_tab[j].a == a { return _word_tab[j].t; } j = (j + 1) & 255; }
+    return 0;
+}
+
+struct JLex {
+    src: str, i: i32,
+    tok: i32, word: i32, start: i32, end: i32,   // current token; word: Jt value of a contextual word
+    last: i32,                                   // end of the token before
+    nl: bool,                                    // a line break came before it
+    esc: bool,                                   // spelled with escapes
+    octal: i32,                                  // position + 1 of a legacy octal literal or escape
+    s: *Str, num: f64,                           // Ident, Private, Str, Big: s
+    raw: *Str,                                   // Tmpl piece: s (null = bad escape) and raw
+    err: str, err_at: i32,                       // first error; every token after it is Eof
+    buf: *Vec<u16>,
+    why: str,                                    // what is wrong with a regular expression, or a template's escape
+    module: bool                                 // no HTML-like comments
+}
+fn _id_start(c: i32) -> bool { return c < 128 ? (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c == '$' : uni_id_start(c); }
+fn _id_part(c: i32) -> bool { return c < 128 ? _id_start(c) || c >= '0' && c <= '9' : uni_id_part(c); }
+fn _blank(c: i32) -> bool { return c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000; }
+fn _line_sep(s: str, i: i32) -> bool { return i + 2 < s.len && s[i] == 0xE2 && s[i + 1] == 0x80 && (s[i + 2] | 1) == 0xA9; }       // U+2028 or U+2029 at i
+fn _hexv(s: str, at: i32, n: i32) -> i32 {       // n hex digits, -1 if they aren't
+    if at + n > s.len { return -1; }
+    var v = 0;
+    for i in at..at + n { let d = hex_digit(s[i]); if d < 0 { return -1; } v = v * 16 + d; }
+    return v;
+}
+
+impl JLex {
+    fn fail(self, msg: str, at: i32) {           // msg must be constant text or live in an arena
+        if self.err.len == 0 { self.err = msg; self.err_at = at; }
+        self.i = self.src.len; self.tok = Jt.Eof; self.word = 0;
+    }
+    fn at(self, k: i32) -> i32 { let i = self.i + k; return i < self.src.len ? self.src.ptr[i] as i32 : 0; }
+    fn _space(self) {                            // skips blanks and comments
+        let s = self.src;
+        var i = self.i;
+        loop {
+            if i >= s.len { break; }
+            let c = s[i];
+            if c == ' ' || c == 9 || c == 11 || c == 12 { i++; continue; }
+            if c == 10 || c == 13 { self.nl = true; i++; continue; }
+            if c == '/' && i + 1 < s.len {
+                if s[i + 1] == '/' { i = _line_end(s, i); continue; }
+                if s[i + 1] == '*' {
+                    var j = i + 2;
+                    while j + 1 < s.len && !(s[j] == '*' && s[j + 1] == '/') { if s[j] == 10 || s[j] == 13 || (s[j] == 0xE2 && j + 2 < s.len && s[j + 1] == 0x80 && (s[j + 2] | 1) == 0xA9) { self.nl = true; } j++; }
+                    if j + 1 >= s.len { self.i = i; self.fail("Invalid or unexpected token", i); return; }
+                    i = j + 2;
+                    continue;
+                }
+                break;
+            }
+            // HTML-like comments, still allowed in scripts
+            if self.module && c < 0x80 { break; }
+            if c == '<' && i + 3 < s.len && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-' { i = _line_end(s, i); continue; }
+            if c == '-' && (self.nl || self.last == 0) && i + 2 < s.len && s[i + 1] == '-' && s[i + 2] == '>' { i = _line_end(s, i); continue; }
+            if c >= 0x80 {
+                var j = i;
+                let u = src_next(s, &j);
+                if _blank(u) { if u == 0x2028 || u == 0x2029 { self.nl = true; } i = j; continue; }
+            }
+            break;
+        }
+        self.i = i;
+    }
+    fn next(self) {
+        self.last = self.end;
+        if self.err.len > 0 { self.tok = Jt.Eof; self.word = 0; return; }
+        self.nl = false; self.esc = false; self.word = 0;
+        self._space();
+        if self.err.len > 0 { return; }
+        let s = self.src;
+        self.start = self.i;
+        if self.i >= s.len { self.tok = Jt.Eof; self.end = self.i; return; }
+        let c = s[self.i] as i32;
+        if (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c == '$' || c == '\\' || c >= 0x80 { self._name(Jt.Ident); }
+        else if c >= '0' && c <= '9' || (c == '.' && self.at(1) >= '0' && self.at(1) <= '9') { self._number(); }
+        else if c == '"' || c == '\'' { self._string(c); }
+        else if c == '`' { self.i++; self.tok = Jt.Tmpl; }
+        else if c == '#' { self._hash(); }
+        else { self._punct(c); }
+        self.end = self.i;
+    }
+    fn _hash(self) {
+        if self.start == 0 && self.at(1) == '!' { self.i = _line_end(self.src, 0); self.next(); return; }
+        self.i++;
+        let c = self.at(0);
+        if !((c | 32) >= 'a' && (c | 32) <= 'z') && c != '_' && c != '$' && c != '\\' && c < 0x80 { self.fail("Invalid or unexpected token", self.start); return; }
+        self._name(Jt.Private);
+    }
+    fn _name(self, kind: i32) {
+        let s = self.src;
+        let from = self.i;
+        var i = from;
+        var h: u32 = 0x811C9DC5;
+        while i < s.len {
+            let c = s[i] as i32;
+            if (c | 32) >= 'a' && (c | 32) <= 'z' || (c >= '0' && c <= '9') || c == '_' || c == '$' { h = (h ^ c as u32) * 0x01000193; i++; } else { break; }
+        }
+        self.i = i;
+        if i < s.len && (s[i] == '\\' || s[i] >= 0x80) && !self._long_name(from) { return; }
+        else if i >= s.len || (s[i] != '\\' && s[i] < 0x80) { self.s = str_atom_ascii(s[from..i], h); }
+        self.tok = kind;
+        if kind == Jt.Private { return; }
+        let t = _word_of(self.s);
+        if t == 0 || t == Jt.UseStrict { return; }
+        if t <= Jt.With && !self.esc { self.tok = t; return; }
+        self.word = t;
+    }
+    fn _long_name(self, from: i32) -> bool {     // names with escapes or characters beyond ASCII
+        let s = self.src;
+        let b = self.buf;
+        b.clear();
+        for i in from..self.i { b.push(s[i]); }
+        while self.i < s.len {
+            var c = s[self.i] as i32;
+            let at = self.i;
+            if c == '\\' {
+                self.i++;
+                if self.at(0) != 'u' { self.fail("Invalid Unicode escape sequence", at); return false; }
+                self.i++;
+                c = self._unicode();
+                if c < 0 || !(b.len == 0 ? _id_start(c) : _id_part(c)) { self.fail(c < 0 ? "Invalid Unicode escape sequence" : "Invalid or unexpected token", at); return false; }
+                self.esc = true;
+            } else {
+                var j = self.i;
+                c = src_next(s, &j);
+                if !(b.len == 0 ? _id_start(c) : _id_part(c)) { break; }
+                self.i = j;
+            }
+            _put16(b, c);
+        }
+        if b.len == 0 { self.fail("Invalid or unexpected token", from); return false; }
+        self.s = str_atom(_make_str(b));
+        return true;
+    }
+    fn _unicode(self) -> i32 {                   // after \u: XXXX or {X…}; -1 if malformed
+        if self.at(0) == '{' {
+            var v = 0; var n = 0;
+            self.i++;
+            while self.at(0) != '}' { let d = hex_digit(self.at(0)); if d < 0 { return -1; } v = v * 16 + d; n++; if v > 0x10FFFF { return -1; } self.i++; }
+            if n == 0 { return -1; }
+            self.i++;
+            return v;
+        }
+        let v = _hexv(self.src, self.i, 4);
+        if v >= 0 { self.i += 4; }
+        return v;
+    }
+    fn _number(self) {
+        let s = self.src;
+        self.tok = Jt.Num;
+        let c = s[self.i]; let d = self.at(1) | 32;
+        var i = self.i;
+        if c == '0' && (d == 'x' || d == 'o' || d == 'b') {
+            let radix = d == 'x' ? 16 : d == 'o' ? 8 : 2;
+            var v = 0.0; var n = 0; var under = false;
+            i += 2;
+            while i < s.len {
+                if s[i] == '_' { if under { self.fail("Only one underscore is allowed as numeric separator", i); return; } if n == 0 { break; } under = true; i++; continue; }
+                let x = hex_digit(s[i]);
+                if x < 0 || x >= radix { break; }
+                v = v * radix + x; n++; i++; under = false;
+            }
+            if n == 0 || under { self.fail(under ? "Numeric separators are not allowed at the end of numeric literals" : "Invalid or unexpected token", self.start); return; }
+            if v > 9007199254740992.0 { v = _exact(s[self.i + 2..i], radix); }
+            self.num = v;
+            if i < s.len && s[i] == 'n' { self._big(i); return; }
+        } else {
+            var plain = true; var under = false; var v = 0.0;
+            let old = c == '0' && self.at(1) >= '0' && self.at(1) <= '9';
+            if old {                             // 017 is octal, 089 decimal
+                self.octal = self.start + 1;
+                var oct = true;
+                while i < s.len && is_digit(s[i]) { if s[i] >= '8' { oct = false; } i++; }
+                if oct { for k in self.i..i { v = v * 8 + (s[k] as i32 - '0'); } self.num = v; self.i = i; self._after_number(); return; }
+                i = self.i;
+                while i < s.len && is_digit(s[i]) { i++; }
+                if i < s.len && s[i] == '_' { self.fail("Invalid or unexpected token", self.start); return; }
+                i = self.i;
+            }
+            if c == '0' && self.at(1) == '_' { self.fail("Numeric separator can not be used after leading 0.", i + 1); return; }
+            let whole = i;
+            i = self._digits(i, &under);
+            if self.err.len > 0 { return; }
+            for k in whole..i { if s[k] != '_' { v = v * 10 + (s[k] as i32 - '0'); } }
+            if i < s.len && s[i] == 'n' && !old { self._big(i); return; }
+            if i < s.len && s[i] == '.' { plain = false; i++; if i < s.len && s[i] == '_' { self.fail("Invalid or unexpected token", self.start); return; } i = self._digits(i, &under); if self.err.len > 0 { return; } }
+            if i < s.len && (s[i] | 32) == 'e' {
+                plain = false;
+                i++;
+                if i < s.len && (s[i] == '+' || s[i] == '-') { i++; }
+                if i >= s.len || !is_digit(s[i]) { self.fail("Invalid or unexpected token", self.start); return; }
+                i = self._digits(i, &under);
+                if self.err.len > 0 { return; }
+            }
+            if plain && v < 9007199254740992.0 { self.num = v; }
+            else {
+                var used = 0;
+                if under { var t: StrBuf; for k in self.i..i { if s[k] != '_' { t.add_byte(s[k]); } } self.num = str_to_f64(t.str(), &used); t.free(); }
+                else { self.num = str_to_f64(s[self.i..i], &used); }
+            }
+        }
+        self.i = i;
+        self._after_number();
+    }
+    fn _digits(self, from: i32, under: *bool) -> i32 {              // the end of digits with single _ between them
+        let s = self.src;
+        var i = from;
+        while i < s.len && (is_digit(s[i]) || s[i] == '_') {
+            if s[i] == '_' {
+                let n = i + 1 < s.len ? s[i + 1] as i32 : 0;
+                if !is_digit(n) { self.fail(n == '_' ? "Only one underscore is allowed as numeric separator" : "Numeric separators are not allowed at the end of numeric literals", i + 1); return i; }
+                *under = true;
+            }
+            i++;
+        }
+        return i;
+    }
+    fn _after_number(self) {
+        let c = self.at(0);
+        if is_alnum(c) || c == '_' || c == '$' || c == '\\' { self.fail("Invalid or unexpected token", self.start); }
+    }
+    fn _big(self, end: i32) {                    // digits up to `end`, where the n is
+        var t: StrBuf;
+        for k in self.i..end { if self.src[k] != '_' { t.add_byte(self.src[k]); } }
+        self.tok = Jt.Big; self.s = str_utf8(t.str());
+        if t.len > 1 && t.data[0] == '0' && is_digit(t.data[1]) { self.fail("Invalid or unexpected token", self.start); }
+        t.free();
+        self.i = end + 1;
+        self._after_number();
+    }
+    // One escape after the backslash, into buf. false: malformed (nothing reported yet)
+    fn _escape(self, tmpl: bool) -> bool {
+        let b = self.buf;
+        let c = self.at(0);
+        let at = self.i;
+        self.i++;
+        match c {
+            'n' => b.push(10), 't' => b.push(9), 'r' => b.push(13), 'b' => b.push(8), 'v' => b.push(11), 'f' => b.push(12),
+            13 => { if self.at(0) == 10 { self.i++; } }
+            10 => {}
+            'x' => { let v = _hexv(self.src, self.i, 2); if v < 0 { return false; } b.push(v); self.i += 2; }
+            'u' => { let v = self._unicode(); if v < 0 { return false; } _put16(b, v); }
+            '0'..='7' => {
+                if c == '0' && !is_digit(self.at(0)) { b.push(0); return true; }
+                if tmpl { return false; }
+                self.octal = at;
+                var v = c - '0';
+                if self.at(0) >= '0' && self.at(0) <= '7' { v = v * 8 + self.at(0) - '0'; self.i++; if c <= '3' && self.at(0) >= '0' && self.at(0) <= '7' { v = v * 8 + self.at(0) - '0'; self.i++; } }
+                b.push(v);
+            }
+            '8', '9' => { if tmpl { return false; } self.octal = at; b.push(c); }
+            else => {
+                self.i = at;
+                let u = src_next(self.src, &self.i);
+                if u != 0x2028 && u != 0x2029 { _put16(b, u); }
+            }
+        }
+        return true;
+    }
+    fn _bad_escape(self, at: i32) -> str {       // what is wrong with the one at `at`
+        let s = self.src; let c = at + 1 < s.len ? s[at + 1] as i32 : 0;
+        if c == 'x' { return "Invalid hexadecimal escape sequence"; }
+        if is_digit(c) { return "Octal escape sequences are not allowed in template strings."; }
+        if at + 2 < s.len && s[at + 2] == '{' { var i = at + 3; while i < s.len && hex_digit(s[i]) >= 0 { i++; } if i > at + 3 && i < s.len && s[i] == '}' { return "Undefined Unicode code-point"; } }
+        return "Invalid Unicode escape sequence";
+    }
+    fn _string(self, q: i32) {
+        let s = self.src;
+        var i = self.i + 1;
+        let from = i;
+        var h: u32 = 0x811C9DC5;
+        while i < s.len && s[i] != q && s[i] != '\\' && s[i] >= 32 && s[i] < 128 { h = (h ^ s[i]) * 0x01000193; i++; }
+        self.tok = Jt.Str;
+        if i < s.len && s[i] == q {              // the common case: plain ASCII
+            self.s = i - from <= 64 ? str_atom_ascii(s[from..i], h) : str_src(s[from..i]);
+            self.i = i + 1;
+            return;
+        }
+        let b = self.buf;
+        b.clear();
+        for k in from..i { b.push(s[k]); }
+        self.i = i;
+        loop {
+            if self.i >= s.len { self.fail("Invalid or unexpected token", self.start); return; }
+            let c = s[self.i] as i32;
+            if c == q { break; }
+            if c == '\\' {
+                let at = self.i;
+                self.i++;
+                self.esc = true;
+                if self.i >= s.len || !self._escape(false) { self.fail(self._bad_escape(at), at); return; }
+                continue;
+            }
+            if c == 10 || c == 13 { self.fail("Invalid or unexpected token", self.start); return; }
+            if c < 128 { b.push(c); self.i++; } else { _put16(b, src_next(s, &self.i)); }
+        }
+        self.i++;
+        self.s = _make_str(b);
+    }
+    // Template characters from self.i up to ` or ${. Returns true if an expression follows.
+    fn template(self) -> bool {
+        let s = self.src;
+        let b = self.buf;
+        let from = self.i;
+        var good = true;
+        b.clear();
+        loop {
+            if self.i >= s.len { self.fail("Unterminated template literal", from); return false; }
+            let c = s[self.i] as i32;
+            if c == '`' || (c == '$' && self.at(1) == '{') { break; }
+            if c == '\\' { let at = self.i; self.i++; if self.i >= s.len { continue; } if !self._escape(true) { if good { self.why = self._bad_escape(at); } good = false; } continue; }
+            if c == 13 { b.push(10); self.i++; if self.at(0) == 10 { self.i++; } continue; }
+            if c < 128 { b.push(c); self.i++; } else { _put16(b, src_next(s, &self.i)); }
+        }
+        self.s = good ? _make_str(b) : null;
+        let end = self.i;
+        b.clear();
+        self.i = from;
+        while self.i < end { let c = s[self.i] as i32; if c == 13 { b.push(10); self.i++; if self.at(0) == 10 { self.i++; } } else if c < 128 { b.push(c); self.i++; } else { _put16(b, src_next(s, &self.i)); } }
+        self.raw = _make_str(b);
+        let more = s[end] == '$';
+        self.i = end + (more ? 2 : 1);
+        self.end = self.i;
+        return more;
+    }
+    // The current token is / or /=: reads the rest as a regular expression. s = source, raw = flags
+    fn regex(self) {
+        let s = self.src;
+        var i = self.start + 1;
+        let from = i;
+        var set = false;
+        loop {
+            if i >= s.len || s[i] == 10 || s[i] == 13 || s[i] == 0xE2 && _line_sep(s, i) { self.fail("Invalid regular expression: missing /", self.start); return; }
+            let c = s[i];
+            if c == '\\' { i++; if i >= s.len || s[i] == 10 || s[i] == 13 || s[i] == 0xE2 { continue; } }
+            else if c == '[' { set = true; }
+            else if c == ']' { set = false; }
+            else if c == '/' && !set { break; }
+            i++;
+        }
+        self.s = str_src(s[from..i]);
+        i++;
+        let f = i;
+        while i < s.len && (is_alnum(s[i]) || s[i] == '_' || s[i] == '$' || s[i] == '\\') { i++; }
+        self.raw = str_src(s[f..i]);
+        self.i = i; self.end = i;
+        var fl = 0;
+        for j in 0..self.raw.len {
+            let at = str_find_char("imsuvygd", str_at(self.raw, j), 0); let b = at < 0 ? 0 : 1 << at;       // the order of Rf
+            if b == 0 || (fl & b) != 0 { self.fail("Invalid regular expression flags", self.start); return; }
+            fl |= b;
+        }
+        if (fl & (Rf.U | Rf.V)) == (Rf.U | Rf.V) { self.fail("Invalid regular expression flags", self.start); return; }
+        if (fl & Rf.V) != 0 { fl |= Rf.U; }
+        var why = "";
+        let rx = rx_compile(self.s, fl, &why);
+        if rx != null { rx_free(rx); return; }
+        self.why = why;                          // the parser reports it
+    }
+    fn _op(self, n: i32, t: i32) { self.i += n; self.tok = t; }
+    fn _punct(self, c: i32) {
+        let d = self.at(1); let e = self.at(2);
+        match c {
+            '{' => self._op(1, Jt.LBrace), '}' => self._op(1, Jt.RBrace), '(' => self._op(1, Jt.LParen), ')' => self._op(1, Jt.RParen),
+            '[' => self._op(1, Jt.LBrack), ']' => self._op(1, Jt.RBrack), ';' => self._op(1, Jt.Semi), ',' => self._op(1, Jt.Comma),
+            ':' => self._op(1, Jt.Colon), '~' => self._op(1, Jt.Tilde),
+            '.' => { if d == '.' && e == '.' { self._op(3, Jt.Dots); } else { self._op(1, Jt.Dot); } }
+            '?' => {
+                if d == '?' { if e == '=' { self._op(3, Jt.NullA); } else { self._op(2, Jt.Nullish); } }
+                else if d == '.' && !is_digit(e) { self._op(2, Jt.QDot); }
+                else { self._op(1, Jt.Quest); }
+            }
+            '=' => { if d == '=' { if e == '=' { self._op(3, Jt.Seq); } else { self._op(2, Jt.Eq); } } else if d == '>' { self._op(2, Jt.Arrow); } else { self._op(1, Jt.Assign); } }
+            '!' => { if d == '=' { if e == '=' { self._op(3, Jt.Sne); } else { self._op(2, Jt.Ne); } } else { self._op(1, Jt.Not); } }
+            '+' => { if d == '+' { self._op(2, Jt.Inc); } else if d == '=' { self._op(2, Jt.AddA); } else { self._op(1, Jt.Add); } }
+            '-' => { if d == '-' { self._op(2, Jt.Dec); } else if d == '=' { self._op(2, Jt.SubA); } else { self._op(1, Jt.Sub); } }
+            '*' => { if d == '*' { if e == '=' { self._op(3, Jt.PowA); } else { self._op(2, Jt.Pow); } } else if d == '=' { self._op(2, Jt.MulA); } else { self._op(1, Jt.Mul); } }
+            '/' => { if d == '=' { self._op(2, Jt.DivA); } else { self._op(1, Jt.Div); } }
+            '%' => { if d == '=' { self._op(2, Jt.ModA); } else { self._op(1, Jt.Mod); } }
+            '<' => { if d == '<' { if e == '=' { self._op(3, Jt.ShlA); } else { self._op(2, Jt.Shl); } } else if d == '=' { self._op(2, Jt.Le); } else { self._op(1, Jt.Lt); } }
+            '>' => {
+                if d == '>' {
+                    if e == '>' { if self.at(3) == '=' { self._op(4, Jt.UshrA); } else { self._op(3, Jt.Ushr); } }
+                    else if e == '=' { self._op(3, Jt.ShrA); } else { self._op(2, Jt.Shr); }
+                } else if d == '=' { self._op(2, Jt.Ge); } else { self._op(1, Jt.Gt); }
+            }
+            '&' => { if d == '&' { if e == '=' { self._op(3, Jt.LAndA); } else { self._op(2, Jt.LAnd); } } else if d == '=' { self._op(2, Jt.AndA); } else { self._op(1, Jt.BAnd); } }
+            '|' => { if d == '|' { if e == '=' { self._op(3, Jt.LOrA); } else { self._op(2, Jt.LOr); } } else if d == '=' { self._op(2, Jt.OrA); } else { self._op(1, Jt.BOr); } }
+            '^' => { if d == '=' { self._op(2, Jt.XorA); } else { self._op(1, Jt.BXor); } }
+            else => self.fail("Invalid or unexpected token", self.i),
+        }
+    }
+}
+fn _line_end(s: str, from: i32) -> i32 {
+    var i = from;
+    while i < s.len && s[i] != 10 && s[i] != 13 { if s[i] == 0xE2 && i + 2 < s.len && s[i + 1] == 0x80 && (s[i + 2] | 1) == 0xA9 { break; } i++; }
+    return i;
+}
+fn _put16(b: *Vec<u16>, c: i32) { if c > 0xFFFF { b.push(0xD800 + ((c - 0x10000) >> 10)); b.push(0xDC00 + ((c - 0x10000) & 1023)); } else { b.push(c); } }
+fn _make_str(b: *Vec<u16>) -> *Str {
+    var top = 0;
+    for c in b.items() { top |= c; }
+    let s = str_new(b.len, top > 255);
+    for i in 0..b.len { str_put(s, i, b.data[i]); }
+    return s;
+}
+fn _exact(s: str, radix: i32) -> f64 {           // digits beyond 53 bits, rounded to nearest even
+    let bits = radix == 16 ? 4 : radix == 8 ? 3 : 1;
+    var v = 0.0; var n = 0; var half = false; var rest = false; var extra = 0;
+    for c in s {
+        if c == '_' { continue; }
+        let d = hex_digit(c);
+        for var b = bits - 1; b >= 0; b-- {
+            let one = (d >> b & 1) != 0;
+            if n == 0 && !one { continue; }
+            if n < 53 { v = v * 2 + (one ? 1 : 0); } else { extra++; if extra == 1 { half = one; } else if one { rest = true; } }
+            n++;
+        }
+    }
+    if half && (rest || v * 0.5 != floor(v * 0.5)) { v += 1; }
+    for i in 0..extra { v *= 2; }
+    return v;
+}

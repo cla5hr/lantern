@@ -1,0 +1,477 @@
+// Modules: loading, linking, evaluation, namespaces, import() and import.meta. The host resolves names and fetches files:
+// see vm.on_resolve and vm.on_fetch; it answers with module_arrived or module_failed. A module is known by its address and
+// the kind of file it was asked for as. Its variables live in an ordinary environment; an import is a small cell that says
+// in which environment and slot the variable is, filled in when the module is linked (JVar.rec, Bc.GetImport).
+import "flit/engine.tlw";
+import "flit/gen.tlw";
+import "flit/b_json.tlw";
+
+enum Ms { Loading = 0, Parsed, Linked, Running, Waiting, Done, Broken }        // Waiting: for an await in it or below it. Broken: could not be fetched or read
+struct _Ask { spec: *Str, kind: i32, m: *Module }
+struct _Port { name: *Str, local: *Str, ask: i32, slot: i32, rec: *Vals }      // as JPort
+struct Module {
+    url: str, kind: i32, state: i32, src: *JSource, code: *JCode,
+    asks: Vec<_Ask>, imports: Vec<_Port>, exports: Vec<_Port>, waits: bool,
+    env: *Vals, co: *JCo, ns: *Obj, meta: *Obj,
+    error: Val, failed: bool,                    // of loading, or of evaluation
+    promise: *Obj,                               // of its evaluation, if it was asked for by itself
+    dfs: i32, low: i32, root: *Module, pending: i32, order: i32, above: Vec<*Module>,          // as in the language's algorithm. order: 0 = nothing asynchronous, -1 = that is over
+    seen: i32                                    // number of the last walk that came here
+}
+struct _Want { m: *Module, cap: *Obj }           // import() that waits for files
+var _modules: Vec<*Module>;                      // number n is at n - 1
+var _wants: Vec<_Want>;
+var _taking: *Module;                            // whose text is being compiled
+var _walk: i32; var _order: i32;
+
+fn module_setup(vm: *Vm) {
+    _modules.free(); _wants.free(); _taking = null; _walk = 0; _order = 0;
+    word_default = keep_key("*default*") as *Str;
+    gc_tracer(_mark);
+    vm.classes[Cls.Namespace].name = "Module"; vm.classes[Cls.Namespace].trace = trace_data;
+    vm.import_call = _import_call; vm.import_meta = _meta;
+    module_take = _take;
+}
+fn module_end() { for m in _modules.items() { free(m.url); m.asks.free(); m.imports.free(); m.exports.free(); m.above.free(); free(m); } _modules.free(); _wants.free(); }
+fn _mark() {
+    for m in _modules.items() {
+        gc_mark(m.src as *Cell); gc_mark(m.code as *Cell); gc_mark(m.env as *Cell); gc_mark(m.co as *Cell); gc_mark(m.ns as *Cell); gc_mark(m.meta as *Cell); gc_mark(m.promise as *Cell); gc_mark_val(m.error);
+        for &a in m.asks.items() { gc_mark(a.spec as *Cell); }
+        for &p in m.imports.items() { gc_mark(p.name as *Cell); gc_mark(p.local as *Cell); gc_mark(p.rec as *Cell); }
+        for &p in m.exports.items() { gc_mark(p.name as *Cell); gc_mark(p.local as *Cell); }
+    }
+    for &w in _wants.items() { gc_mark(w.cap as *Cell); }
+}
+
+// ---- loading --------------------------------------------------------------------------------------------------------
+fn _module(url: str, kind: i32) -> *Module { let m = new Module; m.url = str_dup(url); m.kind = kind; m.error = undef(); _modules.push(m); return m; }
+fn _find(url: str, kind: i32) -> *Module { for m in _modules.items() { if m.kind == kind && m.url == url { return m; } } return null; }
+fn _get(vm: *Vm, url: str, kind: i32) -> *Module {                   // from the map, or asks for it
+    var m = _find(url, kind);
+    if m != null { return m; }
+    m = _module(url, kind);
+    vm.on_fetch(vm, m.url, kind);
+    return m;
+}
+fn _resolve_url(vm: *Vm, spec: *Str, from: str, out: *StrBuf) -> bool {        // false: TypeError thrown
+    if vm.on_resolve == null || vm.on_fetch == null { throw_type(vm, "Modules are not available here"); return false; }
+    var s: StrBuf;
+    str_out(spec, &s);
+    let ok = vm.on_resolve(vm, s.str(), from, out);
+    if !ok {
+        if out.str().len == 0 { out.add("Failed to resolve module specifier '"); out.add(s.str()); out.add("'"); }
+        throw_type(vm, out.str());
+    }
+    s.free();
+    return ok;
+}
+fn _break(vm: *Vm, m: *Module) { m.state = Ms.Broken; m.failed = true; m.error = take_exc(vm); }                      // with the pending exception
+fn _take(j: *JModule, src: *JSource) {           // called by the compiler while the syntax tree still exists
+    let m = _taking;
+    m.waits = j.waits;
+    for var a = j.asks; a != null; a = a.next { m.asks.push(_Ask { spec: a.spec, kind: a.kind, m: null }); }
+    for var p = j.imports; p != null; p = p.next { m.imports.push(_Port { name: p.name, local: p.local, ask: p.ask, slot: 0, rec: p.rec as *Vals }); }
+    for var p = j.exports; p != null; p = p.next { m.exports.push(_Port { name: p.name, local: p.local, ask: p.ask, slot: p.slot, rec: null }); }
+}
+fn _read(vm: *Vm, m: *Module, text: str, line: i32) {                // the text is here: compile it, ask for what it needs
+    if m.kind == 1 { _read_json(vm, m, text); return; }
+    let src = source_new(text, m.url, line);
+    src.module = m; m.src = src;
+    let outer = _taking;
+    _taking = m;
+    m.code = compile_script(vm, src, Jf.Module, null);
+    _taking = outer;
+    if m.code == null { _break(vm, m); return; }
+    m.state = Ms.Parsed;
+    for var i = 0; i < m.asks.len; i++ {
+        var out: StrBuf;
+        if !_resolve_url(vm, m.asks.data[i].spec, m.url, &out) { out.free(); _break(vm, m); return; }
+        let child = _get(vm, out.str(), m.asks.data[i].kind);
+        m.asks.data[i].m = child;
+        out.free();
+    }
+}
+fn _read_json(vm: *Vm, m: *Module, text: str) {
+    let v = json_parse(vm, str_utf8(text));
+    if is_exc(v) { _break(vm, m); return; }
+    m.env = gc_vals(2);
+    vals(m.env)[0] = undef(); vals(m.env)[1] = v;
+    m.exports.push(_Port { name: lex_word(Jt.Default), local: null, ask: -1, slot: 1, rec: null });
+    m.state = Ms.Done;
+}
+fn module_arrived(vm: *Vm, url: str, kind: i32, text: str) {
+    let m = _find(url, kind);
+    if m == null || m.state != Ms.Loading { return; }
+    _read(vm, m, text, 1);
+    _look(vm);
+}
+fn module_failed(vm: *Vm, url: str, kind: i32, why: str) {
+    let m = _find(url, kind);
+    if m == null || m.state != Ms.Loading { return; }
+    var sb: StrBuf;
+    if why.len > 0 { sb.add(why); } else { sb.add("Failed to fetch module: "); sb.add(url); }
+    throw_type(vm, sb.str());
+    sb.free();
+    _break(vm, m);
+    _look(vm);
+}
+// Is everything below m here? 0 not yet, 1 yes, 2 something failed: *bad says what
+fn _ready(m: *Module, bad: **Module) -> i32 {
+    var todo: Vec<*Module>;
+    var r = 1;
+    _walk++;
+    todo.push(m); m.seen = _walk;
+    while todo.len > 0 {
+        let x = todo.pop();
+        if x.state == Ms.Broken { *bad = x; r = 2; break; }
+        if x.state == Ms.Loading { r = 0; continue; }
+        if x.state != Ms.Parsed { continue; }    // linked: so was everything below
+        for var i = x.asks.len - 1; i >= 0; i-- { let y = x.asks.data[i].m; if y != null && y.seen != _walk { y.seen = _walk; todo.push(y); } }
+    }
+    todo.free();
+    return r;
+}
+fn _look(vm: *Vm) {                              // something arrived: which import() can go on?
+    for var i = 0; i < _wants.len; {
+        let w = _wants.data[i];
+        var bad: *Module = null;
+        let r = _ready(w.m, &bad);
+        if r == 0 { i++; continue; }
+        _wants.remove(i);
+        if r == 2 { promise_reject(vm, w.cap, bad.error); } else { enqueue(vm, _loaded, js_obj(w.cap), js_int(w.m as i32), undef(), undef()); }
+    }
+}
+
+// ---- linking --------------------------------------------------------------------------------------------------------
+struct _Found { m: *Module, slot: i32, how: i32, a: *Module, b: *Module }      // slot -1: the namespace of m. how: 0 no such name, 1 found, 2 two export * disagree
+struct _Tried { m: *Module, name: *Str }
+fn _export_of(m: *Module, name: *Str, tried: *Vec<_Tried>, out: *_Found) {     // ResolveExport
+    out.how = 0; out.m = null;
+    for &t in tried.items() { if t.m == m && t.name == name { return; } }
+    tried.push(_Tried { m: m, name: name });
+    for &p in m.exports.items() {
+        if p.name != name || name == null { continue; }
+        if p.ask < 0 { out.m = m; out.slot = p.slot; out.how = 1; return; }
+        let n = m.asks.data[p.ask].m;
+        if p.local == null { out.m = n; out.slot = -1; out.how = 1; return; }
+        _export_of(n, p.local, tried, out);
+        return;
+    }
+    if name == lex_word(Jt.Default) { return; }  // export * leaves the default out
+    var star = _Found { m: null, slot: 0, how: 0, a: null, b: null }; var by: *Module = null;
+    for &p in m.exports.items() {
+        if p.name != null { continue; }
+        let n = m.asks.data[p.ask].m;
+        var f: _Found;
+        _export_of(n, name, tried, &f);
+        if f.how == 2 { *out = f; return; }
+        if f.how == 0 { continue; }
+        if star.how == 0 { star = f; by = n; continue; }
+        if f.m != star.m || f.slot != star.slot { out.how = 2; out.a = by; out.b = n; return; }
+    }
+    *out = star;
+}
+fn _lookup(m: *Module, name: *Str, out: *_Found) { var tried: Vec<_Tried>; _export_of(m, name, &tried, out); tried.free(); }
+fn _missing(vm: *Vm, a: *_Ask, name: *Str, f: *_Found) -> bool {
+    var sb: StrBuf;
+    sb.add("The requested module '"); str_out(a.spec, &sb);
+    if f.how == 0 { sb.add("' does not provide an export named '"); str_out(name, &sb); sb.add("'"); }
+    else { sb.add("' contains conflicting star exports for name '"); str_out(name, &sb); sb.add("'"); if f.a != null && f.b != null { sb.add(" in '"); sb.add(f.a.url); sb.add("' and '"); sb.add(f.b.url); sb.add("'"); } }
+    throw_syntax(vm, sb.str());
+    sb.free();
+    return false;
+}
+fn _link(vm: *Vm, m: *Module) -> bool {          // everything is loaded. false: exception, and nothing has changed
+    var list: Vec<*Module>;
+    _walk++;
+    _below(m, &list);
+    var ok = true;
+    for var i = 0; ok && i < list.len; i++ {     // do all names exist?
+        let x = list.data[i];
+        var f: _Found;
+        for &p in x.exports.items() { if p.ask >= 0 && p.name != null && p.local != null { _lookup(x, p.name, &f); if f.how != 1 { ok = _missing(vm, &x.asks.data[p.ask], p.local, &f); break; } } }
+        for var j = 0; ok && j < x.imports.len; j++ { let p = &x.imports.data[j]; if p.name != null { _lookup(x.asks.data[p.ask].m, p.name, &f); if f.how != 1 { ok = _missing(vm, &x.asks.data[p.ask], p.name, &f); } } }
+    }
+    for var i = 0; ok && i < list.len; i++ { ok = _start(vm, list.data[i]); }                                          // environments and functions
+    if ok {
+        for x in list.items() { x.state = Ms.Linked; }
+        for x in list.items() {
+            for &p in x.imports.items() {
+                let r = vals(p.rec);
+                var f = _Found { m: x.asks.data[p.ask].m, slot: -1, how: 1, a: null, b: null };
+                if p.name != null { _lookup(f.m, p.name, &f); }
+                if f.slot >= 0 { r[0] = cell_val(f.m.env as *Cell); r[1] = js_int(f.slot); } else { r[3] = js_obj(_namespace(vm, f.m)); r[0] = cell_val(p.rec as *Cell); r[1] = js_int(3); }
+            }
+        }
+    }
+    list.free();
+    return ok;
+}
+fn _below(m: *Module, list: *Vec<*Module>) {     // the modules not linked yet, the ones asked for before those that ask
+    if m.state != Ms.Parsed || m.seen == _walk { return; }
+    m.seen = _walk;
+    for var i = 0; i < m.asks.len; i++ { _below(m.asks.data[i].m, list); }
+    list.push(m);
+}
+fn _start(vm: *Vm, m: *Module) -> bool {         // runs the module up to its first statement: that makes its variables and functions
+    if m.env != null { return true; }
+    vm.started = null;
+    let r = run_code(vm, m.code, null, undef(), undef(), undef());
+    if is_exc(r) || vm.started == null { return false; }
+    m.co = vm.started as *JCo; m.env = vm.started_env as *Vals;
+    vm.started = null; vm.started_env = null;
+    return true;
+}
+
+// ---- evaluation -----------------------------------------------------------------------------------------------------
+fn _run_sync(vm: *Vm, m: *Module) -> bool {      // a module without await; false: m.error
+    let p = m.co.promise;
+    promise_handled(p);
+    co_start(vm, m.co);
+    if !vm.aborted && promise_state(p) == 1 { return true; }
+    m.failed = true; m.error = vm.aborted ? undef() : promise_result(p);
+    return false;
+}
+fn _run_async(vm: *Vm, m: *Module) {
+    let p = m.co.promise;
+    promise_handled(p);
+    co_start(vm, m.co);
+    if vm.aborted { return; }
+    promise_react(vm, p, js_obj(data_fn(vm, "", 0, _body_ok, js_int(m as i32))), js_obj(data_fn(vm, "", 1, _body_bad, js_int(m as i32))));
+}
+fn _body_ok(vm: *Vm, this: Val, args: []Val) -> Val { _fulfilled(vm, func_data(vm.callee).data.ptr as *Module); return vm.aborted ? exc() : undef(); }
+fn _body_bad(vm: *Vm, this: Val, args: []Val) -> Val { _rejected(vm, func_data(vm.callee).data.ptr as *Module, arg(args, 0)); return vm.aborted ? exc() : undef(); }
+fn _settled(vm: *Vm, m: *Module) { m.order = -1; m.state = Ms.Done; if m.promise != null { promise_resolve(vm, m.promise, undef()); } }
+fn _fulfilled(vm: *Vm, m: *Module) {
+    if m.state == Ms.Done { return; }
+    _settled(vm, m);
+    var next: Vec<*Module>;
+    _gather(m, &next);
+    // in the order in which they began to wait
+    for i in 1..max(next.len, 1) { let x = next.data[i]; var j = i - 1; while j >= 0 && next.data[j].order > x.order { next.data[j + 1] = next.data[j]; j--; } next.data[j + 1] = x; }
+    for x in next.items() {
+        if x.state == Ms.Done || vm.aborted { continue; }
+        if x.waits { _run_async(vm, x); }
+        else if _run_sync(vm, x) { _settled(vm, x); }
+        else if !vm.aborted { _rejected(vm, x, x.error); }
+    }
+    next.free();
+}
+fn _gather(m: *Module, out: *Vec<*Module>) {
+    for x in m.above.items() {
+        var there = false;
+        for y in out.items() { if x == y { there = true; } }
+        if there || x.root != null && x.root.failed { continue; }
+        x.pending--;
+        if x.pending == 0 { out.push(x); if !x.waits { _gather(x, out); } }
+    }
+}
+fn _rejected(vm: *Vm, m: *Module, e: Val) {
+    if m.state == Ms.Done { return; }
+    m.failed = true; m.error = e; m.state = Ms.Done; m.order = -1;
+    if m.promise != null { promise_reject(vm, m.promise, e); }
+    for x in m.above.items() { _rejected(vm, x, e); }
+}
+fn _inner(vm: *Vm, m: *Module, stack: *Vec<*Module>, at0: i32) -> i32 {        // InnerModuleEvaluation; -1: m or something below it failed, *_why
+    var at = at0;
+    if m.state >= Ms.Running { if m.failed { _why = m.error; return -1; } return at; }
+    if native_full(vm) { throw_deep(vm); _why = take_exc(vm); return -1; }
+    m.state = Ms.Running; m.dfs = at; m.low = at; m.pending = 0;
+    at++;
+    stack.push(m);
+    for var i = 0; i < m.asks.len; i++ {
+        var x = m.asks.data[i].m;
+        at = _inner(vm, x, stack, at);
+        if at < 0 { return -1; }
+        if x.state == Ms.Running { m.low = min(m.low, x.low); }
+        else { if x.root != null { x = x.root; } if x.failed { _why = x.error; return -1; } }
+        if x.order > 0 { m.pending++; x.above.push(m); }
+    }
+    if m.pending > 0 || m.waits { _order++; m.order = _order; if m.pending == 0 { _run_async(vm, m); } }
+    else if !_run_sync(vm, m) { _why = m.error; return -1; }
+    if vm.aborted { _why = undef(); return -1; }
+    if m.low == m.dfs { loop { let x = stack.pop(); x.state = x.order == 0 ? Ms.Done as i32 : x.order < 0 ? Ms.Done as i32 : Ms.Waiting as i32; x.root = m; if x == m { break; } } }
+    return at;
+}
+var _why: Val;
+fn _evaluate(vm: *Vm, m0: *Module) -> *Obj {     // a linked module; gives the promise of it all
+    var m = m0;
+    if m.state >= Ms.Waiting && m.root != null { m = m.root; }
+    if m.promise != null { return m.promise; }
+    let p = promise_new(vm);
+    m.promise = p;
+    if m.state >= Ms.Waiting && (m.failed || m.order <= 0) { if m.failed { promise_reject(vm, p, m.error); } else { promise_resolve(vm, p, undef()); } return p; }
+    var stack: Vec<*Module>;
+    if _inner(vm, m, &stack, 0) < 0 {
+        let e = _why;
+        _why = undef();
+        for x in stack.items() { x.state = Ms.Done; x.failed = true; x.error = e; x.root = x; x.order = -1; }
+        if !vm.aborted { promise_reject(vm, p, e); }
+    } else if m.order == 0 { promise_resolve(vm, p, undef()); }
+    stack.free();
+    return p;
+}
+
+// ---- namespaces -----------------------------------------------------------------------------------------------------
+// An object with a shape of its own: one property per export, in order. Where the variables are is in a Vals cell at
+// data: environment and slot of each; own_look and friends in ops.tlw read through that.
+fn _names(m: *Module, seen: i32, out: *Vec<*Str>) {
+    if m.seen == seen { return; }
+    m.seen = seen;
+    for &p in m.exports.items() { if p.name != null { out.push(p.name); } }
+    for &p in m.exports.items() {
+        if p.name != null { continue; }
+        var more: Vec<*Str>;
+        _names(m.asks.data[p.ask].m, seen, &more);
+        for s in more.items() { if s != lex_word(Jt.Default) { out.push(s); } }
+        more.free();
+    }
+}
+fn _before(a: **Str, b: **Str) -> bool { return str_order(*a, *b) < 0; }
+fn _namespace(vm: *Vm, m: *Module) -> *Obj {
+    if m.ns != null { return m.ns; }
+    var names: Vec<*Str>;
+    _walk++;
+    _names(m, _walk, &names);
+    sort(names.items(), _before);
+    let o = obj_alloc(Cls.Namespace, shape_new(null));
+    m.ns = o;
+    let at = gc_vals(names.len * 2);
+    o.data = at;
+    var n = 0; var last: *Str = null;
+    for s in names.items() {
+        if s == last { continue; }
+        last = s;
+        var f: _Found;
+        _lookup(m, s, &f);
+        if f.how != 1 { continue; }
+        own_add(o, s as PKey, undef(), Pa.Write | Pa.Enum);
+        if f.slot >= 0 { vals(at)[n * 2] = cell_val(f.m.env as *Cell); vals(at)[n * 2 + 1] = js_int(f.slot); }
+        else { let c = gc_vals(1); vals(at)[n * 2] = cell_val(c as *Cell); vals(at)[n * 2 + 1] = js_int(0); vals(c)[0] = js_obj(_namespace(vm, f.m)); }
+        n++;
+    }
+    def(o, sym_to_tag as PKey, js_str(str_utf8("Module")), 0);
+    o.c.flags |= OF.NoExtend;
+    names.free();
+    return o;
+}
+
+// ---- import() and import.meta ----------------------------------------------------------------------------------------
+fn _home(src: *JSource) -> *JSource { var s = src; while s != null && s.module == null && s.by != null { s = s.by; } return s; }
+fn _import_call(vm: *Vm, spec: Val, opts: Val, src0: *void) -> Val {
+    let src = _home(src0 as *JSource);
+    let cap = promise_new(vm);
+    let s = to_str(vm, spec);
+    var kind = 0;
+    if s == null || !_options(vm, opts, &kind) { return vm.aborted ? exc() : _refuse(vm, cap); }
+    var out: StrBuf;
+    if !_resolve_url(vm, s, src == null || str_eq(src.file, "eval") || str_eq(src.file, "anonymous") ? "" : src.file, &out) { out.free(); return _refuse(vm, cap); }
+    let m = _get(vm, out.str(), kind);
+    out.free();
+    _wants.push(_Want { m: m, cap: cap });
+    _look(vm);
+    return js_obj(cap);
+}
+fn _refuse(vm: *Vm, cap: *Obj) -> Val { promise_reject(vm, cap, take_exc(vm)); return js_obj(cap); }
+fn _options(vm: *Vm, v: Val, kind: *i32) -> bool {                   // the second argument: {with: {type: "json"}}
+    if is_undef(v) { return true; }
+    if !is_obj(v) { throw_type(vm, "The second argument of import() must be an object"); return false; }
+    let w = get(vm, v, atom("with"));
+    if is_exc(w) { return false; }
+    if is_undef(w) { return true; }
+    if !is_obj(w) { throw_type(vm, "The 'with' option of import() must be an object"); return false; }
+    let ks = own_keys(vm, as_obj(w), KeysOf.Strings | KeysOf.EnumOnly);
+    if ks == null { return false; }
+    var bad: *Str = null;
+    for i in 0..ks.elen {
+        let k = as_str(ks.elems[i]);
+        var x: u32 = 0; let key = str_key(k, &x);
+        let t = get_key(vm, w, key, x);
+        if is_exc(t) { return false; }
+        if !is_str(t) { throw_type(vm, "Import attribute value must be a string"); return false; }
+        if str_is(k, "type") { *kind = str_is(str_flat(as_str(t)), "json") ? 1 : 2; } else if bad == null { bad = k; }
+    }
+    if bad != null { throw_named(vm, vm.type_error, "Import attribute '", bad, "' is not supported"); return false; }
+    return true;
+}
+fn _loaded(vm: *Vm, a: *Val) {                   // a job: all files for an import() are here
+    let cap = as_obj(a[0]); let m = a[1].ptr as *Module;
+    if !_link(vm, m) { if !vm.aborted { promise_reject(vm, cap, take_exc(vm)); } return; }
+    let p = _evaluate(vm, m);
+    if vm.aborted { return; }
+    let c = gc_vals(2);
+    vals(c)[0] = a[0]; vals(c)[1] = a[1];
+    promise_react(vm, p, js_obj(data_fn(vm, "", 0, _import_ok, cell_val(c as *Cell))), js_obj(data_fn(vm, "", 1, _import_bad, cell_val(c as *Cell))));
+}
+fn _import_ok(vm: *Vm, this: Val, args: []Val) -> Val { let c = vals(func_data(vm.callee).data.ptr as *Vals); promise_resolve(vm, as_obj(c[0]), js_obj(_namespace(vm, c[1].ptr as *Module))); return undef(); }
+fn _import_bad(vm: *Vm, this: Val, args: []Val) -> Val { let c = vals(func_data(vm.callee).data.ptr as *Vals); promise_reject(vm, as_obj(c[0]), arg(args, 0)); return undef(); }
+
+fn _meta(vm: *Vm, src: *void) -> Val {
+    let s = _home(src as *JSource); let m = s.module as *Module;
+    if m == null { return undef(); }
+    if m.meta == null {
+        let o = obj_with(vm, Cls.Object, null);
+        m.meta = o;
+        def(o, atom("url"), js_str(str_utf8(m.url)), Pa.All);
+        def(o, atom("resolve"), js_obj(data_fn(vm, "resolve", 1, _meta_resolve, js_int(m as i32))), Pa.All);
+    }
+    return js_obj(m.meta);
+}
+fn _meta_resolve(vm: *Vm, this: Val, args: []Val) -> Val {
+    let m = func_data(vm.callee).data.ptr as *Module;
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    var out: StrBuf;
+    let r = _resolve_url(vm, s, m.url, &out) ? js_str(str_utf8(out.str())) : exc();
+    out.free();
+    return r;
+}
+
+// ---- for the host ----------------------------------------------------------------------------------------------------
+// Numbers stand for modules. After any of these, as after every call into the engine: run_jobs(vm)
+fn module_open(vm: *Vm, url: str) -> i32 { return _number(_get(vm, url, 0)); }
+fn module_inline(vm: *Vm, text: str, base_url: str, line: i32) -> i32 {        // not in the map: nobody can import it
+    let m = _module(base_url, -1);
+    let n = _modules.len;
+    _read(vm, m, text, line);
+    return n;
+}
+fn _number(m: *Module) -> i32 { for i, x in _modules.items() { if x == m { return i + 1; } } return 0; }
+fn module_state(vm: *Vm, id: i32) -> i32 {       // 0 still loading, 1 ready to run, 2 failed: see module_error
+    let m = _modules.data[id - 1];
+    var bad: *Module = null;
+    if m.failed && m.state <= Ms.Parsed { return 2; }
+    let r = _ready(m, &bad);
+    if r == 2 { m.failed = true; m.error = bad.error; }
+    if r == 1 && m.state == Ms.Parsed && !_link(vm, m) { m.failed = true; m.error = take_exc(vm); return 2; }
+    return r;
+}
+// An on_resolve for hosts whose addresses are names of files: "./x.js" and "../x.js" are looked for next to `from`
+fn module_file(vm: *Vm, spec: str, from: str, out: *StrBuf) -> bool {
+    if spec.len > 0 && spec[0] == '/' { out.add(spec); return true; }
+    if !str_starts(spec, "./") && !str_starts(spec, "../") { return false; }
+    var dir = _folder(from); var s = spec;
+    loop {
+        let e = str_find_char(s, '/', 0); let part = e < 0 ? s : s[..e];
+        if part == ".." && dir.len > 1 { dir = _folder(dir[..dir.len - 1]); } else if part != "." && part.len > 0 && part != ".." { break; }
+        if e < 0 { s = ""; break; }
+        s = s[e + 1..];
+    }
+    out.add(dir);
+    loop {                                       // the dots further on
+        let e = str_find_char(s, '/', 0); let part = e < 0 ? s : s[..e];
+        if part == ".." { let t = out.str(); out.len = _folder(t[..max(t.len - 1, 0)]).len; }
+        else if part != "." { out.add(part); if e >= 0 { out.add("/"); } }
+        if e < 0 { break; }
+        s = s[e + 1..];
+    }
+    return true;
+}
+fn _folder(p: str) -> str { var n = p.len; while n > 0 && p[n - 1] != '/' { n--; } return p[..n]; }
+fn module_error(vm: *Vm, id: i32) -> Val { return _modules.data[id - 1].error; }
+fn module_run(vm: *Vm, id: i32) -> Val {         // the promise of its evaluation; undefined if it can't be run
+    let m = _modules.data[id - 1];
+    if module_state(vm, id) != 1 { return undef(); }
+    let p = _evaluate(vm, m);
+    return vm.aborted ? exc() : js_obj(p);
+}

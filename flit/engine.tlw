@@ -1,0 +1,102 @@
+// The engine as a whole: what the browser and the command line tool import.
+import "flit/ops.tlw";
+import "flit/builtins.tlw";
+import "flit/compile_st.tlw";
+import "flit/vm.tlw";
+import "flit/module.tlw";
+
+fn _quick(o: *Obj, name: str) -> *Obj {
+    let f = data_of(o, atom(name) as PKey);
+    if !is_obj(f) { return null; }
+    as_obj(f).c.flags |= OF.Quick;
+    return as_obj(f);
+}
+fn vm_new() -> *Vm {
+    let vm = new Vm;
+    gc_init(vm);
+    gc_off++;                                    // nothing is garbage yet, and much isn't linked up yet
+    str_init();
+    obj_init(vm);
+    builtins_init(vm);
+    let m = data_of(vm.global, atom("Math") as PKey); let f = is_obj(m) ? data_of(as_obj(m), atom("imul") as PKey) : undef();
+    if is_obj(f) { vm.imul = as_obj(f); }
+    vm.char_code = _quick(vm.string_proto, "charCodeAt");
+    for s in ["charAt", "at", "codePointAt", "slice", "substring", "substr"] { _quick(vm.string_proto, s); }
+    for s in ["push", "pop", "at"] { _quick(vm.array_proto, s); }
+    for s in ["exec", "test"] { _quick(vm.regexp_proto, s); }        // the matcher counts for itself
+    lex_init();
+    word_target = keep_key("new.target") as *Str; word_func = keep_key("%func") as *Str; word_gone = keep_key("%gone") as *Str; word_apply = keep_key("apply") as *Str; word_call = keep_key("call") as *Str;
+    vm_start(vm);
+    module_setup(vm);
+    gc_off--;
+    return vm;
+}
+fn vm_free(vm: *Vm) { module_end(); gc_shutdown(); jit_end(); vm_end(vm); vm.jobs.free(); free(vm); }
+
+// Global code; returns the value of the last expression
+struct _Script { src: str, file: str, line: i32 }
+fn _script(vm: *Vm, x: *void) -> Val {
+    let s = x as *_Script;
+    let code = compile_script(vm, source_new(s.src, s.file, s.line), Jf.Program, null);
+    if code == null { return exc(); }
+    return run_code(vm, code, null, js_obj(vm.global), undef(), undef());
+}
+fn eval_script(vm: *Vm, src: str, file: str, line: i32) -> Val { var s = _Script { src: src, file: file, line: line }; return guard(vm, &s, _script, guard_exc); }
+// new Function / event handler attributes. kind: 0 normal, 1 generator, 2 async, 3 async generator
+fn compile_function(vm: *Vm, params: str, body: str, name: str, kind: i32) -> Val {
+    var sb: StrBuf;
+    sb.add("(");
+    if (kind & 2) != 0 { sb.add("async "); }
+    sb.add("function");
+    if (kind & 1) != 0 { sb.add("*"); }
+    sb.add(" "); sb.add(name); sb.add("("); sb.add(params); sb.add("\n) {\n"); sb.add(body); sb.add("\n})");
+    let code = compile_script(vm, _made(vm, sb.str(), "anonymous"), Jf.Program | Jf.NewFunction, null);
+    sb.free();
+    if code == null { return exc(); }
+    return run_code(vm, code, null, js_obj(vm.global), undef(), undef());
+}
+fn _made(vm: *Vm, src: str, file: str) -> *JSource {                 // a source made by the running code
+    let s = source_new(src, file, 1); let c = frame_code(vm.fp);
+    if c != null { s.by = c.src; }
+    return s;
+}
+fn syntax_failed(vm: *Vm, src: *JSource, msg: str, at: i32) {        // called by the compiler
+    let e = error_new(vm, vm.syntax_error, str_utf8(msg));
+    var sb: StrBuf;
+    sb.add("SyntaxError: "); sb.add(msg); sb.add("\n    at "); source_place(src, at, &sb);
+    stack_lines(vm, &sb, 10, null);
+    def(e, k_stack, js_str(str_utf8(sb.str())), Pa.Hidden);
+    sb.free();
+    vm.exc = js_obj(e);
+}
+
+// ---- eval ------------------------------------------------------------------------------------------------------------
+fn _eval(vm: *Vm, v: Val, flags: i32, scopes: *Vals, env: *Cell, this: Val, func: Val) -> Val {
+    if !is_str(v) { return v; }
+    var sb: StrBuf;
+    str_out_all(as_str(v), &sb);
+    let code = compile_script(vm, _made(vm, sb.str(), "eval"), Jf.Eval | flags, scopes);
+    sb.free();
+    if code == null { return exc(); }
+    return run_code(vm, code, env, this, func, undef());
+}
+fn js_eval(vm: *Vm, this: Val, args: []Val) -> Val { return eval_indirect(vm, arg(args, 0)); }     // the global function
+fn eval_indirect(vm: *Vm, v: Val) -> Val { return _eval(vm, v, 0, null, null, js_obj(vm.global), undef()); }
+// eval called by its name: sees the variables of the running function (frame at fp, innermost environment env)
+fn eval_direct(vm: *Vm, v: Val, scopes: *Vals, env: *Cell, flags: i32, fp: *Val) -> Val {
+    return _eval(vm, v, flags, scopes, env, scopes == null ? js_obj(vm.global) : *fp, *(fp - 3));
+}
+
+// "TypeError: …\n    at f (file:line:column)" for the console
+fn error_text(vm: *Vm, v: Val, sb: *StrBuf) {
+    if is_obj(v) && as_obj(v).c.cls == Cls.Error {
+        let s = data_of(as_obj(v), k_stack);
+        if is_str(s) && as_str(s).len > 0 { str_out(as_str(s), sb); return; }
+        let keep = vm.exc;
+        let t = to_str(vm, v);
+        vm.exc = keep;
+        if t != null { str_out(t, sb); return; }
+    }
+    sb.add("Uncaught ");
+    if is_str(v) { str_out(as_str(v), sb); } else { describe_val(vm, v, sb); }
+}

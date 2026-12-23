@@ -1,0 +1,1360 @@
+// Translates functions that run often from bytecode into Wick instructions, which the machine translates once more. One
+// instruction of bytecode becomes a short piece for the values it usually sees, and a way out ("stub", behind the
+// function's code) that does it with the interpreter's helpers for all others (flit/jit_run.tlw).
+//
+// The frame is the interpreter's, so either can take over at any instruction. Inside a stretch of code without entries
+// from elsewhere, registers of the frame are kept in machine registers (_st) and written back only when somebody else may
+// look: before calls, jumps and, in the stubs, before the helper. What is dead by then is never written (_bef: liveness).
+//
+// Types: an instruction assumes what it has seen so far (ints; doubles if the interpreter marked it so: AddF, or the c
+// field = 1), and what follows builds on that. If a stub finds something else, the function goes on in the interpreter
+// (jit_bail), the instruction gets a hint, and the next call translates anew. _cls holds what all writes to
+// a register of the frame agree on: such variables need no tests at all.
+import "flit/ops.tlw";
+import "flit/vm.tlw";
+import "flit/jit_run.tlw";
+
+enum _O {
+    Add = 1, Sub, Mul, Mulh, And = 0x0A, Or, Xor, Shl, Shr, Sar, Seq = 0x11, Slt = 0x13, Sltu, Sle, Min = 0x17, Max, Addi = 0x20, Andi = 0x22, Ori, Xori, Shli, Shri, Sari, Slti, Sltui, Seqi, Snei, Lis, Li,
+    Lw = 0x30, Lbu = 0x34, Sw, Sh, Sb, Fld, Fst, Lwx = 0x3C, Lhx, Lhux, Lbx, Lbux, Swx, Shx, Sbx, Fldx, Fstx, Flwx, Fswx, Beq = 0x50, Bne, Blt, Bge, Bltu, Bgeu, J, Call, Callr, Jr, Ret, Switch,
+    Fadd = 0x60, Fsub, Fmul, Fdiv, Fneg = 0x67, Fmov = 0x6D, Feq = 0x70, Flt, Fle, Fitod, Futod, Fdtoi, Fdtoim = 0x77, Fgethi = 0x79, Fmake
+}
+const _A0 = 1; const _A1 = 2; const _A2 = 3; const _A3 = 4; const _FP = 15; const _AT = 28; const _SP = 30; const _RA = 31;     // free for every piece: a0…a3, at, f0, f1
+const _P0 = 5; const _P1 = 15; const _F0 = 2; const _F1 = 8;                              // a4…t5 and f2…f7 hold registers of the frame
+const _MOST = 36000;                             // instructions; the machine translates at most 40,000 in one piece
+const _NUM = 1;                                  // a tag that stands for "a number, Int or double"
+
+// ---- memory for the code: pieces of blocks that go back when the last piece is given up --------------------------
+struct _Block { next: *_Block, at: i32, used: i32, live: i32 }
+const _BLOCK = 65536;
+var _blocks: *_Block; var jit_bytes: i32;
+var jit_off: bool;                               // for tests: interpret everything
+fn _code_get(n: i32) -> i32 {
+    let need = (n + 15) & ~15;
+    if jit_bytes + need > 3 << 20 { return 0; }
+    var b = _blocks;
+    if b == null || b.used + need > _BLOCK {
+        let size = max(_BLOCK, (need + 4095) & ~4095);
+        let p = code_mem(0, size, 0);
+        if p <= 0 { return 0; }
+        let x = new _Block { at: p, next: _blocks };
+        if need > _BLOCK / 2 && b != null { x.next = b.next; b.next = x; } else { _blocks = x; }
+        b = x;
+    }
+    let at = b.at + b.used;
+    b.used += need; b.live += need; jit_bytes += need;
+    return at;
+}
+fn _code_put(at: i32, n: i32) {
+    let need = (n + 15) & ~15;
+    var up: *_Block = null; var b = _blocks;
+    while b != null && (at < b.at || at >= b.at + max(b.used, 1)) { up = b; b = b.next; }
+    if b == null { return; }
+    b.live -= need; jit_bytes -= need;
+    if b.live == 0 && b != _blocks { if up != null { up.next = b.next; } code_mem(1, b.at, 0); free(b); }
+}
+fn nat_free(n0: *Nat) { var n = n0; while n != null { let x = n.next; _code_put(n.mem, n.size); if n.sites != null { free(n.sites); } if n.osr != null { free(n.osr); } free(n); n = x; } }
+fn jit_end() { while _blocks != null { let b = _blocks; _blocks = b.next; code_mem(1, b.at, 0); free(b); } jit_bytes = 0; }
+// An assumption was wrong: be more careful with this instruction and translate again
+// hints: the least mode (see _mode) in bits 0 to 2, the one it was translated with in 4 to 7, kind of elements in 8 to 12 (elem_kind)
+var jit_floor: i32;                              // how low the stack pointer may be where a translation is entered, once there is one
+fn jit_doubt(code: *JCode, pc: i32) {
+    _code = code; _ip = code.start;
+    let h = code.hints + pc; let was = (*h >> 4 & 15) as i32;
+    if _mode(pc) <= was && was < 2 { *h = (*h & 0xFF00) | (was << 4 | was + 1) as u16; }
+    jit_again(code);
+}
+fn jit_again(code: *JCode) { code.jit = null; code.tries++; }
+
+// ---- the bytecode: length, effects ------------------------------------------------------------------------------
+var _code: *JCode; var _ip: *u32; var _n: i32; var _regs: i32; var _shy: bool;                          // _shy: translated often enough, assume nothing more
+var _len: i32; var _to: i32; var _open: bool; var _ok: bool;                             // of the instruction looked at: words, target of its jump or -1, does it go on to the next?
+var _rd: [8]u32; var _wr: [8]u32;
+fn _r(i: i32) { _rd[i >> 5] |= 1 << (i & 31); }
+fn _w(i: i32) { _wr[i >> 5] |= 1 << (i & 31); }
+fn _offset(pc: i32) -> i32 { return pc + (_ip[pc] as i32 >> 2); }
+fn _look(pc: i32) {
+    let w = _ip[pc]; let op = (w & 255) as i32;
+    let a = ((w >> 8) & 255) as i32; let b = ((w >> 16) & 255) as i32; let c = (w >> 24) as i32;
+    _len = 1; _to = -1; _open = true;
+    for i in 0..8 { _rd[i] = 0; _wr[i] = 0; }
+    match op {
+        Bc.Nop, Bc.Loop => {}
+        Bc.Mov, Bc.Not, Bc.Neg, Bc.Plus, Bc.BNot, Bc.Typeof, Bc.Inc, Bc.Dec, Bc.Numeric, Bc.ShlI, Bc.ShrI, Bc.UshrI, Bc.ToStr, Bc.LoadFields, Bc.WithObj => { _r(b); _w(a); }
+        Bc.LoadInt, Bc.LoadUndef, Bc.LoadNull, Bc.LoadBool, Bc.LoadHole, Bc.LoadTarget, Bc.LoadFunc, Bc.Catch, Bc.NewObj, Bc.Meta => _w(a),
+        Bc.LoadK, Bc.RegExp => { _w(a); _len = 3; }
+        Bc.TmplObj, Bc.PrivNew, Bc.NewArr, Bc.GetImport, Bc.GetUpW, Bc.DelName => { _w(a); _len = 2; }
+        Bc.UndefN => { for i in 0..b { _w(a + i); } }
+        Bc.Add, Bc.Sub, Bc.Mul, Bc.Div, Bc.Mod, Bc.Pow, Bc.BAnd, Bc.BOr, Bc.BXor, Bc.Shl, Bc.Shr, Bc.Ushr, Bc.AddF, Bc.AddX, Bc.SubF, Bc.MulF, Bc.Eq, Bc.Ne, Bc.Seq, Bc.Sne, Bc.Lt, Bc.Le, Bc.Gt, Bc.Ge,
+        Bc.In, Bc.InstanceOf, Bc.GetElem, Bc.GetElemA, Bc.GetElemW, Bc.GetElemB, Bc.GetElemF, Bc.GetElemX, Bc.GetElemT, Bc.GetElemS, Bc.GetElemI, Bc.GetElemSI, Bc.ObjRest, Bc.GetSuper, Bc.PrivGet, Bc.PrivHas, Bc.DelElem => { _r(b); _r(c); _w(a); }
+        Bc.AddI, Bc.SubI, Bc.MulI, Bc.BAndI, Bc.BOrI, Bc.BXorI, Bc.ShrAnd, Bc.UshrAnd, Bc.GetEnvW, Bc.DelProp => { _r(b); _w(a); _len = 2; }
+        Bc.ShrAnd2 => { _r(b); _w(a); _w((_ip[pc + 2] & 255) as i32); _len = 3; }
+        Bc.Jmp, Bc.LoopJ => { _to = _offset(pc + 1); _len = 2; _open = false; }
+        Bc.JT, Bc.JF, Bc.JNullish, Bc.JNotNullish, Bc.JUndef, Bc.JNotUndef => { _r(a); _to = _offset(pc + 1); _len = 2; }
+        Bc.LoopLt => { _r(a); _r(b); _w(a); _to = _offset(pc + 1); _len = 2; }
+        Bc.LoopLtI => { _r(a); _w(a); _to = _offset(pc + 2); _len = 3; }
+        Bc.AddLoop => { _r(a); _w(a); _to = _offset(pc + 2); _len = 3; _open = false; }
+        Bc.Switch, Bc.SwitchM => { _r(a); _len = 4 + _ip[pc + 2] as i32; _open = false; }
+        Bc.GetProp, Bc.GetOwn, Bc.GetProto, Bc.GetStr, Bc.GetLen => { _r(b); _w(a); _len = 5; }
+        Bc.GetMeth, Bc.MethOwn, Bc.MethProto, Bc.MethStr => { _r(b); _w(a); _w(a + 3); _len = 5; }
+        Bc.SetProp, Bc.SetOwn, Bc.SetAdd, Bc.InitProp, Bc.InitAdd => { _r(a); _r(b); _len = 5; }
+        Bc.SetElem, Bc.SetElemA, Bc.SetElemW, Bc.SetElemB, Bc.SetElemF, Bc.SetElemX, Bc.DefElem, Bc.SetSuper, Bc.PrivSet => { _r(a); _r(b); _r(c); }
+        Bc.GetGlobal, Bc.GlobalHit => { _w(a); _len = 4; }
+        Bc.SetGlobal, Bc.GlobalSet => { _r(a); _len = 4; }
+        Bc.GetEnv => { _r(b); _w(a); }
+        Bc.SetEnv, Bc.ArrPush, Bc.ArrSpread, Bc.ObjSpread, Bc.SetProtoOf, Bc.NameFn, Bc.SetFields => { _r(a); _r(b); }
+        Bc.GetUp => _w(a),
+        Bc.SetUp, Bc.CheckThis, Bc.ArrHole, Bc.CheckObj => _r(a),
+        Bc.SetEnvW => { _r(a); _r(b); _len = 2; }
+        Bc.SetUpW, Bc.CheckHole, Bc.DeclVar, Bc.DeclFunc, Bc.InitLex, Bc.NeedObj => { _r(a); _len = 2; }
+        Bc.DeclLex => { _len = 2; }
+        Bc.ToKey, Bc.Import => { _r(b); if c != NO_REG { _r(c); } _w(a); }
+        Bc.Call, Bc.New, Bc.CallSpread, Bc.NewSpread, Bc.SuperCall, Bc.SuperSpread => { _r(b); _r(b + 3); for i in 0..op == Bc.CallSpread || op == Bc.NewSpread || op == Bc.SuperSpread ? 1 : c { _r(b + 4 + i); } _w(a); }
+        Bc.Ret => { _r(a); _r(0); _open = false; }
+        Bc.RetUndef => { _r(0); _open = false; }
+        Bc.SloppyThis => { _r(0); _w(0); }
+        Bc.NewEnv, Bc.Closure => { if b != NO_REG { _r(b); } _w(a); _len = 2; }
+        Bc.CopyEnv, Bc.CtorRet => { _r(a); _r(0); _w(a); }
+        Bc.Args => { for i in 0..8 { _rd[i] = 0xFFFFFFFF; } if b != NO_REG { _w(b); } if a != NO_REG { _w(a); } _len = 2; }
+        Bc.MapArgs => { _r(a); _r(c); _len = 1 + b; }
+        Bc.EvalVar => { _r(a); if b != NO_REG { _r(b); } _len = 2; }
+        Bc.ThrowConst => { _open = false; }
+        Bc.Throw => { _r(a); _open = false; }
+        Bc.DefMethod, Bc.PrivAdd => { _r(a); _r(b); _r(c); _len = 2; }
+        Bc.ClassNew => { if b != NO_REG { _r(b); } if c != NO_REG { _r(c); } _w(a); _w(a + 1); _len = 2; }
+        Bc.IterOpen, Bc.ForInOpen => { _r(b); _w(a); _w(a + 1); _w(a + 2); }
+        Bc.IterNext, Bc.ForInNext => { _r(b); _r(b + 1); _r(b + 2); _w(a); _w(b); _w(b + 1); _w(b + 2); _r(a); _to = _offset(pc + 1); _len = 2; }       // a: keeps its value at the end
+        Bc.IterStep, Bc.IterRest => { _r(b); _r(b + 1); _r(b + 2); _w(a); _w(b); _w(b + 1); _w(b + 2); }
+        Bc.IterClose, Bc.IterQuiet => { _r(a); _r(a + 1); _r(a + 2); _w(a); _w(a + 1); _w(a + 2); }
+        else => {
+            if op >= Bc.JLt && op <= Bc.JSne { _r(a); _r(b); _to = _offset(pc + 1); _len = 2; }
+            else if op >= Bc.JLtI && op <= Bc.JSneI { _r(a); _to = _offset(pc + 2); _len = 3; }
+            else { _ok = false; }                // coroutines, `with`, direct eval
+        }
+    }
+}
+fn _mode(pc: i32) -> i32 {                       // 0: made for ints, 1: for doubles, 2: for anything
+    let w = _ip[pc]; let op = (w & 255) as i32;
+    var m = 0;
+    match op {
+        Bc.AddF, Bc.SubF, Bc.MulF, Bc.Div, Bc.GetElemF => { m = 1; }
+        Bc.AddX, Bc.Pow => { m = 2; }
+        Bc.AddI, Bc.SubI, Bc.MulI, Bc.BAndI, Bc.BOrI, Bc.BXorI, Bc.Inc, Bc.Dec, Bc.Neg, Bc.LoopLt, Bc.LoopLtI => { m = (w >> 24) as i32 & 1; }
+        else => { if op >= Bc.JLt && op <= Bc.JSneI { m = (w >> 24) as i32 & 1; } }
+    }
+    return max(m, (*(_code.hints + pc) & 7) as i32);
+}
+
+// ---- what is known before a line is translated ----------------------------------------------------------------------
+var _bef: []u32;                                 // eight words for each word of the bytecode: registers that are still read from here on
+var _lead: []u8;                                 // 1: something jumps here; 2: backwards; 4: an instruction starts here
+var _todo: Vec<i32>;
+fn _unseen(pc: i32) -> bool {                    // an instruction the interpreter would have changed, had it ever run it
+    let w = _ip[pc];
+    match (w & 255) as i32 {
+        Bc.GetElem, Bc.SetElem => return true,
+        Bc.GetProp, Bc.GetMeth => return (w >> 24 & 1) == 0,
+        Bc.SetProp => return (w >> 24 & 2) == 0,
+        Bc.GetGlobal, Bc.SetGlobal => return (w >> 16 & 2) == 0,
+        else => return false,
+    }
+}
+fn _cold(pc0: i32) -> bool {                     // does the stretch from here to the next jump have one?
+    var pc = pc0; var cold = false;
+    loop {
+        if _unseen(pc) { cold = true; break; }
+        _look(pc);
+        let op = (_ip[pc] & 255) as i32;
+        if !_open || _to >= 0 { break; }
+        pc += _len;
+        if pc >= _n || (_lead[pc] & 1) != 0 { break; }
+    }
+    return cold;
+}
+fn _reach(pc: i32) { if (_lead[pc] & 8) == 0 { _lead[pc] |= 8; _todo.push(pc); } }
+fn _spread() {                                   // marks what can be reached without cold stretches (8), and those (16)
+    _reach(0);
+    while _todo.len > 0 {
+        let start = _todo.pop(); var pc = start;
+        if _cold(pc) { _lead[pc] |= 16; continue; }
+        loop {
+            _look(pc);
+            let op = (_ip[pc] & 255) as i32; let h = _handler(pc);
+            if h >= 0 { _reach(_handler_at(h)); }
+            if _to >= 0 { _reach(_to); }
+            if op == Bc.Switch || op == Bc.SwitchM { for i in 3.._len { _reach(_offset(pc + i)); } }
+            if !_open { break; }
+            pc += _len;
+            if (_lead[pc] & 1) != 0 || _to >= 0 { _reach(pc); break; }
+            _lead[pc] |= 8;
+        }
+    }
+}
+var _cls: [256]u8;                               // what a register holds wherever it is written: 0 nothing, 1 Int, 2 a number, 3 anything
+fn _handler(pc: i32) -> i32 {                    // number of the handler for an exception at pc, or -1
+    if _code.handlers == null { return -1; }
+    let h = raw(_code.handlers) as *JHandler;
+    for i in 0.._code.handlers.n / sizeof(JHandler) { if pc >= h[i].start && pc < h[i].end { return i; } }
+    return -1;
+}
+fn _handler_at(i: i32) -> i32 { return (raw(_code.handlers) as *JHandler)[i].target; }
+fn _merge(to: *[8]u32, pc: i32) { if pc < _n { for i in 0..8 { (*to)[i] |= _bef[pc * 8 + i]; } } }
+fn _after(pc: i32, out: *[8]u32) {               // registers still read after the instruction _look has just seen
+    for i in 0..8 { (*out)[i] = 0; }
+    if _open { _merge(out, pc + _len); }
+    if _to >= 0 { _merge(out, _to); }
+    let op = (_ip[pc] & 255) as i32;
+    if op == Bc.Switch || op == Bc.SwitchM { for i in 3..4 + _ip[pc + 2] as i32 { _merge(out, _offset(pc + i)); } }
+    let h = _handler(pc);
+    if h >= 0 { _merge(out, _handler_at(h)); }
+}
+fn _survey() -> bool {                           // entries, liveness and classes; false: can't be translated
+    var pc = 0; _ok = true; _nsites = 0; _nosr = 0;
+    while pc < _n {
+        _look(pc);
+        if !_ok || pc + _len > _n { return false; }
+        _lead[pc] |= 4;
+        let op = (_ip[pc] & 255) as i32;
+        if _to >= 0 { if _to >= _n { return false; } if _to <= pc && (_lead[_to] & 2) == 0 { _nosr++; } _lead[_to] |= _to <= pc ? 3 : 1; }
+        if op == Bc.Loop && pc + 1 < _n && (_lead[pc + 1] & 2) == 0 { _nosr++; _lead[pc + 1] |= 3; }                       // the interpreter comes here with the test still to do
+        if op == Bc.Switch || op == Bc.SwitchM { for i in 3.._len { let t = _offset(pc + i); if t < 0 || t >= _n { return false; } _lead[t] |= 1; } }
+        if op >= Bc.GetProp && op <= Bc.InitAdd { _nsites++; }
+        pc += _len;
+    }
+    if _code.handlers != null { for i in 0.._code.handlers.n / sizeof(JHandler) { _lead[_handler_at(i)] |= 1; } }
+    _spread();
+    var out: [8]u32;
+    for round in 0..30 {
+        var same = true;
+        for var p = _n - 1; p >= 0; p-- {
+            if (_lead[p] & 4) == 0 { continue; }
+            _look(p); _after(p, &out);
+            for i in 0..8 { let x = _rd[i] | (out[i] & ~_wr[i]); if x != _bef[p * 8 + i] { _bef[p * 8 + i] = x; same = false; } }
+        }
+        if same { break; }
+        if round == 29 { for i in 0.._bef.len { _bef[i] = 0xFFFFFFFF; } }
+    }
+    for i in 0..256 { _cls[i] = i <= _code.nparams || (_bef[i >> 5] >> (i & 31) & 1) != 0 ? 3 : 0; }
+    loop {
+        var same = true;
+        pc = 0;
+        while pc < _n {
+            _look(pc);
+            if (_lead[pc] & 24) != 8 { pc += _len; continue; }                             // code nobody enters
+            let t = _result(pc) as u8;
+            for i in 0..8 { if _wr[i] != 0 { for j in 0..32 { if (_wr[i] >> j & 1) != 0 && _cls[i * 32 + j] < t { _cls[i * 32 + j] = t; same = false; } } } }
+            pc += _len;
+        }
+        if same { break; }
+    }
+    return true;
+}
+fn _result(pc: i32) -> i32 {                     // class of what an instruction writes, given the classes so far
+    let w = _ip[pc]; let op = (w & 255) as i32; let m = _mode(pc);
+    let b = _cls[(w >> 16) & 255] as i32; let c = _cls[w >> 24] as i32;
+    match op {
+        Bc.Mov => return b,
+        Bc.LoadInt, Bc.ShrAnd, Bc.ShrAnd2, Bc.BAndI, Bc.BOrI, Bc.BXorI, Bc.ShlI, Bc.ShrI, Bc.GetElemI, Bc.GetElemSI => return 1,
+        Bc.UshrAnd => return 1,
+        Bc.LoadK => { let t = _ip[pc + 2] as i32; return t == Vt.Int ? 1 : num_tag(t) ? 2 : 3; }
+        Bc.BAnd, Bc.BOr, Bc.BXor, Bc.Shl, Bc.Shr => return m < 2 && !_shy ? 1 : 3,                           // two BigInts make a BigInt
+        Bc.AddI, Bc.SubI, Bc.MulI, Bc.Inc, Bc.Dec, Bc.Neg, Bc.Add, Bc.Sub, Bc.Mul => return _shy ? 3 : m + 1,
+        Bc.LoopLt, Bc.LoopLtI => return _shy ? 3 : m + 1,
+        Bc.AddLoop, Bc.Mod, Bc.BNot => return m == 0 && !_shy ? 1 : 3,
+        Bc.AddF, Bc.SubF, Bc.MulF, Bc.Div => return m == 1 && !_shy ? 2 : 3,
+        Bc.GetElemA, Bc.GetElemW, Bc.GetElemB, Bc.GetElemF, Bc.GetElemX, Bc.GetElemT => return _elem_num(pc, op) ? 2 : 3,
+        Bc.Ushr, Bc.UshrI => return m < 2 && !_shy ? m + 1 : 3,
+        else => return 3,
+    }
+}
+
+// ---- writing instructions -------------------------------------------------------------------------------------------------
+enum _X { Label = 0, Stub, Call, Entry, Fail, Osr }   // a place to fill in: j to a line; branch to a stub; call of a helper; entry of a switch; j to the way out for handler `to`
+struct _Fix { at: i32, kind: i32, to: i32, base: i32 }
+var _out: Vec<u32>; var _fix: Vec<_Fix>;
+var _osr: []i32; var _lab: []i32; var _fail: Vec<i32>;            // where the lines begin; where the ways out begin, [0]: without a handler
+fn _e(w: u32) { _out.push(w); }
+fn _abc(op: i32, a: i32, b: i32, c: i32) { _e((op | a << 8 | b << 13 | c << 18) as u32); }
+fn _abi(op: i32, a: i32, b: i32, i: i32) { _e((op | a << 8 | b << 13 | i << 18) as u32); }
+fn _li(r: i32, v: i32) { if v >= -262144 && v < 262144 { _e((_O.Lis | r << 8 | v << 13) as u32); } else { _e((_O.Li | r << 8) as u32); _e(v as u32); } }
+fn _small(i: i32) -> bool { return i >= -8192 && i < 8192; }
+fn _with(op: i32, opi: i32, a: i32, b: i32, i: i32) { if _small(i) { _abi(opi, a, b, i); } else { _li(_AT, i); _abc(op, a, b, _AT); } }
+fn _mark(kind: i32, to: i32) { _fix.push(_Fix { at: _out.len, kind: kind, to: to, base: 0 }); }
+fn _go(pc: i32) { _mark(_X.Label, pc); _e(_O.J as u32); }
+fn _skip(op: i32, a: i32, b: i32, n: i32) { _e((op | a << 8 | b << 13 | n << 18) as u32); }           // a short branch, n words on
+fn _here(at: i32) { _out.data[at] |= ((_out.len - at) << 18) as u32; }                 // the branch at `at` leads here
+fn _jump_if(op: i32, a: i32, b: i32, pc: i32) { _skip(op ^ 1, a, b, 2); _go(pc); }     // op: Beq … Bgeu; the opposites stand side by side
+fn _helper(f: i32, arg: i32) { _li(_A0, arg); _mark(_X.Call, f); _e(_O.Call as u32); }
+
+// ---- registers of the frame in machine registers -------------------------------------------------------------------------
+struct _Reg { tag: i32, pay: i32, tg: i32, fl: i32, dirty: bool }        // tag: what is known, 0 nothing, _NUM a number; machine registers for payload, tag, the number as a double; dirty: not in the frame yet
+var _st: [256]_Reg;
+var _own: [32]i32; var _use: [32]i32; var _fown: [8]i32; var _fuse: [8]i32; var _now: i32;          // register of the frame + 1 it holds; time of last use
+var _live: [8]u32;                               // read after this instruction
+var _bad: bool;                                  // gave up
+fn _alive(r: i32) -> bool { return (_live[r >> 5] >> (r & 31) & 1) != 0; }
+fn _known(r: i32) -> i32 { let c = _cls[r]; return c == 1 ? Vt.Int as i32 : c == 2 ? _NUM : 0; }
+fn _drop(r: i32) {
+    let s = &_st[r];
+    if s.pay != 0 { _own[s.pay] = 0; } if s.tg != 0 { _own[s.tg] = 0; } if s.fl != 0 { _fown[s.fl] = 0; }
+    *s = _Reg { tag: _known(r) };
+}
+fn _store(r: i32, s: *_Reg) {                    // to the frame, in the form the interpreter wants: whole numbers as Int
+    let at = r * 8;
+    if s.pay != 0 {
+        _abi(_O.Sw, s.pay, _FP, at);
+        if s.tag < 0 { _li(_AT, s.tag); _abi(_O.Sw, _AT, _FP, at + 4); } else { _abi(_O.Sw, s.tg, _FP, at + 4); }
+        return;
+    }
+    if s.fl == 0 { return; }
+    let f = s.fl;
+    _abc(_O.Fdtoi, _A0, f, 0); _abc(_O.Fitod, 0, _A0, 0); _abc(_O.Feq, _AT, 0, f);
+    let frac = _out.len; _skip(_O.Beq, _AT, 0, 0);
+    let whole = _out.len; _skip(_O.Bne, _A0, 0, 0);
+    _abc(_O.Fgethi, _AT, f, 0);
+    let minus = _out.len; _skip(_O.Bne, _AT, 0, 0);
+    _here(whole);
+    _abi(_O.Sw, _A0, _FP, at); _li(_AT, -1); _abi(_O.Sw, _AT, _FP, at + 4);
+    let done = _out.len; _e(_O.J as u32);
+    _here(frac); _here(minus);
+    _abi(_O.Fst, f, _FP, at);
+    _abc(_O.Feq, _AT, f, f);
+    let fine = _out.len; _skip(_O.Bne, _AT, 0, 0);
+    _abi(_O.Sw, 0, _FP, at); _li(_AT, 0x7FF80000); _abi(_O.Sw, _AT, _FP, at + 4);      // NaN looks the same everywhere
+    _here(fine);
+    _out.data[done] |= ((_out.len - done) << 8) as u32;
+}
+fn _save(r: i32) { let s = &_st[r]; if s.dirty { _store(r, s); s.dirty = false; } }
+fn _grab() -> i32 {                              // a free machine register, for this instruction at least
+    var best = 0;
+    for w in _P0.._P1 { if _own[w] == 0 && _use[w] != _now { _use[w] = _now; return w; } if _own[w] != 0 && _use[w] != _now && (best == 0 || _use[w] < _use[best]) { best = w; } }
+    if best == 0 || _cur >= 0 || _esc >= 0 { _bad = true; return _P0; }                                  // a stub may rely on it already
+    let r = _own[best] - 1; let s = &_st[r];
+    _save(r);
+    if s.pay == best { s.pay = 0; } else { s.tg = 0; }
+    _own[best] = 0; _use[best] = _now;
+    return best;
+}
+fn _fgrab() -> i32 {
+    var best = 0;
+    for w in _F0.._F1 { if _fown[w] == 0 && _fuse[w] != _now { _fuse[w] = _now; return w; } if _fown[w] != 0 && _fuse[w] != _now && (best == 0 || _fuse[w] < _fuse[best]) { best = w; } }
+    if best == 0 || _cur >= 0 || _esc >= 0 { _bad = true; return _F0; }
+    let r = _fown[best] - 1;
+    if _st[r].pay == 0 || _st[r].tg == 0 && _st[r].tag >= 0 { _save(r); }
+    _st[r].fl = 0; _fown[best] = 0; _fuse[best] = _now;
+    return best;
+}
+fn _pay(r: i32) -> i32 {                         // the machine register with the payload of r
+    let s = &_st[r];
+    if s.pay == 0 { let w = _grab(); _save(r); _abi(_O.Lw, w, _FP, r * 8); s.pay = w; _own[w] = r + 1; }
+    _use[s.pay] = _now;
+    return s.pay;
+}
+fn _tag(r: i32) -> i32 {                         // … with the tag; only where it isn't known
+    let s = &_st[r];
+    if s.tg == 0 { let w = _grab(); _save(r); if s.tag < 0 { _li(w, s.tag); } else { _abi(_O.Lw, w, _FP, r * 8 + 4); } s.tg = w; _own[w] = r + 1; }
+    _use[s.tg] = _now;
+    return s.tg;
+}
+fn _set(r: i32, tag: i32, pay: i32, tg: i32, fl: i32) {              // r has a new value, in registers taken with _grab
+    _drop(r);
+    if !_alive(r) { return; }
+    _st[r] = _Reg { tag: tag, pay: pay, tg: tg, fl: fl, dirty: true };
+    if pay != 0 { _own[pay] = r + 1; } if tg != 0 { _own[tg] = r + 1; } if fl != 0 { _fown[fl] = r + 1; }
+}
+fn _set_int(r: i32, pay: i32) { _set(r, Vt.Int, pay, 0, 0); }
+fn _set_bool(r: i32, pay: i32) { _set(r, Vt.Bool, pay, 0, 0); }
+fn _set_const(r: i32, tag: i32) {                // undefined and the like: written at once
+    _drop(r);
+    if !_alive(r) { return; }
+    _st[r].tag = tag;
+    _abi(_O.Sw, 0, _FP, r * 8); _li(_AT, tag); _abi(_O.Sw, _AT, _FP, r * 8 + 4);
+}
+fn _flush() { for w in _P0.._P1 { if _own[w] != 0 { _save(_own[w] - 1); } } for w in _F0.._F1 { if _fown[w] != 0 { _save(_fown[w] - 1); } } }
+fn _forget() { for w in _P0.._P1 { if _own[w] != 0 { let s = &_st[_own[w] - 1]; s.pay = 0; s.tg = 0; _own[w] = 0; } } for w in _F0.._F1 { if _fown[w] != 0 { _st[_fown[w] - 1].fl = 0; _fown[w] = 0; } } }          // after a call: machine registers are gone, what is known of the values isn't
+fn _clear() { for r in 0.._regs { _drop(r); } }                                  // at an entry: only the frame counts
+
+// ---- ways out ---------------------------------------------------------------------------------------------------------------------
+// A stub is entered from tests of one instruction, before it has changed anything. It writes what is not in the frame yet, lets a
+// helper do the instruction, checks what the code behind it takes for granted (claims), fetches the registers that code has, and goes there.
+struct _Held { r: i32, s: _Reg }
+struct _Claim { r: i32, tag: i32 }
+struct _Stub { pc: i32, f: i32, arg: i32, then: i32, arg2: i32, resume: i32, to: i32, kind: i32, h0: i32, h1: i32, h2: i32, c0: i32, c1: i32, last: i32 }      // last: the latest branch to it (+ 1), and _Fix.base the one before; held h0..h1 before, h1..h2 after; f(arg), then then(arg2); to: line it may jump to
+enum _K { Plain = 0, Switch, Ret, Redo, Tail }
+var _stubs: Vec<_Stub>; var _held: Vec<_Held>; var _claims: Vec<_Claim>;
+var _hard: bool; var _esc: i32;                  // _hard: when a test fails, a guess was wrong, and the interpreter takes over: _esc, a second stub that never comes back
+var _cur: i32; var _pc: i32; var _done: i32;     // stub of the instruction being translated, or -1; stubs up to _done are written
+var _cn: i32; var _c: [8]_Claim;                 // claims of this instruction
+fn _hold() {
+    for w in _P0.._P1 { if _own[w] != 0 { let r = _own[w] - 1; if _st[r].pay == w || _st[r].pay == 0 { _held.push(_Held { r: r, s: _st[r] }); } } }
+    for w in _F0.._F1 { if _fown[w] != 0 { let r = _fown[w] - 1; if _st[r].pay == 0 && _st[r].tg == 0 { _held.push(_Held { r: r, s: _st[r] }); } } }
+}
+fn _new_stub(kind: i32, f: i32) -> i32 {
+    let s = _stubs.add();
+    s.pc = _pc; s.kind = kind; s.f = f; s.arg = (_ip + _pc) as i32; s.to = -1; s.h0 = _held.len;
+    _hold();
+    s.h1 = _held.len;
+    return _stubs.len - 1;
+}
+fn _slow() -> i32 { if _cur < 0 { _cur = _new_stub(_K.Plain, jit_step as i32); } return _cur; }                              // the stub of this instruction: does it with jit_step
+fn _stub() -> *_Stub { let i = _slow(); return _stubs.data + i; }
+fn _branch(i: i32, op: i32, a: i32, b: i32) { let s = _stubs.data + i; _mark(_X.Stub, i); (_fix.data + _fix.len - 1).base = s.last; s.last = _fix.len; _abi(op, a, b, 0); }
+fn _out_if(op: i32, a: i32, b: i32) {            // a branch to it, or to the other one
+    if _hard && !_shy { if _esc < 0 { _esc = _new_stub(_K.Redo, 0); } _branch(_esc, op, a, b); } else { _slow(); _branch(_cur, op, a, b); }
+}
+fn _claim(r: i32, tag: i32) { if _cn < 8 { _c[_cn] = _Claim { r: r, tag: tag }; _cn++; } }
+fn _close() {                                    // the instruction is translated: this is where its stub comes back to
+    if _cur < 0 { return; }
+    let s = _stubs.data + _cur;
+    s.resume = _out.len;
+    _hold();
+    s.h2 = _held.len; s.c0 = _claims.len;
+    for i in 0.._cn { _claims.push(_c[i]); }
+    s.c1 = _claims.len;
+}
+fn _fails(pc: i32) { _mark(_X.Fail, (_ip[pc] & 255) as i32 == Bc.CtorRet ? 0 : _handler(pc) + 1); _e(_O.J as u32); }
+fn _enough(pc: i32) { _abi(_O.Bne, _A0, 0, 2); _fails(pc); _abi(_O.Lw, _FP, _SP, 4); }             // after a helper: 0 is an exception
+fn _leave() { _abi(_O.Lw, _RA, _SP, 0); _abi(_O.Addi, _SP, _SP, 8); _e(_O.Ret as u32); }
+fn _quit(pc: i32) { _helper(jit_bail as i32, (_ip + pc) as i32); _leave(); }
+fn _fetch(h: *_Held, pc: i32) {
+    let at = h.r * 8; let s = &h.s;
+    if s.pay != 0 { _abi(_O.Lw, s.pay, _FP, at); }
+    if s.tg != 0 { _abi(_O.Lw, s.tg, _FP, at + 4); }
+    if s.fl != 0 {                               // a number for certain: it was claimed
+        _abi(_O.Lw, _A0, _FP, at); _abi(_O.Lw, _A1, _FP, at + 4); _li(_AT, -1);
+        _skip(_O.Bne, _A1, _AT, 3); _abc(_O.Fitod, s.fl, _A0, 0); _e((_O.J | 2 << 8) as u32); _abc(_O.Fmake, s.fl, _A0, _A1);
+    }
+}
+fn _write_stubs() {
+    while _done < _stubs.len {
+        let s = _stubs.data[_done];
+        var x = s.last;
+        while x != 0 { let f = _fix.data + (x - 1); if _out.len - f.at > 8000 { _bad = true; } _here(f.at); f.kind = -1; x = f.base; }
+        _done++;
+        for i in s.h0..s.h1 { let h = _held.data + i; if h.s.dirty { _store(h.r, &h.s); } }
+        if s.kind == _K.Tail {
+            _helper(jit_tick as i32, s.arg);
+            _abi(_O.Beq, _A0, 0, 3); _abi(_O.Lw, _FP, _SP, 4); _go(s.to);
+            _helper(jit_poll as i32, s.arg);
+            _enough(s.pc);
+            _abi(_O.Addi, _AT, _A0, -2);
+            let on = _out.len; _skip(_O.Bne, _AT, 0, 0); _helper(jit_leave as i32, (_ip + s.to) as i32); _leave(); _here(on);
+            if (_lead[s.to] & 16) != 0 { _go(s.to); continue; }
+            _abi(_O.Lw, _RA, _SP, 0); _abi(_O.Addi, _SP, _SP, 8); _abi(_O.Addi, _A0, _FP, 0);
+            _mark(_X.Osr, s.to); _e((_O.Li | _AT << 8) as u32); _e(0); _e((_O.Jr | _AT << 8) as u32);
+            continue;
+        }
+        if s.kind == _K.Redo { _li(_A0, s.arg); _mark(_X.Fail, -1); _e(_O.J as u32); continue; }
+        _helper(s.f, s.arg);
+        if s.kind == _K.Ret { _leave(); continue; }
+        if s.kind == _K.Switch { _li(_AT, -2); _skip(_O.Bne, _A0, _AT, 2); _fails(s.pc); _abi(_O.Lw, _FP, _SP, 4); _abi(_O.Addi, _AT, _A0, 0); _e((_O.J | (s.resume - _out.len) << 8) as u32); continue; }
+        _enough(s.pc);
+        if s.then != 0 { _helper(s.then, s.arg2); _enough(s.pc); }
+        for i in s.c0..s.c1 {
+            let c = _claims.data[i];
+            _abi(_O.Lw, _A1, _FP, c.r * 8 + 4); _li(_AT, c.tag == _NUM ? -1 : c.tag);
+            let x1 = _out.len; var x2 = x1;
+            _skip(_O.Beq, _A1, _AT, 0);
+            if c.tag == _NUM { _abi(_O.Sltui, _AT, _A1, -16); x2 = _out.len; _skip(_O.Bne, _AT, 0, 0); }
+            _quit(s.pc);
+            _here(x1); if x2 != x1 { _here(x2); }
+        }
+        if s.to >= 0 { _abi(_O.Addi, _A0, _A0, -2); _jump_if(_O.Beq, _A0, 0, s.to); }
+        for i in s.h1..s.h2 { _fetch(_held.data + i, s.pc); }
+        _e((_O.J | (s.resume - _out.len) << 8) as u32);
+    }
+}
+
+// ---- the pieces ------------------------------------------------------------------------------------------------------------------
+// Each: first everything it needs into machine registers (that may put others back into the frame), then the tests, then the
+// work, then what is known now. After the first test no machine register may be taken from another value.
+var _spare: i32;                                 // for the tag of a result nobody vouches for
+var _meth: [256]*Str;                            // name of the method just loaded into a register
+fn _ready(r: i32, tag: i32) { _pay(r); if _st[r].tag != tag && _st[r].tag >= 0 { _tag(r); } }
+fn _check(r: i32, tag: i32) {
+    let s = &_st[r];
+    if s.tag == tag { return; }
+    if s.tag < 0 { _out_if(_O.Beq, 0, 0); return; }
+    _li(_AT, tag); _out_if(_O.Bne, s.tg, _AT);
+}
+fn _learn(r: i32, tag: i32, a: i32) { let s = &_st[r]; if _shy || r == a || s.tag == tag || s.tag < 0 || !_alive(r) { return; } _claim(r, tag); s.tag = tag; }       // r had this tag, or the stub gives up; a is written by the instruction
+fn _fready(r: i32) -> i32 {                      // r as a double: its machine register, or minus the one _fcheck shall put it into
+    let s = &_st[r];
+    if s.fl != 0 { _fuse[s.fl] = _now; return s.fl; }
+    _pay(r); if s.tag != Vt.Int { _tag(r); }
+    return -_fgrab();
+}
+fn _fcheck(r: i32, f: i32) -> i32 {
+    if f > 0 { return f; }
+    let s = &_st[r]; let x = s.fl != 0 ? s.fl : -f;
+    if s.fl != 0 { return x; }                   // both operands are the same register
+    if s.tag == Vt.Int { _abc(_O.Fitod, x, s.pay, 0); }
+    else {
+        _li(_AT, -1);
+        let frac = _out.len; _skip(_O.Bne, s.tg, _AT, 0);
+        _abc(_O.Fitod, x, s.pay, 0);
+        let done = _out.len; _e(_O.J as u32);
+        _here(frac);
+        if s.tag != _NUM { _abi(_O.Sltui, _AT, s.tg, -16); _out_if(_O.Beq, _AT, 0); }
+        _abc(_O.Fmake, x, s.pay, s.tg);
+        _out.data[done] |= ((_out.len - done) << 8) as u32;
+        if s.tag != _NUM { s.tag = _NUM; if _alive(r) { _claim(r, _NUM); } }
+    }
+    s.fl = x; _fown[x] = r + 1;
+    return x;
+}
+fn _int_out(a: i32, d: i32, sure: bool) {        // the result is the Int in d; sure: whatever the operands are
+    if sure || !_shy { _set_int(a, d); if !sure && _alive(a) { _claim(a, Vt.Int); } return; }
+    _li(_spare, -1); _set(a, 0, d, _spare, 0);
+}
+fn _num_out(a: i32, f: i32) { _set(a, _NUM, 0, 0, f); if _alive(a) { _claim(a, _NUM); } }
+fn _load_val(a: i32, p: i32, at: i32, hole: bool) {                  // a = the value at p + at; hole: which may be missing
+    let d = _spare; let t = _tg2;
+    _abi(_O.Lw, d, p, at); _abi(_O.Lw, t, p, at + 4);
+    if hole { _li(_AT, Vt.Hole); _out_if(_O.Beq, t, _AT); }
+    _set(a, 0, d, t, 0);
+}
+var _tg2: i32;
+fn _two() { _spare = _grab(); _tg2 = _grab(); }
+fn _by_step(pc: i32, f: i32, arg: i32) {         // the whole instruction in a helper
+    _flush();
+    _helper(f, arg);
+    _enough(pc);
+    if _to >= 0 { _abi(_O.Addi, _A0, _A0, -2); _jump_if(_O.Beq, _A0, 0, _to); }
+    _forget();
+    for i in 0..8 { if _wr[i] != 0 { for j in 0..32 { if (_wr[i] >> j & 1) != 0 { _drop(i * 32 + j); } } } }
+}
+fn _step(pc: i32) {
+    var f = jit_step;
+    match (_ip[pc] & 255) as i32 { Bc.NewObj => { f = jit_obj; } Bc.NewArr => { f = jit_arr; } Bc.ArrPush => { f = jit_push; } Bc.NewEnv => { f = jit_env; } Bc.Closure => { f = jit_closure; } Bc.IterNext, Bc.IterStep => { f = jit_next; } Bc.AddX => { f = jit_text; } Bc.SuperCall => { f = jit_super; } Bc.GetSuper => { f = jit_above; }
+        Bc.LoadFunc, Bc.LoadTarget, Bc.CheckThis, Bc.CtorRet, Bc.LoadFields, Bc.ArrHole, Bc.PrivGet, Bc.PrivSet, Bc.ToKey, Bc.ToStr, Bc.NeedObj, Bc.IterOpen, Bc.IterClose, Bc.IterQuiet => { f = jit_small; } else => {} }
+    _by_step(pc, f as i32, (_ip + pc) as i32);
+}
+fn _fuel() {                                     // one round of a loop, or out
+    let at = (&the_vm.fuel) as i32;
+    _li(_A2, at); _abi(_O.Lw, _A3, _A2, 0); _abi(_O.Addi, _A3, _A3, -1); _abi(_O.Sw, _A3, _A2, 0);
+    let i = _new_stub(_K.Plain, jit_poll as i32); let s = _stubs.data + i;
+    s.h2 = s.h1; s.c0 = _claims.len; s.c1 = _claims.len;
+    _branch(i, _O.Blt, _A3, 0);
+    s.resume = _out.len;                         // back with the same registers
+    for k in s.h0..s.h1 { let h = _held.data[k]; _held.push(h); }
+    s.h2 = _held.len;
+}
+// The way back to the start of a loop. All ways to the same start share one piece of code. When the clock has to be looked at, the machine
+// leaves this function altogether; it comes back by the entry _entries makes for the interpreter, so that the machine has to translate a big
+// function for that place only and not for every place such a call returns to
+struct _Tail { to: i32, at: i32 }
+var _tails: Vec<_Tail>;
+fn _back(pc: i32, to: i32) {
+    for t in _tails.items() { if t.to == to { _e((_O.J | (t.at - _out.len) << 8) as u32); return; } }
+    _tails.push(_Tail { to: to, at: _out.len });
+    let at = (&the_vm.fuel) as i32;
+    _li(_A2, at); _abi(_O.Lw, _A3, _A2, 0); _abi(_O.Addi, _A3, _A3, -1); _abi(_O.Sw, _A3, _A2, 0);
+    let i = _stubs.len; let s = _stubs.add();
+    s.pc = pc; s.kind = _K.Tail; s.arg = (_ip + pc) as i32; s.to = to;
+    _branch(i, _O.Blt, _A3, 0);
+    if to != pc + 1 { _go(to); }
+}
+fn _save_live() { for w in _P0.._P1 { if _own[w] != 0 && _alive(_own[w] - 1) { _save(_own[w] - 1); } } for w in _F0.._F1 { if _fown[w] != 0 && _alive(_fown[w] - 1) { _save(_fown[w] - 1); } } }
+
+// a = b + c and the like for ints; `wrap`: only the low 32 bits count, because | or & comes next
+fn _add(d: i32, x: i32, y: i32, minus: bool, wrap: bool) {
+    _abc(minus ? _O.Sub : _O.Add, d, x, y);
+    if wrap { return; }
+    if minus { _abc(_O.Xor, _A0, x, y); _abc(_O.Xor, _A1, x, d); } else { _abc(_O.Xor, _A0, x, d); _abc(_O.Xor, _A1, y, d); }
+    _abc(_O.And, _A0, _A0, _A1); _out_if(_O.Blt, _A0, 0);
+}
+fn _add_imm(d: i32, x: i32, i: i32, wrap: bool) {
+    _with(_O.Add, _O.Addi, d, x, i);
+    if !wrap && i != 0 { if i > 0 { _out_if(_O.Blt, d, x); } else { _out_if(_O.Blt, x, d); } }
+}
+fn _mul(d: i32, x: i32, y: i32) {
+    _abc(_O.Mulh, _A0, x, y); _abc(_O.Mul, d, x, y); _abi(_O.Sari, _A1, d, 31); _out_if(_O.Bne, _A0, _A1);
+    let fine = _out.len; _skip(_O.Bne, d, 0, 0); _abc(_O.Or, _A0, x, y); _out_if(_O.Blt, _A0, 0); _here(fine);              // -0
+}
+// The next instruction, if it is | or & with a constant on the result of this one, which nobody else reads
+fn _masked(pc: i32, a: i32) -> i32 {
+    let n = pc + _len;
+    if n >= _n || (_lead[n] & 1) != 0 || _handler(n) != _handler(pc) { return -1; }
+    let w = _ip[n]; let op = (w & 255) as i32;
+    if op != Bc.BOrI && op != Bc.BAndI || ((w >> 16) & 255) as i32 != a { return -1; }
+    var out: [8]u32;
+    _look(n); _after(n, &out);
+    if ((w >> 8) & 255) as i32 != a && (out[a >> 5] >> (a & 31) & 1) != 0 { _look(pc); return -1; }
+    _live = out;
+    return n;
+}
+fn _arith(pc: i32, op0: i32, a0: i32, b: i32, c: i32, imm: i32, with_imm: bool) -> i32 {             // op0: Add, Sub, Mul, Mod; returns the words done
+    let m = _shy && _mode(pc) == 1 ? 2 : _mode(pc);
+    var a = a0; var n = _len;
+    _hard = true;
+    if m == 2 || op0 == Bc.Mod && m == 1 { _step(pc); return n; }
+    if m == 1 {
+        let x = _fready(b); let y = with_imm ? 1 : _fready(c); let f = _fgrab();
+        let x1 = _fcheck(b, x); let y1 = with_imm ? 1 : _fcheck(c, y);
+        if with_imm { _li(_AT, imm); _abc(_O.Fitod, 1, _AT, 0); }
+        _abc(op0 == Bc.Add ? _O.Fadd : op0 == Bc.Sub ? _O.Fsub : op0 == Bc.Mul ? _O.Fmul : _O.Fdiv, f, x1, y1);
+        _num_out(a, f);
+        return n;
+    }
+    let next = op0 == Bc.Add || op0 == Bc.Sub ? _masked(pc, a) : -1;
+    _ready(b, Vt.Int); if !with_imm { _ready(c, Vt.Int); }
+    let d = _grab();
+    if _shy { _spare = _grab(); }
+    _check(b, Vt.Int); if !with_imm { _check(c, Vt.Int); }
+    let x = _st[b].pay; let y = with_imm ? _A2 : _st[c].pay;
+    if op0 == Bc.Add || op0 == Bc.Sub {
+        if with_imm && imm == 1 << 31 { _li(_A2, imm); _add(d, x, _A2, op0 == Bc.Sub, next >= 0); }                       // has no opposite
+        else if with_imm { _add_imm(d, x, op0 == Bc.Add ? imm : -imm, next >= 0); } else { _add(d, x, y, op0 == Bc.Sub, next >= 0); }
+    } else if op0 == Bc.Mul { if with_imm { _li(_A2, imm); } _mul(d, x, y); }
+    else { _out_if(_O.Blt, x, 0); _out_if(_O.Bge, 0, y); _abc(8, d, x, y); }                                              // Mod: rem
+    if next >= 0 {
+        let w = _ip[next]; let i = _ip[next + 1] as i32;
+        if (w & 255) as i32 == Bc.BOrI { if i != 0 { _with(_O.Or, _O.Ori, d, d, i); } } else { _with(_O.And, _O.Andi, d, d, i); }
+        a = ((w >> 8) & 255) as i32;
+        if _cur >= 0 { let s = _stubs.data + _cur; s.then = jit_step as i32; s.arg2 = (_ip + next) as i32; }
+        n = next + 2 - pc;
+    }
+    _learn(b, Vt.Int, a); if !with_imm { _learn(c, Vt.Int, a); }
+    _int_out(a, d, next >= 0);
+    return n;
+}
+fn _low(r: i32, d: i32) -> i32 {                 // ToInt32 of a number in its double register, into d
+    let f = _fcheck(r, _fw); _abc(_O.Fdtoim, d, f, 0); return d;
+}
+var _fw: i32; var _fw2: i32;
+fn _bits(pc: i32, op: i32, a: i32, b: i32, c: i32, imm: i32, with_imm: bool) {        // op: And, Or, Xor, Shl, Shr, Sar
+    let m = _shy && _mode(pc) == 1 ? 2 : _mode(pc);
+    if m == 2 { _step(pc); return; }
+    _hard = true;
+    if m == 1 && !(_st[b].tag == Vt.Int && (with_imm || _st[c].tag == Vt.Int)) {
+        _fw = _fready(b); _fw2 = with_imm ? 0 : _fready(c);
+        let d = _grab();
+        _low(b, d);
+        if !with_imm { let f = _fcheck(c, _fw2); _abc(_O.Fdtoim, _A2, f, 0); }
+        if with_imm { _bit_imm(op, d, d, imm); } else { _abc(op, d, d, _A2); }
+        _int_out(a, d, with_imm);
+        return;
+    }
+    _ready(b, Vt.Int); if !with_imm { _ready(c, Vt.Int); }
+    let d = _grab();
+    if _shy { _spare = _grab(); }
+    _check(b, Vt.Int); if !with_imm { _check(c, Vt.Int); }
+    if with_imm { _bit_imm(op, d, _st[b].pay, imm); } else { _abc(op, d, _st[b].pay, _st[c].pay); }
+    _learn(b, Vt.Int, a); if !with_imm { _learn(c, Vt.Int, a); }
+    _int_out(a, d, with_imm);
+}
+fn _bit_imm(op: i32, d: i32, x: i32, i: i32) { if op == _O.And { _with(op, _O.Andi, d, x, i); } else if op == _O.Or { _with(op, _O.Ori, d, x, i); } else if op == _O.Xor { _with(op, _O.Xori, d, x, i); } else { _abi(op == _O.Shl ? _O.Shli : op == _O.Shr ? _O.Shri : _O.Sari, d, x, i & 31); } }
+fn _ushr(pc: i32, a: i32, b: i32, c: i32, imm: i32, with_imm: bool) {                  // the result may need more than 31 bits
+    let m = _mode(pc);
+    if m == 2 || m == 1 && _shy { _step(pc); return; }
+    _hard = true;
+    if m == 1 {                                  // to a double
+        _fw = _fready(b); _fw2 = with_imm ? 0 : _fready(c);
+        let f = _fgrab();
+        _low(b, _A0);
+        if with_imm { _abi(_O.Shri, _A0, _A0, imm & 31); } else { let g = _fcheck(c, _fw2); _abc(_O.Fdtoim, _A2, g, 0); _abc(_O.Shr, _A0, _A0, _A2); }
+        _abc(_O.Futod, f, _A0, 0);
+        _num_out(a, f);
+        return;
+    }
+    _ready(b, Vt.Int); if !with_imm { _ready(c, Vt.Int); }
+    let d = _grab();
+    if _shy { _spare = _grab(); }
+    _check(b, Vt.Int); if !with_imm { _check(c, Vt.Int); }
+    if with_imm { _abi(_O.Shri, d, _st[b].pay, imm & 31); if (imm & 31) == 0 { _out_if(_O.Blt, d, 0); } } else { _abc(_O.Shr, d, _st[b].pay, _st[c].pay); _out_if(_O.Blt, d, 0); }
+    _learn(b, Vt.Int, a); if !with_imm { _learn(c, Vt.Int, a); }
+    _int_out(a, d, with_imm && (imm & 31) != 0);
+}
+fn _one_more(pc: i32, a: i32, b: i32, by: i32) {                     // ++ and --
+    let m = _mode(pc);
+    _hard = true;
+    if m == 0 { _ready(b, Vt.Int); let d = _grab(); if _shy { _spare = _grab(); } _check(b, Vt.Int); _add_imm(d, _st[b].pay, by, false); _learn(b, Vt.Int, a); _int_out(a, d, false); return; }
+    if m == 2 || _shy { _step(pc); return; }
+    let x = _fready(b); let f = _fgrab(); let x1 = _fcheck(b, x);
+    _li(_AT, by); _abc(_O.Fitod, 1, _AT, 0); _abc(_O.Fadd, f, x1, 1);
+    _num_out(a, f);
+}
+
+// ---- comparisons. k: 0 <, 1 !<, 2 <=, 3 !<=, 4 >, 5 !>, 6 >=, 7 !>=, 8 ==, 9 !=, 10 ===, 11 !==
+fn _cmp_int(k: i32, x: i32, y: i32, to: i32) {
+    match k {
+        0, 7 => _jump_if(_O.Blt, x, y, to), 1, 6 => _jump_if(_O.Bge, x, y, to),
+        2, 5 => _jump_if(_O.Bge, y, x, to), 3, 4 => _jump_if(_O.Blt, y, x, to),
+        8, 10 => _jump_if(_O.Beq, x, y, to), else => _jump_if(_O.Bne, x, y, to),
+    }
+}
+fn _cmp_num(k: i32, x: i32, y: i32) {            // into at
+    if k >= 8 { _abc(_O.Feq, _AT, x, y); } else { let less = k < 2 || k == 4 || k == 5; if k < 4 { _abc(less ? _O.Flt : _O.Fle, _AT, x, y); } else { _abc(less ? _O.Flt : _O.Fle, _AT, y, x); } }
+}
+fn _compare(pc: i32, k: i32, a: i32, b: i32, imm: i32, with_imm: bool) {
+    var m = _mode(pc);
+    if k >= 8 && m == 1 && _st[a].tag == 0 && (with_imm || _st[b].tag == 0) { m = 2; }                    // === sees anything
+    if m == 1 && _shy { m = 2; }
+    if m == 2 { if k >= 10 && !with_imm { _same(pc, k, a, b); } else { _step(pc); } return; }
+    if m == 1 {
+        _hard = true;
+        let x = _fready(a); let y = with_imm ? 1 : _fready(b);
+        _save_live();
+        let x1 = _fcheck(a, x); let y1 = with_imm ? 1 : _fcheck(b, y);
+        if with_imm { _li(_AT, imm); _abc(_O.Fitod, 1, _AT, 0); }
+        _cmp_num(k, x1, y1);
+        if _cur >= 0 { (_stubs.data + _cur).to = _to; }
+        _jump_if((k & 1) != 0 ? _O.Beq : _O.Bne, _AT, 0, _to);
+        return;
+    }
+    if k >= 10 && !with_imm && _st[a].tag != Vt.Int && _st[b].tag != Vt.Int { _same(pc, k, a, b); return; }
+    _ready(a, Vt.Int); if !with_imm { _ready(b, Vt.Int); }
+    _save_live();
+    _hard = k < 8;                               // === sees anything
+    _check(a, Vt.Int); if !with_imm { _check(b, Vt.Int); }
+    var y = 0;
+    if !with_imm { y = _st[b].pay; } else if imm != 0 { _li(_AT, imm); y = _AT; }
+    if k < 8 { _learn(a, Vt.Int, -1); if !with_imm { _learn(b, Vt.Int, -1); } }
+    if _cur >= 0 { (_stubs.data + _cur).to = _to; }
+    _cmp_int(k, _st[a].pay, y, _to);
+}
+fn _same(pc: i32, k: i32, a: i32, b: i32) {      // === for anything but numbers of different kinds and texts in different places
+    _pay(a); _tag(a); _pay(b); _tag(b);
+    _save_live();
+    let p = _st[a].pay; let q = _st[b].pay; let t = _st[a].tg; let u = _st[b].tg;
+    _abi(_O.Sltui, _A0, t, -7); _abi(_O.Sltui, _A1, u, -7); _abc(_O.Or, _A0, _A0, _A1); _out_if(_O.Bne, _A0, 0);          // a double, a BigInt
+    _abc(_O.Xor, _A0, p, q); _abc(_O.Xor, _A1, t, u); _abc(_O.Or, _A2, _A0, _A1);
+    let same = _out.len; _skip(_O.Beq, _A2, 0, 0);
+    _abi(_O.Xori, _AT, t, Vt.Str); _abc(_O.Or, _AT, _AT, _A1);
+    let other = _out.len; _skip(_O.Bne, _AT, 0, 0);
+    var x: Str; let at = (&x.len) as i32 - (&x) as i32;                                                                   // two texts
+    _abi(_O.Lw, _A0, p, at); _abi(_O.Lw, _A1, q, at); _out_if(_O.Beq, _A0, _A1);
+    _here(other); _here(same);
+    (_stubs.data + _cur).to = _to;
+    _jump_if(k == 10 ? _O.Beq : _O.Bne, _A2, 0, _to);
+}
+fn _truth(pc: i32, a: i32, yes: bool) {          // JT, JF
+    let s = &_st[a];
+    if s.tag == Vt.Bool || s.tag == Vt.Int || s.tag == Vt.Obj || s.tag == Vt.Undef || s.tag == Vt.Null { _pay(a); _save_live(); _jump_if(yes ? _O.Bne : _O.Beq, _st[a].pay, 0, _to); return; }
+    if s.tag != 0 || _mode(pc) == 2 { _step(pc); return; }
+    _pay(a); _tag(a); _save_live();
+    _abi(_O.Sltui, _A0, _st[a].tg, -7); _abi(_O.Seqi, _A1, _st[a].tg, Vt.Str); _abc(_O.Or, _A0, _A0, _A1); _out_if(_O.Bne, _A0, 0);          // others are false exactly if their payload is 0
+    (_stubs.data + _cur).to = _to;
+    _jump_if(yes ? _O.Bne : _O.Beq, _st[a].pay, 0, _to);
+}
+fn _tag_test(a: i32, two: bool, yes: bool) {     // JNullish and JUndef and their opposites
+    let s = &_st[a];
+    if s.tag < 0 { _save_live(); if (s.tag == Vt.Undef || two && s.tag == Vt.Null) == yes { _go(_to); } return; }
+    _tag(a); _save_live();
+    if two { _abi(_O.Addi, _AT, _st[a].tg, 6); _abi(_O.Sltui, _AT, _AT, 2); } else { _abi(_O.Seqi, _AT, _st[a].tg, Vt.Undef); }
+    _jump_if(yes ? _O.Bne : _O.Beq, _AT, 0, _to);
+}
+fn _to_bool_reg(pc: i32, a: i32, b: i32, c: i32, k: i32) {           // a = b < c and the like, as a value; k: 0 ==, 1 !=, 2 ===, 3 !==, 4 <, 5 <=, 6 >, 7 >=
+    if _mode(pc) != 0 || k < 4 && _st[b].tag != Vt.Int && _st[c].tag != Vt.Int { _step(pc); return; }
+    _ready(b, Vt.Int); _ready(c, Vt.Int);
+    let d = _grab();
+    _check(b, Vt.Int); _check(c, Vt.Int);
+    let x = _st[b].pay; let y = _st[c].pay;
+    match k { 0, 2 => _abc(_O.Seq, d, x, y), 1, 3 => _abc(_O.Seq + 1, d, x, y), 4 => _abc(_O.Slt, d, x, y), 5 => _abc(_O.Sle, d, x, y), 6 => _abc(_O.Slt, d, y, x), else => _abc(_O.Sle, d, y, x), }
+    _set_bool(a, d);
+}
+
+// ---- properties, elements, variables --------------------------------------------------------------------------------------------
+fn _site(pc: i32, kind: i32) -> *Site { let s = _sites + _site_at; _site_at++; *s = Site { ip: _ip + pc, kind: kind }; return s; }
+var _sites: *Site; var _nsites: i32; var _site_at: i32; var _nosr: i32;
+fn _shapes(o: i32, s: *Site, two: bool) {        // the cached number for the shape of object o, into a3; misses go to the stub
+    let at = s as i32;
+    _abi(_O.Lw, _A1, o, _SHAPE); _li(_A2, at); _abi(_O.Lw, _A3, _A2, 8);
+    let hit = _out.len; _skip(_O.Beq, _A1, _A3, 0);
+    _abi(_O.Lw, _A3, _A2, 16); _out_if(_O.Bne, _A1, _A3);
+    _abi(_O.Lw, _A3, _A2, 20);
+    let done = _out.len; _e(_O.J as u32);
+    _here(hit); _abi(_O.Lw, _A3, _A2, 12);
+    _out.data[done] |= ((_out.len - done) << 8) as u32;
+    if two { _abi(_O.Lw, _A0, _A2, 24); _li(_A1, (&the_vm.epoch) as i32); _abi(_O.Lw, _A1, _A1, 0); _out_if(_O.Bne, _A0, _A1); }
+}
+const _SHAPE = 4; const _SLOTS = 8; const _CAP = 12; const _ELEMS = 16; const _ELEN = 20; const _LEN = 28; const _DATA = 32; const _AUX = 36; const _RAW = 40;         // where Obj has its fields (checked in jit_setup)
+fn _get(pc: i32, op0: i32, a: i32, b: i32) {
+    var op = op0;
+    let meth = op >= Bc.GetMeth;
+    if op == Bc.GetProp || op == Bc.GetMeth || op == Bc.GetStr || _st[b].tag < 0 && _st[b].tag != Vt.Obj && op != Bc.MethStr && op != Bc.GetLen { _site_at++; _step(pc); return; }
+    _meth[a] = meth ? _ip[pc + 1] as *Str : null;
+    if op == Bc.GetLen {
+        _site_at++;
+        if _mode(pc) != 0 || _shy { _step(pc); return; }
+        _pay(b); if _st[b].tag >= 0 { _tag(b); }
+        let d = _grab();
+        let o = _st[b].pay;
+        if _st[b].tag != Vt.Obj && _st[b].tag != Vt.Str { _li(_AT, Vt.Obj); }
+        var obj = -1;
+        if _st[b].tag != Vt.Obj {
+            if _st[b].tag != Vt.Str { obj = _out.len; _skip(_O.Beq, _st[b].tg, _AT, 0); _li(_AT, Vt.Str); _out_if(_O.Bne, _st[b].tg, _AT); }
+            _abi(_O.Lw, d, o, 8);                // Str.len
+        }
+        if _st[b].tag != Vt.Str {
+            var done = -1;
+            if obj >= 0 { done = _out.len; _e(_O.J as u32); _here(obj); }
+            _abi(_O.Lbu, _AT, o, 3); _abi(_O.Addi, _A0, _AT, -Cls.Array); _abi(_O.Addi, _A1, _AT, -Cls.TypedArray); _abc(_O.Mul, _A0, _A0, _A1); _out_if(_O.Bne, _A0, 0);
+            _abi(_O.Lw, d, o, _LEN); _out_if(_O.Blt, d, 0);
+            if done >= 0 { _out.data[done] |= ((_out.len - done) << 8) as u32; }
+        }
+        _set_int(a, d);
+        _claim(a, Vt.Int);
+        return;
+    }
+    let s = _site(pc, op);
+    _ready(b, op == Bc.MethStr ? Vt.Str : Vt.Obj);
+    _two();
+    let own = meth ? _grab() : 0; let ownt = meth && _st[b].tag >= 0 ? _grab() : 0;
+    _check(b, op == Bc.MethStr ? Vt.Str : Vt.Obj);
+    _stub().f = jit_get as i32; _stub().arg = s as i32;
+    let o = _st[b].pay;
+    if op == Bc.MethStr {                        // one method, as long as no prototype changes
+        _li(_A2, s as i32); _abi(_O.Lw, _A0, _A2, 24); _li(_A1, (&the_vm.epoch) as i32); _abi(_O.Lw, _A1, _A1, 0); _out_if(_O.Bne, _A0, _A1); _abi(_O.Lw, _A3, _A2, 12);
+    } else {
+        _shapes(o, s, op == Bc.GetProto || op == Bc.MethProto);
+        if op == Bc.GetOwn || op == Bc.MethOwn { _abi(_O.Lw, _A1, o, _SLOTS); _abc(_O.Add, _A3, _A3, _A1); }
+    }
+    let tb = _st[b].tag < 0 ? _st[b].tag : 0;
+    if meth { _abi(_O.Addi, own, o, 0); if ownt != 0 { _abi(_O.Addi, ownt, _st[b].tg, 0); } }
+    _load_val(a, _A3, 0, true);
+    if meth { _set(a + 3, tb, own, ownt, 0); }
+}
+fn _put(pc: i32, op0: i32, a: i32, b: i32) {     // a.name = b
+    var op = op0;
+    if op == Bc.InitProp { op = Bc.InitAdd; }                                                              // a guess
+    if op == Bc.SetProp || _st[a].tag < 0 && _st[a].tag != Vt.Obj { _site_at++; _step(pc); return; }
+    let s = _site(pc, op);
+    _ready(a, Vt.Obj); _pay(b); if _st[b].tag >= 0 { _tag(b); }
+    _check(a, Vt.Obj);
+    _stub().f = jit_set as i32; _stub().arg = s as i32;
+    let o = _st[a].pay;
+    if op == Bc.SetOwn { _shapes(o, s, false); _abi(_O.Lw, _A1, o, _SLOTS); _abc(_O.Add, _A3, _A3, _A1); }
+    else {                                       // a new property: a3 is the new shape, whose last property it is
+        _shapes(o, s, op == Bc.SetAdd);
+        if op == Bc.SetAdd { _abi(_O.Lbu, _A0, o, 2); _abi(_O.Andi, _A0, _A0, OF.NoExtend | OF.Proto); _out_if(_O.Bne, _A0, 0); }
+        _abi(_O.Lw, _A0, _A3, 8); _abi(_O.Lw, _A1, o, _CAP); _out_if(_O.Blt, _A1, _A0);                                   // Shape.n: with the new one
+        _abi(_O.Sw, _A3, o, _SHAPE);
+        _abi(_O.Lw, _A1, o, _SLOTS); _abi(_O.Shli, _A0, _A0, 3); _abc(_O.Add, _A3, _A0, _A1); _abi(_O.Addi, _A3, _A3, -8);
+    }
+    _put_val(b, _A3, 0);
+}
+fn _put_val(b: i32, p: i32, at: i32) {           // the value b to p + at; it is in machine registers
+    let s = &_st[b];
+    _abi(_O.Sw, s.pay, p, at);
+    if s.tag < 0 { _li(_AT, s.tag); _abi(_O.Sw, _AT, p, at + 4); } else { _abi(_O.Sw, s.tg, p, at + 4); }
+}
+fn _elems_of(pc: i32, op: i32) -> i32 {          // the kind of elements to expect, see elem_kind. 31: none in particular
+    let h = _code.hints + pc; let k = (*h >> 8 & 31) as i32;
+    if k != 0 { return k; }
+    var n = 31;
+    match op { Bc.GetElemA, Bc.SetElemA => { n = 1; } Bc.GetElemW, Bc.SetElemW => { n = 7; } Bc.GetElemB, Bc.SetElemB => { n = 3; } Bc.GetElemF, Bc.SetElemF => { n = 10; } Bc.GetElemT => { n = 30; } else => return 31, }
+    *h |= (n << 8) as u16;
+    return n;
+}
+fn _elem_num(pc: i32, op: i32) -> bool { let k = _elems_of(pc, op); return (k == 9 || k == 10) && !_shy && _mode(pc) < 2; }            // from an array of doubles: a number, or the translation ends there
+fn _typed(o: i32, i: i32, kind: i32) {           // o is a typed array of that kind and i in its range; a3: address of its elements
+    _abi(_O.Lbu, _A0, o, 3); _abi(_O.Lw, _A1, o, _AUX); _abi(_O.Shli, _A1, _A1, 8); _abc(_O.Or, _A0, _A0, _A1); _li(_AT, Cls.TypedArray | (kind - 2) << 8); _out_if(_O.Bne, _A0, _AT);
+    _abi(_O.Lw, _A0, o, _LEN); _out_if(_O.Bgeu, i, _A0);
+    _abi(_O.Lw, _A3, o, _RAW);
+}
+fn _dense(o: i32, i: i32) {                      // i is among the dense elements of o; a3: address of that one
+    _abi(_O.Lw, _A0, o, _ELEN); _out_if(_O.Bgeu, i, _A0);
+    _abi(_O.Lw, _A3, o, _ELEMS); _abi(_O.Shli, _A0, i, 3); _abc(_O.Add, _A3, _A3, _A0);
+}
+fn _unit(d: i32, s: i32, i: i32, wide: bool) {   // d = the unit at i of the text s
+    var x: Str; let at = (&x) as i32;
+    _abi(_O.Lbu, _A1, s, 2); _abi(_O.Andi, _AT, _A1, wide ? SF.Rope : SF.Rope | SF.Wide); _out_if(_O.Bne, _AT, 0);
+    _abi(_O.Lw, _A2, s, (&x.len) as i32 - at); _out_if(_O.Bgeu, i, _A2);
+    _abi(_O.Lw, _A3, s, (&x.p) as i32 - at);
+    if !wide { _abc(_O.Lbux, d, _A3, i); return; }
+    _abi(_O.Andi, _A1, _A1, SF.Wide);
+    let one = _out.len; _skip(_O.Beq, _A1, 0, 0);
+    _abc(_O.Lhux, d, _A3, i);
+    let done = _out.len; _e(_O.J as u32);
+    _here(one); _abc(_O.Lbux, d, _A3, i);
+    _out.data[done] |= ((_out.len - done) << 8) as u32;
+}
+fn _elem(pc: i32, op: i32, a: i32, b: i32, c: i32) {                 // a = b[c], also >> 2 and | 0
+    let shift = op == Bc.GetElemS || op == Bc.GetElemSI; let int = op == Bc.GetElemI || op == Bc.GetElemSI;
+    let m = _mode(pc);
+    let kind = shift ? 7 : int ? 0 : _elems_of(pc, op); let frac = kind == 9 || kind == 10;
+    if kind == 30 && m == 0 && (_st[b].tag >= 0 || _st[b].tag == Vt.Str) && (_st[c].tag >= 0 || _st[c].tag == Vt.Int) {
+        _ready(b, Vt.Str); _ready(c, Vt.Int); _two();
+        _check(b, Vt.Str); _check(c, Vt.Int);
+        _unit(_A0, _st[b].pay, _st[c].pay, false);
+        _li(_AT, str_chars() as i32); _abc(_O.Lwx, _spare, _AT, _A0);
+        _li(_tg2, Vt.Str); _set(a, 0, _spare, _tg2, 0);
+        return;
+    }
+    if m == 2 || frac && _shy || kind > 10 || _st[b].tag < 0 && _st[b].tag != Vt.Obj || _st[c].tag < 0 && _st[c].tag != Vt.Int {
+        _step(pc);
+        if frac && _elem_num(pc, op) && _alive(a) {                  // _cls relies on it
+            _abi(_O.Lw, _A1, _FP, a * 8 + 4); _li(_AT, -1); _skip(_O.Beq, _A1, _AT, 0); let x = _out.len - 1; _abi(_O.Sltui, _AT, _A1, -16); _skip(_O.Bne, _AT, 0, 0); let y = _out.len - 1;
+            _quit(pc); _here(x); _here(y);
+        }
+        return;
+    }
+    _ready(b, Vt.Obj); _ready(c, Vt.Int);
+    let f = frac ? _fgrab() : 0;
+    if !frac { _two(); }
+    _check(b, Vt.Obj); _check(c, Vt.Int);
+    let o = _st[b].pay; var i = _st[c].pay; let d = _spare; let t = _tg2;
+    if frac { _typed(o, i, kind); _abc(kind == 9 ? _O.Flwx : _O.Fldx, f, _A3, i); _num_out(a, f); return; }
+    if shift { _abi(_O.Sari, _A2, i, 2); i = _A2; }
+    if kind == 1 { _dense(o, i); _abi(_O.Lw, t, _A3, 4); _li(_AT, Vt.Hole); _out_if(_O.Beq, t, _AT); _abi(_O.Lw, d, _A3, 0); _set(a, 0, d, t, 0); return; }
+    if kind == 0 {                               // b[c] | 0: words, bytes or dense elements
+        _abi(_O.Lbu, _A0, o, 3); _li(_AT, Cls.TypedArray);
+        let plain = _out.len; _skip(_O.Bne, _A0, _AT, 0);
+        _abi(_O.Lw, _A0, o, _LEN); _out_if(_O.Bgeu, i, _A0);
+        _abi(_O.Lw, _A1, o, _AUX); _abi(_O.Lw, _A3, o, _RAW); _abi(_O.Addi, _A0, _A1, -5); _abi(_O.Sltui, _AT, _A0, 2);
+        let word = _out.len; _skip(_O.Bne, _AT, 0, 0);
+        _abi(_O.Addi, _A0, _A1, -1); _out_if(_O.Bne, _A0, 0);
+        _abc(_O.Lbux, d, _A3, i);
+        let done1 = _out.len; _e(_O.J as u32);
+        _here(word); _abc(_O.Lwx, d, _A3, i);
+        let done2 = _out.len; _e(_O.J as u32);
+        _here(plain); _dense(o, i); _abi(_O.Lw, _A0, _A3, 4); _li(_AT, Vt.Int); _out_if(_O.Bne, _A0, _AT); _abi(_O.Lw, d, _A3, 0);
+        for x in [done1, done2] { _out.data[x] |= ((_out.len - x) << 8) as u32; }
+        _set_int(a, d);
+        return;
+    }
+    _typed(o, i, kind);
+    match kind { 2 => _abc(_O.Lbx, d, _A3, i), 3, 4 => _abc(_O.Lbux, d, _A3, i), 5 => _abc(_O.Lhx, d, _A3, i), 6 => _abc(_O.Lhux, d, _A3, i), else => _abc(_O.Lwx, d, _A3, i), }
+    if kind == 8 { _out_if(_O.Blt, d, 0); }
+    if int { _set_int(a, d); return; }
+    _li(t, -1); _set(a, 0, d, t, 0);
+}
+fn _elem_put(pc: i32, op: i32, a: i32, b: i32, c: i32) {             // a[b] = c
+    let kind = _elems_of(pc, op);
+    let sc = &_st[c];
+    if _mode(pc) == 2 || kind > 10 || _st[a].tag < 0 && _st[a].tag != Vt.Obj || _st[b].tag < 0 && _st[b].tag != Vt.Int || kind > 1 && sc.tag < 0 && sc.tag != Vt.Int { _step(pc); return; }
+    let frac = kind > 1 && sc.fl != 0 && sc.pay == 0;                // the value is there as a double
+    _ready(a, Vt.Obj); _ready(b, Vt.Int);
+    if !frac { _pay(c); if sc.tag >= 0 { _tag(c); } } else { _fuse[sc.fl] = _now; }
+    _check(a, Vt.Obj); _check(b, Vt.Int);
+    let o = _st[a].pay; let i = _st[b].pay;
+    if kind == 1 {
+        _dense(o, i);
+        _abi(_O.Lbu, _A0, o, 2); _abi(_O.Andi, _A0, _A0, OF.Frozen); _out_if(_O.Bne, _A0, 0);
+        _abi(_O.Lw, _A0, _A3, 4); _li(_AT, Vt.Hole); _out_if(_O.Beq, _A0, _AT);
+        _put_val(c, _A3, 0);
+        return;
+    }
+    _typed(o, i, kind);
+    var pair = -1; var done = -1;
+    if !frac {
+        if sc.tag != Vt.Int { _li(_AT, -1); pair = _out.len; _skip(_O.Bne, sc.tg, _AT, 0); }
+        var v = sc.pay;
+        if kind == 4 { _li(_AT, 255); _abc(_O.Min, _A0, v, _AT); _abc(_O.Max, _A0, _A0, 0); v = _A0; }
+        match kind {
+            2, 3, 4 => _abc(_O.Sbx, v, _A3, i), 5, 6 => _abc(_O.Shx, v, _A3, i), 7, 8 => _abc(_O.Swx, v, _A3, i),
+            else => { _abc(_O.Fitod, 0, v, 0); _abc(kind == 9 ? _O.Fswx : _O.Fstx, 0, _A3, i); }
+        }
+        if pair < 0 { return; }
+        done = _out.len; _e(_O.J as u32);
+        _here(pair);
+        if sc.tag != _NUM { _abi(_O.Sltui, _AT, sc.tg, -16); _out_if(_O.Beq, _AT, 0); }
+        _abc(_O.Fmake, 0, sc.pay, sc.tg);
+    }
+    let f = frac ? sc.fl : 0;
+    if kind > 8 { _abc(kind == 9 ? _O.Fswx : _O.Fstx, f, _A3, i); }
+    else if kind == 4 { _slow(); _out_if(_O.Beq, 0, 0); }            // rounding: rare enough
+    else { _abc(_O.Fdtoim, _A0, f, 0); _abc(kind < 4 ? _O.Sbx : kind < 7 ? _O.Shx : _O.Swx, _A0, _A3, i); }
+    if done >= 0 { _out.data[done] |= ((_out.len - done) << 8) as u32; }
+}
+fn _global(pc: i32, a: i32, set: bool) {         // a [atom][address of the value][epoch]
+    if set { _pay(a); if _st[a].tag >= 0 { _tag(a); } } else { _two(); }
+    let ip = (_ip + pc) as i32;
+    _li(_A2, ip); _abi(_O.Lw, _A0, _A2, 12); _li(_A1, (&the_vm.epoch) as i32); _abi(_O.Lw, _A1, _A1, 0); _out_if(_O.Bne, _A0, _A1);
+    _abi(_O.Lw, _A3, _A2, 8);
+    if set { _put_val(a, _A3, 0); } else { _load_val(a, _A3, 0, true); }
+}
+fn _env_at(up: i32) { _abi(_O.Lw, _A3, _FP, -8); for i in 0..up { _abi(_O.Lw, _A3, _A3, 8); } }
+fn _return(pc: i32, a: i32) {                    // a: -1: undefined
+    let obj = a >= 0 && _st[a].tag == Vt.Obj;
+    if !obj {                                    // `new f`: this, unless it is an object
+        _save_live();
+        _abi(_O.Lw, _A0, _FP, -12); _abi(_O.Shli, _A0, _A0, 6); _out_if(_O.Blt, _A0, 0);                // Ff.Construct
+        let s = _stubs.data + _cur; s.kind = _K.Ret; s.f = jit_ret as i32; s.h2 = s.h1; s.c0 = _claims.len; s.c1 = _claims.len;
+        _cur = -1;
+    }
+    if a < 0 { _li(_A0, 0); _li(_A1, Vt.Undef); }
+    else {
+        if _st[a].fl != 0 && _st[a].pay == 0 { _save(a); }
+        if _st[a].pay != 0 { _abi(_O.Addi, _A0, _st[a].pay, 0); } else { _abi(_O.Lw, _A0, _FP, a * 8); }
+        if _st[a].tag < 0 { _li(_A1, _st[a].tag); } else if _st[a].tg != 0 { _abi(_O.Addi, _A1, _st[a].tg, 0); } else { _abi(_O.Lw, _A1, _FP, a * 8 + 4); }
+    }
+    _leave();
+}
+fn _switch(pc: i32, op: i32, a: i32, mask: i32) {
+    _pay(a); if _st[a].tag != Vt.Int { _tag(a); }
+    _save_live();
+    let low = _ip[pc + 1] as i32; let n = _ip[pc + 2] as i32;
+    if _st[a].tag != Vt.Int { _li(_AT, -1); _out_if(_O.Bne, _st[a].tg, _AT); let s = _stubs.data + _cur; s.kind = _K.Switch; s.f = jit_switch as i32; }
+    var x = _st[a].pay;
+    if op == Bc.SwitchM { if _small(mask) { _abi(_O.Andi, _AT, x, mask); } else { _li(_A0, mask); _abc(_O.And, _AT, x, _A0); } x = _AT; }
+    if _small(-low) { _abi(_O.Addi, _AT, x, -low); } else { _li(_A0, low); _abc(_O.Sub, _AT, x, _A0); }
+    if _cur >= 0 { let s = _stubs.data + _cur; s.resume = _out.len; s.h2 = s.h1; s.c0 = _claims.len; s.c1 = _claims.len; _cur = -1; }
+    let base = _out.len;
+    _e((_O.Switch | _AT << 8 | n << 13) as u32);
+    for i in 0..n { _fix.push(_Fix { at: _out.len, kind: _X.Entry, to: _offset(pc + 4 + i), base: base }); _e(0); }
+    _go(_offset(pc + 3));
+}
+fn _call(pc: i32, b: i32, argc: i32, a: i32) {
+    let k = _meth[b];
+    if argc == 2 && k != null && str_is(k, "imul") && the_vm.imul != null && !_shy && _mode(pc) == 0 {       // probably Math.imul
+        _ready(b, Vt.Obj); _ready(b + 4, Vt.Int); _ready(b + 5, Vt.Int);
+        let d = _grab();
+        _check(b, Vt.Obj);
+        _stub().f = jit_call as i32;
+        _li(_AT, the_vm.imul as i32); _out_if(_O.Bne, _st[b].pay, _AT);
+        _check(b + 4, Vt.Int); _check(b + 5, Vt.Int);
+        _abc(_O.Mul, d, _st[b + 4].pay, _st[b + 5].pay);
+        for r in b.._regs { if r != a { _drop(r); } }
+        _set_int(a, d); if _alive(a) { _claim(a, Vt.Int); }
+        return;
+    }
+    if argc == 1 && k != null && the_vm.char_code != null && !_shy && _mode(pc) == 0 && (_st[b + 3].tag >= 0 || _st[b + 3].tag == Vt.Str) && (_st[b + 4].tag >= 0 || _st[b + 4].tag == Vt.Int) && str_is(k, "charCodeAt") {
+        _ready(b, Vt.Obj); _ready(b + 3, Vt.Str); _ready(b + 4, Vt.Int);
+        let d = _grab();
+        _check(b, Vt.Obj);
+        _stub().f = jit_call as i32;
+        _li(_AT, the_vm.char_code as i32); _out_if(_O.Bne, _st[b].pay, _AT);
+        _check(b + 3, Vt.Str); _check(b + 4, Vt.Int);
+        _unit(d, _st[b + 3].pay, _st[b + 4].pay, true);
+        for r in b.._regs { if r != a { _drop(r); } }
+        _set_int(a, d); if _alive(a) { _claim(a, Vt.Int); }
+        return;
+    }
+    if _n > 1500 { _by_step(pc, jit_call as i32, (_ip + pc) as i32); for r in b.._regs { _drop(r); } return; }                     // big enough as it is
+    let known = _st[b].tag == Vt.Obj; let place = b * 8;
+    _flush();
+    // a function that is translated already, with enough arguments: from here straight into its code
+    _stub().f = jit_call as i32;
+    _abi(_O.Lw, _A1, _FP, place);
+    if !known { _abi(_O.Lw, _AT, _FP, place + 4); _abi(_O.Seqi, _AT, _AT, Vt.Obj); _out_if(_O.Beq, _AT, 0); }
+    _abi(_O.Lbu, _AT, _A1, 3); _abi(_O.Seqi, _AT, _AT, Cls.Function); _out_if(_O.Beq, _AT, 0);
+    var d: FuncCell;
+    _abi(_O.Lw, _A2, _A1, _DATA); _abi(_O.Lw, _A3, _A2, (&d.f.code) as i32 - (&d) as i32); _out_if(_O.Beq, _A3, 0);
+    let c = _code; let at = c as i32; let vm = the_vm;
+    let t = 9; let u = 10; let v = 11; let e = 12;                   // the pool is free now
+    _abi(_O.Lw, e, _A3, (&c.jit) as i32 - at); _out_if(_O.Beq, e, 0);
+    _abi(_O.Lw, t, _A3, (&c.flags) as i32 - at); _li(_AT, Jf.Ctor); _abc(_O.And, t, t, _AT); _out_if(_O.Bne, t, 0);
+    _abi(_O.Lw, t, _A3, (&c.nparams) as i32 - at); _li(u, argc); _out_if(_O.Blt, u, t);
+    _abi(_O.Lw, t, _A3, (&c.frame) as i32 - at); _abi(_O.Addi, _A0, _FP, place + 24);
+    _abc(_O.Add, t, t, _A0); _li(_AT, vm.stack_end as i32 - 8 - argc * 8); _out_if(_O.Bgeu, t, _AT);
+    _li(_AT, jit_deep()); _out_if(_O.Bltu, _SP, _AT);
+    _li(v, vm as i32);
+    _abi(_O.Lw, t, v, (&vm.fuel) as i32 - vm as i32); _abi(_O.Addi, t, t, -1); _out_if(_O.Blt, t, 0); _abi(_O.Sw, t, v, (&vm.fuel) as i32 - vm as i32);
+    _li(_AT, (_ip + pc) as i32); _abi(_O.Sw, _AT, _A0, -16); _abi(_O.Sw, u, _A0, -12);
+    _abi(_O.Lw, t, _A2, (&d.f.env) as i32 - (&d) as i32); _abi(_O.Sw, t, _A0, -8); _abi(_O.Sw, _A3, _A0, -4);
+    _abi(_O.Sw, _A0, v, (&vm.fp) as i32 - vm as i32);
+    _abi(_O.Callr, e, 0, 0);
+    _abi(_O.Lw, _FP, _SP, 4); _li(_A2, vm as i32); _abi(_O.Sw, _FP, _A2, (&vm.fp) as i32 - vm as i32);
+    _abi(_O.Seqi, _AT, _A1, Vt.Exc);
+    let fine = _out.len; _skip(_O.Beq, _AT, 0, 0);
+    _helper(jit_thrown as i32, (_ip + pc) as i32); _fails(pc);
+    _here(fine);
+    _forget();
+    for r in b.._regs { _drop(r); }
+    _two();
+    _abi(_O.Addi, _spare, _A0, 0); _abi(_O.Addi, _tg2, _A1, 0);
+    _set(a, 0, _spare, _tg2, 0);
+}
+
+fn _line(pc: i32) -> i32 {                       // one instruction; returns its length, or that of two done together
+    let w = _ip[pc]; let op = (w & 255) as i32;
+    let a = ((w >> 8) & 255) as i32; let b = ((w >> 16) & 255) as i32; let c = (w >> 24) as i32;
+    let imm = pc + 1 < _n ? _ip[pc + 1] as i32 : 0;
+    match op {
+        Bc.Nop => {}
+        Bc.Mov => _move(a, b),
+        Bc.LoadInt => { let d = _grab(); _li(d, w as i32 >> 16); _set_int(a, d); }
+        Bc.LoadBool => { let d = _grab(); _li(d, b); _set_bool(a, d); }
+        Bc.LoadUndef => _set_const(a, Vt.Undef),
+        Bc.LoadNull => _set_const(a, Vt.Null),
+        Bc.LoadHole => _set_const(a, Vt.Hole),
+        Bc.UndefN => { for i in 0..b { _set_const(a + i, Vt.Undef); } }
+        Bc.LoadK => {
+            let t = _ip[pc + 2] as i32;
+            if num_tag(t) && t != Vt.Int { let f = _fgrab(); _li(_A0, (_ip + (pc + 1)) as i32); _abi(_O.Fld, f, _A0, 0); _set(a, _NUM, 0, 0, f); }
+            else { let d = _grab(); _li(d, imm); _set(a, t, d, 0, 0); }
+        }
+        Bc.Add, Bc.AddF, Bc.AddX => return _arith(pc, Bc.Add, a, b, c, 0, false),
+        Bc.Sub, Bc.SubF => return _arith(pc, Bc.Sub, a, b, c, 0, false),
+        Bc.Mul, Bc.MulF => return _arith(pc, Bc.Mul, a, b, c, 0, false),
+        Bc.Div, Bc.Mod => return _arith(pc, op, a, b, c, 0, false),
+        Bc.AddI => return _arith(pc, Bc.Add, a, b, 0, imm, true),
+        Bc.SubI => return _arith(pc, Bc.Sub, a, b, 0, imm, true),
+        Bc.MulI => return _arith(pc, Bc.Mul, a, b, 0, imm, true),
+        Bc.BAnd => _bits(pc, _O.And, a, b, c, 0, false), Bc.BOr => _bits(pc, _O.Or, a, b, c, 0, false), Bc.BXor => _bits(pc, _O.Xor, a, b, c, 0, false),
+        Bc.Shl => _bits(pc, _O.Shl, a, b, c, 0, false), Bc.Shr => _bits(pc, _O.Sar, a, b, c, 0, false),
+        Bc.BAndI => _bits(pc, _O.And, a, b, 0, imm, true), Bc.BOrI => _bits(pc, _O.Or, a, b, 0, imm, true), Bc.BXorI => _bits(pc, _O.Xor, a, b, 0, imm, true),
+        Bc.ShlI => _bits(pc, _O.Shl, a, b, 0, c, true), Bc.ShrI => _bits(pc, _O.Sar, a, b, 0, c, true),
+        Bc.Ushr => _ushr(pc, a, b, c, 0, false), Bc.UshrI => _ushr(pc, a, b, 0, c, true),
+        Bc.ShrAnd, Bc.UshrAnd => {
+            if _mode(pc) != 0 { _step(pc); }
+            else {
+                _hard = true;
+                _ready(b, Vt.Int); let d = _grab();
+                _check(b, Vt.Int);
+                _abi(op == Bc.ShrAnd ? _O.Sari : _O.Shri, d, _st[b].pay, c & 31); _with(_O.And, _O.Andi, d, d, imm);
+                _learn(b, Vt.Int, a); _set_int(a, d);
+            }
+        }
+        Bc.ShrAnd2 => {
+            if _mode(pc) != 0 { _step(pc); }
+            else {
+                let y = _ip[pc + 2]; let a2 = (y & 255) as i32;
+                _hard = true;
+                _ready(b, Vt.Int); let d = _grab(); let e = _grab();
+                _check(b, Vt.Int);
+                _abi(_O.Sari, d, _st[b].pay, c & 31); _with(_O.And, _O.Andi, d, d, imm);
+                _abi(_O.Sari, e, _st[b].pay, (y >> 8 & 31) as i32); _with(_O.And, _O.Andi, e, e, (y >> 16) as i32);
+                if a2 != b { _learn(b, Vt.Int, a); }
+                _set_int(a, d); _set_int(a2, e);
+            }
+        }
+        Bc.Inc => _one_more(pc, a, b, 1), Bc.Dec => _one_more(pc, a, b, -1),
+        Bc.Neg => {
+            _hard = true;
+            if _mode(pc) == 2 || _shy { _step(pc); }
+            else if _mode(pc) == 1 { let x = _fready(b); let f = _fgrab(); let x1 = _fcheck(b, x); _abc(_O.Fneg, f, x1, 0); _num_out(a, f); }
+            else { _ready(b, Vt.Int); let d = _grab(); _check(b, Vt.Int); _abc(_O.Sub, d, 0, _st[b].pay); _abi(_O.Shli, _A0, d, 1); _out_if(_O.Beq, _A0, 0); _learn(b, Vt.Int, a); _int_out(a, d, false); }                // not for 0 and the smallest
+        }
+        Bc.BNot => { if _mode(pc) != 0 || _shy { _step(pc); } else { _hard = true; _ready(b, Vt.Int); let d = _grab(); _check(b, Vt.Int); _abi(_O.Xori, d, _st[b].pay, -1); _learn(b, Vt.Int, a); _int_out(a, d, false); } }
+        Bc.Plus, Bc.Numeric => { if _st[b].tag == Vt.Int || _st[b].tag == _NUM { _move(a, b); } else { _step(pc); } }
+        Bc.Not => { let t = _st[b].tag; if t == Vt.Bool || t == Vt.Int || t == Vt.Obj { _pay(b); let d = _grab(); _abi(_O.Seqi, d, _st[b].pay, 0); _set_bool(a, d); } else { _step(pc); } }
+        Bc.Eq, Bc.Ne, Bc.Seq, Bc.Sne, Bc.Lt, Bc.Le, Bc.Gt, Bc.Ge => _to_bool_reg(pc, a, b, c, op - Bc.Eq),
+        Bc.Jmp => { _flush(); _go(_to); }
+        Bc.JT, Bc.JF => _truth(pc, a, op == Bc.JT),
+        Bc.JNullish, Bc.JNotNullish => _tag_test(a, true, op == Bc.JNullish),
+        Bc.JUndef, Bc.JNotUndef => _tag_test(a, false, op == Bc.JUndef),
+        Bc.Switch, Bc.SwitchM => _switch(pc, op, a, (w >> 16) as i32),
+        Bc.GetProp, Bc.GetOwn, Bc.GetProto, Bc.GetStr, Bc.GetLen, Bc.GetMeth, Bc.MethOwn, Bc.MethProto, Bc.MethStr => _get(pc, op, a, b),
+        Bc.SetProp, Bc.SetOwn, Bc.SetAdd, Bc.InitProp, Bc.InitAdd => _put(pc, op, a, b),
+        Bc.GetElem, Bc.GetElemA, Bc.GetElemW, Bc.GetElemB, Bc.GetElemF, Bc.GetElemX, Bc.GetElemT, Bc.GetElemS, Bc.GetElemI, Bc.GetElemSI => _elem(pc, op, a, b, c),
+        Bc.SetElem, Bc.SetElemA, Bc.SetElemW, Bc.SetElemB, Bc.SetElemF, Bc.SetElemX => _elem_put(pc, op, a, b, c),
+        Bc.GetGlobal, Bc.GlobalHit => _global(pc, a, false),
+        Bc.SetGlobal, Bc.GlobalSet => _global(pc, a, true),
+        Bc.GetEnv => { _pay(b); _two(); _load_val(a, _st[b].pay, 8 + c * 8, false); }
+        Bc.SetEnv => { _pay(b); _pay(a); if _st[a].tag >= 0 { _tag(a); } _put_val(a, _st[b].pay, 8 + c * 8); }
+        Bc.GetUp => { _two(); _env_at(b); _load_val(a, _A3, 8 + c * 8, false); }
+        Bc.SetUp => { _pay(a); if _st[a].tag >= 0 { _tag(a); } _env_at(b); _put_val(a, _A3, 8 + c * 8); }
+        Bc.GetImport => {                        // the module's variables, once it is linked, and which one
+            _two();
+            _li(_A2, imm + 8); _abi(_O.Lw, _A3, _A2, 0); _out_if(_O.Beq, _A3, 0); _abi(_O.Lw, _A0, _A2, 8); _abi(_O.Shli, _A0, _A0, 3); _abc(_O.Add, _A3, _A3, _A0);
+            _load_val(a, _A3, 8, true);
+        }
+        Bc.CheckHole => { if _st[a].tag == 0 { _tag(a); _li(_AT, Vt.Hole); _out_if(_O.Beq, _st[a].tg, _AT); } else if _st[a].tag == Vt.Hole { _step(pc); } }
+        Bc.SloppyThis => { if _st[0].tag != Vt.Obj { _ready(0, Vt.Obj); _check(0, Vt.Obj); if _st[0].tag == 0 { _st[0].tag = Vt.Obj; } } }
+        Bc.Call => _call(pc, b, c, a),
+        Bc.New => { _by_step(pc, jit_new as i32, (_ip + pc) as i32); for r in b.._regs { _drop(r); } }
+        Bc.CallSpread, Bc.NewSpread, Bc.SuperCall, Bc.SuperSpread => { _step(pc); for r in b.._regs { _drop(r); } }
+        Bc.Ret => _return(pc, a),
+        Bc.RetUndef => _return(pc, -1),
+        Bc.Loop => { _flush(); _back(pc, pc + 1); }
+        Bc.LoopJ => { _flush(); _back(pc, _to); }
+        Bc.AddLoop => {
+            if _mode(pc) != 0 || _shy { _fuel_step(pc); }
+            else {
+                _hard = true;
+                _ready(a, Vt.Int); let d = _grab();
+                _check(a, Vt.Int); _add_imm(d, _st[a].pay, imm, false);
+                _int_out(a, d, false);
+                _flush(); _back(pc, _to);
+            }
+        }
+        Bc.LoopLt, Bc.LoopLtI => {
+            let small = op == Bc.LoopLtI;
+            if _mode(pc) == 2 || _shy || !small && a == b { _fuel_step(pc); }
+            else if _mode(pc) == 1 {
+                _hard = true;
+                let x = _fready(a); let y = small ? 0 : _fready(b); let f = _fgrab();
+                let x1 = _fcheck(a, x); let y1 = small ? 0 : _fcheck(b, y);
+                _li(_AT, 1); _abc(_O.Fitod, 1, _AT, 0); _abc(_O.Fadd, f, x1, 1);
+                _num_out(a, f);
+                _save_live();
+                if small { _li(_AT, imm); _abc(_O.Fitod, 1, _AT, 0); }
+                _abc(_O.Flt, _AT, f, small ? 1 : y1);
+                let over = _out.len; _skip(_O.Beq, _AT, 0, 0);
+                _back(pc, _to);
+                _here(over);
+            }
+            else {
+                _hard = true;
+                _ready(a, Vt.Int); if !small { _ready(b, Vt.Int); }
+                let d = _grab();
+                _check(a, Vt.Int); if !small { _check(b, Vt.Int); }
+                _add_imm(d, _st[a].pay, 1, false);
+                if !small { _learn(b, Vt.Int, a); }
+                let y = small ? 0 : _st[b].pay;
+                _int_out(a, d, false);
+                _save_live();
+                if small && imm != 0 { _li(_AT, imm); }
+                let over = _out.len; _skip(_O.Bge, d, small ? (imm != 0 ? _AT : 0) : y, 0);
+                _back(pc, _to);
+                _here(over);
+            }
+        }
+        else => {
+            if op >= Bc.JLt && op <= Bc.JSne { _compare(pc, op - Bc.JLt, a, b, 0, false); }
+            else if op >= Bc.JLtI && op <= Bc.JSneI { _compare(pc, op - Bc.JLtI, a, 0, imm, true); }
+            else { _step(pc); }
+        }
+    }
+    return _len;
+}
+fn _fuel_step(pc: i32) {                         // the end of a loop in the helper, which leaves the counting to us
+    _flush();
+    let at = (&the_vm.fuel) as i32;
+    _li(_A2, at); _abi(_O.Lw, _A3, _A2, 0); _abi(_O.Addi, _A3, _A3, -1); _abi(_O.Sw, _A3, _A2, 0);
+    _step(pc);
+}
+fn _move(a: i32, b: i32) {
+    if a == b { return; }
+    let s = &_st[b];
+    if s.fl != 0 && s.pay == 0 { _fuse[s.fl] = _now; let f = _fgrab(); _abc(_O.Fmov, f, _st[b].fl, 0); _set(a, s.tag, 0, 0, f); return; }
+    if s.tag == Vt.Undef || s.tag == Vt.Null || s.tag == Vt.Hole { _set_const(a, s.tag); return; }
+    _pay(b); if s.tag >= 0 { _tag(b); }
+    let d = _grab(); let t = s.tag >= 0 ? _grab() : 0;
+    _abi(_O.Addi, d, s.pay, 0); if t != 0 { _abi(_O.Addi, t, s.tg, 0); }
+    _set(a, s.tag, d, t, 0);
+}
+fn _enter() {                                   // the start of a translation, at a multiple of 16
+    while (_out.len & 3) != 0 { _e(0); }
+    _abi(_O.Addi, _SP, _SP, -8); _abi(_O.Sw, _RA, _SP, 0); _abi(_O.Sw, _A0, _SP, 4); _abi(_O.Addi, _FP, _A0, 0);
+}
+fn _body() {
+    _enter();
+    var pc = 0; var open = true;
+    while pc < _n && !_bad {
+        if (_lead[pc] & 1) != 0 || pc == 0 { if open && pc != 0 { _flush(); } _clear(); for i in 0.._regs { _meth[i] = null; } }
+        _look(pc);
+        if (_lead[pc] & 8) == 0 || !open && (_lead[pc] & 1) == 0 {       // nothing leads here
+            let op = (_ip[pc] & 255) as i32;
+            if op >= Bc.GetProp && op <= Bc.InitAdd { _site_at++; }
+            if open && pc != 0 && (_lead[pc] & 8) == 0 { _bad = true; }
+            pc += _len;
+            continue;
+        }
+        _lab[pc] = _out.len; _after(pc, &_live);
+        _now++; _cur = -1; _esc = -1; _hard = false; _cn = 0; _pc = pc;
+        *(_code.hints + pc) = (*(_code.hints + pc) & 0xFF07) | (_mode(pc) << 4) as u16;
+        open = _open;
+        if (_lead[pc] & 16) != 0 {
+            _flush(); _helper(jit_cold as i32, (_ip + pc) as i32); _leave();
+            open = false;
+            let op = (_ip[pc] & 255) as i32;
+            if op >= Bc.GetProp && op <= Bc.InitAdd { _site_at++; }
+            _look(pc); pc += _len;
+            continue;
+        }
+        pc += _line(pc);
+        for w in _P0.._P1 { if _own[w] != 0 && !_alive(_own[w] - 1) { _drop(_own[w] - 1); } }          // nobody will read these
+        for w in _F0.._F1 { if _fown[w] != 0 && !_alive(_fown[w] - 1) { _drop(_fown[w] - 1); } }
+        _close();
+        if _out.len > _MOST { _bad = true; }
+        if _done < _stubs.len {                  // branches reach 8191 instructions
+            let far = _out.len - _oldest() + (_stubs.len - _done) * 60;
+            if far > 4000 && !open || far > 7000 {
+                let over = _out.len;
+                if open { _e(_O.J as u32); }
+                _write_stubs();
+                if open { _out.data[over] |= ((_out.len - over) << 8) as u32; }
+            }
+        }
+    }
+    _write_stubs();
+}
+fn _oldest() -> i32 { var x = (_stubs.data + _done).last; var at = _out.len; while x != 0 { let f = _fix.data + (x - 1); at = f.at; x = f.base; } return at; }
+fn _exits() {                                    // where exceptions go: to the handler, or to the caller
+    let n = _code.handlers == null ? 0 : _code.handlers.n / sizeof(JHandler);
+    for i in 0..n + 2 { _fail.push(0); }
+    for i in 0..n {
+        let to = _handler_at(i);
+        _fail.data[i + 1] = _out.len;
+        _helper(jit_catch as i32, (_ip + to) as i32);
+        _abi(_O.Beq, _A0, 0, 3); _abi(_O.Lw, _FP, _SP, 4); _go(to);
+        _li(_A0, 0); _li(_A1, Vt.Exc); _leave();
+    }
+    _fail.data[0] = _out.len;
+    _li(_A0, 0); _li(_A1, Vt.Exc); _leave();
+    _fail.data[n + 1] = _out.len;                // a guess was wrong at a0
+    _mark(_X.Call, jit_redo as i32); _e(_O.Call as u32); _leave();
+}
+fn _entries(n: *Nat) {                           // one for each start of a loop, for frames that the interpreter has begun
+    var k = 0;
+    for pc in 0.._n {
+        if (_lead[pc] & 26) != 10 || k >= n.nosr { continue; }
+        _enter();
+        n.osr[k * 2] = pc; n.osr[k * 2 + 1] = _out.len - 4; k++;
+        _osr[pc] = _out.len - 4;
+        let first = _out.len; var bad: Vec<i32>;
+        for r in 0.._regs {
+            if _cls[r] == 3 || _cls[r] == 0 || (_bef[pc * 8 + (r >> 5)] >> (r & 31) & 1) == 0 { continue; }
+            _abi(_O.Lw, _A1, _FP, r * 8 + 4); _li(_AT, -1);
+            if _cls[r] == 1 { _skip(_O.Beq, _A1, _AT, 2); } else { _skip(_O.Beq, _A1, _AT, 4); _abi(_O.Sltui, _AT, _A1, -16); _skip(_O.Bne, _AT, 0, 2); }
+            bad.push(_out.len); _e(_O.J as u32);
+        }
+        _go(pc);
+        if bad.len > 0 { for x in bad.items() { _out.data[x] |= ((_out.len - x) << 8) as u32; } _li(_A0, 0); _li(_A1, JIT_REFUSED); _leave(); }
+        bad.free();
+    }
+    n.nosr = k;
+}
+fn _place(n: *Nat) -> bool {                     // fills in the addresses and puts it where it can run
+    let size = _out.len * 4;
+    let at = _code_get(size);
+    if at == 0 { return false; }
+    for &f in _fix.items() {
+        let p = _out.data + f.at;
+        match f.kind {
+            _X.Label => { let t = _lab[f.to]; if t < 0 { _code_put(at, size); return false; } *p |= ((t - f.at) << 8) as u32; }
+            _X.Fail => { *p |= ((_fail.data[f.to < 0 ? _fail.len - 1 : f.to] - f.at) << 8) as u32; }
+            _X.Osr => { *(p + 1) = (at + _osr[f.to] * 4) as u32; }
+            _X.Call => { *p |= ((f.to - (at + f.at * 4)) >> 2 << 8) as u32; }
+            _X.Entry => { let t = _lab[f.to]; if t < 0 { _code_put(at, size); return false; } *p = ((t - f.base) * 4) as u32; }
+            else => {}
+        }
+    }
+    memcopy(at as *u8, _out.data, size);
+    code_mem(2, at, size);
+    n.mem = at; n.size = size;
+    for i in 0..n.nosr { n.osr[i * 2 + 1] = at + n.osr[i * 2 + 1] * 4; }
+    return true;
+}
+var _nat: *Nat;                                  // the translation being made
+fn _put_away() {                                 // what a translation needed
+    if _nat != null { _nat.next = null; nat_free(_nat); _nat = null; }
+    if _bef.ptr != null { free(_bef); _bef = null; } if _lead.ptr != null { free(_lead); _lead = null; } if _lab.ptr != null { free(_lab); _lab = null; } if _osr.ptr != null { free(_osr); _osr = null; }
+    _tails.free(); _todo.free(); _out.free(); _fix.free(); _fail.free(); _stubs.free(); _held.free(); _claims.free();
+}
+fn jit_compile(vm: *Vm, code: *JCode) -> bool {    // a script must not notice when there is no memory for it: hence a guard of its own
+    let r = guard(vm, code, _translate, _no_room);
+    _put_away();
+    if is_exc(r) { code.heat = 0; return false; }
+    return to_bool(r);
+}
+fn _no_room(vm: *Vm) -> Val { return exc(); }
+fn _translate(vm: *Vm, x: *void) -> Val { return js_bool(_make(vm, x as *JCode)); }
+fn _make(vm: *Vm, code: *JCode) -> bool {
+    if jit_off || code.nwords > 12000 || (code.flags & (Jf.Async | Jf.Gen | Jf.Module)) != 0 || code.tries > 12 { code.heat = JIT_NOT; return false; }
+    if !gc_can(code.nwords * 200 + 65536) { return false; }
+    jit_floor = jit_deep();
+    _code = code; _ip = code.start; _n = code.nwords; _regs = max(code.nregs, code.nparams + 1); _shy = code.tries > 7; _bad = false;
+    _bef = new [_n * 8 + 8]u32; _lead = new [_n]u8; _lab = new [_n + 1]i32; _osr = new [_n]i32;
+    for i in 0.._n { _lab[i] = -1; }
+    if code.hints == null { code.hints = (new [_n]u16).ptr; }
+    for i in 0..32 { _own[i] = 0; _use[i] = 0; } for i in 0..8 { _fown[i] = 0; _fuse[i] = 0; }
+    _now = 0; _done = 0; _site_at = 0; _sites = null;
+    var ok = _survey();
+    if ok {
+        let nat = new Nat { nsites: _nsites, nosr: _nosr }; _nat = nat;
+        if _nsites > 0 { nat.sites = (new [_nsites]Site).ptr; _sites = nat.sites; }
+        if _nosr > 0 { nat.osr = (new [_nosr * 2]i32).ptr; }
+        for i in 0.._regs { _st[i] = _Reg { tag: 0 }; }
+        _body(); _exits(); _entries(nat);
+        ok = !_bad && _place(nat);
+        if ok { nat.next = code.nat; code.nat = nat; code.jit = nat.mem as *void; _nat = null; }
+    }
+    if !ok { code.heat = JIT_NOT; }
+    return ok;
+}

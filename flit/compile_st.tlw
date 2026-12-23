@@ -1,0 +1,785 @@
+// The other half of the code generator: statements, destructuring, function bodies, whole scripts.
+import "flit/compile.tlw";
+
+impl JComp {
+    // ---- leaving loops, try blocks and functions ----
+    fn push_ctl(self, kind: i32) -> *JCtl { let c = self.mem.alloc(sizeof(JCtl)) as *JCtl; c.kind = kind; c.up = self.ctl; self.ctl = c; return c; }
+    fn pop_ctl(self) { let c = self.ctl; self.ctl = c.up; c.to.free(); c.gaps.free(); }
+    // break (cont false), continue (cont true) to `target`, or return with the value in Rr
+    fn leave(self, target: *JCtl, cont: bool, ret: bool, r: i32) {
+        var c = self.ctl;
+        var through = false;
+        while c != null {
+            if c.kind == JCtlKind.Finally {           // hand over to the finally block, which goes on from there
+                var i = 0;
+                while i < c.to.len { let t = c.to.at(i); if t.ctl == target && t.cont == cont && t.ret == ret { break; } i++; }
+                if i == c.to.len { c.to.push(FinTo { ctl: target, cont: cont, ret: ret }); }
+                if ret { self.mov(c.vreg, r); }
+                self.int(c.kreg, i + 1);
+                self.go(&c.fin);
+                through = true;
+                break;
+            }
+            if c.kind == JCtlKind.ForOf && !(c == target && cont) { c.gaps.push(self.code.len); self.close_iter(c.base, c.async_); }
+            if c == target { break; }
+            c = c.up;
+        }
+        if !through { if ret { self._ret(r); } else { if cont && target.again != null { self.loop_(target.again); } else { self.go(cont ? &target.cont : &target.brk); } } }
+        for var x = self.ctl; x != null; x = x.up { if (x.gaps.len & 1) != 0 { x.gaps.push(self.code.len); } }
+    }
+    fn loop_(self, top: *JLab) {                 // back to the top, joined with an x += number just before
+        if self.add_ == self.code.len { let at = self.code.len - 2; self.code.data[at] = (self.code.data[at] & 0xFFFFFF00) | Bc.AddLoop as u32; self.ref(top); }
+        else { self.jump(Bc.LoopJ, 0, 0, top); }
+    }
+    fn close_iter(self, base: i32, async_: bool) {
+        if !async_ { self.op(Bc.IterClose, base, 0, 0); return; }
+        let t = self.temp();
+        var skip: JLab;
+        self.op(Bc.AIterReturn, t, base, 0); self.ref(&skip);
+        self.op(Bc.Await, t, t, 0);
+        self.op(Bc.CheckObj, t, 0, 0);
+        self.bind(&skip);
+        self.top = t;
+    }
+    // The code at this point runs when start..end throws: closes the iterator and passes the exception on
+    fn iter_failed(self, base: i32, async_: bool, start: i32, end: i32, gaps: *Vec<i32>) {
+        var from = start;
+        if gaps != null { for var i = 0; i + 1 < gaps.len; i += 2 { self.handler(from, gaps.data[i]); from = gaps.data[i + 1]; } }
+        self.handler(from, end);
+        let e = self.temp();
+        self.op(Bc.Catch, e, 0, 0);
+        if async_ {
+            let t = self.temp(); let s = self.code.len;
+            var skip: JLab;
+            self.op(Bc.AIterReturn, t, base, 1); self.ref(&skip);
+            self.op(Bc.Await, t, t, 0);
+            self.handler(s, self.code.len);
+            self.bind(&skip);
+        } else { self.op(Bc.IterQuiet, base, 0, 0); }
+        self.op(Bc.Throw, e, 0, 0);
+        self.top = e;
+    }
+    fn return_(self, r: i32) { let keep = self.top; self.top = max(keep, r + 1); self.leave(null, false, true, r); self.top = keep; }
+    fn _ret(self, r: i32) {
+        let f = self.fn_.flags;
+        if (f & Jf.Derived) != 0 {
+            let v = self.hidden(lex_word(Jt.This));
+            if v != null && (v.flags & Vf.Captured) != 0 { self.load(v, 0); }
+            let t = self.temp();
+            self.mov(t, r); self.op(Bc.CtorRet, t, 0, 0); self.op(Bc.Ret, t, 0, 0);
+            return;
+        }
+        if (f & Jf.Gen) != 0 { self.op(Bc.GenRet, r, 0, 0); } else if (f & Jf.Async) != 0 { self.op(Bc.AsyncRet, r, 0, 0); } else { self.op(Bc.Ret, r, 0, 0); }
+    }
+
+    // ---- statements ----
+    fn list(self, n: *JNode) { for var s = n; s != null; s = s.next { self.st(s); } }
+    fn hoist(self, n: *JNode) {                  // functions declared in this statement list exist from its start
+        for var s0 = n; s0 != null; s0 = s0.next {
+            var s = s0;
+            while s.kind == Jn.Label { s = s.a; }
+            if s.kind != Jn.FuncDecl { continue; }
+            let keep = self.top;
+            let f = s.a.x as *JFn;
+            let v = self.var_of(s.s);
+            if v != null && (v.flags & Vf.Captured) == 0 { self.closure(f, v.reg); continue; }
+            let t = self.temp();
+            self.closure(f, t);
+            if v != null { self.store(v, t); }
+            else if (self.fn_.flags & Jf.Eval) != 0 { self._eval_var(s.s, t, 1); }
+            else { self.opa(Bc.DeclFunc, t, 0, 0, s.s); }
+            self.top = keep;
+        }
+    }
+    fn var_of(self, s: *Str) -> *JVar { for var v = self.scope.first; v != null; v = v.next { if v.s == s && v.kind != Dk.Hidden { return v; } } return null; }
+    // Statements have values for eval. In loops of ordinary scripts nobody asks for them
+    fn in_loop(self) -> bool { if (self.fn_.flags & Jf.Eval) != 0 { return false; } for var c = self.ctl; c != null; c = c.up { if c.kind == JCtlKind.Loop || c.kind == JCtlKind.ForOf { return true; } } return false; }
+    fn _no_value(self, k: i32) { if self.result >= 0 && !self.in_loop() && (k == Jn.If || k == Jn.For || k == Jn.ForIn || k == Jn.ForOf || k == Jn.While || k == Jn.DoWhile || k == Jn.Switch || k == Jn.Try || k == Jn.With) { self.op(Bc.LoadUndef, self.result, 0, 0); } }
+    fn st(self, n0: *JNode) {
+        var n = n0;
+        if n != null && self.l.err.len == 0 && native_deep() { self.l.fail("Maximum nesting depth exceeded", n.pos); }
+        if n == null || self.l.err.len > 0 { return; }
+        let keep = self.top;
+        let labels = self.labels;
+        self.labels = null;
+        self._no_value(n.kind);
+        match n.kind {
+            Jn.Expr => { if self.result >= 0 && !self.in_loop() { let r = self.ex(n.a, -1); self.mov(self.result, r); } else { self.vex(n.a); } }
+            Jn.Empty => {}
+            Jn.Var => { for var d = n.a; d != null; d = d.next { self._decl(d); self.top = keep; } }
+            Jn.FuncDecl => {
+                if (n.flag & Nf.Block) != 0 && (n.flag & 1) != 0 {           // also a var of the function, from here on
+                    let r = self.load(self.var_of(n.s), -1);
+                    let v = n.x as *JVar;
+                    if v != null { self.store(v, r); }
+                    else if (self.fn_.flags & Jf.Eval) != 0 { self._eval_var(n.s, r, 3); }
+                    else { self.opa(Bc.DeclFunc, r, 2, 0, n.s); }
+                }
+            }
+            Jn.ClassDecl => { let r = self.class_(n, -1); self.lexical_ = true; self.put(n.d, r, true); self.lexical_ = false; }
+            Jn.Block => self._block(n),
+            Jn.If => {
+                var end: JLab;
+                loop {
+                    var no: JLab;
+                    self.branch(n.a, &no, false);
+                    self.st(n.b);
+                    if n.c == null { self.bind(&no); break; }
+                    self.go(&end);
+                    self.bind(&no);
+                    n = n.c;
+                    if n.kind != Jn.If { self.st(n); break; }
+                }
+                self.bind(&end);
+            }
+            Jn.While => {
+                let c = self.push_ctl(JCtlKind.Loop); c.labels = labels;
+                let forever = n.a.kind == Jn.True || n.a.kind == Jn.Num && n.a.num != 0.0;
+                var top: JLab;
+                if !forever { self.go(&c.cont); }
+                self.bind(&top);
+                if forever { c.again = &top; }
+                self.st(n.b);
+                self.bind(&c.cont);
+                if forever { self.loop_(&top); } else { self.op(Bc.Loop, 0, 0, 0); self.branch(n.a, &top, true); }
+                self.bind(&c.brk);
+                self.pop_ctl();
+            }
+            Jn.DoWhile => {
+                let c = self.push_ctl(JCtlKind.Loop); c.labels = labels;
+                var top: JLab;
+                self.bind(&top);
+                self.st(n.b);
+                self.bind(&c.cont);
+                self.op(Bc.Loop, 0, 0, 0);
+                self.branch(n.a, &top, true);
+                self.bind(&c.brk);
+                self.pop_ctl();
+            }
+            Jn.For => {
+                let s = n.x as *JScope;
+                self.open(s);
+                if n.a != null { if n.a.kind == Jn.Var { self.st(n.a); } else { self.vex(n.a); } }
+                if s.slots > 0 { self.op(Bc.CopyEnv, s.reg, 0, 0); }         // functions made above keep the first values
+                let c = self.push_ctl(JCtlKind.Loop); c.labels = labels;
+                var top: JLab; var test: JLab;
+                let count = s.slots == 0 && self._counts(n);
+                if count { self.branch(n.b, &c.brk, false); } else if n.b != null { self.go(&test); }
+                self.bind(&top);
+                if n.b == null && n.c == null && s.slots == 0 { c.again = &top; }
+                self.st(n.d);
+                self.bind(&c.cont);
+                if count {                       // i++, i < n in one instruction
+                    var i = 0;
+                    let a = (n.c.a.x as *JVar).reg;
+                    self.at(n.b);
+                    if int_lit(n.b.b, &i) { self.op(Bc.LoopLtI, a, 0, 0); self.w(i); self.ref(&top); } else { self.jump(Bc.LoopLt, a, (n.b.b.x as *JVar).reg, &top); }
+                } else {
+                    if s.slots > 0 { self.op(Bc.CopyEnv, s.reg, 0, 0); }     // each round has variables of its own
+                    if n.c != null { self.vex(n.c); }
+                    if n.b != null { self.op(Bc.Loop, 0, 0, 0); self.bind(&test); self.branch(n.b, &top, true); } else { self.loop_(&top); }
+                }
+                self.bind(&c.brk);
+                self.pop_ctl();
+                self.close(s);
+            }
+            Jn.ForOf, Jn.ForIn => self._for_each(n, labels),
+            Jn.Return => {
+                if n.a == null { let t = self.temp(); self.op(Bc.LoadUndef, t, 0, 0); self.return_(t); }
+                else {
+                    var r = self.ex(n.a, -1);
+                    if (self.fn_.flags & (Jf.Gen | Jf.Async)) == (Jf.Gen | Jf.Async) { let t = self.temp(); self.at(n); self.op(Bc.Await, t, r, 0); r = t; }
+                    self.return_(r);
+                }
+            }
+            Jn.Break, Jn.Continue => {
+                var c = self.ctl;
+                while c != null {
+                    if n.s != null { var x = c.labels; while x != null && x.s != n.s { x = x.d; } if x != null { break; } }
+                    else if c.kind == JCtlKind.Loop || c.kind == JCtlKind.ForOf || c.kind == JCtlKind.Switch && n.kind == Jn.Break { break; }
+                    c = c.up;
+                }
+                if c != null { self.leave(c, n.kind == Jn.Continue, false, 0); }
+            }
+            Jn.Throw => { let r = self.ex(n.a, -1); self.at(n); self.op(Bc.Throw, r, 0, 0); }
+            Jn.Try => self._try(n),
+            Jn.Switch => self._switch(n),
+            Jn.Label => {
+                n.d = labels;
+                let k = n.a.kind;
+                if k == Jn.Label || k == Jn.For || k == Jn.ForOf || k == Jn.ForIn || k == Jn.While || k == Jn.DoWhile { self.labels = n; self.st(n.a); }
+                else { let c = self.push_ctl(JCtlKind.Block); c.labels = n; self.st(n.a); self.bind(&c.brk); self.pop_ctl(); }
+            }
+            Jn.With => {
+                let r = self.ex(n.a, -1);
+                let s = n.x as *JScope;
+                self.at(n.a);
+                self.open(s);
+                let t = self.temp();
+                self.op(Bc.WithObj, t, r, 0);
+                self.store(s.obj, t);
+                self.st(n.b);
+                self.close(s);
+            }
+            else => self.l.fail("Unexpected token", n.pos),
+        }
+        self.top = keep;
+    }
+    fn _local(self, n: *JNode) -> bool {         // a variable that simply lives in a register?
+        let v = n.x as *JVar;
+        return n.kind == Jn.Ident && v != null && (v.flags & Vf.Captured) == 0 && v.scope.fn_ == self.fn_ && !self.dynamic && (n.flag & Nf.Check) == 0;
+    }
+    fn _counts(self, n: *JNode) -> bool {        // for (…; i < n; i++)
+        let t = n.b; let u = n.c; var i = 0;
+        return t != null && u != null && u.kind == Jn.Update && u.op == Jt.Inc && t.kind == Jn.Binary && t.op == Jt.Lt && self._local(u.a) && self._local(t.a) && t.a.x == u.a.x
+            && (u.a.x as *JVar).kind != Dk.Const && (u.a.x as *JVar).kind != Dk.FnName && (int_lit(t.b, &i) || self._local(t.b) && t.b.x != u.a.x);
+    }
+    fn _block(self, n: *JNode) {
+        let s = n.x as *JScope;
+        self.open(s);
+        self.hoist(n.a);
+        self.list(n.a);
+        self.close(s);
+    }
+    fn _plain(self, n: *JNode) -> *JVar {        // variable in a register that may be written without further ado, or null
+        if n.kind != Jn.Ident || n.x == null || self.dynamic { return null; }
+        let v = n.x as *JVar;
+        return (v.flags & Vf.Captured) != 0 ? null : v;
+    }
+    fn _decl(self, d: *JNode) {
+        let lex = d.op >= Dk.Let;
+        let v = self._plain(d.a);
+        self.lexical_ = lex;
+        if d.b == null {
+            if lex { if v != null { self.op(Bc.LoadUndef, v.reg, 0, 0); } else { let t = self.temp(); self.op(Bc.LoadUndef, t, 0, 0); self.put(d.a, t, true); } }
+        } else if v != null && (self._direct(d.b) || lex && (v.flags & Vf.Hole) == 0) {
+            let was = self.fresh;
+            if lex && (v.flags & Vf.Hole) == 0 { self.fresh = v.reg; }
+            self.lexical_ = false;
+            self.ex(d.b, v.reg);
+            self.fresh = was;
+        } else {
+            self.lexical_ = false;               // not for what is inside the initialiser
+            let of = lex ? 0 : self._ref_of(d.a);            // with (o) var x = 1: whose x is settled first
+            let r = self.ex(d.b, -1);
+            self.lexical_ = lex;
+            self.top = max(self.top, r + 1);
+            self.from_ = d.b; self.ref_ = of;
+            self.pattern(d.a, r, true);
+        }
+        self.lexical_ = false;
+    }
+    fn _for_each(self, n: *JNode, labels: *JNode) {
+        let s = n.x as *JScope;
+        let of = n.kind == Jn.ForOf; let wait = (n.flag & Nf.Await) != 0;
+        let decl = n.a.kind == Jn.Var ? n.a.a : null;
+        if decl != null && decl.b != null { self._decl(decl); }              // for (var x = 1 in …)
+        self.open(s);
+        let base = self.temps(3);
+        let v = self.ex(n.b, -1);
+        self.about(n.b, n.b.end, n.b.pos);
+        self.op(!of ? Bc.ForInOpen as i32 : wait ? Bc.AIterOpen as i32 : Bc.IterOpen as i32, base, v, 0);
+        self.top = base + 3;
+        let c = self.push_ctl(of ? JCtlKind.ForOf as i32 : JCtlKind.Loop as i32);
+        c.labels = labels; c.base = base; c.async_ = wait;
+        var again: JLab; var done: JLab;
+        let target = decl != null ? decl.a : n.a;
+        let p = decl != null ? self._plain(target) : null;
+        let t = p != null ? p.reg : self.temp();
+        self.go(&c.cont);
+        self.bind(&again);
+        let from = self.here();
+        if s.slots > 0 { self.new_env(s); }
+        if p == null { self.lexical_ = decl != null && decl.op >= Dk.Let; self.pattern(target, t, decl != null); self.lexical_ = false; }
+        self.st(n.c);
+        let to = self.code.len;
+        self.bind(&c.cont);
+        self.about(n.b, n.b.end, n.b.pos);
+        self.op(Bc.Loop, 0, 0, 0);
+        if wait {
+            let w = self.temp();
+            self.op(Bc.AIterNext, w, base, 0);
+            self.op(Bc.Await, w, w, 0);
+            self.op(Bc.AIterValue, t, base, w); self.ref(&done);
+        } else { self.op(of ? Bc.IterNext as i32 : Bc.ForInNext as i32, t, base, 0); self.ref(&done); }
+        self.go(&again);
+        if of { self.iter_failed(base, wait, from, to, &c.gaps); }
+        self.bind(&done);
+        self.bind(&c.brk);
+        self.pop_ctl();
+        self.close(s);
+    }
+    fn _try(self, n: *JNode) {
+        var c: *JCtl = null;
+        if n.c != null { c = self.push_ctl(JCtlKind.Finally); c.kreg = self.temp(); c.vreg = self.temp(); }
+        let from = self.here();
+        self.st(n.a);
+        if n.b != null {
+            var after: JLab;
+            let to = self.code.len;
+            self.go(&after);
+            self.handler(from, to);
+            let s = n.x as *JScope;
+            let e = self.temp();
+            self.op(Bc.Catch, e, 0, 0);
+            self.open(s);
+            if n.d != null { self.pattern(n.d, e, true); }
+            self.st(n.b);
+            self.close(s);
+            self.top = e;
+            self.bind(&after);
+        }
+        if n.c == null { return; }
+        let to = self.code.len;
+        self.int(c.kreg, 0);
+        self.go(&c.fin);
+        self.handler(from, to);
+        self.op(Bc.Catch, c.vreg, 0, 0);
+        self.int(c.kreg, -1);
+        self.bind(&c.fin);
+        self.ctl = c.up;
+        let result = self.result; let asked = result >= 0 && !self.in_loop();           // the value of a finally block counts only when a jump leaves it
+        if asked { let was = self.temp(); self.mov(was, result); self.op(Bc.LoadUndef, result, 0, 0); self.st(n.c); self.mov(result, was); }
+        else { self.result = -1; self.st(n.c); self.result = result; }
+        var end: JLab;
+        self.op(Bc.JSeqI, c.kreg, 0, 0); self.w(0); self.ref(&end);
+        for i in 0..c.to.len {
+            let t = c.to.at(i);
+            var next: JLab;
+            self.op(Bc.JSneI, c.kreg, 0, 0); self.w(i + 1); self.ref(&next);
+            self.leave(t.ctl, t.cont, t.ret, c.vreg);
+            self.bind(&next);
+        }
+        self.op(Bc.Throw, c.vreg, 0, 0);
+        self.bind(&end);
+        c.to.free(); c.gaps.free();
+    }
+    fn _switch(self, n: *JNode) {
+        let s = n.x as *JScope;
+        var count = 0; var ints = true; var low = 0; var high = 0;
+        for var c = n.b; c != null; c = c.next {
+            if c.a == null { continue; }
+            self._fold(c.a, 0);
+            var i = 0;
+            if !int_lit(c.a, &i) { ints = false; } else { if count == 0 || i < low { low = i; } if count == 0 || i > high { high = i; } }
+            count++;
+        }
+        let v0 = self.ex(n.a, -1);
+        let v = self.temp_if(v0, n.a);
+        self.open(s);
+        for var c = n.b; c != null; c = c.next { self.hoist(c.b); }
+        let ctl = self.push_ctl(JCtlKind.Switch);
+        let labs = self.mem.alloc((count + 2) * sizeof(JLab)) as *JLab;        // one per clause
+        var dflt = &ctl.brk;
+        var k = 0;
+        for var c = n.b; c != null; c = c.next { if c.a == null { dflt = labs + k; } k++; }
+        self.at(n);
+        if ints && count >= 4 && high as f64 - low as f64 < count as f64 * 4.0 + 16.0 {
+            let size = high - low + 1;
+            if self.mask_ == self.code.len && n.a.kind == Jn.Binary && n.a.op == Jt.BAnd && v0 == v {        // switch (x & 255)
+                let w = self.code.data[self.code.len - 2]; let mask = self.code.data[self.code.len - 1];
+                self.code.len -= 2;
+                self.op(Bc.SwitchM, (w >> 16) as i32 & 255, 0, 0);
+                self.code.data[self.code.len - 1] |= mask << 16;
+            } else { self.op(Bc.Switch, v, 0, 0); }
+            self.w(low); self.w(size); self.ref(dflt);
+            let table = self.mem.alloc(size * 4) as **JLab;
+            k = 0;
+            for var c = n.b; c != null; c = c.next { var i = 0; if c.a != null && int_lit(c.a, &i) && table[i - low] == null { table[i - low] = labs + k; } k++; }
+            for j in 0..size { self.ref(table[j] == null ? dflt : table[j]); }
+        } else {
+            k = 0;
+            for var c = n.b; c != null; c = c.next {
+                if c.a != null {
+                    let keep = self.top;
+                    var i = 0;
+                    if int_lit(c.a, &i) { self.op(Bc.JSeqI, v, 0, 0); self.w(i); self.ref(labs + k); }
+                    else { let r = self.ex(c.a, -1); self.jump(Bc.JSeq, v, r, labs + k); }
+                    self.top = keep;
+                }
+                k++;
+            }
+            self.go(dflt);
+        }
+        k = 0;
+        for var c = n.b; c != null; c = c.next { self.bind(labs + k); self.list(c.b); k++; }
+        self.bind(&ctl.brk);
+        self.pop_ctl();
+        self.close(s);
+    }
+
+    // ---- destructuring ----
+    fn pattern(self, n: *JNode, r: i32, init: bool) {        // gives the value in Rr to a target. init: it is being declared
+        if native_deep() && self.l.err.len == 0 { self.l.fail("Maximum nesting depth exceeded", n.pos); }
+        if self.l.err.len > 0 { return; }
+        let keep = self.top; let from_ = self.from_; let nested = self.nested_;     // from_: the expression the value came from, if known
+        self.from_ = null; self.nested_ = false;
+        match n.kind {
+            Jn.Ident => self.put(n, r, init),
+            Jn.BadRef => self.vex(n),
+            Jn.Default => { let t = self.temp(); self.mov(t, r); self._default(n, t); self.pattern(n.a, t, init); }
+            Jn.ArrPat => {
+                let base = self.temps(3);
+                if from_ != null { self.about(from_, from_.end, from_.pos); } else { self.at(n); }
+                self.op(Bc.IterOpen, base, r, 2);
+                let from = self.here();
+                var c: *JCtl = null;             // return() of a generator that waits in here closes the iterator, too
+                if (self.fn_.flags & Jf.Gen) != 0 { c = self.push_ctl(JCtlKind.ForOf); c.base = base; }
+                for var e = n.a; e != null; e = e.next {
+                    if e.kind == Jn.Hole { let t = self.temp(); self.op(Bc.IterStep, t, base, 0); }
+                    else if e.kind == Jn.Rest { self._piece(e.a, init, 1, base, 0); }
+                    else { self._piece(e, init, 0, base, 0); }
+                    self.top = base + 3;
+                }
+                let to = self.code.len;
+                self.op(Bc.IterClose, base, 0, 0);
+                if to - from > 0 { var skip: JLab; self.go(&skip); self.iter_failed(base, false, from, to, c == null ? null : &c.gaps); self.bind(&skip); }
+                if c != null { self.pop_ctl(); }
+            }
+            Jn.ObjPat => {
+                if from_ != null { self.about(from_, from_.end, from_.pos); } else { self.at(n); }
+                let first = n.a != null && n.a.kind != Jn.Rest ? n.a.b.kind : Jn.Ident;     // with a default or a member V8 only notices when it reads the property
+                self.op(Bc.NeedObj, r, nested || first == Jn.Default || first == Jn.Member || first == Jn.Index ? 1 : 0, 0);
+                if n.a != null && n.a.kind != Jn.Rest && (n.a.op & Pf.Computed) == 0 && n.a.a.kind == Jn.Str { self.atom(n.a.a.s); } else { self.w(0); }
+                var keys = -1;                   // array of the keys used, for the rest
+                for var e = n.a; e != null; e = e.next { if e.kind == Jn.Rest { keys = self.temp(); self.opw(Bc.NewArr, keys, 0, 0, 0); } }
+                let keep2 = self.top;
+                for var e = n.a; e != null; e = e.next {
+                    self.top = keep2;
+                    self.at(e);
+                    if e.kind == Jn.Rest { self._piece(e.a, init, 2, r, keys); continue; }
+                    if keys < 0 && (e.op & Pf.Computed) == 0 && e.a.kind == Jn.Str && !index_name(e.a.s) { self.name_ = e.a.s; self._piece(e.b, init, 3, r, 0); continue; }
+                    let k = self._key_reg(e);
+                    if keys >= 0 { self.op(Bc.ArrPush, keys, k, 0); }
+                    self._piece(e.b, init, 4, r, k);
+                }
+            }
+            else => {                            // a member
+                let k = self._ref_open(n);
+                self._store_member(n, self.obj_, k, r, n.a.kind == Jn.Super);
+            }
+        }
+        self.top = keep;
+    }
+    fn _default(self, n: *JNode, t: i32) {
+        var have: JLab;
+        self.jump(Bc.JNotUndef, t, 0, &have);
+        let k = self.top;
+        self.ex(n.b, t);
+        self.top = k;
+        self.bind(&have);
+    }
+    fn _ref_open(self, n: *JNode) -> i32 {       // object into self.obj_, returns the key
+        if n.a.kind == Jn.Super { let o = self.this_(self.hidden(lex_word(Jt.This)), n, -1); let k = self._super_key(n); self.obj_ = o; return k; }
+        let o = self.temp_if(self.ex(n.a, -1), n);
+        var k = 0;
+        if n.kind == Jn.Index { k = self.ex(n.b, -1); } else if n.kind == Jn.PrivMember { k = self.load(n.x as *JVar, -1); }
+        self.obj_ = o;
+        return k;
+    }
+    // One part of a pattern. how: 0 next value of iterator x, 1 its rest, 2 object x without the keys in y, 3 x.name_, 4 x[y]
+    fn _piece(self, e: *JNode, init: bool, how: i32, x: i32, y: i32) {
+        let name = self.name_;
+        let target = e.kind == Jn.Default ? e.a : e;
+        let member = target.kind == Jn.Member || target.kind == Jn.Index || target.kind == Jn.PrivMember;
+        var o = 0; var k = 0;
+        if member { k = self._ref_open(target); o = self.obj_; }
+        let of = init && self.lexical_ ? 0 : self._ref_of(target);
+        let v = init ? self._plain(target) : null;
+        let straight = v != null && (v.flags & Vf.Hole) == 0;
+        let t = straight ? v.reg : self.temp();
+        self.at(e);
+        match how {
+            0 => self.op(Bc.IterStep, t, x, 0),
+            1 => self.op(Bc.IterRest, t, x, 0),
+            2 => self.op(Bc.ObjRest, t, x, y),
+            3 => self.prop(name as PKey == k_length ? Bc.GetLen as i32 : Bc.GetProp as i32, t, x, 0, name),
+            else => self.op(Bc.GetElem, t, x, y),
+        }
+        if e.kind == Jn.Default { let lex = self.lexical_; self.lexical_ = false; self._default(e, t); self.lexical_ = lex; }
+        if member { self._store_member(target, o, k, t, target.a.kind == Jn.Super); }
+        else if !straight { self.nested_ = true; self.ref_ = of; self.pattern(target, t, init); }
+    }
+
+    // ---- function bodies ----
+    fn run(self) -> *JCode {
+        let f = self.fn_; let s = f.scope as *JScope;
+        self.scope = s;
+        if self.spill { for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) == 0 { v.flags |= Vf.Captured; s.slots++; v.slot = s.slots; } } }
+        let whole = (f.flags & (Jf.Program | Jf.Eval)) != 0;
+        let simple = (f.flags & Jf.Simple) != 0;
+        self.at_pos(f.start); self.result = -1; self.fresh = -1; self.said = -1; self.top = 1; s.reg = -1;
+        // registers: parameters, then the other variables
+        for var v = s.first; v != null; v = v.next { if v.reg != 0 { v.reg = -1; } }
+        var np = 0; var rest: *JNode = null;
+        for var p = f.params; p != null; p = p.next {
+            if p.kind == Jn.Rest { rest = p; break; }
+            let r = self.temp();
+            np++;
+            if p.kind == Jn.Ident { let v = p.x as *JVar; if v != null && (v.flags & (Vf.Captured | Vf.Hole)) == 0 { v.reg = r; } }
+        }
+        let first = self.top;
+        for var v = s.first; v != null; v = v.next { if v.reg < 0 && (v.flags & Vf.Captured) == 0 { v.reg = self.temp(); } }
+        // `arguments` and the rest parameter come first: the locals are about to overwrite surplus arguments
+        var args: *JVar = null;
+        if (f.flags & Jf.UsesArgs) != 0 && !whole { args = s.first; while args != null && ((args.flags & Vf.Args) == 0 || args.kind != Dk.Var) { args = args.next; } }
+        let rest_reg = rest != null ? self.temp() : NO_REG;
+        let args_reg = args == null ? NO_REG : args.reg >= 0 ? args.reg : self.temp();
+        if rest != null || args != null { self.opw(Bc.Args, args_reg, rest_reg, np, 0); }
+        if (f.flags & (Jf.Async | Jf.Gen)) == Jf.Async { self.op(Bc.AsyncStart, 0, 0, 0); }
+        let from = self.here();
+        for var v = s.first; v != null; v = v.next {
+            if v.reg < first || v == args { continue; }
+            if (v.flags & Vf.Hole) != 0 { self.op(Bc.LoadHole, v.reg, 0, 0); } else if v.kind == Dk.Var { self.op(Bc.LoadUndef, v.reg, 0, 0); }
+        }
+        if (f.flags & (Jf.Strict | Jf.UsesThis)) == Jf.UsesThis && !whole { self.op(Bc.SloppyThis, 0, 0, 0); }
+        if s.slots > 0 { self.new_env(s); }
+        self.var_top_ = self.top;
+        for var v = s.first; v != null; v = v.next {
+            let kept = (v.flags & Vf.Captured) != 0;
+            if v.kind == Dk.Hidden || v.kind == Dk.FnName {
+                let t = kept ? self.temp() : v.reg;
+                if v.s == lex_word(Jt.This) { if kept { self.store(v, 0); } }
+                else if v == s.obj { self.op(Bc.NewObj, t, 1, 0); self.store(v, t); }
+                else { self.op(v.s == word_target ? Bc.LoadTarget as i32 : Bc.LoadFunc as i32, t, 0, 0); self.store(v, t); }
+                self.top = self.var_top_;
+            }
+        }
+        if args != null { self.store(args, args_reg); }
+        var i = 1;
+        for var p = f.params; p != null; p = p.next {
+            self.at(p);
+            if p.kind == Jn.Rest { self.pattern(p.a, rest_reg, true); break; }
+            if p.kind != Jn.Ident || p.x == null || (p.x as *JVar).reg != i { if !(simple && self._later(p)) { self.pattern(p, i, true); } }
+            i++;
+        }
+        for var v = s.first; v != null; v = v.next { if v.from != null && v.kind == Dk.Var { self.store(v, self.load(v.from, -1)); self.top = self.var_top_; } }
+        if args != null && (f.flags & Jf.Mapped) != 0 {        // MapArgs a, b = how many [slot of each, 0 if a later parameter has the same name]
+            self.op(Bc.MapArgs, args_reg, np, s.reg);
+            for var p = f.params; p != null; p = p.next { self.w(self._later(p) ? 0 : (p.x as *JVar).slot); }
+        }
+        self.at_pos(f.start);
+        if (f.flags & Jf.Gen) != 0 { self.op(Bc.GenStart, 0, 0, 0); }
+        if whole { self.result = self.temp(); self.op(Bc.LoadUndef, self.result, 0, 0); self.var_top_ = self.top; self._globals(); }
+        if (f.flags & (Jf.Ctor | Jf.Derived)) == Jf.Ctor && f.info != null && (f.info as *JClass).fields != null { let t = self.temps(BASE_ARGS); self.op(Bc.LoadFunc, t, 0, 0); self._init_fields(t); self.top = t; }
+        if (f.flags & Jf.Default) != 0 { if (f.flags & Jf.Derived) != 0 { self._default_ctor(); } }
+        else if (f.flags & Jf.Fields) != 0 { self._fields(); }
+        else if (f.flags & Jf.Expr) != 0 {
+            var r = self.ex(f.body, -1);
+            self.return_(r);
+        } else { self.hoist(f.body); if (f.flags & Jf.Module) != 0 { self.op(Bc.ModStart, s.reg, 0, 0); self.here(); } self.list(f.body); }
+        self.at_pos(max(f.end - 1, f.start));
+        if (f.flags & Jf.Expr) == 0 || (f.flags & Jf.Fields) != 0 {
+            if self.result >= 0 { self.op(Bc.Ret, self.result, 0, 0); }
+            else if (f.flags & (Jf.Gen | Jf.Async | Jf.Derived)) != 0 { let t = self.temp(); self.op(Bc.LoadUndef, t, 0, 0); self._ret(t); self.top = t; }
+            else { self.op(Bc.RetUndef, 0, 0, 0); }
+        }
+        if (f.flags & (Jf.Async | Jf.Gen)) == Jf.Async { self.handler(from, self.code.len); let t = self.temp(); self.op(Bc.Catch, t, 0, 0); self.op(Bc.AsyncFail, t, 0, 0); }
+        return self._finish(np);
+    }
+    fn _later(self, p: *JNode) -> bool { for var q = p.next; q != null; q = q.next { if q.kind == Jn.Ident && q.s == p.s { return true; } } return false; }     // function (a, a)
+    fn _init_fields(self, t: i32) { self.op(Bc.LoadFields, t, t, 0); self.mov(t + 3, 0); self.op(Bc.Call, t, t, 0); }      // Rt: the class
+    fn _default_ctor(self) {                     // constructor(...args) { super(...args); }
+        let base = self.temps(BASE_ARGS + 1);
+        self.opw(Bc.Args, NO_REG, base + 4, 0, 0);
+        self.op(Bc.LoadFunc, base, 0, 0); self.op(Bc.LoadTarget, base + 3, 0, 0);
+        self.op(Bc.SuperSpread, 0, base, 0);
+        if (self.fn_.info as *JClass).fields != null { self.op(Bc.LoadFunc, base, 0, 0); self._init_fields(base); }
+        self.top = base;
+    }
+    fn _fields(self) {                           // this.name = value for each field; private methods first
+        let f = self.fn_; let n = f.node; let stat = (f.flags & Jf.Static) != 0;
+        for pass in 0..2 {
+            for var m = n.b; m != null; m = m.next {
+                if ((m.op & Pf.Static) != 0) != stat { continue; }
+                let k = m.op & Pf.Kind; let keep = self.top; let field = k == Pk.Field || k == Pk.StaticBlock;
+                if field != (pass == 1) { continue; }
+                self.at(m);
+                if !field {
+                    if (m.op & Pf.Private) == 0 { continue; }
+                    let key = self.load(m.x as *JVar, -1); let v = self.load(m.c.x as *JVar, -1);
+                    self.opw(Bc.PrivAdd, 0, key, v, k);
+                } else if k == Pk.StaticBlock {
+                    let base = self.temps(BASE_ARGS);
+                    self.closure(m.b.x as *JFn, base);
+                    self.op(Bc.SetFields, base, 0, 1);
+                    self.mov(base + 3, 0);
+                    self.op(Bc.Call, base, base, 0);
+                } else {
+                    var key = 0;
+                    if (m.op & (Pf.Private | Pf.Computed)) != 0 { key = self.load(m.x as *JVar, self.temp()); } else { key = self._key_reg(m); }
+                    let v = self.temp();
+                    if m.b == null { self.op(Bc.LoadUndef, v, 0, 0); } else { self.ex(m.b, v); }
+                    if (m.op & Pf.FuncName) != 0 { self.op(Bc.NameFn, v, key, Pk.Init); }
+                    self.at(m);
+                    if (m.op & Pf.Private) != 0 { self.opw(Bc.PrivAdd, 0, key, v, Pk.Field); } else { self.op(Bc.DefElem, 0, key, v); }
+                }
+                self.top = keep;
+            }
+        }
+    }
+    fn _finish(self, np: i32) -> *JCode {
+        let f = self.fn_;
+        let k = code_new();
+        k.words = gc_bytes(self.code.len * 4); k.start = raw(k.words) as *u32; k.nwords = self.code.len;
+        memcopy(k.start, self.code.data, self.code.len * 4);
+        k.consts = gc_vals(self.consts.len);
+        for i in 0..self.consts.len { vals(k.consts)[i] = self.consts.data[i]; }
+        if self.handlers.len > 0 { k.handlers = gc_bytes(self.handlers.len * sizeof(JHandler)); memcopy(raw(k.handlers), self.handlers.data, self.handlers.len * sizeof(JHandler)); }
+        k.table = gc_bytes(self.table.len * sizeof(JPos)); memcopy(raw(k.table), self.table.data, self.table.len * sizeof(JPos));
+        if self.caches.len > 0 { k.caches = gc_bytes(self.caches.len * 4); memcopy(raw(k.caches), self.caches.data, self.caches.len * 4); }
+        k.nparams = np; k.length = f.length; k.flags = f.flags; k.nregs = self.regs; k.frame = self.regs * 8;
+        k.name = f.name == null ? str_empty : str_atom(f.name);
+        k.src = self.src; k.from = f.start; k.to = f.end;
+        return k;
+    }
+    fn free(self) { self.code.free(); self.consts.free(); self.table.free(); self.handlers.free(); self.caches.free(); }
+
+    // ---- names of a script or an eval ----
+    fn _globals(self) {
+        let f = self.fn_; let ev = (f.flags & Jf.Eval) != 0;
+        if ev && (f.flags & Jf.Strict) != 0 { return; }                      // all its names are variables of its own
+        let own = ev && self._var_scope() != null;                           // the vars go to a function, where nothing can fail at run time
+        for pass in 0..2 {                       // nothing is declared before all has been checked. b: 1 by eval, 2 a function in a block, 4 only check
+            if pass == 0 && own { continue; }
+            let b = (ev ? 1 : 0) | (pass == 0 ? 4 : 0);
+            if !ev { for var d = f.lex.first; d != null; d = d.next { self.at_pos(d.pos); self.opa(Bc.DeclLex, 0, (d.kind == Dk.Const ? 1 : 0) | b, 0, d.s); } }
+            for var d = f.vars.first; d != null; d = d.next {
+                if d.kind == Dk.Func && (pass == 1 || own) { continue; }
+                self.at_pos(d.pos);
+                let block = d.node != null && d.kind != Dk.Func;
+                if block {
+                    if pass == 0 || (d.node.flag & 1) == 0 || !ev && d.kind == Dk.Hidden { continue; }
+                    if ev && self._eval_clash(d.s) { d.node.flag &= ~1; continue; }
+                }
+                if own { self._eval_var(d.s, NO_REG, 1); }
+                else { self.opa(d.kind == Dk.Func ? Bc.DeclFunc as i32 : Bc.DeclVar as i32, 0, b | (block ? 2 : 0), 0, d.s); }
+            }
+        }
+    }
+    fn at_pos(self, pos: i32) { self.pos = pos; self.pos_end = 0; self.mark = pos; }
+    fn _var_scope(self) -> *JScope { var s = (self.fn_.scope as *JScope).parent; while s != null && !_takes_vars(s) { s = s.parent; } return s; }        // where the vars of an eval go; null: the global object
+    fn _eval_clash(self, name: *Str) -> bool {   // does a let (or, for an eval among the parameters, a parameter) have the name?
+        for var p = (self.fn_.scope as *JScope).parent; p != null; p = p.parent {
+            let last = _takes_vars(p); let ps = last && (self.fn_.flags & Jf.InParams) != 0;
+            if ps && name == lex_word(Jt.Arguments) && (p.fn_.flags & Jf.Arrow) == 0 { return true; }
+            for var v = p.first; v != null; v = v.next {
+                if v.s != name { continue; }
+                if ps ? v.kind == Dk.Param : v.kind >= Dk.Let && v.kind <= Dk.Class { return true; }
+            }
+            if last { return false; }
+        }
+        return false;
+    }
+    fn _eval_var(self, name: *Str, r: i32, b: i32) {     // `var name` in a sloppy eval: belongs to the function around it. b as for DeclVar
+        var s = (self.fn_.scope as *JScope).parent;
+        if self._eval_clash(name) { var sb: StrBuf; sb.add("Identifier '"); str_out(name, &sb); sb.add("' has already been declared"); self.l.fail(self.mem.dup(sb.str()), self.pos); sb.free(); return; }
+        while s != null && !_takes_vars(s) { for var v = s.first; v != null; v = v.next { if v.s == name && v.kind <= Dk.Func { if r != NO_REG { self.store(v, r); } return; } } s = s.parent; }
+        if s == null { self.opa(r == NO_REG ? Bc.DeclVar as i32 : Bc.DeclFunc as i32, r, b, 0, name); return; }
+        for var v = s.first; v != null; v = v.next { if v.s == name && v.kind <= Dk.Func { if r != NO_REG { self.store(v, r); } return; } }
+        let keep = self.top;
+        let o = self.load(s.obj, -1);
+        self.opa(Bc.EvalVar, o, r, 0, name);
+        self.top = keep;
+    }
+    // What a direct eval needs to know about the scopes around it, one Vals cell per environment, innermost first:
+    // [cell of the next, flags of the function, kind | dynamic << 8, slot of obj, then name, kind | flags << 8, slot …]
+    fn describe(self, s0: *JScope) -> *Vals {
+        var first: *Vals = null; var last: *Vals = null;
+        for var s = s0; s != null; s = s.parent {
+            if s.slots == 0 && s.desc == null { continue; }
+            var c = s.desc as *Vals;
+            if c == null {
+                var n = 0;
+                for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) != 0 || v.kind == Dk.Import { n++; } }
+                c = gc_vals(4 + n * 3);
+                let p = vals(c);
+                p[0] = undef(); p[1] = js_int(s.fn_.flags); p[2] = js_int((s.with_ || s.kind == Sk.With ? Sk.With as i32 : s.kind) | (s.dynamic ? 256 : 0)); p[3] = js_int(s.obj != null ? s.obj.slot : 0);
+                var i = 4;
+                for var v = s.first; v != null; v = v.next { if (v.flags & Vf.Captured) == 0 && v.kind != Dk.Import { continue; } p[i] = js_str(v.s); p[i + 1] = js_int(v.kind | v.flags << 8); p[i + 2] = v.kind == Dk.Import ? slice_of(v.rec as *Cell, Vt.Hole) : js_int(v.slot); i += 3; }
+                s.desc = c;
+                self.keep(slice_of(c as *Cell, Vt.Hole));
+            }
+            if first == null { first = c; }
+            if last != null && is_undef(vals(last)[0]) { vals(last)[0] = slice_of(c as *Cell, Vt.Hole); }
+            last = c;
+        }
+        return first;
+    }
+}
+fn _takes_vars(s: *JScope) -> bool { return s.dynamic && s.obj != null && !s.with_; }
+// The other direction: scopes for code that is about to be compiled inside a running function
+fn _outer_scopes(mem: *Arena, d: *Vals) -> *JScope {
+    if d == null { return null; }
+    let p = vals(d);
+    let s = mem.alloc(sizeof(JScope)) as *JScope;
+    let f = mem.alloc(sizeof(JFn)) as *JFn;
+    f.flags = as_int(p[1]); f.scope = s;
+    s.fn_ = f; s.kind = Sk.Outer; s.with_ = (as_int(p[2]) & 255) == Sk.With; s.dynamic = (as_int(p[2]) & 256) != 0; s.reg = -1; s.desc = d;
+    s.parent = is_undef(p[0]) ? null : _outer_scopes(mem, p[0].ptr as *Vals);
+    for var i = 4; i + 2 < d.n; i += 3 {
+        let v = mem.alloc(sizeof(JVar)) as *JVar;
+        v.s = as_str(p[i]); v.kind = as_int(p[i + 1]) & 255; v.flags = (as_int(p[i + 1]) >> 8) | Vf.Captured | Vf.Ready; v.reg = -1; v.scope = s;
+        if v.kind == Dk.Import { v.rec = p[i + 2].ptr as *Vals; } else { v.slot = as_int(p[i + 2]); }
+        if s.last == null { s.first = v; } else { s.last.next = v; }
+        s.last = v; s.n++; s.slots++;
+        if s.dynamic && v.slot == as_int(p[3]) { s.obj = v; }
+    }
+    return s;
+}
+fn compile_fn(up: *JComp, f: *JFn) -> *JCode {
+    var spill = up.spill;
+    loop {
+        var c: JComp;
+        c.up = up; c.vm = up.vm; c.mem = up.mem; c.l = up.l; c.src = up.src; c.dynamic = up.dynamic; c.fn_ = f; c.spill = spill;
+        let k = c.run();
+        let over = c.over;
+        c.free();
+        if !over || up.l.err.len > 0 { return k; }
+        if spill { up.l.fail("Expression or function too complex", f.start); return k; }
+        spill = true;
+    }
+}
+var comp_line: i32;                              // line of the last syntax error
+// Compiles a script. flags: Jf.Program or Jf.Eval, plus Strict, NewFunction. scopes: see describe; may be null.
+// Returns null and leaves a SyntaxError if the text is wrong
+fn compile_script(vm: *Vm, src: *JSource, flags: i32, scopes: *Vals) -> *JCode {
+    var t: _Task;                                // everything big is in here, so that it can be freed when the memory runs out in the middle
+    t.src = src; t.flags = flags; t.scopes = scopes;
+    let r = guard(vm, &t, _compile_task, guard_exc);
+    let l = &t.p.l;
+    if !is_exc(r) && l.err.len > 0 {
+        t.code = null;
+        comp_line = source_line(src, l.err_at);
+        syntax_failed(vm, src, l.err, l.err_at);
+    }
+    t.c.free(); t.buf.free(); t.mem.free();
+    return is_exc(r) ? null : t.code;
+}
+var module_take: fn(*JModule, *JSource);         // see module.tlw: keeps what is known about a module beyond its code
+struct _Task { src: *JSource, flags: i32, scopes: *Vals, mem: Arena, buf: Vec<u16>, p: JParser, c: JComp, code: *JCode }
+fn _compile_task(vm: *Vm, x: *void) -> Val {
+    let t = x as *_Task; let p = &t.p; let c = &t.c;
+    gc_off++;
+    p.mem = &t.mem; p.l.buf = &t.buf; p.l.src = t.src.text;
+    let outer = _outer_scopes(&t.mem, t.scopes);
+    let f = p.program(t.flags);
+    if p.l.err.len == 0 {
+        var r: JRes;
+        r.mem = &t.mem; r.l = &p.l;
+        for var s = outer; s != null; s = s.parent { if s.dynamic { r.dynamic = true; } }
+        r.program(f, outer, p.mod);
+        for var spill = false; p.l.err.len == 0; {
+            c.vm = vm; c.mem = &t.mem; c.l = &p.l; c.src = t.src; c.dynamic = r.dynamic; c.fn_ = f; c.spill = spill;
+            t.code = c.run();
+            if !c.over || p.l.err.len > 0 { break; }
+            if spill { p.l.fail("Script too complex", 0); break; }
+            spill = true;
+            c.free();
+            memfill(c, 0, sizeof(JComp));
+        }
+        if p.mod != null && p.l.err.len == 0 { module_take(p.mod, t.src); }
+    }
+    gc_off--;
+    return undef();
+}

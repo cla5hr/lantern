@@ -1,0 +1,294 @@
+// Values as text for people: what the prompt of bin/flit.tlw answers and what its console.log writes.
+//
+//   show_val(vm, v, &sb, colour, width)      { name: 'lantern', list: [1, 2, 3] }, in lines of at most `width` characters
+//   show_line(vm, args, &sb, colour, width)  what console.log writes: texts as they are, %s %d %i %f %o %O %j %c in the first
+//
+// Looking runs none of the script's code: getters are named, not called, and proxies show what is behind them.
+import "flit/ops.tlw";
+import "flit/builtins.tlw";
+import "flit/vm_help.tlw";
+import "flit/engine.tlw";
+
+struct _Show { vm: *Vm, colour: bool, width: i32, above: Vec<*Obj>, left: i32 }      // above: the objects around this one; left: characters until it is enough
+enum _Ink { Text = 10, Number = 11, Word = 13, Quiet = 8, Func = 14, Date = 12, Bad = 9 }
+const _DEEP = 4;                                 // objects within objects; deeper ones show only what they are
+const _MANY = 100;                               // elements, entries or properties of one object
+const _GROUPS = ["Object", "Function", "Array", "Error", "Boolean", "Number", "String", "Symbol", "Date", "RegExp", "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "TypedArray", "DataView", "Promise", "Generator", "Proxy", "Arguments", "Iterator", "WeakRef", "BigInt", "Module"];
+
+fn show_val(vm: *Vm, v: Val, sb: *StrBuf, colour: bool, width: i32) {
+    var s = _Show { vm: vm, colour: colour, width: max(width, 20), left: 200000 };
+    let keep = vm.exc;
+    _val(&s, v, sb, 0);
+    vm.exc = keep;
+    s.above.free();
+}
+fn show_line(vm: *Vm, args: []Val, sb: *StrBuf, colour: bool, width: i32) {
+    var i = 0;
+    if args.len > 1 && is_str(args[0]) {
+        var fb: StrBuf; str_out(as_str(args[0]), &fb); let f = fb.str();
+        i = 1;
+        var at = 0;
+        while at < f.len {
+            let c = f[at] as i32; let n = at + 1 < f.len ? f[at + 1] as i32 : 0;
+            if c != '%' || n != '%' && (i >= args.len || str_find_char("sdifoOjc", n, 0) < 0 || n == 0) { sb.add_byte(c); at++; continue; }
+            at += 2;
+            if n == '%' { sb.add_byte('%'); continue; }
+            let v = args[i]; i++;
+            if n == 'c' { continue; }
+            if n == 'd' || n == 'i' || n == 'f' {
+                var d = nan(); if !is_obj(v) && v.len != Vt.Sym && v.len != Vt.Big { to_num(vm, v, &d); }
+                if n == 'i' && is_finite(d) { d = trunc(d); }
+                str_out(num_to_str(d), sb);
+            } else if n == 's' && !is_obj(v) { _plain(vm, v, sb); }
+            else { show_val(vm, v, sb, colour, width); }
+        }
+        fb.free();
+        if i < args.len { sb.add(" "); }
+    }
+    for k in i..args.len {
+        if k > i { sb.add(" "); }
+        if is_str(args[k]) { str_out(as_str(args[k]), sb); } else { show_val(vm, args[k], sb, colour, width); }
+    }
+}
+fn _plain(vm: *Vm, v: Val, sb: *StrBuf) { if v.len == Vt.Sym { key_text(v.ptr, 0, sb); return; } let s = to_str(vm, v); if s != null { str_out(s, sb); } if v.len == Vt.Big { sb.add("n"); } }
+
+fn _ink(s: *_Show, sb: *StrBuf, c: i32) { if s.colour { format(sb, "\x1b[38;5;", c, "m"); } }
+fn _dry(s: *_Show, sb: *StrBuf) { if s.colour { sb.add("\x1b[0m"); } }
+fn _say(s: *_Show, sb: *StrBuf, c: i32, t: str) {                    // every line gets the colour of its own, so that it can stand alone
+    var at = 0;
+    loop {
+        var n = str_find_char(t, '\n', at); if n < 0 { n = t.len; }
+        if n > at { _ink(s, sb, c); sb.add(t[at..n]); _dry(s, sb); }
+        if n >= t.len { return; }
+        sb.add("\n"); at = n + 1;
+    }
+}
+fn _wide(t: str) -> i32 {                        // characters on the screen; many if there is more than one line
+    var n = 0; var i = 0;
+    while i < t.len {
+        let c = t[i] as i32;
+        if c == 27 { while i < t.len && t[i] != 'm' { i++; } i++; continue; }
+        if c == 10 { return 100000; }
+        if (c & 0xC0) != 0x80 { n++; }
+        i++;
+    }
+    return n;
+}
+fn _quoted(s: *_Show, t: *Str, sb: *StrBuf) {
+    var u: StrBuf; str_out(t, &u); let x = u.str();
+    let q = str_find_char(x, '\'', 0) < 0 ? '\'' : str_find_char(x, '"', 0) < 0 ? '"' : str_find_char(x, '`', 0) < 0 ? '`' : '\'';
+    _ink(s, sb, _Ink.Text);
+    sb.add_byte(q);
+    var n = 0;
+    for c in x {
+        n++;
+        if n > 10000 && (c & 0xC0) != 0x80 { break; }
+        if c == q || c == '\\' { sb.add_byte('\\'); sb.add_byte(c); }
+        else if c == 10 { sb.add("\\n"); } else if c == 9 { sb.add("\\t"); } else if c == 13 { sb.add("\\r"); }
+        else if c < 32 || c == 127 { sb.add("\\x"); sb.add_byte(_HEX[c >> 4]); sb.add_byte(_HEX[c & 15]); }
+        else { sb.add_byte(c); }
+    }
+    sb.add_byte(q);
+    _dry(s, sb);
+    if n <= x.len && n > 10000 { format(sb, "… ", x.len - 10000, " more"); }
+    u.free();
+}
+const _HEX = "0123456789ABCDEF";
+fn _val(s: *_Show, v: Val, sb: *StrBuf, indent: i32) {
+    let at = sb.len;
+    match v.len {
+        Vt.Obj => _obj(s, as_obj(v), sb, indent),
+        Vt.Str => _quoted(s, as_str(v), sb),
+        Vt.Undef => _say(s, sb, _Ink.Quiet, "undefined"), Vt.Null => _say(s, sb, _Ink.Quiet, "null"), Vt.Hole => _say(s, sb, _Ink.Quiet, "not ready"),
+        Vt.Bool => _say(s, sb, _Ink.Word, as_int(v) != 0 ? "true" : "false"),
+        Vt.Sym => { _ink(s, sb, _Ink.Text); key_text(v.ptr, 0, sb); _dry(s, sb); }
+        else => { _ink(s, sb, _Ink.Number); if v.len != Vt.Big && v.len != Vt.Int && as_num(v) == 0.0 && f64_hi(as_num(v)) != 0 { sb.add("-0"); } else { _plain(s.vm, v, sb); } _dry(s, sb); }
+    }
+    s.left -= sb.len - at;
+}
+fn _name(k: PKey, i: u32, s: *_Show, sb: *StrBuf) {                 // a property's name: as it is if it could stand so in a script
+    if k == null { key_text(k, i, sb); return; }
+    if k.kind == Ck.Sym { sb.add("["); _ink(s, sb, _Ink.Text); key_text(k, 0, sb); _dry(s, sb); sb.add("]"); return; }
+    var u: StrBuf; str_out(k as *Str, &u);
+    var fine = u.len > 0 && !is_digit(u.data[0]);
+    for c in u.str() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || is_digit(c) || c == '_' || c == '$' || c >= 128) { fine = false; } }
+    if fine { sb.add(u.str()); } else { _quoted(s, k as *Str, sb); }
+    u.free();
+}
+
+struct _Parts { v: Vec<str>, more: f64, list: bool, left: bool }     // what stands between the brackets; list: could stand in columns, left: with the ends on the right uneven
+impl _Parts {
+    fn add(self, sb: *StrBuf) { self.v.push(str_dup(sb.str())); sb.clear(); }
+    fn free(self) { for t in self.v.items() { free(t); } self.v.free(); }
+}
+// [a, b, c] on one line, or one below the other; lists of short things in columns
+fn _lay(s: *_Show, p: *_Parts, a: str, z: str, sb: *StrBuf, indent: i32) {
+    if p.more > 0.0 { var t: StrBuf; _ink(s, &t, _Ink.Quiet); t.add("… "); str_out(num_to_str(p.more), &t); t.add(" more"); _dry(s, &t); p.add(&t); t.free(); }
+    let n = p.v.len;
+    var total = 0; var most = 0;
+    for i, t in p.v.items() { let w = _wide(t); total += w + 2; if p.more == 0.0 || i < n - 1 { most = max(most, w); } }
+    let gap = a[0] == '{' ? " " : "";
+    sb.add(a);
+    if n == 0 { sb.add(z); return; }
+    let room = s.width - indent;
+    var used = 0; if total < room { let i = str_rfind_char(sb.str(), '\n'); used = _wide(sb.str()[i + 1..]); }
+    if used + total + 2 <= s.width && total < 100000 {
+        sb.add(gap);
+        for i, t in p.v.items() { if i > 0 { sb.add(", "); } sb.add(t); }
+        sb.add(gap); sb.add(z);
+        return;
+    }
+    let cols = p.list && most <= 20 && n > 6 ? min(max((room - 2) / (most + 2), 1), 20) : 1;
+    for i, t in p.v.items() {
+        let first = i % cols == 0 || i == n - 1 && p.more > 0.0;
+        if first { sb.add("\n"); for k in 0..indent + 2 { sb.add_byte(' '); } } else { sb.add(" "); }
+        if cols > 1 && !p.left && !(i == n - 1 && p.more > 0.0) { for k in _wide(t)..most { sb.add_byte(' '); } }
+        sb.add(t);
+        if i < n - 1 { sb.add(","); }
+        if p.left && cols > 1 && i % cols != cols - 1 && i < n - 1 { for k in _wide(t)..most { sb.add_byte(' '); } }
+    }
+    sb.add("\n"); for k in 0..indent { sb.add_byte(' '); }
+    sb.add(z);
+}
+fn _proto_name(s: *_Show, o: *Obj, sb: *StrBuf) {
+    if o.shape.proto == null { sb.add("[no prototype]"); return; }
+    class_name(s.vm, o, sb);
+    if sb.str() != "Object" && sb.str() != "Iterator" { return; }
+    let v = data_of(o, sym_to_tag as PKey);      // Math, Map Iterator …: things without a class that say what they are
+    if is_str(v) { sb.clear(); str_out(as_str(v), sb); }
+}
+fn _obj(s: *_Show, o0: *Obj, sb: *StrBuf, indent: i32) {
+    let vm = s.vm; var o = o0;
+    if o.c.cls == Cls.Proxy {
+        _say(s, sb, _Ink.Func, "Proxy ");
+        while o.c.cls == Cls.Proxy { let t = proxy_target(o); if t == null { _say(s, sb, _Ink.Quiet, "(revoked)"); return; } o = t; }
+    }
+    for x in s.above.items() { if x == o { _say(s, sb, _Ink.Func, "[around this]"); return; } }
+    let cls = o.c.cls;
+    var nm: StrBuf; _proto_name(s, o, &nm);
+    let group = _GROUPS[min(cls, _GROUPS.len - 1)];
+    var p: _Parts; var t: StrBuf;
+    var open = "{"; var close = "}";
+    var said = false;                            // is there something in front that makes the brackets unnecessary?
+    var elems = false;
+    if s.above.len >= _DEEP || s.left <= 0 {
+        if cls == Cls.Array { sb.add("[…]"); nm.free(); return; }
+        if cls != Cls.Function && cls != Cls.Error && cls != Cls.Date && cls != Cls.RegExp { if nm.str() != "Object" { _say(s, sb, _Ink.Func, nm.str()); sb.add(" "); } sb.add("{…}"); nm.free(); return; }
+    }
+    s.above.push(o);
+    match cls {
+        Cls.Function => { _function(s, o, sb); said = true; }
+        Cls.Array, Cls.Arguments => {
+            open = "["; close = "]"; elems = true;
+            if cls == Cls.Arguments { sb.add("[arguments] "); } else if nm.str() != "Array" { format(sb, nm.str(), "("); str_out(num_to_str(o.len), sb); sb.add(") "); }
+            _elements(s, o, &p, indent);
+        }
+        Cls.TypedArray => {
+            open = "["; close = "]"; elems = true; p.list = true;
+            format(sb, nm.str(), "(", typed_gone(o) ? 0 : o.len as i32, ") ");
+            if !typed_gone(o) { for i in 0..min(o.len as i32, _MANY) { _val(s, ta_get(o, i), &t, 0); p.add(&t); } p.more = max(o.len as f64 - _MANY, 0.0); }
+        }
+        Cls.Error => { _error(s, o, sb, indent); said = true; }
+        Cls.Date => { _ink(s, sb, _Ink.Date); date_text(date_value(o), 4, sb); _dry(s, sb); said = true; }
+        Cls.RegExp => { let x = regexp_text(o); _ink(s, sb, _Ink.Text); if x != null { str_out(x, sb); } _dry(s, sb); said = true; }
+        Cls.Boolean, Cls.Number, Cls.String, Cls.Symbol, Cls.BigInt => { format(sb, "[", group, ": "); _val(s, prim_of(o), sb, indent); sb.add("]"); said = true; }
+        Cls.Map, Cls.Set => {
+            let m = table_of(o); var w: Walk; var n = 0;
+            format(sb, nm.str(), "(", m.live, ") ");
+            loop {
+                let e = walk_next(m, &w);
+                if e == null { break; }
+                n++;
+                if n > _MANY { continue; }
+                _val(s, e.key, &t, indent + 2);
+                if cls == Cls.Map { t.add(" => "); _val(s, e.val, &t, indent + 2); }
+                p.add(&t);
+            }
+            p.more = max((n - _MANY) as f64, 0.0);
+        }
+        Cls.Promise => {
+            format(sb, nm.str(), " ");
+            let k = promise_state(o);
+            if k == 0 { _say(s, &t, _Ink.Quiet, "waiting"); } else { if k == 2 { _say(s, &t, _Ink.Bad, "failed: "); } _val(s, promise_result(o), &t, indent + 2); }
+            p.add(&t);
+        }
+        Cls.ArrayBuffer => { format(sb, nm.str(), " "); format(&t, buffer_of(o).len, " bytes"); p.add(&t); }
+        else => {
+            let host = cls >= Cls.Host || cls == Cls.Namespace;
+            if cls == Cls.Object && nm.str() == "Object" { } else if cls == Cls.Namespace { sb.add("[module] "); } else { _ink(s, sb, _Ink.Func); sb.add(cls != Cls.Object && !host && nm.str() == "Object" ? group : nm.str()); _dry(s, sb); sb.add(" "); }
+        }
+    }
+    _props(s, o, &p, indent, elems || cls == Cls.String);
+    if !said || p.v.len > 0 { if said { sb.add(" "); } _lay(s, &p, open, close, sb, indent); }
+    s.above.pop();
+    p.free(); t.free(); nm.free();
+}
+fn _elements(s: *_Show, o: *Obj, p: *_Parts, indent: i32) {
+    var t: StrBuf; var gap: u32 = 0; var i: u32 = 0; let n = o.c.cls == Cls.Arguments ? o.elen as u32 : o.len;
+    p.list = true;
+    while i < n && p.v.len < _MANY {
+        var attr = 0; var e = elem_find(o, i, &attr);
+        if o.c.cls == Cls.Arguments { let p = args_place(o, i); if p != null { e = p; attr = Pa.All; } }
+        if e == null || (*e).len == Vt.Hole && (attr & Pa.Accessor) == 0 {
+            // a gap: to the next element, or to the end if there are none left in the dense part
+            if (o.c.flags & OF.Sparse) == 0 && i >= o.elen as u32 { gap += n - i; i = n; } else { gap++; i++; }
+            if gap > 5000000 { gap += n - i; i = n; }
+            if i < n { continue; }
+        } else {
+            if gap > 0 { _gap(s, gap, &t); p.add(&t); gap = 0; }
+            if (attr & Pa.Accessor) != 0 { _accessor(s, (*e).ptr as *Accessor, &t); } else { if is_obj(*e) { p.list = false; } if !is_num(*e) { p.left = true; } _val(s, *e, &t, indent + 2); }
+            p.add(&t);
+            i++;
+        }
+    }
+    if gap > 0 { _gap(s, gap, &t); p.add(&t); }
+    p.more = (n - i) as f64;
+    t.free();
+}
+fn _gap(s: *_Show, n: u32, t: *StrBuf) { _ink(s, t, _Ink.Quiet); str_out(num_to_str(n), t); t.add(" empty"); _dry(s, t); }
+fn _accessor(s: *_Show, a: *Accessor, sb: *StrBuf) { _say(s, sb, _Ink.Func, a.get != null && a.set != null ? "[getter, setter]" : a.get != null ? "[getter]" : "[setter]"); }
+fn _props(s: *_Show, o: *Obj, p: *_Parts, indent: i32, named: bool) {                  // named: no elements, they are shown already
+    let vm = s.vm;
+    if o.c.cls >= Cls.Host { return; }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols);
+    if keys == null { vm.exc = undef(); return; }
+    var t: StrBuf; var n = 0;
+    for j in 0..keys.elen {
+        var i: u32 = 0; let k = key_of(vm, keys.elems[j], &i);
+        if named && k == null { continue; }
+        var v: Val; var attr = 0;
+        let r = own_look(vm, o, k, i, &v, &attr);
+        if r != 1 { if r < 0 { vm.exc = undef(); } continue; }
+        if (attr & Pa.Enum) == 0 { continue; }
+        n++;
+        if n > _MANY || s.left <= 0 { continue; }
+        _name(k, i, s, &t); t.add(": ");
+        if (attr & Pa.Accessor) != 0 { _accessor(s, v.ptr as *Accessor, &t); } else { _val(s, v, &t, indent + 2); }
+        p.add(&t);
+        p.list = false;
+    }
+    p.more = max(p.more, max((n - _MANY) as f64, 0.0));
+    t.free();
+}
+fn _function(s: *_Show, o: *Obj, sb: *StrBuf) {
+    let d = func_data(o); let code = d.code as *JCode; let n = data_of(o, k_name);
+    let f = code == null ? 0 : code.flags;
+    _ink(s, sb, _Ink.Func);
+    sb.add((f & Jf.Ctor) != 0 ? "[class" : (f & Jf.Async) != 0 ? ((f & Jf.Gen) != 0 ? "[async function*" : "[async function") : (f & Jf.Gen) != 0 ? "[function*" : "[function");
+    if is_str(n) && as_str(n).len > 0 { sb.add(" "); str_out(as_str(n), sb); }
+    if (f & Jf.Ctor) != 0 && o.shape.proto != null && o.shape.proto != s.vm.function_proto { let u = data_of(o.shape.proto, k_name); if is_str(u) && as_str(u).len > 0 { sb.add(" extends "); str_out(as_str(u), sb); } }
+    sb.add("]");
+    _dry(s, sb);
+}
+fn _error(s: *_Show, o: *Obj, sb: *StrBuf, indent: i32) {           // the message, and where it was made in a quiet colour
+    var t: StrBuf; error_text(s.vm, js_obj(o), &t);
+    var x = t.str(); let inner = s.above.len > 1;
+    if str_starts(x, "Uncaught ") { x = x[9..]; }
+    var n = str_find(x, "\n    at ", 0); if n < 0 { n = x.len; }
+    if inner { sb.add("["); }
+    _say(s, sb, _Ink.Bad, x[..n]);
+    if inner { sb.add("]"); } else if n < x.len { _say(s, sb, _Ink.Quiet, x[n..]); }
+    let c = data_of(o, atom("cause") as PKey);
+    if !is_undef(c) { sb.add("\n    because of "); _val(s, c, sb, indent + 4); }
+    t.free();
+}

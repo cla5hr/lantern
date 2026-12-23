@@ -1,0 +1,466 @@
+// Second pass over a parsed script: makes the scopes, finds the variable behind every name and
+// decides which variables live in registers and which in environments (captured by inner functions).
+import "flit/parse.tlw";
+
+enum Vf { Captured = 1, Hole = 2, Ready = 4, Used = 8, Special = 16, Args = 32 }     // Args: the arguments object. Hole: must start out as "not initialised yet". Special: async function or generator
+fn _special(d: *JDecl) -> bool { return d.kind == Dk.Func && d.node != null && d.node.kind == Jn.FuncDecl && ((d.node.a.x as *JFn).flags & (Jf.Async | Jf.Gen)) != 0; }
+struct JVar { s: *Str, kind: i32, flags: i32, reg: i32, slot: i32, scope: *JScope, next: *JVar, rec: *Vals, from: *JVar }    // from: the parameter it begins with. rec, for an import: a cell saying where the variable is: environment, slot, its name here, room for a namespace
+enum Sk { Function = 0, Block, Switch, Catch, Class, With, Loop, Outer }        // Outer: made from the description of a running function, for eval
+struct JScope {
+    parent: *JScope, fn_: *JFn, kind: i32,
+    first: *JVar, last: *JVar, n: i32, map: *Map<*Str, *JVar>,
+    slots: i32,                                  // captured variables; > 0: has an environment at run time
+    reg: i32,                                    // the register holding it
+    dynamic: bool,                               // names may appear at run time (with; sloppy eval in a function)
+    with_: bool, desc: *void,                    // Outer: was a With; the cell it came from
+    top: i32, vars: i32,                         // for the code generator: register marks outside
+    obj: *JVar                                   // With and dynamic: variable holding that object
+}
+struct JRes {
+    mem: *Arena, l: *JLex,                       // l: for reporting errors
+    scope: *JScope, fn_: *JFn, cls: *JClass, global: *JScope,
+    in_params: bool,
+    dynamic: bool, depth: i32                    // some scope of this script is dynamic
+}
+var word_target: *Str; var word_func: *Str;      // names of the hidden variables new.target and "the running function"
+var word_apply: *Str; var word_call: *Str;
+var word_gone: *Str;                             // name of variables that nobody may find any more
+
+impl JRes {
+    fn fail(self, a: str, s: *Str, b: str, at: i32) {
+        if self.l.err.len > 0 { return; }
+        var sb: StrBuf;
+        sb.add(a); if s != null { str_out(s, &sb); } sb.add(b);
+        self.l.fail(self.mem.dup(sb.str()), at);
+        sb.free();
+    }
+    fn open(self, kind: i32) -> *JScope {
+        let s = self.mem.alloc(sizeof(JScope)) as *JScope;
+        s.parent = self.scope; s.fn_ = self.fn_; s.kind = kind; s.reg = -1;
+        self.scope = s;
+        return s;
+    }
+    fn close(self) {                             // hands out environment slots
+        let s = self.scope;
+        // a register is one byte in an instruction: scopes with very many variables go to an environment
+        if s.n > 100 || (s.fn_.flags & Jf.HasEval) != 0 { for var v = s.first; v != null; v = v.next { if v.reg != 0 || (s.fn_.flags & Jf.HasEval) != 0 { v.flags |= Vf.Captured; } } }
+        for var v = s.first; v != null; v = v.next { if v.kind == Dk.Import { v.flags |= Vf.Captured; continue; } if (v.flags & Vf.Captured) != 0 { s.slots++; v.slot = s.slots; } }
+        if s.map != null { s.map.free(); free(s.map); s.map = null; }
+        self.scope = s.parent;
+    }
+    fn find(self, s: *JScope, name: *Str) -> *JVar {
+        if s.map != null { return s.map.find(name, null); }
+        for var v = s.first; v != null; v = v.next { if v.s == name { return v; } }
+        return null;
+    }
+    fn add(self, s: *JScope, name: *Str, kind: i32) -> *JVar {
+        let v = self.mem.alloc(sizeof(JVar)) as *JVar;
+        v.s = name; v.kind = kind; v.scope = s; v.reg = -1;
+        if s.last == null { s.first = v; } else { s.last.next = v; }
+        s.last = v;
+        s.n++;
+        if s.map != null { s.map.put(name, v); }
+        else if s.n == 12 { s.map = new Map<*Str, *JVar>; for var x = s.first; x != null; x = x.next { s.map.put(x.s, x); } }
+        return v;
+    }
+    fn declare(self, d: *JDecl) -> *JVar {       // in the current scope, checking for clashes
+        let s = self.scope;
+        let strict = (self.fn_.flags & Jf.Strict) != 0;
+        if strict && (d.s == lex_word(Jt.Eval) || d.s == lex_word(Jt.Arguments)) { self.fail("Unexpected eval or arguments in strict mode", null, "", d.pos); }
+        if strict && _reserved(d.s) { self.fail("Unexpected strict mode reserved word", null, "", d.pos); }
+        let old = self.find(s, d.s);
+        if old == null { let v = self.add(s, d.s, d.kind); if _special(d) { v.flags |= Vf.Special; } return v; }
+        let soft = old.kind <= Dk.Func && d.kind <= Dk.Func && s.kind == Sk.Function && ((s.fn_.flags & Jf.Module) == 0 || old.kind + d.kind == 0);      // functions of a module are like let
+        if soft { if d.kind == Dk.Func { old.kind = old.kind == Dk.Param ? Dk.Param as i32 : Dk.Func as i32; } return old; }
+        if d.kind == Dk.Func && old.kind == Dk.Func && !strict && !_special(d) && (old.flags & Vf.Special) == 0 { return old; }      // two functions of one name in a sloppy block
+        self.fail("Identifier '", d.s, "' has already been declared", d.pos);
+        return old;
+    }
+    fn declare_list(self, d0: *JDecls) { for var d = d0.first; d != null; d = d.next { self.declare(d); } }
+
+    // ---- names ----
+    fn use(self, name: *Str, from: *JScope) -> *JVar {      // the variable a name stands for; null = global
+        var s = from;
+        while s != null {
+            let v = self.find(s, name);
+            if v != null { return self._hit(v); }
+            if s.kind == Sk.Function {
+                let f = s.fn_;
+                let own = (f.flags & Jf.Arrow) == 0 && (f.flags & Jf.Eval) == 0;
+                if own && name == lex_word(Jt.This) { let t = self.add(s, name, Dk.Hidden); t.reg = 0; t.flags = Vf.Ready; f.flags |= Jf.UsesThis; return self._hit(t); }
+                if own && name == word_target && (f.flags & Jf.Program) == 0 { let t = self.add(s, name, Dk.Hidden); t.flags = Vf.Ready; f.flags |= Jf.UsesTarget; return self._hit(t); }
+                if own && name == word_func && (f.flags & Jf.Program) == 0 { let t = self.add(s, name, Dk.Hidden); t.flags = Vf.Ready; f.flags |= Jf.UsesFunc; return self._hit(t); }
+                if own && name == lex_word(Jt.Arguments) && (f.flags & (Jf.Program | Jf.Fields | Jf.Module)) == 0 { let t = self.add(s, name, Dk.Var); t.flags = Vf.Ready | Vf.Args; f.flags |= Jf.UsesArgs; return self._hit(t); }
+                if f.name == name && f.name_pos >= 0 { let t = self.add(s, name, Dk.FnName); t.flags = Vf.Ready; return self._hit(t); }
+            }
+            s = s.parent;
+        }
+        return null;
+    }
+    fn _hit(self, v: *JVar) -> *JVar { v.flags |= Vf.Used; if v.scope.fn_ != self.fn_ { v.flags |= Vf.Captured; } return v; }
+    fn name(self, n: *JNode) {                   // resolves an Ident node
+        if n.s == lex_word(Jt.Arguments) && self.fn_ != null { self._args_ok(n); }
+        let v = self.use(n.s, self.scope);
+        n.x = v;
+        if v != null && v.kind == Dk.Param && (v.flags & Vf.Ready) == 0 { n.flag |= Nf.Check; v.flags |= Vf.Hole; }      // (a = b, b) => …
+        if v == null || v.kind < Dk.Let || v.kind > Dk.Class { return; }
+        if v.scope.fn_ != self.fn_ || (v.flags & Vf.Ready) == 0 || v.scope.kind == Sk.Switch || v.scope.kind == Sk.Outer { n.flag |= Nf.Check; v.flags |= Vf.Hole; }
+    }
+    fn _args_ok(self, n: *JNode) {
+        for var s = self.scope; s != null; s = s.parent {
+            if s.kind != Sk.Function && s.kind != Sk.Outer || (s.fn_.flags & (Jf.Arrow | Jf.Eval)) != 0 { continue; }
+            if (s.fn_.flags & Jf.Fields) != 0 || s.fn_.params == null && (s.fn_.flags & (Jf.Static | Jf.Method)) == (Jf.Static | Jf.Method) && s.fn_.length == 0 && s.fn_.name == null && self.cls != null && s.fn_.info != null { self.fail("'arguments' is not allowed in class field initializer or static initialization block", null, "", n.pos); }
+            return;
+        }
+    }
+    fn _this(self) { self.use(lex_word(Jt.This), self.scope); }
+    fn _private(self, n: *JNode) {               // #name: a hidden variable of the class scope
+        for var s = self.scope; s != null; s = s.parent {
+            if s.kind != Sk.Class && s.kind != Sk.Outer { continue; }
+            for var v = s.first; v != null; v = v.next { if v.kind == Dk.Private && v.s == n.s { n.x = self._hit(v); return; } }
+        }
+        self.fail("Private field '#", n.s, "' must be declared in an enclosing class", n.pos);
+    }
+
+    // ---- the walk ----
+    fn list(self, n: *JNode) { for var e = n; e != null; e = e.next { self.walk(e); } }
+    fn walk(self, n0: *JNode) {
+        var n = n0;
+        if n == null || self.l.err.len > 0 { return; }
+        if native_deep() { self.fail("Maximum nesting depth exceeded", null, "", n.pos); return; }
+        match n.kind {
+            Jn.Num, Jn.Str, Jn.Big, Jn.Regex, Jn.Null, Jn.True, Jn.False, Jn.Hole, Jn.Empty, Jn.Break, Jn.Continue => {}
+            Jn.Ident => self.name(n),
+            Jn.This => { n.x = self.use(lex_word(Jt.This), self.scope); }
+            Jn.NewTarget => { if !self._target_ok() { self.fail("new.target expression is not allowed here", null, "", n.pos); } n.x = self.use(word_target, self.scope); }
+            Jn.Binary, Jn.Logic => { while n.kind == Jn.Binary || n.kind == Jn.Logic { self.walk(n.b); n = n.a; } self.walk(n); }     // long sums are deep on the left
+            Jn.Func => self.function(n.x as *JFn),
+            Jn.Class, Jn.ClassDecl => self.class_(n),
+            Jn.Tmpl, Jn.Array, Jn.ArrPat, Jn.Seq => self.list(n.a),
+            Jn.Object, Jn.ObjPat => { for var p = n.a; p != null; p = p.next { if p.kind == Jn.Prop { if (p.op & Pf.Computed) != 0 { self.walk(p.a); } self.walk(p.b); } else { self.walk(p.a); } } }
+            Jn.Member, Jn.Index => {
+                if n.a.kind == Jn.Super { self._super(n.a); } else { self.walk(n.a); }
+                self.walk(n.b);
+            }
+            Jn.PrivMember => { self.walk(n.a); self._private(n); }
+            Jn.PrivIn => { self.walk(n.b); self._private(n); }
+            Jn.Call => {
+                if n.a.kind == Jn.Super { self._super_call(n); } else { self.walk(n.a); }
+                self.list(n.b);
+                // `arguments` goes to a function that may change it: then the parameters follow. Not for f.apply(x, arguments) and f.call(…), too common and harmless
+                if n.a.kind != Jn.Member || n.a.s != word_apply && n.a.s != word_call { for var e = n.b; e != null; e = e.next { self._shared(e); } }
+                if n.a.kind == Jn.Ident && n.a.s == lex_word(Jt.Eval) && (n.flag & Nf.Opt) == 0 { self._eval(n); }
+            }
+            Jn.New => { self.walk(n.a); self.list(n.b); for var e = n.b; e != null; e = e.next { self._shared(e); } }
+            Jn.Await => self.walk(n.a),
+            Jn.Var => { for var d = n.a; d != null; d = d.next { if n.op == Dk.Var { self._var_ok(d.a); } self._decl(d); } }
+            Jn.Block => { let s = self.open(Sk.Block); self.declare_list(n.x as *JDecls); self.list(n.a); self.close(); n.x = s; }
+            Jn.If => { while n.kind == Jn.If { self.walk(n.a); self.walk(n.b); if n.c == null { return; } n = n.c; } self.walk(n); }       // else if … else if …
+            Jn.For => {
+                let s = self.open(Sk.Loop);
+                self.declare_list(n.x as *JDecls);
+                self.walk(n.a); self.walk(n.b); self.walk(n.d); self.walk(n.c);
+                self.close();
+                n.x = s;
+            }
+            Jn.ForIn, Jn.ForOf => {
+                let s = self.open(Sk.Loop);
+                self.declare_list(n.x as *JDecls);
+                self.walk(n.b);                  // in its own names' dead zone
+                self.walk(n.a); self.walk(n.c);
+                self._written(n.a);
+                self.close();
+                n.x = s;
+            }
+            Jn.Try => {
+                self.walk(n.a);
+                if n.b != null {
+                    let s = self.open(Sk.Catch);
+                    self.declare_list(n.x as *JDecls);
+                    for var v = s.first; v != null; v = v.next { v.flags |= Vf.Ready; }
+                    for var d = (n.b.x as *JDecls).first; d != null; d = d.next { if self.find(s, d.s) != null { self.fail("Identifier '", d.s, "' has already been declared", d.pos); } }
+                    self.walk(n.d); self.walk(n.b);
+                    self.close();
+                    n.x = s;
+                }
+                self.walk(n.c);
+            }
+            Jn.Switch => {
+                self.walk(n.a);
+                let s = self.open(Sk.Switch);
+                self.declare_list(n.x as *JDecls);
+                for var c = n.b; c != null; c = c.next { self.walk(c.a); self.list(c.b); }
+                self.close();
+                n.x = s;
+            }
+            Jn.With => {
+                self.walk(n.a);
+                let s = self.open(Sk.With);
+                s.dynamic = true; self.dynamic = true;
+                s.obj = self.add(s, str_empty, Dk.Hidden);
+                s.obj.flags |= Vf.Captured;      // functions in there look names up in it, too
+                self.walk(n.b);
+                self.close();
+                n.x = s;
+            }
+            Jn.FuncDecl => {
+                self.function(n.a.x as *JFn);
+                if (n.flag & Nf.Block) != 0 && (n.flag & 1) != 0 { n.x = self._function_var(n); }
+            }
+            Jn.Assign, Jn.Update => { self.walk(n.a); self.walk(n.b); self._written(n.a); }
+            else => { self.walk(n.a); self.walk(n.b); self.walk(n.c); self.walk(n.d); }
+        }
+    }
+    fn _decl(self, d: *JNode) {                  // target = initialiser; afterwards the names are ready
+        self.walk(d.b);
+        self.walk_target(d.a);
+        self._ready(d.a);
+        if d.b != null { self._written(d.a); }
+    }
+    // Does a function write to its parameters, or into `arguments`? Then sloppy code may see the change in the other.
+    // (Not noticed: another function that gets `arguments` and writes into it.)
+    fn _written(self, n: *JNode) {
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => { let v = n.x as *JVar; if v != null && v.kind == Dk.Param { v.scope.fn_.flags |= Jf.Mapped; } }
+            Jn.Member, Jn.Index => { if n.a.kind == Jn.Ident && n.a.s == lex_word(Jt.Arguments) && n.a.x != null { (n.a.x as *JVar).scope.fn_.flags |= Jf.Mapped; } }
+            Jn.Default, Jn.Rest => self._written(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._written(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._written(e.kind == Jn.Prop ? e.b : e.a); } }
+            Jn.Var => self._written(n.a.a),
+            else => {}
+        }
+    }
+    fn walk_target(self, n: *JNode) {            // names being declared are written, not read: no check
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => { n.x = self.use(n.s, self.scope); }
+            Jn.Default => { self.walk(n.b); self.walk_target(n.a); self._ready(n.a); }
+            Jn.Rest => self.walk_target(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self.walk_target(e); self._ready(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { if e.kind == Jn.Prop { if (e.op & Pf.Computed) != 0 { self.walk(e.a); } self.walk_target(e.b); self._ready(e.b); } else { self.walk_target(e.a); self._ready(e.a); } } }
+            else => {}
+        }
+    }
+    fn _shared(self, e: *JNode) { if e.kind == Jn.Ident && e.s == lex_word(Jt.Arguments) && e.x != null { (e.x as *JVar).scope.fn_.flags |= Jf.Mapped; } }
+    fn _ready(self, n: *JNode) {
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => { if n.x != null { (n.x as *JVar).flags |= Vf.Ready; } }
+            Jn.Default, Jn.Rest => self._ready(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._ready(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._ready(e.kind == Jn.Prop ? e.b : e.a); } }
+            else => {}
+        }
+    }
+    fn _var_ok(self, n: *JNode) {                // `var x` may not jump over a `let x`
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => {
+                for var s = self.scope; s != null && s.kind != Sk.Function; s = s.parent {
+                    let v = self.find(s, n.s);
+                    if v != null && v.kind != Dk.Catch && v.kind != Dk.Hidden { self.fail("Identifier '", n.s, "' has already been declared", n.pos); }
+                }
+            }
+            Jn.Default, Jn.Rest => self._var_ok(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._var_ok(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._var_ok(e.kind == Jn.Prop ? e.b : e.a); } }
+            else => {}
+        }
+    }
+    // A sloppy function in a block is also a var of the function, unless that would clash
+    fn _function_var(self, n: *JNode) -> *JVar {
+        for var s = self.scope.parent; s != null; s = s.parent {
+            let v = self.find(s, n.s);
+            if s.kind == Sk.Function {
+                if v != null && (v.kind == Dk.Var || v.kind == Dk.Func) { return self._hit(v); }
+                if v != null || (s.fn_.flags & (Jf.Program | Jf.Eval)) == 0 { n.flag &= ~1; }
+                return null;
+            }
+            if v != null && v.kind != Dk.Hidden && v.kind != Dk.Catch && !(v.kind == Dk.Func && (v.flags & Vf.Special) == 0) { n.flag &= ~1; return null; }
+        }
+        return null;
+    }
+    fn _target_ok(self) -> bool {
+        for var s = self.scope; s != null; s = s.parent { if s.kind == Sk.Outer { return self.use(word_target, s) != null; } if s.kind == Sk.Function && (s.fn_.flags & (Jf.Arrow | Jf.Program | Jf.Eval | Jf.Module)) == 0 { return true; } }
+        return false;
+    }
+    fn _home(self) -> *JFn {                     // the method around this point, through arrows
+        for var s = self.scope; s != null; s = s.parent { if s.kind == Sk.Outer { return s.fn_; } if s.kind == Sk.Function && (s.fn_.flags & (Jf.Arrow | Jf.Eval)) == 0 { return s.fn_; } }
+        return null;
+    }
+    fn _super(self, n: *JNode) {
+        let f = self._home();
+        if f == null || (f.flags & Jf.Method) == 0 { self.fail("'super' keyword unexpected here", null, "", n.pos); return; }
+        self._this();
+    }
+    fn _super_call(self, n: *JNode) {
+        let f = self._home();
+        if f == null || (f.flags & Jf.Derived) == 0 { self.fail("'super' keyword unexpected here", null, "", n.pos); return; }
+        self._this(); self.use(word_target, self.scope); self.use(word_func, self.scope);
+    }
+    fn _eval(self, n: *JNode) {                  // a direct eval may look at everything around it
+        n.x = self.scope;
+        if self.in_params { n.flag |= Nf.Check; }
+        self.use(lex_word(Jt.This), self.scope); self.use(lex_word(Jt.Arguments), self.scope); self.use(word_target, self.scope); self.use(word_func, self.scope);
+        for var s = self.scope; s != null; s = s.parent {
+            s.fn_.flags |= Jf.HasEval;
+            if s.kind == Sk.Function && (s.fn_.flags & (Jf.Strict | Jf.Program)) == 0 && s.obj == null && s.fn_ == self.fn_ {
+                s.dynamic = true; self.dynamic = true;                       // its var declarations end up in an object
+                s.obj = self.add(s, str_empty, Dk.Hidden);
+            }
+        }
+    }
+
+    // ---- functions and classes ----
+    fn function(self, f: *JFn) {
+        if self.depth > 400 { self.fail("Maximum nesting depth exceeded", null, "", f.start); return; }
+        let outer = self.fn_;
+        self.depth++;
+        f.parent = outer;
+        self.fn_ = f;
+        let s = self.open(Sk.Function);
+        f.scope = s;
+        let simple = (f.flags & Jf.Simple) != 0;
+        var ps: JDecls;
+        self._param_names(&ps, f.params);
+        for var d = ps.first; d != null; d = d.next {
+            if self.find(s, d.s) != null && ((f.flags & (Jf.Strict | Jf.Arrow | Jf.Method)) != 0 || !simple) { self.fail("Duplicate parameter name not allowed in this context", null, "", d.pos); }
+            if self.find(s, d.s) == null { self.declare(d); }
+        }
+        if (f.flags & Jf.Strict) != 0 && f.name_pos >= 0 && (f.name == lex_word(Jt.Eval) || f.name == lex_word(Jt.Arguments)) { self.fail("Unexpected eval or arguments in strict mode", null, "", f.name_pos); }
+        if simple { self._body_names(f, s); }
+        let ip = self.in_params;
+        self.in_params = true;
+        for var p = f.params; p != null; p = p.next { self.walk_target(p); self._ready(p); }
+        self.in_params = false;
+        if !simple { self._part(f, s); self._body_names(f, s); }
+        if (f.flags & Jf.Fields) != 0 { self._field_values(f); }
+        else if (f.flags & Jf.Expr) != 0 { self.walk(f.body); }
+        else { self.list(f.body); }
+        self._finish(f, s);
+        self.in_params = ip;
+        self.fn_ = outer;
+        self.depth--;
+    }
+    // Functions made within the parameters don't see the variables of the body. Parameters they use, and `arguments`, get another
+    // name if the body has a variable of that name: (x, f = () => x) => { var x; x = 2; f() }
+    fn _part(self, f: *JFn, s: *JScope) {
+        for var v = s.first; v != null; v = v.next {
+            if v.s == word_gone || (v.flags & (Vf.Captured | Vf.Args)) == 0 || v.kind != Dk.Param && (v.flags & Vf.Args) == 0 { continue; }
+            var d = f.vars.first; while d != null && (d.s != v.s || d.kind == Dk.Hidden) { d = d.next; }
+            let shared = d != null && d.kind == Dk.Var && (v.flags & Vf.Captured) == 0;                  // var arguments; is the object
+            if d == null && (v.flags & Vf.Args) != 0 { d = f.lex.first; while d != null && d.s != v.s { d = d.next; } if d != null { if s.map != null { s.map.remove(v.s); } v.s = word_gone; continue; } }
+            if d == null || shared { continue; }
+            let name = v.s;
+            v.s = word_gone;
+            let w = self.add(s, name, Dk.Var); w.flags = Vf.Ready; w.from = v;
+        }
+    }
+    fn _body_names(self, f: *JFn, s: *JScope) {  // var, functions, then let, const and class of the body
+        for var d = f.vars.first; d != null; d = d.next { if d.kind != Dk.Hidden { let v = self.declare(d); if d.kind == Dk.Var && d.s == lex_word(Jt.Arguments) { self._is_args(f, v); } v.flags |= Vf.Ready; } }
+        for var d = f.lex.first; d != null; d = d.next { self.declare(d); }
+        for var d = f.vars.first; d != null; d = d.next {                    // functions in blocks: only where nothing else has the name
+            if d.kind == Dk.Hidden && self.find(s, d.s) == null { d.kind = Dk.Var; let v = self.declare(d); v.flags |= Vf.Ready; if d.s == lex_word(Jt.Arguments) { self._is_args(f, v); } }
+        }
+        for var v = s.first; v != null; v = v.next { if v.kind == Dk.Var || v.kind == Dk.Func || (f.flags & Jf.Simple) != 0 && v.kind == Dk.Param { v.flags |= Vf.Ready; } }
+    }
+    fn _is_args(self, f: *JFn, v: *JVar) { if (f.flags & Jf.Arrow) == 0 && v.kind == Dk.Var && v.from == null { f.flags |= Jf.UsesArgs; v.flags |= Vf.Args; } }
+    fn _finish(self, f: *JFn, s: *JScope) {
+        if (f.flags & Jf.HasEval) != 0 { f.flags |= Jf.Mapped; }
+        if (f.flags & (Jf.Strict | Jf.Arrow | Jf.Simple | Jf.UsesArgs)) != (Jf.Simple | Jf.UsesArgs) || f.params == null || self.find(s, lex_word(Jt.Arguments)).kind != Dk.Var { f.flags &= ~Jf.Mapped; }
+        if (f.flags & Jf.Mapped) != 0 { for var v = s.first; v != null; v = v.next { if v.kind == Dk.Param { v.flags |= Vf.Captured; } } }
+        if (f.flags & Jf.HasEval) != 0 { for var v = s.first; v != null; v = v.next { v.flags |= Vf.Captured; } }
+        self.close();
+    }
+    fn _param_names(self, to: *JDecls, n: *JNode) { for var p = n; p != null; p = p.next { self._names(to, p); } }
+    fn _names(self, to: *JDecls, n: *JNode) {
+        match n.kind {
+            Jn.Ident => { let d = self.mem.alloc(sizeof(JDecl)) as *JDecl; d.s = n.s; d.kind = Dk.Param; d.pos = n.pos; if to.last == null { to.first = d; } else { to.last.next = d; } to.last = d; }
+            Jn.Default, Jn.Rest => self._names(to, n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._names(to, e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._names(to, e.kind == Jn.Prop ? e.b : e.a); } }
+            else => {}
+        }
+    }
+    fn class_(self, n: *JNode) {
+        let c = n.x as *JClass;
+        let was = self.fn_.flags; let outer = self.cls;
+        self.fn_.flags |= Jf.Strict;
+        let s = self.open(Sk.Class);
+        c.scope = s; c.outer = outer;
+        self.cls = c;
+        if n.s != null { self.add(s, n.s, Dk.Const); }
+        self.walk(n.a);
+        for var d = c.priv.first; d != null; d = d.next { let v = self.add(s, d.s, Dk.Private); d.node.x = v; if d.node.d == null { continue; } }
+        for var m = n.b; m != null; m = m.next { if (m.op & Pf.Private) != 0 && m.x == null { for var v = s.first; v != null; v = v.next { if v.kind == Dk.Private && v.s == m.a.s { m.x = v; } } } }
+        // keys are evaluated in the class scope; those of computed fields are kept in hidden variables
+        for var m = n.b; m != null; m = m.next {
+            if (m.op & Pf.Computed) != 0 { self.walk(m.a); }
+            if (m.op & Pf.Computed) != 0 && (m.op & Pf.Kind) == Pk.Field { let v = self.add(s, str_empty, Dk.Hidden); v.flags = Vf.Captured | Vf.Ready; m.x = v; }
+            if (m.op & Pf.Kind) != Pk.Field && (m.op & Pf.Kind) != Pk.StaticBlock { self.walk(m.b); }
+        }
+        // private methods are added by the hidden methods that set up fields
+        for var m = n.b; m != null; m = m.next { if (m.op & Pf.Private) != 0 && (m.op & Pf.Kind) != Pk.Field { let v = self.add(s, str_empty, Dk.Hidden); v.flags = Vf.Captured | Vf.Ready; m.c = self.mem.alloc(sizeof(JNode)) as *JNode; m.c.x = v; } }
+        if c.ctor != null { self.function(c.ctor); }
+        for var i = 0; i < 2; i++ { let f = i == 0 ? c.fields : c.statics; if f != null { self.function(f); } }
+        if n.s != null { self.find(s, n.s).flags |= Vf.Ready; }
+        self.close();
+        self.cls = outer;
+        self.fn_.flags = was;
+        if n.kind == Jn.ClassDecl { n.d = self.mem.alloc(sizeof(JNode)) as *JNode; n.d.kind = Jn.Ident; n.d.s = n.s; n.d.pos = n.pos; n.d.x = self.use(n.s, self.scope); if n.d.x != null { (n.d.x as *JVar).flags |= Vf.Ready; } }
+    }
+    fn _field_values(self, f: *JFn) {            // initialisers of a class's fields, inside their hidden method
+        let n = f.node; let stat = (f.flags & Jf.Static) != 0;
+        self._this();
+        for var m = n.b; m != null; m = m.next {
+            if ((m.op & Pf.Static) != 0) != stat { continue; }
+            let k = m.op & Pf.Kind;
+            if (m.op & Pf.Private) != 0 { m.x = self._hit(m.x as *JVar); if k != Pk.Field { self._hit(m.c.x as *JVar); } }
+            if k == Pk.Field && (m.op & Pf.Computed) != 0 { self._hit(m.x as *JVar); }
+            if k == Pk.Field || k == Pk.StaticBlock { if k == Pk.StaticBlock { (m.b.x as *JFn).info = m; } self.walk(m.b); }
+        }
+    }
+    // The whole script. outer: scopes around an eval, or null
+    fn program(self, f: *JFn, outer: *JScope, mod: *JModule) {
+        self.fn_ = f;
+        self.scope = outer;
+        let s = self.open(Sk.Function);
+        f.scope = s;
+        if (f.flags & Jf.Program) != 0 {         // top level names are properties: only clashes are checked here
+            self.global = s;
+            let seen = self.open(Sk.Block);
+            seen.kind = Sk.Function;
+            self._body_names(f, seen);
+            for var d = f.vars.first; d != null; d = d.next { if d.kind == Dk.Hidden { let v = self.find(seen, d.s); if v.kind != Dk.Var && v.kind != Dk.Func { d.node.flag &= ~1; } } }
+            if seen.map != null { seen.map.free(); free(seen.map); seen.map = null; }
+            self.scope = s;
+        } else if (f.flags & Jf.Strict) != 0 { self._body_names(f, s); if mod != null { self._imports(mod, s); } }
+        else {                                   // sloppy eval: var goes to the function around it
+            for var d = f.lex.first; d != null; d = d.next { self.declare(d); }
+            for var d = f.vars.first; d != null; d = d.next { if d.kind == Dk.Hidden && self.find(s, d.s) != null { d.node.flag &= ~1; } }
+        }
+        self.list(f.body);
+        if self.l.err.len > 0 { return; }
+        if mod != null { for var p = mod.exports; p != null; p = p.next { if p.ask < 0 { let v = p.rec as *JVar; v.flags |= Vf.Captured; if v.kind >= Dk.Let && v.kind <= Dk.Class { v.flags |= Vf.Hole; } } } }
+        self._finish(f, s);
+        if mod != null { for var p = mod.exports; p != null; p = p.next { if p.ask < 0 { p.slot = (p.rec as *JVar).slot; } } }
+    }
+    fn _imports(self, mod: *JModule, s: *JScope) {
+        self.add(s, str_empty, Dk.Hidden).flags = Vf.Captured | Vf.Ready;    // a module always has an environment
+        for var p = mod.imports; p != null; p = p.next {
+            let v = self.find(s, p.local);
+            if v == null { continue; }
+            v.rec = gc_vals(4); vals(v.rec)[2] = js_str(p.local);
+            p.rec = v.rec;
+        }
+        for var p = mod.exports; p != null; p = p.next {
+            if p.ask >= 0 { continue; }
+            let v = self.find(s, p.local);
+            if v == null { self.fail("Export '", p.local, "' is not defined in module", p.pos); return; }
+            p.rec = v;
+            if v.kind == Dk.Import { for var q = mod.imports; q != null; q = q.next { if q.local == p.local { p.ask = q.ask; p.local = q.name; } } }     // handed on
+        }
+    }
+}
+fn _reserved(s: *Str) -> bool { for i in Jt.Let..Jt.Public + 1 { if s == lex_word(i) { return true; } } return false; }

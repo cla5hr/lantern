@@ -1,0 +1,361 @@
+// Conversions between JavaScript types, number formatting, and the few names that both the
+// core and the built-ins need: well-known symbols, common property keys, wrapper objects.
+import "flit/object.tlw";
+import "flit/ops.tlw";
+import "flit/b_bigint.tlw";
+
+// ---- well-known symbols and common keys --------------------------------------------------
+var sym_iterator: *Sym; var sym_async_iterator: *Sym; var sym_has_instance: *Sym; var sym_to_prim: *Sym; var sym_to_tag: *Sym;
+var sym_species: *Sym; var sym_is_concat: *Sym; var sym_unscopables: *Sym; var sym_match: *Sym; var sym_match_all: *Sym;
+var sym_replace: *Sym; var sym_search: *Sym; var sym_split: *Sym;
+var k_length: PKey; var k_prototype: PKey; var k_constructor: PKey; var k_name: PKey; var k_message: PKey; var k_value: PKey; var k_done: PKey;
+var k_next: PKey; var k_return: PKey; var k_throw: PKey; var k_get: PKey; var k_set: PKey; var k_has: PKey; var k_add: PKey; var k_keys: PKey; var k_size: PKey;
+var k_to_string: PKey; var k_value_of: PKey; var k_then: PKey; var k_callee: PKey; var k_stack: PKey; var k_cause: PKey; var k_errors: PKey; var k_limit: PKey; var k_prepare: PKey;
+var k_writable: PKey; var k_enumerable: PKey; var k_configurable: PKey; var k_index: PKey; var k_input: PKey; var k_groups: PKey; var k_indices: PKey;
+var k_last_index: PKey; var k_exec: PKey; var k_flags: PKey; var k_global: PKey; var k_unicode: PKey; var k_raw: PKey; var k_join: PKey; var k_to_json: PKey;
+var k_resolve: PKey; var k_reject: PKey; var k_proto: PKey; var k_resolved: PKey;
+var _kept: Vec<*Cell>;                           // cells that live as long as the engine
+fn _mark_kept() { for c in _kept.items() { gc_mark(c); } }
+fn keep_cell(c: *Cell) -> *Cell { _kept.push(c); return c; }
+fn keep_key(name: str) -> PKey { return keep_cell(atom(name)); }
+fn _well(name: str) -> *Sym { return keep_cell(sym_new(str_utf8(name)) as *Cell) as *Sym; }
+fn sym_new(desc: *Str) -> *Sym {                 // desc may be null
+    let s = gc_alloc(Ck.Sym, sizeof(Sym)) as *Sym;
+    _sym_seq = _sym_seq * 0x9E3779B1 + 0x7F4A7C15;
+    s.hash = (_sym_seq ^ (_sym_seq >> 15)) | 1; s.desc = desc;
+    return s;
+}
+var _sym_seq: u32;
+fn conv_init(vm: *Vm) {
+    _kept.clear();
+    gc_tracer(_mark_kept);
+    sym_iterator = _well("Symbol.iterator"); sym_async_iterator = _well("Symbol.asyncIterator"); sym_has_instance = _well("Symbol.hasInstance");
+    sym_to_prim = _well("Symbol.toPrimitive"); sym_to_tag = _well("Symbol.toStringTag"); sym_species = _well("Symbol.species");
+    sym_is_concat = _well("Symbol.isConcatSpreadable"); sym_unscopables = _well("Symbol.unscopables"); sym_match = _well("Symbol.match");
+    sym_match_all = _well("Symbol.matchAll"); sym_replace = _well("Symbol.replace"); sym_search = _well("Symbol.search"); sym_split = _well("Symbol.split");
+    k_length = keep_key("length"); k_prototype = keep_key("prototype"); k_constructor = keep_key("constructor"); k_name = keep_key("name");
+    k_message = keep_key("message"); k_value = keep_key("value"); k_done = keep_key("done"); k_next = keep_key("next"); k_return = keep_key("return");
+    k_throw = keep_key("throw"); k_get = keep_key("get"); k_set = keep_key("set"); k_has = keep_key("has"); k_add = keep_key("add"); k_keys = keep_key("keys");
+    k_size = keep_key("size"); k_to_string = keep_key("toString"); k_value_of = keep_key("valueOf"); k_then = keep_key("then"); k_callee = keep_key("callee");
+    k_stack = keep_key("stack"); k_cause = keep_key("cause"); k_limit = keep_key("stackTraceLimit"); k_prepare = keep_key("prepareStackTrace"); k_errors = keep_key("errors"); k_writable = keep_key("writable");
+    k_enumerable = keep_key("enumerable"); k_configurable = keep_key("configurable"); k_index = keep_key("index"); k_input = keep_key("input");
+    k_groups = keep_key("groups"); k_indices = keep_key("indices"); k_last_index = keep_key("lastIndex"); k_exec = keep_key("exec"); k_flags = keep_key("flags");
+    k_global = keep_key("global"); k_unicode = keep_key("unicode"); k_raw = keep_key("raw"); k_join = keep_key("join"); k_to_json = keep_key("toJSON");
+    k_resolve = keep_key("resolve"); k_reject = keep_key("reject"); k_proto = keep_key("__proto__"); k_resolved = keep_key("resolved");
+    memfill(&_num_cache, 0, sizeof([128]_NumStr));
+    gc_tracer(_mark_nums);
+}
+
+// ---- wrapper objects and proxies ------------------------------------------------------------
+// Boolean, Number, String, Symbol and BigInt objects: data is a Vals cell with the primitive.
+// A String object's length and index properties are handled in ops.tlw.
+fn prim_of(o: *Obj) -> Val { return vals(o.data as *Vals)[0]; }
+fn wrap_new(vm: *Vm, cls: i32, proto: *Obj, v: Val) -> *Obj {
+    let c = gc_vals(1);
+    vals(c)[0] = v;
+    let o = obj_with(vm, cls, proto);
+    o.data = c;
+    return o;
+}
+fn trace_data(o: *Obj) { gc_mark(o.data as *Cell); }     // ClassInfo.trace for classes whose data is one cell
+// Proxy: data is a Vals cell [target, handler], null once revoked
+fn proxy_target(o: *Obj) -> *Obj { return o.data == null ? null : as_obj(vals(o.data as *Vals)[0]); }
+fn proxy_handler(o: *Obj) -> *Obj { return o.data == null ? null : as_obj(vals(o.data as *Vals)[1]); }
+
+// ---- conversions. false / null: an exception is pending -----------------------------------------
+fn arg(args: []Val, i: i32) -> Val { return i < args.len ? *(args.ptr + i) : undef(); }
+fn to_bool(v: Val) -> bool {
+    match v.len {
+        Vt.Int, Vt.Bool => return v.ptr != null,
+        Vt.Obj, Vt.Sym => return true,
+        Vt.Str => return as_str(v).len != 0,
+        Vt.Big => return (v.ptr as *Bytes).n != 0,
+        Vt.Null, Vt.Undef, Vt.Hole, Vt.Exc => return false,
+        else => { let d = as_num(v); return d < 0.0 || d > 0.0; }
+    }
+}
+fn to_num(vm: *Vm, v: Val, out: *f64) -> bool {
+    match v.len {
+        Vt.Int => { *out = as_int(v); return true; }
+        Vt.Bool => { *out = as_int(v); return true; }
+        Vt.Null => { *out = 0.0; return true; }
+        Vt.Undef, Vt.Hole => { *out = nan(); return true; }
+        Vt.Str => { *out = str_to_num(as_str(v)); return true; }
+        Vt.Sym => { throw_type(vm, "Cannot convert a Symbol value to a number"); return false; }
+        Vt.Big => { throw_type(vm, "Cannot convert a BigInt value to a number"); return false; }
+        Vt.Obj => { let p = to_prim(vm, v, 1); if is_exc(p) { return false; } return to_num(vm, p, out); }
+        Vt.Exc => return false,
+        else => { *out = as_num(v); return true; }
+    }
+}
+fn nan() -> f64 { return f64_make(0, 0x7FF80000); }
+fn infinity() -> f64 { return f64_make(0, 0x7FF00000); }
+fn is_finite(d: f64) -> bool { return d - d == 0.0; }
+fn to_int(vm: *Vm, v: Val, out: *f64) -> bool {      // ToIntegerOrInfinity
+    if is_int(v) { *out = as_int(v); return true; }
+    var d: f64;
+    if !to_num(vm, v, &d) { return false; }
+    *out = d != d ? 0.0 : trunc(d) + 0.0;            // + 0.0 turns -0 into 0
+    return true;
+}
+fn to_i32(vm: *Vm, v: Val, out: *i32) -> bool {
+    if is_int(v) { *out = as_int(v); return true; }
+    var d: f64;
+    if !to_num(vm, v, &d) { return false; }
+    *out = to_int32(d);
+    return true;
+}
+fn to_len(vm: *Vm, v: Val, out: *f64) -> bool {      // ToLength
+    if !to_int(vm, v, out) { return false; }
+    *out = max(0.0, min(*out, 9007199254740991.0));
+    return true;
+}
+fn to_index(vm: *Vm, v: Val, out: *i32) -> bool {    // ToIndex, limited to 2^31-1
+    var d: f64;
+    if !to_int(vm, v, &d) { return false; }
+    if d < 0.0 || d > 2147483647.0 { throw_range(vm, "Invalid index or length"); return false; }
+    *out = d as i32;
+    return true;
+}
+// Resolves a relative position argument (slice, at, fill …) against length n; undefined gives dflt.
+fn to_rel(vm: *Vm, v: Val, n: f64, dflt: f64, out: *f64) -> bool {
+    if is_undef(v) { *out = dflt; return true; }
+    var d: f64;
+    if !to_int(vm, v, &d) { return false; }
+    *out = d < 0.0 ? max(n + d, 0.0) : min(d, n);
+    return true;
+}
+fn to_numeric(vm: *Vm, v: Val) -> Val {              // number or BigInt; Exc
+    if is_num(v) || v.len == Vt.Big { return v; }
+    let p = is_obj(v) ? to_prim(vm, v, 1) : v;
+    if is_exc(p) || p.len == Vt.Big { return p; }
+    var d: f64;
+    if !to_num(vm, p, &d) { return exc(); }
+    return js_num(d);
+}
+fn to_str(vm: *Vm, v: Val) -> *Str {
+    match v.len {
+        Vt.Str => return as_str(v),
+        Vt.Int => return int_to_str(as_int(v)),
+        Vt.Bool => return as_key(as_int(v) != 0 ? "true" : "false"),
+        Vt.Null => return as_key("null"),
+        Vt.Undef, Vt.Hole => return as_key("undefined"),
+        Vt.Sym => { throw_type(vm, "Cannot convert a Symbol value to a string"); return null; }
+        Vt.Big => return big_str(v, 10),
+        Vt.Obj => { let p = to_prim(vm, v, 2); if is_exc(p) { return null; } return to_str(vm, p); }
+        Vt.Exc => return null,
+        else => return num_to_str(as_num(v)),
+    }
+}
+fn as_key(t: str) -> *Str { return atom(t) as *Str; }
+fn to_obj(vm: *Vm, v: Val) -> *Obj {
+    match v.len {
+        Vt.Obj => return as_obj(v),
+        Vt.Undef, Vt.Null, Vt.Hole => { throw_type(vm, "Cannot convert undefined or null to object"); return null; }
+        Vt.Str => return wrap_new(vm, Cls.String, vm.string_proto, v),
+        Vt.Bool => return wrap_new(vm, Cls.Boolean, vm.boolean_proto, v),
+        Vt.Sym => return wrap_new(vm, Cls.Symbol, vm.symbol_proto, v),
+        Vt.Big => return wrap_new(vm, Cls.BigInt, vm.bigint_proto, v),
+        Vt.Exc => return null,
+        else => return wrap_new(vm, Cls.Number, vm.number_proto, v),
+    }
+}
+fn to_prim(vm: *Vm, v: Val, hint: i32) -> Val {      // hint 0 default, 1 number, 2 string
+    if !is_obj(v) { return v; }
+    let f = get_method(vm, v, sym_to_prim as PKey);
+    if is_exc(f) { return f; }
+    if !is_undef(f) {
+        let r = call1(vm, f, v, js_str(as_key(hint == 0 ? "default" : hint == 1 ? "number" : "string")));
+        if is_exc(r) || !is_obj(r) { return r; }
+        return throw_type(vm, "Cannot convert object to primitive value");
+    }
+    for i in 0..2 {
+        let m = get(vm, v, (i == 0) == (hint == 2) ? k_to_string : k_value_of);
+        if is_exc(m) { return m; }
+        if callable(m) { let r = call(vm, m, v, null); if is_exc(r) || !is_obj(r) { return r; } }
+    }
+    return throw_type(vm, "Cannot convert object to primitive value");
+}
+// Convenience for native code that wants UTF-8: appends ToString(v); false = exception
+fn to_utf8(vm: *Vm, v: Val, sb: *StrBuf) -> bool { let s = to_str(vm, v); if s == null { return false; } str_out(s, sb); return true; }
+
+// ---- errors ----------------------------------------------------------------------------------------
+fn error_new(vm: *Vm, proto: *Obj, msg: *Str) -> *Obj {
+    let o = obj_with(vm, Cls.Error, proto);
+    if msg != null { def(o, k_message, js_str(msg), Pa.Hidden); }
+    return o;
+}
+
+// ---- numbers and text --------------------------------------------------------------------------------
+fn str_ascii(t: str) -> *Str { let s = str_new(t.len, false); memcopy(s.p, t, t.len); return s; }   // bytes become units as they are
+struct _NumStr { d: f64, s: *Str }
+var _num_cache: [128]_NumStr;                         // recent results: programs print and key by the same numbers again and again
+fn _mark_nums() { for &e in _num_cache { gc_mark(e.s as *Cell); } }
+fn int_to_str(i: i32) -> *Str {
+    if i as u32 < 10 { return str_char('0' + i); }
+    let e = &_num_cache[(i ^ (i >> 7)) & 127];
+    if e.s != null && e.d == i { return e.s; }
+    var t: [12]u8;
+    var n = i < 0 ? (0 - i) as u32 : i as u32;
+    var k = 12;
+    while n != 0 { let q = n / 10; k--; t[k] = '0' + (n - q * 10); n = q; }
+    if i < 0 { k--; t[k] = '-'; }
+    e.s = str_ascii(t[k..]); e.d = i;
+    return e.s;
+}
+fn num_to_str(d: f64) -> *Str {
+    let i = d as i32;
+    if i as f64 == d { return int_to_str(i); }        // -0 too
+    let e = &_num_cache[((f64_lo(d) ^ f64_hi(d) * 31) * 0x9E3779B1) >> 25];
+    if e.s != null && e.d == d { return e.s; }
+    var t: [32]u8;
+    e.s = str_ascii(t[..f64_to_str(d, &t[0])]); e.d = d;
+    return e.s;
+}
+const _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
+fn num_radix(d: f64, radix: i32) -> *Str {
+    if radix == 10 || !is_finite(d) { return num_to_str(d); }
+    var t: [2200]u8;                                  // the integer part grows down from the middle, the fraction up
+    var hi = 1100; var lo = 1100;
+    let v = abs(d);
+    var whole = floor(v);
+    var frac = v - whole;
+    // print just enough digits to tell v from its neighbours
+    let e = max((f64_hi(v) >> 20) as i32, 1);
+    var gap = e > 53 ? f64_make(0, ((e - 53) as u32) << 20) : _scale(f64_make(1, 0), max(e - 2, 0));
+    if frac >= gap {
+        t[hi] = '.'; hi++;
+        loop {
+            frac *= radix; gap *= radix;
+            let x = frac as i32;
+            t[hi] = _DIGITS[x]; hi++;
+            frac -= x;
+            if (frac > 0.5 || (frac == 0.5 && (x & 1) == 1)) && frac + gap > 1.0 {     // round up and carry
+                loop {
+                    hi--;
+                    if t[hi] == '.' { whole += 1.0; break; }
+                    let c = hex36(t[hi]);
+                    if c + 1 < radix { t[hi] = _DIGITS[c + 1]; hi++; break; }
+                }
+                break;
+            }
+            if frac < gap { break; }
+        }
+    }
+    if whole < 4294967296.0 {
+        var w = whole as u32;
+        loop { let q = w / (radix as u32); lo--; t[lo] = _DIGITS[(w - q * radix) as i32]; w = q; if w == 0 { break; } }
+    } else {
+        while gap >= radix { whole /= radix; gap /= radix; lo--; t[lo] = '0'; }        // digits beyond the precision
+        loop {
+            let m = num_rem(whole, radix);
+            lo--; t[lo] = _DIGITS[m as i32];
+            whole = (whole - m) / radix;
+            if whole <= 0.0 { break; }
+        }
+    }
+    if d < 0.0 { lo--; t[lo] = '-'; }
+    return str_ascii(t[lo..hi]);
+}
+// Exact remainder with the sign of a, as JavaScript's %. Any arguments.
+fn num_rem(a: f64, b: f64) -> f64 {
+    if !is_finite(a) || b == 0.0 || b != b { return nan(); }
+    let y = abs(b);
+    var x = abs(a);
+    if x < y { return a; }
+    if x < 9007199254740992.0 { let q = trunc(x / y); let w = q * y; if y < 4294967296.0 && y == floor(y) && w <= x { let r = x - w; if r < y { return a < 0.0 ? -r : r; } } }
+    while x >= y {                                    // take away the largest y * 2^k; every step is exact
+        let k = max((f64_hi(x) >> 20) as i32 - (f64_hi(y) >> 20) as i32, 0);
+        var t = _scale(y, k);
+        if t > x { t = _scale(y, k - 1); }
+        while t + t <= x { t += t; }                  // y was subnormal
+        x -= t;
+    }
+    return a < 0.0 ? -x : x;
+}
+fn _scale(y: f64, k: i32) -> f64 { var v = y; var n = k; while n > 1000 { v *= f64_make(0, 0x7E700000); n -= 1000; } return v * f64_make(0, ((n + 1023) as u32) << 20); }
+fn hex36(c: i32) -> i32 { return is_digit(c) ? c - '0' : is_alpha(c) ? (c | 32) - 'a' + 10 : 99; }   // digit value, 99 if none
+fn js_space(c: i32) -> bool {                         // white space and line ends of JavaScript
+    if c < 128 { return c == ' ' || (c >= 9 && c <= 13); }
+    return c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+// The number a digit string in this radix stands for; stops at the first other character. Exact for radix 10 and powers of two.
+fn digits_to_num(s: str, radix: i32) -> f64 {
+    if radix == 10 { var used = 0; var n = 0; while n < s.len && is_digit(s[n]) { n++; } return str_to_f64(s[..n], &used); }
+    var i = 0;
+    while i < s.len && s[i] == '0' { i++; }
+    var v = 0.0;
+    if (radix & (radix - 1)) == 0 {                   // round to even once, by hand
+        let k = ctz(radix);
+        var bits = 0; var e = 0; var half = false; var rest = false;
+        while i < s.len {
+            let x = hex36(s[i]);
+            if x >= radix { break; }
+            for var b = k - 1; b >= 0; b-- {
+                let one = (x >> b & 1) != 0;
+                if bits < 53 { v = v * 2.0 + (one ? 1 : 0); if v > 0.0 { bits++; } }
+                else { if e == 0 { half = one; } else if one { rest = true; } e++; }
+            }
+            i++;
+        }
+        if half && (rest || v / 2.0 != floor(v / 2.0)) { v += 1.0; }
+        while e > 0 && is_finite(v) { v *= 2.0; e--; }
+        return v;
+    }
+    while i < s.len { let x = hex36(s[i]); if x >= radix { break; } v = v * radix + x; i++; }
+    return v;
+}
+fn str_to_num(s: *Str) -> f64 {                       // StringToNumber, NaN if malformed
+    str_flat(s);
+    var a = 0; var b = s.len;
+    while a < b && js_space(str_at(s, a)) { a++; }
+    while b > a && js_space(str_at(s, b - 1)) { b--; }
+    if a == b { return 0.0; }
+    if str_wide(s) {                                  // digits are ASCII: narrow it
+        let t = str_new(b - a, false);
+        for i in a..b { let c = str_at(s, i); if c > 127 { return nan(); } t.p[i - a] = c; }
+        return _text_num(slice_of(t.p, t.len));
+    }
+    return _text_num(slice_of(s.p + a, b - a));
+}
+fn _text_num(t: str) -> f64 {
+    if t.len <= 9 {                                   // plain small integers
+        var v = 0; var i = 0;
+        while i < t.len && is_digit(t[i]) { v = v * 10 + (t[i] - '0'); i++; }
+        if i == t.len { return v; }
+    }
+    if t.len > 2 && t[0] == '0' {
+        let r = (t[1] | 32) == 'x' ? 16 : (t[1] | 32) == 'o' ? 8 : (t[1] | 32) == 'b' ? 2 : 0;
+        if r != 0 { for c in t[2..] { if hex36(c) >= r { return nan(); } } return digits_to_num(t[2..], r); }
+    }
+    let neg = t[0] == '-';
+    let u = neg || t[0] == '+' ? t[1..] : t;
+    if u == "Infinity" { return neg ? -infinity() : infinity(); }
+    if u.len == 0 { return nan(); }
+    var used = 0;
+    let v = str_to_f64(u, &used);
+    if used != u.len { return nan(); }
+    return neg ? -v : v;
+}
+// Number.prototype.toFixed and friends. mode 'f': n digits after the point; 'e': n + 1 digits and an exponent; 'p': n significant digits.
+fn num_format(d: f64, mode: i32, n: i32) -> *Str {
+    var sb: StrBuf;
+    defer sb.free();
+    var t: [140]u8;
+    if d < 0.0 { sb.add_byte('-'); }
+    let v = abs(d);
+    var pt = 0;
+    var k = 0;
+    if v > 0.0 { k = f64_exact(v, mode == 'f', mode == 'e' ? n + 1 : n, &t[0], &pt); } else { pt = mode == 'f' ? 0 : 1; }
+    if v == 0.0 && mode != 'f' { k = mode == 'e' ? n + 1 : n; for i in 0..k { t[i] = '0'; } }
+    if mode == 'e' || (mode == 'p' && (pt < -5 || pt > n)) {
+        sb.add_byte(t[0]);
+        if k > 1 { sb.add_byte('.'); sb.add(t[1..k]); }
+        format(&sb, "e", pt > 0 ? "+" : "-", abs(pt - 1));
+        return str_ascii(sb.str());
+    }
+    let after = mode == 'f' ? n : n - pt;             // digits to print after the point
+    if pt <= 0 { sb.add_byte('0'); } else { for i in 0..pt { sb.add_byte(i < k ? t[i] : '0'); } }
+    if after > 0 { sb.add_byte('.'); for i in 0..after { let j = pt + i; sb.add_byte(j >= 0 && j < k ? t[j] : '0'); } }
+    return str_ascii(sb.str());
+}

@@ -1,0 +1,159 @@
+// The Proxy constructor and Reflect. The traps themselves are applied in ops.tlw.
+import "flit/b_help.tlw";
+import "flit/b_typed.tlw";
+
+fn _make(vm: *Vm, args: []Val) -> *Obj {
+    let t = arg(args, 0); let h = arg(args, 1);
+    if !is_obj(t) || !is_obj(h) { throw_type(vm, "Cannot create proxy with a non-object as target or handler"); return null; }
+    let o = obj_with(vm, Cls.Proxy, null);
+    let c = gc_vals(2);
+    vals(c)[0] = t; vals(c)[1] = h;
+    o.data = c;
+    o.c.flags |= as_obj(t).c.flags & (OF.Callable | OF.Ctor);
+    return o;
+}
+fn _proxy(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Constructor Proxy requires 'new'"); }
+    let o = _make(vm, args);
+    return o == null ? exc() : js_obj(o);
+}
+fn _revoke(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = func_data(vm.callee);
+    if is_obj(d.data) { as_obj(d.data).data = null; d.data = undef(); }
+    return undef();
+}
+fn _revocable(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = _make(vm, args);
+    if p == null { return exc(); }
+    let o = obj_new(vm);
+    put(o, "proxy", js_obj(p)); put(o, "revoke", js_obj(data_fn(vm, "", 0, _revoke, js_obj(p))));
+    return js_obj(o);
+}
+fn _target(vm: *Vm, v: Val, name: str) -> *Obj {
+    if is_obj(v) { return as_obj(v); }
+    var sb: StrBuf;
+    format(&sb, "Reflect.", name, " called on non-object");
+    throw_type(vm, sb.str());
+    sb.free();
+    return null;
+}
+fn _tri(r: i32) -> Val { return r < 0 ? exc() : js_bool(r > 0); }
+fn _apply(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 0);
+    if !callable(f) { return not_applicable(vm, f); }
+    let l = list_from(vm, arg(args, 2));
+    return l == null ? exc() : call(vm, f, arg(args, 1), elems_of(l));
+}
+fn _construct(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 0); let nt = args.len > 2 ? args[2] : f;
+    if !constructor(f) { return fail_type(vm, "", f, " is not a constructor"); }
+    if !constructor(nt) { return fail_type(vm, "", nt, " is not a constructor"); }
+    let l = list_from(vm, arg(args, 1));
+    return l == null ? exc() : construct(vm, f, elems_of(l), nt);
+}
+fn _define(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "defineProperty");
+    if o == null { return exc(); }
+    var i: u32 = 0; var d: PropDesc;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) || !desc_from_obj(vm, arg(args, 2), &d) { return exc(); }
+    return _tri(define_own(vm, o, k, i, &d, false));
+}
+fn _delete(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "deleteProperty");
+    if o == null { return exc(); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) { return exc(); }
+    return _tri(k == null ? del_idx(vm, o, i) : del(vm, o, k));
+}
+// get and set with a receiver that isn't the object walk the prototype chain themselves
+fn _get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "get");
+    if o == null { return exc(); }
+    if args.len < 3 || same_bits(args[2], args[0]) { return get_val(vm, args[0], arg(args, 1)); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) { return exc(); }
+    return reflect_get(vm, o, k, i, args[2]);
+}
+fn reflect_get(vm: *Vm, o0: *Obj, k: PKey, i: u32, receiver: Val) -> Val {
+    var o = o0;
+    loop {
+        if o.c.cls == Cls.Proxy {
+            let h = proxy_handler(o);
+            if h == null { return throw_type(vm, "Cannot perform 'get' on a proxy that has been revoked"); }
+            let t = get_method(vm, js_obj(h), k_get);
+            if is_exc(t) { return t; }
+            if is_undef(t) { o = proxy_target(o); continue; }
+            return call(vm, t, js_obj(h), [js_obj(proxy_target(o)), key_val(k, i), receiver]);
+        }
+        var d: PropDesc;
+        let r = get_own(vm, o, k, i, &d);
+        if r < 0 { return exc(); }
+        if r == 0 && _index_only(o, k) { return undef(); }
+        if r > 0 { return (d.attr & Pa.Accessor) == 0 ? d.value : callable(d.get) ? call(vm, d.get, receiver, null) : undef(); }
+        let p = proto_of(vm, o);
+        if !is_obj(p) { return is_exc(p) ? p : undef(); }
+        o = as_obj(p);
+    }
+}
+fn _set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "set");
+    if o == null { return exc(); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) { return exc(); }
+    return _tri(set_on(vm, o, k, i, arg(args, 2), args.len > 3 ? args[3] : args[0]));
+}
+fn _index_only(o: *Obj, k: PKey) -> bool { return o.c.cls == Cls.TypedArray && (k == null || canonical_num(k)); }              // a number as key of a typed array: an element or nothing
+fn _get_desc(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "getOwnPropertyDescriptor");
+    if o == null { return exc(); }
+    var i: u32 = 0; var d: PropDesc;
+    let k = key_of(vm, arg(args, 1), &i);
+    if key_bad(k) { return exc(); }
+    let r = get_own(vm, o, k, i, &d);
+    return r < 0 ? exc() : r == 0 ? undef() : js_obj(desc_to_obj(vm, &d));
+}
+fn _get_proto(vm: *Vm, this: Val, args: []Val) -> Val { let o = _target(vm, arg(args, 0), "getPrototypeOf"); return o == null ? exc() : proto_of(vm, o); }
+fn _set_proto(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "setPrototypeOf");
+    if o == null { return exc(); }
+    let p = arg(args, 1);
+    if !is_obj(p) && p.len != Vt.Null { return fail_type(vm, "Object prototype may only be an Object or null: ", p, ""); }
+    return _tri(proto_set(vm, o, is_obj(p) ? as_obj(p) : null));
+}
+fn _has(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target(vm, arg(args, 0), "has");
+    if o == null { return exc(); }
+    var i: u32 = 0;
+    let k = key_of(vm, arg(args, 1), &i);
+    return key_bad(k) ? exc() : _tri(k == null ? has_idx(vm, o, i) : has(vm, o, k));
+}
+fn _own_keys(vm: *Vm, this: Val, args: []Val) -> Val { let o = _target(vm, arg(args, 0), "ownKeys"); let l = o == null ? null : own_keys(vm, o, KeysOf.Strings | KeysOf.Symbols); return l == null ? exc() : js_obj(l); }
+fn _is_ext(vm: *Vm, this: Val, args: []Val) -> Val { let o = _target(vm, arg(args, 0), "isExtensible"); return o == null ? exc() : _tri(is_extensible(vm, o)); }
+fn _prevent(vm: *Vm, this: Val, args: []Val) -> Val { let o = _target(vm, arg(args, 0), "preventExtensions"); return o == null ? exc() : _tri(prevent_ext(vm, o)); }
+
+fn proxy_init(vm: *Vm) {
+    let c = native_new(vm, "Proxy", 2, _proxy);
+    c.c.flags |= OF.Ctor;
+    global_set(vm, "Proxy", js_obj(c));
+    method(vm, c, "revocable", 2, _revocable);
+    let r = obj_new(vm);
+    global_set(vm, "Reflect", js_obj(r));
+    method(vm, r, "defineProperty", 3, _define);
+    method(vm, r, "deleteProperty", 2, _delete);
+    method(vm, r, "apply", 3, _apply);
+    method(vm, r, "construct", 2, _construct);
+    method(vm, r, "get", 2, _get);
+    method(vm, r, "getOwnPropertyDescriptor", 2, _get_desc);
+    method(vm, r, "getPrototypeOf", 1, _get_proto);
+    method(vm, r, "has", 2, _has);
+    method(vm, r, "isExtensible", 1, _is_ext);
+    method(vm, r, "ownKeys", 1, _own_keys);
+    method(vm, r, "preventExtensions", 1, _prevent);
+    method(vm, r, "set", 3, _set);
+    method(vm, r, "setPrototypeOf", 2, _set_proto);
+    tag(r, "Reflect");
+}

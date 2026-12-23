@@ -1,0 +1,300 @@
+// Promise. aux = state (enum _P), data = a Vals cell: the result, and the waiting reactions as an array
+// with five entries each: promise, resolve, reject (undefined: the promise is one of ours), on_ok, on_fail.
+import "flit/b_help.tlw";
+import "flit/b_error.tlw";
+
+enum _P { Pending, Ok, Failed, State = 3, Handled = 4 }
+struct Cap { promise: Val, resolve: Val, reject: Val }           // resolve and reject undefined: settle the promise directly
+var _unhandled: Vec<*Obj>;                       // rejected promises nobody listens to
+fn _mark() { for p in _unhandled.items() { gc_mark(p as *Cell); } }
+
+fn is_promise(v: Val) -> bool { return is_obj(v) && as_obj(v).c.cls == Cls.Promise; }
+fn _of_proto(vm: *Vm, proto: *Obj) -> *Obj {
+    let p = obj_with(vm, Cls.Promise, proto);
+    let c = gc_vals(2);
+    vals(c)[0] = undef(); vals(c)[1] = undef();
+    p.data = c;
+    return p;
+}
+fn promise_new(vm: *Vm) -> *Obj { return _of_proto(vm, vm.promise_proto); }
+fn promise_state(p: *Obj) -> i32 { return p.aux & _P.State; }    // 0 pending, 1 fulfilled, 2 rejected
+fn promise_handled(p: *Obj) { p.aux |= _P.Handled; }          // a rejection is nobody else's business
+fn promise_result(p: *Obj) -> Val { return vals(p.data as *Vals)[0]; }
+fn take_exc(vm: *Vm) -> Val { let e = vm.exc; vm.exc = undef(); return e; }           // the pending exception as a value; it is no longer pending
+fn _settle(vm: *Vm, p: *Obj, state: i32, v: Val) {
+    if (p.aux & _P.State) != 0 { return; }
+    let c = vals(p.data as *Vals);
+    let r = c[1];
+    p.aux |= state; c[0] = v; c[1] = undef();
+    if state == _P.Failed && (p.aux & _P.Handled) == 0 { _unhandled.push(p); }
+    if is_obj(r) { let l = as_obj(r); for var i = 0; i < l.elen; i += 5 { _react(vm, l.elems + i, state, v); } }
+}
+fn _react(vm: *Vm, r: *Val, state: i32, v: Val) {                // queues the job for one reaction
+    let c = gc_vals(3);
+    memcopy(vals(c), r, 24);
+    enqueue(vm, _reaction, state == _P.Ok ? r[3] : r[4], v, cell_val(c as *Cell), js_int(state));
+}
+fn _reaction(vm: *Vm, a: *Val) {
+    let cap = vals(a[2].ptr as *Vals) as *Cap;
+    var v = a[1];
+    var ok = as_int(a[3]) == _P.Ok;
+    if callable(a[0]) { v = call1(vm, a[0], undef(), v); ok = !is_exc(v); if !ok { v = take_exc(vm); } }
+    if is_undef(cap.promise) { return; }
+    if ok { cap_resolve(vm, cap, v); } else { cap_reject(vm, cap, v); }
+}
+fn cap_resolve(vm: *Vm, c: *Cap, v: Val) { if is_undef(c.resolve) { promise_resolve(vm, as_obj(c.promise), v); } else if is_exc(call1(vm, c.resolve, undef(), v)) { take_exc(vm); } }
+fn cap_reject(vm: *Vm, c: *Cap, v: Val) { if is_undef(c.reject) { promise_reject(vm, as_obj(c.promise), v); } else if is_exc(call1(vm, c.reject, undef(), v)) { take_exc(vm); } }
+
+fn promise_reject(vm: *Vm, p: *Obj, v: Val) { _settle(vm, p, _P.Failed, v); }
+fn promise_resolve(vm: *Vm, p: *Obj, v: Val) {   // what calling the resolve function does
+    if !is_obj(v) { _settle(vm, p, _P.Ok, v); return; }
+    if as_obj(v) == p { throw_type(vm, "Chaining cycle detected for promise #<Promise>"); promise_reject(vm, p, take_exc(vm)); return; }
+    let t = get(vm, v, k_then);
+    if is_exc(t) { promise_reject(vm, p, take_exc(vm)); return; }
+    if !callable(t) { _settle(vm, p, _P.Ok, v); return; }
+    enqueue(vm, _follow, js_obj(p), v, t, undef());
+}
+fn _follow(vm: *Vm, a: *Val) {                   // a thenable takes its turn
+    var f: [2]Val;
+    _functions(vm, a[0], &f[0], &f[1]);
+    if is_exc(call(vm, a[2], a[1], f)) { let e = take_exc(vm); call1(vm, f[1], undef(), e); }
+}
+fn _functions(vm: *Vm, p: Val, ok: *Val, fail: *Val) {           // CreateResolvingFunctions: they share one cell and work once
+    let c = gc_vals(1);
+    vals(c)[0] = p;
+    *ok = js_obj(data_fn(vm, "", 1, _resolve_fn, cell_val(c as *Cell)));
+    *fail = js_obj(data_fn(vm, "", 1, _reject_fn, cell_val(c as *Cell)));
+}
+fn _resolve_fn(vm: *Vm, this: Val, args: []Val) -> Val { let c = vals(fn_data(vm).ptr as *Vals); let p = c[0]; c[0] = undef(); if is_obj(p) { promise_resolve(vm, as_obj(p), arg(args, 0)); } return undef(); }
+fn _reject_fn(vm: *Vm, this: Val, args: []Val) -> Val { let c = vals(fn_data(vm).ptr as *Vals); let p = c[0]; c[0] = undef(); if is_obj(p) { promise_reject(vm, as_obj(p), arg(args, 0)); } return undef(); }
+
+fn _listen(vm: *Vm, p: *Obj, c: *Cap, on_ok: Val, on_fail: Val) {
+    var r: [5]Val;
+    r[0] = c.promise; r[1] = c.resolve; r[2] = c.reject; r[3] = on_ok; r[4] = on_fail;
+    let state = p.aux & _P.State;
+    if state == _P.Failed && (p.aux & _P.Handled) == 0 { for i, x in _unhandled.items() { if x == p { _unhandled.remove(i); break; } } }
+    p.aux |= _P.Handled;
+    let v = vals(p.data as *Vals);
+    if state != 0 { _react(vm, &r[0], state, v[0]); return; }
+    if is_undef(v[1]) { v[1] = js_obj(arr_new(vm, 0)); }
+    for x in r { arr_push(as_obj(v[1]), x); }
+}
+fn promise_react(vm: *Vm, p: *Obj, on_ok: Val, on_fail: Val) {   // like then, without a new promise: for await
+    var c = Cap { promise: undef(), resolve: undef(), reject: undef() };
+    _listen(vm, p, &c, on_ok, on_fail);
+}
+fn promise_then(vm: *Vm, p: *Obj, on_ok: Val, on_fail: Val) -> *Obj {
+    let q = promise_new(vm);
+    var c = Cap { promise: js_obj(q), resolve: undef(), reject: undef() };
+    _listen(vm, p, &c, on_ok, on_fail);
+    return q;
+}
+fn promise_of(vm: *Vm, v: Val) -> *Obj { let p = promise_try(vm, v); if p != null { return p; } let q = promise_new(vm); promise_reject(vm, q, take_exc(vm)); return q; }
+fn promise_try(vm: *Vm, v: Val) -> *Obj {        // PromiseResolve(%Promise%, v); null = exception
+    if is_promise(v) {
+        let c = get(vm, v, k_constructor);
+        if is_exc(c) { return null; }
+        if is_obj(c) && as_obj(c) == vm.proto_slots[Ps.PromiseCtor] { return as_obj(v); }
+    }
+    let p = promise_new(vm);
+    promise_resolve(vm, p, v);
+    return p;
+}
+fn rejected(vm: *Vm) -> Val { let p = promise_new(vm); promise_reject(vm, p, take_exc(vm)); return js_obj(p); }     // the pending exception as a rejected promise
+// For the embedder, after run_jobs: the next rejected promise that still has no listener, or null
+fn promise_unhandled(vm: *Vm) -> *Obj { while _unhandled.len > 0 { let p = _unhandled.data[0]; _unhandled.remove(0); if (p.aux & _P.Handled) == 0 { return p; } } return null; }
+
+fn _new_cap(vm: *Vm, c: Val, out: *Cap, fns: bool) -> bool {     // NewPromiseCapability; fns: resolve and reject must be real functions
+    out.promise = undef(); out.resolve = undef(); out.reject = undef();
+    if is_obj(c) && as_obj(c) == vm.proto_slots[Ps.PromiseCtor] {
+        out.promise = js_obj(promise_new(vm));
+        if fns { _functions(vm, out.promise, &out.resolve, &out.reject); }
+        return true;
+    }
+    if !constructor(c) { fail_type(vm, "", c, " is not a constructor"); return false; }
+    let cell = gc_vals(2);
+    let v = vals(cell);
+    v[0] = undef(); v[1] = undef();
+    let p = construct(vm, c, [js_obj(data_fn(vm, "", 2, _capture, cell_val(cell as *Cell)))], c);
+    if is_exc(p) { return false; }
+    if !callable(v[0]) || !callable(v[1]) { throw_type(vm, "Promise resolve or reject function is not callable"); return false; }
+    out.promise = p; out.resolve = v[0]; out.reject = v[1];
+    return true;
+}
+fn _capture(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = vals(fn_data(vm).ptr as *Vals);
+    if !is_undef(v[0]) || !is_undef(v[1]) { return throw_type(vm, "Promise executor has already been invoked with non-undefined arguments"); }
+    v[0] = arg(args, 0); v[1] = arg(args, 1);
+    return undef();
+}
+fn _promise(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Promise constructor cannot be invoked without 'new'"); }
+    let f = arg(args, 0);
+    if !callable(f) { return fail_type(vm, "Promise resolver ", f, " is not a function"); }
+    let proto = proto_from_ctor(vm, vm.promise_proto);
+    if proto == null { return exc(); }
+    let p = js_obj(_of_proto(vm, proto));
+    var x: [2]Val;
+    _functions(vm, p, &x[0], &x[1]);
+    if is_exc(call(vm, f, undef(), x)) { let e = take_exc(vm); call1(vm, x[1], undef(), e); }
+    return p;
+}
+fn _then(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_promise(this) { return wrong_this(vm, "Promise.prototype.then", this); }
+    let c = species(vm, as_obj(this), js_obj(vm.proto_slots[Ps.PromiseCtor]));
+    var cap: Cap;
+    if is_exc(c) || !_new_cap(vm, c, &cap, false) { return exc(); }
+    _listen(vm, as_obj(this), &cap, arg(args, 0), arg(args, 1));
+    return cap.promise;
+}
+fn _catch(vm: *Vm, this: Val, args: []Val) -> Val { return invoke(vm, this, k_then, [undef(), arg(args, 0)]); }
+fn _finally(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return throw_type(vm, "Promise.prototype.finally called on non-object"); }
+    let f = arg(args, 0);
+    let c = species(vm, as_obj(this), js_obj(vm.proto_slots[Ps.PromiseCtor]));
+    if is_exc(c) { return c; }
+    if !callable(f) { return invoke(vm, this, k_then, [f, f]); }
+    let d = gc_vals(2);
+    vals(d)[0] = f; vals(d)[1] = c;
+    return invoke(vm, this, k_then, [js_obj(data_fn(vm, "", 1, _finally_ok, cell_val(d as *Cell))), js_obj(data_fn(vm, "", 1, _finally_fail, cell_val(d as *Cell)))]);
+}
+fn _after(vm: *Vm, d: Val, v: Val, f: Native) -> Val {           // call the handler, wait for what it returns, then go on with f
+    let x = vals(d.ptr as *Vals);
+    let r = call(vm, x[0], undef(), null);
+    if is_exc(r) { return r; }
+    let p = _resolve_with(vm, x[1], r);
+    return is_exc(p) ? p : invoke(vm, p, k_then, [js_obj(data_fn(vm, "", 0, f, v))]);
+}
+fn _finally_ok(vm: *Vm, this: Val, args: []Val) -> Val { return _after(vm, fn_data(vm), arg(args, 0), _give); }
+fn _finally_fail(vm: *Vm, this: Val, args: []Val) -> Val { return _after(vm, fn_data(vm), arg(args, 0), _throw); }
+fn _give(vm: *Vm, this: Val, args: []Val) -> Val { return fn_data(vm); }
+fn _throw(vm: *Vm, this: Val, args: []Val) -> Val { return throw_val(vm, fn_data(vm)); }
+
+fn _resolve_with(vm: *Vm, c: Val, v: Val) -> Val {               // PromiseResolve(c, v)
+    if is_promise(v) { let k = get(vm, v, k_constructor); if is_exc(k) || same_value(k, c) { return is_exc(k) ? k : v; } }
+    var cap: Cap;
+    if !_new_cap(vm, c, &cap, false) { return exc(); }
+    if is_undef(cap.resolve) { promise_resolve(vm, as_obj(cap.promise), v); } else if is_exc(call1(vm, cap.resolve, undef(), v)) { return exc(); }
+    return cap.promise;
+}
+fn _static_resolve(vm: *Vm, this: Val, args: []Val) -> Val { return is_obj(this) ? _resolve_with(vm, this, arg(args, 0)) : throw_type(vm, "PromiseResolve called on non-object"); }
+fn _static_reject(vm: *Vm, this: Val, args: []Val) -> Val {
+    var cap: Cap;
+    if !_new_cap(vm, this, &cap, false) { return exc(); }
+    if is_undef(cap.reject) { promise_reject(vm, as_obj(cap.promise), arg(args, 0)); } else if is_exc(call1(vm, cap.reject, undef(), arg(args, 0))) { return exc(); }
+    return cap.promise;
+}
+fn _with_resolvers(vm: *Vm, this: Val, args: []Val) -> Val {
+    var cap: Cap;
+    if !_new_cap(vm, this, &cap, true) { return exc(); }
+    let o = obj_new(vm);
+    put(o, "promise", cap.promise); put(o, "resolve", cap.resolve); put(o, "reject", cap.reject);
+    return js_obj(o);
+}
+fn _try(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return throw_type(vm, "Promise.try called on non-object"); }
+    let r = call(vm, arg(args, 0), undef(), args.len > 1 ? args[1..] : args[..0]);
+    if !is_exc(r) { return _resolve_with(vm, this, r); }         // a promise of the same kind is given back as it is
+    if vm.aborted { return r; }
+    let e = take_exc(vm); var cap: Cap;
+    if !_new_cap(vm, this, &cap, false) { return exc(); }
+    cap_reject(vm, &cap, e);
+    return cap.promise;
+}
+// ---- combinators ----
+enum _C { All, Settled, Any, Race }
+// What the functions handed to each promise share: resolve or reject, values array, number still missing
+fn _element(vm: *Vm, name: str, shared: *Vals, i: i32, once: *Vals, kind: i32) -> Val {
+    let c = gc_vals(4); let v = vals(c);
+    v[0] = cell_val(shared as *Cell); v[1] = js_int(i); v[2] = cell_val(once as *Cell); v[3] = js_int(kind);
+    return js_obj(data_fn(vm, "", 1, _element_fn, cell_val(c as *Cell)));
+}
+fn _element_fn(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = vals(fn_data(vm).ptr as *Vals);
+    let once = vals(v[2].ptr as *Vals);
+    if as_int(once[0]) != 0 { return undef(); }
+    once[0] = js_int(1);
+    let s = vals(v[0].ptr as *Vals);
+    var x = arg(args, 0);
+    let kind = as_int(v[3]);
+    if kind == 1 || kind == 2 {
+        let o = obj_new(vm);
+        put(o, "status", text_val(kind == 1 ? "fulfilled" : "rejected"));
+        put(o, kind == 1 ? "value" : "reason", x);
+        x = js_obj(o);
+    }
+    as_obj(s[1]).elems[as_int(v[1])] = x;
+    return _one_less(vm, s, kind == 3);
+}
+fn _one_less(vm: *Vm, s: *Val, any: bool) -> Val {
+    let left = as_int(s[2]) - 1;
+    s[2] = js_int(left);
+    if left > 0 { return undef(); }
+    if !any { return call1(vm, s[0], undef(), s[1]); }
+    let e = aggregate_new(vm, as_obj(s[1]), "All promises were rejected");
+    return call1(vm, s[0], undef(), js_obj(e));
+}
+fn _combine(vm: *Vm, this: Val, args: []Val, op: i32) -> Val {
+    var cap: Cap;
+    if !is_obj(this) { var sb: StrBuf; format(&sb, "Promise.", op == _C.All ? "all" : op == _C.Settled ? "allSettled" : op == _C.Any ? "any" : "race", " called on non-object"); throw_type(vm, sb.str()); sb.free(); return exc(); }
+    if !_new_cap(vm, this, &cap, true) { return exc(); }
+    if !_run(vm, this, arg(args, 0), &cap, op) { let e = take_exc(vm); if is_exc(call1(vm, cap.reject, undef(), e)) { return exc(); } }
+    return cap.promise;
+}
+fn _run(vm: *Vm, c: Val, list: Val, cap: *Cap, op: i32) -> bool {
+    let res = get(vm, c, k_resolve);
+    if is_exc(res) { return false; }
+    if !callable(res) { throw_type(vm, "Promise resolve or reject function is not callable"); return false; }
+    var it: Iter;
+    if !open_iter(vm, list, &it) { return false; }
+    let shared = gc_vals(3); let s = vals(shared);
+    s[0] = op == _C.Any ? cap.reject : cap.resolve; s[1] = js_obj(arr_new(vm, 0)); s[2] = js_int(1);
+    var i = 0;
+    loop {
+        var x = undef();
+        let r = iter_more(vm, &it, &x);
+        if r < 0 { return false; }
+        if r == 0 { return op == _C.Race || !is_exc(_one_less(vm, s, op == _C.Any)); }
+        let p = call1(vm, res, c, x);
+        if is_exc(p) { iter_close(vm, &it); return false; }
+        var f: [2]Val;
+        f[0] = cap.resolve; f[1] = cap.reject;
+        if op != _C.Race {
+            arr_push(as_obj(s[1]), undef());
+            s[2] = js_int(as_int(s[2]) + 1);
+            let once = gc_vals(1);
+            vals(once)[0] = js_int(0);
+            if op == _C.All { f[0] = _element(vm, "", shared, i, once, 0); }
+            else if op == _C.Any { f[1] = _element(vm, "", shared, i, once, 3); }
+            else { f[0] = _element(vm, "", shared, i, once, 1); f[1] = _element(vm, "", shared, i, once, 2); }
+        }
+        i++;
+        if is_exc(invoke(vm, p, k_then, f)) { iter_close(vm, &it); return false; }
+    }
+}
+fn _all(vm: *Vm, this: Val, args: []Val) -> Val { return _combine(vm, this, args, _C.All); }
+fn _all_settled(vm: *Vm, this: Val, args: []Val) -> Val { return _combine(vm, this, args, _C.Settled); }
+fn _any(vm: *Vm, this: Val, args: []Val) -> Val { return _combine(vm, this, args, _C.Any); }
+fn _race(vm: *Vm, this: Val, args: []Val) -> Val { return _combine(vm, this, args, _C.Race); }
+
+fn promise_init(vm: *Vm) {
+    _unhandled.clear();
+    gc_tracer(_mark);
+    vm.classes[Cls.Promise].trace = trace_data;
+    let p = vm.promise_proto;
+    let c = ctor_new(vm, "Promise", 1, _promise, p);
+    vm.proto_slots[Ps.PromiseCtor] = c;
+    method(vm, c, "all", 1, _all);
+    method(vm, c, "allSettled", 1, _all_settled);
+    method(vm, c, "any", 1, _any);
+    method(vm, c, "race", 1, _race);
+    method(vm, c, "resolve", 1, _static_resolve);
+    method(vm, c, "reject", 1, _static_reject);
+    method(vm, c, "withResolvers", 0, _with_resolvers);
+    method(vm, c, "try", 1, _try);
+    species_getter(vm, c);
+    method(vm, p, "then", 2, _then);
+    method(vm, p, "catch", 1, _catch);
+    method(vm, p, "finally", 1, _finally);
+    tag(p, "Promise");
+}

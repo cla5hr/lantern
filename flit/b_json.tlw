@@ -1,0 +1,465 @@
+// JSON. The parser needs no recursion; the writer recurses and checks its stack.
+import "flit/b_help.tlw";
+import "flit/b_array.tlw";
+
+// ---- reading ----
+struct _In { vm: *Vm, s: *Str, i: i32, n: i32, wide: bool, p: *u8, shadow: bool }     // shadow: also collect the source text of numbers and so on for a reviver
+fn _ch(r: *_In, i: i32) -> i32 { return i >= r.n ? -1 : r.wide ? (r.p as *u16)[i] as i32 : r.p[i] as i32; }
+fn _ws(r: *_In) -> i32 {                         // the next character that isn't white space
+    loop { let c = _ch(r, r.i); if c != ' ' && c != 10 && c != 13 && c != 9 { return c; } r.i++; }
+}
+fn _bad(r: *_In, why: str) -> Val {
+    var line = 1; var col = 1; var i = 0;
+    while i < r.i { let c = _ch(r, i); i++; if c == 13 && _ch(r, i) == 10 && i < r.i { i++; } if c == 10 || c == 13 { line++; col = 1; } else { col++; } }
+    var sb: StrBuf;
+    format(&sb, why, " at position ", r.i, " (line ", line, " column ", col, ")");
+    let e = throw_syntax(r.vm, sb.str());
+    sb.free();
+    return e;
+}
+fn _unexpected(r: *_In) -> Val {
+    let c = _ch(r, r.i);
+    if c < 0 { return throw_syntax(r.vm, "Unexpected end of JSON input"); }
+    for k in ["[object Object]", "NaN", "Infinity", "undefined"] { if str_is(r.s, k) { var t: StrBuf; format(&t, "\"", k, "\" is not valid JSON"); let e = throw_syntax(r.vm, t.str()); t.free(); return e; } }
+    if c == '"' { return _bad(r, "Unexpected string in JSON"); }
+    if c == '-' || is_digit(c) { return _bad(r, "Unexpected number in JSON"); }
+    var sb: StrBuf;
+    sb.add("Unexpected token '"); str_out(str_char(c), &sb); sb.add("', ");
+    let a = r.n > 20 ? max(0, r.i - 10) : 0; let b = r.n > 20 ? min(r.n, r.i + 10) : r.n;
+    if r.n > 20 && r.i >= 10 { sb.add("..."); }
+    sb.add("\""); str_out(str_sub(r.s, a, b), &sb); sb.add("\"");
+    if b < r.n { sb.add("..."); }
+    sb.add(" is not valid JSON");
+    let e = throw_syntax(r.vm, sb.str());
+    sb.free();
+    return e;
+}
+fn _string(r: *_In) -> *Str {                    // at the opening quote; null = exception
+    let from = r.i + 1;
+    var i = from; var top = 0;
+    if r.wide { let w = r.p as *u16; while i < r.n { let c = w[i] as i32; if c == '"' || c == '\\' || c < 32 { break; } top |= c; i++; } }
+    else { let p = r.p; while i < r.n { let c = p[i] as i32; if c == '"' || c == '\\' || c < 32 { break; } i++; } }
+    if i < r.n && _ch(r, i) == '"' {
+        r.i = i + 1;
+        if i == from { return str_empty; }
+        if i - from == 1 { return str_char(_ch(r, from)); }
+        if r.wide && top < 256 { let t = str_new(i - from, false); let w = r.p as *u16 + from; for k in 0..i - from { t.p[k] = w[k]; } return t; }
+        let t = str_new(i - from, r.wide);
+        str_copy(t, 0, r.s, from, i - from);
+        return t;
+    }
+    var u: Units;
+    u.add(r.s, from, i);
+    loop {
+        let c = _ch(r, i);
+        if c == '"' { r.i = i + 1; return u.str(); }
+        r.i = i;
+        if c < 0 { _bad(r, "Unterminated string in JSON"); break; }
+        if c < 32 { _bad(r, "Bad control character in string literal in JSON"); break; }
+        i++;
+        if c != '\\' {                          // up to the next one of those
+            let a = i - 1;
+            if r.wide { let w = r.p as *u16; while i < r.n { let x = w[i] as i32; if x == '"' || x == '\\' || x < 32 { break; } i++; } }
+            else { let p = r.p; while i < r.n { let x = p[i] as i32; if x == '"' || x == '\\' || x < 32 { break; } i++; } }
+            u.add(r.s, a, i);
+            continue;
+        }
+        r.i = i;
+        let e = _ch(r, i);
+        i++;
+        match e {
+            'n' => u.put(10), 't' => u.put(9), 'r' => u.put(13), 'b' => u.put(8), 'f' => u.put(12),
+            '"', '\\', '/' => u.put(e),
+            'u' => {
+                var v = 0; var k = 0;
+                while k < 4 { let h = i < r.n && _ch(r, i) < 128 ? hex_digit(_ch(r, i)) : -1; if h < 0 { break; } v = v * 16 + h; i++; k++; }
+                if k < 4 { r.i = i; _bad(r, "Bad Unicode escape in JSON"); break; }
+                u.put(v);
+            }
+            else => { if e < 0 { throw_syntax(r.vm, "Unexpected end of JSON input"); } else if e > 255 { r.i = i - 1; _unexpected(r); } else { _bad(r, "Bad escaped character in JSON"); } break; }
+        }
+    }
+    u.free();
+    return null;
+}
+fn _number(r: *_In) -> Val {
+    let from = r.i;
+    var i = from; let neg = _ch(r, i) == '-';
+    if neg { i++; }
+    var c = _ch(r, i);
+    if !is_digit(c) { r.i = i; return _bad(r, "No number after minus sign in JSON"); }
+    var v = 0; let d0 = i;
+    if c == '0' { i++; if is_digit(_ch(r, i)) { r.i = i; return _bad(r, "Unexpected number in JSON"); } }
+    else { while is_digit(c) { if i - d0 < 9 { v = v * 10 + c - '0'; } i++; c = _ch(r, i); } }
+    let nd = i - d0;
+    c = _ch(r, i);
+    if c != '.' && (c | 32) != 'e' && nd <= 9 && (v != 0 || !neg) { r.i = i; return js_int(neg ? -v : v); }
+    if c == '.' { i++; let k = i; while is_digit(_ch(r, i)) { i++; } if i == k { r.i = i; return _bad(r, "Unterminated fractional number in JSON"); } c = _ch(r, i); }
+    if c >= 0 && (c | 32) == 'e' {
+        i++;
+        if _ch(r, i) == '+' || _ch(r, i) == '-' { i++; }
+        let k = i;
+        while is_digit(_ch(r, i)) { i++; }
+        if i == k { r.i = i; return _bad(r, "Exponent part is missing a number in JSON"); }
+    }
+    r.i = i;
+    if !r.wide { var used = 0; let d = str_to_f64(slice_of(r.p + d0, i - d0), &used); return js_num(neg ? -d : d); }
+    return js_num(str_to_num(str_sub(r.s, from, i)));
+}
+fn _word(r: *_In, w: str, v: Val) -> Val {
+    for c in w { if _ch(r, r.i) != c { return _unexpected(r); } r.i++; }
+    return v;
+}
+fn _add(vm: *Vm, o: *Obj, key: *Str, v: Val) {   // defines a property of a plain object
+    var idx: u32 = 0;
+    if str_index(key, &idx) { elem_put(o, idx, v, Pa.All); } else { def(o, str_atom(key) as PKey, v, Pa.All); }
+}
+// Open containers and the key each object is waiting for a value for are on a stack (a plain array).
+fn _parse(r: *_In, shadow_out: *Val) -> Val {
+    let vm = r.vm;
+    let st = arr_new(vm, 0); let sh = arr_new(vm, 0);
+    loop {
+        var v = undef(); var src = undef();
+        let c = _ws(r);
+        let from = r.i;
+        match c {
+            '{' => {
+                r.i++;
+                let o = js_obj(obj_new(vm));
+                src = r.shadow ? js_obj(obj_with(vm, Cls.Object, null)) : undef();
+                if _ws(r) != '}' {
+                    if _ch(r, r.i) != '"' { return _bad(r, "Expected property name or '}' in JSON"); }
+                    let k = _string(r);
+                    if k == null { return exc(); }
+                    if _ws(r) != ':' { return _bad(r, "Expected ':' after property name in JSON"); }
+                    r.i++;
+                    arr_push(st, o); arr_push(st, js_str(k)); arr_push(sh, src);
+                    continue;
+                }
+                r.i++;
+                v = o;
+            }
+            '[' => {
+                r.i++;
+                let a = js_obj(arr_new(vm, 0));
+                src = r.shadow ? js_obj(arr_new(vm, 0)) : undef();
+                if _ws(r) != ']' { arr_push(st, a); arr_push(st, undef()); arr_push(sh, src); continue; }
+                r.i++;
+                v = a;
+            }
+            '"' => { let s = _string(r); if s == null { return exc(); } v = js_str(s); }
+            '-', '0'..='9' => v = _number(r),
+            't' => v = _word(r, "true", js_bool(true)),
+            'f' => v = _word(r, "false", js_bool(false)),
+            'n' => v = _word(r, "null", js_null()),
+            else => return _unexpected(r),
+        }
+        if is_exc(v) { return v; }
+        if r.shadow && !is_obj(v) { src = pair(vm, v, js_str(str_sub(r.s, from, r.i))); as_obj(src).aux = 1; }
+        loop {                                   // v is complete: put it where it belongs
+            let n = st.elen;
+            if n == 0 { if _ws(r) >= 0 { return _bad(r, "Unexpected non-whitespace character after JSON"); } *shadow_out = src; return v; }
+            let top = as_obj(st.elems[n - 2]); let key = st.elems[n - 1];
+            let d = _ws(r);
+            if is_undef(key) {
+                arr_push(top, v);
+                if r.shadow { arr_push(as_obj(sh.elems[sh.elen - 1]), src); }
+                if d == ',' { r.i++; break; }
+                if d != ']' { return _bad(r, "Expected ',' or ']' after array element in JSON"); }
+            } else {
+                _add(vm, top, as_str(key), v);
+                if r.shadow { _add(vm, as_obj(sh.elems[sh.elen - 1]), as_str(key), src); }
+                if d == ',' {
+                    r.i++;
+                    if _ws(r) != '"' { return _bad(r, "Expected double-quoted property name in JSON"); }
+                    let k = _string(r);
+                    if k == null { return exc(); }
+                    if _ws(r) != ':' { return _bad(r, "Expected ':' after property name in JSON"); }
+                    r.i++;
+                    st.elems[n - 1] = js_str(k);
+                    break;
+                }
+                if d != '}' { return _bad(r, "Expected ',' or '}' after property value in JSON"); }
+            }
+            r.i++;
+            v = js_obj(top); src = sh.elems[sh.elen - 1];
+            st.elen -= 2; st.len -= 2; sh.elen--; sh.len--;
+        }
+    }
+}
+fn json_parse(vm: *Vm, s: *Str) -> Val { var r = _In { vm: vm, s: str_flat(s), n: s.len, wide: str_wide(s), p: s.p }; var x = undef(); return _parse(&r, &x); }       // for native code too
+// InternalizeJSONProperty; shadow describes what was read: an array with aux 1 is [value, source text] of a primitive
+fn _revive(vm: *Vm, holder: *Obj, key: Val, f: Val, shadow: Val) -> Val {
+    if native_deep() { return throw_range(vm, "Maximum call stack size exceeded"); }
+    let v = get_val(vm, js_obj(holder), key);
+    if is_exc(v) { return v; }
+    let ctx = obj_new(vm);
+    if is_obj(v) {
+        let o = as_obj(v);
+        let known = is_obj(shadow) && as_obj(shadow).aux == 0 ? as_obj(shadow) : null;
+        let arr = is_array(vm, v);
+        if arr < 0 { return exc(); }
+        if arr > 0 {
+            var n = 0.0;
+            if !js_len_of(vm, o, &n) { return exc(); }
+            for var i = 0.0; i < n; i += 1.0 { if !_revive_one(vm, o, js_str(num_to_str(i)), f, known != null && known.c.cls == Cls.Array && i < known.elen ? known.elems[i as i32] : undef()) { return exc(); } }
+        } else {
+            let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.EnumOnly);
+            if keys == null { return exc(); }
+            for i in 0..keys.elen {
+                var sub = undef();
+                if known != null && known.c.cls == Cls.Object { sub = get_val(vm, js_obj(known), keys.elems[i]); }
+                if !_revive_one(vm, o, keys.elems[i], f, sub) { return exc(); }
+            }
+        }
+    } else if is_obj(shadow) && as_obj(shadow).aux == 1 && same_value(as_obj(shadow).elems[0], v) { put(ctx, "source", as_obj(shadow).elems[1]); }
+    var a: [3]Val;
+    a[0] = key; a[1] = v; a[2] = js_obj(ctx);
+    return call(vm, f, js_obj(holder), a);
+}
+fn _revive_one(vm: *Vm, o: *Obj, key: Val, f: Val, shadow: Val) -> bool {
+    let v = _revive(vm, o, key, f, shadow);
+    if is_exc(v) { return false; }
+    var i: u32 = 0;
+    let k = key_of(vm, key, &i);
+    if is_undef(v) { return (k == null ? del_idx(vm, o, i) : del(vm, o, k)) >= 0; }
+    var d = PropDesc { value: v, get: undef(), set: undef(), attr: Pa.All, has: Pd.Value | Pd.Write | Pd.Enum | Pd.Config };
+    return define_own(vm, o, k, i, &d, false) >= 0;
+}
+fn _parse_native(vm: *Vm, this: Val, args: []Val) -> Val {
+    let x = arg(args, 0);
+    let s = to_str(vm, x);
+    if s == null { return exc(); }
+    str_flat(s);
+    let f = arg(args, 1);
+    var r = _In { vm: vm, s: s, n: s.len, wide: str_wide(s), p: s.p, shadow: callable(f) };
+    var src = undef();
+    let v = _parse(&r, &src);
+    if is_exc(v) || !callable(f) { return v; }
+    let root = obj_new(vm);
+    def(root, str_empty as PKey, v, Pa.All);
+    return _revive(vm, root, js_str(str_empty), f, src);
+}
+
+// ---- writing ----
+struct _Out { vm: *Vm, u: Units, gap: *Str, indent: i32, f: Val, list: *Obj, stack: Vec<*Obj>, keys: Vec<Val>, keep: *Obj }   // keep: holds the keys for the collector
+const _RAW = 0x5241574A;                         // Obj.aux of what JSON.rawJSON returns
+fn _ascii(w: *_Out, t: str) { w.u.ascii(t); }
+fn json_quote(u: *Units, s: *Str) {
+    str_flat(s);
+    u.put('"');
+    let n = s.len;
+    var i = 0; var from = 0;
+    let p = str_wide(s) ? null : s.p;
+    loop {
+        if p != null { while i < n { let c = p[i] as i32; if c < 32 || c == '"' || c == '\\' { break; } i++; } }       // most texts are nothing else
+        if i >= n { break; }
+        let c = str_at(s, i);
+        if c >= 32 && c != '"' && c != '\\' && (c < 0xD800 || c > 0xDFFF) { i++; continue; }
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < n && (str_at(s, i + 1) & 0xFC00) == 0xDC00 { i += 2; continue; }
+        u.add(s, from, i);
+        i++; from = i;
+        u.put('\\');
+        match c {
+            '"', '\\' => u.put(c),
+            10 => u.put('n'), 13 => u.put('r'), 9 => u.put('t'), 8 => u.put('b'), 12 => u.put('f'),
+            else => { u.put('u'); for var k = 12; k >= 0; k -= 4 { u.put("0123456789abcdef"[(c >> k) & 15]); } }
+        }
+    }
+    u.add(s, from, n);
+    u.put('"');
+}
+fn _newline(w: *_Out) { if w.gap.len > 0 { w.u.put(10); for i in 0..w.indent { w.u.add(w.gap, 0, w.gap.len); } } }
+fn _ctor_line(w: *_Out, sb: *StrBuf, o: *Obj) {
+    sb.add("object with constructor '");
+    var nm: *Str = null;
+    let c = get(w.vm, js_obj(o), k_constructor);
+    if is_exc(c) { w.vm.exc = undef(); } else if is_obj(c) { let n = get(w.vm, c, k_name); if is_exc(n) { w.vm.exc = undef(); } else if is_str(n) { nm = as_str(n); } }
+    if nm == null || nm.len == 0 { sb.add("Object"); } else { str_out(nm, sb); }
+    sb.add("'");
+}
+fn _key_line(sb: *StrBuf, k: Val) { if is_int(k) { format(sb, "index ", as_int(k)); } else { sb.add("property '"); str_out(as_str(k), sb); sb.add("'"); } }
+fn _circle(w: *_Out, o: *Obj, key: Val) -> i32 {
+    var sb: StrBuf;
+    var at = 0;
+    while w.stack.get(at) != o { at++; }
+    sb.add("Converting circular structure to JSON\n    --> starting at "); _ctor_line(w, &sb, o);
+    let n = w.stack.len;
+    for i in at + 1..n {
+        if i - at > 2 && i < n - 1 { if i - at == 3 { sb.add("\n    |     ..."); } continue; }
+        sb.add("\n    |     "); _key_line(&sb, w.keys.get(i)); sb.add(" -> "); _ctor_line(w, &sb, w.stack.get(i));
+    }
+    sb.add("\n    --- "); _key_line(&sb, key); sb.add(" closes the circle");
+    throw_type(w.vm, sb.str());
+    sb.free();
+    return -1;
+}
+// Writes the property's value; key: string or index. 1 written, 0 left out (undefined, function, symbol), -1 exception.
+// `before` is called for with the comma, line break and name only when there is something to write.
+fn _value(w: *_Out, holder: *Obj, key: Val, v0: Val, first: *bool, name: bool) -> i32 {
+    let vm = w.vm;
+    var v = v0;
+    if is_obj(v) || v.len == Vt.Big {
+        let t = get(vm, v, k_to_json);
+        if is_exc(t) { return -1; }
+        if callable(t) { v = call1(vm, t, v, _key_text(key)); if is_exc(v) { return -1; } }
+    }
+    if !is_undef(w.f) {
+        var a: [2]Val;
+        a[0] = _key_text(key); a[1] = v;
+        var h = holder;
+        if h == null { h = obj_new(vm); def(h, str_empty as PKey, v0, Pa.All); }
+        v = call(vm, w.f, js_obj(h), a);
+        if is_exc(v) { return -1; }
+    }
+    if is_obj(v) {
+        let o = as_obj(v);
+        match o.c.cls {
+            Cls.Number => { var d = 0.0; if !to_num(vm, v, &d) { return -1; } v = js_num(d); }
+            Cls.String => { let s = to_str(vm, v); if s == null { return -1; } v = js_str(s); }
+            Cls.Boolean, Cls.BigInt => { if o.data != null { v = prim_of(o); } }
+            else => {}
+        }
+    }
+    if is_undef(v) || v.len == Vt.Sym || (callable(v) && as_obj(v).aux != _RAW) { return 0; }
+    if v.len == Vt.Big { throw_type(vm, "Do not know how to serialize a BigInt"); return -1; }
+    if first != null {
+        if !*first { w.u.put(','); }
+        *first = false;
+        _newline(w);
+        if name { json_quote(&w.u, as_str(key)); w.u.put(':'); if w.gap.len > 0 { w.u.put(' '); } }
+    }
+    match v.len {
+        Vt.Int => { _int(w, as_int(v)); return 1; }
+        Vt.Str => { json_quote(&w.u, as_str(v)); }
+        Vt.Bool => _ascii(w, as_int(v) != 0 ? "true" : "false"),
+        Vt.Null => _ascii(w, "null"),
+        Vt.Obj => return _object(w, as_obj(v), key),
+        else => { let d = as_num(v); if is_finite(d) { let s = num_to_str(d); w.u.add(s, 0, s.len); } else { _ascii(w, "null"); } }
+    }
+    if w.u.len > TEXT_MAX { throw_range(vm, "Invalid string length"); return -1; }
+    return 1;
+}
+fn _key_text(k: Val) -> Val { return is_int(k) ? js_str(int_to_str(as_int(k))) : k; }
+fn _int(w: *_Out, i: i32) {
+    var t: [12]u8; var n = 12;
+    var u = i < 0 ? -i as u32 : i as u32;
+    loop { n--; t[n] = '0' + u % 10; u /= 10; if u == 0 { break; } }
+    if i < 0 { n--; t[n] = '-'; }
+    w.u.ascii(t[n..]);
+}
+fn _object(w: *_Out, o: *Obj, key: Val) -> i32 {
+    let vm = w.vm;
+    if o.aux == _RAW && o.c.cls == Cls.Object { let s = as_str(o.slots[0]); w.u.add(s, 0, s.len); return 1; }
+    for p in w.stack.items() { if p == o { return _circle(w, o, key); } }
+    if native_deep() { throw_range(vm, "Maximum call stack size exceeded"); return -1; }
+    if !go_on(vm) { return -1; }
+    w.stack.push(o); w.keys.push(key);
+    let arr = is_array(vm, js_obj(o));
+    if arr < 0 { return -1; }
+    var first = true;
+    w.u.put(arr > 0 ? '[' : '{');
+    w.indent++;
+    if arr > 0 {
+        var n = 0.0;
+        if !js_len_of(vm, o, &n) { return -1; }
+        for var i = 0.0; i < n; i += 1.0 {
+            let v = at_get(vm, o, i);
+            if is_exc(v) { return -1; }
+            let r = _value(w, o, js_num(i), v, &first, false);
+            if r < 0 { return -1; }
+            if r == 0 { if !first { w.u.put(','); } first = false; _newline(w); _ascii(w, "null"); }
+        }
+    } else if w.list == null && o.elen == 0 && o.c.cls < Cls.Host && o.c.cls != Cls.Proxy && o.c.cls != Cls.String && o.c.cls != Cls.TypedArray && (o.c.flags & (OF.HostProps | OF.Sparse)) == 0 && (o.shape.c.flags & ShF.Dict) == 0 {
+        let s = o.shape;                         // plain object: go through its shape
+        for i in 0..s.n {
+            let k = shape_key(s, i); let a = shape_attr(s, i);
+            if k.kind == Ck.Sym { continue; }
+            var v = undef();
+            if o.shape == s && (a & Pa.Accessor) == 0 { if (a & Pa.Enum) == 0 { continue; } v = o.slots[i]; }
+            else {
+                if (a & Pa.Enum) == 0 { continue; }
+                v = get(vm, js_obj(o), k);
+                if is_exc(v) { return -1; }
+            }
+            if _value(w, o, js_str(k as *Str), v, &first, true) < 0 { return -1; }
+        }
+    } else {
+        let ks = w.list != null ? w.list : own_keys(vm, o, KeysOf.Strings | KeysOf.EnumOnly);
+        if ks == null { return -1; }
+        for i in 0..ks.elen {
+            let v = get_val(vm, js_obj(o), ks.elems[i]);
+            if is_exc(v) || _value(w, o, ks.elems[i], v, &first, true) < 0 { return -1; }
+        }
+    }
+    w.indent--;
+    if !first { _newline(w); }
+    w.u.put(arr > 0 ? ']' : '}');
+    w.stack.pop(); w.keys.pop();
+    return 1;
+}
+fn _stringify(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = arg(args, 1);
+    var sp = arg(args, 2);
+    var w = _Out { vm: vm, gap: str_empty, f: undef() };
+    if callable(f) { w.f = f; }
+    else if is_obj(f) {
+        let a = is_array(vm, f);
+        if a < 0 { return exc(); }
+        if a > 0 {
+            var n = 0.0;
+            if !js_len_of(vm, as_obj(f), &n) { return exc(); }
+            w.list = arr_new(vm, 0);
+            for var i = 0.0; i < n; i += 1.0 {
+                let v = at_get(vm, as_obj(f), i);
+                if is_exc(v) { return v; }
+                if !is_str(v) && !is_num(v) && !(is_obj(v) && (as_obj(v).c.cls == Cls.String || as_obj(v).c.cls == Cls.Number)) { continue; }
+                let s = to_str(vm, v);
+                if s == null { return exc(); }
+                var seen = false;
+                for k in 0..w.list.elen { if str_same(as_str(w.list.elems[k]), s) { seen = true; break; } }
+                if !seen { arr_push(w.list, js_str(s)); }
+            }
+        }
+    }
+    if is_obj(sp) {
+        if as_obj(sp).c.cls == Cls.Number { var d = 0.0; if !to_num(vm, sp, &d) { return exc(); } sp = js_num(d); }
+        else if as_obj(sp).c.cls == Cls.String { let s = to_str(vm, sp); if s == null { return exc(); } sp = js_str(s); }
+    }
+    if is_num(sp) { var d = 0.0; to_int(vm, sp, &d); let n = max(0.0, min(d, 10.0)) as i32; w.gap = str_sub(str_utf8("          "), 0, n); }
+    else if is_str(sp) { w.gap = str_sub(as_str(sp), 0, min(10, as_str(sp).len)); }
+    str_flat(w.gap);
+    let r = _value(&w, null, js_str(str_empty), arg(args, 0), null, false);
+    w.stack.free(); w.keys.free();
+    if r <= 0 { w.u.free(); return r < 0 ? exc() : undef(); }
+    return js_str(w.u.str());
+}
+fn json_text(vm: *Vm, v: Val) -> Val { var a: [1]Val; a[0] = v; return _stringify(vm, undef(), a); }       // for native code
+fn _raw_json(vm: *Vm, this: Val, args: []Val) -> Val {
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    str_flat(s);
+    let a = s.len > 0 ? str_at(s, 0) : 0; let b = s.len > 0 ? str_at(s, s.len - 1) : 0;
+    if s.len == 0 || a == 9 || a == 10 || a == 13 || a == ' ' || b == 9 || b == 10 || b == 13 || b == ' ' || a == '{' || a == '[' {
+        if s.len == 0 { return throw_syntax(vm, "Invalid value for JSON.rawJSON"); }
+        var r = _In { vm: vm, s: s, n: s.len, wide: str_wide(s), p: s.p };
+        return _unexpected(&r);
+    }
+    if is_exc(json_parse(vm, s)) { return exc(); }
+    let o = obj_with(vm, Cls.Object, null);
+    def(o, atom("rawJSON"), js_str(s), Pa.Enum);
+    o.aux = _RAW;
+    o.c.flags |= OF.NoExtend | OF.Frozen;
+    return js_obj(o);
+}
+fn _is_raw(vm: *Vm, this: Val, args: []Val) -> Val { let v = arg(args, 0); return js_bool(is_obj(v) && as_obj(v).c.cls == Cls.Object && as_obj(v).aux == _RAW); }
+
+fn json_init(vm: *Vm) {
+    let j = obj_new(vm);
+    global_set(vm, "JSON", js_obj(j));
+    method(vm, j, "parse", 2, _parse_native);
+    method(vm, j, "stringify", 3, _stringify);
+    method(vm, j, "rawJSON", 1, _raw_json);
+    method(vm, j, "isRawJSON", 1, _is_raw);
+    tag(j, "JSON");
+}

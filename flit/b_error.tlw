@@ -1,0 +1,181 @@
+// Error and its family.
+import "flit/b_help.tlw";
+
+fn _fill(vm: *Vm, o: *Obj, msg: Val, opts: Val) -> bool {        // message and cause
+    if !is_undef(msg) { let s = to_str(vm, msg); if s == null { return false; } def(o, k_message, js_str(s), Pa.Hidden); }
+    if is_obj(opts) {
+        let h = has(vm, as_obj(opts), k_cause);
+        if h < 0 { return false; }
+        if h > 0 { let c = get(vm, opts, k_cause); if is_exc(c) { return false; } def(o, k_cause, c, Pa.Hidden); }
+    }
+    stack_capture(vm, o);
+    return true;
+}
+fn _error(vm: *Vm, this: Val, args: []Val) -> Val {              // shared by all but AggregateError; data = default prototype
+    let own = as_obj(fn_data(vm));
+    var p = own;
+    if newing(vm) { p = proto_from_ctor(vm, own); if p == null { return exc(); } }
+    let o = obj_with(vm, Cls.Error, p);
+    def(o, k_stack, undef(), Pa.Hidden);         // comes first; _fill puts the text in
+    return _fill(vm, o, arg(args, 0), arg(args, 1)) ? js_obj(o) : exc();
+}
+fn _aggregate(vm: *Vm, this: Val, args: []Val) -> Val {
+    let own = as_obj(fn_data(vm));
+    var p = own;
+    if newing(vm) { p = proto_from_ctor(vm, own); if p == null { return exc(); } }
+    let o = obj_with(vm, Cls.Error, p);
+    def(o, k_stack, undef(), Pa.Hidden);         // comes first; _fill puts the text in
+    if !_fill(vm, o, arg(args, 1), arg(args, 2)) { return exc(); }
+    let list = list_iter(vm, arg(args, 0));
+    if list == null { return exc(); }
+    def(o, k_errors, js_obj(list), Pa.Hidden);
+    return js_obj(o);
+}
+fn aggregate_new(vm: *Vm, errors: *Obj, msg: str) -> *Obj {
+    let o = error_new(vm, vm.proto_slots[Ps.Aggregate], str_utf8(msg));
+    stack_capture(vm, o);
+    def(o, k_errors, js_obj(errors), Pa.Hidden);
+    return o;
+}
+fn list_iter(vm: *Vm, v: Val) -> *Obj {          // everything an iterable gives, as a dense array; null = exception
+    var it: Iter;
+    if !open_iter(vm, v, &it) { return null; }
+    let a = arr_new(vm, 0);
+    loop {
+        var x = undef();
+        let r = iter_more(vm, &it, &x);
+        if r <= 0 { return r < 0 ? null : a; }
+        arr_push(a, x);
+    }
+}
+fn _to_string(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !is_obj(this) { return wrong_this(vm, "Error.prototype.toString", this); }
+    let n = get(vm, this, k_name);
+    if is_exc(n) { return n; }
+    let name = is_undef(n) ? str_utf8("Error") : to_str(vm, n);
+    if name == null { return exc(); }
+    let m = get(vm, this, k_message);
+    if is_exc(m) { return m; }
+    let msg = is_undef(m) ? str_empty : to_str(vm, m);
+    if msg == null { return exc(); }
+    if name.len == 0 { return js_str(msg); }
+    if msg.len == 0 { return js_str(name); }
+    return js_str(str_concat(str_concat(name, str_utf8(": ")), msg));
+}
+fn _is_error(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(is_obj(arg(args, 0)) && as_obj(args[0]).c.cls == Cls.Error); }
+fn _capture(vm: *Vm, this: Val, args: []Val) -> Val {            // Error.captureStackTrace(object, function whose callers are of interest)
+    if !is_obj(arg(args, 0)) { return throw_type(vm, "invalid_argument"); }
+    let f = arg(args, 1);
+    stack_from(vm, as_obj(args[0]), callable(f) ? as_obj(f) : null);
+    return vm.aborted ? exc() : undef();
+}
+
+// ---- Error.prepareStackTrace(error, sites): what it returns becomes `stack` ----
+// A site keeps its facts in an array behind a private name.
+enum _St { Func, This, Name, File, Line, Column, Kind }              // Kind: 1 new, 2 eval, 4 async, 8 a script's outermost code
+var _facts: *Sym; var _busy: bool;
+fn _sites(vm: *Vm, o: *Obj, until: *Obj, limit: i32, prepare: Val) -> bool {
+    if _busy { return false; }                   // errors made in there get an ordinary stack
+    let list = arr_new(vm, 0);
+    var s = CallAt { fp: vm.fp, ip: vm.ip, hidden: until };
+    for n in 0..limit {
+        if !site_next(&s) { break; }
+        let h = *(s.fp - 2); let f = *(s.fp - 3); let c = s.code; let outer = (c.flags & Jf.Program) != 0;
+        let x = arr_new(vm, 0); let p = code_pos(c, s.ip).mark; let line = source_line(c.src, p);
+        let strict = (c.flags & Jf.Strict) != 0; let name = is_obj(f) && !outer ? data_of(as_obj(f), k_name) : undef();
+        arr_push(x, strict || outer ? undef() : f); arr_push(x, strict || (*s.fp).len == Vt.Hole ? undef() : *s.fp);
+        arr_push(x, is_str(name) && as_str(name).len > 0 ? name : js_null());
+        arr_push(x, js_str(str_utf8(c.src.file))); arr_push(x, js_int(line)); arr_push(x, js_int(p - source_at(c.src, p) + 1));
+        arr_push(x, js_int(((h.len & Ff.Construct) != 0 ? 1 : 0) | ((c.flags & Jf.Eval) != 0 ? 2 : 0) | ((c.flags & Jf.Async) != 0 ? 4 : 0) | (outer ? 8 : 0)));
+        let site = obj_with(vm, Cls.Object, vm.proto_slots[Ps.CallSite]);
+        def(site, _facts as PKey, js_obj(x), 0);
+        arr_push(list, js_obj(site));
+    }
+    var a: [2]Val; a[0] = js_obj(o); a[1] = js_obj(list);
+    let e = data_of(vm.error_proto, k_constructor); let keep = vm.exc;
+    vm.exc = undef(); _busy = true;
+    let r = call(vm, prepare, e, a);
+    _busy = false;
+    if vm.aborted { return true; }
+    vm.exc = keep;
+    def(o, k_stack, is_exc(r) ? undef() : r, Pa.Hidden);
+    return true;
+}
+fn _fact(vm: *Vm, this: Val, which: i32) -> Val {
+    let x = is_obj(this) && as_obj(this).c.cls != Cls.Proxy ? data_of(as_obj(this), _facts as PKey) : undef();
+    return is_obj(x) ? as_obj(x).elems[which] : throw_type(vm, "CallSite method called on something else");
+}
+fn _site_fact(vm: *Vm, this: Val, args: []Val) -> Val { return _fact(vm, this, as_int(fn_data(vm))); }
+fn _site_kind(vm: *Vm, this: Val, args: []Val) -> Val { let k = _fact(vm, this, _St.Kind); return is_exc(k) ? k : js_bool((as_int(k) & as_int(fn_data(vm))) != 0); }
+fn _site_none(vm: *Vm, this: Val, args: []Val) -> Val { let k = _fact(vm, this, _St.Kind); return is_exc(k) ? k : fn_data(vm); }
+fn _site_top(vm: *Vm, this: Val, args: []Val) -> Val { let t = _fact(vm, this, _St.This); return is_exc(t) ? t : js_bool(is_nullish(t) || is_obj(t) && as_obj(t) == vm.global); }
+fn _site_type(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _fact(vm, this, _St.This);
+    if is_exc(t) { return t; }
+    if is_nullish(t) { return js_null(); }
+    var sb: StrBuf; let p = proto_for(vm, t); if p != null { class_name(vm, p, &sb); }
+    let r = js_str(str_utf8(sb.str())); sb.free();
+    return r;
+}
+fn _site_method(vm: *Vm, this: Val, args: []Val) -> Val {            // the name, if that is where `this` has the function
+    let t = _fact(vm, this, _St.This);
+    if is_exc(t) { return t; }
+    let n = _fact(vm, this, _St.Name); let f = _fact(vm, this, _St.Func);
+    return is_obj(t) && is_str(n) && is_obj(f) && same_bits(data_of(as_obj(t), str_atom(as_str(n)) as PKey), f) ? n : js_null();
+}
+fn _site_text(vm: *Vm, this: Val, args: []Val) -> Val {
+    let k = _fact(vm, this, _St.Kind);
+    if is_exc(k) { return k; }
+    let n = _fact(vm, this, _St.Name); var sb: StrBuf;
+    if is_str(n) {
+        let t = _fact(vm, this, _St.This);
+        if (as_int(k) & 1) != 0 { sb.add("new "); }
+        else if is_obj(t) && as_obj(t) != vm.global { class_name(vm, as_obj(t), &sb); sb.add("."); }
+        str_out(as_str(n), &sb); sb.add(" ("); }
+    str_out(as_str(_fact(vm, this, _St.File)), &sb); format(&sb, ":", as_int(_fact(vm, this, _St.Line)), ":", as_int(_fact(vm, this, _St.Column)));
+    if is_str(n) { sb.add(")"); }
+    let r = js_str(str_utf8(sb.str())); sb.free();
+    return r;
+}
+fn _site_fn(vm: *Vm, name: str, f: Native, data: Val) { def(vm.proto_slots[Ps.CallSite], atom(name), js_obj(data_fn(vm, name, 0, f, data)), Pa.Hidden); }
+fn _sites_init(vm: *Vm) {
+    vm.proto_slots[Ps.CallSite] = obj_new(vm);
+    def(vm.proto_slots[Ps.CallSite], k_constructor, js_obj(native_new(vm, "CallSite", 0, _site_none)), Pa.Hidden);
+    _facts = sym_new(str_utf8("facts")); _facts.c.flags |= Sf.Private; _busy = false;
+    def(vm.proto_slots[Ps.CallSite], _facts as PKey, js_null(), 0);          // keeps the name alive
+    stack_sites = _sites;
+    _site_fn(vm, "getThis", _site_fact, js_int(_St.This)); _site_fn(vm, "getFunction", _site_fact, js_int(_St.Func)); _site_fn(vm, "getFunctionName", _site_fact, js_int(_St.Name));
+    _site_fn(vm, "getFileName", _site_fact, js_int(_St.File)); _site_fn(vm, "getScriptNameOrSourceURL", _site_fact, js_int(_St.File));
+    _site_fn(vm, "getLineNumber", _site_fact, js_int(_St.Line)); _site_fn(vm, "getColumnNumber", _site_fact, js_int(_St.Column));
+    _site_fn(vm, "getEnclosingLineNumber", _site_fact, js_int(_St.Line)); _site_fn(vm, "getEnclosingColumnNumber", _site_fact, js_int(_St.Column));
+    _site_fn(vm, "isConstructor", _site_kind, js_int(1)); _site_fn(vm, "isEval", _site_kind, js_int(2)); _site_fn(vm, "isAsync", _site_kind, js_int(4));
+    _site_fn(vm, "isNative", _site_none, js_bool(false)); _site_fn(vm, "isPromiseAll", _site_none, js_bool(false)); _site_fn(vm, "getPromiseIndex", _site_none, js_null()); _site_fn(vm, "getEvalOrigin", _site_none, undef());
+    _site_fn(vm, "isToplevel", _site_top, undef()); _site_fn(vm, "getTypeName", _site_type, undef()); _site_fn(vm, "getMethodName", _site_method, undef()); _site_fn(vm, "toString", _site_text, undef());
+}
+fn _kind(vm: *Vm, name: str, argc: i32, f: Native, proto: *Obj, base: *Obj) -> *Obj {
+    let c = data_fn(vm, name, argc, f, js_obj(proto));
+    if base != null { set_proto(c, base); }
+    link_ctor(c, proto);
+    def(proto, k_name, text_val(name), Pa.Hidden);
+    def(proto, k_message, js_str(str_empty), Pa.Hidden);
+    global_set(vm, name, js_obj(c));
+    return c;
+}
+fn error_init(vm: *Vm) {
+    let e = _kind(vm, "Error", 1, _error, vm.error_proto, null);
+    method(vm, vm.error_proto, "toString", 0, _to_string);
+    method(vm, e, "captureStackTrace", 2, _capture);
+    method(vm, e, "isError", 1, _is_error);
+    def(e, k_limit, js_int(10), Pa.All);
+    _sites_init(vm);
+    _kind(vm, "TypeError", 1, _error, vm.type_error, e);
+    _kind(vm, "RangeError", 1, _error, vm.range_error, e);
+    _kind(vm, "SyntaxError", 1, _error, vm.syntax_error, e);
+    _kind(vm, "ReferenceError", 1, _error, vm.reference_error, e);
+    vm.proto_slots[Ps.EvalError] = obj_with(vm, Cls.Object, vm.error_proto);
+    _kind(vm, "EvalError", 1, _error, vm.proto_slots[Ps.EvalError], e);
+    vm.proto_slots[Ps.UriError] = obj_with(vm, Cls.Object, vm.error_proto);
+    _kind(vm, "URIError", 1, _error, vm.proto_slots[Ps.UriError], e);
+    vm.proto_slots[Ps.Aggregate] = obj_with(vm, Cls.Object, vm.error_proto);
+    _kind(vm, "AggregateError", 2, _aggregate, vm.proto_slots[Ps.Aggregate], e);
+}

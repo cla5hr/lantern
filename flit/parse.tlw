@@ -1,0 +1,1523 @@
+// JavaScript parser: text to syntax tree. Declarations are only collected here; names are looked up
+// in flit/scope.tlw once a whole script is parsed, because `(a, b)` may turn out to be the
+// parameters of an arrow function. Errors: the first one sticks and every later token is Eof.
+import "flit/lex.tlw";
+
+enum Jn {
+    None = 0,
+    // expressions
+    Num, Str, Big, Regex, Tmpl, TagTmpl, Ident, This, Super, NewTarget, Null, True, False, Array, Hole, Object, Prop, Func, Class,
+    Unary, Update, Binary, Logic, Assign, Cond, Call, New, Member, Index, PrivMember, PrivIn, OptChain, Spread, Seq, Yield, YieldStar, Await, Import, Meta,
+    BadRef,                                      // a = call: f() = 1 is only an error when it runs. op: 0 assignment, 1 prefix, 2 postfix, 3 for
+    // patterns
+    ArrPat, ObjPat, Default, Rest,
+    // statements
+    Var, Decl, Expr, Block, If, For, ForIn, ForOf, While, DoWhile, Return, Break, Continue, Throw, Try, Switch, Case, Label, Empty, With, FuncDecl, ClassDecl
+}
+// Members of object literals and classes: op = Pk | Pf bits; a = key, b = value
+enum Pk { Init = 0, Get, Set, Method, Spread, Proto, Field, StaticBlock }
+enum Pf { Kind = 15, Computed = 16, Static = 32, Private = 64, Short = 128, FuncName = 256 }     // FuncName: value is an anonymous function to be named after the key
+struct JNode {
+    kind: i32, op: i32, flag: i32,               // op: token of an operator or Pk/Pf; flag: optional link, prefix, parenthesised (below)
+    pos: i32, end: i32,
+    a: *JNode, b: *JNode, c: *JNode, d: *JNode,
+    next: *JNode,                                // in a list
+    s: *Str, x: *void,                           // x: JFn, JClass, JDecls, JVar, raw text or flags, by kind
+    num: f64
+}
+enum Nf { Opt = 1, Prefix = 1, Paren = 2, Block = 4, Await = 8, Writes = 16, Check = 32 }    // Writes: the right part contains an assignment. Check: may be read too early
+
+enum Dk { Var = 0, Param, Func, Let, Const, Class, Catch, FnName, Hidden, Private, Import }                // what declared a name
+struct JDecl { s: *Str, kind: i32, pos: i32, node: *JNode, next: *JDecl, block: *JDecls }     // block: where a function that is also a var was declared
+struct JDecls { first: *JDecl, last: *JDecl }
+enum Jf {
+    Strict = 1, Arrow = 2, Async = 4, Gen = 8, Method = 0x10, Get = 0x20, Set = 0x40, Ctor = 0x80, Derived = 0x100, Fields = 0x200, Simple = 0x400,
+    Expr = 0x800, Static = 0x1000, Program = 0x2000, Eval = 0x4000, UsesArgs = 0x8000, UsesThis = 0x10000, HasEval = 0x20000, UsesTarget = 0x40000,
+    UsesFunc = 0x80000, SloppyEval = 0x100000, Default = 0x200000, NewFunction = 0x400000, Mapped = 0x800000, InParams = 0x1000000, Module = 0x2000000            // Mapped: `arguments` and the parameters are the same variables
+}
+struct JFn {
+    flags: i32, name: *Str, start: i32, end: i32, name_pos: i32,
+    params: *JNode, body: *JNode, length: i32,
+    vars: JDecls, lex: JDecls,                   // var names anywhere inside; let, const, class and functions of the body
+    parent: *JFn, scope: *void, node: *JNode, info: *void     // filled in later
+}
+// What a module asks for and gives away. An import: `name` of module `ask` (null: all of it) is known here as `local`.
+// An export: `local` (or, with ask >= 0, what module `ask` calls that; null: all of it) is known outside as `name` (null: export *)
+struct JPort { name: *Str, local: *Str, ask: i32, pos: i32, next: *JPort, rec: *void, slot: i32 }       // rec: see _imports in scope.tlw; slot: place of an exported variable
+struct JAsk { spec: *Str, kind: i32, pos: i32, next: *JAsk }                                            // kind: 0 JavaScript, 1 JSON, 2 another type
+struct JModule { asks: *JAsk, last_ask: *JAsk, nasks: i32, imports: *JPort, last_import: *JPort, exports: *JPort, last_export: *JPort, waits: bool }     // waits: await outside of functions
+var word_default: *Str;                          // name of the variable behind `export default`
+struct JClass { priv: JDecls, ctor: *JFn, fields: *JFn, statics: *JFn, scope: *void, outer: *void }
+struct _Label { s: *Str, loops: bool, next: *_Label }
+
+const _PREC: [24]u8 = [1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 11, 11, 11, 12, 0];       // Nullish … Pow
+
+struct JParser {
+    l: JLex, mem: *Arena,
+    fn_: *JFn, lex: *JDecls,
+    labels: *_Label, loops: i32, breaks: i32,
+    no_in: bool, cover: i32,                     // position + 1 of `{a = 1}`, which is only right in a pattern
+    proto2: i32,                                 // position + 1 of a second __proto__: likewise
+    depth: i32, static_block: bool, in_for: bool,
+    octal_at: i32, octal_: i32,                  // octal_: 0 a number, 1 a string, 2 a number like 09
+    yield_at: i32, await_at: i32, await_id: i32,             // position + 1 of the last yield, await, and variable called await
+    rest_at: i32,                                // position + 1 of a comma after ...x in an argument list
+    params_: i32,                                // Jf.Gen, Jf.Async: in the parameters of such a function
+    writes: i32, nodes: i32,                                 // assignments seen so far
+    mod: *JModule, nameless: bool,               // mod: null in a script. nameless: a function declaration may have no name here
+    peek_nl_: bool, peek_word_: i32              // about the token peek() saw
+}
+fn _last_spread(n: *JNode) -> bool { var p = n; while p != null && p.next != null { p = p.next; } return p != null && (p.kind == Jn.Spread || p.kind == Jn.Rest); }
+fn _plain_call(e: *JNode) -> bool { return e.kind == Jn.Call && e.a.kind != Jn.Super; }
+fn _is_arrow(e: *JNode) -> bool { return e.kind == Jn.Func && (e.flag & Nf.Paren) == 0 && ((e.x as *JFn).flags & Jf.Arrow) != 0; }
+fn list_add(first: **JNode, last: **JNode, n: *JNode) { if *last == null { *first = n; } else { (*last).next = n; } *last = n; }
+
+impl JParser {
+    fn node(self, kind: i32, pos: i32) -> *JNode {
+        self.nodes++;
+        if (self.nodes & 0x7FF) == 0 { need_room(1); }
+        let n = self.mem.alloc(sizeof(JNode)) as *JNode;
+        n.kind = kind; n.pos = pos; n.end = self.l.last;
+        return n;
+    }
+    fn node1(self, kind: i32, pos: i32, a: *JNode) -> *JNode { let n = self.node(kind, pos); n.a = a; return n; }
+    fn node2(self, kind: i32, pos: i32, a: *JNode, b: *JNode) -> *JNode { let n = self.node(kind, pos); n.a = a; n.b = b; return n; }
+    fn next(self) {
+        self.l.next();
+        if self.l.octal != 0 {
+            self.octal_ = self.l.tok != Jt.Num ? 1 : 0;
+            if self.octal_ == 0 { for c in self.l.src[self.l.start..self.l.i] { if c == '.' { break; } if c == '8' || c == '9' { self.octal_ = 2; } } }
+            if (self.fn_.flags & Jf.Strict) != 0 { self._octal_error(); }
+            self.octal_at = self.l.start + 1;    // `"use strict"` may still turn out to come just before it
+            self.l.octal = 0;
+        }
+    }
+    fn _octal_error(self) { self.l.fail(self.octal_ == 0 ? "Octal literals are not allowed in strict mode." : self.octal_ == 1 ? "Octal escape sequences are not allowed in strict mode." : "Decimals with leading zeros are not allowed in strict mode.", self.l.start); }
+    fn strict(self) -> bool { return (self.fn_.flags & Jf.Strict) != 0; }
+    fn fail(self, msg: str, at: i32) { self.l.fail(msg, at); }
+    fn fail2(self, a: str, name: *Str, b: str, at: i32) {
+        if self.l.err.len > 0 { return; }
+        var sb: StrBuf;
+        sb.add(a); str_out(name, &sb); sb.add(b);
+        self.l.fail(self.mem.dup(sb.str()), at);
+        sb.free();
+    }
+    fn unexpected(self) {
+        let l = &self.l;
+        if l.err.len > 0 { return; }
+        if l.tok == Jt.Eof { l.fail("Unexpected end of input", l.start); return; }
+        if l.tok == Jt.Enum { l.fail("Unexpected reserved word", l.start); return; }
+        if l.tok == Jt.Num || l.tok == Jt.Big { l.fail("Unexpected number", l.start); return; }
+        if l.tok == Jt.Str { l.fail("Unexpected string", l.start); return; }
+        if l.tok == Jt.Tmpl { l.fail("Unexpected template string", l.start); return; }
+        if l.tok == Jt.Ident {
+            if l.word >= Jt.Let && l.word <= Jt.Public && self.strict() { l.fail("Unexpected strict mode reserved word", l.start); return; }
+            if l.word == Jt.Eval || l.word == Jt.Arguments { if self.strict() { l.fail("Unexpected eval or arguments in strict mode", l.start); return; } }
+            self.fail2("Unexpected identifier '", l.s, "'", l.start);
+            return;
+        }
+        var sb: StrBuf;
+        format(&sb, "Unexpected token '", l.src[l.start..l.end], "'");
+        l.fail(self.mem.dup(sb.str()), l.start);
+        sb.free();
+    }
+    fn eat(self, t: i32) -> bool { if self.l.tok == t { self.next(); return true; } return false; }
+    fn need(self, t: i32) { if self.l.tok == t { self.next(); } else { self.unexpected(); } }
+    fn is_word(self, w: i32) -> bool { return self.l.tok == Jt.Ident && self.l.word == w && !self.l.esc; }
+    fn semi(self) { if self.l.tok == Jt.Semi { self.next(); return; } if self.l.tok == Jt.RBrace || self.l.tok == Jt.Eof || self.l.nl { return; } self.unexpected(); }
+    fn peek(self) -> i32 { let keep = self.l; self.l.next(); let t = self.l.tok; self.peek_nl_ = self.l.nl; self.peek_word_ = self.l.word; self.l = keep; return t; }
+
+    // ---- declarations ----
+    fn declare(self, to: *JDecls, s: *Str, kind: i32, pos: i32, node: *JNode) {
+        let d = self.mem.alloc(sizeof(JDecl)) as *JDecl;
+        d.s = s; d.kind = kind; d.pos = pos; d.node = node;
+        if to.last == null { to.first = d; } else { to.last.next = d; }
+        to.last = d;
+    }
+    fn declare_all(self, to: *JDecls, n: *JNode, kind: i32) {       // every name bound by a pattern
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => {
+                if kind >= Dk.Let && n.s == lex_word(Jt.Let) { self.fail("let is disallowed as a lexically bound name", n.pos); return; }
+                self.declare(to, n.s, kind, n.pos, null);
+            }
+            Jn.Default, Jn.Rest => self.declare_all(to, n.a, kind),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self.declare_all(to, e, kind); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self.declare_all(to, e.kind == Jn.Prop ? e.b : e, kind); } }
+            else => {}
+        }
+    }
+    // May the current Ident token be used as a variable name here? Reports the error if not
+    fn _name_ok(self, binding: bool) -> bool {
+        let w = self.l.word;
+        if w == 0 { return true; }
+        if w <= Jt.With { self.fail("Keyword must not contain escaped characters", self.l.start); return false; }
+        if w >= Jt.Let && w <= Jt.Public && self.strict() { self.fail("Unexpected strict mode reserved word", self.l.start); return false; }
+        if w == Jt.Yield && (self.fn_.flags & Jf.Gen) != 0 { self.unexpected(); return false; }
+        if w == Jt.Await && ((self.fn_.flags & Jf.Async) != 0 || self.static_block || self.mod != null) { self.fail("Unexpected reserved word", self.l.start); return false; }
+        if binding && (w == Jt.Eval || w == Jt.Arguments) && self.strict() { self.fail("Unexpected eval or arguments in strict mode", self.l.start); return false; }
+        return true;
+    }
+    fn ident(self, binding: bool) -> *JNode {    // an identifier used as a variable
+        let n = self.node(Jn.Ident, self.l.start);
+        if self.l.tok != Jt.Ident { self.unexpected(); n.s = str_empty; return n; }
+        if !self._name_ok(binding) { n.s = str_empty; return n; }
+        n.s = self.l.s;
+        n.end = self.l.end;
+        if self.l.esc { n.flag = Nf.Block; }
+        if self.l.word == Jt.Await { self.await_id = n.pos + 1; }
+        self.next();
+        return n;
+    }
+    fn binding(self) -> *JNode {                 // name or destructuring pattern in a declaration
+        if self.l.tok == Jt.LBrack || self.l.tok == Jt.LBrace {
+            let keep = self.cover; let keep2 = self.proto2;
+            let e = self.primary();
+            self.cover = keep; self.proto2 = keep2;
+            return self.to_pattern(e, true);
+        }
+        return self.ident(true);
+    }
+    fn binding_default(self) -> *JNode {
+        let pos = self.l.start;
+        let t = self.binding();
+        if self.eat(Jt.Assign) { let keep = self.no_in; self.no_in = false; let d = self.assign(); self.no_in = keep; return self.node2(Jn.Default, pos, t, _anon(t, d)); }
+        return t;
+    }
+    // Turns a parsed expression into a pattern. binding: only plain names may be targets
+    fn to_pattern(self, n: *JNode, bind: bool) -> *JNode {
+        if n == null || self.l.err.len > 0 { return n; }
+        match n.kind {
+            Jn.Ident => {
+                if self.strict() && (n.s == lex_word(Jt.Eval) || n.s == lex_word(Jt.Arguments)) { self.fail("Unexpected eval or arguments in strict mode", n.pos); }
+                if bind && (n.flag & Nf.Paren) != 0 { self.fail("Invalid destructuring assignment target", n.pos); }
+            }
+            Jn.Member, Jn.Index, Jn.PrivMember => { if bind { self.fail("Invalid destructuring assignment target", n.pos); } }
+            Jn.Array => {
+                if (n.flag & Nf.Paren) != 0 { self.fail("Invalid destructuring assignment target", n.pos); }
+                n.kind = Jn.ArrPat;
+                n.a = self._pattern_list(n.a, bind);
+                for var e = n.a; e != null; e = e.next { if e.kind == Jn.Rest && (e.next != null || n.op == 1) { self.fail("Rest element must be last element", e.pos); } }
+            }
+            Jn.Object => {
+                if (n.flag & Nf.Paren) != 0 { self.fail("Invalid destructuring assignment target", n.pos); }
+                n.kind = Jn.ObjPat;
+                for var e = n.a; e != null; e = e.next {
+                    let k = e.op & Pf.Kind;
+                    if k == Pk.Spread {
+                        e.kind = Jn.Rest; e.a = self.to_pattern(e.b, bind); e.b = null;
+                        if e.next != null || n.op == 1 { self.fail("Rest element must be last element", e.pos); }
+                        if e.a.kind == Jn.ArrPat || e.a.kind == Jn.ObjPat || e.a.kind == Jn.Default { self.fail("`...` must be followed by an assignable reference in assignment contexts", e.pos); }
+                    } else if k == Pk.Init || k == Pk.Proto { e.op = (e.op & ~Pf.Kind) | Pk.Init; e.b = self.to_pattern(e.b, bind); }
+                    else { self.fail("Invalid destructuring assignment target", e.pos); }
+                }
+            }
+            Jn.Assign => {
+                if n.op != Jt.Assign || (n.flag & Nf.Paren) != 0 { self.fail("Invalid destructuring assignment target", n.pos); return n; }
+                n.kind = Jn.Default;
+                if n.a.kind != Jn.ArrPat && n.a.kind != Jn.ObjPat { n.a = self.to_pattern(n.a, bind); }
+                else if bind { self._check_bind(n.a); }
+            }
+            Jn.Default => { if bind { self._check_bind(n.a); } }
+            Jn.ArrPat, Jn.ObjPat => { if bind { self._check_bind(n); } }
+            else => self.fail("Invalid destructuring assignment target", n.pos),
+        }
+        return n;
+    }
+    fn _pattern_list(self, first: *JNode, bind: bool) -> *JNode {
+        for var e = first; e != null; e = e.next {
+            if e.kind == Jn.Spread {
+                e.kind = Jn.Rest; e.a = self.to_pattern(e.a, bind);
+                if e.a.kind == Jn.Default { self.fail("Rest element may not have an initializer", e.pos); }
+            } else if e.kind != Jn.Hole { self.to_pattern(e, bind); }
+        }
+        return first;
+    }
+    fn _check_bind(self, n: *JNode) {            // an assignment pattern that turns out to be a declaration
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident, Jn.Hole => {}
+            Jn.Default, Jn.Rest => self._check_bind(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._check_bind(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._check_bind(e.kind == Jn.Prop ? e.b : e); } }
+            else => self.fail("Invalid destructuring assignment target", n.pos),
+        }
+    }
+
+    // ---- functions ----
+    fn new_fn(self, flags: i32, start: i32) -> *JFn {
+        let f = self.mem.alloc(sizeof(JFn)) as *JFn;
+        f.flags = flags | (self.fn_ != null ? self.fn_.flags & Jf.Strict : 0) | Jf.Simple; f.start = start; f.name_pos = -1;
+        return f;
+    }
+    // At the opening parenthesis of the parameters. flags: Jf bits
+    fn function(self, flags: i32, name: *Str, start: i32) -> *JNode {
+        let f = self.new_fn(flags, start);
+        f.name = name;
+        let n = self.node(Jn.Func, start);
+        n.x = f; f.node = n;
+        let outer = self.fn_; let sb = self.static_block; let ps = self.params_; let ya = self.yield_at; let aa = self.await_at; let ai = self.await_id;
+        self.fn_ = f; self.static_block = false; self.params_ = flags & (Jf.Gen | Jf.Async);
+        self.need(Jt.LParen);
+        var last: *JNode = null;
+        while self.l.tok != Jt.RParen && self.l.tok != Jt.Eof {
+            var p: *JNode;
+            if self.l.tok == Jt.Dots {
+                let pos = self.l.start;
+                self.next();
+                p = self.node1(Jn.Rest, pos, self.binding());
+                if self.l.tok == Jt.Assign { self.fail("Rest parameter may not have a default initializer", self.l.start); }
+                if self.l.tok != Jt.RParen { self.fail("Rest parameter must be last formal parameter", self.l.start); }
+            } else { p = self.binding_default(); }
+            list_add(&f.params, &last, p);
+            if self.l.tok != Jt.RParen { self.need(Jt.Comma); }
+        }
+        self.need(Jt.RParen);
+        self.params_ = 0;
+        self._params_done(f);
+        let count = _list_len(f.params);
+        if (flags & Jf.Set) != 0 && count == 1 && f.params.kind == Jn.Rest { self.fail("Setter function argument must not be a rest parameter", start); }
+        if (flags & Jf.Get) != 0 && count != 0 { self.fail("Getter must not have any formal parameters.", start); }
+        if (flags & Jf.Set) != 0 && count != 1 { self.fail("Setter must have exactly one formal parameter.", start); }
+        self.fn_ = outer;
+        self.body(f);
+        self.static_block = sb; self.params_ = ps; self.yield_at = ya; self.await_at = aa; self.await_id = ai;
+        n.end = f.end;
+        return n;
+    }
+    fn _params_done(self, f: *JFn) {             // length and whether the list is simple
+        var open = true;
+        for var p = f.params; p != null; p = p.next {
+            if p.kind != Jn.Ident { f.flags &= ~Jf.Simple; }
+            if p.kind == Jn.Default || p.kind == Jn.Rest { open = false; }
+            if open { f.length++; }
+        }
+    }
+    fn body(self, f: *JFn) {                     // { statements }, or an expression after =>
+        let outer = self.fn_; let lex = self.lex; let labels = self.labels; let loops = self.loops; let breaks = self.breaks; let no_in = self.no_in;
+        self.fn_ = f; self.lex = &f.lex; self.labels = null; self.loops = 0; self.breaks = 0;
+        if (f.flags & Jf.Arrow) != 0 && self.l.tok != Jt.LBrace {
+            f.flags |= Jf.Expr;
+            f.body = self.assign();              // keeps no_in, as the grammar says
+            f.end = self.l.last;
+            self.fn_ = outer;
+        } else {
+            self.no_in = false;
+            if self.l.tok != Jt.LBrace { self.unexpected(); }
+            self.next();
+            f.body = self.statements(true);
+            f.end = self.l.end;
+            self.fn_ = outer;                    // before the next token is read
+            self.no_in = no_in;
+            self.need(Jt.RBrace);
+        }
+        self.lex = lex; self.labels = labels; self.loops = loops; self.breaks = breaks; self.no_in = no_in;
+    }
+    fn arrow(self, params: *JNode, start: i32, async_: bool) -> *JNode {        // at =>
+        if self.l.nl { self.unexpected(); }
+        if async_ && self.rest_at > start && _last_spread(params) { self.fail("Rest parameter must be last formal parameter", self.rest_at - 1); }
+        if self.yield_at > start { self.fail("Yield expression not allowed in formal parameter", self.yield_at - 1); }
+        if self.await_at > start { self.fail("Illegal await-expression in formal parameters of async function", self.await_at - 1); }
+        if async_ && (self.await_id > start || params != null && params.kind == Jn.Ident && params.s == lex_word(Jt.Await)) { self.fail("'await' is not a valid identifier name in an async function", max(self.await_id - 1, start)); }
+        let f = self.new_fn(Jf.Arrow | (async_ ? Jf.Async as i32 : 0), start);
+        let n = self.node(Jn.Func, start);
+        n.x = f; f.node = n;
+        let outer = self.fn_;
+        self.fn_ = f;
+        f.params = params;
+        self._pattern_list(params, true);
+        for var p = params; p != null; p = p.next { if p.kind == Jn.Rest && p.next != null { self.fail("Rest parameter must be last formal parameter", p.pos); } }
+        self._params_done(f);
+        self.next();
+        self.fn_ = outer;
+        let sb = self.static_block; let ya = self.yield_at; let aa = self.await_at; let ai = self.await_id;
+        self.static_block = false;
+        self.body(f);
+        self.static_block = sb; self.yield_at = ya; self.await_at = aa; self.await_id = ai;
+        n.end = f.end;
+        return n;
+    }
+
+    // ---- expressions ----
+    fn _enter(self) -> bool { self.depth++; if self.depth > 2500 || native_deep() { self.fail("Maximum nesting depth exceeded", self.l.start); return false; } return true; }
+    fn expr(self) -> *JNode {                    // with commas; a complete expression
+        let keep = self.cover; let keep2 = self.proto2;
+        self.cover = 0; self.proto2 = 0;
+        let e = self._comma();
+        self._no_cover();
+        self.cover = keep; self.proto2 = keep2;
+        return e;
+    }
+    fn _no_cover(self) {
+        if self.cover != 0 { self.fail("Invalid shorthand property initializer", self.cover - 1); }
+        if self.proto2 != 0 { self.fail("Duplicate __proto__ fields are not allowed in object literals", self.proto2 - 1); }
+    }
+    fn _comma(self) -> *JNode {
+        let pos = self.l.start;
+        let e = self._assign();
+        if self.l.tok != Jt.Comma { return e; }
+        var last = e;
+        while self.eat(Jt.Comma) { let n = self._assign(); last.next = n; last = n; }
+        return self.node1(Jn.Seq, pos, e);
+    }
+    fn assign(self) -> *JNode {                  // one complete expression without commas
+        let keep = self.cover; let keep2 = self.proto2;
+        self.cover = 0; self.proto2 = 0;
+        let e = self._assign();
+        self._no_cover();
+        self.cover = keep; self.proto2 = keep2;
+        return e;
+    }
+    fn _assign(self) -> *JNode {                 // may leave `cover` set if it could still become a pattern
+        if !self._enter() { return self.node(Jn.Null, self.l.start); }
+        let pos = self.l.start;
+        let e = self._assign2(pos);
+        self.depth--;
+        return e;
+    }
+    fn _assign2(self, pos: i32) -> *JNode {
+        let l = &self.l;
+        if l.tok == Jt.Ident {
+            if l.word == Jt.Yield && (self.fn_.flags & Jf.Gen) != 0 && !l.esc { return self._yield(); }
+            if l.word == Jt.Async && !l.esc && self.peek() == Jt.Ident && !self.peek_nl_ {      // async x => …
+                let keep = self.l;
+                self.next();
+                let p = self.node(Jn.Ident, l.start);
+                p.s = l.s; p.end = l.end;
+                self.l.next();
+                if l.tok == Jt.Arrow { return self.arrow(p, pos, true); }
+                self.l = keep;
+            }
+        }
+        let cover = self.cover; let proto2 = self.proto2;
+        let e = self._cond();
+        let t = l.tok;
+        if t == Jt.Arrow && e.kind == Jn.Ident && (e.flag & Nf.Paren) == 0 { return self.arrow(e, pos, false); }
+        if t == Jt.Arrow && !l.nl && e.kind != Jn.Ident && !_is_arrow(e) { self.fail("Malformed arrow function parameter list", pos); }
+        if t < Jt.Assign || t > Jt.NullA { return e; }
+        if t == Jt.Assign && (e.kind == Jn.Array || e.kind == Jn.Object) && (e.flag & Nf.Paren) == 0 {
+            self.to_pattern(e, false);
+            self.cover = cover; self.proto2 = proto2;            // {a = 1} was fine after all
+        } else {
+            if _plain_call(e) && t < Jt.LAndA && !self.strict() { self.next(); self._keep_cover(); return self.node1(Jn.BadRef, pos, e); }
+            if e.kind != Jn.Ident && e.kind != Jn.Member && e.kind != Jn.Index && e.kind != Jn.PrivMember { self.fail("Invalid left-hand side in assignment", e.pos); }
+            if e.kind == Jn.Ident && self.strict() && (e.s == lex_word(Jt.Eval) || e.s == lex_word(Jt.Arguments)) { self.fail("Unexpected eval or arguments in strict mode", e.pos); }
+        }
+        self.next();
+        let w = self.writes;
+        let v = self._keep_cover();
+        let n = self.node2(Jn.Assign, pos, e, t == Jt.Assign || t >= Jt.LAndA && (e.flag & Nf.Paren) == 0 ? _anon(e, v) : v);
+        n.op = t;
+        if self.writes != w { n.flag |= Nf.Writes; }
+        self.writes++;
+        return n;
+    }
+    fn _keep_cover(self) -> *JNode { let c = self.cover; let d = self.proto2; self.cover = 0; self.proto2 = 0; let v = self._assign(); self._no_cover(); self.cover = c; self.proto2 = d; return v; }
+    fn _yield(self) -> *JNode {
+        let pos = self.l.start;
+        if (self.params_ & Jf.Gen) != 0 { self.fail("Yield expression not allowed in formal parameter", pos); }
+        self.yield_at = pos + 1;
+        self.next();
+        let t = self.l.tok;
+        if !self.l.nl && t == Jt.Mul { self.next(); let v = self.assign(); return self.node1(Jn.YieldStar, pos, v); }
+        if self.l.nl || t == Jt.RParen || t == Jt.RBrack || t == Jt.RBrace || t == Jt.Comma || t == Jt.Semi || t == Jt.Colon || t == Jt.Eof || t == Jt.In { return self.node(Jn.Yield, pos); }
+        let v = self.assign();
+        return self.node1(Jn.Yield, pos, v);
+    }
+    fn _cond(self) -> *JNode {
+        let pos = self.l.start;
+        let c = self._binary(1);
+        if self.l.tok != Jt.Quest { return c; }
+        if _is_arrow(c) { self.unexpected(); }
+        self.next();
+        let keep = self.no_in;
+        self.no_in = false;
+        let a = self.assign();
+        self.no_in = keep;
+        self.need(Jt.Colon);
+        let b = self.assign();
+        let n = self.node2(Jn.Cond, pos, c, a);
+        n.c = b;
+        return n;
+    }
+    fn _binary(self, min: i32) -> *JNode {
+        let pos = self.l.start;
+        var a: *JNode;
+        if self.l.tok == Jt.Private {            // #x in obj
+            a = self.node(Jn.PrivIn, pos);
+            a.s = self.l.s;
+            self.next();
+            if self.no_in || self.l.tok != Jt.In || min > 8 { self.fail2("Unexpected identifier '#", a.s, "'", pos); }
+            self.next();
+            a.b = self._binary(9);
+            if _is_arrow(a.b) { self.fail("Malformed arrow function parameter list", a.b.pos); }
+            a.end = self.l.last;
+        } else { a = self._unary(); }
+        loop {
+            let t = self.l.tok;
+            let pr = t >= Jt.Nullish && t <= Jt.Pow ? _PREC[t - Jt.Nullish] as i32 : (t == Jt.In && !self.no_in) || t == Jt.InstanceOf ? 8 : 0;
+            if pr == 0 || pr < min { return a; }
+            if t == Jt.Pow && a.kind == Jn.Unary && (a.flag & Nf.Paren) == 0 { self.fail("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", a.pos); }
+            if _is_arrow(a) { self.unexpected(); }
+            self.next();
+            let w = self.writes;
+            let b = self._binary(t == Jt.Pow ? pr : pr + 1);
+            if _is_arrow(b) { self.fail("Malformed arrow function parameter list", b.pos); }
+            if t == Jt.Nullish && (_mixes(a) || _mixes(b)) || (t == Jt.LOr || t == Jt.LAnd) && (_nullish(a) || _nullish(b)) { self.fail(t == Jt.Nullish && _mixes(b) ? (b.op == Jt.LOr ? "Unexpected token '||'" : "Unexpected token '&&'") : t == Jt.Nullish ? "Unexpected token '??'" : t == Jt.LOr ? "Unexpected token '||'" : "Unexpected token '&&'", b.pos); }
+            a = self.node2(t <= Jt.LAnd ? Jn.Logic as i32 : Jn.Binary as i32, pos, a, b);
+            a.op = t;
+            if self.writes != w { a.flag |= Nf.Writes; }
+        }
+    }
+    fn _unary(self) -> *JNode {
+        let pos = self.l.start;
+        let t = self.l.tok;
+        if t == Jt.Not || t == Jt.Tilde || t == Jt.Add || t == Jt.Sub || t == Jt.Typeof || t == Jt.Void || t == Jt.Delete {
+            if !self._enter() { return self.node(Jn.Null, pos); }
+            self.next();
+            let e = self._unary();
+            self.depth--;
+            if _is_arrow(e) { self.fail("Malformed arrow function parameter list", e.pos); }
+            if t == Jt.Delete && self.strict() && e.kind == Jn.Ident { self.fail("Delete of an unqualified identifier in strict mode.", e.pos); }
+            if t == Jt.Delete && (e.kind == Jn.PrivMember || e.kind == Jn.OptChain && e.a.kind == Jn.PrivMember) { self.fail("Private fields can not be deleted", e.pos); }
+            if t == Jt.Sub && e.kind == Jn.Num && (e.flag & Nf.Paren) == 0 && self.l.tok != Jt.Pow { e.num = -e.num; e.pos = pos; return e; }
+            let n = self.node1(Jn.Unary, pos, e);
+            n.op = t;
+            return n;
+        }
+        if t == Jt.Inc || t == Jt.Dec {
+            self.next();
+            let e = self._unary();
+            if _plain_call(e) && !self.strict() { let n = self.node1(Jn.BadRef, pos, e); n.op = 1; return n; }
+            self._target(e, "Invalid left-hand side expression in prefix operation");
+            let n = self.node1(Jn.Update, pos, e);
+            n.op = t; n.flag = Nf.Prefix;
+            self.writes++;
+            return n;
+        }
+        if t == Jt.Ident && self.l.word == Jt.Await && (self.fn_.flags & Jf.Async) != 0 && !self.l.esc {
+            if !self._enter() { return self.node(Jn.Null, pos); }
+            if (self.params_ & Jf.Async) != 0 { self.fail("Illegal await-expression in formal parameters of async function", pos); }
+            self.await_at = pos + 1;
+            if (self.fn_.flags & Jf.Module) != 0 { self.mod.waits = true; }
+            self.next();
+            let e = self._unary();
+            self.depth--;
+            return self.node1(Jn.Await, pos, e);
+        }
+        if t == Jt.Ident && self.l.word == Jt.Await && !self.l.esc {         // await x in an ordinary function
+            let k = self.peek();
+            if !self.peek_nl_ && (k == Jt.Num || k == Jt.Str || k == Jt.New || k == Jt.This || k == Jt.Function || k == Jt.Ident && self.peek_word_ != Jt.Of) { self.fail("await is only valid in async functions and the top level bodies of modules", pos); }
+        }
+        let e = self._postfix(self.primary(), pos, true);
+        if (self.l.tok == Jt.Inc || self.l.tok == Jt.Dec) && !self.l.nl {
+            if _plain_call(e) && !self.strict() { self.next(); let n = self.node1(Jn.BadRef, pos, e); n.op = 2; return n; }
+            self._target(e, "Invalid left-hand side expression in postfix operation");
+            let op = self.l.tok;
+            self.next();
+            let n = self.node1(Jn.Update, pos, e);
+            n.op = op;
+            self.writes++;
+            return n;
+        }
+        return e;
+    }
+    fn _target(self, e: *JNode, msg: str) {
+        if e.kind != Jn.Ident && e.kind != Jn.Member && e.kind != Jn.Index && e.kind != Jn.PrivMember { self.fail(msg, e.pos); }
+        if e.kind == Jn.Ident && self.strict() && (e.s == lex_word(Jt.Eval) || e.s == lex_word(Jt.Arguments)) { self.fail("Unexpected eval or arguments in strict mode", e.pos); }
+    }
+    fn args(self) -> *JNode {                    // after the opening parenthesis; reads the closing one
+        var first: *JNode = null; var last: *JNode = null;
+        let keep = self.no_in;
+        self.no_in = false;
+        while self.l.tok != Jt.RParen {
+            let pos = self.l.start;
+            var e: *JNode;
+            if self.eat(Jt.Dots) { let v = self._assign(); e = self.node1(Jn.Spread, pos, v); } else { e = self._assign(); }
+            list_add(&first, &last, e);
+            if self.l.tok == Jt.RParen { break; }
+            if e.kind == Jn.Spread { self.rest_at = self.l.start + 1; }
+            if self.l.tok != Jt.Comma { self.fail(self.l.tok == Jt.Eof ? "missing ) after argument list" : "missing ) after argument list", self.l.start); break; }
+            self.next();
+        }
+        self.no_in = keep;
+        self.next();
+        return first;
+    }
+    fn _member_name(self, obj: *JNode, pos: i32) -> *JNode {     // after a dot
+        let t = self.l.tok;
+        if t == Jt.Private { let n = self.node1(Jn.PrivMember, pos, obj); n.s = self.l.s; if obj.kind == Jn.Super { self.fail("Unexpected private field", self.l.start); } self.next(); n.end = self.l.last; return n; }
+        if t != Jt.Ident && t < Jt.Break { self.unexpected(); }
+        let n = self.node1(Jn.Member, pos, obj);
+        n.s = self.l.s;
+        self.next();
+        n.end = self.l.last;
+        return n;
+    }
+    fn _postfix(self, start: *JNode, pos: i32, calls: bool) -> *JNode {
+        var e = start;
+        var chain = false;
+        if e.kind == Jn.Func && (e.flag & Nf.Paren) == 0 && ((e.x as *JFn).flags & Jf.Arrow) != 0 { return e; }
+        loop {
+            let t = self.l.tok;
+            var opt = 0;
+            if t == Jt.QDot {
+                if !calls { self.fail("Invalid optional chain from new expression", self.l.start); return e; }
+                chain = true; opt = Nf.Opt;
+                self.next();
+                if self.l.tok == Jt.LParen || self.l.tok == Jt.LBrack {}
+                else if self.l.tok == Jt.Tmpl { self.fail("Invalid tagged template on optional chain", self.l.start); return e; }
+                else { e = self._member_name(e, pos); e.flag |= opt; continue; }
+            }
+            match self.l.tok {
+                Jt.Dot => { self.next(); e = self._member_name(e, pos); }
+                Jt.LBrack => {
+                    self.next();
+                    let keep = self.no_in; self.no_in = false;
+                    let w = self.writes;
+                    let k = self.expr();
+                    self.no_in = keep;
+                    self.need(Jt.RBrack);
+                    e = self.node2(Jn.Index, pos, e, k);
+                    if self.writes != w { e.flag |= Nf.Writes; }
+                    e.flag |= opt;
+                }
+                Jt.LParen => {
+                    if !calls { return e; }
+                    let async_ = e.kind == Jn.Ident && e.s == lex_word(Jt.Async) && (e.flag & (Nf.Paren | Nf.Block)) == 0 && !self.l.nl && opt == 0;
+                    let cover = self.cover; let proto2 = self.proto2;
+                    self.cover = 0; self.proto2 = 0;
+                    self.next();
+                    let a = self.args();
+                    if async_ && self.l.tok == Jt.Arrow && !self.l.nl { self.cover = cover; self.proto2 = proto2; return self.arrow(a, pos, true); }
+                    self._no_cover();
+                    self.cover = cover; self.proto2 = proto2;
+                    e = self.node2(Jn.Call, pos, e, a);
+                    e.flag |= opt;
+                }
+                Jt.Tmpl => {
+                    if chain { self.fail("Invalid tagged template on optional chain", self.l.start); return e; }
+                    let q = self._template(true);
+                    e = self.node2(Jn.TagTmpl, pos, e, q);
+                }
+                else => { break; }
+            }
+        }
+        if e.kind == Jn.Super { self.fail("'super' keyword unexpected here", e.pos); }
+        return chain ? self.node1(Jn.OptChain, pos, e) : e;
+    }
+    fn _template(self, tagged: bool) -> *JNode {
+        let n = self.node(Jn.Tmpl, self.l.start);
+        var last: *JNode = null;
+        loop {
+            let at = self.l.i;
+            let more = self.l.template();
+            if self.l.err.len > 0 && last != null && self.l.err == "Unterminated template literal" { self.l.err = "Unexpected end of input"; }
+            if self.l.err.len > 0 { return n; }
+            let q = self.node(Jn.Str, at);
+            q.s = self.l.s; q.x = self.l.raw;
+            if q.s == null && !tagged { self.fail(self.l.why, at); }
+            list_add(&n.a, &last, q);
+            self.next();
+            if !more { break; }
+            let keep = self.no_in; self.no_in = false;
+            let e = self.expr();
+            self.no_in = keep;
+            list_add(&n.a, &last, e);
+            if self.l.tok != Jt.RBrace { self.unexpected(); return n; }
+            self.l.i = self.l.start + 1;          // go on right after the brace
+        }
+        n.end = self.l.last;
+        return n;
+    }
+    fn primary(self) -> *JNode {
+        let l = &self.l;
+        let pos = l.start;
+        let n = self.node(Jn.Null, pos);
+        n.end = l.end;
+        match l.tok {
+            Jt.Ident => {
+                if l.word == Jt.Async && !l.esc && self.peek() == Jt.Function && !self.peek_nl_ { self.next(); return self._function_expr(Jf.Async, pos); }
+                return self.ident(false);
+            }
+            Jt.Num => { n.kind = Jn.Num; n.num = l.num; self.next(); return n; }
+            Jt.Str => { n.kind = Jn.Str; n.s = l.s; self.next(); return n; }
+            Jt.Big => { n.kind = Jn.Big; n.s = l.s; self.next(); return n; }
+            Jt.Div, Jt.DivA => { l.regex(); if l.why.len > 0 { var sb: StrBuf; sb.add("Invalid regular expression: "); sb.add(l.src[l.start..l.end]); sb.add(": "); sb.add(l.why); l.fail(self.mem.dup(sb.str()), l.start); sb.free(); } n.kind = Jn.Regex; n.s = l.s; n.x = l.raw; self.next(); n.end = l.last; return n; }
+            Jt.Tmpl => return self._template(false),
+            Jt.This => { n.kind = Jn.This; self.next(); return n; }
+            Jt.Null => { self.next(); return n; }
+            Jt.True => { n.kind = Jn.True; self.next(); return n; }
+            Jt.False => { n.kind = Jn.False; self.next(); return n; }
+            Jt.Function => return self._function_expr(0, pos),
+            Jt.Class => return self.class_(false),
+            Jt.LBrack => return self._array(),
+            Jt.LBrace => return self._object(),
+            Jt.LParen => return self._paren(),
+            Jt.New => return self._new(),
+            Jt.Super => {
+                n.kind = Jn.Super;
+                self.next();
+                if l.tok != Jt.LParen && l.tok != Jt.Dot && l.tok != Jt.LBrack { self.fail("'super' keyword unexpected here", pos); }
+                return n;
+            }
+            Jt.Import => {
+                self.next();
+                if self.eat(Jt.Dot) {
+                    if !self.is_word(Jt.Meta) { self.unexpected(); return n; }
+                    if self.mod == null { self.fail("Cannot use 'import.meta' outside a module", pos); }
+                    n.kind = Jn.Meta;
+                    self.next(); n.end = l.last;
+                    return n;
+                }
+                if l.tok != Jt.LParen { self.fail(self.mod == null ? "Cannot use import statement outside a module" : "Unexpected token 'import'", pos); return n; }
+                n.kind = Jn.Import;
+                self.next();
+                let keep = self.no_in; self.no_in = false;
+                n.a = self.assign();
+                if self.eat(Jt.Comma) && l.tok != Jt.RParen { n.b = self.assign(); self.eat(Jt.Comma); }
+                self.no_in = keep;
+                self.need(Jt.RParen); n.end = l.last;
+                return n;
+            }
+            else => { self.unexpected(); return n; }
+        }
+    }
+    fn _function_expr(self, flags0: i32, start: i32) -> *JNode {        // at `function`
+        self.next();
+        var flags = flags0;
+        if self.eat(Jt.Mul) { flags |= Jf.Gen; }
+        var name: *Str = null; let at = self.l.start;
+        if self.l.tok != Jt.LParen {             // its own name follows its own rules for yield and await
+            let keep = self.fn_.flags; let sb = self.static_block;
+            self.static_block = false;
+            self.fn_.flags = (keep & ~(Jf.Gen | Jf.Async)) | (flags & (Jf.Gen | Jf.Async));
+            name = self.ident(true).s;
+            self.fn_.flags = keep; self.static_block = sb;
+        }
+        let n = self.function(flags, name, start);
+        if name != null { (n.x as *JFn).name_pos = at; self._strict_name(n, name, at); }
+        return n;
+    }
+    fn _array(self) -> *JNode {
+        let n = self.node(Jn.Array, self.l.start);
+        var last: *JNode = null;
+        let keep = self.no_in;
+        self.no_in = false;
+        self.next();
+        while self.l.tok != Jt.RBrack && self.l.tok != Jt.Eof {
+            let pos = self.l.start;
+            if self.eat(Jt.Comma) { list_add(&n.a, &last, self.node(Jn.Hole, pos)); continue; }
+            var e: *JNode;
+            if self.eat(Jt.Dots) { let v = self._assign(); e = self.node1(Jn.Spread, pos, v); if self.l.tok == Jt.Comma { n.op = 1; } } else { e = self._assign(); }
+            list_add(&n.a, &last, e);
+            if self.l.tok != Jt.RBrack { self.need(Jt.Comma); }
+        }
+        self.no_in = keep;
+        self.need(Jt.RBrack);
+        n.end = self.l.last;
+        return n;
+    }
+    fn _paren(self) -> *JNode {                  // ( expression ) or the parameters of an arrow function
+        let pos = self.l.start;
+        let keep = self.no_in;
+        let cover = self.cover; let proto2 = self.proto2;
+        self.no_in = false; self.cover = 0; self.proto2 = 0;
+        self.next();
+        var first: *JNode = null; var last: *JNode = null;
+        var only = false; var count = 0; var odd = -1;                       // only: can be nothing but parameters; odd: what gives it away
+        while self.l.tok != Jt.RParen && self.l.tok != Jt.Eof {
+            let at = self.l.start;
+            only = false;
+            if self.eat(Jt.Dots) { let v = self.binding(); list_add(&first, &last, self.node1(Jn.Spread, at, v)); only = true; odd = at; if self.l.tok == Jt.Comma { self.fail("Rest parameter must be last formal parameter", self.l.start); } if self.l.tok != Jt.RParen { self.unexpected(); } break; }
+            list_add(&first, &last, self._assign());
+            count++;
+            if self.l.tok == Jt.RParen { break; }
+            self.need(Jt.Comma);
+            only = true;                         // a comma before the closing parenthesis
+        }
+        self.no_in = keep;
+        if odd < 0 { odd = self.l.start; }
+        self.need(Jt.RParen);
+        if self.l.tok == Jt.Arrow && !self.l.nl { self.cover = cover; self.proto2 = proto2; return self.arrow(first, pos, false); }
+        if first == null || only { self.fail(odd < self.l.src.len && self.l.src[odd] == '.' ? "Unexpected token '...'" : self.l.tok == Jt.Arrow ? "Unexpected token '=>'" : "Unexpected token ')'", odd); return self.node(Jn.Null, pos); }
+        self._no_cover();
+        self.cover = cover; self.proto2 = proto2;
+        if count == 1 { first.flag |= Nf.Paren; return first; }
+        let n = self.node1(Jn.Seq, pos, first);
+        n.flag |= Nf.Paren;
+        return n;
+    }
+    fn _new(self) -> *JNode {
+        let pos = self.l.start;
+        self.next();
+        if self.eat(Jt.Dot) {
+            if !self.is_word(Jt.Target) { self.unexpected(); }
+            self.next();
+            return self.node(Jn.NewTarget, pos);
+        }
+        let at = self.l.start;
+        if self.l.tok == Jt.Import && self.peek() == Jt.LParen { self.fail("Cannot use new with import", at); }
+        let c = self._postfix(self.primary(), at, false);
+        if _is_arrow(c) { self.fail("Malformed arrow function parameter list", at); }
+        var a: *JNode = null;
+        if self.eat(Jt.LParen) { let k = self.cover; let d = self.proto2; self.cover = 0; self.proto2 = 0; a = self.args(); self._no_cover(); self.cover = k; self.proto2 = d; }
+        return self.node2(Jn.New, pos, c, a);
+    }
+
+    // ---- object literals and classes ----
+    // Key of a member: a Str or Num node, or any expression (sets Pf.Computed)
+    fn _key(self, op: *i32) -> *JNode {
+        let l = &self.l;
+        let n = self.node(Jn.Str, l.start);
+        n.end = l.end;
+        if l.tok == Jt.Ident || l.tok >= Jt.Break || l.tok == Jt.Str || l.tok == Jt.Big { n.s = l.tok == Jt.Str || l.tok == Jt.Big ? str_atom(l.s) : l.s; self.next(); return n; }
+        if l.tok == Jt.Num { n.kind = Jn.Num; n.num = l.num; self.next(); return n; }
+        if l.tok == Jt.Private { *op |= Pf.Private; n.s = l.s; self.next(); return n; }
+        if l.tok == Jt.LBrack {
+            self.next();
+            let keep = self.no_in; self.no_in = false;
+            let e = self.assign();
+            self.no_in = keep;
+            self.need(Jt.RBrack);
+            *op |= Pf.Computed;
+            return e;
+        }
+        self.unexpected();
+        return n;
+    }
+    fn _after_word(self) -> bool {               // `get`, `static`, … followed by this: it was a modifier, not the name
+        let t = self.l.tok;
+        return t != Jt.LParen && t != Jt.Comma && t != Jt.Colon && t != Jt.RBrace && t != Jt.Assign && t != Jt.Semi && t != Jt.Eof;
+    }
+    // One member of an object literal or class, up to the end of its key. Returns the function flags
+    fn _member_start(self, m: *JNode, in_class: bool) -> i32 {
+        let l = &self.l;
+        var flags = 0;
+        m.op = 0;
+        let word = l.tok == Jt.Ident && !l.esc ? l.word : 0;
+        if word == Jt.Get || word == Jt.Set || word == Jt.Async {
+            let keep = self.l;
+            self.next();
+            if self._after_word() && !(word == Jt.Async && l.nl) && !(in_class && l.nl && l.tok == Jt.Mul) {
+                if word == Jt.Async { flags = Jf.Async; m.op = Pk.Method; if self.eat(Jt.Mul) { flags |= Jf.Gen; } }
+                else { flags = word == Jt.Get ? Jf.Get : Jf.Set; m.op = word == Jt.Get ? Pk.Get : Pk.Set; }
+            } else { self.l = keep; }
+        } else if l.tok == Jt.Mul { self.next(); flags = Jf.Gen; m.op = Pk.Method; }
+        m.a = self._key(&m.op);
+        return flags;
+    }
+    fn _object(self) -> *JNode {
+        let l = &self.l;
+        let n = self.node(Jn.Object, l.start);
+        var last: *JNode = null;
+        var protos = 0;
+        let keep = self.no_in;
+        self.no_in = false;
+        self.next();
+        while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+            let m = self.node(Jn.Prop, l.start);
+            list_add(&n.a, &last, m);
+            if self.eat(Jt.Dots) {
+                m.op = Pk.Spread; m.b = self._assign();
+                if l.tok == Jt.Comma { n.op = 1; }
+            } else {
+                let at = l.start; let tok = l.tok; let word = l.word;
+                let flags = self._member_start(m, false);
+                if (m.op & Pf.Private) != 0 { self.fail("Unexpected identifier", at); }
+                if flags != 0 || l.tok == Jt.LParen {
+                    if (m.op & Pf.Kind) == 0 { m.op |= Pk.Method; }
+                    m.b = self.function(flags | Jf.Method, null, m.pos);
+                } else if self.eat(Jt.Colon) {
+                    if (m.op & Pf.Computed) == 0 && m.a.kind == Jn.Str && m.a.s == lex_word(Jt.Proto) { m.op |= Pk.Proto; protos++; if protos == 2 && self.proto2 == 0 { self.proto2 = at + 1; } }
+                    m.b = self._assign();
+                    if (m.op & Pf.Kind) == Pk.Init { _mark_anon(m); }
+                } else if tok == Jt.Ident {      // shorthand: {a} or, in a pattern, {a = 1}
+                    let after = self.l;
+                    m.op |= Pf.Short;
+                    let id = self.node(Jn.Ident, at);
+                    id.s = m.a.s; id.end = m.a.end;
+                    if word != 0 { self.l.word = word; self.l.start = at; self._name_ok(false); if self.l.err.len > 0 { return n; } self.l = after; }
+                    m.b = id;
+                    if l.tok == Jt.Assign {
+                        if self.cover == 0 { self.cover = l.start + 1; }
+                        self.next();
+                        let v = self.assign();
+                        let d = self.node2(Jn.Assign, at, id, _anon(id, v));
+                        d.op = Jt.Assign;
+                        m.b = d;
+                    }
+                } else if tok == Jt.Num || tok == Jt.Str { self.fail(tok == Jt.Num ? "Unexpected number" : "Unexpected string", at); }
+                else if tok >= Jt.Break && tok != Jt.LBrack { self.fail2("Unexpected token '", m.a.s, "'", at); }
+                else { self.unexpected(); }
+            }
+            m.end = l.last;
+            if l.tok != Jt.RBrace { self.need(Jt.Comma); }
+        }
+        self.no_in = keep;
+        self.need(Jt.RBrace);
+        n.end = l.last;
+        return n;
+    }
+    fn class_(self, decl: bool) -> *JNode {      // at `class`
+        let l = &self.l;
+        let n = self.node(decl ? Jn.ClassDecl as i32 : Jn.Class as i32, l.start);
+        let c = self.mem.alloc(sizeof(JClass)) as *JClass;
+        n.x = c;
+        let outer = self.fn_; let was = outer.flags;
+        outer.flags |= Jf.Strict;                // all of a class is strict code
+        self.next();
+        if l.tok == Jt.Ident { n.s = self.ident(true).s; } else if decl { self.unexpected(); }
+        if self.eat(Jt.Extends) { let at = l.start; n.a = self._postfix(self.primary(), at, true); if _is_arrow(n.a) { self.fail("Unexpected token '=>'", at); } }
+        if l.tok != Jt.LBrace { self.unexpected(); }
+        self.next();
+        var last: *JNode = null;
+        while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+            if self.eat(Jt.Semi) { continue; }
+            let m = self.node(Jn.Prop, l.start);
+            var stat = 0;
+            if l.tok == Jt.Ident && l.word == Jt.Static && !l.esc {
+                let keep = self.l;
+                self.next();
+                if self._after_word() { stat = Pf.Static; } else { self.l = keep; }
+            }
+            if stat != 0 && l.tok == Jt.LBrace { self._static_block(c, m, n); list_add(&n.b, &last, m); continue; }
+            let at = l.start;
+            let flags = self._member_start(m, true);
+            m.op |= stat;
+            let key = m.a; let named = (m.op & Pf.Computed) == 0 && key.kind == Jn.Str;
+            if (m.op & Pf.Private) != 0 { self._private(c, m, at); }
+            if flags != 0 || l.tok == Jt.LParen {
+                if (m.op & Pf.Kind) == 0 { m.op |= Pk.Method; }
+                if stat != 0 && named && (m.op & Pf.Private) == 0 && key.s == lex_word(Jt.Prototype) { self.fail("Classes may not have a static property named 'prototype'", at); }
+                if stat == 0 && named && (m.op & Pf.Private) == 0 && key.s == lex_word(Jt.Constructor) {
+                    if (m.op & Pf.Kind) != Pk.Method || flags != 0 { self.fail((flags & Jf.Gen) != 0 ? "Class constructor may not be a generator" : (flags & Jf.Async) != 0 ? "Class constructor may not be an async method" : "Class constructor may not be an accessor", at); }
+                    if c.ctor != null { self.fail("A class may only have one constructor", at); }
+                    c.ctor = self.function(Jf.Method | Jf.Ctor | (n.a != null ? Jf.Derived as i32 : 0), n.s, m.pos).x as *JFn;
+                    continue;
+                }
+                m.b = self.function(flags | Jf.Method | (stat != 0 ? Jf.Static as i32 : 0), null, at);          // its text begins after `static`
+                if (m.op & Pf.Private) != 0 { self._field_fn(c, stat != 0, n); }
+            } else {
+                if (m.op & Pf.Kind) != 0 { self.unexpected(); }
+                m.op |= Pk.Field;
+                if named && (key.s == lex_word(Jt.Constructor) && (m.op & Pf.Private) == 0 || stat != 0 && key.s == lex_word(Jt.Prototype) && (m.op & Pf.Private) == 0) { self.fail("Classes may not have a field named 'constructor'", at); }
+                let f = self._field_fn(c, stat != 0, n);
+                if self.eat(Jt.Assign) {
+                    let keep = self.fn_; let lex = self.lex;
+                    self.fn_ = f; self.lex = &f.lex;
+                    let ni = self.no_in; self.no_in = false;
+                    m.b = self.assign();
+                    self.no_in = ni;
+                    self.fn_ = keep; self.lex = lex;
+                    _mark_anon(m);
+                }
+                m.end = l.last;
+                self.semi();
+            }
+            m.end = l.last;
+            list_add(&n.b, &last, m);
+        }
+        n.end = l.end;
+        outer.flags = was;
+        self.need(Jt.RBrace);
+        return n;
+    }
+    fn _field_fn(self, c: *JClass, stat: bool, n: *JNode) -> *JFn {      // the hidden method that sets the fields up
+        let have = stat ? c.statics : c.fields;
+        if have != null { return have; }
+        let f = self.new_fn(Jf.Method | Jf.Fields | (stat ? Jf.Static as i32 : 0), n.pos);
+        f.node = n; f.end = n.pos;
+        if stat { c.statics = f; } else { c.fields = f; }
+        return f;
+    }
+    fn _static_block(self, c: *JClass, m: *JNode, n: *JNode) {
+        self._field_fn(c, true, n);
+        let f = self.new_fn(Jf.Method | Jf.Static, m.pos);
+        let outer = self.fn_; let sb = self.static_block;
+        self.static_block = true;
+        self.body(f);
+        self.static_block = sb;
+        self.fn_ = outer;
+        m.op = Pk.StaticBlock | Pf.Static;
+        m.b = self.node(Jn.Func, m.pos);
+        m.b.x = f; f.node = m.b;
+    }
+    fn _private(self, c: *JClass, m: *JNode, at: i32) {
+        if m.a.s == lex_word(Jt.Constructor) { self.fail("Classes may not have a field named 'constructor'", at); }
+        let k = m.op & Pf.Kind; let st = m.op & Pf.Static;
+        for var d = c.priv.first; d != null; d = d.next {
+            if d.s != m.a.s { continue; }
+            let o = d.node.op & Pf.Kind;
+            if (o == Pk.Get && k == Pk.Set || o == Pk.Set && k == Pk.Get) && (d.node.op & Pf.Static) == st && d.kind == Dk.Private { d.kind = Dk.Hidden; m.d = d.node; return; }     // Hidden: pair complete
+            self.fail2("Identifier '#", d.s, "' has already been declared", at);
+        }
+        self.declare(&c.priv, m.a.s, Dk.Private, at, m);
+    }
+
+    // ---- statements ----
+    fn statements(self, directives: bool) -> *JNode {     // up to a closing brace or the end
+        var first: *JNode = null; var last: *JNode = null;
+        var prologue = directives; var octal = false;
+        while self.l.tok != Jt.RBrace && self.l.tok != Jt.Eof {
+            if prologue {                        // "a"; "use strict";
+                if self.l.tok != Jt.Str { prologue = false; }
+                else {
+                    let use = self.l.s == lex_word(Jt.UseStrict) && !self.l.esc; let at = self.l.start;
+                    if self.octal_at == at + 1 { octal = true; }
+                    let s = self.statement(true);
+                    if s.kind == Jn.Expr && s.a.kind == Jn.Str && (s.a.flag & Nf.Paren) == 0 {
+                        if use && s.a.s == lex_word(Jt.UseStrict) {
+                            if (self.fn_.flags & Jf.Simple) == 0 { self.fail("Illegal 'use strict' directive in function with non-simple parameter list", at); }
+                            self.fn_.flags |= Jf.Strict;
+                            if octal { self.octal_ = 1; }
+                            if octal || self.octal_at == self.l.start + 1 { self._octal_error(); }
+                            if self.l.tok == Jt.Ident && self.l.word >= Jt.Let && self.l.word <= Jt.Public && self.l.word != Jt.Let && self.l.word != Jt.Static { self.unexpected(); }
+                        }
+                    } else { prologue = false; }
+                    list_add(&first, &last, s);
+                    continue;
+                }
+            }
+            list_add(&first, &last, self.statement(true));
+        }
+        return first;
+    }
+    fn _block(self) -> *JNode {                  // { … } with its own names
+        let n = self.node(Jn.Block, self.l.start);
+        let d = self.mem.alloc(sizeof(JDecls)) as *JDecls;
+        let keep = self.lex;
+        n.x = d;
+        self.lex = d;
+        let from = self.fn_.vars.last;
+        self.need(Jt.LBrace);
+        n.a = self.statements(false);
+        self._clashes(from, d);
+        self.lex = keep;
+        n.end = self.l.end;
+        self.need(Jt.RBrace);
+        return n;
+    }
+    fn _head(self) -> *JNode { self.need(Jt.LParen); let e = self.expr(); self.need(Jt.RParen); return e; }
+    fn _loop_body(self) -> *JNode { self.loops++; self.breaks++; let s = self.statement(false); self.loops--; self.breaks--; return s; }
+    fn statement(self, list: bool) -> *JNode {   // list: in a statement list, where declarations may stand
+        if !self._enter() { return self.node(Jn.Empty, self.l.start); }
+        let s = self._statement(list);
+        self.depth--;
+        return s;
+    }
+    fn _is_let(self) -> bool {
+        let t = self.peek();
+        return t == Jt.LBrack || t == Jt.LBrace || t == Jt.Ident;
+    }
+    fn _statement(self, list: bool) -> *JNode {
+        let l = &self.l;
+        let pos = l.start;
+        match l.tok {
+            Jt.LBrace => return self._block(),
+            Jt.Semi => { self.next(); return self.node(Jn.Empty, pos); }
+            Jt.Var => { let n = self._var(Dk.Var); self.semi(); n.end = l.last; return n; }
+            Jt.Const => { if !list { self.unexpected(); } let n = self._var(Dk.Const); self.semi(); return n; }
+            Jt.Function => {
+                if !list { self.fail(self.strict() ? "In strict mode code, functions can only be declared at top level or inside a block." : "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.", pos); }
+                return self._function_decl(0, pos);
+            }
+            Jt.Class => {
+                if !list { self.unexpected(); }
+                let n = self.class_(true);
+                self.declare(self.lex, n.s, Dk.Class, pos, n);
+                return n;
+            }
+            Jt.If => {
+                self.next();
+                let c = self._head();
+                let a = self._if_body();
+                let n = self.node2(Jn.If, pos, c, a);
+                if self.eat(Jt.Else) { n.c = self._if_body(); }
+                n.end = l.last;
+                return n;
+            }
+            Jt.For => return self._for(),
+            Jt.While => { self.next(); let c = self._head(); let b = self._loop_body(); return self.node2(Jn.While, pos, c, b); }
+            Jt.Do => {
+                self.next();
+                let b = self._loop_body();
+                self.need(Jt.While);
+                let c = self._head();
+                self.eat(Jt.Semi);               // always optional here
+                return self.node2(Jn.DoWhile, pos, c, b);
+            }
+            Jt.Return => {
+                if (self.fn_.flags & (Jf.Program | Jf.Eval | Jf.Module)) != 0 || self.static_block { self.fail("Illegal return statement", pos); }
+                self.next();
+                let n = self.node(Jn.Return, pos);
+                if l.tok != Jt.Semi && l.tok != Jt.RBrace && l.tok != Jt.Eof && !l.nl { n.a = self.expr(); }
+                self.semi();
+                n.end = l.last;
+                return n;
+            }
+            Jt.Break, Jt.Continue => return self._jump(),
+            Jt.Throw => {
+                self.next();
+                if l.nl { self.fail("Illegal newline after throw", l.last); }
+                let e = self.expr();
+                self.semi();
+                return self.node1(Jn.Throw, pos, e);
+            }
+            Jt.Try => return self._try(),
+            Jt.Switch => return self._switch(),
+            Jt.With => {
+                if self.strict() { self.fail("Strict mode code may not include a with statement", pos); }
+                self.next();
+                let o = self._head();
+                let b = self.statement(false);
+                return self.node2(Jn.With, pos, o, b);
+            }
+            Jt.Debugger => { self.next(); self.semi(); return self.node(Jn.Empty, pos); }
+            Jt.Import => {
+                let t = self.peek();
+                if t != Jt.LParen && t != Jt.Dot {
+                    if self.mod == null || !self._outermost(list) { self.fail("Cannot use import statement outside a module", pos); return self.node(Jn.Empty, pos); }
+                    return self._import();
+                }
+            }
+            Jt.Export => { if self.mod == null || !self._outermost(list) { self.unexpected(); } return self._export(); }
+            Jt.Ident => {
+                if l.word == Jt.Let && !l.esc && self._is_let() {
+                    if !list { if self.peek() == Jt.LBrack || !self.peek_nl_ { self.fail("Lexical declaration cannot appear in a single-statement context", pos); } }
+                    else { let n = self._var(Dk.Let); self.semi(); return n; }
+                }
+                if l.word == Jt.Async && !l.esc && self.peek() == Jt.Function && !self.peek_nl_ {
+                    if !list { self.fail("Async functions can only be declared at the top level or inside a block.", pos); }
+                    self.next();
+                    return self._function_decl(Jf.Async, pos);
+                }
+                if self.peek() == Jt.Colon { return self._labelled(list); }
+            }
+            else => {}
+        }
+        let e = self.expr();
+        self.semi();
+        return self.node1(Jn.Expr, pos, e);
+    }
+    fn _if_body(self) -> *JNode {                // sloppy code may have a function declaration here
+        if self.l.tok != Jt.Function || self.strict() { return self.statement(false); }
+        if self.peek() == Jt.Mul { self.fail("Generators can only be declared at the top level or inside a block.", self.l.start); }
+        let n = self.node(Jn.Block, self.l.start);
+        let d = self.mem.alloc(sizeof(JDecls)) as *JDecls;
+        let keep = self.lex;
+        n.x = d; self.lex = d;
+        n.a = self._function_decl(0, self.l.start);
+        self.lex = keep;
+        return n;
+    }
+    // Functions in blocks inside `b`, declared since `from`, are not also vars of the function if b has the name
+    fn _clashes(self, from: *JDecl, b: *JDecls) {
+        if b.first == null || self.fn_.vars.last == from { return; }
+        let vs = &self.fn_.vars;
+        var prev = from; var d = from == null ? vs.first : from.next;
+        while d != null {
+            var gone = false;
+            if d.kind == Dk.Hidden && d.block != b { for var x = b.first; x != null; x = x.next { if x.s == d.s && !(x.kind == Dk.Func && x.node != null && (x.node.flag & Nf.Block) != 0 && ((x.node.a.x as *JFn).flags & (Jf.Async | Jf.Gen | Jf.Strict)) == 0) { gone = true; break; } } }
+            if gone { d.node.flag &= ~1; if prev == null { vs.first = d.next; } else { prev.next = d.next; } if vs.last == d { vs.last = prev; } } else { prev = d; }
+            d = d.next;
+        }
+    }
+    fn _strict_name(self, f: *JNode, s: *Str, pos: i32) {       // a function whose body turned out to be strict: its name must be allowed there
+        if ((f.x as *JFn).flags & Jf.Strict) == 0 || self.strict() { return; }
+        if s == lex_word(Jt.Eval) || s == lex_word(Jt.Arguments) { self.fail("Unexpected eval or arguments in strict mode", pos); }
+        for i in Jt.Let..Jt.Public + 1 { if s == lex_word(i) { self.fail("Unexpected strict mode reserved word", pos); } }
+    }
+    // ---- modules ----
+    fn _outermost(self, list: bool) -> bool { return list && (self.fn_.flags & Jf.Module) != 0 && self.lex == &self.fn_.lex && self.labels == null; }
+    fn _port_name(self) -> *Str {                // a name as others see it: any word, or a string
+        let l = &self.l; let s = l.s;
+        if l.tok == Jt.Str {
+            for var i = 0; i < s.len; i++ {
+                let u = str_at(s, i);
+                if (u & 0xF800) != 0xD800 { continue; }
+                if u >= 0xDC00 || i + 1 >= s.len || (str_at(s, i + 1) & 0xFC00) != 0xDC00 { self.fail("Invalid module export name: contains unpaired surrogate character", l.start); break; }
+                i++;
+            }
+        } else if l.tok != Jt.Ident && l.tok < Jt.Break { self.unexpected(); return str_empty; }
+        self.next();
+        return str_atom(s);
+    }
+    fn _from(self) -> i32 {                      // from "x" with {…}: the number of the module asked for
+        if !self.is_word(Jt.From) { self.unexpected(); return 0; }
+        self.next();
+        return self._ask();
+    }
+    fn _ask(self) -> i32 {
+        let l = &self.l; let pos = l.start; let m = self.mod;
+        if l.tok != Jt.Str { self.unexpected(); return 0; }
+        let spec = str_atom(l.s);
+        var kind = 0;
+        self.next();
+        if self.eat(Jt.With) {
+            self.need(Jt.LBrace);
+            var typed = false;
+            while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+                let at = l.start; let k = self._port_name();
+                self.need(Jt.Colon);
+                if l.tok != Jt.Str { self.unexpected(); break; }
+                if !str_is(k, "type") { self.fail2("Import attribute '", k, "' is not supported", at); }
+                if typed { self.fail("Import attributes has a duplicate key 'type'", at); }
+                typed = true;
+                kind = str_is(l.s, "json") ? 1 : 2;
+                self.next();
+                if !self.eat(Jt.Comma) { break; }
+            }
+            self.need(Jt.RBrace);
+        }
+        var i = 0;
+        for var a = m.asks; a != null; a = a.next { if a.spec == spec && a.kind == kind { return i; } i++; }
+        let a = self.mem.alloc(sizeof(JAsk)) as *JAsk;
+        a.spec = spec; a.kind = kind; a.pos = pos;
+        if m.last_ask == null { m.asks = a; } else { m.last_ask.next = a; }
+        m.last_ask = a; m.nasks++;
+        return i;
+    }
+    fn _port(self, name: *Str, local: *Str, ask: i32, pos: i32) -> *JPort {
+        let p = self.mem.alloc(sizeof(JPort)) as *JPort;
+        p.name = name; p.local = local; p.ask = ask; p.pos = pos;
+        return p;
+    }
+    fn _import_as(self, name: *Str, id: *JNode) {
+        let m = self.mod; let p = self._port(name, id.s, 0, id.pos);
+        if m.last_import == null { m.imports = p; } else { m.last_import.next = p; }
+        m.last_import = p;
+        self.declare(self.lex, id.s, Dk.Import, id.pos, null);
+    }
+    fn _import(self) -> *JNode {
+        let l = &self.l; let n = self.node(Jn.Empty, l.start); let m = self.mod; let before = m.last_import;
+        self.next();
+        if l.tok == Jt.Str { self._ask(); self.semi(); return n; }
+        if l.tok == Jt.Ident {
+            self._import_as(lex_word(Jt.Default), self.ident(true));
+            if self.eat(Jt.Comma) && l.tok != Jt.Mul && l.tok != Jt.LBrace { self.unexpected(); }
+        }
+        if self.eat(Jt.Mul) {
+            if !self.is_word(Jt.As) { self.unexpected(); }
+            self.next();
+            self._import_as(null, self.ident(true));
+        } else if self.eat(Jt.LBrace) {
+            while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+                let at = *l; let name = self._port_name();
+                if self.is_word(Jt.As) { self.next(); self._import_as(name, self.ident(true)); }
+                else { *l = at; self._import_as(name, self.ident(true)); }
+                if !self.eat(Jt.Comma) { break; }
+            }
+            self.need(Jt.RBrace);
+        }
+        let ask = self._from();
+        for var p = before == null ? m.imports : before.next; p != null; p = p.next { p.ask = ask; }
+        self.semi();
+        return n;
+    }
+    fn _export_as(self, name: *Str, local: *Str, ask: i32, pos: i32) {
+        let m = self.mod;
+        if name != null { for var p = m.exports; p != null; p = p.next { if p.name == name { self.fail2("Duplicate export of '", name, "'", pos); return; } } }
+        let p = self._port(name, local, ask, pos);
+        if m.last_export == null { m.exports = p; } else { m.last_export.next = p; }
+        m.last_export = p;
+    }
+    fn _export_all(self, n: *JNode) {            // every name in a pattern
+        if n == null { return; }
+        match n.kind {
+            Jn.Ident => self._export_as(n.s, n.s, -1, n.pos),
+            Jn.Default, Jn.Rest => self._export_all(n.a),
+            Jn.ArrPat => { for var e = n.a; e != null; e = e.next { self._export_all(e); } }
+            Jn.ObjPat => { for var e = n.a; e != null; e = e.next { self._export_all(e.kind == Jn.Prop ? e.b : e.a); } }
+            else => {}
+        }
+    }
+    fn _export(self) -> *JNode {
+        let l = &self.l; let pos = l.start; let n = self.node(Jn.Empty, pos); let m = self.mod;
+        self.next();
+        if self.eat(Jt.Mul) {
+            var name: *Str = null;
+            let at = l.start;
+            if self.is_word(Jt.As) { self.next(); name = self._port_name(); }
+            let ask = self._from();
+            self._export_as(name, null, ask, at);
+            self.semi();
+            return n;
+        }
+        if self.eat(Jt.LBrace) {
+            let before = m.last_export;
+            var bad = 0; var msg: str = "";      // words that can't be variables, if it turns out that variables are meant
+            while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+                let at = l.start;
+                if bad == 0 && (l.tok != Jt.Ident || l.word >= Jt.Let && l.word <= Jt.Public || l.word == Jt.Await) { bad = at + 1; msg = l.tok == Jt.Str ? "Unexpected string" : "Unexpected reserved word"; }
+                let local = self._port_name(); var name = local;
+                if self.is_word(Jt.As) { self.next(); name = self._port_name(); }
+                self._export_as(name, local, -1, at);
+                if !self.eat(Jt.Comma) { break; }
+            }
+            self.need(Jt.RBrace);
+            if self.is_word(Jt.From) { let ask = self._from(); for var p = before == null ? m.exports : before.next; p != null; p = p.next { p.ask = ask; } }
+            else if bad != 0 { self.fail(msg, bad - 1); }
+            self.semi();
+            return n;
+        }
+        if self.eat(Jt.Default) {
+            let at = l.start;
+            let wait = self.is_word(Jt.Async) && self.peek() == Jt.Function && !self.peek_nl_;
+            if wait || l.tok == Jt.Function {
+                if wait { self.next(); }
+                self.nameless = true;
+                let f = self._function_decl(wait ? Jf.Async as i32 : 0, at);
+                self._export_as(lex_word(Jt.Default), f.s, -1, at);
+                return f;
+            }
+            let class = l.tok == Jt.Class;
+            if class && self.peek() == Jt.Ident {
+                let c = self.class_(true);
+                self.declare(self.lex, c.s, Dk.Class, at, c);
+                self._export_as(lex_word(Jt.Default), c.s, -1, at);
+                return c;
+            }
+            let v = self.node(Jn.Var, at); let d = self.node(Jn.Decl, at); let id = self.node(Jn.Ident, at);
+            v.op = Dk.Let; v.a = d; d.op = Dk.Let; d.a = id;
+            id.s = lex_word(Jt.Default);         // the name a function gets
+            d.b = _anon(id, class ? self.class_(false) : self.assign());
+            d.a = self.node(Jn.Ident, at); d.a.s = word_default;
+            d.end = l.last; v.end = l.last;
+            self.declare(self.lex, word_default, Dk.Let, at, null);
+            self._export_as(lex_word(Jt.Default), word_default, -1, at);
+            if !class { self.semi(); }
+            return v;
+        }
+        let ok = l.tok == Jt.Var || l.tok == Jt.Const || l.tok == Jt.Class || l.tok == Jt.Function || self.is_word(Jt.Let) || self.is_word(Jt.Async) && self.peek() == Jt.Function && !self.peek_nl_;
+        if !ok { self.unexpected(); return n; }
+        let s = self._statement(true);
+        if s.kind == Jn.Var { for var d = s.a; d != null; d = d.next { self._export_all(d.a); } }
+        else if s.kind == Jn.FuncDecl || s.kind == Jn.ClassDecl { self._export_as(s.s, s.s, -1, s.pos); }
+        else { self.fail("Unexpected token", pos); }
+        return s;
+    }
+    fn _function_decl(self, flags0: i32, start: i32) -> *JNode {
+        let top = self.lex == &self.fn_.lex;
+        let nameless = self.nameless;            // export default function () {}
+        self.nameless = false;
+        self.next();
+        var flags = flags0;
+        if self.eat(Jt.Mul) { flags |= Jf.Gen; }
+        if self.l.tok == Jt.LParen && nameless {
+            let f = self.function(flags, lex_word(Jt.Default), start);
+            let n = self.node(Jn.FuncDecl, start);
+            n.a = f; n.s = word_default; n.end = f.end;
+            self.declare(&self.fn_.vars, n.s, Dk.Func, start, n);
+            return n;
+        }
+        if self.l.tok == Jt.LParen { self.fail("Function statements require a function name", self.l.start); }
+        let id = self.ident(true);
+        let f = self.function(flags, id.s, start);
+        let n = self.node(Jn.FuncDecl, start);
+        n.a = f; n.s = id.s; n.end = f.end;
+        self._strict_name(f, id.s, id.pos);
+        // at the top of a function they behave like var; inside blocks like let
+        if top { self.declare(&self.fn_.vars, id.s, Dk.Func, id.pos, n); }
+        else { n.flag = Nf.Block | (self.strict() || flags != 0 ? 0 : 1); self.declare(self.lex, id.s, Dk.Func, id.pos, n); if (n.flag & 1) != 0 { self.declare(&self.fn_.vars, id.s, Dk.Hidden, id.pos, n); self.fn_.vars.last.block = self.lex; } }
+        return n;
+    }
+    fn _var(self, kind: i32) -> *JNode {         // at var, let or const; without the semicolon
+        let n = self.node(Jn.Var, self.l.start);
+        n.op = kind;
+        self.next();
+        var last: *JNode = null;
+        loop {
+            let d = self.node(Jn.Decl, self.l.start);
+            d.a = self.binding();
+            d.op = kind;
+            if self.eat(Jt.Assign) { d.b = _anon(d.a, self.assign()); }
+            d.end = self.l.last;
+            self.declare_all(kind == Dk.Var ? &self.fn_.vars : self.lex, d.a, kind);
+            list_add(&n.a, &last, d);
+            if !self.in_for && d.b == null { self._need_init(d); }
+            if !self.eat(Jt.Comma) { break; }
+        }
+        n.end = self.l.last;
+        return n;
+    }
+    fn _need_init(self, d: *JNode) {
+        if d.a.kind != Jn.Ident { self.fail("Missing initializer in destructuring declaration", self.l.start); }
+        else if d.op == Dk.Const { self.fail("Missing initializer in const declaration", self.l.start); }
+    }
+    fn _for(self) -> *JNode {
+        let l = &self.l;
+        let pos = l.start;
+        self.next();
+        var wait = false;
+        if self.is_word(Jt.Await) && (self.fn_.flags & Jf.Async) != 0 { wait = true; if (self.fn_.flags & Jf.Module) != 0 { self.mod.waits = true; } self.next(); }
+        else if self.is_word(Jt.Await) { self.fail("Unexpected reserved word", l.start); }
+        self.need(Jt.LParen);
+        let names = self.mem.alloc(sizeof(JDecls)) as *JDecls;
+        let keep = self.lex;
+        self.lex = names;
+        let from = self.fn_.vars.last;
+        var init: *JNode = null;
+        let at = l.start;
+        let is_let = l.tok == Jt.Ident && l.word == Jt.Let && !l.esc && self._is_let();
+        let is_async = l.tok == Jt.Ident && l.word == Jt.Async && !l.esc;
+        self.no_in = true;
+        if l.tok == Jt.Semi {}
+        else if l.tok == Jt.Var || l.tok == Jt.Const || is_let {
+            self.in_for = true;
+            init = self._var(l.tok == Jt.Var ? Dk.Var as i32 : l.tok == Jt.Const ? Dk.Const as i32 : Dk.Let as i32);
+            self.in_for = false;
+        } else {
+            self.cover = 0; self.proto2 = 0;
+            init = self._comma();
+        }
+        self.no_in = false;
+        let of = self.is_word(Jt.Of);
+        var n: *JNode;
+        if init != null && (of || l.tok == Jt.In) {
+            if init.kind == Jn.Var {
+                if init.a.next != null { self.fail(of ? "Invalid left-hand side in for-of loop: Must have a single binding." : "Invalid left-hand side in for-in loop: Must have a single binding.", at); }
+                if init.a.b != null && (of || self.strict() || init.op != Dk.Var || init.a.a.kind != Jn.Ident) { self.fail(wait ? "for-await-of loop variable declaration may not have an initializer." : of ? "for-of loop variable declaration may not have an initializer." : "for-in loop variable declaration may not have an initializer.", at); }
+            } else {
+                if init.kind == Jn.Array || init.kind == Jn.Object { self.to_pattern(init, false); }
+                else if _plain_call(init) && !wait && !self.strict() { init = self.node1(Jn.BadRef, at, init); init.op = 3; }
+                else if init.kind != Jn.Ident && init.kind != Jn.Member && init.kind != Jn.Index && init.kind != Jn.PrivMember { self.fail("Invalid left-hand side in for-loop", at); }
+                if of && !wait && is_async && init.kind == Jn.Ident && (init.flag & Nf.Paren) == 0 { self.fail("The left-hand side of a for-of loop may not be 'async'.", at); }
+                self.cover = 0; self.proto2 = 0;
+            }
+            if wait && !of { self.unexpected(); }
+            self.next();
+            let v = of ? self.assign() : self.expr();
+            self.need(Jt.RParen);
+            let b = self._loop_body();
+            n = self.node2(of ? Jn.ForOf as i32 : Jn.ForIn as i32, pos, init, v);
+            n.c = b;
+            if wait { n.flag |= Nf.Await; }
+        } else {
+            if wait { self.unexpected(); }
+            if init != null && init.kind != Jn.Var { self._no_cover(); self.cover = 0; }
+            if init != null && init.kind == Jn.Var { for var d = init.a; d != null; d = d.next { if d.b == null { self._need_init(d); } } }
+            self.need(Jt.Semi);
+            var c: *JNode = null; var u: *JNode = null;
+            if l.tok != Jt.Semi { c = self.expr(); }
+            self.need(Jt.Semi);
+            if l.tok != Jt.RParen { u = self.expr(); }
+            self.need(Jt.RParen);
+            let b = self._loop_body();
+            n = self.node2(Jn.For, pos, init, c);
+            n.c = u; n.d = b;
+        }
+        n.x = names;
+        self._clashes(from, names);
+        self.lex = keep;
+        return n;
+    }
+    fn _jump(self) -> *JNode {                   // break and continue
+        let l = &self.l;
+        let pos = l.start;
+        let brk = l.tok == Jt.Break;
+        self.next();
+        let n = self.node(brk ? Jn.Break as i32 : Jn.Continue as i32, pos);
+        if l.tok == Jt.Ident && !l.nl {
+            n.s = l.s;
+            var x = self.labels;
+            while x != null && x.s != l.s { x = x.next; }
+            if x == null { self.fail2("Undefined label '", l.s, "'", l.start); }
+            else if !brk && !x.loops { self.fail2("Illegal continue statement: '", l.s, "' does not denote an iteration statement", l.start); }
+            self.next();
+        } else if brk && self.breaks == 0 { self.fail("Illegal break statement", pos); }
+        else if !brk && self.loops == 0 { self.fail("Illegal continue statement: no surrounding iteration statement", pos); }
+        self.semi();
+        return n;
+    }
+    fn _labelled(self, list: bool) -> *JNode {
+        let l = &self.l;
+        let id = self.ident(false);
+        self.next();                             // the colon
+        for var x = self.labels; x != null; x = x.next { if x.s == id.s { self.fail2("Label '", id.s, "' has already been declared", id.pos); } }
+        let x = self.mem.alloc(sizeof(_Label)) as *_Label;
+        x.s = id.s; x.next = self.labels;
+        // labels of labels of a loop are labels of the loop
+        let keep = self.l;
+        while l.tok == Jt.Ident { self.l.next(); if l.tok != Jt.Colon { break; } self.l.next(); }
+        x.loops = l.tok == Jt.For || l.tok == Jt.While || l.tok == Jt.Do;
+        self.l = keep;
+        self.labels = x;
+        if l.tok == Jt.Function && self.peek() == Jt.Mul { self.fail("Generators can only be declared at the top level or inside a block.", l.start); }
+        let s = self.statement(list && !self.strict() && (l.tok == Jt.Function || l.tok == Jt.Ident && self.peek() == Jt.Colon));
+        self.labels = x.next;
+        let n = self.node1(Jn.Label, id.pos, s);
+        n.s = id.s;
+        return n;
+    }
+    fn _try(self) -> *JNode {
+        let n = self.node(Jn.Try, self.l.start);
+        self.next();
+        n.a = self._block();
+        if self.eat(Jt.Catch) {
+            let c = self.mem.alloc(sizeof(JDecls)) as *JDecls;
+            if self.eat(Jt.LParen) { n.d = self.binding(); self.declare_all(c, n.d, n.d.kind == Jn.Ident ? Dk.Catch as i32 : Dk.Let as i32); self.need(Jt.RParen); }
+            let from = self.fn_.vars.last;
+            n.b = self._block();
+            if n.d != null && n.d.kind != Jn.Ident { self._clashes(from, c); }
+            n.x = c;
+        }
+        if self.eat(Jt.Finally) { n.c = self._block(); }
+        else if n.b == null { self.fail("Missing catch or finally after try", self.l.start); }
+        n.end = self.l.last;
+        return n;
+    }
+    fn _switch(self) -> *JNode {
+        let l = &self.l;
+        let n = self.node(Jn.Switch, l.start);
+        self.next();
+        n.a = self._head();
+        let d = self.mem.alloc(sizeof(JDecls)) as *JDecls;
+        let keep = self.lex;
+        n.x = d; self.lex = d;
+        let from = self.fn_.vars.last;
+        self.need(Jt.LBrace);
+        self.breaks++;
+        var last: *JNode = null; var dflt = false;
+        while l.tok != Jt.RBrace && l.tok != Jt.Eof {
+            let c = self.node(Jn.Case, l.start);
+            if self.eat(Jt.Default) { if dflt { self.fail("More than one default clause in switch statement", c.pos); } dflt = true; c.flag = 1; }
+            else { self.need(Jt.Case); c.a = self.expr(); }
+            self.need(Jt.Colon);
+            var tail: *JNode = null;
+            while l.tok != Jt.RBrace && l.tok != Jt.Eof && l.tok != Jt.Case && l.tok != Jt.Default { list_add(&c.b, &tail, self.statement(true)); }
+            list_add(&n.b, &last, c);
+        }
+        self.breaks--;
+        self._clashes(from, d);
+        self.lex = keep;
+        n.end = l.end;
+        self.need(Jt.RBrace);
+        return n;
+    }
+    // A whole script. flags: Jf.Program or Jf.Eval, plus Strict
+    fn program(self, flags: i32) -> *JFn {
+        let f = self.new_fn(flags, 0);
+        if (flags & Jf.Module) != 0 { f.flags |= Jf.Strict | Jf.Async | Jf.Simple; self.mod = self.mem.alloc(sizeof(JModule)) as *JModule; self.l.module = true; }
+        self.fn_ = f; self.lex = &f.lex;
+        self.next();
+        f.body = self.statements(true);
+        if self.l.tok != Jt.Eof { self.unexpected(); }
+        f.end = self.l.src.len;
+        return f;
+    }
+}
+fn _list_len(n: *JNode) -> i32 { var k = 0; for var p = n; p != null; p = p.next { k++; } return k; }
+fn _mixes(n: *JNode) -> bool { return n.kind == Jn.Logic && (n.flag & Nf.Paren) == 0 && n.op != Jt.Nullish; }
+fn _nullish(n: *JNode) -> bool { return n.kind == Jn.Logic && (n.flag & Nf.Paren) == 0 && n.op == Jt.Nullish; }
+fn _nameless(v: *JNode) -> bool { return v != null && (v.kind == Jn.Func && (v.x as *JFn).name == null || v.kind == Jn.Class && v.s == null) && (v.kind == Jn.Class || ((v.x as *JFn).flags & Jf.Method) == 0); }
+// `x = function () {}` names the function x. The name is only what .name says; it isn't a variable inside
+fn _anon(target: *JNode, v: *JNode) -> *JNode {
+    if target.kind == Jn.Ident && _nameless(v) && (target.flag & Nf.Paren) == 0 { if v.kind == Jn.Func { (v.x as *JFn).name = target.s; } else { v.c = target; } }
+    return v;
+}
+fn _mark_anon(m: *JNode) {                       // the same for a member of an object literal or a field
+    if !_nameless(m.b) { return; }
+    if (m.op & (Pf.Computed | Pf.Private)) != 0 || m.a.kind != Jn.Str { m.op |= Pf.FuncName; return; }
+    if m.b.kind == Jn.Func { (m.b.x as *JFn).name = m.a.s; } else { m.b.c = m.a; }
+}

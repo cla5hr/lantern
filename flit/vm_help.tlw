@@ -1,0 +1,361 @@
+// What the interpreter's main loop (flit/vm.tlw) calls when a fast path doesn't apply: operators on any
+// kind of value, property access that also prepares the instruction's cache, functions as objects,
+// and the bookkeeping behind error messages and stack traces.
+import "flit/ops.tlw";
+import "flit/vm.tlw";
+import "flit/blame.tlw";
+
+const _OPS = "+-*/%p&|^<>u";
+fn js_binary(vm: *Vm, w: u32, out: *Val, b: Val, c: Val) -> bool {      // any arithmetic instruction
+    var k = (w & 255) as i32;
+    if k >= Bc.AddF && k <= Bc.MulF { k = k == Bc.SubF ? 1 : k == Bc.MulF ? 2 : 0; } else { k -= Bc.Add; }
+    let ip = vm.ip;                              // what it saw, for jit.tlw
+    if k >= 12 && k < 18 && (*ip & 255) == (w & 255) && !(b.len == Vt.Int && c.len == Vt.Int && k != 14) && is_num(b) { *ip |= 1 << 24; }
+    if k >= 12 { k -= 12; k = k < 3 ? k : k + 3; }                   // AddI, SubI, MulI, BAndI, BOrI, BXorI, ShlI, ShrI, UshrI
+    var r: Val;
+    if is_num(b) && is_num(c) {
+        let x = as_num(b); let y = as_num(c);
+        match k {
+            0 => { r = js_num(x + y); } 1 => { r = js_num(x - y); } 2 => { r = js_num(x * y); }
+            3 => { r = js_num(x / y); }
+            6 => { r = js_int(to_int32(x) & to_int32(y)); } 7 => { r = js_int(to_int32(x) | to_int32(y)); } 8 => { r = js_int(to_int32(x) ^ to_int32(y)); }
+            9 => { r = js_int(to_int32(x) << (to_int32(y) & 31)); } 10 => { r = js_int(to_int32(x) >> (to_int32(y) & 31)); }
+            11 => { r = js_num((to_int32(x) as u32 >> (to_int32(y) & 31)) as f64); }
+            else => { r = arith(vm, _OPS[k], b, c); }
+        }
+        *out = r;
+        return true;
+    }
+    if k == 0 {
+        if (*ip & 255) as i32 == Bc.Add && (b.len == Vt.Str || c.len == Vt.Str || b.len == Vt.Obj || c.len == Vt.Obj) { *ip = (*ip & 0xFFFFFF00) | Bc.AddX as u32; }
+        if b.len == Vt.Str && c.len == Vt.Int { let s = str_concat(as_str(b), int_to_str(as_int(c))); if s != null { *out = js_str(s); return true; } }
+        if c.len == Vt.Str && b.len == Vt.Int { let s = str_concat(int_to_str(as_int(b)), as_str(c)); if s != null { *out = js_str(s); return true; } }
+        r = js_add(vm, b, c);
+    } else { r = arith(vm, _OPS[k], b, c); }
+    if is_exc(r) { return false; }
+    *out = r;
+    return true;
+}
+fn shift_and(vm: *Vm, w: u32, out: *Val, b: Val, mask: i32) -> bool {    // (b >> n) & mask, any b
+    var t: Val;
+    if !js_binary(vm, (w & 255) as i32 == Bc.ShrAnd ? Bc.ShrI as u32 : Bc.UshrI as u32, &t, b, js_int((w >> 24) as i32)) { return false; }
+    return js_binary(vm, Bc.BAndI as u32, out, t, js_int(mask));
+}
+fn elem_joined(vm: *Vm, fp: *u8, w: u32) -> bool {           // a = b[c >> 2], b[c] | 0, b[c >> 2] | 0, whatever they are
+    let op = (w & 255) as i32;
+    var k = *reg_c(fp, w); var v: Val;
+    if op != Bc.GetElemI && !js_binary(vm, Bc.ShrI as u32, &k, k, js_int(2)) { return false; }
+    if !get_elem(vm, &v, *reg_b(fp, w), k) { return false; }
+    if op != Bc.GetElemS && !js_binary(vm, Bc.BOrI as u32, &v, v, js_int(0)) { return false; }
+    *reg_a(fp, w) = v;
+    return true;
+}
+fn js_unary(vm: *Vm, w: u32, out: *Val, b: Val) -> bool {
+    let op = (w & 255) as i32;
+    if op == Bc.Typeof { *out = js_str(as_key(type_of(b))); return true; }
+    if op == Bc.Plus { var d: f64; if !to_num(vm, b, &d) { return false; } *out = js_num(d); return true; }
+    let v = to_numeric(vm, b);
+    if is_exc(v) { return false; }
+    if v.len == Vt.Big {
+        var r = v;
+        match op { Bc.Neg => { r = big_neg(v); } Bc.BNot => { r = big_not(v); } Bc.Inc => { r = big_op(vm, '+', v, big_from_i32(1)); } Bc.Dec => { r = big_op(vm, '-', v, big_from_i32(1)); } else => {} }
+        if is_exc(r) { return false; }
+        *out = r;
+        return true;
+    }
+    let d = as_num(v);
+    if (op == Bc.Neg || op == Bc.Inc || op == Bc.Dec) && (*vm.ip & 255) as i32 == op { *vm.ip |= 1 << 24; }
+    match op { Bc.Neg => { *out = js_num(-d); } Bc.BNot => { *out = js_int(~to_int32(d)); } Bc.Inc => { *out = js_num(d + 1.0); } Bc.Dec => { *out = js_num(d - 1.0); } else => { *out = v; } }
+    return true;
+}
+fn js_compare(vm: *Vm, k: i32, a: Val, b: Val) -> i32 {                 // k: 0 == 1 != 2 === 3 !== 4 < 5 <= 6 > 7 >=; 1, 0, -1 exception
+    if k == 2 { return strict_eq(a, b) ? 1 : 0; }
+    if k == 3 { return strict_eq(a, b) ? 0 : 1; }
+    if k < 2 { let r = loose_eq(vm, a, b); return r < 0 ? r : r ^ k; }
+    if is_num(a) && is_num(b) {
+        let x = as_num(a); let y = as_num(b);
+        return (k == 4 ? x < y : k == 5 ? x <= y : k == 6 ? x > y : x >= y) ? 1 : 0;
+    }
+    // a <= b is !(b < a), but not for NaN
+    let r = k == 4 || k == 7 ? less(vm, a, b, true) : less(vm, b, a, false);
+    if r < 0 { return -1; }
+    return k == 4 || k == 6 ? (r == 1 ? 1 : 0) : (r == 0 ? 1 : 0);
+}
+const _KINDS: [12]u8 = [4, 4, 5, 5, 6, 6, 7, 7, 0, 1, 2, 3];
+fn compare_jump(vm: *Vm, ip: *u32, a: Val, b: Val) -> *u32 {         // compare and jump, any operands; null = exception
+    var k = (*ip & 255) as i32 - Bc.JLt;
+    var at = ip + 1;
+    if k >= 12 { k -= 12; at += 1; }
+    let r = js_compare(vm, _KINDS[k], a, b);
+    if r < 0 { return null; }
+    if is_num(a) && is_num(b) { *ip |= 1 << 24; }
+    return (r == 1) != (k < 8 && (k & 1) == 1) ? jump_at(at) : at + 1;
+}
+fn loop_slow(vm: *Vm, fp: *u8, w: u32, at: *u32, b: Val) -> *u32 {
+    if vm.fuel < 0 && !vm_poll(vm) { return null; }
+    let a = reg_a(fp, w);
+    if (*a).len != Vt.Int && is_num(*a) || b.len != Vt.Int && is_num(b) { *vm.ip |= 1 << 24; }
+    if !js_unary(vm, Bc.Inc as u32, a, *a) { return null; }
+    let r = js_compare(vm, 4, *a, a == reg_b(fp, w) && (w & 255) as i32 == Bc.LoopLt ? *a : b);
+    return r < 0 ? null : r == 1 ? jump_at(at) : at + 1;
+}
+
+// ---- named properties, with caches --------------------------------------------------------------------------------
+fn _exotic(o: *Obj, k: PKey) -> bool { return (o.c.flags & OF.HostProps) != 0 || o.c.cls == Cls.Proxy || o.c.cls == Cls.Namespace || k == k_length && (o.c.cls == Cls.Array || o.c.cls == Cls.String); }
+var _absent: Val;                                // what a cache points at when there is no such property
+// Reads a property by name and prepares the instruction for the next object of the same shape
+fn get_prop(vm: *Vm, fp: *u8, ip: *u32) -> bool {
+    let w = *ip; let b = *reg_b(fp, w); let k = ip[1] as PKey;
+    let meth = (w & 255) as i32 >= Bc.GetMeth;
+    var v = hole();
+    if b.len == Vt.Obj {
+        let o = as_obj(b);
+        if o.c.cls == Cls.Namespace {            // its shape is its own, so the variable's address will do
+            let at = ns_cell(o, k, 0);
+            if at != null && (*at).len != Vt.Hole { v = *at; ip[0] = (w & 0xFFFFFF00) | (meth ? Bc.MethProto as u32 : Bc.GetProto as u32); ip[2] = o.shape as u32; ip[3] = at as u32; ip[4] = vm.epoch as u32; }
+        } else if !_exotic(o, k) {
+            let j = own_find(o, k);
+            if j >= 0 {
+                v = o.slots[j];
+                ip[0] = (w & 0xFFFFFF00) | (meth ? Bc.MethOwn as u32 : Bc.GetOwn as u32); ip[2] = o.shape as u32; ip[3] = (j * 8) as u32;
+            } else if (o.shape.c.flags & ShF.Dict) == 0 && k != k_length {                                   // an array with the same shape (setPrototypeOf) would have that one
+                var p = o.shape.proto;
+                var at: *Val = null;
+                while p != null && at == null && !_exotic(p, k) { let i = own_find(p, k); if i >= 0 { at = p.slots + i; } p = p.shape.proto; vm.fuel--; }
+                if at == null && p == null { _absent = undef(); at = &_absent; }
+                if at != null { v = *at; ip[0] = (w & 0xFFFFFF00) | (meth ? Bc.MethProto as u32 : Bc.GetProto as u32); ip[2] = o.shape as u32; ip[3] = at as u32; ip[4] = vm.epoch as u32; }
+            }
+        }
+    } else if b.len == Vt.Str && meth {
+        let i = own_find(vm.string_proto, k);
+        if i >= 0 { v = vm.string_proto.slots[i]; ip[0] = (w & 0xFFFFFF00) | Bc.MethStr as u32; ip[2] = 0; ip[3] = (vm.string_proto.slots + i) as u32; ip[4] = vm.epoch as u32; }
+    }
+    if v.len == Vt.Hole {                        // an accessor, a lazy property, or nothing the cache can deal with
+        ip[0] |= 1 << 24;                        // seen, for jit.tlw
+        if is_nullish(b) || b.len == Vt.Hole { throw_nullish(vm, b, "read", key_val(k, 0)); return false; }
+        v = get_key(vm, b, k, 0);
+        if is_exc(v) { return false; }
+    }
+    let a = reg_a(fp, w);
+    a[0] = v;
+    if meth { a[3] = b; }
+    return true;
+}
+fn set_prop(vm: *Vm, fp: *u8, ip: *u32) -> bool {
+    let w = *ip; let a = *reg_a(fp, w); let v = *reg_b(fp, w); let k = ip[1] as PKey;
+    if a.len == Vt.Obj && !_exotic(as_obj(a), k) {
+        let o = as_obj(a);
+        let j = own_find(o, k);
+        if j >= 0 {
+            if (own_attr(o, j) & (Pa.Write | Pa.Accessor)) == Pa.Write { o.slots[j] = v; ip[0] = (w & 0xFFFFFF00) | Bc.SetOwn as u32; ip[2] = o.shape as u32; ip[3] = (j * 8) as u32; return true; }
+        } else if (o.c.flags & (OF.NoExtend | OF.Proto)) == 0 {
+            var p = o.shape.proto;
+            while p != null && !_exotic(p, k) && own_find(p, k) < 0 { p = p.shape.proto; vm.fuel--; }
+            if p == null {
+                let old = o.shape;
+                own_add(o, k, v, Pa.All);
+                if ((old.c.flags | o.shape.c.flags) & ShF.Dict) == 0 && k != k_length { ip[0] = (w & 0xFFFFFF00) | Bc.SetAdd as u32; ip[2] = old as u32; ip[3] = o.shape as u32; ip[4] = vm.epoch as u32; } else { ip[0] |= 2 << 24; }
+                return true;
+            }
+        }
+    }
+    ip[0] |= 2 << 24;                            // seen, for jit.tlw
+    return set_key(vm, a, k, 0, v, (w >> 24 & 1) != 0);
+}
+fn init_prop(vm: *Vm, fp: *u8, ip: *u32) {       // name: value in an object literal
+    let w = *ip; let a = *reg_a(fp, w); let v = *reg_b(fp, w); let k = ip[1] as PKey;
+    let o = as_obj(a); let old = o.shape;
+    if own_find(o, k) >= 0 { def(o, k, v, Pa.All); return; }
+    own_add(o, k, v, Pa.All);
+    if ((old.c.flags | o.shape.c.flags) & ShF.Dict) == 0 { ip[0] = (w & 0xFFFFFF00) | Bc.InitAdd as u32; ip[2] = old as u32; ip[3] = o.shape as u32; }
+}
+// An object used as a dictionary: where o keeps its own ordinary property s, or null
+fn _entry(o: *Obj, s: *Str, attr: i32) -> *Val {
+    if o.c.cls != Cls.Object || (o.c.flags & OF.HostProps) != 0 { return null; }
+    var i: u32 = 0;
+    let k = (s.c.flags & (SF.Atom | SF.Index)) == SF.Atom ? s as PKey : str_key(s, &i);
+    if k == null { return null; }
+    let j = own_find(o, k);
+    return j < 0 || (own_attr(o, j) & (attr | Pa.Accessor)) != attr || o.slots[j].len == Vt.Hole ? null : o.slots + j;
+}
+fn get_elem(vm: *Vm, out: *Val, b: Val, c: Val) -> bool {
+    var v: Val;
+    if c.len == Vt.Str && b.len == Vt.Obj { let p = _entry(as_obj(b), as_str(c), 0); if p != null { *out = *p; return true; } }
+    if c.len == Vt.Int && as_int(c) >= 0 && !is_nullish(b) { v = get_key(vm, b, null, as_int(c) as u32); } else { v = get_val(vm, b, c); }
+    if is_exc(v) { return false; }
+    *out = v;
+    return true;
+}
+fn strict_frame(vm: *Vm) -> bool { let c = frame_code(vm.fp); return c != null && (c.flags & Jf.Strict) != 0; }
+fn set_elem(vm: *Vm, a: Val, b: Val, c: Val) -> bool {
+    if b.len == Vt.Str && a.len == Vt.Obj { let p = _entry(as_obj(a), as_str(b), Pa.Write); if p != null { *p = c; return true; } }
+    if b.len == Vt.Int && a.len == Vt.Obj {
+        let o = as_obj(a); let i = as_int(b);
+        // the next element of an array
+        if i >= 0 && i == o.elen && o.c.cls == Cls.Array && o.len == i as u32 && (o.c.flags & (OF.NoExtend | OF.Sparse | OF.Frozen | OF.HostProps)) == 0 && (o.aux & 1) == 0 && o.shape.proto == vm.array_proto && vm.array_proto.elen == 0 && (vm.array_proto.c.flags & OF.Sparse) == 0 { arr_push(o, c); return true; }
+    }
+    return set_value(vm, a, b, c, strict_frame(vm));
+}
+
+// ---- global names ---------------------------------------------------------------------------------------------------
+fn _too_early(vm: *Vm, k: PKey) -> bool { throw_named(vm, vm.reference_error, "Cannot access '", k as *Str, "' before initialization"); return false; }
+fn _undefined(vm: *Vm, k: PKey) -> bool { throw_named(vm, vm.reference_error, "", k as *Str, " is not defined"); return false; }
+fn get_global(vm: *Vm, fp: *u8, ip: *u32) -> bool {
+    let w = *ip; let k = ip[1] as PKey; let out = reg_a(fp, w);
+    let i = own_find(vm.lex, k);
+    if i >= 0 {
+        let v = vm.lex.slots[i];
+        if v.len == Vt.Hole { return _too_early(vm, k); }
+        *out = v;
+        ip[0] = (w & 0xFFFFFF00) | Bc.GlobalHit as u32; ip[2] = (vm.lex.slots + i) as u32; ip[3] = vm.epoch as u32;
+        return true;
+    }
+    let g = vm.global;
+    let j = own_find(g, k);
+    if j >= 0 {
+        let v = g.slots[j];
+        if v.len != Vt.Hole { *out = v; ip[0] = (w & 0xFFFFFF00) | Bc.GlobalHit as u32; ip[2] = (g.slots + j) as u32; ip[3] = vm.epoch as u32; return true; }
+    }
+    let h = has_key(vm, g, k, 0);
+    if h < 0 { return false; }
+    ip[0] |= 2 << 16;                            // seen, for jit.tlw
+    if h == 0 { if ((w >> 16) & 1) == 0 { return _undefined(vm, k); } *out = undef(); return true; }
+    let v = get(vm, js_obj(g), k);
+    if is_exc(v) { return false; }
+    *out = v;
+    return true;
+}
+fn set_global(vm: *Vm, fp: *u8, ip: *u32) -> bool {
+    let w = *ip; let k = ip[1] as PKey; let v = *reg_a(fp, w); let strict = ((w >> 16) & 1) == 1;
+    let i = own_find(vm.lex, k);
+    if i >= 0 {
+        let old = vm.lex.slots[i];
+        if old.len == Vt.Hole { return _too_early(vm, k); }
+        if (own_attr(vm.lex, i) & Pa.Write) == 0 { throw_type(vm, "Assignment to constant variable."); return false; }
+        vm.lex.slots[i] = v;
+        ip[0] = (w & 0xFFFFFF00) | Bc.GlobalSet as u32; ip[2] = (vm.lex.slots + i) as u32; ip[3] = vm.epoch as u32;
+        return true;
+    }
+    let g = vm.global;
+    let j = own_find(g, k);
+    if j >= 0 && (own_attr(g, j) & (Pa.Write | Pa.Accessor)) == Pa.Write && (g.c.flags & OF.HostProps) == 0 { g.slots[j] = v; ip[0] = (w & 0xFFFFFF00) | Bc.GlobalSet as u32; ip[2] = (g.slots + j) as u32; ip[3] = vm.epoch as u32; return true; }
+    ip[0] |= 2 << 16;
+    if strict { let h = has_key(vm, g, k, 0); if h < 0 { return false; } if h == 0 { return _undefined(vm, k); } }
+    return set_key(vm, js_obj(g), k, 0, v, strict);
+}
+
+// ---- functions as objects ------------------------------------------------------------------------------------------
+fn closure_new(vm: *Vm, code: *JCode, env: *Cell) -> *Obj {
+    let f = code.flags;
+    let plain = (f & (Jf.Arrow | Jf.Method | Jf.Async | Jf.Gen)) == 0;
+    let o = obj_alloc(Cls.Function, plain ? vm.func_shape : (f & Jf.Gen) != 0 ? ((f & Jf.Async) != 0 ? vm.agen_shape : vm.gen_shape) : (f & Jf.Async) != 0 ? vm.async_shape : vm.short_shape);
+    let c = gc_alloc(Ck.Custom, sizeof(FuncCell)) as *FuncCell;
+    c.ct = &func_type; c.f.data = undef(); c.f.this_val = undef(); c.f.code = code; c.f.env = env;
+    o.data = c;
+    o.c.flags = plain ? OF.Callable | OF.Ctor : OF.Callable as i32;
+    o.own[0] = js_int(code.length); o.own[1] = js_str(code.name); o.own[2] = hole();
+    return o;
+}
+fn lazy_prop(vm: *Vm, o: *Obj, k: PKey) -> Val {                     // the `prototype` of a function, made when somebody looks
+    if o.c.cls != Cls.Function || k != k_prototype { return undef(); }
+    let code = func_data(o).code as *JCode;
+    var p: *Obj;
+    if (code.flags & Jf.Gen) != 0 { p = obj_with(vm, Cls.Object, (code.flags & Jf.Async) != 0 ? vm.async_generator_proto : vm.generator_proto); }
+    else { p = obj_new(vm); def(p, k_constructor, js_obj(o), Pa.Hidden); }
+    o.slots[own_find(o, k)] = js_obj(p);
+    return js_obj(p);
+}
+
+// ---- where are we? ---------------------------------------------------------------------------------------------------
+fn code_pos(code: *JCode, ip: *u32) -> *JPos {   // table entry of an instruction
+    let pc = (ip as i32 - code.start as i32) >> 2;
+    let t = raw(code.table) as *JPos;
+    var lo = 0; var hi = code.table.n / sizeof(JPos);
+    while hi - lo > 1 { let m = (lo + hi) / 2; if t[m].at <= pc { lo = m; } else { hi = m; } }
+    return t + lo;
+}
+fn code_text(vm: *Vm, sb: *StrBuf) -> bool {     // the source text of the thing being called or iterated, if known
+    if !vm.blame { return false; }
+    vm.blame = false;
+    let code = frame_code(vm.fp);
+    if code == null { return false; }
+    let p = code_pos(code, vm.ip);
+    if p.end <= p.pos { return false; }
+    blame_text(code.src.text[p.pos..p.end], sb);
+    return true;
+}
+fn throw_blame(vm: *Vm, v: Val, what: str) -> Val {
+    var sb: StrBuf;
+    vm.blame = true;
+    if !code_text(vm, &sb) { describe_val(vm, v, &sb); }
+    vm.blame = false;
+    sb.add(what);
+    let r = throw_type(vm, sb.str());
+    sb.free();
+    return r;
+}
+fn data_of(o: *Obj, k: PKey) -> Val {            // a plain data property, own or inherited, without running code
+    var p = o;
+    while p != null && p.c.cls != Cls.Proxy { let i = own_find(p, k); if i >= 0 { return p.slots[i]; } p = p.shape.proto; }
+    return undef();
+}
+fn stack_capture(vm: *Vm, o: *Obj) { stack_from(vm, o, null); }
+var stack_sites: fn(*Vm, *Obj, *Obj, i32, Val) -> bool;              // b_error.tlw: lets Error.prepareStackTrace make the stack
+// The hidden property `stack`: "Name: message\n    at f (file:line:column)…". until: the calls up to that of this function are left out
+fn stack_from(vm: *Vm, o: *Obj, until: *Obj) {
+    var limit = 10; let e = data_of(vm.error_proto, k_constructor);
+    if is_obj(e) {
+        let n = data_of(as_obj(e), k_limit); let p = data_of(as_obj(e), k_prepare);
+        limit = is_num(n) ? max(0.0, min(as_num(n), 200.0)) as i32 : 0;
+        if callable(p) && stack_sites(vm, o, until, limit, p) { return; }
+    }
+    var sb: StrBuf;
+    let n = data_of(o, k_name); let m = data_of(o, k_message);
+    if is_str(n) { str_out(as_str(n), &sb); } else { sb.add("Error"); }
+    if is_str(m) && as_str(m).len > 0 { sb.add(": "); str_out(as_str(m), &sb); }
+    stack_lines(vm, &sb, limit, until);
+    def(o, k_stack, js_str(str_utf8(sb.str())), Pa.Hidden);
+    sb.free();
+}
+struct CallAt { fp: *Val, ip: *u32, code: *JCode, hidden: *Obj }        // a call under way; begin with { fp: vm.fp, ip: vm.ip, hidden: until }
+fn site_next(s: *CallAt) -> bool {                 // the first or the next one further out: sets code
+    loop {
+        if s.code != null {
+            let h = *(s.fp - 2);
+            if (h.len & Ff.Entry) != 0 { let up = *(s.fp - 4); s.fp = up.ptr as *Val; s.ip = up.len as *u32; }
+            else { s.ip = h.ptr as *u32; s.fp = s.fp - (3 + ((*s.ip >> 16) & 255) as i32); }
+        }
+        s.code = frame_code(s.fp);
+        if s.code == null { return false; }
+        if s.hidden == null { return true; }
+        let f = *(s.fp - 3);
+        if is_obj(f) && as_obj(f) == s.hidden { s.hidden = null; }
+    }
+}
+fn stack_lines(vm: *Vm, sb: *StrBuf, limit: i32, until: *Obj) {
+    var s = CallAt { fp: vm.fp, ip: vm.ip, hidden: until };
+    for n in 0..limit {
+        if !site_next(&s) { break; }
+        let code = s.code; let fp = s.fp; let ip = s.ip;
+        let h = *(fp - 2); let f = *(fp - 3);
+        let p = code_pos(code, ip);
+        sb.add("\n    at ");
+        var name = code.name;
+        if is_obj(f) { let v = data_of(as_obj(f), k_name); if is_str(v) { name = as_str(v); } }
+        let named = name.len > 0 && (code.flags & (Jf.Program | Jf.Eval | Jf.Fields)) == 0;
+        if named { if (h.len & Ff.Construct) != 0 { sb.add("new "); } str_out(name, sb); sb.add(" ("); }
+        source_place(code.src, p.mark, sb);
+        if named { sb.add(")"); }
+    }
+}
+fn source_place(s: *JSource, pos: i32, sb: *StrBuf) {                // file:line:column
+    let from = source_at(s, pos);
+    format(sb, s.file, ":", source_line(s, pos), ":", pos - from + 1);
+}
+fn func_source(vm: *Vm, o: *Obj) -> *Str {       // text of a function made by a script, or null
+    if o.c.cls != Cls.Function { return null; }
+    let code = func_data(o).code as *JCode;
+    if code == null { return null; }
+    if code.src.whole != null { return code.src.whole; }
+    return str_src(code.src.text[code.from..code.to]);
+}
