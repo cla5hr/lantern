@@ -1,0 +1,731 @@
+// Windows and controls for programs. Immediate mode: after every event the program draws
+// its whole window again, and drawing a control also handles it.
+//
+//   let ui = ui_open("Counter", 260, 120, 0);
+//   while ui.next() {
+//       ui.clear();
+//       ui.label(16, 16, "Pressed a few times");
+//       if ui.button(rect(16, 50, 90, 28), "Press") { n++; }
+//       ui.done();
+//   }
+//
+// next() returns false when the user closes the window (set ui.keep_open to decide yourself:
+// then look for ui.ev.kind == Ev.Close). Mouse moves that change nothing don't cause a redraw.
+//
+// Menus and questions (ui_menu, ui_ask, ui_prompt; file dialogs are in lib/ui_files.tlw, a
+// multi-line text control in lib/ui_text.tlw) run a small loop of their own inside the window.
+// Call them after ui.done(): what the window shows then stays behind them.
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "lib/icons.tlw";
+
+// ---- colours -----------------------------------------------------------------------------
+const C_BG = 0xFFEFF7FB;        // window background (AABBGGRR)
+const C_PANEL = 0xFFE2ECF2;     // toolbars, side bars
+const C_FIELD = 0xFFFFFFFF;
+const C_INK = 0xFF20242B;
+const C_DIM = 0xFF6B7886;
+const C_LINE = 0xFFC2CFD8;
+const C_ACCENT = 0xFF2B77D9;    // lamp orange
+const C_ACCENT_DARK = 0xFF1F5CB0;
+const C_SELECT = 0xFFA6D3F7;    // selected text and rows
+const C_HOVER = 0xFFD6E4EE;
+const C_BAD = 0xFF2F45C8;
+const C_GOOD = 0xFF4F8A3C;
+const C_BLUE = 0xFF897A3C;
+
+struct Zone { id: i32, r: Rect }
+struct Ui {
+    win: i32, s: Surface, g: Gfx, w: i32, h: i32,
+    ev: Event,                  // the event this frame is about; kind 0 = just redraw
+    keep_open: bool, always: bool,   // always: redraw on every mouse move
+    mx: i32, my: i32, down: bool,
+    press: bool, release: bool, clicks: i32, right: bool,      // this frame only
+    hot: i32, active: i32, focus: i32,
+    zones: Vec<Zone>, again: bool, focused: bool,
+    fnt: *Font, bold: *Font, mono: *Font,
+    _last: i32, _lx: i32, _ly: i32, _cursor: i32, _want: i32, _tab: i32, _prev: i32, _grab: i32, _sx: i32, _sy: i32,
+    timeout: bool,              // this frame comes from next_in running out of time
+    idle: fn() -> i32,          // called while a menu or dialog waits; gives ms until the next call, -1 = never
+    other: fn(*Event),          // gets events of the program's other windows while this one waits
+    foot: i32,                  // pixels at the lower edge that menus stay clear of
+    _modal: bool,               // a menu or dialog is open
+    _closing: bool,             // the window was closed while a dialog was open
+    _late: i32,                 // news that came while a dialog was open: bit 1 Ev.Files, bit 2 Ev.DropFile
+    _count: i32, _due: i32,     // _due: time of the frame asked for with soon(), 0 = none
+    _tip_key: i32, _tip_due: i32, _tip_on: bool, _tip_seen: bool, _tip_at: Rect, _tip: StrBuf
+}
+fn ui_open(title: str, w: i32, h: i32, flags: i32) -> *Ui {
+    let u = new Ui;
+    u.win = sys(40, w, h, title, flags);
+    if u.win < 0 { panic("cannot open a window: ", u.win); }
+    u.mx = -1; u.my = -1;
+    u.fnt = font(14, 0); u.bold = font(14, Face.Bold); u.mono = font(14, Face.Mono);
+    u.surface();
+    return u;
+}
+impl Ui {
+    fn surface(self) {
+        sys(42, self.win, &self.s);
+        self.w = self.s.w; self.h = self.s.h;
+        self.g = gfx_on(&self.s);
+    }
+    fn next(self) -> bool { return self.next_in(-1); }
+    // Waits at most ms; a timeout gives a frame with ev.kind == 0 (and ui.timeout set).
+    fn next_in(self, ms: i32) -> bool {
+        self.press = false; self.release = false; self.right = false; self.clicks = 0; self.timeout = false;
+        let end = time_ms() + ms;
+        loop {
+            if self._closing { self._closing = false; return false; }
+            if self._late != 0 && !self._modal {
+                memfill(&self.ev, 0, sizeof(Event));
+                self.ev.kind = self._late & 1 ? Ev.Files : Ev.DropFile; self._late &= self._late & 1 ? 2 : 0;
+                return true;
+            }
+            if self.again { self.again = false; memfill(&self.ev, 0, sizeof(Event)); return true; }
+            var e: Event;
+            let now = time_ms();
+            var left = ms < 0 ? -1 : max(0, end - now);
+            var why = 0;
+            if self._due != 0 && (left < 0 || self._due - now < left) { left = max(0, self._due - now); why = 1; }
+            if self._tip_due != 0 && (left < 0 || self._tip_due - now < left) { left = max(0, self._tip_due - now); why = 2; }
+            if sys(45, &e, left) == 0 {
+                memfill(&self.ev, 0, sizeof(Event));
+                if why == 1 { self._due = 0; } else if why == 2 { self._tip_due = 0; self._tip_on = true; } else { self.timeout = true; }
+                return true;
+            }
+            let news = e.kind == Ev.Files ? 1 : e.kind == Ev.DropFile && (e.win == self.win || e.win == 0) ? 2 : 0;      // not bound to a window
+            if news != 0 && self._modal { self._late |= news; continue; }
+            if e.win != self.win && news == 0 { if self.other != null { (self.other)(&e); } continue; }
+            if e.kind == Ev.Close && !self.keep_open { return false; }
+            if self.feed(&e) { return true; }
+        }
+    }
+    // Asks for another frame in ms at the latest, for things that move by themselves.
+    fn soon(self, ms: i32) { let t = max(time_ms() + ms, 1); if self._due == 0 || t < self._due { self._due = t; } }
+    // Takes in one event (programs with several windows call this with the events of each);
+    // true if the window should be drawn again.
+    fn feed(self, e: *Event) -> bool {
+        self.press = false; self.release = false; self.right = false; self.clicks = 0;
+        self.ev = *e;
+        match e.kind {
+            Ev.Resize => self.surface(),
+            Ev.Focus => self.focused = true,
+            Ev.Blur => self.focused = false,
+            Ev.MouseLeave => { self.mx = -1; self.my = -1; }
+            Ev.MouseMove, Ev.MouseDown, Ev.MouseUp, Ev.Wheel => {
+                self.mx = e.x; self.my = e.y;
+                if e.kind == Ev.MouseDown && e.button == 0 {
+                    self.down = true; self.press = true;
+                    let t = time_ms();
+                    self._count = self._count > 0 && t - self._last < 400 && abs(e.x - self._lx) + abs(e.y - self._ly) < 6 ? self._count % 3 + 1 : 1;
+                    self.clicks = self._count; self._last = t;           // 1, 2 or 3
+                    self._lx = e.x; self._ly = e.y;
+                }
+                if e.kind == Ev.MouseDown && e.button == 2 { self.right = true; }
+                if e.kind == Ev.MouseUp && e.button == 0 { self.down = false; self.release = true; }
+                if e.kind == Ev.MouseMove && !self.down && !self.always && self._zone(e.x, e.y) == self.hot { return false; }
+            }
+            Ev.KeyUp => { if !self.always || self._modal { return false; } }
+            else => {}
+        }
+        return true;
+    }
+    fn _zone(self, x: i32, y: i32) -> i32 {
+        var id = 0;
+        for &z in self.zones.items() { if rect_has(&z.r, x, y) { id = z.id; } }
+        return id;
+    }
+    fn clear(self) {
+        self.hot = self._zone(self.mx, self.my);
+        self.zones.clear();
+        self._want = 0; self._prev = 0; self._tip_seen = false;
+        self.g = gfx_on(&self.s);
+        self.g.fill(0, 0, self.w, self.h, C_BG);
+    }
+    fn done(self) {
+        if self.press && self.active == 0 { self.focus = 0; }
+        if self.release { self.active = 0; self._grab = 0; }
+        if self.press { self._tip_due = 0; self._tip_on = false; }
+        if !self._tip_seen { self._tip_key = 0; self._tip_due = 0; self._tip_on = false; } else if self._tip_on { self._draw_tip(); }
+        if self._want != self._cursor { self._cursor = self._want; sys(46, self.win, self._want); }
+        self.show(rect(0, 0, self.w, self.h));
+    }
+    fn show(self, r: Rect) { sys(43, self.win, r.x, r.y, r.w, r.h); }
+    fn close(self) { sys(41, self.win); }
+    fn drop(self) { self.close(); self.zones.free(); self._tip.free(); free(self); }     // close and forget
+    fn title(self, s: str) { sys(44, self.win, s); }
+    fn timer(self, ms: i32) { sys(49, self.win, ms); }
+    fn cursor(self, c: i32) { self._want = c; }              // for this frame
+
+    // The building block of all controls: registers an area. True while the mouse is over it
+    // and nothing else is being dragged.
+    fn zone(self, id: i32, r: Rect) -> bool {
+        let c = rect_and(rect(r.x + self.g.ox, r.y + self.g.oy, r.w, r.h), self.g.clip);
+        self.zones.push(Zone { id: id, r: c });
+        if self.press && self.active == 0 && rect_has(&c, self.mx, self.my) { self.active = id; }
+        return rect_has(&c, self.mx, self.my) && (self.active == 0 || self.active == id);
+    }
+    fn clicked(self, id: i32, over: bool) -> bool { let r = self.release && over && self.active == id; if r { self.again = true; } return r; }
+    fn key(self) -> i32 { return self.ev.kind == Ev.KeyDown ? self.ev.key : 0; }          // key pressed this frame
+    fn eat(self) { self.ev.kind = 0; }                                                    // nobody else sees it
+    fn ctrl(self, key: i32) -> bool { return self.ev.kind == Ev.KeyDown && self.ev.key == key && (self.ev.mods & (Mod.Ctrl | Mod.Meta)) != 0; }
+
+    // Shows s in a small box when the mouse has rested on r for a moment. Call it after the control.
+    fn tip(self, r: Rect, s: str) {
+        let a = rect_and(rect(r.x + self.g.ox, r.y + self.g.oy, r.w, r.h), self.g.clip);
+        if self.active != 0 || !rect_has(&a, self.mx, self.my) { return; }
+        self._tip_seen = true;
+        let key = a.x * 4099 + a.y + 1;
+        if key != self._tip_key { self._tip_key = key; self._tip_due = max(time_ms() + 500, 1); self._tip_on = false; }
+        else if self._tip_on { self._tip.clear(); self._tip.add(s); self._tip_at = a; }
+    }
+    fn _draw_tip(self) {
+        let f = font(13, 0);
+        let s = self._tip.str();
+        if s.len == 0 { return; }
+        let w = min(f.width(s) + 16, self.w); let a = &self._tip_at;
+        let x = max(2, min(a.x + (a.w - w) / 2, self.w - w - 2));
+        let y = a.y + a.h + 30 > self.h ? a.y - 28 : a.y + a.h + 5;
+        self.g = gfx_on(&self.s);
+        self.g.round(x, y, w, 23, 5, 0xF03C2238);
+        self.g.text_fit(x + 8, y + 16, s, w - 12, f, 0xFFEFF7FB);
+    }
+
+    fn label(self, x: i32, y: i32, s: str) -> i32 { return self.g.text(x, y + self.fnt.ascent, s, self.fnt, C_INK); }
+    fn label_in(self, r: Rect, s: str, f: *Font, c: u32, align: i32) {      // align: 0 left 1 middle 2 right
+        let w = f.width(s);
+        let x = w >= r.w || align == 0 ? r.x : align == 1 ? r.x + (r.w - w) / 2 : r.x + r.w - w;
+        self.g.text_fit(x, r.y + (r.h + f.ascent - f.descent) / 2, s, r.w, f, c);
+    }
+    fn button(self, r: Rect, s: str) -> bool { return self.button_is(r, s, false, true); }
+    fn button_is(self, r: Rect, s: str, strong: bool, enabled: bool) -> bool {
+        let id = hash_of((r.x + self.g.ox) * 7919 + r.y) as i32 | 1;
+        let over = enabled && self.zone(id, r);
+        let held = over && self.down && self.active == id;
+        var face = strong ? C_ACCENT : C_FIELD;
+        if held { face = strong ? C_ACCENT_DARK : C_SELECT; } else if over { face = strong ? mix(C_ACCENT, 0xFFFFFFFF, 40) : C_HOVER; }
+        if !enabled { face = C_PANEL; }
+        self.g.round(r.x, r.y, r.w, r.h, 6, face);
+        self.g.round_frame(r.x, r.y, r.w, r.h, 6, strong && enabled ? C_ACCENT_DARK : C_LINE);
+        self.label_in(rect(r.x + 6, r.y, r.w - 12, r.h), s, strong ? self.bold : self.fnt, !enabled ? C_DIM : strong ? 0xFFFFFFFF : C_INK, 1);
+        return enabled && self.clicked(id, over);
+    }
+    fn checkbox(self, x: i32, y: i32, s: str, on: *bool) -> bool {
+        let r = rect(x, y, 26 + self.fnt.width(s), 22);
+        let id = hash_of(on as i32) as i32 | 1;
+        let over = self.zone(id, r);
+        self.g.round(x, y + 3, 16, 16, 4, *on ? C_ACCENT : over ? C_HOVER : C_FIELD);
+        self.g.round_frame(x, y + 3, 16, 16, 4, *on ? C_ACCENT_DARK : C_DIM);
+        if *on { self.g.line(x + 4.0, y + 11.0, x + 7.0, y + 14.5, 2, 0xFFFFFFFF); self.g.line(x + 7.0, y + 14.5, x + 12.0, y + 7.5, 2, 0xFFFFFFFF); }
+        self.label(x + 24, y + 2, s);
+        if self.clicked(id, over) { *on = !*on; return true; }
+        return false;
+    }
+    // One selectable row of a list. Returns 1 when clicked, 2 on a double click.
+    fn row(self, r: Rect, s: str, selected: bool) -> i32 {
+        let id = hash_of(r.y * 8191 + r.x + self.g.ox + 77) as i32 | 1;
+        let over = self.zone(id, r);
+        if selected { self.g.round(r.x, r.y, r.w, r.h, 5, C_SELECT); } else if over { self.g.round(r.x, r.y, r.w, r.h, 5, C_HOVER); }
+        self.label_in(rect(r.x + 8, r.y, r.w - 16, r.h), s, self.fnt, C_INK, 0);
+        if self.press && over && self.active == id { self.again = true; return self.clicks == 2 ? 2 : 1; }
+        return 0;
+    }
+    // A scroll bar filling r, upright or lying: *pos is the first visible pixel of `content`.
+    fn bar(self, r: Rect, content: i32, pos: *i32) {
+        let tall = r.h >= r.w;
+        let room = tall ? r.h : r.w; let from = tall ? r.y : r.x;
+        let most = max(0, content - room);
+        *pos = max(0, min(*pos, most));
+        if most == 0 { return; }
+        let id = hash_of(pos as i32) as i32 | 1;
+        let len = max(24, (room as f64 * room / content) as i32);
+        let at = from + (*pos as f64 * (room - len) / most) as i32;
+        let over = self.zone(id, r);
+        if self.active == id {
+            let m = tall ? self.my - self.g.oy : self.mx - self.g.ox;
+            if self.press { self._grab = m >= at && m < at + len ? m - at : len / 2; }
+            *pos = max(0, min(((m - self._grab - from) as f64 * most / max(room - len, 1)) as i32, most));
+        }
+        let now = from + (*pos as f64 * (room - len) / most) as i32;
+        let c = self.active == id ? C_DIM : over ? 0xFF93A0AC : C_LINE;
+        if tall { self.g.round(r.x + 2, now + 1, 6, len - 2, 3, c); } else { self.g.round(now + 1, r.y + 2, len - 2, 6, 3, c); }
+    }
+    // Scrolling area: begin sets the clip and moves the origin so that content starts at 0,0;
+    // end restores them and draws the bar. *pos is the scroll position in pixels.
+    fn scroll_begin(self, r: Rect, content: i32, pos: *i32) -> Rect {
+        let most = max(0, content - r.h);
+        if self.ev.kind == Ev.Wheel && self.mx - self.g.ox >= r.x && self.mx - self.g.ox < r.x + r.w && self.my - self.g.oy >= r.y && self.my - self.g.oy < r.y + r.h { *pos += self.ev.button; self.ev.kind = 0; }
+        if most > 0 { self.bar(rect(r.x + r.w - 10, r.y, 10, r.h), content, pos); } else { *pos = 0; }
+        let old = self.g.push_clip(rect(r.x, r.y, r.w - (most > 0 ? 11 : 0), r.h));
+        self.g.ox += r.x; self.g.oy += r.y - *pos;
+        self._sx = r.x; self._sy = r.y - *pos;
+        return old;
+    }
+    // A flat button with a sign from lib/icons.tlw, for toolbars. on: shown as switched on.
+    fn tool(self, r: Rect, sign: str, tip: str, on: bool, enabled: bool) -> bool {
+        let id = hash_of((r.x + self.g.ox) * 7919 + r.y + 13) as i32 | 1;
+        let over = enabled && self.zone(id, r);
+        let held = over && self.down && self.active == id;
+        if on || held { self.g.round(r.x, r.y, r.w, r.h, 6, C_SELECT); } else if over { self.g.round(r.x, r.y, r.w, r.h, 6, C_HOVER); }
+        let n = min(min(r.w, r.h) - 8, 18);
+        icon_sign(&self.g, sign, r.x + (r.w - n) / 2, r.y + (r.h - n) / 2, n, enabled ? C_INK : 0xFFB4C0CA);
+        if tip.len > 0 { self.tip(r, tip); }
+        return enabled && self.clicked(id, over);
+    }
+    // A few choices side by side ("Day|Week|Month"), one of them chosen. True when that changes.
+    fn tabs(self, r: Rect, names: str, cur: *i32) -> bool {
+        self.g.round(r.x, r.y, r.w, r.h, 6, C_PANEL);
+        self.g.round_frame(r.x, r.y, r.w, r.h, 6, C_LINE);
+        let n = ui_part_count(names);
+        var hit = false;
+        for i in 0..n {
+            let x = r.x + r.w * i / n;
+            let b = rect(x + 2, r.y + 2, r.x + r.w * (i + 1) / n - x - 4, r.h - 4);
+            let id = hash_of((b.x + self.g.ox) * 7919 + r.y + 29) as i32 | 1;
+            let over = self.zone(id, b);
+            if i == *cur { self.g.round(b.x, b.y, b.w, b.h, 5, C_FIELD); self.g.round_frame(b.x, b.y, b.w, b.h, 5, C_ACCENT); } else if over { self.g.round(b.x, b.y, b.w, b.h, 5, C_HOVER); }
+            self.label_in(rect(b.x + 3, b.y, b.w - 6, b.h), ui_part(names, i), self.fnt, C_INK, 1);
+            if self.clicked(id, over) && i != *cur { *cur = i; hit = true; }
+        }
+        return hit;
+    }
+    // A knob on a rail. True while it changes *v.
+    fn slider(self, r: Rect, v: *i32, lo: i32, hi: i32) -> bool {
+        let id = hash_of(v as i32) as i32 | 1;
+        let over = self.zone(id, r);
+        let was = *v;
+        let room = r.w - 16;
+        if self.active == id { *v = max(lo, min(hi, lo + ((self.mx - self.g.ox - r.x - 8) * (hi - lo) + (hi > lo ? room / 2 : 0)) / max(room, 1))); }
+        let x = r.x + 8 + (*v - lo) * room / max(hi - lo, 1); let y = r.y + r.h / 2;
+        self.g.round(r.x + 4, y - 2, r.w - 8, 4, 2, C_LINE);
+        self.g.round(r.x + 4, y - 2, x - r.x - 4, 4, 2, C_ACCENT);
+        self.g.disc(x, y, 8, over || self.active == id ? C_ACCENT : C_DIM); self.g.disc(x, y, 6.6, C_FIELD);
+        return *v != was;
+    }
+    // A button that shows the current choice; when pressed, open a menu below it with ui_menu.
+    fn choice(self, r: Rect, s: str) -> bool {
+        let hit = self.button(r, "");
+        self.label_in(rect(r.x + 10, r.y, r.w - 32, r.h), s, self.fnt, C_INK, 0);
+        icon_sign(&self.g, "down", r.x + r.w - 20, r.y + (r.h - 12) / 2, 12, C_DIM);
+        return hit;
+    }
+    // Text broken into lines that fit w. Returns the y below it. y is the top.
+    fn para(self, x: i32, y: i32, w: i32, s: str, f: *Font, c: u32) -> i32 { return _para(&self.g, x, y, w, s, f, c, true); }
+    // The names of menus ("File|Edit|View") across the top, UI_BAR pixels high. Returns 1 + the
+    // number of the one just pressed, or 0: pass that to ui_menubar after done().
+    fn menubar(self, names: str) -> i32 {
+        self.g.fill(0, 0, self.w, UI_BAR, C_PANEL);
+        self.g.fill(0, UI_BAR - 1, self.w, 1, C_LINE);
+        var hit = 0;
+        var x = 6;
+        for i in 0..ui_part_count(names) {
+            let s = ui_part(names, i);
+            let r = rect(x, 2, self.fnt.width(s) + 20, UI_BAR - 5);
+            x += r.w;
+            let over = self.zone(-2 - i, r);
+            if over { self.g.round(r.x, r.y, r.w, r.h, 5, C_HOVER); }
+            self.label_in(r, s, self.fnt, C_INK, 1);
+            if self.press && over && self.active == -2 - i { hit = i + 1; }
+            if self.ev.kind == Ev.KeyDown && ((self.ev.key == Key.F10 && i == 0) || ((self.ev.mods & Mod.Alt) != 0 && (self.ev.mods & Mod.Ctrl) == 0 && self.ev.key == to_lower(s[0]))) { hit = i + 1; self.eat(); }
+        }
+        return hit;
+    }
+    fn scroll_end(self, old: Rect) { self.g.ox -= self._sx; self.g.oy -= self._sy; self.g.clip = old; }
+
+    // One-line text field. Returns true when Enter was pressed in it.
+    fn field(self, r: Rect, t: *TextField, hint: str) -> bool {
+        let id = t as i32;
+        let g = &self.g;
+        let over = self.zone(id, r);
+        let f = self.fnt;
+        if over { self.cursor(Cursor.Text); }
+        if self.press && self.active == id {
+            self.focus = id;
+            t.cur = t.index_at(f, self.mx - g.ox - r.x - 8 + t.scroll);
+            if (self.ev.mods & Mod.Shift) == 0 { t.sel = t.cur; }
+            if self.clicks >= 2 { t.sel = 0; t.cur = t.buf.len; }
+        } else if self.active == id && self.down && self.ev.kind == Ev.MouseMove { t.cur = t.index_at(f, self.mx - g.ox - r.x - 8 + t.scroll); }
+        if self._tab != 0 && self._tab == self._prev { self.focus = id; t.sel = 0; t.cur = t.buf.len; self._tab = 0; }
+        self._prev = id;
+        let on = self.focus == id;
+        var enter = false;
+        if on && self.ev.kind == Ev.KeyDown {
+            if self.ev.key == Key.Enter { enter = true; self.eat(); }
+            else if self.ev.key == Key.Tab { self._tab = id; self.again = true; self.eat(); }
+            else if t.edit(&self.ev) { self.eat(); }
+        }
+        g.round(r.x, r.y, r.w, r.h, 6, C_FIELD);
+        g.round_frame(r.x, r.y, r.w, r.h, 6, on ? C_ACCENT : C_LINE);
+        let old = g.push_clip(rect(r.x + 6, r.y + 1, r.w - 12, r.h - 2));
+        let s = t.buf.str();
+        let cx = f.width(s[..t.cur]);
+        if cx - t.scroll > r.w - 18 { t.scroll = cx - r.w + 18; }
+        if cx < t.scroll { t.scroll = cx; }
+        if f.width(s) < t.scroll { t.scroll = 0; }
+        let x = r.x + 8 - t.scroll;
+        let base = r.y + (r.h + f.ascent - f.descent) / 2;
+        if on && t.sel != t.cur { let a = min(t.sel, t.cur); let b = max(t.sel, t.cur); let ax = f.width(s[..a]); g.fill(x + ax, r.y + 4, f.width(s[..b]) - ax, r.h - 8, C_SELECT); }
+        if s.len == 0 && !on { g.text(x, base, hint, f, C_DIM); }
+        g.text(x, base, s, f, C_INK);
+        if on { g.fill(x + cx, r.y + 5, 1, r.h - 10, C_INK); }
+        g.clip = old;
+        return enter;
+    }
+}
+const UI_BAR = 29;
+// Pieces of "one|two|three".
+fn ui_part_count(s: str) -> i32 { var n = 1; for c in s { if c == '|' { n++; } } return n; }
+fn ui_part(s: str, k: i32) -> str { return _piece(s, k, '|'); }
+fn _piece(s: str, k: i32, sep: i32) -> str {
+    var a = 0;
+    for i in 0..k { let j = str_find_char(s, sep, a); if j < 0 { return ""; } a = j + 1; }
+    let b = str_find_char(s, sep, a);
+    return s[a..b < 0 ? s.len : b];
+}
+fn _para(g: *Gfx, x: i32, y: i32, w: i32, s: str, f: *Font, c: u32, show: bool) -> i32 {
+    var a = 0;
+    var yy = y;
+    loop {
+        var i = a; var cut = -1; var px = 0;             // cut: where the line may end
+        var last: *Glyph = null;
+        while i < s.len && s[i] != 10 { let at = i; let ch = glyph_next(s, &i); let k = f.glyph(ch); if last != null { px += glyph_kern(f, last, k); } px += k.adv; last = k; if ch == ' ' { cut = at; } if px > w && at > a { if cut <= a { cut = at; } i = -1; break; } }
+        let end = i < 0 ? cut : i;
+        if show { g.text(x, yy + f.ascent, s[a..end], f, c); }
+        yy += f.line;
+        a = end;
+        if a >= s.len { return yy; }
+        if i >= 0 || s[a] == ' ' { a++; }                // the newline or the space at the break
+        if i >= 0 && a >= s.len { return yy; }
+    }
+}
+
+// ---- menus and questions ------------------------------------------------------------------
+// The picture behind an open menu or dialog, and what must be put back afterwards.
+struct UiModal { back: []u32, clean: []u32, w: i32, h: i32, active: i32, focus: i32, keep: bool, always: bool, modal: bool, closed: bool }
+fn ui_modal_begin(ui: *Ui, m: *UiModal, dim: bool) {
+    m.w = ui.w; m.h = ui.h; m.active = 0; m.focus = ui.focus; m.keep = ui.keep_open; m.always = ui.always; m.closed = false;
+    m.back = new [ui.w * ui.h]u32;
+    for y in 0..ui.h { memcopy(&m.back[y * ui.w], ui.s.px + y * ui.s.stride, ui.w * 4); }
+    m.clean = m.back[..0];
+    if dim { m.clean = new [m.back.len]u32; memcopy(m.clean.ptr, m.back.ptr, m.back.len * 4); for &p in m.back { *p = blend(*p, 0xFF38222B, 90); } }
+    m.modal = ui._modal; ui._modal = true;
+    ui.keep_open = true; ui.always = true; ui.active = 0; ui.down = false; ui.again = true;
+}
+fn ui_modal_clear(ui: *Ui, m: *UiModal) {                // instead of ui.clear()
+    ui.clear();
+    let s = Surface { px: m.back.ptr, w: m.w, h: m.h, stride: m.w };
+    ui.g.blit(0, 0, &s, rect(0, 0, m.w, m.h));
+}
+// Waits for the next event; false when the window is being closed.
+fn ui_modal_next(ui: *Ui, m: *UiModal) -> bool {
+    loop {
+        if ui.idle != null { if !ui.next_in((ui.idle)()) { return false; } if ui.timeout { continue; } } else if !ui.next() { return false; }
+        if ui.ev.kind == Ev.Close { m.closed = true; return false; }
+        return true;
+    }
+}
+fn ui_modal_end(ui: *Ui, m: *UiModal) {
+    let px = m.clean.len > 0 ? m.clean : m.back;         // the window as it was, in case another dialog follows at once
+    for y in 0..min(m.h, ui.h) { memcopy(ui.s.px + y * ui.s.stride, &px[y * m.w], min(m.w, ui.w) * 4); }
+    if m.clean.len > 0 { free(m.clean); }
+    free(m.back);
+    ui.keep_open = m.keep; ui.always = m.always; ui._modal = m.modal; ui.active = 0; ui.focus = m.focus; ui.again = true; ui.hot = -1;
+    ui.eat();
+    if m.closed && !m.keep { ui._closing = true; }
+}
+// A card in the middle of the window; coordinates then start at its corner. Restore ui.g.clip
+// by calling ui.done().
+var _soft: [324]u8;                                      // darkness by the distance to the corner of the shadow's core
+// The soft shadow around r, like the one under windows. What r covers is left out.
+fn ui_shadow(g: *Gfx, r: Rect) {
+    if _soft[0] == 0 { for j in 0..18 { for i in 0..18 { let k = max(0.0, 1 - sqrt((i * i + j * j) as f64) / 17); _soft[j * 18 + i] = (k * k * 80 + 0.5) as i32; } } }
+    let x0 = r.x + g.ox; let y0 = r.y + g.oy;
+    let c = rect_and(rect(x0 - 12, y0 - 8, r.w + 24, r.h + 26), g.clip);
+    let ax = x0 + 5; let bx = x0 + r.w - 6; let ay = y0 + 9; let by = y0 + r.h;     // the core: smaller and a little lower
+    for y in c.y..c.y + c.h {
+        let row = g.s.px + y * g.s.stride;
+        let dy = min(17, y < ay ? ay - y : y > by ? y - by : 0);
+        let inside = y >= y0 + 8 && y < y0 + r.h - 8;
+        for var x = c.x; x < c.x + c.w; x++ {
+            if inside && x >= x0 && x < x0 + r.w { x = x0 + r.w - 1; continue; }
+            let a = _soft[dy * 18 + min(17, x < ax ? ax - x : x > bx ? x - bx : 0)];
+            if a != 0 { row[x] = blend(row[x], 0xFF1A1018, a); }
+        }
+    }
+}
+fn ui_card(ui: *Ui, w: i32, h: i32, title: str) {
+    let x = max(0, (ui.w - w) / 2); let y = max(0, (ui.h - h) * 2 / 5);
+    ui_shadow(&ui.g, rect(x, y, w, h));
+    ui.g.round(x, y, w, h, 10, C_LINE);
+    ui.g.round(x + 1, y + 1, w - 2, h - 2, 9, C_BG);
+    ui.g.push_clip(rect(x, y, w, h));
+    ui.g.ox = x; ui.g.oy = y;
+    ui.label_in(rect(18, 12, w - 36, 24), title, font(16, Face.Bold), C_INK, 0);
+}
+// Makes sure the window has room for a dialog, on the screen.
+fn ui_need(ui: *Ui, w: i32, h: i32) {
+    if ui.w >= w && ui.h >= h { return; }
+    let nh = max(h, ui.h);
+    sys(47, ui.win, max(w, ui.w), nh);
+    var r: [4]i32; var scr: [2]i32;
+    sys(48, &scr);
+    if sys(73, ui.win, &r) < 0 { return; }
+    let x = max(0, min(r[0], scr[0] - r[2])); let y = max(0, min(r[1], scr[1] - r[3]));
+    let edge = r[3] > nh ? 1 : 0;                        // with a frame: one pixel around it, 30 above
+    if x != r[0] || y != r[1] { sys(55, ui.win, x + edge, y + 30 * edge); }
+}
+// Asks something. buttons: "Save|Don't save|Cancel"; Enter means the first, Escape the last.
+// Returns the number of the button.
+fn ui_ask(ui: *Ui, title: str, text: str, buttons: str) -> i32 {
+    var m: UiModal;
+    let n = ui_part_count(buttons);
+    var least = 24;                                      // the buttons side by side
+    for i in 0..n { least += max(84, ui.bold.width(ui_part(buttons, i)) + 28) + 8; }
+    least = max(least, 280);
+    ui_need(ui, least, 106 + ui_para_height(min(max(ui.w, least), 400) - 36, text, ui.fnt));
+    ui_modal_begin(ui, &m, true);
+    var on = 0;
+    var got = -1;
+    while got < 0 {
+        if !ui_modal_next(ui, &m) { got = n - 1; break; }
+        let w = min(ui.w, 400);
+        match ui.key() {
+            Key.Enter, ' ' => { got = on; break; }
+            Key.Escape => { got = n - 1; break; }
+            Key.Tab, Key.Left => on = (on + 1) % n,
+            Key.Right => on = (on + n - 1) % n,
+            else => {}
+        }
+        ui_modal_clear(ui, &m);
+        let th = _para(&ui.g, 0, 0, w - 36, text, ui.fnt, C_INK, false);
+        let h = 44 + th + 62;
+        ui_card(ui, w, h, title);
+        ui.para(18, 44, w - 36, text, ui.fnt, C_INK);
+        var x = w - 16;
+        for i in 0..n {
+            let s = ui_part(buttons, i);
+            let bw = max(84, ui.bold.width(s) + 28);
+            x -= bw;
+            if ui.button_is(rect(x, h - 46, bw, 30), s, i == on, true) { got = i; }
+            x -= 8;
+        }
+        ui.done();
+    }
+    ui_modal_end(ui, &m);
+    return got;
+}
+fn ui_tell(ui: *Ui, title: str, text: str) { ui_ask(ui, title, text, "OK"); }
+// Asks for one line of text; t holds the suggestion and the answer. False if cancelled.
+fn ui_prompt(ui: *Ui, title: str, label: str, t: *TextField, ok: str) -> bool {
+    var m: UiModal;
+    ui_need(ui, 280, 152);
+    ui_modal_begin(ui, &m, true);
+    ui.focus = t as i32;
+    var got = -1;
+    while got < 0 {
+        if !ui_modal_next(ui, &m) || ui.key() == Key.Escape { got = 0; break; }
+        ui_modal_clear(ui, &m);
+        let w = min(ui.w, 400);
+        ui_card(ui, w, 152, title);
+        ui.label(18, 42, label);
+        if ui.field(rect(18, 64, w - 36, 30), t, "") { got = 1; }
+        if ui.button_is(rect(w - 106, 106, 90, 30), ok, true, true) { got = 1; }
+        if ui.button(rect(w - 204, 106, 90, 30), "Cancel") { got = 0; }
+        ui.done();
+    }
+    ui_modal_end(ui, &m);
+    return got == 1;
+}
+// Shows a menu at x, y and waits for a choice. One item per line, "Text\tShortcut"; "-" draws a
+// line, "~" in front greys an item out, "*" puts a tick before it. Returns the text of the chosen
+// item, or "" if none was.
+fn ui_menu(ui: *Ui, x: i32, y: i32, items: str) -> str {
+    var m: UiModal;
+    ui_modal_begin(ui, &m, false);
+    var k = 0;
+    let r = _menu_run(ui, &m, x, y, items, "", &k);
+    ui_modal_end(ui, &m);
+    return r;
+}
+// Opens menu number k - 1 of the bar drawn by ui.menubar(names); the user may slide to the others.
+fn ui_menubar(ui: *Ui, names: str, menus: []str, k: i32) -> str {
+    var m: UiModal;
+    ui_modal_begin(ui, &m, false);
+    var at = k - 1;
+    var r = "";
+    while at >= 0 {
+        let now = at;
+        var x = 6;
+        for i in 0..now { x += ui.fnt.width(ui_part(names, i)) + 20; }
+        at = -1;
+        r = _menu_run(ui, &m, x, UI_BAR - 2, menus[now], names, &at);
+        if at == -2 { at = (now + menus.len - 1) % menus.len; } else if at == -3 { at = (now + 1) % menus.len; } else if at == now { at = -1; }
+    }
+    ui_modal_end(ui, &m);
+    return r;
+}
+fn ui_para_height(w: i32, s: str, f: *Font) -> i32 { var g: Gfx; return _para(&g, 0, 0, w, s, f, 0, false); }
+// The size of the menu that ui_menu makes of items.
+fn ui_menu_size(ui: *Ui, items: str, w: *i32, h: *i32) {
+    *w = 120; *h = 10;
+    for i in 0..ui_piece_count(items) {
+        let line = _piece(items, i, 10);
+        if line == "-" { *h += 9; continue; }
+        *h += 26;
+        let t = str_find_char(line, 9, 0);
+        *w = max(*w, ui.fnt.width(_item_text(line)) + 54 + (t >= 0 ? ui.fnt.width(line[t + 1..]) + 22 : 0));
+    }
+}
+fn _item_text(line: str) -> str {
+    let a = line.len > 0 && (line[0] == '~' || line[0] == '*') ? 1 : 0;
+    let b = str_find_char(line, 9, 0);
+    return line[a..b < 0 ? line.len : b];
+}
+// *go: another menu of the bar to open next (-2 the one before, -3 the one after).
+fn _menu_run(ui: *Ui, m: *UiModal, x0: i32, y0: i32, items: str, bar: str, go: *i32) -> str {
+    let n = ui_piece_count(items);
+    var w = 0; var h = 0;
+    ui_menu_size(ui, items, &w, &h);
+    let tall = min(h, ui.h - ui.foot);
+    let x = max(0, min(x0, ui.w - w - 2)); let y = max(0, min(y0, ui.h - ui.foot - tall));
+    var sel = -1; var pos = 0; var armed = false;
+    ui.again = true;                                     // draw at once, also when sliding along the bar
+    let sx = ui.mx; let sy = ui.my;
+    loop {
+        if !ui_modal_next(ui, m) || ui.ev.kind == Ev.Blur || ui.ev.kind == Ev.Resize { return ""; }
+        var move = 0; var pick = false;
+        if ui.ev.kind == Ev.KeyDown {
+            match ui.ev.key {
+                Key.Escape => return "",
+                Key.Down => move = 1,
+                Key.Up => move = -1,
+                Key.Enter, ' ' => pick = true,
+                Key.Left => { if bar.len > 0 { *go = -2; return ""; } }
+                Key.Right => { if bar.len > 0 { *go = -3; return ""; } }
+                else => { for i in 1..=n { let j = (sel + i + n) % n; let s = _item_text(_piece(items, j, 10)); if s.len > 0 && s != "-" && to_lower(s[0]) == ui.ev.key && _piece(items, j, 10)[0] != '~' { sel = j; break; } } }
+            }
+            if move != 0 {
+                for i in 0..n { sel = sel < 0 ? (move > 0 ? 0 : n - 1) : (sel + move + n) % n; let s = _piece(items, sel, 10); if s != "-" && (s.len == 0 || s[0] != '~') { break; } }
+            }
+        }
+        if ui.ev.kind == Ev.MouseDown { armed = true; }
+        if ui.ev.kind == Ev.MouseMove && abs(ui.mx - sx) + abs(ui.my - sy) > 4 { armed = true; }
+        var box = rect(x, y, w, tall);
+        let inside = rect_has(&box, ui.mx, ui.my);
+        if !inside && (ui.ev.kind == Ev.MouseDown || (bar.len > 0 && ui.ev.kind == Ev.MouseMove)) {
+            if bar.len > 0 && ui.my >= 0 && ui.my < UI_BAR {      // over the names of the bar: slide to that menu
+                var bx = 6;
+                for i in 0..ui_part_count(bar) {
+                    let bw = ui.fnt.width(ui_part(bar, i)) + 20;
+                    if ui.mx >= bx && ui.mx < bx + bw && bx != x0 { *go = i; return ""; }
+                    bx += bw;
+                }
+            }
+            if ui.ev.kind == Ev.MouseDown { return ""; }
+        }
+        let lift = ui.ev.kind == Ev.MouseUp && armed;
+        let moved = ui.ev.kind == Ev.MouseMove || lift || ui.ev.kind == Ev.Wheel;
+        ui_modal_clear(ui, m);
+        let g = &ui.g;
+        if bar.len > 0 {                                  // the bar again, with this menu's name lit
+            g.fill(0, 0, ui.w, UI_BAR - 1, C_PANEL);
+            var bx = 6;
+            for i in 0..ui_part_count(bar) {
+                let bw = ui.fnt.width(ui_part(bar, i)) + 20;
+                if bx == x0 { g.round(bx, 2, bw, UI_BAR - 5, 5, C_SELECT); }
+                ui.label_in(rect(bx, 2, bw, UI_BAR - 5), ui_part(bar, i), ui.fnt, C_INK, 1);
+                bx += bw;
+            }
+        }
+        ui_shadow(g, rect(x, y, w, tall));
+        g.round(x, y, w, tall, 8, C_LINE);
+        g.round(x + 1, y + 1, w - 2, tall - 2, 7, C_FIELD);
+        let old = ui.scroll_begin(rect(x, y, w, tall), h, &pos);
+        var py = 5;
+        for i in 0..n {
+            let line = _piece(items, i, 10);
+            if line == "-" { g.fill(8, py + 4, w - 16, 1, C_HOVER); py += 9; continue; }
+            var r = rect(5, py, w - 10, 26);
+            let off = line.len > 0 && line[0] == '~';
+            let mx = ui.mx - g.ox; let my = ui.my - g.oy;
+            if moved && inside && rect_has(&r, mx, my) { sel = i; if lift { pick = true; } }
+            if sel == i && !off { g.round(r.x, r.y, r.w, r.h, 5, C_SELECT); }
+            if move != 0 && sel == i { if py < pos { pos = py - 5; ui.again = true; } if py + 26 > pos + tall { pos = py + 31 - tall; ui.again = true; } }
+            if line.len > 0 && line[0] == '*' { icon_sign(g, "check", 12, py + 7, 12, C_ACCENT); }
+            let t = str_find_char(line, 9, 0);
+            ui.label_in(rect(32, py, w - 44, 26), _item_text(line), ui.fnt, off ? 0xFFA9B4BE : C_INK, 0);
+            if t >= 0 { ui.label_in(rect(32, py, w - 46, 26), line[t + 1..], ui.fnt, 0xFFA9B4BE, 2); }
+            py += 26;
+        }
+        if moved && !inside { sel = -1; }
+        ui.scroll_end(old);
+        ui.done();
+        if pick && sel >= 0 { let line = _piece(items, sel, 10); if line != "-" && line[0] != '~' { return _item_text(line); } }
+        else if lift && !inside { return ""; }
+    }
+}
+fn ui_piece_count(s: str) -> i32 { var n = 1; for i in 0..s.len { if s[i] == 10 && i < s.len - 1 { n++; } } return n; }
+
+struct TextField { buf: StrBuf, cur: i32, sel: i32, scroll: i32 }
+impl TextField {
+    fn set(self, s: str) { self.buf.clear(); self.buf.add(s); self.cur = s.len; self.sel = s.len; self.scroll = 0; }
+    fn text(self) -> str { return self.buf.str(); }
+    fn index_at(self, f: *Font, x: i32) -> i32 {
+        let s = self.buf.str();
+        var i = 0;
+        var w = 0;
+        var last: *Glyph = null;
+        while i < s.len { let at = i; let k = f.glyph(glyph_next(s, &i)); if last != null { w += glyph_kern(f, last, k); } if w + k.adv / 2 >= x { return at; } w += k.adv; last = k; }
+        return s.len;
+    }
+    fn _cut(self) {                                     // removes the selection
+        let a = min(self.sel, self.cur); let b = max(self.sel, self.cur);
+        memcopy(self.buf.data + a, self.buf.data + b, self.buf.len - b);
+        self.buf.len -= b - a;
+        self.cur = a; self.sel = a;
+    }
+    fn insert(self, s: str) {
+        self._cut();
+        self.buf.reserve(s.len);
+        memcopy(self.buf.data + self.cur + s.len, self.buf.data + self.cur, self.buf.len - self.cur);
+        memcopy(self.buf.data + self.cur, s, s.len);
+        self.buf.len += s.len; self.cur += s.len; self.sel = self.cur;
+    }
+    fn selected(self) -> str { return self.buf.str()[min(self.sel, self.cur)..max(self.sel, self.cur)]; }
+    fn edit(self, e: *Event) -> bool {                  // handles one key; false if it means nothing here
+        let s = self.buf.str();
+        let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0;
+        let had = self.sel != self.cur;
+        if ctrl {
+            match e.key {
+                'a' => { self.sel = 0; self.cur = s.len; return true; }
+                'c', 'x' => { if had { clip_set(self.selected()); if e.key == 'x' { self._cut(); } } return true; }
+                'v' => { let c = clip_get(); var n = 0; while n < c.len && c[n] != 10 && c[n] != 13 { n++; } self.insert(c[..n]); free(c); return true; }
+                else => {}
+            }
+        }
+        match e.key {
+            Key.Left => { if ctrl { while self.cur > 0 && s[self.cur - 1] == ' ' { self.cur--; } while self.cur > 0 && s[self.cur - 1] != ' ' { self.cur--; } } else { self.cur = glyph_back(s, self.cur); } }
+            Key.Right => { if ctrl { while self.cur < s.len && s[self.cur] != ' ' { self.cur++; } while self.cur < s.len && s[self.cur] == ' ' { self.cur++; } } else if self.cur < s.len { glyph_next(s, &self.cur); } }
+            Key.Home, Key.Up => self.cur = 0,
+            Key.End, Key.Down => self.cur = s.len,
+            Key.Backspace => { if !had { self.sel = glyph_back(s, self.cur); } self._cut(); return true; }
+            Key.Delete => { if !had && self.cur < s.len { var n = self.cur; glyph_next(s, &n); self.sel = n; } self._cut(); return true; }
+            else => { if e.ch < 32 || ctrl { return false; } var tmp: [4]u8; self.insert(tmp[..utf8_put(&tmp[0], e.ch)]); return true; }
+        }
+        if (e.mods & Mod.Shift) == 0 { self.sel = self.cur; }
+        return true;
+    }
+}
+fn utf8_back(s: str, at: i32) -> i32 { var i = at; if i > 0 { i--; } while i > 0 && (s[i] & 0xC0) == 0x80 { i--; } return i; }
+fn clip_set(s: str) { sys(50, s); }
+fn clip_get() -> str {                                  // caller frees
+    var none: [1]u8;
+    let n = sys(51, none[..0]);
+    let b = new [max(n, 0)]u8;
+    sys(51, b);
+    return b;
+}
+// Sound: voice 0-3; wave 0 square, 1 triangle, 2 saw, 3 noise, 4 sine; volume 0-255 (0 stops).
+fn sound(voice: i32, wave: i32, volume: i32, hz: f64) { sys(70, voice, wave, volume, (hz * 16) as i32); }

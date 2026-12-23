@@ -1,0 +1,812 @@
+// Letters and signs: shapes, how they become pictures, and how characters combine.
+//
+// Every letter is a set of pen strokes on a grid of 100 units per em (lib/font/*.txt, packed by tools/font.js). The
+// common ones are part of each program (core.bin), other scripts and the colour signs are read from share/font when a text
+// first needs them. A picture is made once per size and style and kept in the Font (lib/gfx.tlw).
+//
+// Text is a row of codes. A code is a character, or something glyph_next makes out of several: a letter with marks, a
+// joined Arabic form, a sign with a skin tone. Whoever walks through text should use glyph_next instead of utf8_next
+// and hand the code only to Font.glyph / Gfx.glyph.
+import "lib/gfx.tlw";
+import "lib/glyph_join.tlw";
+import "lib/glyph_sign.tlw";
+
+const _CORE = embed("lib/font/core.bin");
+var _more: []u8;
+var _got: i32;                                    // files asked for: 1 more.bin, 2 signs.bin
+var glyph_reader: fn(str) -> []u8;                // how to read share/font/NAME; programs need not set it, the kernel can
+
+// ---- the tables ----------------------------------------------------------------------------------------------------
+struct _Range { code: u32, n: u16, at: u16, base: u32 }
+fn glyph_find(file: []u8, code: u32) -> []u8 {         // the drawing of a code, empty if it has none
+    var none: []u8;
+    if file.len < 16 { return none; }
+    let p = file.ptr; let n = *(p as *i32); let r = (p + 4) as *_Range;
+    var lo = 0; var hi = n - 1;
+    while lo < hi { let m = (lo + hi + 1) / 2; if r[m].code <= code { lo = m; } else { hi = m - 1; } }
+    let k = code - r[lo].code;
+    if code < r[lo].code || k >= r[lo].n { return none; }
+    let o = (p + 4 + n * 12) as *u16 + r[lo].at + k;
+    return file[r[lo].base as i32 + o[0]..r[lo].base as i32 + o[1]];
+}
+asm fn _program() -> i32 {                        // 0 in the kernel, which can't call itself (word 1 of a thread block: spec/os.md)
+    lw a0, 4(tp)
+    ret
+}
+fn glyph_read(name: str) -> []u8 {
+    var none: []u8;
+    if glyph_reader != null { return glyph_reader(name); }
+    if _program() == 0 { return none; }
+    for dir in ["/sys/share/font/", "/share/font/"] {       // the second: without the system (tools/tlw.js run)
+        var path: [64]u8; var st: [4]i32;
+        memcopy(&path[0], dir, dir.len); memcopy(&path[dir.len], name, name.len);
+        let full: str = path[..dir.len + name.len];
+        if sys(23, full, &st) < 0 { continue; }
+        let h = sys(20, full, 1);
+        if h < 0 { continue; }
+        let buf = new [st[1]]u8;
+        var n = 0;
+        while n < buf.len { let k = sys(3, h, buf[n..]); if k <= 0 { break; } n += k; }
+        sys(21, h);
+        return buf[..n];
+    }
+    return none;
+}
+fn _get(code: i32) -> []u8 {
+    var d = glyph_find(_CORE, code as u32);
+    if d.len > 0 || code < 0xC0 { return d; }
+    if (_got & 1) == 0 { _got |= 1; _more = glyph_read("more.bin"); }
+    return glyph_find(_more, code as u32);
+}
+fn glyph_has(c: i32) -> bool {                    // is there a drawing, or does it come out as a box with its number?
+    return _get(c).len > 0 || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x2500 && c < 0x25A0) || (c >= 0x2800 && c < 0x2900) || (c >= 0x1D400 && c < 0x1D800) || (c > 0x2300 && sign_known(c));
+}
+fn _shape(code: i32, style: i32) -> []u8 {        // the drawing for a style: some letters have one of their own
+    var d: []u8;
+    if (style & Face.Mono) != 0 { d = glyph_find(_CORE, (code | 0x1000000) as u32); if d.len > 0 { return d; } }
+    if (style & Face.Italic) != 0 {
+        if (style & Face.Serif) != 0 { d = glyph_find(_CORE, (code | 0x4000000) as u32); if d.len > 0 { return d; } }
+        d = glyph_find(_CORE, (code | 0x2000000) as u32); if d.len > 0 { return d; }
+    }
+    if (style & Face.Serif) != 0 && (style & Face.Mono) == 0 { d = glyph_find(_CORE, (code | 0x3000000) as u32); if d.len > 0 { return d; } }
+    return _get(code);
+}
+
+// ---- from strokes to segments ------------------------------------------------------------------------------------------
+enum _Ink { Pen = 0, Fill, Carve }
+struct GlyphSeg { x0: f64, y0: f64, x1: f64, y1: f64, r: f64, ink: i32 }
+struct _Key { at: f64, to: f64, edge: bool }      // a height or a stem that should fall on the pixel grid; edge: of a filled shape
+struct _Keys { k: [24]_Key, n: i32 }
+struct _Work { segs: Vec<GlyphSeg>, kx: _Keys, ky: _Keys, marks: [6]i32, nm: i32, adv: i32, pen: i32, ink: i32, wide: bool, flat: bool }
+var _w: _Work;                                    // the glyph being read, in units
+var _px: Vec<GlyphSeg>;                               // the picture being made, in pixels
+
+// Quarter arcs, a little squarer than an ellipse: reads better at small sizes. cos, sin per step.
+const _ARC: [18]f64 = [1.0, 0.0, 0.98231, 0.22234, 0.92975, 0.41325, 0.84384, 0.58232, 0.72699, 0.72699, 0.58232, 0.84384, 0.41325, 0.92975, 0.22234, 0.98231, 0.0, 1.0];
+
+impl _Keys {
+    fn add(self, v: f64, edge: bool) {
+        var i = self.n;
+        for j in 0..self.n { if abs(self.k[j].at - v) < 1.2 { return; } }
+        if i == 24 { return; }
+        while i > 0 && self.k[i - 1].at > v { self.k[i] = self.k[i - 1]; i--; }
+        self.k[i] = _Key { at: v, edge: edge };
+        self.n++;
+    }
+    // Where a value goes when the keys go to their places.
+    fn map(self, v: f64) -> f64 {
+        let n = self.n;
+        if n == 0 { return v; }
+        if v <= self.k[0].at { return v + self.k[0].to - self.k[0].at; }
+        if v >= self.k[n - 1].at { return v + self.k[n - 1].to - self.k[n - 1].at; }
+        var i = 0;
+        while v > self.k[i + 1].at { i++; }
+        let a = &self.k[i]; let b = &self.k[i + 1];
+        return a.to + (v - a.at) * (b.to - a.to) / (b.at - a.at);
+    }
+}
+fn _co(b: u8) -> f64 { return b * 0.5 - 27.5; }
+struct _Mat { sx: f64, sy: f64, dx: f64, dy: f64 }
+fn _seg(m: *_Mat, x0: f64, y0: f64, x1: f64, y1: f64) {
+    _w.segs.push(GlyphSeg { x0: x0 * m.sx + m.dx, y0: y0 * m.sy + m.dy, x1: x1 * m.sx + m.dx, y1: y1 * m.sy + m.dy, ink: _w.ink });
+}
+fn _walk(d: []u8, m: *_Mat, depth: i32) {         // adds the strokes of a drawing
+    if d.len == 0 || depth > 5 { return; }
+    if _w.adv < 0 && d[0] != 255 { _w.adv = d[0]; }
+    var i = 1; var x = 0.0; var y = 0.0;
+    let fill = _w.ink == _Ink.Fill; let wx = abs(m.sx); let wy = abs(m.sy);
+    while i < d.len {
+        let op = d[i] as i32; i++;
+        let n = op & 31;
+        match op >> 5 {
+            1, 2 => {
+                for k in 0..n {
+                    let ex = _co(d[i]); let ey = _co(d[i + 1]); i += 2;
+                    if k > 0 || (op >> 5) == 2 {
+                        _seg(m, x, y, ex, ey);
+                        if ex == x && abs(ey - y) * wy >= 6 { _w.kx.add(x * m.sx + m.dx, _w.ink == _Ink.Fill); }
+                        if ey == y && abs(ex - x) * wx >= 5 { _w.ky.add(y * m.sy + m.dy, _w.ink == _Ink.Fill); }
+                    }
+                    x = ex; y = ey;
+                }
+            }
+            3, 4 => {
+                var up = (op >> 5) == 3;
+                for k in 0..n {
+                    let ex = _co(d[i]); let ey = _co(d[i + 1]); i += 2;
+                    var px = x; var py = y;
+                    for j in 1..9 {
+                        let c = _ARC[j * 2]; let s = _ARC[j * 2 + 1];
+                        let qx = up ? ex + (x - ex) * c : x + (ex - x) * s; let qy = up ? y + (ey - y) * s : ey + (y - ey) * c;
+                        _seg(m, px, py, qx, qy); px = qx; py = qy;
+                    }
+                    if abs(ey - y) * wy >= 7 { _w.kx.add((up ? x : ex) * m.sx + m.dx, _w.ink == _Ink.Fill); }
+                    if abs(ex - x) * wx >= 5 { _w.ky.add((up ? ey : y) * m.sy + m.dy, _w.ink == _Ink.Fill); }
+                    x = ex; y = ey; up = !up;
+                }
+            }
+            5 => {
+                for k in 0..n {
+                    let cx = _co(d[i]); let cy = _co(d[i + 1]); let ex = _co(d[i + 2]); let ey = _co(d[i + 3]); i += 4;
+                    var px = x; var py = y;
+                    for j in 1..7 {
+                        let t = j / 6.0; let u = 1 - t;
+                        let qx = u * u * x + 2 * t * u * cx + t * t * ex; let qy = u * u * y + 2 * t * u * cy + t * t * ey;
+                        _seg(m, px, py, qx, qy); px = qx; py = qy;
+                    }
+                    x = ex; y = ey;
+                }
+            }
+            6 => {
+                for k in 0..n {
+                    x = _co(d[i]); y = _co(d[i + 1]); i += 2;
+                    _seg(m, x, y, x, y); _w.kx.add(x * m.sx + m.dx, false); _w.ky.add(y * m.sy + m.dy, false);
+                }
+            }
+            7 => {
+                match n {
+                    1 => { _walk(_get(d[i] | d[i + 1] << 8), m, depth + 1); i += 2; }
+                    2 => {
+                        let sx = ((d[i + 2] as i32) << 24 >> 24) / 100.0; let sy = ((d[i + 3] as i32) << 24 >> 24) / 100.0;   // negative: mirrored
+                        var t = _Mat { sx: m.sx * sx, sy: m.sy * sy, dx: _co(d[i + 4]) * m.sx + m.dx, dy: _co(d[i + 5]) * m.sy + m.dy };
+                        let pen = _w.pen;
+                        _walk(_get(d[i] | d[i + 1] << 8), &t, depth + 1); i += 6;
+                        _w.pen = pen;
+                    }
+                    3 => { if _w.nm < 6 { _w.marks[_w.nm] = 0x300 + d[i]; _w.nm++; } i++; }
+                    4 => { _w.pen = d[i]; i++; }
+                    5 => _w.wide = true,
+                    6 => _w.flat = true,
+                    7 => _w.ink = _Ink.Fill,
+                    8 => _w.ink = _Ink.Pen,
+                    9 => _w.ink = _Ink.Carve,
+                    10 => { if _w.nm < 6 { _w.marks[_w.nm] = d[i] | d[i + 1] << 8; _w.nm++; } i += 2; }
+                    11 => { _walk(_get(d[i] | d[i + 1] << 8 | d[i + 2] << 16), m, depth + 1); i += 3; }
+                    else => return,
+                }
+            }
+            else => return,
+        }
+    }
+    if !fill && _w.ink == _Ink.Fill { _w.ink = _Ink.Pen; }
+}
+// A Korean syllable: its first letter, vowel and last letter, each scaled into its part of the square. Vowels stand
+// to the right, below, or both.
+const _FIRST: [19]u8 = [0, 1, 3, 6, 7, 8, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];     // letters counted from U+3131
+const _LAST: [28]u8 = [0, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29];
+fn _part(k: i32, x: f64, y: f64, w: f64, h: f64) {
+    var m = _Mat { sx: w / 100, sy: h / 100, dx: x, dy: y };
+    _walk(_get(0xF100 + k), &m, 1);
+}
+fn _syllable(n: i32) -> bool {
+    let l = _FIRST[n / 588] as i32; let v = n / 28 % 21; let t = n % 28;
+    if _get(0xF100).len == 0 { return false; }
+    _w.adv = 100; _w.wide = true; _w.pen = t > 0 ? 88 : 94;
+    let below = v == 8 || v == 12 || v == 13 || v == 17 || v == 18; let both = v >= 9 && v <= 16 && !below || v == 19;
+    if t > 0 { _part(_LAST[t], 20, -8, 62, below || both ? 25 : 30); }
+    if below {
+        if t > 0 { _part(l, 22, 54, 56, 29); _part(30 + v, 6, 27, 88, 23); } else { _part(l, 20, 40, 60, 42); _part(30 + v, 5, 0, 90, 36); }
+    } else if both {
+        let h = v < 12 ? 38 : v < 17 ? 43 : 48; let w = v < 12 ? v == 9 ? 30 : v == 10 ? 31 : 50 : v == 14 ? 34 : v == 15 ? 35 : 50;
+        if t > 0 { _part(l, 9, 56, 46, 27); _part(h, 4, 28, 56, 22); _part(w, 62, 27, 34, 58); } else { _part(l, 9, 42, 46, 40); _part(h, 4, 6, 56, 30); _part(w, 62, -9, 34, 94); }
+    } else if t > 0 { _part(l, 8, 38, 46, 42); _part(30 + v, 60, 28, 34, 57); } else { _part(l, 8, 8, 46, 66); _part(30 + v, 60, -9, 34, 94); }
+    return true;
+}
+fn _load(code: i32, style: i32) -> bool {         // reads a glyph into _w
+    _w.segs.clear(); _w.kx.n = 0; _w.ky.n = 0; _w.nm = 0; _w.adv = -1; _w.pen = 100; _w.ink = 0; _w.wide = false; _w.flat = false;
+    if code >= 0xAC00 && code <= 0xD7A3 { return _syllable(code - 0xAC00); }
+    let d = _shape(code, style);
+    if d.len == 0 { return false; }
+    var m = _Mat { sx: 1, sy: 1 };
+    _walk(d, &m, 0);
+    if (style & Face.Serif) != 0 && (style & Face.Mono) == 0 && _has_feet(code) { _feet((style & Face.Italic) != 0); }
+    return true;
+}
+
+// ---- the serif companion ------------------------------------------------------------------------------------------------
+// The same strokes with more contrast (_pens), and thin feet by rule: wherever a straight stroke ends free on one of the
+// lines letters stand on, a level stroke goes to the sides on which nothing joins it; free ends of level strokes get a beak.
+fn _has_feet(c: i32) -> bool {
+    if c < 0x250 { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '1' || c == '4' || (c >= 0xC0 && c != 0xD7 && c != 0xF7); }
+    return (c >= 0x370 && c < 0x530) || (c >= 0x1E00 && c < 0x2000) || (c >= 0xFB00 && c < 0xFB05);
+}
+fn _foot(x0: f64, y0: f64, x1: f64, y1: f64) { _w.segs.push(GlyphSeg { x0: x0, y0: y0, x1: x1, y1: y1 }); }
+fn _feet(italic: bool) {
+    let n = _w.segs.len; var lean = 0.0; var out = 0.0; var most = 0.0; var tall = 0.0;
+    for &q in _w.segs.items() { most = max(most, max(q.x0, q.x1)); tall = max(tall, max(q.y0, q.y1)); }
+    for i in 0..n * 2 {
+        let s = _w.segs.data; let g = &s[i / 2];  // anew each time: _foot may move the list
+        let x = (i & 1) == 0 ? g.x0 : g.x1; let y = (i & 1) == 0 ? g.y0 : g.y1; let ox = (i & 1) == 0 ? g.x1 : g.x0; let oy = (i & 1) == 0 ? g.y1 : g.y0;
+        let dx = abs(ox - x); let dy = abs(oy - y);
+        if g.ink != _Ink.Pen || dx + dy < 11 { continue; }
+        let steep = dy > dx * 0.7; let top = oy < y;
+        if !steep && dy > 0.5 { continue; }
+        // What else is here: strokes that touch this end, and room to the sides.
+        var left = 30.0; var right = 30.0; var free = true; var joined = 0; let low = y < 45;
+        for j in 0..n {
+            if j == i / 2 { continue; }
+            let q = &s[j];
+            for k in 0..2 {
+                let qx = k == 0 ? q.x0 : q.x1; let qy = k == 0 ? q.y0 : q.y1; let far = k == 0 ? q.x1 : q.x0;
+                if abs(qx - x) < 1.5 && abs(qy - y) < 1.5 { free = false; if far > x + 1 { right = 0; joined++; } else if far < x - 1 { left = 0; joined++; } else { joined = 9; } }
+                else if abs(qy - y) < 9 { if qx > x + 1 { right = min(right, (qx - x) / 2 - 2.5); } else if qx < x - 1 { left = min(left, (x - qx) / 2 - 2.5); } }
+            }
+            if steep && q.y0 == q.y1 && abs(q.y0 - y) < 1.5 && min(q.x0, q.x1) < x - 1 && max(q.x0, q.x1) > x + 1 { joined = 9; }     // on a level stroke
+            if !steep && q.x0 == q.x1 && abs(q.x0 - x) < 1.5 && min(q.y0, q.y1) < y + 1 && max(q.y0, q.y1) > y - 1 { free = false; }
+        }
+        if steep {
+            if joined > 1 || !(abs(y) < 1 || abs(y - 50) < 1 || abs(y - 70) < 1 || abs(y - 74) < 1 || abs(y + 20) < 1) { continue; }
+            let big = most > 0 && (abs(y - 70) < 1 || abs(oy - 70) < 1) && dy > 25; let len = big ? 7.5 : 6.5;
+            var a = min(left, len); var b = min(right, len);
+            if joined == 1 && dx > 1 { if left == 0 { b = min(b, 5.0); } else { a = min(a, 5.0); } }     // the point of an M or N
+            if !big && dx < 1 && top { b = 0; a = min(a + 0.5, 7.0); }                                      // small letters: a flag to the left
+            if !big && dx < 1 && !top && !free { continue; }
+            if italic && !big && dx < 1 { if top { b = 0; } else { a = 0; if x < most - 12 { continue; } } }
+            if a < 1.5 { a = 0; } if b < 1.5 { b = 0; }
+            if a + b == 0 { continue; }
+            let end = !big && top && dx < 1 ? 2.5 : 0.0;
+            g.r += (i & 1) == 0 ? 1.0 : 2.0;      // _put shortens it: its round end is thicker than the foot
+            let air = big ? 6.0 : 4.0;
+            if a > 0 { _foot(x - a, y - end, x, y); lean = max(lean, a - x + air); }
+            if b > 0 { _foot(x, y, x + b, y); out = max(out, x + b - _w.adv + air); }
+            _w.ky.add(y, false);
+        } else if free && dx > 15 && (y < 1 || y > 69 || (abs(y - 50) < 1 && tall < 55)) && dx < 60 {
+            let up = y < 1 ? 11.0 : -11.0; let lead = ox < x ? 1.5 : -1.5;
+            _foot(x, y, x + lead, y + (y > 45 && y < 60 ? -7 : up));
+        }
+    }
+    if lean > 0 || out > 0 {                      // feet need room beside the letter
+        for i in 0.._w.segs.len { let g = _w.segs.at(i); g.x0 += lean; g.x1 += lean; }
+        for i in 0.._w.kx.n { _w.kx.k[i].at += lean; }
+        _w.adv += rint(lean + max(out, 0.0)) as i32;
+    }
+}
+
+// ---- onto the pixel grid --------------------------------------------------------------------------------------------------
+// Heights that all letters share go to whole pixels: 0, 50 (small letters), 70 (capitals).
+fn _zone(y: f64, size: f64) -> f64 {
+    let s = size / 100; let x = floor(s * 50 + 0.5); let c = max(floor(s * 70 + 0.5), x + 1);
+    if y <= 0 { return y * s; }
+    if y <= 50 { return y * x / 50; }
+    if y <= 70 { return x + (y - 50) * (c - x) / 20; }
+    return c + (y - 70) * s;
+}
+// Middle of a line of width p: on a pixel's middle if it is about one or three wide, on an edge if about two.
+fn _odd(p: f64) -> f64 { return p < 1.75 ? 0.5 : p < 2.6 ? 0.0 : (rint(p) as i32 & 1) != 0 ? 0.5 : 0.0; }
+fn _snap(k: *_Keys, pen: f64, odd: f64) {         // keys (already in pixels) to the grid, in order and apart
+    let room = pen < 1.75 ? 2.0 : floor(pen + 0.9) + 1;
+    for i in 0..k.n {
+        let q = &k.k[i]; let o = q.edge ? 0.0 : odd;
+        q.to = floor(q.at - o + 0.5) + o;
+        if i == 0 { continue; }
+        let b = &k.k[i - 1]; let gap = q.at - b.at;
+        if gap < pen * 0.7 { q.to = b.to + gap; }
+        else if q.edge || b.edge { if q.to <= b.to { q.to = b.to + 1; } }
+        else { let least = gap >= room - 0.6 ? room : 1.0; if q.to < b.to + least { q.to = b.to + least; } }
+    }
+}
+struct _Pens { w: f64, h: f64, ox: f64, oy: f64 } // width of upright and of level strokes, their place on the grid
+fn _pens(size: f64, style: i32, share: i32) -> _Pens {
+    var p: _Pens;
+    if (style & Face.Bold) != 0 { p.w = max(size * 0.132, 1.7); p.h = size * 0.112; if p.h > 1.35 && p.h < 1.75 { p.h = size < 14 ? 1.35 : 1.8; } }
+    else { p.w = size > 22 ? size * 0.076 + 0.3 : size * 0.084; p.h = p.w; }
+    if (style & Face.Serif) != 0 { p.w *= 1.06; p.h *= (style & Face.Bold) != 0 ? 0.6 : 0.68; }
+    p.w = max(p.w * share / 100, 0.95); p.h = max(p.h * share / 100, 0.95);
+    p.ox = _odd(p.w); p.oy = _odd(p.h);
+    return p;
+}
+// Radius of the pen for a stroke in direction dx, dy.
+fn _radius(p: *_Pens, dx: f64, dy: f64) -> f64 {
+    if dx == 0 && dy == 0 { return (p.w + p.h) / 4 * 1.32; }
+    let k = abs(dy) / sqrt(dx * dx + dy * dy);
+    return (p.h + (p.w - p.h) * k) / 2;
+}
+struct _Box { x0: f64, y0: f64, x1: f64, y1: f64 }
+var _grid: bool;                                  // fit to pixels; off for glyph_lines
+fn _box_add(b: *_Box, x0: f64, y0: f64, x1: f64, y1: f64) { b.x0 = min(b.x0, min(x0, x1)); b.x1 = max(b.x1, max(x0, x1)); b.y0 = min(b.y0, min(y0, y1)); b.y1 = max(b.y1, max(y0, y1)); }
+// Puts the glyph in _w into the picture at pen position px. *box: around its lines. Returns the advance.
+fn _put(size: f64, style: i32, px: f64, box: *_Box) -> f64 {
+    let s = size / 100; let mono = (style & Face.Mono) != 0; let bold = (style & Face.Bold) != 0;
+    var p = _pens(size, style, _w.pen);
+    var sx = s * (bold ? 1.07 : 1.05); var shift = 0.0;
+    var adv = _w.adv * s * 1.05;
+    if _grid { adv = rint(adv + 0.2); } else { p.oy = 0; }
+    if mono {
+        let cell = _grid ? max(rint(56 * s), 4.0) : 56 * s;
+        let need = _w.adv * s;
+        adv = _w.wide ? cell * 2 : cell; sx = s;
+        if need > adv { sx = s * adv / need; } else { shift = (adv - need) / 2; }
+    } else if _w.wide { adv = _w.adv * s; if _grid { adv = rint(adv); } sx = s; }
+    else if bold { let more = _grid ? floor((size + 9) / 20) : 0.045 * size; adv += more; shift = more * 0.4; }
+    if _grid {
+        for i in 0.._w.kx.n { let k = &_w.kx.k[i]; k.at = k.at * sx + shift; k.to = k.at; }
+        for i in 0.._w.ky.n { let k = &_w.ky.k[i]; k.at = _w.wide ? k.at * s : _zone(k.at, size); k.to = k.at + (k.edge ? 0.0 : p.oy); }
+        if !_w.flat {
+            _snap(&_w.kx, p.w, p.ox);
+            let n = _w.kx.n;
+            if n > 1 && !mono && !_w.wide { let d = _w.kx.k[n - 1].to - _w.kx.k[n - 1].at; if d > 0.95 { adv += rint(d); } }
+            for i in 0.._w.ky.n { let k = &_w.ky.k[i]; k.at += p.oy; }
+            _snap(&_w.ky, p.h, p.oy);
+            for i in 0.._w.ky.n { let k = &_w.ky.k[i]; k.at -= p.oy; }
+        }
+    } else { _w.kx.n = 0; _w.ky.n = 0; }
+    let slant = (style & Face.Italic) != 0 && !_w.wide ? 0.2 : 0.0;
+    *box = _Box { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 };
+    for &g in _w.segs.items() {
+        var y0 = _w.wide || !_grid ? g.y0 * s : _zone(g.y0, size); var y1 = _w.wide || !_grid ? g.y1 * s : _zone(g.y1, size);
+        if _w.ky.n > 0 { y0 = _w.ky.map(y0); y1 = _w.ky.map(y1); } else if g.ink != _Ink.Fill { y0 += p.oy; y1 += p.oy; }
+        let x0 = px + _w.kx.map(g.x0 * sx + shift); let x1 = px + _w.kx.map(g.x1 * sx + shift);
+        _box_add(box, x0, y0, x1, y1);
+        if g.r > 0 && p.w > p.h {                 // stands on a foot (_feet)
+            let cut = min((p.w - p.h) / 2, abs(y1 - y0) / 3); let up = y1 > y0 ? cut : -cut;
+            if g.r != 2 { y0 += up; } if g.r > 1.5 { y1 -= up; }
+        }
+        _ink_seg(&p, g.ink, x0, y0, x1, y1, slant);
+    }
+    if box.x0 > box.x1 { *box = _Box { x0: px + adv * 0.2, y0: 0, x1: px + adv * 0.8, y1: size * 0.5 }; }      // a space: marks can stand on it too
+    return adv;
+}
+fn _ink_seg(p: *_Pens, ink: i32, x0: f64, y0: f64, x1: f64, y1: f64, slant: f64) {
+    let ax = x0 + y0 * slant; let bx = x1 + y1 * slant;
+    _px.push(GlyphSeg { x0: ax, y0: y0, x1: bx, y1: y1, ink: ink, r: ink == _Ink.Fill ? 0.0 : _radius(p, bx - ax, y1 - y0) });
+}
+// Sets a mark on the letter in *box (see lib/font/marks.txt for the ways); from: where its strokes begin in _px.
+struct _Stack { over: f64, under: f64, last: i32, next: i32 }     // what already stands above and below; the last mark above, the one to come
+fn _set_mark(size: f64, style: i32, code: i32, box: *_Box, st: *_Stack, from: i32) {
+    if !_load(code, style) { return; }
+    let how = _w.adv; let s = size / 100; let sx = s * 1.05; let sy = _grid ? max(s, 0.16) : s;
+    var p = _pens(size, style, 100);
+    if !_grid { p.oy = 0; }
+    if (style & Face.Bold) != 0 { p.w *= 0.85; p.ox = _odd(p.w); }
+    var x = (box.x0 + box.x1) / 2; var y = box.y0;
+    let gap = p.h + max(size * 0.055, 0.9);
+    match how {
+        1, 8 => {
+            y = st.over + gap;
+            if (code == 0x302 || code == 0x306) && st.next != 0 && st.next != 0x303 && _sits_above(st.next) { x += (st.next == 0x300 ? 4 : -4) * sx; }
+            if (st.last == 0x302 || st.last == 0x306) && (code == 0x300 || code == 0x301 || code == 0x309) { x += (code == 0x300 ? -23 : 24) * sx; y = st.over - 5 * sy; }   // Vietnamese: side by side
+            if (st.last == 0x313 || st.last == 0x314) && (code == 0x300 || code == 0x301) { x += 6 * sx; y = st.over - 12 * sy; }
+            else if code == 0x313 || code == 0x314 { x -= 3 * sx; }
+            if st.last == 0x308 && (code == 0x300 || code == 0x301) { y = st.over; }
+            if how == 8 { x = box.x1 + 4 * sx; }
+            st.last = code;
+        }
+        2, 9 => { y = st.under - gap; if how == 9 { x = box.x1 + 4 * sx; } }
+        3 => {}
+        4 => { x = box.x0; for i in from.._px.len { let q = _px.at(i); if q.y0 < box.y0 + 0.5 { x = max(x, q.x0); } if q.y1 < box.y0 + 0.5 { x = max(x, q.x1); } } }
+        5 => { x = box.x1 + 2 * sx; y = box.y1 - 4 * sy; }
+        6 => y = (box.y0 + box.y1) / 2,
+        7 => { x = box.x1 + 4 * sx; y = box.y1 - 6 * sy; }
+        10 => { x = box.x0 + sx; y = st.over + gap; }
+        11 => { x = 0; y = 0; }
+        12 => { x = box.x1 - sx; y = st.over + gap; }
+        13 => { x = box.x1 - sx; y = st.under - gap; }
+        16 => { x = box.x1 - 11 * sx; y = st.over + gap; }
+        14 => { x = box.x1 - 13 * sx; y = box.y1; }
+        15 => { x = box.x1 - 13 * sx; y = 0; }
+        else => {}
+    }
+    if _grid && how != 6 && how != 3 && how != 4 && how != 11 && how != 14 && how != 15 { y = floor(y - p.oy + 0.5) + p.oy; }
+    for i in 0.._w.kx.n { let k = &_w.kx.k[i]; k.at = k.at * sx + x; k.to = k.at; }
+    for i in 0.._w.ky.n { let k = &_w.ky.k[i]; k.at = k.at * sy + y; k.to = k.at; }
+    if _grid { _snap(&_w.kx, p.w, p.ox); _snap(&_w.ky, p.h, p.oy); } else { _w.kx.n = 0; _w.ky.n = 0; }
+    let slant = (style & Face.Italic) != 0 ? 0.2 : 0.0;
+    for &g in _w.segs.items() {
+        let x0 = _w.kx.map(g.x0 * sx + x); let x1 = _w.kx.map(g.x1 * sx + x); let y0 = _w.ky.map(g.y0 * sy + y); let y1 = _w.ky.map(g.y1 * sy + y);
+        _ink_seg(&p, g.ink, x0, y0, x1, y1, slant);
+        if how == 1 || how == 12 || how == 16 { st.over = max(st.over, max(y0, y1)); } else if how == 2 || how == 3 || how == 13 { st.under = min(st.under, min(y0, y1)); }
+    }
+}
+fn _dotless(c: i32) -> i32 { return c == 'i' ? 0x131 : c == 'j' ? 0x237 : c == 0x456 ? 0x131 : c == 0x458 ? 0x237 : c; }
+fn _sits_above(m: i32) -> bool { return m < 0x315 || (m >= 0x33D && m <= 0x346) || m >= 0x350; }
+// The styled letters of mathematics (U+1D400 to U+1D7FF): an ordinary letter and a style. Script and black letter look like
+// the serif ones here.
+const _STYLED: [13]u8 = [9, 10, 11, 10, 11, 8, 0, 9, 0, 1, 2, 3, 4];
+const _GREEK: str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΘΣΤΥΦΧΨΩ∇αβγδεζηθικλμνξοπρςστυφχψω∂ϵϑϰϕϱϖ";
+fn _styled(code: i32, style: *i32) -> i32 {
+    let bold = *style & Face.Bold; var k = code - 0x1D400;
+    if k < 676 { *style = _STYLED[k / 52] | bold; return k % 52 < 26 ? 'A' + k % 52 : 'a' + k % 52 - 26; }
+    if k < 680 { *style = Face.Italic | bold; return k == 676 ? 0x131 : 0x237; }
+    if k < 970 { k -= 680; *style = _STYLED[k / 58 == 0 ? 0 : k / 58 == 1 ? 1 : k / 58 == 2 ? 2 : k / 58 == 3 ? 9 : 11] | bold; var i = 0; var c = 0; for j in 0..k % 58 + 1 { c = utf8_next(_GREEK, &i); } return c; }
+    if k < 974 { return 0x3DC; }
+    k -= 974; *style = _STYLED[k / 10 == 0 ? 0 : k / 10 == 3 ? 9 : k / 10 == 4 ? 12 : 8] | bold;
+    return '0' + k % 10;
+}
+// Draws a code with everything that belongs to it into _px. Returns the advance.
+fn _build(size: f64, look: i32, letter: i32) -> f64 {
+    _px.clear();
+    var style = look; var code = letter;
+    if code >= 0x1D400 && code < 0x1D800 { code = _styled(code, &style); }
+    if code >= 0x2500 && (code < 0x25A0 || (code >= 0x2800 && code < 0x2900)) { return _tile(size, style, code); }
+    var c: [CLUSTER]i32; let n = cluster_parts(code, &c);
+    var adv = 0.0; var box: _Box; var st: _Stack; var from = 0; var based = false;
+    for i in 0..n {
+        if based && is_mark(c[i]) { st.next = i + 1 < n ? c[i + 1] : 0; _set_mark(size, style, c[i], &box, &st, from); continue; }
+        from = _px.len;
+        var k = c[i];
+        if (k >> 21) >= 8 { k &= 0x1FFFFF; }     // a sign as plain ink
+        if i + 1 < n && _sits_above(c[i + 1]) { k = _dotless(k); }
+        if is_mark(k) {                          // a mark without a letter: over an empty place
+            box = _Box { x0: size * 0.08, y0: 0, x1: size * 0.42, y1: size * 0.5 }; st = _Stack { over: box.y1, under: 0 };
+            _set_mark(size, style, k, &box, &st, from);
+            if i == 0 { adv = (style & Face.Mono) != 0 ? max(rint(0.56 * size), 4.0) : rint(size * 0.5); }
+            based = true;
+            continue;
+        }
+        if !_load(k, style) { adv += _missing(size, style, k, adv); continue; }
+        var marks = _w.marks; let nm = _w.nm; let greek = k >= 0x386 && k < 0x3AB || k >= 0x1F00 && k < 0x2000;
+        if greek && nm > 0 && _w.kx.n >= 0 && _capital(k) {   // Greek capitals carry their marks in front
+            var b = _w; let front = (nm > 1 && marks[1] != 0x345 ? 20 : 12) * size / 100;
+            adv += _put(size, style, adv + rint(front), &box) + rint(front);
+            var side = _Box { x0: box.x0 - front * 1.3, x1: box.x0 - 1, y0: 0, y1: size * 0.52 };
+            st = _Stack { over: size * 0.5, under: box.y0 };
+            for j in 0..nm { if marks[j] == 0x345 { _set_mark(size, style, marks[j], &box, &st, from); } else { _set_mark(size, style, marks[j], &side, &st, from); } }
+        } else {
+            adv += _put(size, style, adv, &box);
+            st = _Stack { over: box.y1, under: box.y0 };
+            for j in 0..nm { st.next = j + 1 < nm ? marks[j + 1] : 0; _set_mark(size, style, marks[j], &box, &st, from); }
+        }
+        based = true;
+    }
+    return adv;
+}
+fn _capital(c: i32) -> bool { return c < 0x3AB || (c >= 0x1F00 && (c & 15) >= 8); }
+// A character without a drawing: a box with its code point in it, so that one can look it up.
+const _HEX: [16]u16 = [0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7292, 0x7BEF, 0x7BCF, 0x2BED, 0x6BAE, 0x3923, 0x6B6E, 0x79A7, 0x79A4];      // 3 x 5 dots, rows from the top
+fn _bar(x0: f64, y0: f64, x1: f64, y1: f64) {     // a filled rectangle
+    _px.push(GlyphSeg { x0: x0, y0: y0, x1: x0, y1: y1, ink: _Ink.Fill }); _px.push(GlyphSeg { x0: x1, y0: y1, x1: x1, y1: y0, ink: _Ink.Fill });
+}
+fn _east(c: i32) -> bool { return (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xF900 && c < 0xFB00) || (c >= 0x1F000 && c < 0x40000); }     // takes two cells in the terminal
+fn _missing(size: f64, style: i32, code: i32, px: f64) -> f64 {
+    let k = _grid ? max(floor(size / 14), 1.0) : size / 14; let per = code > 0xFFFF ? 3 : 2; let line = max(k * 0.6, 1.0);
+    let w = size < 11 ? floor(size * 0.6) : (per * 4 + 1) * k + 2 * line; let h = size < 11 ? floor(size * 0.8) : 13 * k + 2 * line;
+    var adv = w + 2;
+    if _east(code) && adv < size { adv = _grid ? rint(size) : size; }     // Chinese is written on squares
+    let x = px + (_grid ? floor((adv - w) / 2) : (adv - w) / 2); let y = _grid ? -floor(size * 0.15 + 0.5) : -size * 0.15;
+    _bar(x, y, x + w, y + line); _bar(x, y + h - line, x + w, y + h); _bar(x, y + line, x + line, y + h - line); _bar(x + w - line, y + line, x + w, y + h - line);
+    if size >= 11 {
+        for i in 0..per * 2 {
+            let d = _HEX[(code >> ((per * 2 - 1 - i) * 4)) & 15] as i32;
+            let dx = x + line + k + i % per * 4 * k; let dy = y + h - line - k - i / per * 6 * k;
+            for b in 0..15 { if (d >> (14 - b) & 1) != 0 { let ex = dx + b % 3 * k; let ey = dy - b / 3 * k; _bar(ex, ey - k, ex + k, ey); } }
+        }
+    }
+    if (style & Face.Mono) != 0 { let cell = max(rint(0.56 * size), 4.0); return adv <= cell && !_east(code) ? cell : cell * 2; }
+    return adv;
+}
+
+// Lines, blocks and dots that must meet their neighbours: drawn by rule, over the whole cell.
+// Arms of U+2500 to U+257F: left, right, up, down, two bits each: 1 light, 2 heavy, 3 double.
+const _ARMS: [128]u8 = [
+    5, 10, 80, 160, 5, 10, 80, 160, 5, 10, 80, 160, 68, 72, 132, 136, 65, 66, 129, 130, 20, 24, 36, 40, 17, 18, 33, 34, 84, 88, 100, 148,
+    164, 104, 152, 168, 81, 82, 97, 145, 161, 98, 146, 162, 69, 70, 73, 74, 133, 134, 137, 138, 21, 22, 25, 26, 37, 38, 41, 42, 85, 86, 89, 90,
+    101, 149, 165, 102, 105, 150, 153, 106, 154, 166, 169, 170, 5, 10, 80, 160, 15, 240, 76, 196, 204, 67, 193, 195, 28, 52, 60, 19, 49, 51, 92, 244,
+    252, 83, 241, 243, 79, 197, 207, 31, 53, 63, 95, 245, 255, 68, 65, 17, 20, 0, 0, 0, 1, 16, 4, 64, 2, 32, 8, 128, 9, 144, 6, 96];
+fn _tile(size: f64, style: i32, code: i32) -> f64 {
+    let mono = (style & Face.Mono) != 0; let bold = (style & Face.Bold) != 0;
+    var w = max(rint(0.56 * size), 4.0); if !mono { w = rint(0.6 * size); }
+    let top = floor(size * 0.8 + 0.5) + 1; let bottom = top - max(top + floor(size * 0.21 + 0.5) + 1, floor(size * 1.3 + 0.5)) - (mono ? 1 : 0);   // as Font.ascent and Font.line
+    let h = top - bottom; let t = max(1.0, rint(size * (bold ? 0.1 : 0.07)));
+    let cx = floor((w - t) / 2); let cy = bottom + floor((h - t) / 2);         // lower left corner of a light crossing
+    if code >= 0x2800 {
+        let r = size * 0.075;
+        for i in 0..8 { if (code >> i & 1) != 0 {
+            let col = i == 7 || (i >= 3 && i < 6) ? 1 : 0; let row = i < 6 ? i % 3 : 3;
+            let x = w * (col * 0.5 + 0.25); let y = top - h * (row * 0.25 + 0.125);
+            _px.push(GlyphSeg { x0: x, y0: y, x1: x, y1: y, r: r });
+        } }
+        return w;
+    }
+    if code >= 0x2580 {
+        let k = code - 0x2580; let mx = floor(w / 2 + 0.5); let my = bottom + floor(h / 2 + 0.5);
+        if k == 0 { _bar(0, my, w, top); }
+        else if k <= 8 { _bar(0, bottom, w, bottom + rint(h * k / 8)); }
+        else if k < 16 { _bar(0, bottom, max(rint(w * (16 - k) / 8), 1), top); }
+        else if k == 16 { _bar(mx, bottom, w, top); }
+        else if k < 20 {                         // shades: one, two, three pixels of four
+            for y in 0..h as i32 { for x in 0..w as i32 { let q = (x & 1) | (y & 1) << 1; if k == 17 ? q == ((y & 2) != 0 ? 1 : 0) && (y & 1) == 0 : k == 18 ? ((x + y) & 1) == 0 : q != 3 { _bar(x, bottom + y, x + 1, bottom + y + 1); } } }
+        }
+        else if k == 20 { _bar(0, top - rint(h / 8), w, top); }
+        else if k == 21 { _bar(w - max(rint(w / 8), 1), bottom, w, top); }
+        else {                                   // quarters: 1 upper left 2 upper right 4 lower left 8 lower right
+            let q = ("\x04\x08\x01\x0D\x09\x07\x0B\x02\x06\x0E")[k - 22] as i32;
+            if (q & 1) != 0 { _bar(0, my, mx, top); } if (q & 2) != 0 { _bar(mx, my, w, top); } if (q & 4) != 0 { _bar(0, bottom, mx, my); } if (q & 8) != 0 { _bar(mx, bottom, w, my); }
+        }
+        return w;
+    }
+    let a = _ARMS[code - 0x2500] as i32; let l = a & 3; let r = a >> 2 & 3; let u = a >> 4 & 3; let d = a >> 6;
+    if code >= 0x2571 && code <= 0x2573 {
+        if code != 0x2572 { _px.push(GlyphSeg { x0: 0, y0: bottom, x1: w, y1: top, r: t * 0.5 }); }
+        if code != 0x2571 { _px.push(GlyphSeg { x0: 0, y0: top, x1: w, y1: bottom, r: t * 0.5 }); }
+        return w;
+    }
+    if code >= 0x256D && code <= 0x2570 {        // round corners
+        let x = cx + t / 2; let y = cy + t / 2; let e = min(min(w - x, x), y - bottom); let sx = r != 0 ? 1.0 : -1.0; let sy = u != 0 ? 1.0 : -1.0;
+        var px = x; var py = y + sy * e;
+        for j in 1..9 { let qx = x + sx * e * (1 - _ARC[j * 2]); let qy = y + sy * e * (1 - _ARC[j * 2 + 1]); _px.push(GlyphSeg { x0: px, y0: py, x1: qx, y1: qy, r: t / 2 }); px = qx; py = qy; }
+        if r != 0 { _bar(x + e, cy, w, cy + t); } else { _bar(0, cy, x - e, cy + t); }
+        if u != 0 { _bar(cx, y + e, cx + t, top); } else { _bar(cx, bottom, cx + t, y - e); }
+        return w;
+    }
+    let dashes = code >= 0x2504 && code < 0x2508 ? 3 : code >= 0x2508 && code < 0x250C ? 4 : code >= 0x254C && code < 0x2550 ? 2 : 0;
+    if dashes > 0 {
+        let th = max(l, u) == 2 ? t * 2 + 1 : t; let len = l != 0 ? w : h;
+        for i in 0..dashes {
+            let s = floor(len * i / dashes) + 1; let e = max(floor(len * (i + 1) / dashes) - 1, s + 1);
+            if l != 0 { _bar(s, cy, e, cy + th); } else { _bar(cx, bottom + s, cx + th, bottom + e); }
+        }
+        return w;
+    }
+    let o = t + max(1.0, rint(size * 0.05));      // double lines: this far from the middle
+    let hd = l == 3 || r == 3; let vd = u == 3 || d == 3;
+    for i in 0..2 {
+        let k = i == 0 ? l : r; let k2 = i == 0 ? d : u;
+        for s in 0..(k == 3 ? 2 : k > 0 ? 1 : 0) {   // left and right arms
+            let off = k == 3 ? (s == 0 ? o : -o) : 0.0; let th = k == 2 ? t * 2 + 1 : t; let y = cy + off - (k == 2 ? floor(th / 2) : 0.0);
+            let near = k == 3 ? (s == 0 ? u : d) : u != 0 && d != 0 ? 1 : 0; let far = k == 3 ? (s == 0 ? d : u) : 1;
+            let reach = !vd ? 0.0 : near != 0 ? -o : far != 0 ? o : 0.0;
+            if i == 0 { _bar(0, y, cx + t + reach, y + th); } else { _bar(cx - reach, y, w, y + th); }
+        }
+        for s in 0..(k2 == 3 ? 2 : k2 > 0 ? 1 : 0) {  // down and up
+            let off = k2 == 3 ? (s == 0 ? -o : o) : 0.0; let th = k2 == 2 ? t * 2 + 1 : t; let x = cx + off - (k2 == 2 ? floor(th / 2) : 0.0);
+            let near = k2 == 3 ? (s == 0 ? l : r) : l != 0 && r != 0 ? 1 : 0; let far = k2 == 3 ? (s == 0 ? r : l) : 1;
+            let reach = !hd ? 0.0 : near != 0 ? -o : far != 0 ? o : 0.0;
+            if i == 0 { _bar(x, bottom, x + th, cy + t + reach); } else { _bar(x, cy - reach, x + th, top); }
+        }
+    }
+    return w;
+}
+
+// ---- into a picture -----------------------------------------------------------------------------------------------------------
+// Adds one edge of a filled outline to a table of signed areas; a running sum along each row then gives the coverage.
+fn glyph_edge(t: *f32, w: i32, h: i32, ax: f64, ay: f64, bx: f64, by: f64) {
+    if ay == by { return; }
+    var sign = 1.0; var x0 = ax; var y0 = ay; var x1 = bx; var y1 = by;
+    if y0 > y1 { sign = -1.0; x0 = bx; y0 = by; x1 = ax; y1 = ay; }
+    let k = (x1 - x0) / (y1 - y0);
+    for row in max(floor(y0) as i32, 0)..min(ceil(y1) as i32, h) {
+        let ya = max(y0, row as f64); let yb = min(y1, row + 1.0);
+        var x = x0 + (ya - y0) * k; let end = x0 + (yb - y0) * k;
+        let r = t + row * (w + 2);
+        var left = yb - ya;
+        loop {                                   // from column to column
+            let c = floor(end < x ? x - 1e-9 : x); var to = end;
+            if end > c + 1 { to = c + 1; } else if end < c { to = c; }
+            let part = to == end ? left : abs((to - x) / k);
+            let at = max(0, min(c as i32, w)); let in_ = max(0.0, min(1.0, (x + to) / 2 - c));
+            r[at] = r[at] + sign * part * (1 - in_); r[at + 1] = r[at + 1] + sign * part * in_;
+            left -= part;
+            if to == end { break; }
+            x = to;
+        }
+    }
+}
+fn _paint(g: *Glyph) {                            // _px -> mask
+    var x0 = 1e9; var x1 = -1e9; var y0 = 1e9; var y1 = -1e9; var fills = false; var carve = false;
+    for &q in _px.items() {
+        x0 = min(x0, min(q.x0, q.x1) - q.r); x1 = max(x1, max(q.x0, q.x1) + q.r); y0 = min(y0, min(q.y0, q.y1) - q.r); y1 = max(y1, max(q.y0, q.y1) + q.r);
+        if q.ink == _Ink.Fill { fills = true; } else if q.ink == _Ink.Carve { carve = true; }
+    }
+    if x0 > x1 { return; }
+    let left = floor(x0 - 0.45) as i32; let right = ceil(x1 + 0.45) as i32; let bottom = floor(y0 - 0.45) as i32; let top = ceil(y1 + 0.45) as i32;
+    if right - left > 4000 || top - bottom > 4000 { return; }
+    g.x = left; g.y = top; g.w = right - left; g.h = top - bottom;
+    g.mask = rt_alloc(g.w * g.h);
+    if fills {
+        let t = new [(g.w + 2) * g.h]f32;
+        for &q in _px.items() { if q.ink == _Ink.Fill { glyph_edge(t.ptr, g.w, g.h, q.x0 - left, top - q.y0, q.x1 - left, top - q.y1); } }
+        for j in 0..g.h { var a = 0.0; for i in 0..g.w { a += t[j * (g.w + 2) + i]; g.mask[j * g.w + i] = (min(abs(a), 1.0) * 255 + 0.5) as i32; } }
+        free(t);
+    }
+    for &q in _px.items() { if q.ink == _Ink.Pen { glyph_stroke(g, q, left, top, false); } }
+    if carve { for &q in _px.items() { if q.ink == _Ink.Carve { glyph_stroke(g, q, left, top, true); } } }
+}
+fn glyph_stroke(g: *Glyph, q: *GlyphSeg, left: i32, top: i32, carve: bool) {
+    let ax = q.x0; let ay = q.y0; let r = q.r;
+    let dx = q.x1 - ax; let dy = q.y1 - ay;
+    let l2 = dx * dx + dy * dy; let inv = l2 > 0 ? 1 / l2 : 0.0;
+    let far = (r + 0.5) * (r + 0.5); let near = r > 0.5 ? (r - 0.5) * (r - 0.5) : 0.0;
+    let i0 = max(floor(min(ax, q.x1) - r - 0.5) as i32, left); let i1 = min(ceil(max(ax, q.x1) + r + 0.5) as i32, left + g.w);
+    let j0 = max(floor(min(ay, q.y1) - r - 0.5) as i32, top - g.h); let j1 = min(ceil(max(ay, q.y1) + r + 0.5) as i32, top);
+    for yy in j0..j1 {
+        let row = g.mask + ((top - 1 - yy) * g.w - left);
+        let py = yy + 0.5 - ay;
+        for xx in i0..i1 {
+            let px = xx + 0.5 - ax;
+            let t = max(0.0, min(1.0, (px * dx + py * dy) * inv));
+            let ex = px - t * dx; let ey = py - t * dy;
+            let d = ex * ex + ey * ey;
+            if d >= far { continue; }
+            let v = d <= near ? 255 : min(((r + 0.5 - sqrt(d)) * 255) as i32, 255);
+            if carve { if row[xx] > 255 - v { row[xx] = 255 - v; } }
+            else if v > row[xx] { row[xx] = v; }
+        }
+    }
+}
+
+// ---- making a glyph ----------------------------------------------------------------------------------------------------------------
+fn glyph_make(f: *Font, code: i32, g: *Glyph) {   // called by Font.glyph the first time a code is wanted
+    g.ready = true;
+    if code < 32 || is_unseen(code) { return; }
+    if (wants_colour(code) || (code > 0x2300 && code < 0x3300 && _get(code).len == 0)) && sign_make(f, code, g) { return; }
+    if (code >= 0xE000 && code < 0xF900) || (code >= 0xF0000 && code < 0x110000) { g.adv = f.size; return; }     // private: icons of a font we don't have
+    _grid = true;
+    g.adv = _build(f.size, f.style, code) as i32;
+    if code < 0x250 && code != 'j' && code != '_' && (f.style & Face.Italic) == 0 {     // no ink left of the origin: cells and boxes begin there
+        for &q in _px.items() { if q.x0 < q.r && q.x0 > -1.5 { q.x0 = q.r; } if q.x1 < q.r && q.x1 > -1.5 { q.x1 = q.r; } }
+    }
+    if (f.style & Face.Mono) == 0 { g.left = _side(code, _LEFT, 0); g.right = _side(code, _RIGHT, 0); }
+    _paint(g);
+}
+
+// ---- pairs that stand closer together ---------------------------------------------------------------------------------------------------
+// Letters fall into groups by the shape of their left and right side; a table says how far a pair moves, in 1/100 em.
+const _LEFT: []str = ["T", "VW", "Y", "A", "acdegoqs", "mnpruz", "vwyx", "OCGQ", "'\"", ",.", "-", ")]}?!"];
+const _RIGHT: []str = ["T", "VW", "Y", "FP", "L", "A", "r", "f", "vwy", "KXkx", "DOQ", "beop", "'\"", ",.", "-"];
+const _PAIRS: [180]i8 = [
+//   T   V   Y   A  ace mnr vwy  O   '   ,   -   )
+     0,  0,  0, -7, -9, -7, -6, -2,  0,-10, -8,  0,     // T
+     0,  0,  0, -7, -5, -3, -1, -2,  0, -9, -4,  0,     // V W
+     0,  0,  0, -8, -9, -6, -4, -3,  0,-10, -8,  0,     // Y
+     0,  0,  0, -7, -3,  0,  0, -1,  0,-12, -2,  0,     // F P
+    -9, -7, -9,  0, -1,  0, -5, -3,-10,  0, -4,  0,     // L
+    -7, -7, -8,  0, -1,  0, -4, -3, -7,  0, -1,  0,     // A
+     0,  0,  0, -3, -2,  0,  1,  0,  0, -8, -4,  0,     // r
+     3,  4,  4, -3, -1,  0,  0,  0,  5, -6, -4,  5,     // f
+    -5, -1, -3, -4, -1,  0,  0,  0,  0, -6, -1,  0,     // v w y
+     0,  0,  0,  0, -3,  0, -2, -4,  0,  0, -4,  0,     // K X k x
+    -2, -2, -4, -3,  0,  0,  0,  0,  0, -4,  0,  0,     // D O Q
+    -8, -4, -8, -1,  0,  0, -1,  0, -3, -1,  0,  0,     // b e o p
+     0,  0,  0, -8, -4,  0,  0, -2,  0, -9,  0,  0,     // ' "
+    -9, -9,-10,  0,  0,  0, -5, -3, -7,  0, -5,  0,     // , .
+    -8, -4, -8, -1,  0,  0, -2,  0,  0, -3,  0,  0];    // -
+fn _side(code: i32, groups: []str, depth: i32) -> i32 {
+    var c = code;
+    if c == 0x2019 || c == 0x2018 || c == 0x201C || c == 0x201D { c = '\''; } else if c == 0x2026 { c = '.'; } else if c == 0x2013 || c == 0x2014 { c = '-'; }
+    if c < 128 { for i, g in groups { for k in g { if k == c { return i + 1; } } } return 0; }
+    if c >= PIECE { var p: [CLUSTER]i32; cluster_parts(c, &p); c = p[0]; }
+    let d = glyph_find(_CORE, c as u32);               // the same as another letter, or that letter with marks
+    if depth < 3 && d.len >= 4 && d[0] == 255 && d[1] == (7 << 5 | 1) { return _side(d[2] | d[3] << 8, groups, depth + 1); }
+    return 0;
+}
+fn glyph_kern(f: *Font, a: *Glyph, b: *Glyph) -> i32 {     // pixels to add between two neighbours, mostly negative or 0
+    if a.right == 0 || b.left == 0 { return 0; }
+    let v = _PAIRS[a.right * 12 + b.left - 13] * f.size * 21;
+    return v < 0 ? -((1000 - v) / 2000) : (v + 1000) / 2000;
+}
+
+// ---- drawing ----------------------------------------------------------------------------------------------------------------------------
+fn glyph_draw(q: *Gfx, x: i32, y: i32, g: *Glyph, c: u32) -> i32 {
+    if g.w == 0 { return g.adv; }
+    let r = rect_and(q.clip, rect(x + q.ox + g.x, y + q.oy - g.y, g.w, g.h));
+    if r.w <= 0 { return g.adv; }
+    let sx = r.x - (x + q.ox + g.x); let sy = r.y - (y + q.oy - g.y);
+    let ca = c >> 24;
+    for j in 0..r.h {
+        let d = q.s.px + ((r.y + j) * q.s.stride + r.x);
+        if g.pix != null {                        // a colour sign: only the alpha of c counts
+            let m = g.pix + ((sy + j) * g.w + sx);
+            for i in 0..r.w { let a = (m[i] >> 24) * ca / 255; if a != 0 { d[i] = blend(d[i], m[i], a + (a >> 7)); } }
+            continue;
+        }
+        let m = g.mask + ((sy + j) * g.w + sx);
+        for i in 0..r.w {
+            var a = m[i] as u32;
+            if a == 0 { continue; }
+            if ca != 255 { a = a * ca / 255; }
+            d[i] = a >= 255 ? c : blend(d[i], c, a + (a >> 7));
+        }
+    }
+    return g.adv;
+}
+// Labels with Hebrew or Arabic in them: the codes in the order in which they stand on the screen. A short form of the rules:
+// runs of one direction, digits always from left to right, what is neutral goes with its neighbours or the whole line.
+// (Web pages do it properly: moth/layout_bidi.tlw.)
+fn _turns(s: str) -> bool { for b in s { if b >= 0xD6 && (b <= 0xDB || b == 0xEF) { return true; } } return false; }
+fn _way(code: i32) -> i32 {                       // 0 neutral, 1 from left to right, 2 from right to left, 3 digit
+    var p: [CLUSTER]i32; cluster_parts(code, &p);
+    let c = p[0] & 0x1FFFFF;
+    if (c >= '0' && c <= '9') || (c >= 0x660 && c <= 0x669) || (c >= 0x6F0 && c <= 0x6F9) { return 3; }
+    if c < 0xC0 { return (c | 32) >= 'a' && (c | 32) <= 'z' ? 1 : 0; }
+    if (c >= 0x590 && c < 0x900) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFEFF) || c == 0x200F { return 2; }
+    return (c >= 0x2000 && c < 0x2C00) || (c >= 0x3000 && c < 0x3005) || c >= 0x1F000 ? 0 : 1;
+}
+fn _mirror(c: i32) -> i32 { let t = "()[]{}<>"; for i in 0..8 { if t[i] == c { return t[i ^ 1]; } } return c == 0xAB ? 0xBB : c == 0xBB ? 0xAB : c == 0x2039 ? 0x203A : c == 0x203A ? 0x2039 : c; }
+fn _flip(v: *Vec<i32>, l: *Vec<i32>, least: i32) {        // turns every run of at least this level round
+    var i = 0;
+    while i < v.len {
+        if l.data[i] < least { i++; continue; }
+        var j = i;
+        while j < v.len && l.data[j] >= least { j++; }
+        var a = i; var b = j - 1;
+        while a < b { let t = v.data[a]; v.data[a] = v.data[b]; v.data[b] = t; let k = l.data[a]; l.data[a] = l.data[b]; l.data[b] = k; a++; b--; }
+        i = j;
+    }
+}
+fn glyph_order(s: str, v: *Vec<i32>) {
+    var l: Vec<i32>; defer l.free();
+    var i = 0; var base = 0;
+    while i < s.len { let c = glyph_next(s, &i); let w = _way(c); v.push(c); l.push(w); if base == 0 && w < 3 { base = w; } }
+    if base == 0 { base = 1; }
+    var last = base;                              // direction of the letters before
+    for k in 0..v.len {
+        let w = l.data[k];
+        if w == 1 || w == 2 { last = w; }
+        else if w == 3 { l.data[k] = last == 2 ? 3 : 1; }
+        else {
+            var j = k; while j < v.len && l.data[j] == 0 { j++; }
+            let before = k == 0 ? base : l.data[k - 1] == 3 ? 3 : last; var after = j >= v.len ? base : l.data[j];
+            if after == 3 && last != 2 { after = 1; }
+            let to = before == 3 && after == 3 ? (j == k + 1 && v.data[k] != 32 ? 3 : 2) : (before == 1) == (after == 1) ? (before == 1 ? 1 : 2) : base;
+            for m in k..j { l.data[m] = to; }
+        }
+    }
+    for k in 0..v.len { let w = l.data[k]; l.data[k] = w == 2 ? 1 : w == 3 ? 2 : base == 2 ? 2 : 0; if w == 2 { v.data[k] = _mirror(v.data[k]); } }
+    _flip(v, &l, 2); _flip(v, &l, 1);
+}
+fn glyph_text(q: *Gfx, x: i32, y: i32, s: str, f: *Font, c: u32) -> i32 {
+    if _turns(s) {
+        var v: Vec<i32>; defer v.free();
+        glyph_order(s, &v);
+        var at = x; var last: *Glyph = null;
+        for &k in v.items() { let g = f.glyph(*k); if last != null { at += glyph_kern(f, last, g); } at += glyph_draw(q, at, y, g, c); last = g; }
+        return at;
+    }
+    var i = 0; var px = x; var p: *Glyph = null;
+    while i < s.len {
+        let g = f.glyph(glyph_next(s, &i));
+        if p != null { px += glyph_kern(f, p, g); }
+        px += glyph_draw(q, px, y, g, c); p = g;
+    }
+    return px;
+}
+fn glyph_width(f: *Font, s: str) -> i32 {
+    var i = 0; var w = 0; var p: *Glyph = null;
+    while i < s.len {
+        let g = f.glyph(glyph_next(s, &i));
+        if p != null { w += glyph_kern(f, p, g); }
+        w += g.adv; p = g;
+    }
+    return w;
+}
+fn glyph_fit(f: *Font, s: str, room: i32) -> i32 {     // bytes from the start that fit into so many pixels
+    var i = 0; var w = 0; var p: *Glyph = null;
+    loop {
+        let at = i;
+        if i >= s.len { return at; }
+        let g = f.glyph(glyph_next(s, &i));
+        if p != null { w += glyph_kern(f, p, g); }
+        w += g.adv; p = g;
+        if w > room { return at; }
+    }
+}
+// The strokes of a code for drawing it at any size and angle: x0 y0 x1 y1 of each (y upwards from the baseline)
+// for a font of `size` pixels, not fitted to the pixel grid. Returns the width of the round pen; strokes of
+// length 0 are dots, a third thicker.
+fn glyph_lines(size: f64, style: i32, code: i32, out: *Vec<f64>) -> f64 {
+    if code >= 32 {
+        _grid = false; _build(size, style, code);
+        for &q in _px.items() { if q.ink != _Ink.Carve { out.push(q.x0); out.push(q.y0); out.push(q.x1); out.push(q.y1); } }
+    }
+    return (style & Face.Bold) != 0 ? size * 0.132 : size > 22 ? size * 0.076 + 0.3 : size * 0.084;
+}

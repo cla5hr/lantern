@@ -1,0 +1,189 @@
+// 2D drawing on 32-bit surfaces (0xAABBGGRR) and text in the built-in typeface.
+// Usable in the kernel and in programs. Colours: rgb(r,g,b), rgba(r,g,b,a) or 0xRRGGBB via hexc.
+import "lib/core.tlw";
+import "lib/glyph.tlw";                          // the typeface: shapes, marks, joined letters, colour signs
+
+struct Surface { px: *u32, w: i32, h: i32, stride: i32 }
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+// A drawing context: a surface, a clip rectangle and an origin added to all coordinates.
+struct Gfx { s: Surface, clip: Rect, ox: i32, oy: i32 }
+
+fn rgb(r: i32, g: i32, b: i32) -> u32 { return (0xFF000000 | (b << 16) as u32 | (g << 8) as u32 | r as u32); }
+fn rgba(r: i32, g: i32, b: i32, a: i32) -> u32 { return ((a << 24) | (b << 16) | (g << 8) | r) as u32; }
+fn hexc(c: i32) -> u32 { return rgb((c >> 16) & 255, (c >> 8) & 255, c & 255); }
+fn with_alpha(c: u32, a: i32) -> u32 { return (c & 0xFFFFFF) | ((a << 24) as u32); }
+fn blend(d: u32, c: u32, a: u32) -> u32 {      // c over d with coverage a (0..256)
+    let ia = 256 - a;
+    let rb = ((c & 0xFF00FF) * a + (d & 0xFF00FF) * ia) >> 8 & 0xFF00FF;
+    let g = ((c & 0xFF00) * a + (d & 0xFF00) * ia) >> 8 & 0xFF00;
+    return 0xFF000000 | rb | g;
+}
+fn mix(a: u32, b: u32, t: i32) -> u32 { return blend(a, b, t as u32); }   // t: 0 = a … 256 = b
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect { return Rect { x: x, y: y, w: w, h: h }; }
+fn rect_and(a: Rect, b: Rect) -> Rect {          // inside a whatever b is: also if b's right edge is beyond the integers
+    let x = max(a.x, b.x); let y = max(a.y, b.y); let x1 = min(a.x + a.w, b.x + b.w); let y1 = min(a.y + a.h, b.y + b.h);
+    return Rect { x: x, y: y, w: x1 > x ? x1 - x : 0, h: y1 > y ? y1 - y : 0 };
+}
+fn rect_or(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0 || a.h <= 0 { return b; }
+    if b.w <= 0 || b.h <= 0 { return a; }
+    let x = min(a.x, b.x); let y = min(a.y, b.y);
+    return Rect { x: x, y: y, w: max(a.x + a.w, b.x + b.w) - x, h: max(a.y + a.h, b.y + b.h) - y };
+}
+fn rect_has(r: *Rect, x: i32, y: i32) -> bool { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
+
+fn gfx_on(s: *Surface) -> Gfx { return Gfx { s: *s, clip: rect(0, 0, s.w, s.h) }; }
+
+impl Gfx {
+    // Narrows the clip to r (in current coordinates); returns the old clip for restoring.
+    fn push_clip(self, r: Rect) -> Rect {
+        let old = self.clip;
+        self.clip = rect_and(old, rect(r.x + self.ox, r.y + self.oy, r.w, r.h));
+        return old;
+    }
+    fn fill(self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let a = c >> 24;
+        if a == 0 { return; }
+        let r = rect_and(self.clip, rect(x + self.ox, y + self.oy, w, h));
+        if r.w <= 0 { return; }
+        var p = self.s.px + (r.y * self.s.stride + r.x);
+        for j in 0..r.h {
+            if a == 255 { memfill32(p, c, r.w); }
+            else { let k = a + (a >> 7); for i in 0..r.w { p[i] = blend(p[i], c, k); } }
+            p += self.s.stride;
+        }
+    }
+    fn frame(self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        self.fill(x, y, w, 1, c); self.fill(x, y + h - 1, w, 1, c);
+        self.fill(x, y + 1, 1, h - 2, c); self.fill(x + w - 1, y + 1, 1, h - 2, c);
+    }
+    fn gradient(self, x: i32, y: i32, w: i32, h: i32, top: u32, bottom: u32) {
+        for j in 0..h { self.fill(x, y + j, w, 1, mix(top, bottom, h > 1 ? j * 256 / (h - 1) : 0)); }
+    }
+    fn dot(self, x: i32, y: i32, c: u32, cover: i32) {     // one pixel, cover 0..255
+        let px = x + self.ox; let py = y + self.oy;
+        if !rect_has(&self.clip, px, py) { return; }
+        let p = self.s.px + (py * self.s.stride + px);
+        *p = blend(*p, c, ((c >> 24) * cover as u32 + 128) / 255 * 257 >> 8);
+    }
+    // Rounded rectangle, anti-aliased corners.
+    fn round(self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: u32) {
+        let r = min(rad, min(w, h) / 2);
+        if r <= 0 { self.fill(x, y, w, h, c); return; }
+        self.fill(x, y + r, w, h - 2 * r, c);
+        self.fill(x + r, y, w - 2 * r, r, c);
+        self.fill(x + r, y + h - r, w - 2 * r, r, c);
+        for j in 0..r {
+            for i in 0..r {
+                let k = corner_cover(r, i, j);
+                if k == 0 { continue; }
+                self.dot(x + i, y + j, c, k); self.dot(x + w - 1 - i, y + j, c, k);
+                self.dot(x + i, y + h - 1 - j, c, k); self.dot(x + w - 1 - i, y + h - 1 - j, c, k);
+            }
+        }
+    }
+    fn round_frame(self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: u32) {   // 1 px outline
+        let r = min(rad, min(w, h) / 2);
+        self.fill(x + r, y, w - 2 * r, 1, c); self.fill(x + r, y + h - 1, w - 2 * r, 1, c);
+        self.fill(x, y + r, 1, h - 2 * r, c); self.fill(x + w - 1, y + r, 1, h - 2 * r, c);
+        for j in 0..r {
+            for i in 0..r {
+                let k = corner_cover(r, i, j) - (i > 0 && j > 0 ? corner_cover(r - 1, i - 1, j - 1) : 0);
+                if k <= 0 { continue; }
+                self.dot(x + i, y + j, c, k); self.dot(x + w - 1 - i, y + j, c, k);
+                self.dot(x + i, y + h - 1 - j, c, k); self.dot(x + w - 1 - i, y + h - 1 - j, c, k);
+            }
+        }
+    }
+    fn disc(self, cx: f64, cy: f64, r: f64, c: u32) {
+        let x0 = floor(cx - r - 1) as i32; let y0 = floor(cy - r - 1) as i32;
+        let n = ceil(r * 2 + 3) as i32;
+        for j in y0..y0 + n { for i in x0..x0 + n {
+            let dx = i + 0.5 - cx; let dy = j + 0.5 - cy;
+            let k = r + 0.5 - sqrt(dx * dx + dy * dy);
+            if k > 0 { self.dot(i, j, c, k >= 1 ? 255 : (k * 255) as i32); }
+        } }
+    }
+    fn line(self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: u32) {
+        let h = width / 2;
+        let ax = floor(min(x0, x1) - h - 1) as i32; let bx = ceil(max(x0, x1) + h + 1) as i32;
+        let ay = floor(min(y0, y1) - h - 1) as i32; let by = ceil(max(y0, y1) + h + 1) as i32;
+        let dx = x1 - x0; let dy = y1 - y0; let len2 = dx * dx + dy * dy;
+        for j in max(ay, self.clip.y - self.oy)..min(by, self.clip.y + self.clip.h - self.oy) { for i in max(ax, self.clip.x - self.ox)..min(bx, self.clip.x + self.clip.w - self.ox) {
+            let px = i + 0.5 - x0; let py = j + 0.5 - y0;
+            var t = len2 > 0 ? (px * dx + py * dy) / len2 : 0.0;
+            t = max(0.0, min(1.0, t));
+            let ex = px - t * dx; let ey = py - t * dy;
+            let k = h + 0.5 - sqrt(ex * ex + ey * ey);
+            if k > 0 { self.dot(i, j, c, k >= 1 ? 255 : (k * 255) as i32); }
+        } }
+    }
+    // Copies a rectangle of pixels; no transparency.
+    fn blit(self, x: i32, y: i32, src: *Surface, sr: Rect) {
+        let r = rect_and(self.clip, rect(x + self.ox, y + self.oy, min(sr.w, src.w - sr.x), min(sr.h, src.h - sr.y)));
+        if r.w <= 0 { return; }
+        let sx = sr.x + r.x - x - self.ox; let sy = sr.y + r.y - y - self.oy;
+        for j in 0..r.h { memcopy(self.s.px + ((r.y + j) * self.s.stride + r.x), src.px + ((sy + j) * src.stride + sx), r.w * 4); }
+    }
+    // Draws pixels using their alpha channel (not premultiplied).
+    fn blit_alpha(self, x: i32, y: i32, src: *Surface, sr: Rect) {
+        let r = rect_and(self.clip, rect(x + self.ox, y + self.oy, min(sr.w, src.w - sr.x), min(sr.h, src.h - sr.y)));
+        if r.w <= 0 { return; }
+        let sx = sr.x + r.x - x - self.ox; let sy = sr.y + r.y - y - self.oy;
+        for j in 0..r.h {
+            let d = self.s.px + ((r.y + j) * self.s.stride + r.x);
+            let s = src.px + ((sy + j) * src.stride + sx);
+            for i in 0..r.w { let c = s[i]; let a = c >> 24; if a == 255 { d[i] = c; } else if a != 0 { d[i] = blend(d[i], c, a + (a >> 7)); } }
+        }
+    }
+    // Text; y is the baseline. Returns the x after the last character.
+    fn text(self, x: i32, y: i32, s: str, f: *Font, c: u32) -> i32 { return glyph_text(self, x, y, s, f, c); }
+    fn glyph(self, x: i32, y: i32, code: i32, f: *Font, c: u32) -> i32 { return glyph_draw(self, x, y, f.glyph(code), c); }
+    // Draws text cut off with an ellipsis at `width`.
+    fn text_fit(self, x: i32, y: i32, s: str, width: i32, f: *Font, c: u32) {
+        if f.width(s) <= width { self.text(x, y, s, f, c); return; }
+        let e = f.glyph(0x2026).adv;
+        let px = self.text(x, y, s[..glyph_fit(f, s, width - e)], f, c);
+        self.glyph(px, y, 0x2026, f, c);
+    }
+}
+// Coverage 0..255 of pixel (i,j) counted from the corner of a square with radius r.
+fn corner_cover(r: i32, i: i32, j: i32) -> i32 {
+    let dx = r - i - 0.5; let dy = r - j - 0.5;
+    let k = r + 0.5 - sqrt(dx * dx + dy * dy);
+    return k <= 0 ? 0 : k >= 1 ? 255 : (k * 255) as i32;
+}
+
+// ---- the typeface --------------------------------------------------------------------
+// Shapes and the way they become pictures: lib/glyph.tlw.
+enum Face { Regular = 0, Bold = 1, Italic = 2, Mono = 4, Serif = 8 }     // may be combined with |
+struct Glyph { mask: *u8, x: i32, y: i32, w: i32, h: i32, adv: i32, ready: bool, left: u8, right: u8, pix: *u32 }  // y = rows above the baseline; left, right: for glyph_kern; pix: a sign with colours of its own, else null
+struct Font { size: i32, style: i32, ascent: i32, descent: i32, line: i32, xheight: i32, ascii: [128]Glyph, more: Map<i32, *Glyph> }
+
+var _fonts: Vec<*Font>;
+// Fonts are cached: asking twice for the same size and style gives the same object.
+fn font(size: i32, style: i32) -> *Font {
+    let sz = max(6, min(size, 400));
+    for f in _fonts.items() { if f.size == sz && f.style == style { return f; } }
+    let f = new Font { size: sz, style: style };
+    f.ascent = (sz * 80 + 50) / 100 + 1;
+    let bold = (style & Face.Bold) != 0;         // large letters reach farther down
+    f.descent = sz < (bold ? 40 : 48) ? (sz * 21 + 50) / 100 + 1 : (sz * (bold ? 27 : 25) + 99) / 100;
+    f.line = max(f.ascent + f.descent, (sz * 130 + 50) / 100);
+    f.xheight = (sz * 50 + 50) / 100;
+    _fonts.push(f);
+    return f;
+}
+impl Font {
+    fn glyph(self, code: i32) -> *Glyph {
+        if code as u32 < 128 { let g = &self.ascii[code]; if !g.ready { glyph_make(self, code, g); } return g; }
+        let p = self.more.get(code);
+        if p != null { return *p; }
+        let g = new Glyph;
+        glyph_make(self, code, g);
+        self.more.put(code, g);
+        return g;
+    }
+    fn width(self, s: str) -> i32 { return glyph_width(self, s); }
+}

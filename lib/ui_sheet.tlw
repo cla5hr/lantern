@@ -1,0 +1,421 @@
+// The sums behind Tally (apps/tally.tlw): cells with numbers, texts and formulas, and files with
+// commas between them.
+//
+//   sheet_put(row, col, "=SUM(A1:A9) * 2");  sheet_work_out();  sheet_at(row, col).num
+//
+// A formula begins with "=": + - * / ^ & %, = <> < > <= >=, "text", A1, A1:C9 in the functions below,
+// $A$1 for a place that stays when the formula is copied. Money keeps its places: 1.50 + 2 is 3.50.
+import "lib/ui_sum.tlw";
+
+const COLS = 52;                     // A to AZ
+const ROWS = 2000;
+enum Kind { Empty, Num, Text, Bad }
+struct Cell { src: str, kind: i32, num: f64, text: str, places: i32, state: i32 }      // text: of a text, or what is wrong. state: 0 not worked out, 1 under way, 2 done
+struct Value { kind: i32, num: f64, text: str, places: i32 }
+var _cells: Map<i32, *Cell>;
+var sheet_rows: i32; var sheet_cols: i32;      // how far it is filled
+var sheet_cut: bool;                 // the last text that came in had more rows or columns than there is room for
+var _keep: Arena;                    // texts made while working things out
+var _level: i32;                     // how deep the sums are nested, over all cells under way
+var _late: *Cell;                    // too deep: this one first, then once more from the top
+
+fn sheet_at(r: i32, c: i32) -> *Cell { return r < 0 || c < 0 || r >= ROWS || c >= COLS ? null : _cells.find(r * COLS + c, null); }
+fn sheet_src(r: i32, c: i32) -> str { let e = sheet_at(r, c); return e == null ? "" : e.src; }
+fn sheet_put(r: i32, c: i32, s: str) {
+    let k = r * COLS + c;
+    var e = _cells.find(k, null);
+    if s.len == 0 { if e != null { free(e.src); free(e); _cells.remove(k); } return; }
+    if e == null { e = new Cell; _cells.put(k, e); } else { free(e.src); }
+    e.src = str_dup(s);
+    sheet_rows = max(sheet_rows, r + 1); sheet_cols = max(sheet_cols, c + 1);
+}
+fn sheet_clear() { for &e in _cells.entries() { if e.used { free(e.val.src); free(e.val); } } _cells.clear(); sheet_rows = 0; sheet_cols = 0; }
+fn sheet_name(sb: *StrBuf, r: i32, c: i32) { if c >= 26 { sb.add_byte('A' + c / 26 - 1); } sb.add_byte('A' + c % 26); if r >= 0 { sb.add_int(r + 1); } }
+// Reads a number as people write it: 1234, 1,234.50, -5, 12%, 3e5. False if it is none.
+fn sheet_number(s: str, v: *f64, places: *i32) -> bool {
+    var i = 0; var n = 0; var out: [40]u8; var dot = -1; var digits = 0;
+    if s.len == 0 || s.len > 38 { return false; }
+    var minus = false;
+    if s[0] == '-' || s[0] == '+' { minus = s[0] == '-'; i = 1; }
+    let part = s.len > 0 && s[s.len - 1] == '%';
+    let end = part ? s.len - 1 : s.len;
+    while i < end {
+        let c = s[i];
+        if is_digit(c) { out[n] = c; n++; digits++; }
+        else if c == '.' && dot < 0 { dot = i; out[n] = c; n++; }
+        else if c == ',' && dot < 0 && digits > 0 && i + 3 < end && is_digit(s[i + 1]) && is_digit(s[i + 2]) && is_digit(s[i + 3]) && (i + 4 >= end || !is_digit(s[i + 4])) {}
+        else if (c == 'e' || c == 'E') && digits > 0 && i + 1 < end && (is_digit(s[i + 1]) || (s[i + 1] == '-' && i + 2 < end)) { while i < end { if !is_digit(s[i]) && (s[i] | 32) != 'e' && s[i] != '-' { return false; } out[n] = s[i]; n++; i++; } break; }
+        else { return false; }
+        i++;
+    }
+    if digits == 0 { return false; }
+    var used = 0;
+    *v = str_to_f64(out[..n], &used);
+    if used != n { return false; }                           // 1e5-3 is the name of something
+    if minus { *v = -*v; }
+    if part { *v = *v / 100; }
+    *places = dot >= 0 && !part ? end - dot - 1 : 0;
+    return true;
+}
+// How a number is shown: ten digits, at least the places it was written with.
+fn sheet_show(sb: *StrBuf, v: f64, places: i32) {
+    let a = abs(v);
+    if a != a || a > 1e300 { sb.add("?"); return; }
+    if a >= 1e15 || (a > 0 && a < 1e-6) { sum_show(sb, v); return; }
+    var p = 0; var top = 1.0;
+    while a >= top && p < 16 { top *= 10; p++; }                 // digits before the point
+    p = max(max(0, 10 - p), min(places, 15 - p));
+    var ten = 1.0; for i in 0..p { ten *= 10; }
+    var n = floor(a * ten + 0.5);
+    let whole = floor(n / ten);
+    var rest = n - whole * ten;
+    var d: [16]u8;
+    for var i = p - 1; i >= 0; i-- { let q = floor(rest / 10); d[i] = ('0' + (rest - q * 10) as i32) as u8; rest = q; }
+    var k = p;
+    while k > min(places, p) && d[k - 1] == '0' { k--; }
+    if v < 0 && n > 0 { sb.add_byte('-'); }
+    if whole < 2e9 { sb.add_int(whole as i32); } else { let hi = floor(whole / 1e9); sb.add_int(hi as i32); fmt_pad(sb, (whole - hi * 1e9) as i32, 9, '0'); }
+    if k > 0 { sb.add_byte('.'); sb.add(d[..k]); }
+    for i in k..min(places, 6) { if i == 0 { sb.add_byte('.'); } sb.add_byte('0'); }
+}
+fn sheet_text(e: *Cell, sb: *StrBuf) {                       // what a cell shows
+    if e == null { return; }
+    match e.kind { Kind.Num => { if e.src[e.src.len - 1] == '%' && e.src[0] != '=' { sb.add(e.src); } else { sheet_show(sb, e.num, e.places); } } Kind.Text, Kind.Bad => { for c in e.text { sb.add_byte(c == 10 ? ' ' : c); } } else => {} }
+}
+
+// ---- formulas ---------------------------------------------------------------------------------
+struct _Sum { s: str, i: i32, bad: str, nest: i32 }
+fn _oops(p: *_Sum, why: str) -> Value { if p.bad.len == 0 { p.bad = why; } return Value {}; }
+fn _gap(p: *_Sum) { while p.i < p.s.len && is_space(p.s[p.i]) { p.i++; } }
+fn _sees(p: *_Sum, t: str) -> bool { _gap(p); if str_starts(p.s[p.i..], t) { p.i += t.len; return true; } return false; }
+fn _number(p: *_Sum, v: *Value) -> f64 {
+    if v.kind == Kind.Text { var n = 0.0; var k = 0; if v.text.len == 0 { return 0; } if sheet_number(v.text, &n, &k) { return n; } _oops(p, "not a number"); return 0; }
+    return v.num;
+}
+fn _words(v: *Value) -> str { if v.kind == Kind.Text { return v.text; } if v.kind == Kind.Empty { return ""; } var sb: StrBuf; sheet_show(&sb, v.num, v.places); let r = _keep.dup(sb.str()); sb.free(); return r; }
+fn _num(v: f64, places: i32) -> Value { return Value { kind: Kind.Num, num: v, places: places }; }
+fn _compare(p: *_Sum) -> Value {
+    var a = _join(p);
+    loop {
+        _gap(p);
+        let op = _sees(p, "<=") ? 1 : _sees(p, ">=") ? 2 : _sees(p, "<>") ? 3 : _sees(p, "<") ? 4 : _sees(p, ">") ? 5 : _sees(p, "=") ? 6 : 0;
+        if op == 0 { return a; }
+        var b = _join(p);
+        var d = 0;
+        if a.kind == Kind.Text || b.kind == Kind.Text { d = _fold_cmp(_words(&a), _words(&b)); } else { d = a.num < b.num ? -1 : a.num > b.num ? 1 : 0; }
+        a = _num((op == 1 && d <= 0) || (op == 2 && d >= 0) || (op == 3 && d != 0) || (op == 4 && d < 0) || (op == 5 && d > 0) || (op == 6 && d == 0) ? 1 : 0, 0);
+    }
+}
+fn _fold_cmp(a: str, b: str) -> i32 { for i in 0..min(a.len, b.len) { let d = to_lower(a[i]) - to_lower(b[i]); if d != 0 { return d; } } return a.len - b.len; }
+fn _join(p: *_Sum) -> Value {
+    var a = _plus(p);
+    while _sees(p, "&") { var b = _plus(p); let t = str_cat(_words(&a), _words(&b)); a = Value { kind: Kind.Text, text: _keep.dup(t) }; free(t); }
+    return a;
+}
+fn _plus(p: *_Sum) -> Value {
+    var a = _times(p);
+    loop {
+        let op = _sees(p, "+") ? 1 : _sees(p, "-") ? -1 : 0;
+        if op == 0 { return a; }
+        var b = _times(p);
+        a = _num(_number(p, &a) + _number(p, &b) * op, max(a.places, b.places));
+    }
+}
+fn _times(p: *_Sum) -> Value {
+    var a = _power(p);
+    loop {
+        let op = _sees(p, "*") ? 1 : _sees(p, "/") ? 2 : 0;
+        if op == 0 { return a; }
+        var b = _power(p);
+        let x = _number(p, &a); let y = _number(p, &b);
+        if op == 1 { a = _num(x * y, max(a.places, b.places)); } else { if y == 0 && p.bad.len == 0 { _oops(p, "divided by 0"); } a = _num(y == 0 ? 0 : x / y, 0); }
+    }
+}
+fn _power(p: *_Sum) -> Value {
+    if p.nest > 60 { return _oops(p, "too deep"); }
+    p.nest++; _level++;
+    let v = _power2(p);
+    p.nest--; _level--;
+    return v;
+}
+fn _power2(p: *_Sum) -> Value {
+    if _sees(p, "-") { var v = _power(p); return _num(-_number(p, &v), v.places); }
+    if _sees(p, "+") { return _power(p); }
+    var a = _atom(p);
+    while _sees(p, "%") { a = _num(_number(p, &a) / 100, 0); }
+    if _sees(p, "^") { var b = _power(p); a = _num(sum_pow(_number(p, &a), _number(p, &b)), 0); }
+    return a;
+}
+// A name of a cell at i: moves i behind it. fixed: bit 0 the column has a $, bit 1 the row.
+fn sheet_ref(s: str, i: *i32, r: *i32, c: *i32, fixed: *i32) -> bool {
+    var k = *i; var col = 0; var n = 0; *fixed = 0;
+    if k < s.len && s[k] == '$' { *fixed = 1; k++; }
+    while k < s.len && is_alpha(s[k]) { col = col * 26 + to_lower(s[k]) - 'a' + 1; k++; n++; if n > 2 { return false; } }
+    if n == 0 { return false; }
+    if k < s.len && s[k] == '$' { *fixed |= 2; k++; }
+    var row = 0; let from = k;
+    while k < s.len && is_digit(s[k]) && k - from < 5 { row = row * 10 + s[k] - '0'; k++; }
+    if k == from || row == 0 || (k < s.len && (is_alnum(s[k]) || s[k] == '(' || s[k] == '_')) { return false; }
+    *i = k; *r = row - 1; *c = col - 1;
+    return true;
+}
+fn _cell_value(p: *_Sum, r: i32, c: i32) -> Value {
+    if r >= ROWS || c >= COLS { return _oops(p, "no such cell"); }
+    let e = sheet_at(r, c);
+    if e == null { return Value {}; }
+    if e.state != 2 { _work(e); }
+    if _late != null { return _oops(p, "later"); }
+    if e.kind == Kind.Bad { return _oops(p, e.text); }
+    return Value { kind: e.kind, num: e.num, text: e.text, places: e.places };
+}
+fn _atom(p: *_Sum) -> Value {
+    _gap(p);
+    if p.i >= p.s.len { return _oops(p, "not finished"); }
+    let c = p.s[p.i] as i32;
+    if c == '(' { p.i++; let v = _compare(p); if !_sees(p, ")") { _oops(p, ") is missing"); } return v; }
+    if c == '"' {
+        var sb: StrBuf;
+        p.i++;
+        while p.i < p.s.len { if p.s[p.i] == '"' { if p.i + 1 < p.s.len && p.s[p.i + 1] == '"' { p.i++; } else { break; } } sb.add_byte(p.s[p.i]); p.i++; }
+        if p.i >= p.s.len { sb.free(); return _oops(p, "\" is missing"); }
+        p.i++;
+        let t = _keep.dup(sb.str());
+        sb.free();
+        return Value { kind: Kind.Text, text: t };
+    }
+    if is_digit(c) || c == '.' {
+        let a = p.i;
+        while p.i < p.s.len && (is_digit(p.s[p.i]) || p.s[p.i] == '.') { p.i++; }
+        if p.i + 1 < p.s.len && (p.s[p.i] | 32) == 'e' && (is_digit(p.s[p.i + 1]) || p.s[p.i + 1] == '-') { p.i += 2; while p.i < p.s.len && is_digit(p.s[p.i]) { p.i++; } }
+        var v = 0.0; var n = 0;
+        if !sheet_number(p.s[a..p.i], &v, &n) { return _oops(p, "not a number"); }
+        return _num(v, n);
+    }
+    var r = 0; var k = 0; var f = 0;
+    if sheet_ref(p.s, &p.i, &r, &k, &f) { return _cell_value(p, r, k); }
+    let a = p.i;
+    while p.i < p.s.len && (is_alnum(p.s[p.i]) || p.s[p.i] == '_') { p.i++; }
+    let w = p.s[a..p.i];
+    if w.len == 0 { return _oops(p, "I don't understand this"); }
+    if !_sees(p, "(") { if str_eq_fold(w, "true") { return _num(1, 0); } if str_eq_fold(w, "false") { return _num(0, 0); } if str_eq_fold(w, "pi") { return _num(SUM_PI, 0); } return _oops(p, "unknown name"); }
+    return _call_it(p, w);
+}
+// The functions. Those before the "|" take any number of cells, texts and ranges.
+const SHEET_NAMES = "SUM AVERAGE MIN MAX COUNT COUNTA PRODUCT MEDIAN|IF ROUND ABS SQRT INT MOD AND OR NOT POWER EXP LN LOG SIN COS TAN PI LEN UPPER LOWER LEFT RIGHT MID TRIM SUMIF COUNTIF";
+fn _call_it(p: *_Sum, w: str) -> Value {
+    var up: StrBuf;
+    defer up.free();
+    for c in w { up.add_byte(to_upper(c)); }
+    let name = up.str();
+    var v: Vec<Value>;                                       // all values, ranges spread out
+    defer v.free();
+    var part: Vec<i32>;                                      // where each argument begins
+    defer part.free();
+    if !_sees(p, ")") {
+        loop {
+            part.push(v.len);
+            _gap(p);
+            var r = 0; var c = 0; var r2 = 0; var c2 = 0; var f = 0;
+            var i = p.i;
+            if sheet_ref(p.s, &i, &r, &c, &f) && i < p.s.len && p.s[i] == ':' {
+                i++;
+                if !sheet_ref(p.s, &i, &r2, &c2, &f) { return _oops(p, "a range looks like A1:B9"); }
+                p.i = i;
+                for y in min(r, r2)..=min(max(r, r2), sheet_rows - 1) { for x in min(c, c2)..=min(max(c, c2), sheet_cols - 1) { v.push(_cell_value(p, y, x)); } }
+            } else { let bad = p.bad; v.push(_compare(p)); if name == "IF" && bad.len == 0 && part.len > 1 && p.bad.len > 0 { let first = v.get(0); if (part.len == 2) == (_truth(&first) == false) { p.bad = ""; } } }
+            if _sees(p, ")") { break; }
+            if !_sees(p, ",") && !_sees(p, ";") { return _oops(p, ") is missing"); }
+        }
+    }
+    let n = part.len;
+    var sum = 0.0; var count = 0; var lo = 1e300; var hi = -1e300; var times = 1.0; var any = 0; var places = 0;
+    for &x in v.items() { if x.kind != Kind.Empty { any++; } if x.kind == Kind.Num { count++; sum += x.num; times *= x.num; lo = min(lo, x.num); hi = max(hi, x.num); places = max(places, x.places); } }
+    match name {
+        "SUM" => return _num(sum, places), "COUNT" => return _num(count, 0), "COUNTA" => return _num(any, 0),
+        "PRODUCT" => return _num(count > 0 ? times : 0, places),
+        "AVERAGE", "AVG" => { if count == 0 { return _oops(p, "nothing to average"); } return _num(sum / count, places); }
+        "MIN" => return _num(count > 0 ? lo : 0, places), "MAX" => return _num(count > 0 ? hi : 0, places),
+        "MEDIAN" => {
+            if count == 0 { return _oops(p, "no numbers"); }
+            var o: Vec<f64>;
+            for &x in v.items() { if x.kind == Kind.Num { o.push(x.num); } }
+            sort(o.items(), _less_f);
+            let m = count % 2 == 1 ? o.get(count / 2) : (o.get(count / 2 - 1) + o.get(count / 2)) / 2;
+            o.free();
+            return _num(m, places);
+        }
+        "PI" => return _num(SUM_PI, 0),
+        "AND", "OR" => { var all = true; var one = false; for &x in v.items() { if _truth(x) { one = true; } else { all = false; } } return _num((name == "AND" ? all : one) ? 1 : 0, 0); }
+        else => {}
+    }
+    if n == 0 { return _oops(p, "something is missing in ( )"); }
+    var a = v.len > part.get(0) ? v.get(0) : Value {};
+    var b = n > 1 && part.get(1) < v.len ? v.get(part.get(1)) : Value {};
+    let c = n > 2 && part.get(2) < v.len ? v.get(part.get(2)) : Value {};
+    match name {
+        "IF" => return _truth(&a) ? b : n > 2 ? c : _num(0, 0),
+        "NOT" => return _num(_truth(&a) ? 0 : 1, 0),
+        "ROUND" => { var t = 1.0; let k = _number(p, &b) as i32; for q in 0..min(abs(k), 12) { t *= 10; } let x = _number(p, &a); let y = k < 0 ? floor(abs(x) / t + 0.5) * t : floor(abs(x) * t + 0.5 + 1e-9) / t; return _num(x < 0 ? -y : y, max(k, 0)); }
+        "ABS" => return _num(abs(_number(p, &a)), a.places), "INT" => return _num(floor(_number(p, &a)), 0),
+        "SQRT" => { let x = _number(p, &a); return x < 0 ? _oops(p, "root of a negative number") : _num(sqrt(x), 0); }
+        "MOD" => { let x = _number(p, &a); let y = _number(p, &b); return y == 0 ? _oops(p, "divided by 0") : _num(x - floor(x / y) * y, max(a.places, b.places)); }
+        "POWER" => return _num(sum_pow(_number(p, &a), _number(p, &b)), 0),
+        "EXP" => return _num(sum_exp(_number(p, &a)), 0),
+        "LN", "LOG" => { let x = _number(p, &a); return x <= 0 ? _oops(p, "logarithm of nothing") : _num(sum_ln(x) / (name == "LN" ? 1.0 : sum_ln(n > 1 ? _number(p, &b) : 10.0)), 0); }
+        "SIN" => return _num(sum_sin(_number(p, &a)), 0), "COS" => return _num(sum_cos(_number(p, &a)), 0),
+        "TAN" => { let x = _number(p, &a); return _num(sum_sin(x) / sum_cos(x), 0); }
+        "LEN" => return _num(utf8_len(_words(&a)), 0),
+        "UPPER", "LOWER" => { let t = _keep.dup(_words(&a)); for q in 0..t.len { t[q] = (name == "UPPER" ? to_upper(t[q]) : to_lower(t[q])) as u8; } return Value { kind: Kind.Text, text: t }; }
+        "TRIM" => return Value { kind: Kind.Text, text: str_trim(_words(&a)) },
+        "LEFT", "RIGHT", "MID" => {
+            let t = _words(&a); let all = utf8_len(t); let k = max(n > 1 ? _number(p, &b) as i32 : 1, 0);
+            var third = c;
+            let from = name == "LEFT" ? 0 : name == "RIGHT" ? max(all - k, 0) : max(k - 1, 0); let to = name == "MID" ? from + max(_number(p, &third) as i32, 0) : name == "LEFT" ? k : all;
+            var i = 0; var at = 0; var s = t.len; var e = t.len;
+            while i < t.len { if at == from { s = i; } if at == to { e = i; } utf8_next(t, &i); at++; }
+            return Value { kind: Kind.Text, text: s < e ? t[s..e] : "" };
+        }
+        "SUMIF", "COUNTIF" => {                              // (range, ">5" [, what to add])
+            if n < 2 { return _oops(p, "it needs a range and \">5\""); }
+            let end = part.get(1); let want = _words(&b); let other = n > 2 ? part.get(2) : 0;
+            var total = 0.0; var hits = 0; var pl = 0;
+            for q in 0..end { if _fits(&v.data[q], want) { hits++; if other + q < v.len { let x = &v.data[other + q]; if x.kind == Kind.Num { total += x.num; pl = max(pl, x.places); } } } }
+            return name == "SUMIF" ? _num(total, pl) : _num(hits, 0);
+        }
+        else => {}
+    }
+    return _oops(p, "unknown function");
+}
+fn _less_f(a: *f64, b: *f64) -> bool { return *a < *b; }
+fn _truth(v: *Value) -> bool { return v.kind == Kind.Text ? v.text.len > 0 : v.num != 0; }
+fn _fits(v: *Value, want: str) -> bool {
+    var k = 0;
+    while k < want.len && (want[k] == '<' || want[k] == '>' || want[k] == '=') { k++; }
+    let op = want[..k]; let w = str_trim(want[k..]);
+    var n = 0.0; var pl = 0;
+    var d = 0;
+    if sheet_number(w, &n, &pl) { if v.kind != Kind.Num { return op == "<>"; } d = v.num < n ? -1 : v.num > n ? 1 : 0; } else { d = _fold_cmp(_words(v), w); }
+    match op { "", "=" => return d == 0, "<>" => return d != 0, "<" => return d < 0, ">" => return d > 0, "<=" => return d <= 0, ">=" => return d >= 0, else => return false, }
+}
+const RING = "it needs itself";
+fn _work(e: *Cell) {
+    if e.state == 1 { e.kind = Kind.Bad; e.text = RING; e.state = 2; return; }
+    if _level > 120 { _late = e; return; }
+    e.state = 1; e.places = 0;
+    if e.src[0] == '=' && e.src.len > 1 {
+        var p = _Sum { s: e.src, i: 1 };
+        let v = _compare(&p);
+        if _late != null { e.state = 0; return; }
+        _gap(&p);
+        if p.i < p.s.len { _oops(&p, "I don't understand this"); }
+        if e.state == 2 && e.kind == Kind.Bad { return; }      // it met itself on the way
+        if p.bad.len > 0 { e.kind = Kind.Bad; e.text = p.bad; } else { e.kind = v.kind == Kind.Empty ? Kind.Num : v.kind; e.num = v.num; e.text = v.text; e.places = v.places; }
+    }
+    else if sheet_number(e.src, &e.num, &e.places) { e.kind = Kind.Num; e.text = ""; }
+    else { e.kind = Kind.Text; e.text = e.src[0] == '\'' ? e.src[1..] : e.src; }      // '12 is a text
+    e.state = 2;
+}
+fn sheet_work_out() {
+    _keep.free();
+    sheet_rows = 0; sheet_cols = 0;
+    for &e in _cells.entries() { if e.used { e.val.state = 0; sheet_rows = max(sheet_rows, e.key / COLS + 1); sheet_cols = max(sheet_cols, e.key % COLS + 1); } }
+    var wait: Vec<*Cell>;                                    // cells that wait for one further down
+    for r in 0..sheet_rows { for c in 0..sheet_cols {
+        var e = sheet_at(r, c);
+        if e == null || e.state != 0 { continue; }
+        loop {
+            if e.state == 0 { _work(e); }
+            if _late != null { if wait.len > _cells.len { e.kind = Kind.Bad; e.text = RING; e.state = 2; } else { wait.push(e); e = _late; } _late = null; continue; }
+            if wait.len == 0 { break; }
+            e = wait.pop();
+        }
+    } }
+    wait.free();
+}
+// A formula moved by dr, dc: names of cells without $ move along. mr, mc: only rows (columns) from there on move, for
+// inserting and removing; what stood in a removed one becomes "?".  Caller frees.
+fn sheet_moved(s: str, dr: i32, dc: i32, mr: i32, mc: i32) -> str {
+    if s.len == 0 || s[0] != '=' { return str_dup(s); }
+    var sb: StrBuf;
+    var i = 0; var quoted = false;
+    while i < s.len {
+        if s[i] == '"' { quoted = !quoted; }
+        var r = 0; var c = 0; var f = 0;
+        if quoted || (i > 0 && (is_alnum(s[i - 1]) || s[i - 1] == '$' || s[i - 1] == '_')) || !sheet_ref(s, &i, &r, &c, &f) { sb.add_byte(s[i]); i++; continue; }
+        var r2 = 0; var c2 = 0; var f2 = 0; var k = i + 1;
+        let range = i < s.len && s[i] == ':' && sheet_ref(s, &k, &r2, &c2, &f2);
+        if range { i = k; if dr < 0 && mr >= 0 { _shrink(&r, &r2, mr, mr - dr); } if dc < 0 && mc >= 0 { _shrink(&c, &c2, mc, mc - dc); } }
+        _put_ref(&sb, r, c, f, dr, dc, mr, mc);
+        if range { sb.add_byte(':'); _put_ref(&sb, r2, c2, f2, dr, dc, mr, mc); }
+    }
+    return sb.str();
+}
+// a..b loses what stands in from..to; if nothing is left it stays as it is.
+fn _shrink(a: *i32, b: *i32, from: i32, to: i32) {
+    let up = *a <= *b; let lo = up ? a : b; let hi = up ? b : a;
+    if *lo >= from && *hi < to { return; }
+    if *lo >= from && *lo < to { *lo = to; }
+    if *hi >= from && *hi < to { *hi = from - 1; }
+}
+fn _put_ref(sb: *StrBuf, r: i32, c: i32, f: i32, dr: i32, dc: i32, mr: i32, mc: i32) {
+    let whole = mr >= 0 || mc >= 0;
+    let gone = whole && ((dr < 0 && r >= mr && r < mr - dr) || (dc < 0 && c >= mc && c < mc - dc));
+    let nr = whole ? (dr != 0 && r >= mr ? r + dr : r) : f & 2 ? r : r + dr; let nc = whole ? (dc != 0 && c >= mc ? c + dc : c) : f & 1 ? c : c + dc;
+    if gone || nr < 0 || nc < 0 || nr >= ROWS || nc >= COLS { sb.add("gone"); return; }
+    if f & 1 { sb.add_byte('$'); } sheet_name(sb, -1, nc); if f & 2 { sb.add_byte('$'); } sb.add_int(nr + 1);
+}
+
+// ---- files: a line for each row, commas (or ; or tabs) between the cells ---------------------------------
+fn sheet_read(d: str) {
+    sheet_clear();
+    var n: [3]i32;
+    for c in d[..max(0, str_find_char(d, 10, 0))] { if c == ',' { n[0]++; } else if c == ';' { n[1]++; } else if c == 9 { n[2]++; } }
+    let sep = n[2] > n[0] && n[2] >= n[1] ? 9 : n[1] > n[0] ? ';' : ',';
+    sheet_paste(d, 0, 0, sep, null);
+    sheet_work_out();
+}
+// Puts text with separators into the cells from r, c on; put: how (null: sheet_put). Returns how many rows it was.
+fn sheet_paste(d: str, r0: i32, c0: i32, sep: i32, put: fn(i32, i32, str)) -> i32 {
+    var i = str_starts(d, "\xEF\xBB\xBF") ? 3 : 0;
+    var r = r0; var c = c0;
+    var sb: StrBuf;
+    var some = false;
+    sheet_cut = false;
+    while i <= d.len {
+        let ch = i < d.len ? d[i] as i32 : -1;
+        if ch == '"' && sb.len == 0 {                        // "a, b" and "" for one "
+            i++;
+            while i < d.len { if d[i] == '"' { if i + 1 < d.len && d[i + 1] == '"' { i++; } else { break; } } if d[i] != 13 { sb.add_byte(d[i]); } i++; }
+            i++; some = true;
+            continue;
+        }
+        if ch == sep || ch == 10 || ch == -1 {
+            if ch == -1 && !some && sb.len == 0 && c == c0 { break; }
+            let s = str_trim(sb.str());
+            if r < ROWS && c < COLS && (s.len > 0 || put != null) { if put != null { put(r, c, s); } else { sheet_put(r, c, s); } } else if s.len > 0 { sheet_cut = true; }
+            sb.clear(); some = ch == sep;
+            if ch == sep { c++; } else { r++; c = c0; }
+        }
+        else if ch != 13 { sb.add_byte(ch); some = true; }
+        i++;
+    }
+    sb.free();
+    return r - r0;
+}
+fn sheet_write(sb: *StrBuf, r0: i32, c0: i32, r1: i32, c1: i32, sep: i32, shown: bool) {      // the cells as text; shown: results instead of formulas
+    for r in r0..=r1 {
+        var end = c1;
+        if sep == ',' { while end >= c0 && sheet_at(r, end) == null { end--; } }
+        for c in c0..=end {
+            if c > c0 { sb.add_byte(sep); }
+            let e = sheet_at(r, c);
+            if e == null { continue; }
+            var t: StrBuf;
+            if shown { sheet_text(e, &t); } else { t.add(e.src); }
+            let s = t.str();
+            if sep == ',' && (str_find_char(s, ',', 0) >= 0 || str_find_char(s, '"', 0) >= 0 || str_find_char(s, 10, 0) >= 0) { sb.add_byte('"'); for x in s { if x == '"' { sb.add_byte(x); } sb.add_byte(x); } sb.add_byte('"'); } else { sb.add(s); }
+            t.free();
+        }
+        sb.add_byte(10);
+    }
+}

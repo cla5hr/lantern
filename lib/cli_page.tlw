@@ -1,0 +1,136 @@
+// Shows long texts page by page: for more and help.
+//   var p: Pages; p.text = "…"  or  p.from = names of files; pages_show(&p);
+// The text is read as far as it is needed, so an endless one works too.
+import "lib/cli.tlw";
+
+struct Pages {
+    name: str, text: str, from: []str,
+    rows: Vec<str>,              // the lines, cut to the width of the screen; heap copies
+    _in: Lines, _k: i32, _open: bool, _end: bool, _cols: i32
+}
+impl Pages {
+    fn _more(self) -> bool {                      // takes one more line
+        if self._end { return false; }
+        var s: str;
+        if self.from.len == 0 && self.text.len > 0 {
+            if self._k >= self.text.len { self._end = true; return false; }
+            var e = str_find_char(self.text, 10, self._k);
+            if e < 0 { e = self.text.len; }
+            s = self.text[self._k..e]; self._k = e + 1;
+        } else {
+            loop {
+                if !self._open {
+                    if self._k >= max(self.from.len, 1) { self._end = true; return false; }
+                    let nm = self.from.len > 0 ? self.from[self._k] : "";
+                    self._k++;
+                    if !self._in.open(nm) { continue; }
+                    self._open = true;
+                }
+                if self._in.next(&s) { break; }
+                self._in.close(); self._open = false;
+            }
+        }
+        var sb: StrBuf;                           // tabs become spaces; colours count for nothing
+        var i = 0; var x = 0;
+        while i < s.len {
+            if s[i] == 27 { let a = i; i++; if i < s.len && s[i] == '[' { i++; while i < s.len && s[i] < 64 { i++; } } i = min(i + 1, s.len); if s[i - 1] == 'm' { sb.add(s[a..i]); } continue; }
+            if x >= self._cols { self.rows.push(str_dup(sb.str())); sb.clear(); x = 0; }
+            if s[i] == 9 { let n = min(8 - x % 8, self._cols - x); for k in 0..n { sb.add_byte(' '); } x += n; i++; continue; }
+            let a = i;
+            let c = utf8_next(s, &i);
+            if c >= 32 { sb.add(s[a..i]); x++; }
+        }
+        self.rows.push(str_dup(sb.str()));
+        sb.free();
+        return true;
+    }
+    fn fetch(self, n: i32) { while self.rows.len < n && self._more() {} }
+}
+fn _plain(s: str, out: *StrBuf) {                 // without the colours
+    out.clear();
+    var i = 0;
+    while i < s.len { if s[i] == 27 { while i < s.len && s[i] != 'm' { i++; } i++; continue; } out.add_byte(s[i]); i++; }
+}
+fn _seek(p: *Pages, what: str, from: i32, back: bool) -> i32 {
+    var sb: StrBuf;
+    defer sb.free();
+    var i = from;
+    while i >= 0 {
+        p.fetch(i + 1);
+        if i >= p.rows.len { return -1; }
+        _plain(p.rows.get(i), &sb);
+        if find_fold(sb.str(), what, 0) >= 0 { return i; }
+        i += back ? -1 : 1;
+    }
+    return -1;
+}
+fn find_fold(s: str, w: str, from: i32) -> i32 { for i in from..=s.len - w.len { if str_eq_fold(s[i..i + w.len], w) { return i; } } return -1; }
+fn pages_show(p: *Pages) {
+    let alone = !cli_tty || !cli_keys();          // nobody to turn the pages
+    p._cols = cli_tty ? cli_cols() : 0x7FFFFFFF;
+    var h = max(cli_rows() - 1, 2);
+    p.fetch(h + 1);
+    if alone || p.rows.len <= h {
+        var i = 0;
+        loop { p.fetch(i + 1); if i >= p.rows.len { break; } format(&cli_out, p.rows.get(i), "\n"); if cli_out.len > 8000 { cli_flush(); } if i > 0 { free_row(p, i); } i++; }
+        cli_flush();
+        return;
+    }
+    cli_screen(true);
+    var top = 0; var word: StrBuf; var note = "";
+    loop {
+        h = max(cli_rows() - 1, 2);
+        p.fetch(top + h + 1);
+        top = max(0, min(top, p.rows.len - h));
+        var sb: StrBuf;
+        for i in 0..h {
+            cli_at(i, 0);
+            cli_out.add("\x1b[2K");
+            if top + i >= p.rows.len { continue; }
+            let s = p.rows.get(top + i);
+            _plain(s, &sb);
+            var k = word.len > 0 ? find_fold(sb.str(), word.str(), 0) : -1;
+            if k < 0 { format(&cli_out, s, "\x1b[0m"); continue; }
+            var a = 0;
+            while k >= 0 { format(&cli_out, sb.str()[a..k], "\x1b[30;103m", sb.str()[k..k + word.len], "\x1b[0m"); a = k + word.len; k = find_fold(sb.str(), word.str(), a); }
+            cli_out.add(sb.str()[a..]);
+        }
+        cli_at(h, 0);
+        cli_out.add("\x1b[2K\x1b[7m ");
+        if note.len > 0 { cli_out.add(note); } else {
+            if p.name.len > 0 { format(&cli_out, p.name, "  "); }
+            format(&cli_out, top + 1, "-", min(top + h, p.rows.len));
+            if p._end { format(&cli_out, " of ", p.rows.len); }
+        }
+        cli_out.add(" \x1b[0m\x1b[90m  Space on, B back, / search, Q leave\x1b[0m");
+        cli_flush();
+        note = "";
+        sb.free();
+        let key = cli_key(600000);
+        match key {
+            -1, 'q', 'Q', 27, 3 => break,
+            ' ', Key.PageDown, 'f' => { p.fetch(top + 2 * h); if top + h >= p.rows.len && p._end { note = "The end"; } top += h; }
+            'b', 'B', Key.PageUp => top -= h,
+            Key.Enter, Key.Down, 'j' => top++,
+            Key.Up, 'k' => top--,
+            Key.Home, '0' => top = 0,
+            Key.End, 'g', 'G' => { while p._more() { if p.rows.len % 20000 == 0 && cli_key(0) != 0 { break; } } top = p.rows.len; }
+            '/' => {
+                word.clear();
+                loop {
+                    cli_at(h, 0); format(&cli_out, "\x1b[2KSearch: ", word.str(), "\x1b[7m \x1b[0m"); cli_flush();
+                    let c = cli_key(600000);
+                    if c == Key.Enter || c < 0 { break; }
+                    if c == 27 { word.clear(); break; }
+                    if c == Key.Backspace { if word.len == 0 { break; } word.len--; while word.len > 0 && (word.data[word.len] & 0xC0) == 0x80 { word.len--; } }
+                    else if c >= 32 && c != 127 && !(c >= Key.Left && c <= Key.F12) { word.add_char(c & 0x1FFFFF); }
+                }
+                if word.len > 0 { let k = _seek(p, word.str(), top, false); if k >= 0 { top = k; } else { note = "Not found"; } }
+            }
+            'n', 'N' => { if word.len > 0 { let k = _seek(p, word.str(), key == 'n' ? top + 1 : top - 1, key == 'N'); if k >= 0 { top = k; } else { note = "Not found"; } } }
+            else => {}
+        }
+    }
+    cli_screen(false);
+}
+fn free_row(p: *Pages, i: i32) { let s = p.rows.get(i - 1); if s.len > 0 { free(s); } p.rows.set(i - 1, ""); }

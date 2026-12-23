@@ -1,0 +1,481 @@
+// What graphical programs share about files: paths, file types and the programs that open
+// them, settings, and the dialogs for opening and saving.
+import "lib/ui.tlw";
+import "lib/sys_zip.tlw";
+
+// ---- paths ------------------------------------------------------------------------------
+fn ui_path_name(p: str) -> str { return p[str_rfind_char(p, '/') + 1..]; }
+fn ui_path_dir(p: str) -> str { let i = str_rfind_char(p, '/'); return i < 0 ? "." : i == 0 ? "/" : p[..i]; }
+fn ui_path_ext(p: str) -> str { let n = ui_path_name(p); let i = str_rfind_char(n, '.'); return i <= 0 ? "" : n[i + 1..]; }   // without the dot
+fn ui_path_join(dir: str, name: str) -> str {            // caller frees
+    var sb: StrBuf;
+    sb.add(dir);
+    if dir.len == 0 || dir[dir.len - 1] != '/' { sb.add_byte('/'); }
+    sb.add(name);
+    return sb.str();
+}
+// Absolute and without "." and ".."; caller frees.
+fn ui_path_full(p: str) -> str {
+    var here: [512]u8;
+    let cwd = p.len > 0 && p[0] == '/' ? "" : getcwd(here[..]);
+    var sb: StrBuf;
+    for part in 0..2 {
+        let s = part == 0 ? cwd : p;
+        var i = 0;
+        while i < s.len {
+            while i < s.len && s[i] == '/' { i++; }
+            let a = i;
+            while i < s.len && s[i] != '/' { i++; }
+            let w = s[a..i];
+            if w.len == 0 || w == "." { continue; }
+            if w == ".." { while sb.len > 0 && sb.data[sb.len - 1] != '/' { sb.len--; } if sb.len > 0 { sb.len--; } continue; }
+            sb.add_byte('/'); sb.add(w);
+        }
+    }
+    if sb.len == 0 { sb.add_byte('/'); }
+    return sb.str();
+}
+// A name that is still free in dir: "Lamp.txt", "Lamp 2.txt", … Returns the whole path; caller frees.
+fn ui_path_free(dir: str, name: str) -> str {
+    let ext = ui_path_ext(name);
+    let stem = ext.len > 0 ? name[..name.len - ext.len - 1] : name;
+    var k = 1;
+    loop {
+        var sb: StrBuf;
+        sb.add(stem);
+        if k > 1 { format(&sb, " ", k); }
+        if ext.len > 0 { sb.add_byte('.'); sb.add(ext); }
+        let p = ui_path_join(dir, sb.str());
+        sb.free();
+        if !file_exists(p) { return p; }
+        free(p);
+        k++;
+    }
+}
+fn ui_beside(path: str) -> str { var sb: StrBuf; format(&sb, path[..str_rfind_char(path, '/') + 1], ".part-", sys(35)); return sb.str(); }      // a hidden name in the same folder; caller frees
+fn ui_is_dir(p: str) -> bool { var st: Stat; return file_stat(p, &st) >= 0 && st.kind == 2; }
+fn ui_error(code: i32) -> str {
+    match code {
+        Err.NotFound => return "It does not exist (any more).",
+        Err.Exists => return "Something with that name is already there.",
+        Err.NoSpace => return "The disk is full.",
+        Err.IsDir => return "It is a folder.",
+        Err.NotDir => return "Part of the path is not a folder.",
+        Err.NotEmpty => return "The folder is not empty.",
+        Err.ReadOnly => return "This place can only be read.",
+        Err.Denied => return "That is not permitted.",
+        Err.BadArg => return "That name can't be used.",
+        else => return "Something went wrong.",
+    }
+}
+fn ui_size(sb: *StrBuf, n: i32) {                        // "312 bytes", "4.2 KB"
+    if n < 1000 { format(sb, n, n == 1 ? " byte" : " bytes"); return; }
+    let mb = n >= 1000000;
+    let t = mb ? (n + 52429) / 104858 : (n * 10 + 512) / 1024;     // tenths
+    if t < 100 { format(sb, t / 10, ".", t % 10); } else { format(sb, t / 10); }
+    sb.add(mb ? " MB" : " KB");
+}
+
+// ---- dates --------------------------------------------------------------------------------
+const UI_MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December";
+const UI_DAYS = "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday";
+fn _zone() -> i32 { var t: [2]i32; clock(&t); return t[1] * 60; }
+fn ui_now() -> i32 { var t: [2]i32; clock(&t); return t[0] + t[1] * 60; }     // seconds since 1970, local time
+fn ui_days_of(y: i32, m: i32, d: i32) -> i32 {           // days since 1 January 1970; m from 0
+    let yy = m < 2 ? y - 1 : y; let era = yy / 400; let yoe = yy - era * 400;
+    let doy = (153 * (m < 2 ? m + 10 : m - 2) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+fn ui_date_of(days: i32, y: *i32, m: *i32, d: *i32) {
+    let z = days + 719468; let era = z / 146097; let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1; *m = mp < 10 ? mp + 2 : mp - 10; *y = yoe + era * 400 + (*m < 2 ? 1 : 0);
+}
+// The Daybook: a text for each day, named after it.
+const DAYBOOK = "/home/Daybook";
+fn ui_day_name(day: i32) -> str {                        // 2026-12-23; caller frees
+    var y = 0; var m = 0; var d = 0; var sb: StrBuf;
+    ui_date_of(day, &y, &m, &d);
+    fmt_pad(&sb, y, 4, '0'); sb.add_byte('-'); fmt_pad(&sb, m + 1, 2, '0'); sb.add_byte('-'); fmt_pad(&sb, d, 2, '0');
+    return sb.str();
+}
+fn ui_day_of(s: str) -> i32 {                            // from "2026-12-23" or "2026-12-23.txt"; -1: isn't one
+    if s.len < 10 || (s.len > 10 && s[10..] != ".txt") || s[4] != '-' || s[7] != '-' { return -1; }
+    var n: [3]i32; var k = 0;
+    for i in 0..10 { if i == 4 || i == 7 { k++; } else if !is_digit(s[i]) { return -1; } else { n[k] = n[k] * 10 + s[i] - '0'; } }
+    if n[0] < 1970 || n[0] > 2037 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > ui_days_of(n[0] + n[1] / 12, n[1] % 12, 1) - ui_days_of(n[0], n[1] - 1, 1) { return -1; }
+    return ui_days_of(n[0], n[1] - 1, n[2]);
+}
+fn ui_date_text(sb: *StrBuf, time: i32) {                // of a file: "Today, 21:44" or "3 Dec 2026"
+    let t = time + _zone(); let day = t / 86400; let today = ui_now() / 86400;
+    var y = 0; var m = 0; var d = 0;
+    if day == today || day == today - 1 { sb.add(day == today ? "Today, " : "Yesterday, "); fmt_pad(sb, t % 86400 / 3600, 2, '0'); sb.add_byte(':'); fmt_pad(sb, t % 3600 / 60, 2, '0'); return; }
+    ui_date_of(day, &y, &m, &d);
+    format(sb, d, " ", ui_part(UI_MONTHS, m)[..3], " ", y);
+}
+
+// ---- file types -------------------------------------------------------------------------
+struct UiType { exts: str, icon: str, app: str, name: str }
+const UI_TYPES: []UiType = [
+    UiType { exts: "txt md log ini cfg", icon: "text", app: "editor", name: "Text" },
+    UiType { exts: "csv tsv", icon: "table", app: "tally", name: "Table" },
+    UiType { exts: "tlw js css json c h sh", icon: "code", app: "editor", name: "Program text" },
+    UiType { exts: "html htm", icon: "webpage", app: "moth", name: "Web page" },
+    UiType { exts: "glow bmp png gif jpg jpeg webp svg ico", icon: "image", app: "album", name: "Picture" },
+    UiType { exts: "tune", icon: "song", app: "music", name: "Tune" },
+    UiType { exts: "zip", icon: "archive", app: "files", name: "Archive" },
+    UiType { exts: "lx", icon: "program", app: "", name: "Program" }
+];
+fn ui_ext_in(ext: str, list: str) -> bool {              // list: "txt md"; an empty list has everything
+    if list.len == 0 { return true; }
+    var a = 0;
+    while a <= list.len {
+        var b = str_find_char(list, ' ', a);
+        if b < 0 { b = list.len; }
+        if b > a && str_eq_fold(list[a..b], ext) { return true; }
+        a = b + 1;
+    }
+    return false;
+}
+fn ui_type_of(name: str) -> *UiType {                    // null if unknown
+    let e = ui_path_ext(name);
+    if e.len > 0 { for &t in UI_TYPES { if ui_ext_in(e, t.exts) { return t; } } }
+    return null;
+}
+fn ui_file_icon(name: str, dir: bool) -> str { if dir { return "folder"; } let t = ui_type_of(name); return t == null ? "file" : t.icon; }
+fn ui_run(app: str, arg: str) -> i32 {                   // app: "editor" or a path; arg may be empty. pid or an error
+    var sb: StrBuf;
+    if str_find_char(app, '/', 0) >= 0 { sb.add(app); } else { format(&sb, "/sys/apps/", app, ".lx"); }
+    let a: [1]str = [arg];
+    let r = proc_spawn(sb.str(), a[..arg.len > 0 ? 1 : 0], -1, -1);
+    if r > 0 { proc_job(r, 1); }                         // it lives on when we end
+    sb.free();
+    return r;
+}
+// Opens a file, folder or program (full path) the way a double click does. pid or an error.
+fn ui_launch(path: str) -> i32 {
+    var st: Stat;
+    let r = file_stat(path, &st);
+    if r < 0 { return r; }
+    if st.kind == 2 { return ui_run("files", path); }
+    if ui_day_of(ui_path_name(path)) >= 0 && ui_path_dir(path) == DAYBOOK { return ui_run("daybook", path); }
+    let t = ui_type_of(path);
+    if t != null && t.app.len == 0 { return ui_run(path, ""); }
+    return ui_run(t == null ? "editor" : t.app, path);
+}
+
+// ---- settings ---------------------------------------------------------------------------
+// /home/.settings holds one key=value per line. Programs may keep small things there too, with
+// their name in front: "files.view=icons".
+const UI_SETTINGS = "/home/.settings";
+fn _setting_at(t: str, key: str, a: *i32, b: *i32) -> bool {     // the line of a key
+    var i = 0;
+    while i < t.len {
+        var j = str_find_char(t, 10, i);
+        if j < 0 { j = t.len; }
+        if j - i > key.len && t[i + key.len] == '=' && t[i..i + key.len] == key { *a = i; *b = j; return true; }
+        i = j + 1;
+    }
+    return false;
+}
+fn setting_get(key: str, other: str) -> str {            // caller frees
+    let t = file_read(UI_SETTINGS, null);
+    var a = 0; var b = 0;
+    let r = str_dup(_setting_at(t, key, &a, &b) ? str_trim(t[a + key.len + 1..b]) : other);
+    free(t);
+    return r;
+}
+fn setting_is(key: str, value: str) -> bool { let s = setting_get(key, ""); let r = s == value; free(s); return r; }
+fn setting_put(key: str, value: str) -> i32 {
+    let t = file_read(UI_SETTINGS, null);
+    var a = t.len; var b = t.len;
+    _setting_at(t, key, &a, &b);
+    var sb: StrBuf;
+    sb.add(t[..a]);
+    if sb.len > 0 && sb.data[sb.len - 1] != 10 { sb.add_byte(10); }
+    format(&sb, key, "=", value);
+    if b < t.len { sb.add(t[b..]); } else { sb.add_byte(10); }
+    let r = file_write(UI_SETTINGS, sb.str());
+    sb.free(); free(t);
+    return r;
+}
+
+// ---- open and save ------------------------------------------------------------------------
+struct UiPlace { name: str, path: str, icon: str }
+const UI_PLACES: []UiPlace = [
+    UiPlace { name: "Home", path: "/home", icon: "home" },
+    UiPlace { name: "Documents", path: "/home/Documents", icon: "text" },
+    UiPlace { name: "Pictures", path: "/home/Pictures", icon: "image" },
+    UiPlace { name: "Music", path: "/home/Music", icon: "song" },
+    UiPlace { name: "Downloads", path: "/home/Downloads", icon: "downloads" },
+    UiPlace { name: "System", path: "/sys", icon: "disk" },
+    UiPlace { name: "Temporary", path: "/tmp", icon: "clock" }
+];
+// Both return a full path (the caller frees it) or "". start: a folder, or a file to begin with.
+// types: endings to show, "txt md"; empty for all. Saving adds one of them to a name that has none of them.
+fn ui_open_file(ui: *Ui, title: str, start: str, types: str) -> str { return _pick(ui, title, start, types, false); }
+fn ui_save_file(ui: *Ui, title: str, start: str, types: str) -> str { return _pick(ui, title, start, types, true); }
+
+struct _Dir { path: str, list: Vec<DirEntry>, sel: i32, pos: i32 }
+fn _enter(d: *_Dir, path: str, types: str) {              // takes over path
+    var v: Vec<DirEntry>;
+    if dir_list(path, &v) < 0 { free(path); return; }
+    dir_free(&d.list);
+    if d.path.len > 0 { free(d.path); }
+    d.path = path; d.sel = -1; d.pos = 0;
+    var n = 0;
+    for i in 0..v.len {
+        let e = v.get(i);
+        if (e.name.len > 0 && e.name[0] == '.') || (!e.dir && !ui_ext_in(ui_path_ext(e.name), types)) { free(e.name); } else { v.set(n, e); n++; }
+    }
+    v.len = n;
+    d.list = v;
+}
+fn _pick(ui: *Ui, title: str, start: str, types: str, save: bool) -> str {
+    ui_need(ui, 480, 340);
+    var m: UiModal;
+    ui_modal_begin(ui, &m, true);
+    var d: _Dir;
+    var name: TextField;
+    let full = ui_path_full(start.len > 0 ? start : "/home");
+    if ui_is_dir(full) { _enter(&d, str_dup(full), types); } else { name.set(ui_path_name(full)); _enter(&d, str_dup(ui_path_dir(full)), types); }
+    if d.path.len == 0 { _enter(&d, str_dup("/home"), types); }
+    if d.path.len == 0 { _enter(&d, str_dup("/"), types); }
+    free(full);
+    let ending = str_dup(ui_path_ext(name.text())); let plain = ui_type_of(name.text()[..max(name.buf.len - ending.len - 1, 0)]) == null;
+    name.sel = 0;                                        // ready to be typed over, but for the ending
+    if save { let x = ui_path_ext(name.text()).len; name.cur = name.buf.len - (x > 0 ? x + 1 : 0); }
+    ui.focus = (&name) as i32;
+    var got = "";
+    var open = true;
+    while open {
+        if !ui_modal_next(ui, &m) || ui.key() == Key.Escape { break; }
+        let w = min(ui.w - 8, 600); let h = min(ui.h - 8, 420);
+        let lh = h - 76 - 92;
+        var go = false; var into = -1; var up = false; var make = false;
+        var place = "";
+        if d.list.len > 0 && (ui.key() == Key.Up || ui.key() == Key.Down) {
+            d.sel = max(0, min(d.list.len - 1, d.sel + (ui.key() == Key.Up ? -1 : 1)));
+            if d.sel * 26 < d.pos { d.pos = d.sel * 26; }
+            if d.sel * 26 + 30 > d.pos + lh { d.pos = d.sel * 26 + 30 - lh; }
+            if !save || !d.list.at(d.sel).dir { name.set(d.list.at(d.sel).name); }
+            ui.eat();
+        }
+        if ui.key() == Key.Backspace && name.buf.len == 0 { up = true; ui.eat(); }
+        ui_modal_clear(ui, &m);
+        ui_card(ui, w, h, title);
+        let g = &ui.g;
+        var row = 0;
+        for &p in UI_PLACES {
+            let r = rect(12, 46 + row * 30, 124, 28);
+            if r.y + 28 > h - 90 || !file_exists(p.path) { continue; }
+            row++;
+            if ui.row(r, "", d.path == p.path) != 0 { place = p.path; }
+            icon(g, p.icon, r.x + 6, r.y + 5, 18);
+            ui.label_in(rect(r.x + 32, r.y, r.w - 36, 28), p.name, ui.fnt, C_INK, 0);
+        }
+        if ui.tool(rect(146, 42, 28, 28), "up", "Up one folder", false, d.path != "/") { up = true; }
+        if save && ui.tool(rect(176, 42, 28, 28), "newfolder", "New folder", false, true) { make = true; }
+        let px = save ? 212 : 182;
+        ui.label_in(rect(px, 42, w - px - 16, 28), d.path, ui.fnt, C_DIM, 0);
+        let box = rect(146, 76, w - 162, lh);
+        g.round(box.x - 1, box.y - 1, box.w + 2, box.h + 2, 6, C_LINE);
+        g.round(box.x, box.y, box.w, box.h, 5, C_FIELD);
+        let old = ui.scroll_begin(box, d.list.len * 26 + 4, &d.pos);
+        for i in max(0, d.pos / 26 - 1)..min(d.list.len, (d.pos + box.h) / 26 + 1) {
+            let e = d.list.at(i);
+            let r = rect(3, 2 + i * 26, box.w - 16, 26);
+            let k = ui.row(r, "", i == d.sel);
+            icon(g, ui_file_icon(e.name, e.dir), r.x + 6, r.y + 4, 18);
+            ui.label_in(rect(r.x + 32, r.y, r.w - 38, 26), e.name, ui.fnt, C_INK, 0);
+            if k == 0 { continue; }
+            d.sel = i;
+            if !e.dir { name.set(e.name); } else if !save { name.set(""); }
+            if k == 2 { if e.dir { into = i; } else { go = true; } }
+        }
+        ui.scroll_end(old);
+        if d.list.len == 0 { ui.label_in(rect(box.x, box.y, box.w, 60), "Nothing to show here", ui.fnt, C_DIM, 1); }
+        ui.label_in(rect(12, h - 84, 124, 30), save ? "Save as" : "File name", ui.fnt, C_INK, 2);
+        if ui.field(rect(146, h - 84, w - 162, 30), &name, "") { go = true; }
+        if ui.button_is(rect(w - 106, h - 44, 90, 30), save ? "Save" : "Open", true, name.buf.len > 0 || d.sel >= 0) { go = true; }
+        if ui.button(rect(w - 204, h - 44, 90, 30), "Cancel") { open = false; }
+        ui.done();
+
+        if go && name.buf.len == 0 && d.sel >= 0 && d.list.at(d.sel).dir { into = d.sel; }
+        else if go && name.buf.len > 0 {
+            var p = "";
+            if name.text()[0] == '/' { p = ui_path_full(name.text()); }
+            else { let j = ui_path_join(d.path, name.text()); p = ui_path_full(j); free(j); }
+            if save && plain && ending.len > 0 && types.len == 0 && ui_path_ext(p) == ending && ui_type_of(p[..p.len - ending.len - 1]) != null {      // "a.js" typed before the ".txt" that was offered
+                let k = str_dup(p[..p.len - ending.len - 1]); free(p); p = k;
+            }
+            if ui_is_dir(p) { _enter(&d, p, types); name.set(""); ui.again = true; continue; }
+            if save && types.len > 0 && !ui_ext_in(ui_path_ext(p), types) {      // the ending that was offered, or the first one
+                let k = str_find_char(types, ' ', 0);
+                var sb: StrBuf;
+                format(&sb, p, ".", ending.len > 0 && ui_ext_in(ending, types) ? ending : types[..k < 0 ? types.len : k]);
+                free(p); p = sb.str();
+            }
+            let there = file_exists(p);
+            if !save && !there { ui_tell(ui, "Can't open that", "There is no file with this name here."); free(p); }
+            else if save && there && ui_ask(ui, "Replace the file?", "A file with this name is already there. Saving replaces what is in it.", "Replace|Cancel") != 0 { free(p); }
+            else { got = p; open = false; }
+        }
+        if make {
+            let p = ui_path_free(d.path, "New folder");
+            let r = file_mkdir(p);
+            if r < 0 { ui_tell(ui, "No new folder", ui_error(r)); free(p); } else { _enter(&d, p, types); ui.again = true; }
+        }
+        if into >= 0 { _enter(&d, ui_path_join(d.path, d.list.at(into).name), types); if !save { name.set(""); } ui.again = true; }
+        if up { _enter(&d, str_dup(ui_path_dir(d.path)), types); ui.again = true; }
+        if place.len > 0 { _enter(&d, str_dup(place), types); }
+    }
+    dir_free(&d.list);
+    if d.path.len > 0 { free(d.path); }
+    name.buf.free(); if ending.len > 0 { free(ending); }
+    ui_modal_end(ui, &m);
+    return got;
+}
+
+// Tell when there is work that isn't saved, as often as you like: then the browser around us asks before it closes the page.
+var _unsaved: bool;
+fn ui_unsaved(yes: bool) { if yes != _unsaved { _unsaved = yes; host_screen(yes ? HostDo.Unsaved : HostDo.Saved); } }
+
+// ---- the computer around this one ----------------------------------------------------------
+// Files that were dropped on us or chosen after host_ask(…): call ui_take after every Ev.DropFile. It
+// puts what has arrived into dir, never over something that is there, and returns true when nothing
+// more is on its way; then look at files, failed and last, and set *t = UiTake {} for the next time.
+struct UiTake { files: i32, failed: i32, err: i32, last: str, top: str, as_top: str }   // last: full path of what came last on the top level
+fn ui_take(t: *UiTake, dir: str) -> bool {
+    var name: [1100]u8; var d: DropInfo;
+    let buf = new [65536]u8;
+    file_mkdir(dir);
+    loop {
+        let n = drop_next(name[..], &d);
+        if n == 0 { break; }
+        if n < 0 { t.failed++; drop_done(); continue; }
+        // each part of the path becomes a name that can be used here
+        var sb: StrBuf;
+        var a = 0; var folder = name[n - 1] == '/';
+        while a < n {
+            var b = a;
+            while b < n && name[b] != '/' { b++; }
+            let first = sb.len == 0; let part = name[a..b];
+            a = b + 1;
+            if part.len == 0 || part == "." || part == ".." { continue; }
+            var p: StrBuf;
+            let ext = ui_path_ext(part); let tail = ext.len > 0 && ext.len < 12 ? ext.len + 1 : 0;
+            var cut = min(part.len - tail, 55 - tail);
+            while cut > 0 && cut < part.len && (part[cut] & 0xC0) == 0x80 { cut--; }
+            p.add(part[..cut]); p.add(part[part.len - tail..]);
+            for &c in slice_of(p.data, p.len) { if *c < 32 || *c == 127 { *c = '_'; } }
+            if first {
+                if a < n || folder {                        // in a folder: all of it goes to the same new place
+                    if t.top != p.str() || t.top.len == 0 {
+                        if t.top.len > 0 { free(t.top); free(t.as_top); }
+                        t.top = str_dup(p.str()); t.as_top = ui_path_free(dir, p.str());
+                        file_mkdir(t.as_top);
+                    }
+                    sb.add(t.as_top);
+                } else { let q = ui_path_free(dir, p.str()); sb.add(q); free(q); }
+                if t.last.len > 0 { free(t.last); }
+                t.last = str_dup(sb.str());
+            } else { sb.add_byte('/'); sb.add(p.str()); if a < n || folder { file_mkdir(sb.str()); } }
+            p.free();
+        }
+        if !folder && sb.len > 0 {
+            var r = d.size < 0 ? Err.NotFound : file_open(sb.str(), 2);
+            if r >= 0 {
+                let h = r;
+                var at = 0;
+                while at < d.size { let k = drop_read(at, buf); if k <= 0 { r = Err.NotFound; break; } let e = write_all(h, buf[..k]); if e < 0 { r = e; break; } at += k; }
+                file_close(h);
+                if r < 0 { file_remove(sb.str()); }
+            }
+            if r < 0 { t.failed++; t.err = r; } else { t.files++; }
+        }
+        sb.free();
+        drop_done();
+    }
+    free(buf);
+    if d.left + d.coming > 0 { return false; }
+    if t.top.len > 0 { free(t.top); free(t.as_top); t.top = ""; t.as_top = ""; }
+    return true;
+}
+fn ui_took(sb: *StrBuf, t: *UiTake, dir: str) {             // "3 files are now in Downloads", "" if nothing came
+    if t.files == 0 && t.failed == 0 { if t.last.len > 0 { format(sb, "The folder ", ui_path_name(t.last), " is now in ", ui_path_name(dir)); } return; }
+    if t.files == 1 && t.failed == 0 && ui_path_dir(t.last) == dir { format(sb, ui_path_name(t.last), " is now in ", ui_path_name(dir)); return; }
+    if t.files > 0 { format(sb, t.files, t.files == 1 ? " file is" : " files are", " now in ", ui_path_name(dir)); if t.failed > 0 { sb.add(", "); } }
+    if t.failed > 0 { format(sb, t.failed, t.failed == 1 ? " file" : " files", " could not be read"); if t.err == Err.NoSpace { sb.add(": the disk is full"); } }
+}
+// Hands a file to the computer around us, or a folder packed into a zip file. 0 or an error; Err.Denied: nobody there takes files.
+fn ui_give(path: str) -> i32 {
+    var sb: StrBuf;
+    let dir = ui_is_dir(path);
+    let nm = path == "/home" ? "lantern-home" : ui_path_name(path);
+    format(&sb, nm.len == 0 ? "lantern" : nm, dir ? ".zip" : "");
+    var r = host_give(0, sb.str());
+    sb.free();
+    if r < 0 { return r; }
+    if dir {
+        var z: ZipOut;
+        zip_begin(&z, zip_put_host, 0);
+        r = ui_pack(&z, path, "", null);
+        let e = zip_end(&z);
+        r = r < 0 ? r : e;
+    } else {
+        let h = file_open(path, 1);
+        if h < 0 { r = h; }
+        else {
+            let buf = new [262144]u8;
+            loop { let n = sys_read(h, buf); if n <= 0 { r = n; break; } r = host_give(1, buf[..n]); if r < 0 { break; } }
+            free(buf); file_close(h);
+        }
+    }
+    host_give(r < 0 ? 3 : 2, "");
+    return min(r, 0);
+}
+// Adds everything in dir to an archive, with `under` before the names ("" or "notes/"). step (or null) is called with each path.
+fn ui_pack(z: *ZipOut, dir: str, under: str, step: fn(str)) -> i32 {
+    var v: Vec<DirEntry>;
+    var r = dir_list(dir, &v);
+    for &e in v.items() {
+        if r < 0 { break; }
+        if str_starts(e.name, ".part-") || str_starts(e.name, ".saving-") { continue; }     // under way, perhaps this very archive
+        let p = ui_path_join(dir, e.name);
+        var nm: StrBuf; var st: Stat;
+        format(&nm, under, e.name, e.dir ? "/" : "");
+        file_stat(p, &st);
+        if step != null { step(p); }
+        if e.dir { r = zip_add(z, nm.str(), "", st.mtime + _zone()); if r >= 0 { r = ui_pack(z, p, nm.str(), step); } }
+        else { let d = file_read(p, &r); if r >= 0 { r = zip_add(z, nm.str(), d, st.mtime + _zone()); } free(d); }
+        nm.free(); free(p);
+    }
+    dir_free(&v);
+    return r;
+}
+// Unpacks an archive into dir. over: replaces files that are there, otherwise they stay. Returns how many files were written; *bad counts the others.
+fn ui_unpack(d: []u8, dir: str, over: bool, bad: *i32, step: fn(str)) -> i32 {
+    var z: ZipIn; var e: ZipEntry;
+    var n = 0;
+    if !zip_open(d, &z) { return Err.BadArg; }
+    file_mkdir(dir);
+    while zip_next(&z, &e) {
+        if !zip_safe(e.name) { (*bad)++; continue; }
+        let p = ui_path_join(dir, e.dir ? e.name[..e.name.len - 1] : e.name);
+        for i in dir.len + 1..p.len { if p[i] == '/' { file_mkdir(p[..i]); } }
+        if e.dir { file_mkdir(p); }
+        else if over || !file_exists(p) {
+            var o: Vec<u8>; var room: DiskInfo;
+            disk_info(dir, &room);
+            if e.size / 1024 > room.free_kb { free(p); return Err.NoSpace; }     // before it is unpacked: a small archive can hold more than there is memory
+            var r = zip_data(&z, &e, &o) ? 0 : -1;
+            if r == 0 { r = file_write(p, o.items()); if r == Err.NoSpace { file_remove(p); o.free(); free(p); return r; } }
+            if r == 0 { n++; if step != null { step(p); } } else { (*bad)++; }
+            o.free();
+        }
+        free(p);
+    }
+    return n;
+}

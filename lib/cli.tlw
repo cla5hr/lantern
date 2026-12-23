@@ -1,0 +1,229 @@
+// Help for command line tools: options, messages, reading lines, buffered output, colours and
+// keys. A tool looks like this:
+//
+//   fn main(args: []str) -> i32 {
+//       let names = cli_start("wc", "wc [-lwc] [file...]", args, "lwc", "");
+//       for f in names { ... format(&cli_out, n, "\n"); cli_spill(); }
+//       return cli_end(0);
+//   }
+import "lib/std.tlw";
+
+var cli_out: StrBuf;                              // output; written by cli_spill (when much) and cli_end
+var cli_tty: bool;                                // is the output a terminal?
+var cli_failed: i32;                              // exit code once something went wrong
+var _name: str;
+var _usage: str;
+var _flags: [128]bool;
+var _vals: [128]str;
+var _names: Vec<str>;
+
+// Splits the arguments. flags: letters that stand alone, valued: letters followed by a value
+// (-n 5 or -n5). -- ends the options, -h and --help show the usage. Returns the rest.
+fn cli_start(name: str, usage: str, args: []str, flags: str, valued: str) -> []str {
+    _name = name; _usage = usage;
+    cli_tty = pipe_mark(1, -1) > 0;
+    var only = false;
+    var i = 0;
+    while i < args.len {
+        let a = args[i];
+        i++;
+        if only || a.len < 2 || a[0] != '-' || (is_digit(a[1]) && str_find_char(flags, '0', 0) < 0) { _names.push(a); continue; }
+        if a == "--" { only = true; continue; }
+        if a == "--help" { cli_usage(0); }
+        for var k = 1; k < a.len; k++ {
+            let c = a[k] as i32;
+            if str_find_char(valued, c, 0) >= 0 {
+                _flags[c & 127] = true;
+                if k + 1 < a.len { _vals[c & 127] = a[k + 1..]; }
+                else if i < args.len { _vals[c & 127] = args[i]; i++; }
+                else { cli_usage(2); }
+                break;
+            }
+            if str_find_char(flags, c, 0) < 0 { cli_usage(2); }
+            _flags[c & 127] = true;
+        }
+    }
+    return _names.items();
+}
+fn cli_usage(code: i32) { cli_end(0); if code == 0 { println("usage: ", _usage); } else { cli_note("usage: ", _usage); } sys_exit(code); }
+fn cli_has(c: i32) -> bool { return _flags[c & 127]; }
+fn cli_value(c: i32) -> str { return _vals[c & 127]; }
+fn cli_number(c: i32, other: i32) -> i32 {
+    if !cli_has(c) { return other; }
+    var ok = false;
+    let v = parse_int(cli_value(c), &ok);
+    if !ok { cli_usage(2); }
+    return v;
+}
+
+// ---- output -----------------------------------------------------------------------------
+fn cli_flush() { if cli_out.len > 0 { write_all(1, cli_out.str()); cli_out.clear(); } }
+fn cli_spill() { if cli_out.len > 8000 { cli_flush(); } }
+fn cli_end(code: i32) -> i32 { cli_flush(); return code != 0 ? code : cli_failed; }
+// Messages go to handle 2, which is the terminal even inside a pipe.
+fn cli_note(a: str, b: str) { cli_flush(); var sb: StrBuf; format(&sb, _name, ": ", a, b, "\n"); sys_write(2, sb.str()); sb.free(); }
+fn cli_error(what: str, err: i32) { cli_failed = 1; let w = err_text(err); var sb: StrBuf; format(&sb, what, ": "); cli_note(sb.str(), w); sb.free(); }
+fn err_text(e: i32) -> str {
+    match e {
+        Err.NotFound => return "there is no such file",
+        Err.BadArg => return "that doesn't work here",
+        Err.Exists => return "it exists already",
+        Err.NoSpace => return "no space left",
+        Err.IsDir => return "it is a directory",
+        Err.NotDir => return "it is not a directory",
+        Err.NotEmpty => return "the directory is not empty",
+        Err.ReadOnly => return "it is read only",
+        Err.TooMany => return "too many at once",
+        Err.Closed => return "the other end is closed",
+        Err.Denied => return "not permitted (is it in use?)",
+        else => return "unknown trouble",
+    }
+}
+// Colour codes, only on a terminal: 0-7 dark, 8-15 bright, up to 255 (see apps/terminal.tlw).
+fn cli_colour(c: i32) { if cli_tty { format(&cli_out, "\x1b[38;5;", c, "m"); } }
+fn cli_plain() { if cli_tty { cli_out.add("\x1b[0m"); } }
+fn cli_style(s: str) { if cli_tty { cli_out.add(s); } }            // any code
+fn cli_bold() { if cli_tty { cli_out.add("\x1b[1m"); } }
+fn cli_cols() -> i32 { let m = pipe_mark(1, -1) & 0xFFFF; return m > 0 ? m : 80; }
+fn cli_rows() -> i32 { let m = pipe_mark(1, -1) >> 16; return m > 0 ? m : 24; }
+fn cli_pad(sb: *StrBuf, s: str, width: i32) { sb.add(s); for i in utf8_len(s)..width { sb.add_byte(' '); } }
+fn cli_size(sb: *StrBuf, n: i32) {                // 312, 4.2K, 17K, 3.1M
+    if n < 1000 { format(sb, n); return; }
+    var v = n as f64 / 1024;
+    var u = 'K';
+    if v >= 1000 { v /= 1024; u = 'M'; }
+    if v < 9.95 { let t = rint(v * 10) as i32; format(sb, t / 10, ".", t % 10); } else { format(sb, rint(v) as i32); }
+    sb.add_byte(u);
+}
+
+// ---- input ------------------------------------------------------------------------------
+struct Lines { h: i32, buf: StrBuf, at: i32, end: bool }
+impl Lines {
+    // Opens a file ("-" or "" = standard input). Reports a failure itself.
+    fn open(self, path: str) -> bool {
+        memfill(self, 0, sizeof(Lines));
+        if path.len == 0 || path == "-" { return true; }
+        self.h = file_open(path, 1);
+        if self.h < 0 { cli_error(path, self.h); return false; }
+        return true;
+    }
+    // The next line without its newline; valid until the next call.
+    fn next(self, out: *str) -> bool {
+        var from = self.at;
+        loop {
+            let n = str_find_char(self.buf.str(), 10, from);
+            if n >= 0 { *out = self.buf.str()[self.at..n]; self.at = n + 1; return true; }
+            if self.end {
+                *out = self.buf.str()[self.at..];
+                let some = self.at < self.buf.len;
+                self.at = self.buf.len;
+                return some;
+            }
+            memcopy(self.buf.data, self.buf.data + self.at, self.buf.len - self.at);
+            self.buf.len -= self.at; self.at = 0;
+            from = self.buf.len;
+            self.buf.reserve(16384);
+            let k = sys_read(self.h, slice_of(self.buf.data + self.buf.len, 16384));
+            if k <= 0 { self.end = true; } else { self.buf.len += k; }
+        }
+    }
+    fn close(self) { if self.h > 0 { file_close(self.h); } self.buf.free(); }
+}
+// Everything from a file or ("" or "-") standard input. *ok = false after a reported failure.
+fn cli_slurp(path: str, ok: *bool) -> str {
+    *ok = true;
+    if path.len > 0 && path != "-" {
+        var err = 0;
+        let r = file_read(path, &err);
+        if err < 0 { cli_error(path, err); *ok = false; }
+        return r;
+    }
+    var sb: StrBuf;
+    loop { sb.reserve(16384); let k = sys_read(0, slice_of(sb.data + sb.len, 16384)); if k <= 0 { return sb.str(); } sb.len += k; }
+}
+fn path_join(dir: str, name: str) -> str {        // caller frees
+    var sb: StrBuf;
+    sb.add(dir);
+    if dir.len > 0 && dir[dir.len - 1] != '/' { sb.add_byte('/'); }
+    sb.add(name);
+    return sb.str();
+}
+fn path_name(p: str) -> str { var n = p.len; while n > 1 && p[n - 1] == '/' { n--; } return p[str_rfind_char(p[..n], '/') + 1..n]; }
+fn is_dir(p: str) -> bool { var st: Stat; return file_stat(p, &st) >= 0 && st.kind == 2; }
+
+// ---- full screen programs ----------------------------------------------------------------
+// cli_screen(true) clears a separate screen and sends keys unedited; always end with (false).
+// Ctrl+C simply ends the program, the terminal then goes back to normal by itself.
+fn cli_screen(on: bool) { cli_out.add(on ? "\x1b[?1h\x1b[?25l\x1b[2J" : "\x1b[?1l\x1b[?25h"); cli_flush(); }
+fn cli_at(row: i32, col: i32) { format(&cli_out, "\x1b[", row + 1, ";", col + 1, "H"); }
+// Plays a note through the terminal.
+fn cli_beep(hz: i32, ms: i32) { if cli_tty { format(&cli_out, "\x1b]8;", hz, ";", ms, "\x07"); cli_flush(); } }
+// Waits up to ms for a key: a Key code or character, 0 = none, -1 = the input ended. The letters whose numbers are those of
+// keys (U+0100 to U+011A) come with CLI_LETTER added: code & 0x1FFFFF is the character.
+const CLI_LETTER = 0x200000;
+var _keys: i32;                                   // the handle they come from
+// For programs whose standard input may be something else: true if there is a keyboard.
+fn cli_keys() -> bool { if pipe_mark(0, -1) > 0 { return true; } let h = file_open("/dev/keys", 1); if h > 0 { _keys = h; } return h > 0; }
+fn cli_key(ms: i32) -> i32 {
+    let until = time_ms() + ms;
+    loop {
+        let n = pipe_ready(_keys);
+        if n == Err.Closed { return -1; }
+        if n > 0 { break; }
+        let left = until - time_ms();
+        if left <= 0 { return 0; }
+        var e: Event;
+        sys(45, &e, left);                        // news about a pipe comes as an event
+    }
+    let c = _byte();
+    if c == 27 && pipe_ready(_keys) > 0 {             // ESC [ A and friends come in one piece
+        if _byte() != '[' { return 27; }
+        var v = 0;
+        var k = _byte();
+        while is_digit(k) { v = v * 10 + k - '0'; k = _byte(); }
+        match k {
+            'A' => return Key.Up, 'B' => return Key.Down, 'C' => return Key.Right, 'D' => return Key.Left,
+            'H' => return Key.Home, 'F' => return Key.End,
+            '~' => { match v { 3 => return Key.Delete, 5 => return Key.PageUp, 6 => return Key.PageDown, else => return 27, } }
+            else => return 27,
+        }
+    }
+    if c < 0xC0 { return c; }
+    var b: [4]u8;                                 // the rest of a UTF-8 character
+    b[0] = c;
+    let more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+    for i in 1..=more { b[i] = _byte(); }
+    var at = 0;
+    let ch = utf8_next(b[..more + 1], &at);
+    return ch >= Key.Left && ch <= Key.F12 ? ch | CLI_LETTER : ch;
+}
+fn _byte() -> i32 { var b: [1]u8; return sys_read(_keys, b) == 1 ? b[0] as i32 : -1; }
+
+// ---- dates ------------------------------------------------------------------------------
+struct Date { year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32, week: i32 }   // week: 0 = Sunday
+const MONTHS: []str = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS: []str = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+fn date_of(unix: i32) -> Date {                   // local time
+    var c: [2]i32;
+    clock(&c);
+    let t = unix + c[1] * 60;
+    var days = t / 86400;
+    var s = t % 86400;
+    if s < 0 { s += 86400; days--; }
+    var d = Date { hour: s / 3600, min: s / 60 % 60, sec: s % 60, week: (days % 7 + 11) % 7 };
+    d.year = 1970;
+    loop { let n = days_in_year(d.year); if days < 0 { d.year--; days += days_in_year(d.year); } else if days >= n { days -= n; d.year++; } else { break; } }
+    d.month = 1;
+    while days >= days_in_month(d.year, d.month) { days -= days_in_month(d.year, d.month); d.month++; }
+    d.day = days + 1;
+    return d;
+}
+fn leap(y: i32) -> bool { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+fn days_in_year(y: i32) -> i32 { return leap(y) ? 366 : 365; }
+fn days_in_month(y: i32, m: i32) -> i32 { return m == 2 ? (leap(y) ? 29 : 28) : m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31; }
+fn now_unix() -> i32 { var c: [2]i32; clock(&c); return c[0]; }
+fn date_short(sb: *StrBuf, unix: i32) {           // " 7 Mar 14:05"
+    let d = date_of(unix);
+    fmt_pad(sb, d.day, 2, ' '); format(sb, " ", MONTHS[d.month - 1][..3], " ");
+    fmt_pad(sb, d.hour, 2, '0'); sb.add_byte(':'); fmt_pad(sb, d.min, 2, '0');
+}

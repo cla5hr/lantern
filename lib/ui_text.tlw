@@ -1,0 +1,612 @@
+// Text of many lines: the buffer, selection, undo, wrapping, colouring and drawing behind the
+// editor, usable as a control in any program.
+//
+//   var t: UiText;  t.set("Hello");
+//   if ui_text(ui, rect(10, 10, 300, 200), &t) { changed… }
+//
+// The text is one flat buffer plus a list of where each row starts. Moving a megabyte takes
+// well under a millisecond, so nothing cleverer is needed.
+import "lib/ui.tlw";
+
+enum Ink { Plain, Word, Str, Num, Note, Name, Tag, Mark }     // what a lexer says about each byte
+const _INKS: []u32 = [0xFF20242B, 0xFF9A3A6E, 0xFF3A7A3C, 0xFF1F5CB0, 0xFF8C95A0, 0xFF897A3C, 0xFF2F45C8, 0xFF5A6B7C];
+
+struct UiEdit { at: i32, del: str, ins: StrBuf, cur: i32, sel: i32, kind: i32 }     // kind: 1 typing, 2 rubbing out: these may grow
+struct UiText {
+    buf: StrBuf,
+    rows: Vec<i32>,             // start of each row on the screen; a line has one, or more when wrapped
+    cur: i32, sel: i32,         // the caret and the other end of the selection
+    wrap: bool, readonly: bool, numbers: bool, tabs: bool,      // tabs: the Tab key gives a tab, not spaces
+    fnt: *Font, tab: i32,       // tab: columns
+    top: i32, left: i32,        // scroll position in pixels
+    undo: Vec<UiEdit>, redo: Vec<UiEdit>, clean: i32,           // clean: undo.len when the text was saved
+    version: i32,               // grows with every change
+    // Colours a row: text, state at its start, one Ink per byte to fill in (null: only the state
+    // is wanted). Returns the state at its end. The row includes its newline.
+    lexer: fn(str, i32, *u8) -> i32,
+    mark: str, mark_case: bool, // occurrences to highlight
+    _pa: i32, _pb: i32, _pfor: i32, _pcur: i32,                 // the bracket at the caret and its partner (-1: has none), and what that was worked out for
+    _width: i32, _show: bool, _mid: bool, _wide: i32, _want: i32, _page: i32, _unit: i32, _a: i32, _b: i32,
+    _state: Vec<i32>, _ink: Vec<u8>
+}
+impl UiText {
+    // ---- contents -----------------------------------------------------------------------
+    fn set(self, s: str) {                                // forgets the undo history
+        self.buf.clear(); self.buf.add(s);
+        self.forget();
+        self.cur = 0; self.sel = 0; self.top = 0; self.left = 0; self._wide = 0;
+        self.version++;
+        self._all();
+    }
+    fn text(self) -> str { return self.buf.str(); }
+    fn forget(self) { _drop(&self.undo, 0); _drop(&self.redo, 0); self.clean = 0; }
+    fn free(self) { self.forget(); self.undo.free(); self.redo.free(); self.buf.free(); self.rows.free(); self._state.free(); self._ink.free(); }
+    fn changed(self) -> bool { return self.undo.len != self.clean; }
+    fn saved(self) { self.clean = self.undo.len; }
+    fn selected(self) -> str { return self.text()[min(self.sel, self.cur)..max(self.sel, self.cur)]; }
+    // The one way text changes: puts s in place of a..b. Can be undone.
+    fn replace(self, a: i32, b: i32, s: str) { self._edit(a, b, s, 0); }
+    fn _edit(self, a: i32, b: i32, s: str, kind: i32) {
+        if a == b && s.len == 0 { return; }
+        if self.undo.len < self.clean { self.clean = -1; }      // the saved state can't be reached any more
+        _drop(&self.redo, 0);
+        var grown = false;
+        if kind != 0 && self.undo.len > 0 && self.undo.len != self.clean {
+            let e = self.undo.last();
+            if kind == 1 && e.kind == 1 && a == b && a == e.at + e.ins.len && !(s[0] != ' ' && e.ins.len > 0 && e.ins.data[e.ins.len - 1] == ' ') { e.ins.add(s); grown = true; }
+            if kind == 2 && e.kind == 2 && b == e.at { let d = str_cat(self.text()[a..b], e.del); free(e.del); e.del = d; e.at = a; grown = true; }
+        }
+        if !grown {
+            let e = self.undo.add();
+            e.at = a; e.del = str_dup(self.text()[a..b]); e.ins.add(s); e.cur = self.cur; e.sel = self.sel; e.kind = kind;
+        }
+        self._splice(a, b, s);
+        self.cur = a + s.len; self.sel = self.cur;
+        self._show = true; self._want = -1;
+    }
+    fn undo_step(self) -> bool {
+        if self.undo.len == 0 { return false; }
+        let e = self.undo.pop();
+        self._splice(e.at, e.at + e.ins.len, e.del);
+        self.cur = e.cur; self.sel = e.sel; self._show = true; self._want = -1;
+        self.redo.push(e);
+        return true;
+    }
+    fn redo_step(self) -> bool {
+        if self.redo.len == 0 { return false; }
+        let e = self.redo.pop();
+        self._splice(e.at, e.at + e.del.len, e.ins.str());
+        self.cur = e.at + e.ins.len; self.sel = self.cur; self._show = true; self._want = -1;
+        self.undo.push(e);
+        return true;
+    }
+
+    // ---- rows ---------------------------------------------------------------------------
+    fn _starts_line(self, at: i32) -> bool { return at == 0 || self.buf.data[at - 1] == 10; }
+    fn _adv(self, c: i32, x: i32) -> i32 {                // width of a character that stands at x
+        if c == 9 { let t = self.tab * self.fnt.glyph(' ').adv; return t - x % t; }
+        return self.fnt.glyph(c).adv;
+    }
+    fn _all(self) {
+        if self.fnt == null { self.fnt = font(14, 0); }
+        if self.tab == 0 { self.tab = 4; }
+        self.rows.clear();
+        self._break(0, self.buf.len, &self.rows, true);
+        self._state.clear();
+    }
+    // Finds the rows of the whole lines in a..b. last: the text ends at b.
+    fn _break(self, a: i32, b: i32, out: *Vec<i32>, last: bool) {
+        let p = self.buf.data;
+        var at = a;
+        loop {
+            out.push(at);
+            var e = at;
+            while e < b && p[e] != 10 { e++; }
+            if self.wrap && self._width > 0 { self._fold(at, e, out); }
+            if e >= b || (e + 1 == b && !last) { return; }
+            at = e + 1;
+        }
+    }
+    fn _fold(self, a: i32, e: i32, out: *Vec<i32>) {      // where one line breaks
+        let s = self.text();
+        var i = a; var from = a; var cut = -1; var x = 0;
+        while i < e {
+            let at = i;
+            let c = glyph_next(s, &i);
+            let w = self._adv(c, x);
+            if x + w > self._width && at > from && c != ' ' {
+                from = cut > from ? cut : at;
+                out.push(from);
+                i = from; x = 0; cut = -1;
+                continue;
+            }
+            x += w;
+            if c == ' ' || c == 9 || c == '-' { cut = i; }
+        }
+    }
+    fn _splice(self, a: i32, b: i32, s: str) {
+        var r0 = self.row_of(a);
+        while !self._starts_line(self.rows.get(r0)) { r0--; }
+        var r1 = self.row_of(b) + 1;
+        while r1 < self.rows.len && !self._starts_line(self.rows.get(r1)) { r1++; }
+        let last = r1 >= self.rows.len;
+        let end = last ? self.buf.len : self.rows.get(r1);
+        let d = s.len - (b - a);
+        if d > 0 { self.buf.reserve(d); }
+        memcopy(self.buf.data + b + d, self.buf.data + b, self.buf.len - b);
+        memcopy(self.buf.data + a, s, s.len);
+        self.buf.len += d;
+        var fresh: Vec<i32>;
+        self._break(self.rows.get(r0), end + d, &fresh, last);
+        let tail = self.rows.len - r1;
+        let n = r0 + fresh.len + tail;
+        self.rows.reserve(n);
+        memcopy(self.rows.data + r0 + fresh.len, self.rows.data + r1, tail * 4);
+        memcopy(self.rows.data + r0, fresh.data, fresh.len * 4);
+        self.rows.len = n;
+        let p = self.rows.data;
+        if d != 0 { for i in r0 + fresh.len..n { p[i] += d; } }
+        fresh.free();
+        self._state.len = min(self._state.len, r0 + 1);
+        self.version++;
+    }
+    fn row_of(self, at: i32) -> i32 {
+        var lo = 0; var hi = self.rows.len - 1;
+        while lo < hi { let m = (lo + hi + 1) / 2; if self.rows.data[m] <= at { lo = m; } else { hi = m - 1; } }
+        return lo;
+    }
+    fn _row_next(self, r: i32) -> i32 { return r + 1 < self.rows.len ? self.rows.get(r + 1) : self.buf.len; }
+    fn _row_end(self, r: i32) -> i32 {                    // where End puts the caret
+        let e = self._row_next(r);
+        if r + 1 >= self.rows.len { return e; }
+        return self.buf.data[e - 1] == 10 ? e - 1 : glyph_back(self.text(), e);
+    }
+    fn line_of(self, at: i32) -> i32 {                    // number of the line, from 0
+        let r = self.row_of(at);
+        if !self.wrap { return r; }
+        var n = 0;
+        for i in 1..=r { if self.buf.data[self.rows.data[i] - 1] == 10 { n++; } }
+        return n;
+    }
+    fn line_start(self, at: i32) -> i32 { var i = at; while i > 0 && self.buf.data[i - 1] != 10 { i--; } return i; }
+    fn line_end(self, at: i32) -> i32 { var i = at; while i < self.buf.len && self.buf.data[i] != 10 { i++; } return i; }
+    fn goto_line(self, n: i32) {                          // from 0
+        var at = 0;
+        for i in 0..n { let e = self.line_end(at); if e >= self.buf.len { break; } at = e + 1; }
+        self.caret(at, false);
+        self._mid = true;
+    }
+    fn x_of(self, r: i32, at: i32) -> i32 {
+        let s = self.text();
+        var i = self.rows.get(r); var x = 0;
+        while i < at { x += self._adv(glyph_next(s, &i), x); }
+        return x;
+    }
+    fn at_x(self, r: i32, x: i32) -> i32 {
+        let s = self.text();
+        let e = self._row_end(r);
+        var i = self.rows.get(r); var px = 0;
+        while i < e { let at = i; let w = self._adv(glyph_next(s, &i), px); if px + w / 2 >= x { return at; } px += w; }
+        return e;
+    }
+
+    // ---- the caret ------------------------------------------------------------------------
+    fn caret(self, at: i32, extend: bool) {
+        self.cur = max(0, min(at, self.buf.len));
+        if !extend { self.sel = self.cur; }
+        self._show = true; self._want = -1;
+    }
+    fn select(self, a: i32, b: i32) { self.sel = a; self.cur = b; self._show = true; self._want = -1; }
+    fn reveal(self) { self._show = true; self._mid = true; }      // brings the caret to the middle if it is out of sight
+    fn _kind(self, at: i32) -> i32 { let c = self.buf.data[at] as i32; return c == 10 ? 3 : c <= ' ' ? 0 : is_alnum(c) || c == '_' || c >= 128 ? 1 : 2; }
+    fn _word_left(self, at: i32) -> i32 {
+        var i = at;
+        while i > 0 && self._kind(i - 1) == 0 { i--; }
+        if i == 0 { return 0; }
+        let k = self._kind(i - 1);
+        if k == 3 { return i == at ? i - 1 : i; }
+        while i > 0 && self._kind(i - 1) == k { i--; }
+        return i;
+    }
+    fn _word_right(self, at: i32) -> i32 {
+        var i = at;
+        if i >= self.buf.len { return i; }
+        let k = self._kind(i);
+        if k == 3 { return i + 1; }
+        while i < self.buf.len && self._kind(i) == k { i++; }
+        while i < self.buf.len && self._kind(i) == 0 { i++; }
+        return i;
+    }
+    fn _grow(self, at: i32, unit: i32, a: *i32, b: *i32) {      // the word (2) or line (3) around a place
+        *a = at; *b = at;
+        if unit == 3 { *a = self.line_start(at); *b = min(self.line_end(at) + 1, self.buf.len); return; }
+        if self.buf.len == 0 { return; }
+        let k = self._kind(min(at, self.buf.len - 1));
+        if k == 3 { return; }
+        while *a > 0 && self._kind(*a - 1) == k { *a = *a - 1; }
+        while *b < self.buf.len && self._kind(*b) == k { *b = *b + 1; }
+    }
+    fn _rows_by(self, n: i32, extend: bool) {
+        let r = self.row_of(self.cur);
+        let want = self._want >= 0 ? self._want : self.x_of(r, self.cur);
+        let to = r + n;
+        self.caret(to < 0 ? 0 : to >= self.rows.len ? self.buf.len : self.at_x(to, want), extend);
+        self._want = want;
+    }
+
+    // ---- editing --------------------------------------------------------------------------
+    fn type_text(self, s: str) { self._edit(min(self.sel, self.cur), max(self.sel, self.cur), s, s.len <= 4 && self.sel == self.cur && (s.len == 0 || s[0] >= ' ') ? 1 : 0); }
+    fn cut(self) { if self.sel != self.cur { clip_set(self.selected()); self.type_text(""); } }
+    fn copy(self) { if self.sel != self.cur { clip_set(self.selected()); } }
+    fn paste(self) {
+        let c = clip_get();
+        var n = 0;
+        for b in c { if b != 13 { c[n] = b; n++; } }       // lines may come with carriage returns
+        self._edit(min(self.sel, self.cur), max(self.sel, self.cur), c[..n], 0);
+        free(c);
+    }
+    fn _enter(self) {                                     // a new line, as far in as this one
+        let a = min(self.sel, self.cur);
+        let from = self.line_start(a);
+        var i = from;
+        var sb: StrBuf;
+        sb.add_byte(10);
+        while i < a && (self.buf.data[i] == ' ' || self.buf.data[i] == 9) { sb.add_byte(self.buf.data[i]); i++; }
+        if self.lexer != null && a > from && (self.buf.data[a - 1] == '{' || self.buf.data[a - 1] == '(' || self.buf.data[a - 1] == '[') { if self.tabs { sb.add_byte(9); } else { for k in 0..self.tab { sb.add_byte(' '); } } }
+        let b = max(self.sel, self.cur);
+        let split = self.lexer != null && a == b && a > from && b < self.buf.len && ((self.buf.data[a - 1] == '{' && self.buf.data[b] == '}') || (self.buf.data[a - 1] == '[' && self.buf.data[b] == ']') || (self.buf.data[a - 1] == '(' && self.buf.data[b] == ')'));
+        let n = sb.len;
+        if split { sb.add_byte(10); sb.add(self.text()[from..i]); }      // between a pair: the closing one gets a line of its own
+        self._edit(a, b, sb.str(), 0);
+        if split { self.caret(a + n, false); }
+        sb.free();
+    }
+    // The partner of the bracket beside the caret, leaving out what stands in texts and notes. _pa: -1 if there is no bracket.
+    fn _pairs(self) {
+        if self._pfor == self.version && self._pcur == self.cur { return; }
+        self._pfor = self.version; self._pcur = self.cur; self._pa = -1; self._pb = -1;
+        let s = self.text();
+        for k in 0..2 {
+            let at = self.cur - k;
+            if at < 0 || at >= s.len || str_find_char("()[]{}", s[at], 0) < 0 { continue; }
+            let c = s[at] as i32;
+            let on = c == '(' || c == '[' || c == '{';
+            let d = c == '(' ? ')' : c == ')' ? '(' : c == '[' ? ']' : c == ']' ? '[' : c == '{' ? '}' : '{';
+            var r = self.row_of(at); let r0 = r;
+            var deep = 0;
+            while r >= 0 && r < self.rows.len && abs(r - r0) < 5000 {
+                _states(self, r + 1);
+                let a = self.rows.get(r); let b = self._row_next(r);
+                self._ink.resize(max(self._ink.len, b - a + 1)); memfill(self._ink.data, 0, b - a);
+                (self.lexer)(s[a..b], self._state.get(r), self._ink.data);
+                if r == r0 && (self._ink.data[at - a] == Ink.Str || self._ink.data[at - a] == Ink.Note) { break; }
+                var i = r == r0 ? at : on ? a : b - 1;
+                while i >= a && i < b {
+                    if (s[i] == c || s[i] == d) && self._ink.data[i - a] != Ink.Str && self._ink.data[i - a] != Ink.Note {
+                        deep += s[i] == c ? 1 : -1;
+                        if deep == 0 { self._pa = at; self._pb = i; return; }
+                    }
+                    i += on ? 1 : -1;
+                }
+                r += on ? 1 : -1;
+            }
+            if deep > 0 { self._pa = at; return; }
+        }
+    }
+    // Puts a..b of the selection (or of the line) between two marks, or takes them away.
+    fn enclose(self, open: str, end: str) {
+        var a = min(self.sel, self.cur); var b = max(self.sel, self.cur);
+        let s = self.text();
+        if a == b { a = self.line_start(a); b = self.line_end(b); }
+        while a < b && s[a] <= ' ' { a++; }
+        while b > a && s[b - 1] <= ' ' { b--; }
+        let was = s[a..b];
+        var sb: StrBuf;
+        if was.len >= open.len + end.len && str_starts(was, open) && str_ends(was, end) { sb.add(str_trim(was[open.len..was.len - end.len])); } else { format(&sb, open, " ", was, " ", end); }
+        let n = sb.len;
+        self._edit(a, b, sb.str(), 0);
+        sb.free();
+        self.sel = a; self.cur = a + n;
+    }
+    // Moves the selected lines in (or out), or puts `lead` before them (takes it away if all have it).
+    fn shift_lines(self, out: bool, lead: str) {
+        let a = self.line_start(min(self.sel, self.cur));
+        var b = max(self.sel, self.cur);
+        if b > a && b > min(self.sel, self.cur) && self.buf.data[b - 1] == 10 { b--; }
+        b = self.line_end(b);
+        let s = self.text();
+        var all = lead.len > 0;
+        var i = a;
+        while i <= b { let e = self.line_end(i); var j = i; while j < e && (s[j] == ' ' || s[j] == 9) { j++; } if all && j < e && !str_starts(s[j..e], lead) { all = false; } i = e + 1; }
+        var sb: StrBuf;
+        i = a;
+        while i <= b {
+            let e = self.line_end(i);
+            var j = i;
+            while j < e && (s[j] == ' ' || s[j] == 9) { j++; }
+            if lead.len > 0 {
+                sb.add(s[i..j]);
+                if all { if j < e { j += lead.len; if j < e && s[j] == ' ' { j++; } } } else if j < e { sb.add(lead); sb.add_byte(' '); }
+                sb.add(s[j..e]);
+            } else if out {
+                j = i;
+                if j < e && s[j] == 9 { j++; } else { while j < e && j - i < self.tab && s[j] == ' ' { j++; } }
+                sb.add(s[j..e]);
+            } else {
+                if e > i { if self.tabs { sb.add_byte(9); } else { for k in 0..self.tab { sb.add_byte(' '); } } }
+                sb.add(s[i..e]);
+            }
+            if e < b { sb.add_byte(10); }
+            i = e + 1;
+        }
+        if sb.str() != s[a..b] { let n = sb.len; self._edit(a, b, sb.str(), 0); self.sel = a; self.cur = a + n; }
+        sb.free();
+    }
+    fn move_lines(self, down: bool) {                     // swaps the selected lines with their neighbour
+        let s = self.text();
+        let lo = min(self.sel, self.cur); let hi = max(self.sel, self.cur);
+        let a = self.line_start(lo); let b = self.line_end(hi > lo && s[hi - 1] == 10 ? hi - 1 : hi);
+        var sb: StrBuf;
+        let ks = self.sel; let kc = self.cur;
+        if down {
+            if b >= s.len { return; }
+            let e = self.line_end(b + 1);
+            sb.add(s[b + 1..e]); sb.add_byte(10); sb.add(s[a..b]);
+            let d = e - b;
+            self._edit(a, e, sb.str(), 0); self.sel = ks + d; self.cur = kc + d;
+        } else {
+            if a == 0 { return; }
+            let p = self.line_start(a - 1);
+            sb.add(s[a..b]); sb.add_byte(10); sb.add(s[p..a - 1]);
+            self._edit(p, b, sb.str(), 0); self.sel = ks - (a - p); self.cur = kc - (a - p);
+        }
+        self.sel = min(self.sel, self.buf.len); self.cur = min(self.cur, self.buf.len);
+        sb.free();
+    }
+    // Where `what` stands next, going on from `from` (backwards: ending before it). -1 if nowhere.
+    fn find(self, what: str, from: i32, back: bool, exact: bool) -> i32 { return text_find(self.text(), what, from, back, exact); }
+
+    // Handles one key; false if it means nothing here.
+    fn key(self, e: *Event) -> bool {
+        let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0;
+        let shift = (e.mods & Mod.Shift) != 0;
+        let alt = (e.mods & Mod.Alt) != 0;
+        let had = self.sel != self.cur;
+        let s = self.text();
+        match e.key {                                     // moving and copying
+            Key.Left => { self.caret(ctrl ? self._word_left(self.cur) : had && !shift ? min(self.sel, self.cur) : glyph_back(s, self.cur), shift); return true; }
+            Key.Right => {
+                var n = self.cur;
+                if ctrl { n = self._word_right(n); } else if had && !shift { n = max(self.sel, n); } else if n < s.len { glyph_next(s, &n); }
+                self.caret(n, shift); return true;
+            }
+            Key.Up, Key.Down => {
+                if alt && !self.readonly { self.move_lines(e.key == Key.Down); return true; }
+                if ctrl { self.top += e.key == Key.Up ? -self._line_h() : self._line_h(); return true; }
+                self._rows_by(e.key == Key.Up ? -1 : 1, shift); return true;
+            }
+            Key.PageUp => { self._rows_by(-max(1, self._page - 1), shift); return true; }
+            Key.PageDown => { self._rows_by(max(1, self._page - 1), shift); return true; }
+            Key.Home => {
+                if ctrl { self.caret(0, shift); return true; }
+                let a = self.rows.get(self.row_of(self.cur)); var i = a;    // first to the text, then to the edge
+                while i < s.len && (s[i] == ' ' || s[i] == 9) { i++; }
+                self.caret(self.cur == i ? a : i, shift); return true;
+            }
+            Key.End => { self.caret(ctrl ? s.len : self._row_end(self.row_of(self.cur)), shift); return true; }
+            else => {}
+        }
+        if ctrl && !alt {
+            match e.key {
+                'a' => { self.sel = 0; self.cur = s.len; return true; }
+                'c' => { self.copy(); return true; }
+                Key.Insert => { self.copy(); return true; }
+                else => {}
+            }
+        }
+        if self.readonly { return false; }
+        if ctrl && !alt {
+            match e.key {
+                'x' => { self.cut(); return true; }
+                'v' => { self.paste(); return true; }
+                'z' => { if shift { self.redo_step(); } else { self.undo_step(); } return true; }
+                'y' => { self.redo_step(); return true; }
+                'd' => { if had { let c = str_dup(self.selected()); let b = max(self.sel, self.cur); self._edit(b, b, c, 0); self.select(b, b + c.len); free(c); } else { let a = self.line_start(self.cur); let b = self.line_end(self.cur); let c = str_cat("\n", s[a..b]); let k = self.cur; self._edit(b, b, c, 0); self.caret(k + c.len, false); free(c); } return true; }
+                else => {}
+            }
+        }
+        match e.key {
+            Key.Backspace => {
+                if had { self.type_text(""); return true; }
+                var a = ctrl ? self._word_left(self.cur) : glyph_back(s, self.cur);
+                if !ctrl && !self.tabs && self.cur > 0 && s[self.cur - 1] == ' ' {      // indentation goes in steps
+                    let from = self.line_start(self.cur); var i = from;
+                    while i < self.cur && s[i] == ' ' { i++; }
+                    if i == self.cur { a = self.cur - ((self.cur - from - 1) % self.tab + 1); }
+                }
+                if a < self.cur { self._edit(a, self.cur, "", ctrl ? 0 : 2); }
+                return true;
+            }
+            Key.Delete => {
+                if had { if shift { self.cut(); } else { self.type_text(""); } return true; }
+                var b = self.cur;
+                if ctrl { b = self._word_right(b); } else if b < s.len { glyph_next(s, &b); }
+                if b > self.cur { self._edit(self.cur, b, "", 0); }
+                return true;
+            }
+            Key.Insert => { if shift { self.paste(); return true; } return false; }
+            Key.Enter => { self._enter(); return true; }
+            Key.Tab => {
+                if had && str_find_char(self.selected(), 10, 0) >= 0 { self.shift_lines(shift, ""); }
+                else if shift { self.shift_lines(true, ""); }
+                else if self.tabs { self.type_text("\t"); }
+                else { let col = utf8_len(s[self.line_start(self.cur)..self.cur]); self.type_text("        "[..max(1, min(8, self.tab - col % self.tab))]); }
+                return true;
+            }
+            else => {}
+        }
+        if e.ch < 32 || ctrl { return false; }
+        var tmp: [4]u8;
+        if e.ch == '}' && self.lexer != null && !had {     // a closing brace on its own steps back out
+            let a = self.line_start(self.cur); var i = a;
+            while i < self.cur && s[i] == ' ' { i++; }
+            if i == self.cur && i - a >= self.tab { self._edit(self.cur - self.tab, self.cur, "}", 0); return true; }
+        }
+        self.type_text(tmp[..utf8_put(&tmp[0], e.ch)]);
+        return true;
+    }
+    fn _line_h(self) -> i32 { return self.fnt.line + 1; }
+}
+fn _drop(v: *Vec<UiEdit>, n: i32) { while v.len > n { let e = v.pop(); if e.del.len > 0 { free(e.del); } e.ins.free(); } }
+fn text_find(s: str, what: str, from: i32, back: bool, exact: bool) -> i32 {
+    if what.len == 0 || what.len > s.len { return -1; }
+    if !back && exact { return str_find(s, what, from); }
+    let c = exact ? what[0] as i32 : to_lower(what[0]);
+    var i = back ? min(from, s.len) - what.len : max(from, 0);
+    while i >= 0 && i + what.len <= s.len {
+        let d = s.ptr[i] as i32;
+        if (d == c || (!exact && to_lower(d) == c)) && (exact ? s[i..i + what.len] == what : str_eq_fold(s[i..i + what.len], what)) { return i; }
+        i += back ? -1 : 1;
+    }
+    return -1;
+}
+
+// ---- the control ----------------------------------------------------------------------------
+// Draws t in r and handles mouse and keys. True if the text changed. After a right click
+// (ui.right) offer ui_text_menu.
+fn ui_text(ui: *Ui, r: Rect, t: *UiText) -> bool {
+    let was = t.version;
+    if t.rows.len == 0 { t._all(); }
+    let id = t as i32;
+    let g = &ui.g;
+    let lh = t._line_h();
+    var gut = 0;                                           // room for line numbers
+    if t.numbers { var n = max(t.rows.len, 100); var k = 0; while n > 0 { n /= 10; k++; } gut = k * t.fnt.glyph('0').adv + 22; }
+    let view = rect(r.x + gut, r.y, r.w - gut - 10, r.h);
+    let wide = max(view.w - 14, 40);
+    if t.wrap && wide != t._width { let keep = t.rows.get(min(t.top / lh, t.rows.len - 1)); t._width = wide; t._all(); t.top = t.row_of(keep) * lh; t.left = 0; }
+    t._page = r.h / lh;
+    let over = ui.zone(id, rect(r.x, r.y, r.w - 10, r.h));
+    let mx = ui.mx - g.ox - view.x - 8 + t.left; let my = ui.my - g.oy - r.y - 4 + t.top;
+    let gutter = ui.mx - g.ox < view.x;
+    if over { ui.cursor(gutter ? Cursor.Arrow : Cursor.Text); }
+
+    // mouse
+    if ui.press && ui.active == id {
+        ui.focus = id;
+        let at = t.at_x(max(0, min(t.rows.len - 1, my / lh)), mx);
+        t._unit = gutter ? 3 : ui.clicks;
+        if t._unit >= 2 { t._grow(at, t._unit, &t._a, &t._b); t.sel = t._a; t.cur = t._b; } else { t._a = (ui.ev.mods & Mod.Shift) != 0 ? t.sel : at; t._b = t._a; t.sel = t._a; t.cur = at; }
+        t._want = -1;
+    } else if ui.active == id && ui.down && (ui.ev.kind == Ev.MouseMove || ui.ev.kind == 0) {
+        let y = ui.my - g.oy;                              // past the edge: scroll along
+        if y < r.y { t.top -= max(4, (r.y - y) / 2); ui.soon(30); } else if y > r.y + r.h { t.top += max(4, (y - r.y - r.h) / 2); ui.soon(30); }
+        let at = t.at_x(max(0, min(t.rows.len - 1, my < 0 ? 0 : my / lh)), mx);
+        if t._unit >= 2 { var a = 0; var b = 0; t._grow(at, t._unit, &a, &b); if a < t._a { t.sel = t._b; t.cur = a; } else { t.sel = t._a; t.cur = max(b, t._b); } } else { t.sel = t._a; t.cur = at; }
+        if mx < t.left { t.left = max(0, mx); } else if mx > t.left + view.w { t.left = mx - view.w; }
+    } else if ui.right && over && !gutter {
+        ui.focus = id;
+        let at = t.at_x(max(0, min(t.rows.len - 1, my / lh)), mx);
+        if at < min(t.sel, t.cur) || at > max(t.sel, t.cur) { t.sel = at; t.cur = at; }
+    }
+    if ui.ev.kind == Ev.Wheel && over { if (ui.ev.mods & Mod.Shift) != 0 { t.left += ui.ev.button; } else { t.top += ui.ev.button; } ui.eat(); }
+    if ui.focus == id && ui.ev.kind == Ev.KeyDown && t.key(&ui.ev) { ui.eat(); }
+
+    // scroll so that the caret can be seen after it moved
+    let row = t.row_of(t.cur);
+    let cx = t.x_of(row, t.cur);
+    if t._show {
+        t._show = false;
+        if t._mid && (row * lh < t.top || row * lh + lh > t.top + r.h) { t.top = max(0, row * lh - r.h / 2); }
+        t._mid = false;
+        if row * lh < t.top { t.top = row * lh; }
+        if row * lh + lh + 8 > t.top + r.h { t.top = row * lh + lh + 8 - r.h; }
+        if cx < t.left + 20 { t.left = max(0, cx - 60); }
+        if cx > t.left + view.w - 24 { t.left = cx - view.w + 60; }
+    }
+    if t.wrap { t.left = 0; }
+    let tall = t.rows.len * lh + 8 + (t.numbers ? r.h / 2 : 0);
+    ui.bar(rect(r.x + r.w - 10, r.y, 10, r.h), tall, &t.top);
+    t.left = max(0, min(t.left, max(0, max(t._wide, cx + 24) - view.w + 24)));
+
+    // the rows
+    let old = g.push_clip(rect(r.x, r.y, r.w - 10, r.h));
+    let a = min(t.sel, t.cur); let b = max(t.sel, t.cur);
+    let on = ui.focus == id;
+    let first = t.top / lh;
+    let end = min(t.rows.len, first + r.h / lh + 2);
+    if t.lexer != null { _states(t, end); }
+    var number = gut > 0 && first < t.rows.len ? t.line_of(t.rows.get(first)) : 0;
+    let s = t.text();
+    if t.lexer != null && on && a == b { t._pairs(); } else { t._pa = -1; t._pfor = -1; }
+    if gut > 0 { g.fill(r.x, r.y, gut - 6, r.h, C_PANEL); }
+    var broad = 0;
+    for i in first..end {
+        let y = r.y + 4 + i * lh - t.top;
+        let from = t.rows.get(i); let next = t._row_next(i);
+        if gut > 0 {
+            if on && i == row && a == b { g.fill(view.x - 6, y, view.w + 6, lh, 0xFFE4F0F8); }
+            if t._starts_line(from) { var sb: StrBuf; sb.add_int(number + 1); let w = t.fnt.width(sb.str()); g.text(view.x - 14 - w, y + t.fnt.ascent, sb.str(), t.fnt, i == row ? C_INK : 0xFF9AA6B2); sb.free(); number++; }
+        }
+        let clip = g.push_clip(rect(view.x, r.y, view.w, r.h));
+        let x0 = view.x + 8 - t.left;
+        if t.mark.len > 0 {
+            var k = text_find(s[from..next], t.mark, 0, false, t.mark_case);
+            while k >= 0 { let p = t.x_of(i, from + k); g.round(x0 + p - 1, y, t.x_of(i, from + k + t.mark.len) - p + 2, lh, 3, 0xFF8FE3FA); k = text_find(s[from..next], t.mark, k + t.mark.len, false, t.mark_case); }
+        }
+        if a < b && a < next && b > from || (a < b && a == from && a == next) {
+            let p = a > from ? t.x_of(i, a) : 0;
+            let q = b < next ? t.x_of(i, b) : t.x_of(i, t._row_end(i)) + 7;
+            g.fill(x0 + p, y, q - p, lh, on || t.mark.len > 0 ? C_SELECT : C_HOVER);
+        }
+        for m in 0..2 {                                    // the pair of brackets at the caret
+            let p = m == 0 ? t._pa : t._pb;
+            if t._pa >= 0 && p >= from && p < next { let px = t.x_of(i, p); g.round(x0 + px - 1, y, t._adv(s[p], px) + 2, lh, 3, t._pb >= 0 ? 0xFFC9DDB4 : 0xFFB9C2F6); }
+        }
+        // text: skip what lies left of the window, stop at its right edge
+        let ink = t.lexer != null;
+        if ink { t._ink.resize(max(t._ink.len, next - from + 1)); memfill(t._ink.data, 0, next - from); (t.lexer)(s[from..next], t._state.get(i), t._ink.data); }
+        var k = from; var x = 0;
+        let stop = t.left + view.w;
+        while k < next && x < stop {
+            let at = k;
+            let c = glyph_next(s, &k);
+            if c == 10 { break; }
+            let w = t._adv(c, x);
+            if c != 9 && c != ' ' && x + w >= t.left - 8 { g.glyph(x0 + x, y + t.fnt.ascent, c, t.fnt, ink ? _INKS[t._ink.data[at - from]] : C_INK); }
+            x += w;
+        }
+        broad = max(broad, x + (k < next && x >= stop ? 200 : 0));
+        if on && i == row && !t.readonly { g.fill(x0 + cx - 1, y, 2, lh, C_ACCENT_DARK); }
+        g.clip = clip;
+    }
+    t._wide = t.version == was ? max(t._wide, broad) : broad;
+    g.clip = old;
+    return t.version != was;
+}
+// Works out the lexer's state at the start of the rows before `end`.
+fn _states(t: *UiText, end: i32) {
+    if t._state.len == 0 { t._state.push(0); }
+    let s = t.text();
+    t._state.reserve(end);
+    while t._state.len < end { let r = t._state.len - 1; t._state.push((t.lexer)(s[t.rows.get(r)..t._row_next(r)], t._state.get(r), null)); }
+}
+// The menu for a right click in the text; call it after ui.done().
+fn ui_text_menu(ui: *Ui, t: *UiText) {
+    let some = t.sel != t.cur;
+    var sb: StrBuf;
+    if !t.readonly { format(&sb, t.undo.len > 0 ? "" : "~", "Undo\tCtrl+Z\n", t.redo.len > 0 ? "" : "~", "Redo\tCtrl+Y\n-\n", some ? "" : "~", "Cut\tCtrl+X\n"); }
+    format(&sb, some ? "" : "~", "Copy\tCtrl+C\n");
+    if !t.readonly { sb.add("Paste\tCtrl+V\n"); }
+    sb.add("-\nSelect all\tCtrl+A");
+    match ui_menu(ui, ui.mx, ui.my, sb.str()) {
+        "Undo" => t.undo_step(),
+        "Redo" => t.redo_step(),
+        "Cut" => t.cut(),
+        "Copy" => t.copy(),
+        "Paste" => t.paste(),
+        "Select all" => { t.sel = 0; t.cur = t.buf.len; }
+        else => {}
+    }
+    sb.free();
+}

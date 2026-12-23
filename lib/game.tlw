@@ -1,0 +1,784 @@
+// What the games share: the event loop with frame pacing, keys that are held down, sound
+// effects, music, progress on disk, high scores with names, awards, the start, pause, help and
+// score screens, small pixel canvases and sprites.
+//
+//   let gm = game_open("Taper", "taper", 640, 480, WinFlag.Resizable, &THEME);
+//   while gm.next() {                  // one event or one frame
+//       if gm.tick { step(gm.dt); }    // gm.dt = seconds since the last frame, at most 0.1
+//       ... react to gm.key() ...
+//       if !gm.paint { continue; }     // several inputs may arrive between two frames
+//       ... draw with gm.ui.g ...
+//       gm.done();
+//   }
+//
+// Frames come only while gm.animate is set. Otherwise the program sleeps until something
+// happens, so a game that waits for its player costs nothing. gm.pace slows frames down.
+//
+// Screens: gm.front (start), gm.pause, gm.ending (score list, asks for a name), gm.help and
+// gm.card (anything else). They are drawn last, over the game, and return the button chosen.
+// M switches all sound of all games, Shift+M only the music; both signs stand on every card.
+import "lib/ui.tlw";
+
+struct Theme { bg: u32, card: u32, line: u32, ink: u32, dim: u32, accent: u32, on_accent: u32 }
+struct Note { wave: i32, vol: i32, hz: f64, to: f64, ms: i32 }     // slides from hz to `to`, fading out
+struct _Voice { q: [8]Note, n: i32, at: i32, on: bool, hold: bool }
+enum Wave { Square, Triangle, Saw, Noise, Sine }
+
+// Music for two voices, repeated for ever. lead and bass hold parts separated by '/', order and
+// under say in which order they are played ("abac", '-' = this voice rests for one part of its
+// first part's length). A part is notes with blanks between them: letter, # or b, octave, and
+// ":n" for the length in steps, which stays until the next ":n". "_" is a rest, "|" is ignored.
+struct Song { step: i32, lead: str, order: str, bass: str, under: str, lw: i32, lv: i32, bw: i32, bv: i32, lead_on: i32, bass_on: i32 }      // step in ms; waves, volumes and voices
+struct _Part { text: str, order: str, turn: i32, at: i32, end: i32, steps: i32, due: i32, from: i32, len: i32, hz: f64, sounding: bool }
+
+struct _Save { key: str, val: i32, mine: bool }                      // mine: changed here, not written yet
+struct Book { path: str, items: Vec<_Save>, changed: bool }         // numbers under short names, kept as text
+struct _Award { key: str, title: str, how: str, have: bool }
+enum _Page { Main, Help, Scores, Awards }
+
+struct Game {
+    ui: *Ui, th: *Theme, name: str, title: str,
+    animate: bool, tick: bool, paint: bool, dt: f64, now: i32,
+    pace: i32,                               // ms between frames; 16 unless a game wants fewer
+    held: [288]bool, blurred: bool,          // blurred: the window lost the focus just now
+    quiet: bool, music: bool, mouse: bool,   // mouse: the pointer was used more recently than the keys
+    cost: f64,                               // ms of work in a frame, smoothed: for games that can save some
+    _began: i32,
+    _timer: i32, _last: i32, _ahead: Event, _has: bool,
+    _voice: [4]_Voice, _song: *Song, _part: [2]_Part, _still: bool, _playing: bool,
+    book: Book, us: Book, _card: bool, _carded: bool, _met: i32, _low: i32, _high: i32,       // _met: when the card on the screen appeared; its upper and lower edge
+    _awards: Vec<_Award>, _file: str, _toast: *_Award, _toast_end: i32, _waiting: Vec<*_Award>,      // awards are shown one after the other
+    _page: i32, _pick: i32, _scroll: i32, _naming: bool, _typed: [6]u8, _typed_n: i32, _place: i32
+}
+
+fn game_open(title: str, name: str, w: i32, h: i32, flags: i32, th: *Theme) -> *Game {
+    let gm = new Game;
+    gm.name = name; gm.title = title; gm.th = th;
+    var room: [2]i32; sys(48, &room);                    // no larger than the desktop, so that nothing hides behind the bar
+    gm.ui = ui_open(title, max(320, min(w, room[0] - 2)), max(240, min(h, room[1] - 32)), flags);
+    gm.ui.always = true;                                 // games follow the pointer everywhere, not only from button to button
+    file_mkdir("/home/.games");
+    gm.book.path = str_cat(str_cat("/home/.games/", name), ".txt"); gm.book.load();
+    gm.us.path = "/home/.games/player.txt"; gm.us.load();
+    gm._switches();
+    gm._read_awards(); gm._know_awards();
+    gm.now = time_ms(); gm.paint = true; gm.pace = 16;
+    return gm;
+}
+impl Game {
+    fn next(self) -> bool {
+        let ui = self.ui;
+        let owed = !self.paint;                              // the last input was not drawn yet
+        self.blurred = false; self.tick = false; self.paint = true;
+        if (ui.again || owed) && !self.animate { ui.again = true; ui.next_in(0); return true; }
+        loop {
+            let sings = self._busy() || self._sings();
+            let want = self.animate ? (sings ? min(self.pace, 20) : self.pace) : sings || self._toast_end != 0 ? 20 : 0;
+            if want != self._timer {
+                if self._timer == 0 { self._last = time_ms(); }
+                self._timer = want;
+                ui.timer(want);
+            }
+            var e: Event;
+            if self._has { e = self._ahead; self._has = false; }
+            else {
+                let rest = ui._tip_due != 0 ? max(0, ui._tip_due - time_ms()) : -1;      // a small box is due when the pointer rests
+                if rest == 0 || sys(45, &e, rest) == 0 { ui._tip_due = 0; ui._tip_on = true; if !self.animate { ui.again = true; ui.next_in(0); self.now = time_ms(); return true; } continue; }
+            }
+            // only the newest of several moves or key repeats counts
+            while e.kind == Ev.MouseMove || (e.kind == Ev.KeyDown && (e.mods & Mod.Repeat) != 0) {
+                var f: Event;
+                if sys(45, &f, 0) == 0 { break; }
+                if f.kind != e.kind || f.button != e.button || f.key != e.key { self._ahead = f; self._has = true; break; }
+                e = f;
+            }
+            var over = false;                                // an award has been shown long enough
+            match e.kind {
+                Ev.Close => { self.hush(); self.save(); return false; }
+                Ev.KeyDown => {
+                    if e.key as u32 < 288 { self.held[e.key] = true; }
+                    self.mouse = false;
+                    if e.key == 'm' && (e.mods & ~(Mod.Shift as i32)) == 0 && !self._naming { if (e.mods & Mod.Shift) != 0 { self.toggle_music(); } else { self.toggle_sound(); } e.key = 0; e.ch = 0; }
+                }
+                Ev.KeyUp => { if e.key as u32 < 288 { self.held[e.key] = false; } continue; }
+                Ev.MouseMove, Ev.MouseDown => self.mouse = true,
+                Ev.Blur => { memfill(&self.held, 0, sizeof([288]bool)); self.blurred = true; self.hush(); self.save(); }
+                Ev.Focus => { self.us.load(); self.book.load(); self._switches(); self._know_awards(); }     // another game, or this one in a second window, may have changed them
+                Ev.Timer => {
+                    self.now = time_ms();
+                    if self._toast_end != 0 && self.now - self._toast_end >= 0 { self._toast_end = 0; self._toast = null; over = true; self._next_toast(); }
+                    self._sing();
+                    let since = self.now - self._last;
+                    if !self.animate { self._last = self.now; if !over { continue; } }
+                    else {
+                        if since + 3 < self.pace { continue; }        // the timer runs faster for the music
+                        self.dt = max(0.001, min(since / 1000.0, max(0.1, self.pace / 1000.0)));
+                        self._last = self.now;
+                        self.tick = true;
+                    }
+                }
+                else => {}
+            }
+            if e.kind != Ev.Timer { self.now = time_ms(); }
+            if !ui.feed(&e) { continue; }
+            if e.kind == Ev.Focus { self._sing(); }
+            if self.animate && self.pace < 30 && !self._card && (e.kind == Ev.KeyDown || e.kind == Ev.MouseMove) { self.paint = false; }
+            self._began = time_us();
+            return true;
+        }
+    }
+    fn done(self) {
+        if self._toast_end != 0 { self._draw_toast(); }
+        self.ui.done();
+        if self.tick { self.cost += ((time_us() - self._began) / 1000.0 - self.cost) * 0.2; }
+        self._card = self._carded; self._carded = false;
+        if !self._card { self._page = 0; self._pick = 0; self._scroll = 0; self._naming = false; if self._still { self._still = false; self._sing(); } }
+    }
+    fn key(self) -> i32 { let e = &self.ui.ev; return e.kind == Ev.KeyDown && (e.mods & (Mod.Ctrl | Mod.Alt | Mod.Meta)) == 0 ? e.key : 0; }
+    fn hit(self) -> i32 { return (self.ui.ev.mods & Mod.Repeat) != 0 ? 0 : self.key(); }       // without auto-repeat
+
+    // ---- sound: four voices, each with a short queue of notes. A volume of 100 is about as loud
+    // at every pitch and in every wave form ----
+    fn play(self, v: i32, wave: i32, vol: i32, hz: f64, to: f64, ms: i32) { self._voice[v].n = 0; self._voice[v].hold = false; self.then(v, wave, vol, hz, to, ms); }
+    fn then(self, v: i32, wave: i32, vol: i32, hz: f64, to: f64, ms: i32) {
+        let q = &self._voice[v];
+        if self.quiet || q.n == 8 { return; }
+        q.q[q.n] = Note { wave: wave, vol: vol, hz: hz, to: to, ms: ms };
+        q.n++;
+        if q.n == 1 { q.at = time_ms(); q.on = true; _out(v, wave, vol, hz); }
+    }
+    // A sound that stays until it is changed, replaced or hushed (wind, an engine).
+    fn drone(self, v: i32, wave: i32, vol: i32, hz: f64) { let q = &self._voice[v]; q.n = 0; if self.quiet { return; } q.on = true; q.hold = true; _out(v, wave, vol, hz); }
+    fn tune(self, v: i32, wave: i32, vol: i32, ms: i32, notes: []i32) {     // half tones above A2 (110 Hz); -1 rests
+        self._voice[v].n = 0;
+        for n in notes { let hz = note_hz(max(n, 0)); self.then(v, wave, n < 0 ? 0 : vol, hz, hz, ms); }
+    }
+    fn _busy(self) -> bool { for v in 0..4 { if self._voice[v].n > 0 { return true; } } return false; }
+    fn _sing(self) {
+        for v in 0..4 {
+            let q = &self._voice[v];
+            if q.n == 0 { if q.on && !q.hold { q.on = false; sound(v, 0, 0, 100); } continue; }
+            while q.n > 0 && self.now - q.at >= q.q[0].ms {
+                q.at += q.q[0].ms;
+                for i in 1..q.n { q.q[i - 1] = q.q[i]; }
+                q.n--;
+            }
+            if q.n == 0 { q.on = false; sound(v, 0, 0, 100); continue; }
+            let c = &q.q[0];
+            let t = max(0, self.now - q.at) as f64 / c.ms;
+            _out(v, c.wave, (c.vol * (1 - t * t)) as i32, c.hz + (c.to - c.hz) * t);
+        }
+        self._make_music();
+    }
+    fn hush(self) {
+        for v in 0..4 { if self._voice[v].on { sound(v, 0, 0, 100); } self._voice[v].n = 0; self._voice[v].on = false; self._voice[v].hold = false; }
+        self._rest();
+    }
+
+    // ---- music ----
+    // Starts a song (or stops with null). It rests while the window is in the background or the game is paused.
+    fn song(self, s: *Song) {
+        if self._song == s { return; }
+        self._rest();
+        self._song = s;
+        if s == null { return; }
+        self._part[0] = _Part { text: s.lead, order: s.order, turn: -1 }; self._part[1] = _Part { text: s.bass, order: s.under, turn: -1 };
+    }
+    fn _sings(self) -> bool { return self._song != null && self.music && !self.quiet && self.ui.focused && !self._still; }
+    fn _rest(self) {                                         // silence, but the place in the song is kept
+        for i in 0..2 { let p = &self._part[i]; if p.sounding && self._song != null { let v = i == 0 ? self._song.lead_on : self._song.bass_on; if !self._voice[v].on { sound(v, 0, 0, 100); } } p.sounding = false; }
+        self._playing = false;
+    }
+    fn _make_music(self) {
+        if !self._sings() { if self._playing { self._rest(); } return; }
+        let s = self._song;
+        if !self._playing { self._playing = true; for i in 0..2 { let p = &self._part[i]; p.due = self.now + 400; p.len = 0; } }       // begins together again
+        for i in 0..2 {
+            let p = &self._part[i];
+            if self.now - p.due > 1500 { for k in 0..2 { self._part[k].due += self.now - p.due; } }       // the computer was busy
+            while self.now >= p.due { let at = p.due; p.next(); p.from = at; p.len *= s.step; p.due = at + max(p.len, 1); }
+            let v = i == 0 ? s.lead_on : s.bass_on;
+            if self._voice[v].on { p.sounding = false; continue; }       // an effect has the voice
+            if p.hz == 0 || p.len == 0 { if p.sounding { sound(v, 0, 0, 100); p.sounding = false; } continue; }
+            let t = min(1.0, max(0, self.now - p.from) / max(260.0, min(p.len as f64, 1500.0)));      // plucked: loud, then dying away
+            let k = (1 - t) * (1 - t * 0.6) * 1.8;            // 12 dB below the effects, see tests/os/games_sound.js
+            _out(v, i == 0 ? s.lw : s.bw, ((i == 0 ? s.lv : s.bv) * k) as i32, p.hz);
+            p.sounding = true;
+        }
+    }
+    fn toggle_sound(self) { self.quiet = !self.quiet; self.us.put("quiet", self.quiet ? 1 : 0); self.us.save(); if self.quiet { self.hush(); } else { self.play(3, Wave.Triangle, 90, 440, 880, 120); } }
+    fn toggle_music(self) { self.music = !self.music; self.us.put("music", self.music ? 1 : 0); self.us.save(); if !self.music { self._rest(); } else if self.quiet { self.toggle_sound(); } }
+    fn _switches(self) { let was = self.quiet; self.quiet = self.us.get("quiet", 0) != 0; self.music = self.us.get("music", 1) != 0; if self.quiet && !was { self.hush(); } }
+
+    // ---- progress: numbers under short names in /home/.games/NAME.txt ----
+    fn get(self, key: str, other: i32) -> i32 { return self.book.get(key, other); }
+    fn put(self, key: str, v: i32) { self.book.put(key, v); }
+    fn get_n(self, key: str, n: i32, other: i32) -> i32 { var sb: StrBuf; format(&sb, key, n); let v = self.get(sb.str(), other); sb.free(); return v; }
+    fn put_n(self, key: str, n: i32, v: i32) { var sb: StrBuf; format(&sb, key, n); self.put(sb.str(), v); sb.free(); }
+    fn save(self) { self.book.save(); self.us.save(); }
+    fn add(self, key: str, n: i32) -> i32 { let v = self.get(key, 0) + n; self.put(key, v); return v; }       // counts something
+    // The five best results under key1…key5, their names under key_name1…. Returns the place of v (0 = best) or -1.
+    fn record(self, key: str, v: i32) -> i32 {
+        self._place = -1;
+        if v <= 0 { return -1; }
+        self.book.load();
+        var names: StrBuf;
+        format(&names, key, "_name");
+        for i in 0..5 {
+            if v <= self.get_n(key, i + 1, 0) { continue; }
+            for var k = 4; k > i; k-- { if self.get_n(key, k, 0) == 0 { continue; } self.put_n(key, k + 1, self.get_n(key, k, 0)); self.put_n(names.str(), k + 1, self.get_n(names.str(), k, 0)); }
+            self.put_n(key, i + 1, v);
+            self.put_n(names.str(), i + 1, self.us.get("name", 0));
+            self._place = i;
+            break;
+        }
+        names.free();
+        self.save();
+        return self._place;
+    }
+
+    // ---- awards: listed in /sys/share/games.txt, "#award|game|key|title|how"; kept in /home/.games/awards.txt ----
+    fn _read_awards(self) {
+        self._file = file_read("/sys/share/games.txt", null);
+        var i = 0;
+        while i < self._file.len {
+            var j = str_find_char(self._file, 10, i);
+            if j < 0 { j = self._file.len; }
+            let line = str_trim(self._file[i..j]);
+            i = j + 1;
+            if str_starts(line, "#award|") && ui_part(line, 1) == self.name { self._awards.push(_Award { key: ui_part(line, 2), title: ui_part(line, 3), how: ui_part(line, 4) }); }
+        }
+    }
+    fn _know_awards(self) { let t = file_read(AWARDS_FILE, null); for &a in self._awards.items() { a.have = a.have || award_in(t, self.name, a.key); } free(t); }
+    fn award(self, key: str) {
+        for &a in self._awards.items() { if a.key == key { if !a.have { a.have = true; self._earned(a); } return; } }
+    }
+    fn _earned(self, a: *_Award) {
+        var sb: StrBuf;
+        format(&sb, self.name, " ", a.key, "\n");
+        let h = file_open(AWARDS_FILE, 4);
+        if h >= 0 { write_all(h, sb.str()); file_close(h); }
+        sb.free();
+        self._waiting.push(a); if self._toast_end == 0 { self._next_toast(); }
+    }
+    fn _next_toast(self) {
+        if self._waiting.len == 0 { return; }
+        self._toast = self._waiting.remove(0); self._toast_end = (self.now + 5000) | 1;
+        let n: [4]i32 = [24, 31, 36, 43];
+        for i in 0..4 { self.then(3, Wave.Sine, 80, note_hz(n[i]), note_hz(n[i]), i == 3 ? 380 : 90); }
+    }
+    fn toasts(self) -> bool { return self._toast_end != 0; }     // is a note about an award on the screen?
+    fn _draw_toast(self) {
+        let ui = self.ui; let g = &ui.g; let th = self.th; let a = self._toast;
+        let w = min(ui.w - 16, max(ui.bold.width(a.title), ui.fnt.width(a.how)) + 74); let x = (ui.w - w) / 2;
+        var y = max(8, ui.h - 118);
+        if self._carded && y < self._low + 4 { y = self._low + 62 <= ui.h ? self._low + 5 : self._high >= 62 ? self._high - 57 : 4; }       // not over the buttons of a card
+        g.round(x - 1, y - 1, w + 2, 54, 11, th.accent); g.round(x, y, w, 52, 10, th.card);
+        medal(g, x + 30.0, y + 26.0, 15, true, th);
+        ui.label_in(rect(x + 56, y + 6, w - 64, 20), a.title, ui.bold, th.accent, 0);
+        ui.label_in(rect(x + 56, y + 25, w - 64, 20), a.how, ui.fnt, th.ink, 0);
+    }
+
+    // One line at the lower edge that tells a new player what to do.
+    fn note(self, s: str) { if self.ui.h >= 160 { self.note_at(self.ui.h - 44, s); } }
+    fn note_at(self, y: i32, s: str) {
+        let ui = self.ui; let w = min(ui.w - 16, ui.bold.width(s) + 28);
+        pane(&ui.g, (ui.w - w) / 2, y, w, 30, self.th.card, 230); ui.label_in(rect((ui.w - w) / 2 + 6, y, w - 12, 30), s, ui.bold, self.th.accent, 1);
+    }
+    fn touch(self) -> bool { return (host_screen(-1) & HostIs.Touch) != 0; }      // is the page used with fingers?
+
+    // ---- controls in the game's own colours ----
+    fn button(self, r: Rect, s: str, strong: bool) -> bool {
+        let ui = self.ui; let th = self.th;
+        let id = hash_of(r.x * 7919 + r.y * 31 + 5) as i32 | 1;
+        let over = ui.zone(id, r);
+        let held = over && ui.down && ui.active == id;
+        var c = strong ? th.accent : th.card;
+        if over { c = mix(c, th.ink, held ? 70 : 34); ui.cursor(Cursor.Hand); }
+        ui.g.round(r.x, r.y, r.w, r.h, 7, c);
+        ui.g.round_frame(r.x, r.y, r.w, r.h, 7, strong ? th.accent : th.line);
+        ui.label_in(r, s, ui.bold, strong ? th.on_accent : th.ink, 1);
+        let hit = ui.clicked(id, over);
+        if hit { self.play(3, Wave.Triangle, 70, 520, 660, 50); }
+        return hit;
+    }
+    // A square tool button: '?' help, 'p' pause, 'm' sound, 'n' music, 'u' undo, 'r' start again.
+    // Sound and music switch themselves.
+    fn tool(self, x: i32, y: i32, kind: i32) -> bool {
+        let ui = self.ui; let g = &ui.g; let th = self.th;
+        let r = rect(x, y, 28, 28);
+        let id = 900 + kind;
+        let over = ui.zone(id, r);
+        if over { g.round(x, y, 28, 28, 7, mix(th.card, th.ink, ui.down ? 70 : 30)); ui.cursor(Cursor.Hand); }
+        let c = over ? th.ink : th.dim;
+        let cx = x + 14.0; let cy = y + 14.0;
+        match kind {
+            '?' => ui.label_in(r, "?", font(17, Face.Bold), c, 1),
+            'p' => { g.fill(x + 9, y + 8, 4, 12, c); g.fill(x + 15, y + 8, 4, 12, c); }
+            'm' => {
+                g.fill(x + 7, y + 11, 4, 6, c);
+                for i in 0..5 { g.fill(x + 11 + i, y + 10 - i, 1, 8 + 2 * i, c); }
+                if self.quiet { g.line(cx + 4, cy - 3, cx + 9, cy + 3, 1.6, c); g.line(cx + 9, cy - 3, cx + 4, cy + 3, 1.6, c); }
+                else { g.line(cx + 5, cy - 3, cx + 5, cy + 3, 1.6, c); g.line(cx + 8, cy - 5, cx + 8, cy + 5, 1.6, c); }
+            }
+            'n' => {
+                g.disc(cx - 4, cy + 5, 2.6, c); g.disc(cx + 4, cy + 3.5, 2.6, c);
+                g.line(cx - 2, cy + 5, cx - 2, cy - 5, 1.6, c); g.line(cx + 6, cy + 3.5, cx + 6, cy - 6.5, 1.6, c); g.line(cx - 2, cy - 5, cx + 6, cy - 6.5, 2.4, c);
+                if !self.music || self.quiet { g.line(cx - 8, cy + 7, cx + 8, cy - 7, 3.4, th.card); g.line(cx - 8, cy + 7, cx + 8, cy - 7, 1.6, c); }
+            }
+            'u' => { g.line(cx - 6, cy - 2, cx + 3, cy - 2, 1.8, c); g.line(cx + 3, cy - 2, cx + 6, cy + 2, 1.8, c); g.line(cx + 6, cy + 2, cx + 3, cy + 6, 1.8, c); g.line(cx - 6, cy - 2, cx - 2, cy - 6, 1.8, c); g.line(cx - 6, cy - 2, cx - 2, cy + 2, 1.8, c); }
+            'r' => { for i in 0..9 { let a = 0.6 + i * 0.6; let b = a + 0.6; g.line(cx + gm_cos(a) * 6, cy + gm_sin(a) * 6, cx + gm_cos(b) * 6, cy + gm_sin(b) * 6, 1.8, c); } g.line(cx + 6, cy - 7, cx + 6, cy - 2, 1.8, c); g.line(cx + 6, cy - 2, cx + 1, cy - 2, 1.8, c); }
+            else => {}
+        }
+        ui.tip(r, kind == '?' ? "How to play" : kind == 'p' ? "Pause (P)" : kind == 'm' ? "Sound (M)" : kind == 'n' ? "Music (Shift+M)" : kind == 'u' ? "Take back (Z)" : "Start again (R)");
+        if !ui.clicked(id, over) { return false; }
+        if kind == 'm' { self.toggle_sound(); } else if kind == 'n' { self.toggle_music(); }
+        return true;
+    }
+
+    // ---- screens ----
+    // The first screen: a line or two that make one want to play, and the buttons. How to play,
+    // scores (if key isn't empty) and awards are pages of their own behind small links.
+    fn front(self, pitch: str, help: str, key: str, buttons: []str) -> i32 { return self._screen(true, self.title, pitch, help, key, buttons); }
+    fn pause(self, note: str, help: str, key: str, buttons: []str) -> i32 { self._stop_music(); return self._screen(false, "Paused", note, help, key, buttons); }
+    fn help(self, text: str) -> bool { self._stop_music(); let b: []str = ["Go on"]; return self._sheet(false, "How to play", text, b, "") >= 0; }
+    fn card(self, title: str, body: str, buttons: []str) -> i32 { return self._sheet(false, title, body, buttons, ""); }
+    // The end of a game: what happened, the five best and, if this one is among them, a place to type a name.
+    fn ending(self, title: str, text: str, key: str, place: i32, buttons: []str) -> i32 {
+        let ui = self.ui;
+        // Keys that were meant for the game that has just ended don't count, and a key held down writes only one letter.
+        if ui.ev.kind == Ev.KeyDown && (!self.settled(600) || (ui.ev.mods & Mod.Repeat) != 0 && ui.ev.key != Key.Backspace) { ui.eat(); }
+        if place >= 0 && !self._naming { self._naming = true; self._typed_n = -1; }       // -1: the name used last stands there and gives way to the first letter
+        if place >= 0 && ui.ev.kind == Ev.KeyDown && (ui.ev.mods & (Mod.Ctrl | Mod.Alt | Mod.Meta)) == 0 {
+            let c = to_upper(ui.ev.ch); var names: StrBuf;
+            var n = self._typed_n;
+            if is_alnum(c) && c < 128 { if n < 0 { n = 0; } if n < 6 { self._typed[n] = c; n++; } ui.eat(); }
+            else if ui.ev.key == Key.Backspace { n = max(0, n - 1); ui.eat(); }
+            else if ui.ev.key == ' ' { ui.eat(); }
+            if n != self._typed_n {
+                self._typed_n = n;
+                let v = name_pack(self._typed[..n]);
+                format(&names, key, "_name");
+                self.put_n(names.str(), place + 1, v); self.us.put("name", v);
+                names.free();
+            }
+        }
+        var sb: StrBuf;
+        sb.add(text); sb.add("\n");
+        if self.get_n(key, 1, 0) > 0 { sb.add("\n# Best results\n"); self._table(&sb, key, place); if place >= 0 { sb.add("\nType your name.\n"); } }
+        let r = self._sheet(false, title, str_trim(sb.str()), buttons, "");
+        sb.free();
+        if r >= 0 { self.save(); }
+        return r;
+    }
+    fn settled(self, ms: i32) -> bool { return self._card && self.now - self._met >= ms; }       // has the card been there long enough to be meant?
+    fn _table(self, sb: *StrBuf, key: str, place: i32) {
+        var names: StrBuf;
+        format(&names, key, "_name");
+        for i in 1..6 {
+            let v = self.get_n(key, i, 0);
+            if v <= 0 { continue; }
+            format(sb, i == place + 1 ? "*[" : "[", i, "] ");
+            let had = sb.len;
+            name_show(sb, self.get_n(names.str(), i, 0));
+            if i == place + 1 { sb.add("_"); } else if sb.len == had { sb.add("-"); }
+            format(sb, "\t", v, "\n");
+        }
+        names.free();
+    }
+    fn _stop_music(self) { if !self._still { self._still = true; self._rest(); } }
+    fn _screen(self, big: bool, title: str, note: str, help: str, key: str, buttons: []str) -> i32 {
+        let back: []str = ["Back"];
+        var sb: StrBuf;
+        defer sb.free();
+        var links: StrBuf; defer links.free();
+        if help.len > 0 { links.add("How to play"); }
+        if key.len > 0 && self.get_n(key, 1, 0) > 0 { links.add("|Scores"); }
+        if self._awards.len > 0 { links.add("|Awards"); }
+        match self._page {
+            _Page.Help => { if self._sheet(false, "How to play", help, back, "") >= 0 { self._turn(_Page.Main); } return -1; }
+            _Page.Scores => { self._table(&sb, key, -1); if self._sheet(false, "Best results", str_trim(sb.str()), back, "") >= 0 { self._turn(_Page.Main); } return -1; }
+            _Page.Awards => { for &a in self._awards.items() { format(&sb, a.have ? "+ " : "- ", a.title, "|", a.how, "\n"); } if self._sheet(false, "Awards", str_trim(sb.str()), back, "") >= 0 { self._turn(_Page.Main); } return -1; }
+            else => {}
+        }
+        let r = self._sheet(big, title, note, buttons, links.str());
+        if r < 100 { return r; }
+        let w = ui_part(links.str(), r - 100);
+        self._turn(w == "Scores" ? _Page.Scores : w == "Awards" ? _Page.Awards : _Page.Help);
+        return -1;
+    }
+    fn mark(self, i: i32) { self._pick = i; }              // keeps a button marked that only changes the card
+    fn _turn(self, page: i32) { self._page = page; self._pick = 0; self._scroll = 0; self.ui.again = true; }
+    // A card over the darkened game. The body is lines of text: "# heading", "[Key] meaning", "*" in
+    // front for the accent colour, a tab before what stands at the right edge, "+ title|text" and
+    // "- title|text" for awards, "" for a gap; long lines wrap. Returns the button that was chosen,
+    // 100 + the number of a link, or -1. Enter takes the marked button (at first the first one),
+    // Tab, Left and Right move the mark, Escape takes the last (the first in a pause).
+    fn _sheet(self, big: bool, title: str, body: str, buttons: []str, links: str) -> i32 {
+        let ui = self.ui; let g = &ui.g; let th = self.th;
+        self._carded = true;                                 // keys now belong to the card, but not the one that brought it up
+        if !self._card { self._met = self.now; if ui.ev.kind == Ev.KeyDown { ui.eat(); } }
+        let w = min(ui.w - 16, big ? 470 : 440);
+        let inner = w - 48;
+        let ic = ui.w < 260 ? 0 : big ? 60 : 30;
+        let head = big ? 90 : 62;
+        let nl = links.len > 0 ? ui_part_count(links) : 0;
+        let foot = 56 + (nl > 0 ? 34 : 0);
+        let full = self._body(0, 0, inner, body, false);
+        let tall = max(min(full, ui.h - 8 - head - foot), 16);       // the text scrolls if the window is too small
+        let h = head + tall + foot;
+        let x = (ui.w - w) / 2; let y = max(4, (ui.h - h) / 2);
+        self._high = y; self._low = y + h;
+        veil(g, 0, 0, ui.w, ui.h, th.bg, 150);
+        g.round(x - 1, y - 1, w + 2, h + 2, 13, th.line);
+        g.round(x, y, w, h, 12, th.card);
+        if ic > 0 { icon_game(g, self.name, x + 22, y + (big ? 18 : 15), ic); }
+        let tx = x + (ic > 0 ? 34 + ic : 24);
+        g.text_fit(tx, y + (big ? 59 : 39), title, w - (tx - x) - 12, font(big ? 34 : 23, Face.Bold), th.accent);
+        // the text
+        let most = full - tall; let k = self.hit(); let kk = self.key();
+        if most > 0 {
+            if ui.ev.kind == Ev.Wheel { self._scroll += ui.ev.button / 2; ui.eat(); }
+            if kk == Key.Down { self._scroll += 24; } else if kk == Key.Up { self._scroll -= 24; } else if kk == Key.PageDown { self._scroll += tall; } else if kk == Key.PageUp { self._scroll -= tall; }
+            self._scroll = max(0, min(self._scroll, most));
+            let bar = max(12, tall * tall / full);
+            g.round(x + w - 12, y + head, 4, tall, 2, mix(th.card, th.ink, 24)); g.round(x + w - 12, y + head + self._scroll * (tall - bar) / most, 4, bar, 2, th.dim);
+        } else { self._scroll = 0; }
+        let old = g.push_clip(rect(x + 8, y + head - 2, w - 22, tall + 4));
+        self._body(x + 24, y + head - self._scroll, inner, body, true);
+        g.clip = old;
+        // what can be chosen
+        let all = buttons.len + nl;
+        if k == Key.Tab { self._pick = (self._pick + ((ui.ev.mods & Mod.Shift) != 0 ? all - 1 : 1)) % all; } else if k == Key.Left { self._pick = (self._pick + 1) % all; } else if k == Key.Right { self._pick = (self._pick + all - 1) % all; }
+        self._pick = max(0, min(self._pick, all - 1));
+        var got = -1;
+        var bx = x + 24;
+        for i in 0..nl {
+            let s = ui_part(links, i); let r = rect(bx, y + h - foot + 12, ui.fnt.width(s), 22);
+            let over = ui.zone(880 + i, rect(r.x - 6, r.y, r.w + 12, r.h));
+            let on = over || self._pick == buttons.len + i;
+            ui.label_in(rect(r.x, r.y, r.w + 4, r.h), s, ui.fnt, on ? th.accent : th.ink, 0); g.fill(r.x, r.y + 19, r.w, 1, on ? th.accent : th.line);
+            if over { ui.cursor(Cursor.Hand); }
+            if ui.clicked(880 + i, over) { got = 100 + i; }
+            bx += r.w + 22;
+        }
+        var need = 0;
+        for s in buttons { need += max(84, ui.bold.width(s) + 28) + 8; }
+        if need + 80 < w { self.tool(x + 16, y + h - 43, 'm'); self.tool(x + 46, y + h - 43, 'n'); }
+        bx = x + w - 20;
+        for i in 0..buttons.len {
+            let bw = max(84, ui.bold.width(buttons[i]) + 28);
+            bx -= bw;
+            if self.button(rect(bx, y + h - 44, bw, 30), buttons[i], i == self._pick) { got = i; }
+            bx -= 8;
+        }
+        if k == Key.Enter { got = self._pick < buttons.len ? self._pick : 100 + self._pick - buttons.len; }
+        if k == Key.Escape && !big { got = self._still ? 0 : buttons.len - 1; }      // a paused game goes on
+        if got >= 0 { ui.eat(); ui.again = true; self._scroll = 0; self._pick = 0; }
+        return got;
+    }
+    fn _body(self, x: i32, y: i32, w: i32, body: str, draw: bool) -> i32 {
+        let ui = self.ui; let g = &ui.g; let th = self.th;
+        var at = 0;
+        var i = 0;
+        while i <= body.len {
+            var j = str_find_char(body, 10, i);
+            if j < 0 { j = body.len; }
+            var line = body[i..j];
+            i = j + 1;
+            if line.len == 0 { at += 9; continue; }
+            var tx = 0;
+            var f = ui.fnt;
+            var c = th.ink;
+            if line[0] == '*' { c = th.accent; f = ui.bold; line = line[1..]; }
+            let tab = str_find_char(line, 9, 0);
+            if tab >= 0 { if draw { let room = min(w * 2 / 3, w - f.width(line[..tab]) - 12); ui.label_in(rect(x + w - room, y + at, room, 22), line[tab + 1..], ui.bold, c, 2); } line = line[..tab]; }
+            if str_starts(line, "# ") { line = line[2..]; f = ui.bold; c = th.accent; at += 3; }
+            else if str_starts(line, "+ ") || str_starts(line, "- ") {
+                let have = line[0] == '+'; let p = line[2..];
+                if draw { medal(g, x + 11.0, y + at + 18.0, 10, have, th); g.text(x + 32, y + at + 15, ui_part(p, 0), ui.bold, have ? th.accent : th.dim); g.text_fit(x + 32, y + at + 33, ui_part(p, 1), w - 32, ui.fnt, have ? th.ink : th.dim); }
+                at += 42;
+                continue;
+            }
+            else if line[0] == '[' {
+                let e = max(str_find_char(line, ']', 0), 1);
+                let cap = line[1..e];
+                if draw { let kw = ui.bold.width(cap) + 14; g.round(x, y + at + 1, kw, 20, 5, mix(th.card, th.ink, 40)); g.text(x + 7, y + at + 16, cap, ui.bold, c); }
+                line = str_trim(line[e + 1..]);
+                tx = max(min(112, w / 3), ui.bold.width(cap) + 24);
+                if tab >= 0 { tx = 36; }
+                at += 1;
+            }
+            var a = 0;                                     // wrap at spaces
+            loop {
+                var b = a; var last = a;
+                while b < line.len {
+                    let was = b;
+                    utf8_next(line, &b);
+                    if line[was] == ' ' { last = was; }
+                    if last > a && (b >= line.len || line[b] == ' ') && f.width(line[a..b]) > w - tx { b = last; break; }      // measured as it is drawn, with pairs moved together
+                }
+                if draw { g.text(x + tx, y + at + 16, line[a..b], f, c); }
+                at += 20;
+                a = b;
+                while a < line.len && line[a] == ' ' { a++; }
+                if a >= line.len { break; }
+            }
+            if tx > 0 { at += 3; }
+        }
+        return at;
+    }
+}
+impl Book {
+    fn load(self) {                                          // what was changed here since the last save stays
+        let t = file_read(self.path, null);
+        var i = 0;
+        while i < t.len {
+            var j = str_find_char(t, 10, i);
+            if j < 0 { j = t.len; }
+            let line = str_trim(t[i..j]);
+            i = j + 1;
+            let k = str_find_char(line, ' ', 0);
+            var ok = false;
+            if k > 0 { let v = parse_int(str_trim(line[k..]), &ok); if ok { let s = self.slot(line[..k]); if s != null { if !s.mine { s.val = v; } } else if self.items.len < 4000 { self.items.push(_Save { key: str_dup(line[..k]), val: v }); } } }
+        }
+        free(t);
+    }
+    fn slot(self, key: str) -> *_Save { for &s in self.items.items() { if s.key == key { return s; } } return null; }
+    fn get(self, key: str, other: i32) -> i32 { let s = self.slot(key); return s == null ? other : s.val; }
+    fn put(self, key: str, v: i32) {
+        var s = self.slot(key);
+        if s == null { s = self.items.add(); s.key = str_dup(key); } else if s.val == v { return; }
+        s.val = v; s.mine = true;
+        self.changed = true;
+    }
+    fn save(self) {
+        if !self.changed { return; }
+        self.load();                                         // the same game in another window may have written meanwhile
+        var sb: StrBuf;
+        for &s in self.items.items() { format(&sb, s.key, " ", s.val, "\n"); }
+        if game_keep(self.path, sb.str()) { self.changed = false; for &s in self.items.items() { s.mine = false; } }       // else it is tried again
+        sb.free();
+    }
+}
+// Writes a file beside the old one and puts it in its place, so that a full disk never costs what was there.
+fn game_keep(path: str, data: str) -> bool {
+    let part = str_cat(path, ".new"); defer free(part);
+    if file_write(part, data) == 0 && file_rename(part, path) >= 0 { return true; }
+    file_remove(part);
+    return false;
+}
+const AWARDS_FILE = "/home/.games/awards.txt";
+fn award_in(have: str, game: str, key: str) -> bool {      // is there a line "game key"?
+    var i = 0;
+    while i < have.len {
+        var j = str_find_char(have, 10, i);
+        if j < 0 { j = have.len; }
+        let l = have[i..j];
+        if l.len == game.len + 1 + key.len && str_starts(l, game) && l[game.len] == ' ' && str_ends(l, key) { return true; }
+        i = j + 1;
+    }
+    return false;
+}
+// Names of up to six letters and digits fit into one number; 0 = none.
+fn name_pack(s: str) -> i32 { var v: u32 = 0; for var i = min(s.len, 6) - 1; i >= 0; i-- { let c = to_upper(s[i]); v = v * 37 + (is_digit(c) ? c - '0' + 27 : c >= 'A' && c <= 'Z' ? c - 'A' + 1 : 0) as u32; } return v as i32; }
+fn name_show(sb: *StrBuf, name: i32) { var v = name as u32; while v != 0 { let d = (v % 37) as i32; if d > 0 { sb.add_byte(d > 26 ? '0' + d - 27 : 'A' + d - 1); } v /= 37; } }
+fn medal(g: *Gfx, x: f64, y: f64, r: f64, have: bool, th: *Theme) {      // a coin with a flame on it
+    if !have { g.disc(x, y, r, mix(th.card, th.ink, 40)); g.disc(x, y, r * 0.8, th.card); g.disc(x, y, r * 0.2, mix(th.card, th.ink, 60)); return; }
+    g.disc(x, y, r, 0xFF2A78C8); g.disc(x, y, r * 0.86, 0xFF4CB4F4); g.disc(x, y, r * 0.7, 0xFF2F86D8);
+    g.disc(x, y + r * 0.2, r * 0.34, 0xFFC0F0FF); tri(g, x - r * 0.33, y + r * 0.12, x + r * 0.33, y + r * 0.12, x, y - r * 0.55, 0xFFC0F0FF);
+}
+// Loudness of each wave form at full volume, 55 Hz and up in octaves, in hundredths of a triangle at 440 Hz,
+// weighted as the ear hears (measured by tests/os/games_sound.js).
+const _LOUD: [40]u8 = [33, 47, 69, 99, 132, 148, 143, 116, 8, 23, 53, 100, 151, 179, 179, 147, 23, 33, 47, 63, 78, 84, 78, 60, 48, 50, 65, 72, 69, 59, 59, 59, 7, 25, 62, 121, 184, 220, 220, 182];
+fn _out(v: i32, wave: i32, vol: i32, hz: f64) {
+    var o = 0; var f = 55.0;
+    while o < 6 && hz >= f * 2 { f *= 2; o++; }
+    let t = clamp(hz / f - 1, 0, 1); let l = _LOUD[wave * 8 + o] + (_LOUD[wave * 8 + o + 1] as i32 - _LOUD[wave * 8 + o]) * t;
+    sound(v, wave, max(0, min(255, (vol * clamp(100 / l, 0.45, 2.6)) as i32)), max(1.0, hz));
+}
+// Half tones above A2 (110 Hz); negative ones lie below.
+fn note_hz(n: i32) -> f64 { var hz = 110.0; var k = n; while k >= 12 { hz *= 2; k -= 12; } while k < 0 { hz /= 2; k += 12; } while k > 0 { hz *= 1.0594630943592953; k--; } return hz; }
+const _STEP: [7]i32 = [0, 2, -9, -7, -5, -4, -2];                  // a … g
+fn _part_of(text: str, n: i32) -> str {                    // the nth part of a song's text
+    var k = n; var a = 0;
+    for i in 0..text.len { if text[i] == '/' { if k == 0 { return text[a..i]; } k--; a = i + 1; } }
+    return k == 0 ? text[a..] : "";
+}
+impl _Part {
+    fn _token(self, hz: *f64) -> bool {                      // reads one note; false at the end of the part
+        let t = self.text;
+        while self.at < self.end && (is_space(t[self.at]) || t[self.at] == '|') { self.at++; }
+        if self.at >= self.end { return false; }
+        var i = self.at;
+        let c = t[i] as i32; i++;
+        if c == '_' { *hz = 0; } else {
+            var n = c >= 'a' && c <= 'g' ? _STEP[c - 'a'] : 0;
+            if i < self.end && t[i] == '#' { n++; i++; } else if i < self.end && t[i] == 'b' { n--; i++; }
+            if i < self.end && is_digit(t[i]) { n += (t[i] - '2') * 12; i++; }
+            *hz = note_hz(n);
+        }
+        if i < self.end && t[i] == ':' { i++; self.steps = 0; while i < self.end && is_digit(t[i]) { self.steps = self.steps * 10 + t[i] - '0'; i++; } }
+        self.at = i;
+        return true;
+    }
+    fn _open(self, n: i32) { let p = _part_of(self.text, n); self.at = p.len > 0 ? p.ptr - self.text.ptr : 0; self.end = self.at + p.len; self.steps = 4; }
+    fn next(self) {                                          // the next note: hz (0 = rest) and len in steps
+        for tries in 0..3 {
+            if self._token(&self.hz) { self.len = self.steps; return; }
+            if self.order.len == 0 { break; }
+            self.turn = (self.turn + 1) % self.order.len;
+            let c = self.order[self.turn];
+            if c == '-' { self._open(0); var n = 0; var hz = 0.0; while self._token(&hz) { n += self.steps; } self.hz = 0; self.len = n; self.at = self.end; return; }
+            self._open(c - 'a');
+        }
+        self.hz = 0; self.len = 64;
+    }
+}
+
+// ---- numbers ---------------------------------------------------------------------------------
+struct Rng { s: u32 }
+impl Rng {
+    fn next(self) -> u32 { var x = self.s != 0 ? self.s : 0x9E3779B9; x ^= x << 13; x ^= x >> 17; x ^= x << 5; self.s = x; return x; }
+    fn below(self, n: i32) -> i32 { return n <= 0 ? 0 : mulhu(self.next(), n as u32) as i32; }
+    fn unit(self) -> f64 { return self.next() / 4294967296.0; }
+    fn range(self, a: f64, b: f64) -> f64 { return a + (b - a) * self.unit(); }
+}
+fn rng_new(seed: u32) -> Rng { var r = Rng { s: seed * 2654435761 + 0x5BD1E995 }; for i in 0..4 { r.next(); } return r; }
+const PI = 3.141592653589793;
+fn gm_sin(a: f64) -> f64 {
+    var x = a - floor(a / 6.283185307179586 + 0.5) * 6.283185307179586;
+    if x > 1.5707963267948966 { x = PI - x; } else if x < -1.5707963267948966 { x = -PI - x; }
+    let y = x * x;
+    return x * (1 + y * (-0.16666666666 + y * (0.00833333315 + y * (-0.000198409 + y * 0.0000027526))));
+}
+fn gm_cos(a: f64) -> f64 { return gm_sin(a + 1.5707963267948966); }
+fn gm_atan2(y: f64, x: f64) -> f64 {
+    if x == 0 && y == 0 { return 0; }
+    let ax = abs(x); let ay = abs(y);
+    var t = min(ax, ay) / max(ax, ay);
+    t = t / (1 + sqrt(1 + t * t)); t = t / (1 + sqrt(1 + t * t));
+    let s = t * t;
+    var r = 4 * t * (1 - s * (0.3333333333 - s * (0.2 - s * (0.1428571 - s * 0.1111))));
+    if ay > ax { r = 1.5707963267948966 - r; }
+    if x < 0 { r = PI - r; }
+    return y < 0 ? -r : r;
+}
+fn turn_to(from: f64, to: f64) -> f64 { let d = to - from; return d - floor(d / (2 * PI) + 0.5) * 2 * PI; }     // shortest turn, -pi..pi
+fn clamp(x: f64, a: f64, b: f64) -> f64 { return x < a ? a : x > b ? b : x; }
+
+// ---- pictures ---------------------------------------------------------------------------------
+fn canvas_new(w: i32, h: i32) -> Surface { return Surface { px: rt_alloc(w * h * 4) as *u32, w: w, h: h, stride: w }; }
+fn canvas_free(s: *Surface) { if s.px != null { rt_free(s.px as *u8); s.px = null; } s.w = 0; s.h = 0; }
+// Enlarges src k times to x, y. Only whole pixels inside the target are drawn.
+fn blit_big(g: *Gfx, x: i32, y: i32, src: *Surface, k: i32) {
+    let c = rect_and(g.clip, rect(x + g.ox, y + g.oy, src.w * k, src.h * k));
+    if c.w <= 0 || c.h <= 0 { return; }
+    let x0 = c.x - x - g.ox; let y0 = c.y - y - g.oy;
+    var have = -1;
+    var prev: *u32 = null;
+    for j in 0..c.h {
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x);
+        let sy = (y0 + j) / k;
+        if sy == have { memcopy(d, prev, c.w * 4); continue; }
+        have = sy; prev = d;
+        _wide_row(d, src.px + (sy * src.stride + x0 / k), c.w, k, k - x0 % k);
+    }
+}
+// One row of n pixels, each source pixel k times, the first one only `left` times.
+fn _wide_row(to: *u32, from: *u32, n: i32, k: i32, left: i32) {
+    var d = to; var s = from; let end = to + n;
+    for i in 0..min(left % k, n) { *d = *s; d += 1; }
+    if left % k != 0 { s += 1; }
+    match k {                                         // the usual sizes, several pixels at a time
+        1 => { memcopy(d, s, (end - d) * 4); return; }
+        2 => { while d + 8 <= end { let p = s[0]; let q = s[1]; let u = s[2]; let v = s[3]; d[0] = p; d[1] = p; d[2] = q; d[3] = q; d[4] = u; d[5] = u; d[6] = v; d[7] = v; d += 8; s += 4; } }
+        3 => { while d + 6 <= end { let p = s[0]; let q = s[1]; d[0] = p; d[1] = p; d[2] = p; d[3] = q; d[4] = q; d[5] = q; d += 6; s += 2; } }
+        4 => { while d + 8 <= end { let p = s[0]; let q = s[1]; d[0] = p; d[1] = p; d[2] = p; d[3] = p; d[4] = q; d[5] = q; d[6] = q; d[7] = q; d += 8; s += 2; } }
+        else => { while d + k <= end { memfill32(d, *s, k); d += k; s += 1; } }
+    }
+    while d < end { let p = *s; s += 1; var i = 0; while i < k && d < end { *d = p; d += 1; i++; } }
+}
+// Mixes one colour into a rectangle, a = 0..256. Quicker than filling with a see-through colour.
+fn veil(g: *Gfx, x: i32, y: i32, w: i32, h: i32, c: u32, a: i32) {
+    let r = rect_and(g.clip, rect(x + g.ox, y + g.oy, w, h));
+    if r.w <= 0 { return; }
+    let ia = (256 - a) as u32; let rb = (c & 0xFF00FF) * a as u32; let gg = (c & 0xFF00) * a as u32;
+    for j in 0..r.h {
+        var p = g.s.px + ((r.y + j) * g.s.stride + r.x); let end = p + r.w;
+        while p < end { let d = *p; *p = 0xFF000000 | ((d & 0xFF00FF) * ia + rb >> 8 & 0xFF00FF) | ((d & 0xFF00) * ia + gg >> 8 & 0xFF00); p += 1; }
+    }
+}
+// A see-through panel with cut corners, a = 0..256.
+fn pane(g: *Gfx, x: i32, y: i32, w: i32, h: i32, c: u32, a: i32) {
+    let cut: [5]i32 = [5, 3, 2, 1, 1];
+    for i in 0..5 { let k = cut[i]; veil(g, x + k, y + i, w - 2 * k, 1, c, a); veil(g, x + k, y + h - 1 - i, w - 2 * k, 1, c, a); }
+    veil(g, x, y + 5, w, h - 10, c, a);
+}
+fn add_sat(d: u32, c: u32) -> u32 {                                   // adds colours, each channel up to 255
+    let s = (d & 0xFEFEFE) + (c & 0xFEFEFE);                          // the low bits are given up
+    let m = ((d & 0xFEFEFE) >> 1) + ((c & 0xFEFEFE) >> 1) & 0x808080; // channels that overflow
+    let full = (m << 1) - (m >> 7);
+    return 0xFF000000 | s & 0xFEFEFE | full & 0xFFFFFF;
+}
+fn scale_rgb(c: u32, k: u32) -> u32 { return ((c & 0xFF00FF) * k >> 8 & 0xFF00FF) | ((c & 0xFF00) * k >> 8 & 0xFF00) | 0xFF000000; }    // k: 0..256
+// A soft round light added to what is there. strength 0..256.
+fn glow(g: *Gfx, cx: f64, cy: f64, r: f64, c: u32, strength: i32) {
+    if r < 1 || strength <= 0 { return; }
+    let x = cx + g.ox; let y = cy + g.oy;
+    let x0 = max(g.clip.x, floor(x - r) as i32); let x1 = min(g.clip.x + g.clip.w, ceil(x + r) as i32);
+    let y0 = max(g.clip.y, floor(y - r) as i32); let y1 = min(g.clip.y + g.clip.h, ceil(y + r) as i32);
+    let ir = 1 / (r * r);
+    for j in y0..y1 {
+        let row = g.s.px + j * g.s.stride;
+        let dy = j + 0.5 - y;
+        let a = 1 - dy * dy * ir;
+        for i in x0..x1 {
+            let dx = i + 0.5 - x;
+            let k = a - dx * dx * ir;
+            if k > 0 { row[i] = add_sat(row[i], scale_rgb(c, (k * k * strength) as u32)); }
+        }
+    }
+}
+// A filled triangle with soft edges.
+fn tri(g: *Gfx, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, c: u32) {
+    var a = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if abs(a) < 0.01 { return; }
+    let s = a < 0 ? -1.0 : 1.0;
+    let l0 = s / sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + 1e-9); let l1 = s / sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) + 1e-9); let l2 = s / sqrt((x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2) + 1e-9);
+    for j in floor(min(y0, min(y1, y2)) - 1) as i32..ceil(max(y0, max(y1, y2)) + 1) as i32 { for i in floor(min(x0, min(x1, x2)) - 1) as i32..ceil(max(x0, max(x1, x2)) + 1) as i32 {
+        let x = i + 0.5; let y = j + 0.5;                                // distance inside each edge
+        let d = min(((x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)) * l0, min(((x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)) * l1, ((x0 - x2) * (y - y2) - (y0 - y2) * (x - x2)) * l2)) + 0.5;
+        if d > 0 { g.dot(i, j, c, d >= 1 ? 255 : (d * 255) as i32); }
+    } }
+}
+// Sprites are written as text: rows of letters separated by line breaks, '.' is transparent and
+// 'a'… picks from the palette.
+fn sprite(rows: str, pal: []u32) -> Surface {
+    var w = 0; var h = 0; var n = 0;
+    let t = str_trim(rows);
+    for i in 0..=t.len { if i == t.len || t[i] == 10 { w = max(w, n); n = 0; h++; } else if t[i] > 32 { n++; } }
+    let s = canvas_new(w, h);
+    var x = 0; var y = 0;
+    for c in t {
+        if c == 10 { x = 0; y++; continue; }
+        if c <= 32 { continue; }
+        if c != '.' { s.px[y * w + x] = pal[c - 'a'] | 0xFF000000; }
+        x++;
+    }
+    return s;
+}
+// Draws a sprite; flip mirrors it, tint (0..256) mixes in colour c.
+fn draw_sprite(g: *Gfx, x: i32, y: i32, s: *Surface, flip: bool, c: u32, tint: i32) {
+    let r = rect_and(g.clip, rect(x + g.ox, y + g.oy, s.w, s.h));
+    for j in 0..r.h {
+        let d = g.s.px + ((r.y + j) * g.s.stride + r.x);
+        let row = s.px + (r.y + j - y - g.oy) * s.stride;
+        for i in 0..r.w {
+            let sx = r.x + i - x - g.ox;
+            let p = row[flip ? s.w - 1 - sx : sx];
+            if p >> 24 == 0 { continue; }
+            d[i] = tint > 0 ? mix(p, c, tint) : p;
+        }
+    }
+}
