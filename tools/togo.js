@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+'use strict';
+// Puts together a folder that runs on any computer with Node: the page, its helper, and a place for the user's own game.
+//   node tools/togo.js      makes build/lantern-to-go/ from build/lantern.html
+var fs = require('fs'), path = require('path'), ROOT = path.join(__dirname, '..'), out = path.join(ROOT, 'build/lantern-to-go');
+function put(name, text, mode) { fs.mkdirSync(path.dirname(path.join(out, name)), { recursive: true }); fs.writeFileSync(path.join(out, name), text, { mode: mode || 0o644 }); }
+fs.rmSync(out, { recursive: true, force: true }); fs.mkdirSync(out, { recursive: true });
+fs.copyFileSync(path.join(ROOT, 'build/lantern.html'), path.join(out, 'lantern.html'));
+fs.mkdirSync(path.join(out, 'helper')); ['relay.js', 'outside.js', 'addresses.js'].forEach(function (f) { fs.copyFileSync(path.join(ROOT, 'relay', f), path.join(out, 'helper', f)); });
+put('lantern.cmd', ['@echo off', 'title Lantern', 'cd /d "%~dp0"', 'where node >nul 2>nul', 'if errorlevel 1 goto nonode', 'set "GAME="', 'if exist "game\\host.html" set "GAME=--game game"', 'if exist "game\\index.html" set "GAME=--game game"',
+  'if "%GAME%"=="" echo There is no game in the folder "game" yet. Lantern itself starts all the same.', 'start "" /min cmd /c "ping -n 3 127.0.0.1 >nul & start http://127.0.0.1:8930/"', 'node helper\\relay.js --page lantern.html %GAME%', 'pause', 'exit /b', '',
+  ':nonode', 'echo The helper needs Node.js, a free program from nodejs.org. Install it, then start this again.', 'echo Without it you can open lantern.html with a double click. Only live web sites and your own game are missing then.', 'pause', ''].join('\r\n'));
+put('lantern.sh', ['#!/bin/sh', '# for Mac and Linux: sh lantern.sh', 'cd "$(dirname "$0")" || exit 1', 'command -v node >/dev/null || { echo "The helper needs Node.js (nodejs.org). Without it, open lantern.html in a browser."; exit 1; }', 'game=""', 'if [ -f game/host.html ] || [ -f game/index.html ]; then game="--game game"; else echo "There is no game in the folder \\"game\\" yet. Lantern itself starts all the same."; fi',
+  '(sleep 2; if command -v open >/dev/null; then open http://127.0.0.1:8930/; else xdg-open http://127.0.0.1:8930/; fi) >/dev/null 2>&1 &', 'exec node helper/relay.js --page lantern.html $game', ''].join('\n'), 0o755);
+put('Read me first.txt', ['LANTERN, TO TAKE ALONG', '', 'Just Lantern', '  Open lantern.html with a double click. It needs nothing else, not even the internet.', '', 'Lantern with live web sites and a game of your own', '  1. Install Node.js from nodejs.org (version 18.2 or newer), if it is not there yet.', '  2. Put the files of a game that runs in browsers into the folder "game", so that host.html or index.html lies directly in it.',
+  '     Write its name into game/name.txt; the window in Lantern is called like that.', '  3. Double click lantern.cmd (on a Mac or Linux: sh lantern.sh). Your browser opens by itself.', '  4. In Lantern open "Porthole" and press Open.', '', 'While you play', '  Click into the picture. Ctrl+Alt+L gives the mouse and the keyboard back to Lantern.', '  Careful with Ctrl+W: browsers close the tab with it. In the whole screen (F11) that is less likely, and the browser asks first.', '',
+  'Good to know', '  Your browser runs the game, not Lantern. The files are only read, and only this computer can reach them.', '  Lantern keeps its own files for each address: what you save after a double click on lantern.html is not there at http://127.0.0.1:8930/,', '  and the other way round. Zip and "give" in the terminal carry files across.', '  Close the black window to stop the helper.', ''].join('\r\n'));
+put('game/Put the game here.txt', 'The files of a game for browsers go into this folder: host.html or index.html and everything that belongs to it.\r\nname.txt, if you make one, holds the name for the window.\r\n');
+console.log(out);
