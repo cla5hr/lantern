@@ -1,0 +1,108 @@
+// The engine as its host sees it: values in and out, natives that call back, stopping a script, engines that
+// come and go without leaving memory behind. Prints one line per check that fails, then "checks N bad M".
+import "lib/std.tlw";
+import "flit/engine.tlw";
+
+var checks: i32; var bad: i32;
+fn check(name: str, ok: bool) { checks++; if !ok { bad++; print("FAILED ", name, "\n"); } }
+fn text(vm: *Vm, v: Val) -> str {                // stays allocated: it is a test
+    var sb: StrBuf;
+    if is_exc(v) { let e = vm.exc; vm.exc = undef(); error_text(vm, e, &sb); } else { to_utf8(vm, v, &sb); }
+    return sb.str();
+}
+fn run(vm: *Vm, src: str) -> str { return text(vm, eval_script(vm, src, "a.js", 1)); }
+fn is(vm: *Vm, src: str, want: str) {
+    let got = run(vm, src);
+    checks++;
+    if got != want { bad++; print("FAILED ", src, "\n  want ", want, "\n  got  ", got, "\n"); }
+}
+fn _twice(vm: *Vm, this: Val, args: []Val) -> Val {          // twice(f, x) = f(f(x))
+    let r = call(vm, args[0], this, args[1..2]);
+    if is_exc(r) { return r; }
+    var a = [r];
+    return call(vm, args[0], this, a);
+}
+fn _kind(vm: *Vm, this: Val, args: []Val) -> Val {           // new.target must survive a script called in between
+    if args.len > 0 { let r = construct(vm, args[0], null, args[0]); if is_exc(r) { return r; } }
+    return js_str(str_utf8(is_undef(vm.new_target) ? "call" : is_obj(vm.new_target) && as_obj(vm.new_target) == vm.callee ? "new" : "other"));
+}
+fn _box(vm: *Vm, this: Val, args: []Val) -> Val { let k = _kind(vm, this, args); let o = obj_new(vm); def(o, atom("kind"), k, Pa.All); return js_obj(o); }
+fn _host_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val { return k == null && i < 3 ? js_int(i as i32 * 10) : k == atom("magic") as PKey ? js_int(42) : hole(); }
+fn _host_set(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 { if k == atom("magic") as PKey { _seen = v; return 1; } return 0; }
+fn _host_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) { for i in 0..3 { out.push(js_str(int_to_str(i))); } }
+var _seen: Val; var polls: i32; var limit: i32;
+fn _poll(vm: *Vm) -> bool { polls++; return polls >= limit; }
+
+// How far the heap has grown: where a block of a size nobody else uses ends up
+fn heap_end() -> i32 { let p = rt_pages(37 * 4096); let at = p as i32; rt_pages_free(p); return at; }
+
+fn main(args: []str) -> i32 {
+    let quick = args.len > 0;                    // under the memory checker, which is slow
+    var vm = vm_new();
+    // values, positions
+    is(vm, "1 + 2", "3");
+    is(vm, "var o = { a: [1, 2] }; o.a.join('-')", "1-2");
+    is(vm, "\n  null.x", "TypeError: Cannot read properties of null (reading 'x')\n    at a.js:2:8");
+    is(vm, "function f() {\n  throw new RangeError('r');\n}\nfunction g() { f(); }\ng()", "RangeError: r\n    at f (a.js:2:9)\n    at g (a.js:4:16)\n    at a.js:5:1");
+    is(vm, "let let_ = 1;\nlet a b", "SyntaxError: Unexpected identifier 'b'\n    at a.js:2:7");
+    is(vm, "throw 5", "Uncaught 5");
+    is(vm, "class K { m() { return x.y; } }\n[1].map(() => new K().m())", "ReferenceError: x is not defined\n    at m (a.js:1:24)\n    at a.js:2:23\n    at a.js:2:5");
+    check("no exception left", is_undef(vm.exc) && !vm.aborted);
+    // natives
+    method(vm, vm.global, "twice", 2, _twice); method(vm, vm.global, "kind", 0, _kind);
+    let box = native_new(vm, "Box", 0, _box);
+    box.c.flags |= OF.Ctor;
+    def(box, k_prototype, js_obj(obj_new(vm)), Pa.Hidden); def(vm.global, atom("Box"), js_obj(box), Pa.Hidden);
+    is(vm, "twice(x => x * 3, 5)", "45");
+    is(vm, "try { twice(x => { throw 'up' + x }, 1) } catch (e) { e }", "up1");
+    is(vm, "class Q { constructor() { this.t = new.target } } kind(Q) + new Box(Q).kind + new Box().kind + kind()", "callnewnewcall");
+    is(vm, "class Z extends Box { constructor(a) { super(a) } } new Z(Q).kind", "other");
+    is(vm, "function deep(n) { return n ? twice(x => x, 1) + deep(n - 1) : 0 } deep(200)", "200");
+    is(vm, "function endless() { return twice(endless, 1) } try { endless() } catch (e) { e.name + ' ' + e.message }", "RangeError Maximum call stack size exceeded");
+    // an object whose properties the host answers for
+    let c = &vm.classes[Cls.Host]; c.get = _host_get; c.set = _host_set; c.keys = _host_keys;
+    let h = obj_with(vm, Cls.Host, vm.object_proto); h.c.flags |= OF.HostProps; def(vm.global, atom("host"), js_obj(h), Pa.Hidden);
+    is(vm, "host[1] = 5; host[1]", "10");           // the hook has the element but takes no value for it
+    is(vm, "(function () { 'use strict'; try { host[2] = 5 } catch (e) { return e.name } })()", "TypeError");
+    is(vm, "host[1] + host.magic + String(host[7]) + Object.keys(host).join() + ('magic' in host)", "52undefined0,1,2true");
+    is(vm, "host.magic = 7; host.other = 8; host.magic + host.other", "50");
+    check("host saw the write", is_int(_seen) && as_int(_seen) == 7);
+    is(vm, "let sum = 0; for (let i = 0; i < 50; i++) sum += host.magic; sum", "2100");
+    // stopping
+    vm.on_poll = _poll; polls = 0; limit = 2;
+    is(vm, "var after = 0; try { for (;;) { } } catch (e) { after = 1 } finally { after = 2 }", "Error: Script stopped\n    at a.js:1:5");
+    check("asked before it stopped", polls == 2);
+    is(vm, "after", "0");
+    polls = 0; is(vm, "function r(n) { while (n) { n = n + 1 | 1 } } [1].forEach(r)", "Error: Script stopped\n    at r (a.js:1:33)\n    at a.js:1:51");
+    polls = 0; is(vm, "var g = (function* () { try { while (1); } finally { after = 3 } })(); g.next()", "Error: Script stopped\n    at a.js:1:10\n    at a.js:1:74");
+    polls = 0; is(vm, "new Uint8Array(2e7).map(x => 1)", "Error: Script stopped\n    at a.js:1:21");
+    polls = 0; is(vm, "var long = []; long.length = 4e9; [...long]", "Error: Script stopped\n    at a.js:1:39");
+    limit = 1000000; is(vm, "after + 1", "1");
+    vm.stop = true; is(vm, "while (1);", "Error: Script stopped\n    at a.js:1:1");
+    is(vm, "'fine again'", "fine again");
+    vm_free(vm);
+    // many engines, one after the other: nothing may stay behind
+    let src = "class A { #x = 1; get x() { return this.#x } } let s = ''; for (let i = 0; i < 300; i++) { s += new A().x + JSON.stringify({ i, a: [i] }) } Promise.resolve(s).then(x => { globalThis.done = x.length }); /a(b)c/.exec('xabc')[1] + s.length";
+    var used = 0; let rounds = quick ? 4 : 20;
+    for i in 0..rounds {
+        vm = vm_new();
+        let r = eval_script(vm, src, "a.js", 1);
+        run_jobs(vm);
+        check("engine works", is_str(r) && as_int(get(vm, js_obj(vm.global), atom("done") as PKey)) > 1000);
+        gc_run();
+        vm_free(vm);
+        if i == rounds / 2 { used = heap_end(); }
+    }
+    let probe = rt_pages(41 * 4096);             // not the size of the first probe, whose block is free again
+    let grown = probe as i32 - used - 37 * 4096;
+    check("no memory left behind", grown < 70000);
+    if grown >= 70000 { print("  grew by ", grown, " bytes in ", rounds / 2, " rounds\n"); }
+    // a collected heap stays small however much is thrown away
+    vm = vm_new();
+    is(vm, "var keep = []; for (let i = 0; i < 200000; i++) { const o = { i, s: 'x' + i }; if (i % 1000 == 0) keep.push(o) } keep.length + keep[199].s", quick ? "200x199000" : "200x199000");
+    gc_run();
+    check("garbage is gone", gc_live < 4000000);
+    vm_free(vm);
+    print("checks ", checks, " bad ", bad, "\n");
+    return bad > 0 ? 1 : 0;
+}

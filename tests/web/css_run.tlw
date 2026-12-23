@@ -1,0 +1,484 @@
+// Runs CSS cases from data files. A file is a list of sections, each begun by one of these lines ("# " starts a comment):
+//   css_run cases FILE…       "#html" a page (its <style> elements are the sheets)
+//                             "#size 800 600 [150]" the window (and page zoom in per cent) from here on
+//                             "#select"  lines "selector => ids of the matches" or "=> invalid"
+//                             "#expect"  lines "id property: computed value", id may end in ::before, ::marker and so on
+//                             "#do"      lines that change the page: set ID ATTR VALUE | unset ID ATTR | text ID TEXT |
+//                                        add PARENT TAG ID [before ID] | remove ID | hover ID | active ID | focus ID | check ID | keys on, keys off (was the focus moved by a key?) | open ID |
+//                                        tick MS (time goes on) | wait MS (what the last tick answered) | calm on, calm off | animate ID MS TIMES EASING | A | B | C (element.animate)
+//                             "#events"  lines "id type name seconds pseudo": what animations told since the last such section; "...": whatever else there was
+//                                        style ID PROPERTY: VALUE | rule TEXT | unrule N | disable N | enable N  (ID "-": nothing)
+//                             "#inline"  lines "id text of the style attribute"
+//                             "#values"  lines "property: value => computed" or "=> invalid" or "=> as in element.style => computed",
+//                                        for a <div> of font size 20px in a box of 10px, blue on white, window 1000 by 700
+//                             "#media"   lines "query => true" for a window of 1000 by 700; "#supports" the same
+//                             The attribute data-box="W H" says which size "the last layout" gave an element (for @container)
+//   css_run show FILE ID [PROPERTY…]     css_run time FILE        css_run bench ELEMENTS
+//   css_run fuzz SEED COUNT   garbage must neither trap nor hang; css_run change SEED COUNT: after random changes a
+//                             partial update must give the same styles as a full one
+import "moth/style.tlw";
+import "moth/html.tlw";
+import "moth/anim.tlw";
+
+var pass: i32; var fail: i32; var file: str; var quiet: bool;
+fn _bad(line: i32, what: str, want: str, got: str) { fail++; if fail < 40 { println("FAIL ", file, ":", line, "  ", what, "\n   want ", want, "\n   got  ", got); } }
+fn check(line: i32, what: str, want: str, got: str) { if want == got { pass++; } else { _bad(line, what, want, got); } }
+
+fn box_size(n: *Node, w: *f64, h: *f64) -> bool {
+    let a = attr_get(n, name_id("data-box")); var i = 0;
+    if a.len == 0 { return false; }
+    *w = parse_int(word(a, &i), null); *h = parse_int(word(a, &i), null);
+    return true;
+}
+fn settle(d: *Doc, vw: i32, vh: i32) { style_box = box_size; style_update(d, vw, vh); for i in 0..3 { if !style_settle(d) { break; } style_update(d, vw, vh); } }
+var now_ms: f64; var last_wait: i32; var told: Vec<str>;
+fn heard(n: *Node, type_: str, name: str, at: f64, pseudo: str) {
+    var sb: StrBuf;
+    format(&sb, attr_get(n, At.Id), " ", type_, " ", name, " "); fmt_f64(&sb, rint(at * 1000) / 1000); if pseudo.len > 0 { format(&sb, " ", pseudo); }
+    told.push(str_dup(sb.str())); sb.free();
+}
+fn _load_styles(d: *Doc, top: *Node) {
+    for var n = dom_next(top, top, false); n != null; n = dom_next(n, top, false) {
+        if n.type_ == NodeType.Element && n.tag == Tag.Style {
+            var sb: StrBuf;
+            dom_text(n, &sb);
+            let s = css_parse(d, sb.str(), "http://test.example/");
+            s.owner = n; s.media = attr_get(n, At.Media);
+            d.sheets.push(s);
+            sb.free();
+        }
+    }
+}
+fn load(text: str) -> *Doc {
+    let d = html_parse_all(text);
+    _load_styles(d, d.root);
+    for h in d.hosts.items() { _load_styles(d, h.shadow); }
+    return d;
+}
+fn html_parse_all(text: str) -> *Doc {
+    let d = doc_new("http://test.example/");
+    let p = html_begin(d, text);
+    while html_step(p) != null { }
+    html_end(p);
+    return d;
+}
+fn by_id(d: *Doc, id: str) -> *Node {
+    if id == "html" { return d.html; } if id == "body" && d.body != null && !attr_has(d.body, At.Id) { return d.body; }
+    for i in 0..d.hosts.len + 1 {
+        let top = i == 0 ? d.root : d.hosts.data[i - 1].shadow;
+        for var n = dom_next(top, top, false); n != null; n = dom_next(n, top, false) { if n.type_ == NodeType.Element && n.id != 0 && attr_get(n, At.Id) == id { return n; } }
+    }
+    return null;
+}
+fn word(s: str, at: *i32) -> str {
+    var i = *at;
+    while i < s.len && s[i] == ' ' { i++; }
+    let a = i;
+    while i < s.len && s[i] != ' ' { i++; }
+    *at = i;
+    return s[a..i];
+}
+fn change(d: *Doc, line: str) {
+    var i = 0;
+    let op = word(line, &i);
+    if op == "rule" { css_insert_rule(d.sheets.data[0] as *Sheet, line[i..], (d.sheets.data[0] as *Sheet).tops.len); return; }
+    if op == "unrule" { css_delete_rule(d.sheets.data[0] as *Sheet, parse_int(word(line, &i), null)); return; }
+    if op == "disable" || op == "enable" { (d.sheets.data[parse_int(word(line, &i), null)] as *Sheet).disabled = op == "disable"; d.style_dirty = true; return; }
+    if op == "calm" { style_calm = word(line, &i) == "on"; return; }
+    if op == "tick" { anim_event = heard; now_ms += parse_int(word(line, &i), null); last_wait = anim_tick(d, now_ms); return; }
+    if op == "wait" { let w = parse_int(word(line, &i), null); if w == last_wait { pass++; } else { println("FAIL ", file, ": after a tick it wanted to be called in ", last_wait, " ms, not ", w); fail++; } return; }
+    if op == "keys" { d.focus_show = word(line, &i) == "on"; d.style_dirty = true; return; }
+    let id = word(line, &i);
+    let n = by_id(d, id);
+    if n == null && id != "-" { println("no element ", id, " in: ", line); fail++; return; }
+    match op {
+        "set" => { let a = word(line, &i); attr_set(n, name_id(a), str_trim(line[i..])); }
+        "unset" => attr_remove(n, name_id(word(line, &i))),
+        "shadow" => { let r = shadow_attach(n); dom_append(r, elem_new(d, Tag.Slot)); attr_set(r.first, At.Id, word(line, &i)); }
+        "adopt" => { let s = d.sheets.data[parse_int(word(line, &i), null)] as *Sheet; s.owner = null; s.roots.push(n.shadow); s.version++; d.style_dirty = true; }
+        "text" => { let t = text_new(d, str_trim(line[i..])); dom_append(n, t); }
+        "add" => {
+            let e = elem_new(d, name_id(word(line, &i))); attr_set(e, At.Id, word(line, &i));
+            var ref: *Node = null;
+            if word(line, &i) == "before" { ref = by_id(d, word(line, &i)); }
+            dom_insert(n, e, ref);
+        }
+        "animate" => {
+            var how = CssAnim { dur: parse_int(word(line, &i), null) as f64 };
+            how.count = parse_int(word(line, &i), null);
+            let e = css_easing(&d.arena, word(line, &i)); if e != null { how.ease = *e; }
+            var v: Vec<CssFrame>; var c = CssCur { }; var n_ = 0; var rest = line[i..];
+            loop { let k = str_find_char(rest, '|', 0); n_++; if k < 0 { break; } rest = rest[k + 1..]; }
+            rest = line[i..];
+            for j in 0..n_ { var k = str_find_char(rest, '|', 0); if k < 0 { k = rest.len; } v.push(anim_frame(d, j as f64 / max(n_ - 1, 1), str_trim(rest[..k]), "")); rest = k < rest.len ? rest[k + 1..] : ""; }
+            anim_play(n, v.items(), &how); v.free();
+        }
+        "move" => dom_append(by_id(d, word(line, &i)), n), "remove" => dom_remove(n), "open" => { n.flags |= NF.Shown; dom_changed(n); }
+        "hover" => { d.hover = n; d.style_dirty = true; } "active" => { d.active = n; d.style_dirty = true; } "focus" => { d.focus = n; d.style_dirty = true; }
+        "check" => { let was = css_checked(n); if n.form == null { n.form = arena_new(&d.arena, null as *FormState); } n.form.checked = !was; dom_changed(n); }
+        "style" => { let c = str_find_char(line, ':', i); style_inline_set(n, str_trim(line[i..c]), str_trim(line[c + 1..]), false); }
+        else => println("what is ", op, "?"),
+    }
+}
+fn split(s: str, at: str, rest: *str) -> str {   // around the first `at`; *rest is "" if there is none
+    let i = str_find(s, at, 0);
+    if i < 0 { *rest = ""; return str_trim(s); }
+    *rest = str_trim(s[i + at.len..]);
+    return str_trim(s[..i]);
+}
+fn computed(d: *Doc, who: str, prop: str, sb: *StrBuf) -> bool {
+    var pseudo: str = "";
+    let id = split(who, "::", &pseudo);
+    let n = by_id(d, id);
+    if n == null { sb.add("(no such element)"); return false; }
+    if pseudo.len == 0 && n.style == null && d.shadowed { sb.add("(none)"); return true; }
+    if pseudo.len == 0 { style_text(n, prop, sb); return true; }
+    let real = n.style;
+    match pseudo { "before" => { n.style = n.before; } "after" => { n.style = n.after; } "first-letter" => { n.style = n.first_letter; } "first-line" => { n.style = n.first_line; } "marker" => { n.style = n.marker; } "placeholder" => { n.style = n.placeholder; } "selection" => { n.style = n.selection; } else => { n.style = null; } }
+    if n.style == null { sb.add("(none)"); } else { style_text(n, prop, sb); }
+    n.style = real;
+    return true;
+}
+fn value_case(line: i32, s: str) {
+    var want: str = ""; var last: str = "";
+    let left = split(s, "=>", &want);
+    let mid = split(want, "=>", &last);
+    var value: str = "";
+    let prop = split(left, ":", &value);
+    let d = load("<!DOCTYPE html><body style='font-size:10px;background:white;line-height:15px'><div id=x style='font-size:20px;color:blue'></div>");
+    let n = by_id(d, "x");
+    let was = attr_get(n, At.Style);
+    style_inline_set(n, prop, value, false);
+    let took = attr_get(n, At.Style).ptr != was.ptr;
+    var sb: StrBuf;
+    if !took { sb.add("invalid"); }
+    if want == "invalid" || !took { check(line, s, want, sb.str()); }
+    else {
+        if last.len > 0 { style_inline_get(n, prop, &sb); check(line, s, mid, sb.str()); sb.clear(); }
+        style_update(d, 1000, 700);
+        style_text(n, prop, &sb);
+        check(line, s, last.len > 0 ? last : want, sb.str());
+    }
+    sb.free();
+    doc_free(d);
+}
+fn _utf8(path: str) -> str { var err = 0; let r = file_read(path, &err); if err != 0 { println("cannot read ", path); fail++; } return r; }
+fn is_head(s: str, i: i32) -> bool {             // does a section begin here?
+    if i >= s.len || s[i] != '#' { return false; }
+    var e = i; while e < s.len && s[e] > ' ' { e++; }
+    match s[i..e] { "#html", "#size", "#select", "#expect", "#do", "#inline", "#values", "#media", "#supports", "#events" => return true, else => return false, }
+    return false;
+}
+fn run_cases(path: str) {
+    let s = _utf8(path);
+    file = path;
+    let slash = str_rfind_char(path, '/'); if slash >= 0 { file = path[slash + 1..]; }
+    var d: *Doc = null; var vw = 800; var vh = 600;
+    var i = 0; var line = 1; var mode: str = "";
+    while i < s.len {
+        var e = str_find_char(s, '\n', i); if e < 0 { e = s.len; }
+        var t = s[i..e];
+        if t.len > 0 && t[t.len - 1] == '\r' { t = t[..t.len - 1]; }
+        i = e + 1;
+        line++;
+        if is_head(t, 0) {
+            var k = 0;
+            mode = word(t, &k);
+            if mode == "#size" { vw = parse_int(word(t, &k), null); vh = parse_int(word(t, &k), null); let z = parse_int(word(t, &k), null); style_zoom = z > 0 ? z as f64 / 100 : 1.0; }
+            if mode == "#html" {
+                for w in told.items() { println("FAIL ", file, ":", line, ": nobody asked for the event: ", w); fail++; } told.clear(); style_calm = false;
+                let from = i;
+                while i < s.len && !is_head(s, i) { e = str_find_char(s, '\n', i); if e < 0 { e = s.len; } i = e + 1; line++; }
+                if d != null { doc_free(d); }
+                d = load(s[from..min(i, s.len)]);
+                vw = 800; vh = 600;
+            }
+            continue;
+        }
+        if str_trim(t).len == 0 || str_starts(t, "# ") { continue; }
+        let at = line - 1;
+        var sb: StrBuf;
+        match mode {
+            "#select" => {
+                var want: str = "";
+                let sel = split(t, "=>", &want);
+                let q = sel_parse(d, sel);
+                if q == null { sb.add("invalid"); }
+                else { var v: Vec<*Node>; style_update(d, vw, vh); sel_all(q, d.root, &v); for n in v.items() { if sb.len > 0 { sb.add(" "); } sb.add(attr_has(n, At.Id) ? attr_get(n, At.Id) : name_of(n.tag)); } v.free(); }
+                check(at, sel, want, sb.str());
+            }
+            "#expect" => {
+                settle(d, vw, vh);
+                var k = 0; var want: str = "";
+                let who = word(t, &k);
+                let prop = split(t[k..], ":", &want);
+                computed(d, who, prop, &sb);
+                check(at, t, want, sb.str());
+            }
+            "#do" => { settle(d, vw, vh); change(d, t); }
+            "#events" => { if t == "..." { for w in told.items() { free(w); } told.clear(); continue; } check(at, "event", t, told.len > 0 ? told.get(0) : "(none)"); if told.len > 0 { told.remove(0); } }
+            "#inline" => { var k = 0; let who = word(t, &k); check(at, t, str_trim(t[k..]), attr_get(by_id(d, who), At.Style)); }
+            "#values" => value_case(at, t),
+            "#media" => { var want: str = ""; let q = split(t, "=> ", &want); check(at, t, want, css_media(q, 1000, 700) ? "true" : "false"); }
+            "#supports" => { var want: str = ""; let q = split(t, "=> ", &want); check(at, t, want, css_supports(q) ? "true" : "false"); }
+            else => { println(file, ":", at, ": in no section: ", t); fail++; }
+        }
+        sb.free();
+    }
+    if d != null { doc_free(d); }
+    free(s);
+}
+
+// ---- random pages and changes ------------------------------------------------------------------------------------
+var seed: u32;
+fn rnd(n: i32) -> i32 { seed = seed * 1664525 + 1013904223; return ((seed >> 8) % n as u32) as i32; }
+fn pick(list: str) -> str { var n = 1; for c in list { if c == '|' { n++; } } var k = rnd(n); var i = 0; loop { var e = str_find_char(list, '|', i); if e < 0 { e = list.len; } if k == 0 { return list[i..e]; } k--; i = e + 1; } }
+const _COMPOUNDS = "a|b|p|div|span|.a|.b|.c|.d|#i3|#i7|*|[x]|[x=\"1\"]|a:hover|.b:hover|:hover|:active|p:focus|:focus-within|b:focus-visible|:first-child|:last-child|:nth-child(2n+1)|:nth-last-child(2)|:only-child|:empty|:not(.a)|:is(.a,.b .c)|:has(.c)|:has(> .d)|.a:has(+ .b)|:first-of-type|:last-of-type|:checked|div.a|p.b.c|:nth-child(2 of .a)|:root|.a:not(:hover)|:not(:first-child)|:where(.d)|:disabled";
+const _DECLS = "color:red|color:blue|color:inherit|width:10px|width:2em|width:50%|font-size:20px|font-size:1.5em|font-size:80%|margin:1px 2px|margin-left:3px !important|display:flex|display:none|display:block|display:contents|--x:1px|--x:2em|--y:var(--x)|--z:var(--z)|width:var(--x)|height:var(--y,7px)|margin:var(--y)|width:inherit|background:#123456|border:1px solid|border:var(--x) solid red|line-height:1.5|float:left|position:absolute|text-align:center|font-weight:bolder|all:unset|color:revert|content:attr(x)|opacity:.5|color:var(--nope)|--x:initial|counter-increment:n|counter-reset:n";
+fn random_rules(sb: *StrBuf, n: i32) {
+    for i in 0..n {
+        let wrap = rnd(12);
+        if wrap == 0 { sb.add("@media (min-width:100px){"); } else if wrap == 1 { sb.add(pick("@layer m{|@layer n{|@layer{")); }
+        for k in 0..1 + rnd(4) { if k > 0 { sb.add(pick(" | |>|+|~")); } sb.add(pick(_COMPOUNDS)); }
+        if rnd(10) == 0 { sb.add(pick("::before|::after|::first-letter|::marker|::placeholder")); sb.add("{content:'x' counter(n)"); } else { sb.add("{"); }
+        for k in 0..1 + rnd(3) { sb.add(";"); sb.add(pick(_DECLS)); }
+        if rnd(12) == 0 { sb.add(";&:hover{color:lime}"); }
+        sb.add("}");
+        if wrap < 2 { sb.add("}"); }
+    }
+}
+fn snapshot(d: *Doc, out: *Vec<str>) { snapshot_in(d.root, out); for h in d.hosts.items() { if (h.flags & NF.InDoc) != 0 { snapshot_in(h.shadow, out); } } }
+fn snapshot_in(top: *Node, out: *Vec<str>) {
+    for var n = dom_next(top, top, false); n != null; n = dom_next(n, top, false) {
+        if n.type_ != NodeType.Element { continue; }
+        var sb: StrBuf;
+        format(&sb, attr_get(n, At.Id), flat_parent(n) != null ? " in " : "", flat_parent(n) != null ? attr_get(flat_parent(n), At.Id) : "", ": ");
+        if n.style == null { sb.add("no style"); out.push(sb.str()); continue; }
+        for p in ["color", "width", "height", "font-size", "font-weight", "display", "margin", "margin-left", "background-color", "border-width", "border-top-color", "line-height", "opacity", "float", "position", "text-align", "transform", "left", "--x", "--y"] { style_text(n, p, &sb); sb.add(";"); }
+        let real = n.style;
+        for s in [n.before, n.after, n.first_letter, n.marker, n.placeholder] { if s == null { sb.add(" -"); } else { n.style = s; sb.add(" "); style_text(n, "content", &sb); style_text(n, "color", &sb); style_text(n, "width", &sb); } }
+        n.style = real;
+        for var p = n; p != null; p = flat_parent(p) { if p.style != null && p.style.display == Display.None { sb.add(" hidden"); break; } }
+        if (n.flags & (NF.StyleDirty | NF.TreeDirty | NF.ChildDirty | NF.KidsDirty | NF.KidsTree)) != 0 { sb.add(" DIRTY"); }
+        out.push(sb.str());
+    }
+}
+fn random_node(all: *Vec<*Node>) -> *Node { return all.data[rnd(all.len)]; }
+var trees: bool;                                 // random pages with shadow trees
+fn inside(a: *Node, b: *Node) -> bool { var x = b; while x != null { if x == a { return true; } x = x.host != null ? x.host : x.parent; } return false; }          // through the roots, not the slots
+fn grow_tree(d: *Doc, host: *Node, all: *Vec<*Node>) {
+    let r = shadow_attach(host); var html: StrBuf;
+    for i in 0..1 + rnd(4) { html.add(pick("<slot></slot>|<slot name=s><b class=a>q</b></slot>|<slot name=t></slot>|<div class='a b'><slot></slot></div>|<p class=c>x</p>|<span class=d><slot name=s></slot><i>y</i></span>")); }
+    let f = html_fragment(d, null, html.str()); html.free();
+    while f.first != null { dom_append(r, f.first); }
+    for var n = r.first; n != null; n = dom_next(n, r, false) { if n.type_ == NodeType.Element { attr_set(n, At.Id, "t"); all.push(n); } }
+    if rnd(5) > 0 {
+        var css: StrBuf; let one = d.hosts.len % 2 == 0 && d.sheets.len > 1;
+        random_rules(&css, 1 + rnd(4));
+        for i in 0..1 + rnd(4) { css.add(pick(":host|:host(.a)|:host(:hover)|:host > .b|:host .c|:host(.b) slot|::slotted(*)|::slotted(.a)|.b ::slotted(div)|slot::slotted(:hover)|:host-context(.c) .a|:host + .a|::slotted(.b)::before")); css.add("{"); css.add(pick(_DECLS)); css.add(";"); css.add(pick(_DECLS)); css.add("}"); }
+        let s = one ? d.sheets.data[1] as *Sheet : css_parse(d, css.str(), "");             // sometimes one sheet for two trees
+        s.roots.push(r); if !one { d.sheets.push(s); if log_css { println(css.str()); } } else { s.version++; }
+        css.free(); d.style_dirty = true;
+    }
+}
+var log_css: bool;
+fn random_change(d: *Doc, all: *Vec<*Node>, log: *StrBuf) {
+    let n = random_node(all);
+    let what = rnd(trees ? 18 : 14);
+    log.add("  "); log.add(attr_get(n, At.Id));
+    match what {
+        0, 1, 2 => { var sb: StrBuf; for i in 0..rnd(4) { sb.add(pick("a|b|c|d")); sb.add(" "); } attr_set(n, At.Class, sb.str()); log.add(" class "); log.add(sb.str()); sb.free(); }
+        3 => { attr_set(n, name_id("x"), pick("1|2")); log.add(" x"); } 4 => { attr_remove(n, name_id("x")); log.add(" x gone"); }
+        5 => { let id = pick("i3|i7|i1|q"); attr_set(n, At.Id, id); log.add(" id "); log.add(id); }
+        6, 7 => { let p = random_node(all); if !inside(n, p) && n.tag != Tag.Body && n.tag != Tag.Html && p.tag != Tag.Html { let ref = p.first != null && rnd(2) == 0 ? p.first : null; dom_insert(p, n, ref); log.add(" moved into "); log.add(attr_get(p, At.Id)); if ref != null { log.add(" first"); } } }
+        8 => { if n.tag != Tag.Body && n.tag != Tag.Html && n.parent != null { dom_remove(n); log.add(" removed"); } }
+        9 => { d.hover = (n.flags & NF.InDoc) != 0 ? n : null; d.style_dirty = true; log.add(" hover"); }
+        10 => { d.active = (n.flags & NF.InDoc) != 0 && rnd(2) == 0 ? n : null; d.style_dirty = true; log.add(" active"); }
+        11 => { d.focus = (n.flags & NF.InDoc) != 0 ? n : null; d.style_dirty = true; log.add(" focus"); }
+        12 => { let p = pick("color|width|margin|--x|font-size|display"); let v = pick("|3px|1em|red|none|var(--x)"); style_inline_set(n, p, v, false); log.add(" style "); log.add(p); log.add(":"); log.add(v); }
+        14, 15 => { let v = pick("s|t|"); if v.len > 0 { attr_set(n, Tag.Slot, v); } else { attr_remove(n, Tag.Slot); } log.add(" slot "); log.add(v); }
+        16 => { if n.tag == Tag.Slot { let v = pick("s|t|"); if v.len > 0 { attr_set(n, At.Name, v); } else { attr_remove(n, At.Name); } log.add(" name "); log.add(v); } }
+        17 => { if n.tag == Tag.Div && n.shadow == null && d.hosts.len < 9 { grow_tree(d, n, all); log.add(" gets a shadow tree"); } }
+        else => { if n.tag != Tag.Html { let t = text_new(d, "t"); if n.first != null && rnd(2) == 0 { dom_remove(n.first); log.add(" child gone"); } else { dom_append(n, t); log.add(" text"); } } }
+    }
+    log.add("\n");
+}
+fn run_changes(from: i32, count: i32) {
+    var bad = 0; var visited = 0; var total = 0;
+    for r in 0..count {
+        seed = (from + r) as u32 * 7919 + 13;
+        var css: StrBuf; var html: StrBuf;
+        random_rules(&css, 2 + rnd(14));
+        format(&html, rnd(4) == 0 ? "" : "<!DOCTYPE html>", "<html id=h><body id=b>");
+        var open = 0;
+        for i in 0..5 + rnd(30) {
+            if open > 0 && rnd(3) == 0 { html.add("</div>"); open--; }
+            format(&html, "<div id=i", i, " class='", pick("a|b|c|d|a b|b c|"), "'", pick("| x=1| x=2"), ">"); open++;
+            if rnd(4) == 0 { html.add("t"); }
+            if rnd(3) == 0 { html.add(pick("<span class=a></span>|<p class=b>|<input type=checkbox checked>|<button disabled>k</button>|<a class=c href=x>l</a>")); }
+        }
+        let d = html_parse_all(html.str());
+        d.sheets.push(css_parse(d, css.str(), ""));
+        var all: Vec<*Node>;
+        for var n = dom_next(d.root, d.root, false); n != null; n = dom_next(n, d.root, false) { if n.type_ == NodeType.Element && n.tag != Tag.Head { if !attr_has(n, At.Id) { attr_set(n, At.Id, "e"); } all.push(n); } }
+        if trees { for k in 0..1 + rnd(4) { let n = random_node(&all); if n.tag == Tag.Div && n.shadow == null { grow_tree(d, n, &all); } } }
+        style_update(d, 500, 400);
+        var log: StrBuf;
+        for step in 0..12 {
+            log.add("step\n");
+            for k in 0..1 + rnd(3) { random_change(d, &all, &log); }
+            var a: Vec<str>; var b: Vec<str>; var v = 0; var c = 0;
+            style_update(d, 500, 400);
+            style_counts(d, &v, &c); visited += v;
+            snapshot(d, &a);
+            total += a.len;
+            d.style_dirty = true;                // for no known reason: everything is done again
+            let apart = step % 4 == 3;           // sometimes from nothing and without shared styles; not always, as that would hide what adds up over several steps
+            style_alone = apart; style_update(d, 500, apart ? 401 : 400); style_alone = false;
+            snapshot(d, &b);
+            if apart { style_update(d, 500, 400); }
+            var same = a.len == b.len;
+            for i in 0..min(a.len, b.len) { if a.data[i] != b.data[i] { if same && bad < 3 { println("change ", from + r, " step ", step, " element ", i, "\n  part ", a.data[i], "\n  full ", b.data[i], "\n", css.str(), "\n", html.str(), "\n", log.str()); } same = false; } }
+            if same { pass++; } else { fail++; bad++; }
+            for x in a.items() { free(x); } for x in b.items() { free(x); }
+            a.free(); b.free();
+            if !same { break; }
+        }
+        log.free(); css.free(); html.free(); all.free();
+        doc_free(d);
+    }
+    println(trees ? "with shadow trees: " : "css changes: ", pass, " updates agree with a full one, ", fail, " differ; ", visited, " of ", total, " elements visited");
+}
+// Random pages where things move, with a clock and changes in between. When everything has ended, all must look as if nothing had ever moved.
+fn run_motion(from: i32, count: i32) {
+    var ticks = 0; var most = 0; var told_ = 0;
+    anim_event = heard;
+    for r in 0..count {
+        seed = (from + r) as u32 * 6007 + 17;
+        var css: StrBuf; var html: StrBuf;
+        css.add("@keyframes k1{from{color:red;width:5px}40%{margin-left:9px;font-size:2em}to{transform:rotate(90deg) scale(2)}}@keyframes k2{50%{opacity:0;--x:3em;background-color:blue}}@keyframes k3{from{display:none;left:1em}to{left:50%;transform:translate(10%)}}");
+        random_rules(&css, 2 + rnd(10));
+        for i in 0..2 + rnd(6) {
+            css.add(pick(_COMPOUNDS)); css.add("{");
+            css.add(pick("transition:all .3s|transition:color .1s,width .2s linear .05s|transition:all .2s allow-discrete|transition:margin-left .4s steps(3),--x .1s|animation:k1 .2s 3|animation:k2 .1s .05s 2 alternate,k3 .3s backwards|animation:k3 .15s reverse|animation:none"));
+            css.add("}");
+        }
+        format(&html, "<!DOCTYPE html><html id=h><body id=b>");
+        for i in 0..6 + rnd(20) { format(&html, "<div id=i", i, " class='", pick("a|b|c|d|a b"), "'>t"); if rnd(3) != 0 { html.add("</div>"); } }
+        let d = html_parse_all(html.str());
+        d.sheets.push(css_parse(d, css.str(), ""));
+        var all: Vec<*Node>; var log: StrBuf; var now = 100.0;
+        for var n = dom_next(d.root, d.root, false); n != null; n = dom_next(n, d.root, false) { if n.type_ == NodeType.Element && n.tag != Tag.Head { if !attr_has(n, At.Id) { attr_set(n, At.Id, "e"); } all.push(n); } }
+        if rnd(3) == 0 { for k in 0..2 { let n = random_node(&all); if n.tag == Tag.Div && n.shadow == null { grow_tree(d, n, &all); } } }
+        style_update(d, 500, 400);
+        for step in 0..25 {
+            anim_tick(d, now); ticks++; most = max(most, anim_count(d));
+            if rnd(3) == 0 { for k in 0..1 + rnd(3) { random_change(d, &all, &log); } }
+            if rnd(20) == 0 { d.style_dirty = true; }
+            style_update(d, 500, 400);
+            now += rnd(60) as f64;
+        }
+        var left = 0;
+        for k in 0..400 { left = anim_tick(d, now); ticks++; style_update(d, 500, 400); if left < 0 && !anim_wants(d) { break; } now += min(max(left, 4), 100) as f64; }
+        var a: Vec<str>; var b: Vec<str>; var same = left < 0;
+        if !same { println("motion ", from + r, ": never ends"); }
+        snapshot(d, &a);
+        style_motion_free(d); style_alone = true; d.style_dirty = true; style_update(d, 500, 401); style_alone = false;
+        style_update(d, 500, 400); snapshot(d, &b);
+        for i in 0..min(a.len, b.len) { if a.data[i] != b.data[i] { if same { println("motion ", from + r, " element ", i, "\n  after ", a.data[i], "\n  still ", b.data[i], "\n", css.str(), "\n", html.str(), "\n", log.str()); } same = false; } }
+        if same && a.len == b.len { pass++; } else { fail++; }
+        for x in a.items() { free(x); } for x in b.items() { free(x); }
+        a.free(); b.free(); all.free(); log.free(); css.free(); html.free(); told_ += told.len;
+        for w in told.items() { free(w); } told.clear();
+        doc_free(d);
+    }
+    println("motion: ", pass, " pages at rest as if nothing had moved, ", fail, " not; ", ticks, " ticks, ", told_, " events, up to ", most, " things moving");
+}
+const _BITS = "{|}|{|}|;|:|(|)|[|]|,|/*|*/|\"|'|\\|@media|@import|@layer|@supports|@keyframes|@font-face|@property|@container|a|.b|#c|*|>|+|~|&|::before|:hover|:not(|:is(|:has(|:nth-child(|2n+1|color|width|margin|font|background|grid|grid-template|transform|content|animation|--x|var(--x)|var(|calc(|min(|clamp(|1px|2em|50%|1e9|-3|0|red|#fff|#12|rgb(|rgb(1 2 3/.5)|color-mix(in srgb,red,blue)|linear-gradient(|url(|url(x)|!important|inherit|initial|unset|revert|all|and|or|not|screen|(min-width:1px)|repeat(|auto-fill|minmax(|1fr|span|/|=|\u{E9}|\\41 |\n| | | |<!--|-->|solid|flex|translate(|rotate(1turn)|counter(n)|attr(x)|1.5.2|+.5|--|-|.|#";
+fn run_fuzz(from: i32, count: i32) {
+    var rules = 0;
+    for r in 0..count {
+        seed = (from + r) as u32 * 104729 + 7;
+        var css: StrBuf; var inl: StrBuf;
+
+        for i in 0..rnd(40) { inl.add(pick(_BITS)); if rnd(4) == 0 { inl.add(" "); } if rnd(6) == 0 { css_random_decl(&inl); } }
+        let d = html_parse_all("<!DOCTYPE html><html><body><div class=b id=c><a class=b>x</a><p x=1><input checked><table border=2 cellpadding=3 bgcolor=nonsense><td width=40% align=center><font size=+2 color=#zz>");
+        for q in 0..12 {                         // several small sheets: an open bracket swallows the rest of one
+            css.clear();
+            if rnd(2) == 0 { random_rules(&css, 1 + rnd(3)); }
+            for i in 0..5 + rnd(30) { css.add(pick(_BITS)); if rnd(3) == 0 { css.add(" "); } if rnd(6) == 0 { format(&css, "}", pick(_COMPOUNDS), "{", pick(_DECLS), ";"); css_random_decl(&css); } }
+            let s = css_parse(d, css.str(), "http://h/");
+            d.sheets.push(s);
+            rules += s.rules.len;
+        }
+        for var n = dom_next(d.root, d.root, false); n != null; n = dom_next(n, d.root, false) { if n.type_ == NodeType.Element { attr_set(n, At.Style, inl.str()); break; } }
+        if d.body != null { for i in 0..4 { var one: StrBuf; for k in 0..1 + rnd(8) { one.add(pick(_BITS)); one.add(" "); } var pr: StrBuf; style_inline_set(d.body, pick("width|margin|background|font|--x|grid-area|transform|color|flex|border|all|transition"), one.str(), rnd(2) == 0); style_inline_get(d.body, "margin", &pr); style_inline_get(d.body, "border", &pr); pr.free(); one.free(); } }
+        style_update(d, 640, 480);
+        for var n = dom_next(d.root, d.root, false); n != null; n = dom_next(n, d.root, false) {
+            if n.type_ != NodeType.Element { continue; }
+            var sb: StrBuf;
+            for i in 1..CssP.Last { style_text(n, CSS_PROPS[i].name, &sb); }
+            for p in ["margin", "border", "font", "background", "flex", "grid-area", "--x"] { style_text(n, p, &sb); }
+            sb.free();
+        }
+        css_media(inl.str(), 100, 100); css_supports(inl.str());
+        let q = sel_parse(d, inl.str());
+        if q != null { sel_first(q, d.root); }
+        doc_free(d);
+        css.free(); inl.free();
+    }
+    println("css fuzz: ", count, " random sheets, ", rules, " rules, no trap");
+}
+fn css_random_decl(sb: *StrBuf) { format(sb, ";", CSS_PROPS[1 + rnd(CssP.Last - 1)].name, ":", pick(_BITS), " ", pick(_BITS), ";", pick(_DECLS), ";"); }
+
+// ---- speed --------------------------------------------------------------------------------------------------------------
+fn _now() -> f64 { return time_us() as u32 as f64 / 1000; }
+fn stamp(what: str, d: *Doc, t: *f64) { var v = 0; var c = 0; style_counts(d, &v, &c); let now = _now(); println(what, " ", rint((now - *t) * 10) / 10, " ms, ", v, " elements looked at, ", c, " styles computed"); *t = _now(); }
+fn bench(count: i32) {
+    var h: StrBuf;
+    h.add("<!DOCTYPE html><style>:root{--accent:#2554c7;--gap:8px;--text:#222}*{box-sizing:border-box}body{font:15px/1.5 sans-serif;color:var(--text)}");
+    for i in 0..400 { format(&h, ".c", i, "{padding:", i % 9, "px;color:rgb(", i % 255, " 20 30)}.c", i, " .t", i % 40, "{margin:var(--gap)}.c", i, ":hover>.x", i % 7, "{color:var(--accent)}ul.n", i, " li:nth-child(", i % 5 + 2, "n){background:#eee}"); }
+    h.add(".row:hover{background:#eef}.row:hover .t1{color:red}a:hover{color:red}.row>.cell+.cell{border-left:1px solid #ccc}</style><div id=top>");
+    var n = 0;
+    while n < count { format(&h, "<div class='row c", n % 400, "' id=r", n, "><span class='cell t", n % 40, "'>a</span><span class='cell x", n % 7, "'>b<b class=t1>c</b></span><a href=x>d</a><ul class=n", n % 400, "><li>1<li>2<li style='width:", n % 50, "px'>3</ul></div>"); n += 9; }
+    var t = _now();
+    let d = load(h.str());
+    println("page ", h.len, " bytes, parsed in ", rint(_now() - t), " ms");
+    t = _now();
+    style_update(d, 1000, 700); stamp("first", d, &t);
+    style_update(d, 1000, 700); stamp("nothing changed", d, &t);
+    d.style_dirty = true; style_update(d, 1000, 700); stamp("all again", d, &t);
+    d.hover = by_id(d, "r900"); if d.hover != null { d.hover = d.hover.first; } d.style_dirty = true; t = _now(); style_update(d, 1000, 700); stamp("hover", d, &t);
+    d.hover = by_id(d, "r909"); d.style_dirty = true; t = _now(); style_update(d, 1000, 700); stamp("hover elsewhere", d, &t);
+    attr_set(by_id(d, "r900"), At.Class, "row c3"); t = _now(); style_update(d, 1000, 700); stamp("one class", d, &t);
+    style_inline_set(by_id(d, "r900"), "left", "5px", false); t = _now(); style_update(d, 1000, 700); stamp("one style attribute", d, &t);
+    t = _now(); let e = elem_new(d, Tag.P); dom_append(by_id(d, "top"), e); style_update(d, 1000, 700); stamp("one more element", d, &t);
+    attr_set(d.body, At.Class, "c3"); t = _now(); style_update(d, 1000, 700); stamp("class of <body>", d, &t);
+    style_update(d, 900, 700); stamp("other window size", d, &t);
+}
+fn main(args: []str) -> i32 {
+    if args.len < 2 { println("see the head of tests/web/css_run.tlw"); return 2; }
+    match args[0] {
+        "cases" => { for f in args[1..] { run_cases(f); } println("css: ", pass, " passed, ", fail, " failed"); }
+        "fuzz" => run_fuzz(parse_int(args[1], null), args.len > 2 ? parse_int(args[2], null) : 100),
+        "change" => run_changes(parse_int(args[1], null), args.len > 2 ? parse_int(args[2], null) : 100),
+        "trees" => { trees = true; run_changes(parse_int(args[1], null), args.len > 2 ? parse_int(args[2], null) : 100); }
+        "motion" => run_motion(parse_int(args[1], null), args.len > 2 ? parse_int(args[2], null) : 40),
+        "bench" => bench(parse_int(args[1], null)),
+        "show" => {
+            let d = load(_utf8(args[1]));
+            style_update(d, 1000, 700);
+            for i in 1..CssP.Last + 1 { if args.len == 3 && i < CssP.Last { let p = CSS_PROPS[i].name; print(p, ": "); var sb: StrBuf; computed(d, args[2], p, &sb); println(sb.str()); sb.free(); } }
+            for p in args[min(3, args.len)..] { var sb: StrBuf; computed(d, args[2], p, &sb); println(p, ": ", sb.str()); sb.free(); }
+        }
+        "time" => {
+            var t = _now();
+            let d = load(_utf8(args[1]));
+            println("read in ", rint(_now() - t), " ms"); t = _now();
+            style_update(d, 1000, 700); stamp("first", d, &t);
+            d.style_dirty = true; style_update(d, 1000, 700); stamp("all again", d, &t);
+        }
+        else => println("unknown command"),
+    }
+    return fail > 0 ? 1 : 0;
+}

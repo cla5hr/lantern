@@ -1,0 +1,114 @@
+// Runs test262 for tests/suites/js.js: each test in a new engine. Test code gets print and $262 and nothing else: no files,
+// no network. The file named holds records, each a line and then raw bytes and a line end:
+//   H name length                    a harness file
+//   T id harness,files,… length      a test: the harness files run first, each as a script of its own
+//   M id harness,files,… length      the same, but the test is a module; it is called by the last harness file's name
+//   F path length                    a file the tests may import, under its path in the suite
+// Answers: "== id begin", then lines "> text" the test printed, then "== id ok", "== id timeout", or
+// "== id threw NAME: text" for an exception nobody caught.
+import "lib/std.tlw";
+import "flit/engine.tlw";
+
+const _LIMIT = 4000;                             // milliseconds a test may take
+var _t0: i32; var _late: bool;
+fn _poll(vm: *Vm) -> bool { if time_ms() - _t0 > _LIMIT { _late = true; } return _late; }
+fn _one_line(t: str) { for i in 0..t.len { if t[i] == '\n' || t[i] == '\r' { t[i] = ' '; } } print(t, "\n"); }
+fn _print(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf;
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    print("> "); _one_line(sb.str());
+    sb.free();
+    return undef();
+}
+fn _script(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf;
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let r = eval_script(vm, sb.str(), "evalScript", 1);
+    sb.free();
+    return r;
+}
+fn _gc(vm: *Vm, this: Val, args: []Val) -> Val { gc_run(); return undef(); }
+fn _detach(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = arg(args, 0);
+    if !is_obj(v) || as_obj(v).c.cls != Cls.ArrayBuffer { return throw_error(vm, vm.type_error, "not an ArrayBuffer"); }
+    if buffer_of(as_obj(v)).p != null { buffer_detach(as_obj(v)); }
+    return js_null();
+}
+
+struct Harness { name: str, src: str }
+var _harness: Vec<Harness>; var _files: Vec<Harness>;
+var _self: Harness;                              // the test itself: some import themselves
+fn _fetch(vm: *Vm, url: str, kind: i32) {
+    if url == _self.name { module_arrived(vm, url, kind, _self.src); return; }
+    for &f in _files.items() { if f.name == url { module_arrived(vm, url, kind, f.src); return; } }
+    module_failed(vm, url, kind, "no such file");
+}
+fn _module(vm: *Vm, name: str) -> bool {         // runs the test as a module; false: exception
+    let id = module_open(vm, name);
+    run_jobs(vm);
+    if module_state(vm, id) != 1 { vm.exc = module_error(vm, id); return false; }
+    let p = module_run(vm, id);
+    if is_exc(p) { return false; }
+    run_jobs(vm);
+    if promise_state(as_obj(p)) == 2 { vm.exc = promise_result(as_obj(p)); return false; }
+    return true;
+}
+fn _threw(vm: *Vm) {                             // "NAME: text"; the name is that of the constructor
+    let e = vm.exc;
+    vm.exc = undef();
+    var sb: StrBuf;
+    if is_obj(e) {
+        let c = get(vm, e, k_constructor);
+        if !is_exc(c) && is_obj(c) { let n = get(vm, c, k_name); if !is_exc(n) && is_str(n) { str_out(as_str(n), &sb); } }
+        vm.exc = undef();
+        sb.add(": ");
+        let m = get(vm, e, k_message);
+        if !is_exc(m) && is_str(m) { str_out(as_str(m), &sb); }
+    } else { sb.add(": "); to_utf8(vm, e, &sb); }
+    vm.exc = undef();
+    let t = sb.str();
+    print(" threw "); _one_line(t[..min(t.len, 300)]);
+    sb.free();
+}
+fn _test(id: str, names: str, src: str, module: bool) {
+    print("== ", id, " begin\n");
+    _t0 = time_ms(); _late = false;
+    let vm = vm_new();
+    vm.on_poll = _poll; vm.on_resolve = module_file; vm.on_fetch = _fetch;
+    var last = names; loop { let c = str_find_char(last, ',', 0); if c < 0 { break; } last = last[c + 1..]; }
+    _self = Harness { name: last, src: src };
+    method(vm, vm.global, "print", 1, _print);
+    let host = obj_new(vm);
+    def(vm.global, atom("$262"), js_obj(host), Pa.Hidden);
+    method(vm, host, "evalScript", 1, _script); method(vm, host, "gc", 0, _gc); method(vm, host, "detachArrayBuffer", 1, _detach);
+    def(host, atom("global"), js_obj(vm.global), Pa.Hidden);
+    var ok = true;
+    var at = 0;
+    while at < names.len && ok {
+        var e = str_find_char(names, ',', at); if e < 0 { e = names.len; }
+        for &h in _harness.items() { if h.name == names[at..e] { ok = !is_exc(eval_script(vm, h.src, h.name, 1)); break; } }
+        at = e + 1;
+    }
+    if ok { ok = module ? _module(vm, last) : !is_exc(eval_script(vm, src, last, 1)); }
+    if ok { run_jobs(vm); }
+    print("== ", id);
+    if _late { print(" timeout\n"); } else if ok { print(" ok\n"); } else { _threw(vm); }
+    vm_free(vm);
+}
+
+fn _word(s: str, at: *i32) -> str { let i = *at; var e = i; while s[e] != ' ' && s[e] != '\n' { e++; } *at = e + 1; return s[i..e]; }
+fn main(args: []str) -> i32 {
+    var err = 0;
+    let s = file_read(args[0], &err);
+    if err < 0 { println("cannot read ", args[0]); return 1; }
+    var i = 0;
+    while i < s.len {
+        let kind = _word(s, &i); let id = _word(s, &i);
+        var names: str = ""; if kind == "T" || kind == "M" { names = _word(s, &i); }
+        let n = parse_int(_word(s, &i), null);
+        let src = s[i..i + n];
+        i += n + 1;
+        if kind == "H" { _harness.push(Harness { name: id, src: src }); } else if kind == "F" { _files.push(Harness { name: id, src: src }); } else { _test(id, names, src, kind == "M"); }
+    }
+    return 0;
+}

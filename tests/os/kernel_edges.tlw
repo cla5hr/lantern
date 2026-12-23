@@ -1,0 +1,75 @@
+// Things that would end the whole machine or lose a file if the kernel or the core library were careless.
+// Runs in the desktop's place and as its own child (see kernel_edges.test.js). Prints "ok NAME" and "FAIL NAME".
+import "lib/std.tlw";
+fn check(good: bool, name: str) { var sb: StrBuf; format(&sb, good ? "ok " : "FAIL ", name); log(sb.str()); sb.free(); }
+fn same(got: i32, want: i32, name: str) { var sb: StrBuf; format(&sb, got == want ? "ok " : "FAIL ", name); if got != want { format(&sb, ": ", got, " instead of ", want); } log(sb.str()); sb.free(); }
+struct Wide { a: [16]i32 }
+fn child(what: str) -> i32 { let a: [1]str = [what]; let p = proc_spawn("/sys/apps/desktop.lx", a, -1, -1); return p < 0 ? p : proc_wait(p); }
+fn child_main(what: str) {
+    var ar: Arena; var v: Vec<i32>;
+    match what {
+        "words" => { let p = sys(4, 200 << 20); sys(12, p, 200 << 20); }                                 // last words of 200 MB
+        "arguments" => { let p = sys(4, 200 << 20) as *u8; let a = new [28]str; for i in 0..28 { a[i] = slice_of(p, 153391689); } same(proc_spawn("/sys/apps/notice.lx", a, -1, -1), Err.NoSpace, "arguments whose lengths run over"); }
+        "twice" => { let w = sys(40, 200, 100, "Me", 0); sys(43, w, 0, 0, 200, 100); win_zone(w, WinZone.Close); sleep(1100); win_zone(w, WinZone.Close); check(false, "a deaf program that closes its own window goes on"); }
+        "size" => { rt_alloc(-1000); check(false, "a block of -1000 bytes"); }
+        "size2" => { rt_alloc(0x7FFFFFFF); check(false, "a block of 2 GB"); }
+        "arena" => { ar.alloc(100); ar.alloc(-5000); check(false, "an arena that goes back"); }
+        "array" => { arena_array(&ar, null as *Wide, 0x04000001); check(false, "an array whose size runs over"); }
+        "vec" => { v.push(1); v.resize(-3); check(false, "a Vec with less than nothing"); }
+        "free" => { let a = new [40]u8; free(a); free(a); check(false, "freed twice"); }
+        "free2" => { let a = new [40]u8; let b = new [40]u8; free(b); free(a); free(a); check(false, "freed twice, with others"); }
+        else => {}
+    }
+}
+fn filled(n: i32, c: i32) -> []u8 { let d = new [n]u8; memfill(d.ptr, c, n); return d; }
+fn all(d: []u8, n: i32, c: i32) -> bool { if d.len != n { return false; } for x in d { if x != c { return false; } } return true; }
+fn t_files() {                                    // saving never costs the old version
+    same(file_write("/home/diary.txt", filled(20000, 'a')), 0, "a file");
+    same(file_write("/home/diary.txt", filled(30000, 'b')), 0, "a new version"); check(all(file_read("/home/diary.txt", null), 30000, 'b'), "is there");
+    let long = "/home/a23456789b23456789c23456789d23456789e23456789f2345678"; file_write(long, "one"); same(file_write(long, "two"), 0, "with a long name"); check(file_read(long, null) == "two", "too");
+    let h = file_open("/home/diary.txt", 1); same(file_write("/home/diary.txt", filled(25000, 'c')), 0, "while somebody reads it"); file_close(h); check(all(file_read("/home/diary.txt", null), 25000, 'c'), "it changes as well");
+    same(file_write("/home", "x"), Err.IsDir, "a directory stays one"); same(file_write("/dev/null", "x"), 0, "nothing can be written to");
+    let big = new [1 << 20]u8; let f = file_open("/home/filler", 2); while sys_write(f, big) > 0 {} file_close(f);
+    same(file_write("/home/diary.txt", filled(400000, 'd')), Err.NoSpace, "saving on a full disk"); check(all(file_read("/home/diary.txt", null), 25000, 'c'), "leaves the old version");
+    same(file_write("/home/new.txt", filled(400000, 'd')), Err.NoSpace, "a new file on a full disk"); check(!file_exists("/home/new.txt"), "leaves no half of it");
+    file_remove("/home/filler"); same(file_write("/home/diary.txt", filled(400000, 'd')), 0, "with room again");
+    var v: Vec<DirEntry>; dir_list("/home", &v); same(v.len, 2, "nothing else is left"); dir_free(&v);
+    // room for bytes but none for one more file
+    file_mkdir("/home/many"); var n = 0; loop { var s: StrBuf; format(&s, "/home/many/f", n); let r = file_write(s.str(), ""); s.free(); if r < 0 { same(r, Err.NoSpace, "no more files"); break; } n++; }
+    check(n > 2000, "two thousand small files"); same(file_write("/home/diary.txt", "still"), 0, "an old file can be saved"); check(file_read("/home/diary.txt", null) == "still", "and is"); same(file_write("/home/other.txt", "x"), Err.NoSpace, "a new one can't");
+    for i in 0..n { var s: StrBuf; format(&s, "/home/many/f", i); file_remove(s.str()); s.free(); } same(file_remove("/home/many"), 0, "all go again");
+}
+fn t_calls() {
+    same(child("words"), 101, "very long last words"); child("arguments");
+    same(child("twice"), 101, "a program that asks twice to close its own window is ended"); sleep(100);      // notice.lx says "ok"
+    let huge = sys(4, 100 << 20);
+    same(sys(50, huge, 100 << 20), Err.NoSpace, "a clipboard of 100 MB is refused"); same(sys(50, huge, 5 << 20), 0, "5 MB are fine"); sys(50, "");
+    same(sys(60, huge, 60 << 20, 80, 0), Err.BadArg, "a host name of 60 MB"); let t = time_ms(); sys(13, huge, 100 << 20); let k = sys(2, 1, huge, 100 << 20); println(); check(k == 65536 && time_ms() - t < 3000, "a log entry of 100 MB is cut");
+    sys(5, huge);
+    // while a program is busy somebody leans on a key and then makes the window larger
+    let w = sys(40, 300, 200, "Busy", WinFlag.Resizable); sys(43, w, 0, 0, 300, 200); sleep(30); var e: Event; while sys(45, &e, 0) == 1 {}
+    log("@hold"); sleep(8000);
+    var n = 0; var up = 0; var size = 0; while sys(45, &e, 0) == 1 { n++; if e.kind == Ev.KeyUp { up++; } if e.kind == Ev.Resize { size++; } }
+    check(n > 60 && up >= 1 && size == 1, "a held key does not push out what comes after it");
+}
+fn t_core() {
+    let kinds: []str = ["size", "size2", "arena", "array", "vec", "free", "free2"];
+    for k in kinds { same(child(k), 101, k); }
+    let w: []str = ["2147483647", "-2147483648", "2147483648", "4294967297", "-99999999999999999999", "99999999999999999999"]; let want: []i32 = [0x7FFFFFFF, -2147483648, 0x7FFFFFFF, 0x7FFFFFFF, -2147483648, 0x7FFFFFFF];
+    for i, s in w { var ok = false; let v = parse_int(s, &ok); check(ok && v == want[i], s); }
+    var ok = true; same(parse_int("12a", &ok), 12, "digits before a letter"); check(!ok, "are not a number"); parse_int("-", &ok); check(!ok, "nor is a sign"); same(parse_int("-007", &ok), -7, "zeros in front"); check(ok, "are fine");
+    same(str_find("abc", "", -5), 0, "nothing is found at the start"); same(str_find("abc", "c", -5), 2, "a start before the start");
+    same(rt_alloc(0) as i32 != 0 ? 1 : 0, 1, "a block of nothing is a block");
+    var ar: Arena; for i in 0..100000 { ar.alloc(1000); } ar.free(); let p = sys(4, 150 << 20); check(p != 0, "a large arena gives its memory back"); sys(5, p);
+}
+fn t_damage() {                                   // the kernel mended the disk: the dock is told, whenever it comes
+    var b: [1000]u8; var e: Event; let w = sys(40, 300, 40, "", WinFlag.Dock); check(w >= 0, "a dock");
+    var told = false; while sys(45, &e, 50) == 1 { if e.kind == Ev.Note { told = true; } } check(told, "is told that there is a message"); let n = note_take(b[..]); check(n > 0 && str_starts(b[..n], "The disk was damaged\n"), "about the disk");
+}
+fn main(args: []str) -> i32 {
+    if args.len == 2 { check(str_ends(args[0], "desktop.lx") && args[1] == "it did not answer any more", "the notice about it gets its arguments"); return 0; }
+    if args.len == 1 { child_main(args[0]); return 0; }
+    match file_read("/sys/share/test", null) { "files" => t_files(), "calls" => t_calls(), "core" => t_core(), else => t_damage() }
+    sys(71, 0);
+    return 0;
+}

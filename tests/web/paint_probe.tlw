@@ -1,0 +1,162 @@
+// Paints small pages and answers questions about the pixels. Standard input: cases separated by a line
+// "@@@"; the first line of a case: "width height [scroll]"; then questions, one per line, up to a line "---";
+// then the HTML, and after a line "+++" perhaps a second page that must look the same.
+// Questions: "px x y", "count rrggbb x y w h", "select ID a ID b", "focus ID", "scroll ID x y", "type ID text" (value of a field),
+// "touch ID x y" (scrolls this box and paints with paint_touch).
+// Every page is scrolled a little with paint_view, see _glide.
+// Every page is painted at once and again in tiles: "tiles n" is the number of pixels that differ (0).
+// Pictures: src or url(…) of the form WxH-colour-colour…: vertical stripes; colours rrggbb or rrggbbaa; or data: addresses.
+import "lib/std.tlw";
+import "moth/html.tlw";
+import "moth/css.tlw";
+import "moth/layout.tlw";
+import "moth/paint.tlw";
+import "moth/paint_view.tlw";
+import "moth/image.tlw";
+import "moth/image_anim.tlw";
+import "moth/svg.tlw";
+
+fn _word(s: *str) -> str { let t = *s; var i = 0; while i < t.len && t[i] != 32 { i++; } *s = t[min(i + 1, t.len)..]; return t[..i]; }
+fn _int(s: *str) -> i32 { let w = _word(s); return w.len > 0 && w[0] == '-' ? -parse_int(w[1..], null) : parse_int(w, null); }
+fn _by_id(d: *Doc, id: str) -> *Node { for var n = d.root.first; n != null; n = dom_next(n, d.root, false) { if n.type_ == NodeType.Element && attr_get(n, At.Id) == id { return n; } } return null; }
+fn _text_in(n: *Node) -> *Node { for var c = dom_next(n, n, false); c != null; c = dom_next(c, n, false) { if c.type_ == NodeType.Text && c.box != null { return c; } } return null; }
+fn _sheet(w: i32, h: i32) -> *Surface { return new Surface { px: rt_alloc(w * h * 4) as *u32, w: w, h: h, stride: w }; }
+fn _hex(s: str) -> u32 { var v: u32 = 0; for c in s { v = v << 4 | (c <= '9' ? c - '0' : (c | 32) - 'a' + 10) as u32; } return v; }
+fn _colour(s: str) -> u32 { let v = s.len > 6 ? _hex(s) : _hex(s) << 8 | 255; return v >> 24 | (v >> 8 & 0xFF00) | (v << 8 & 0xFF0000) | v << 24; }
+fn _picture(s: str) -> *Image {
+    if str_starts(s, "data:") { var raw: Vec<u8>; svg_data(s, &raw); let im = image_decode(raw.items()); raw.free(); return im; }
+    var v: Vec<str>; var a = 0; for i in 0..s.len + 1 { if i == s.len || s[i] == '-' { v.push(s[a..i]); a = i + 1; } }
+    if v.len < 2 { v.free(); return new Image { state: 2 }; }
+    let x = str_find(v.data[0], "x", 0); let w = parse_int(v.data[0][..x], null); let h = parse_int(v.data[0][x + 1..], null); let n = v.len - 1;
+    let im = image_make(w, h);
+    for i in 0..w * h { im.px[i] = _colour(v.data[1 + i % w * n / w]); }
+    v.free();
+    return im;
+}
+fn _back(s: *Style) {
+    if s == null { return; }
+    if s.bg_url.len > 0 && s.bg_image == null { s.bg_image = _picture(_name(s.bg_url)); }
+    for i in 0..s.nbg { let l = s.bg + i; if l.url.len > 0 && l.image == null { l.image = _picture(_name(l.url)); } }
+    for i in 0..s.nmask { let l = s.mask + i; if l.url.len > 0 && l.image == null { l.image = _picture(_name(l.url)); } }
+}
+fn _name(u: str) -> str { return str_starts(u, "http://test/") ? u[12..] : u; }
+fn _page(html: str, w: i32, h: i32) -> *Doc {
+    let d = doc_new("http://test/"); let page = new Page { width: w, height: h, doc: d }; d.page = page;
+    let p = html_begin(d, html); while html_step(p) != null {} html_end(p);
+    for var n = d.root.first; n != null; n = dom_next(n, d.root, false) {
+        if is_tag(n, Tag.Style) { var s: StrBuf; dom_text(n, &s); d.sheets.push(css_parse(d, str_dup(s.str()), "http://test/")); }
+        if is_tag(n, Tag.Img) && attr_get(n, At.Src).len > 0 { n.image = _picture(attr_get(n, At.Src)); }
+        if n.type_ == NodeType.Element && n.ns == Ns.Svg && name_of(n.tag) == "image" { let t = attr_get(n, At.Href); if t.len > 0 && !str_starts(t, "data:") { n.image = _picture(t); } }
+    }
+    _ready(d, w, h);
+    return d;
+}
+fn _ready(d: *Doc, w: i32, h: i32) {
+    d.style_dirty = true; d.layout_dirty = true;
+    style_update(d, w, h);
+    for var n = d.root.first; n != null; n = dom_next(n, d.root, false) { _back(n.style); _back(n.before); _back(n.after); }
+    layout_update(d, w, h);
+}
+var _touch: *Node; var _tx: i32; var _ty: i32;    // from the question "touch ID x y": this box is scrolled to x y while the page stays as it is
+fn _compare(d: *Doc, a: *Surface, sel: *Selection, bad: *i32, worst: *i32) {
+    let b = _sheet(a.w, a.h); var gb = gfx_on(b);
+    paint_page(d, &gb, d.page.scroll_x, d.page.scroll_y, sel);
+    for k in 0..a.w * a.h { if a.px[k] != b.px[k] { *bad += 1; for c in 0..3 { *worst = max(*worst, abs((a.px[k] >> c * 8 & 255) as i32 - (b.px[k] >> c * 8 & 255) as i32)); } } }
+    rt_free(b.px as *u8); free(b);
+}
+// Scrolls to and fro with paint_view and compares with whole paintings: "glide pixels-that-differ by-how-much parts-of-a-hundred-painted".
+fn _glide(d: *Doc, w: i32, h: i32, sy: i32, sel: *Selection) {
+    let a = _sheet(w, h); var g = gfx_on(a); let p = d.page;
+    let to: [12]i32 = [0, 7, 0, 30, 0, 19, 5, 19, 2, 44, 0, 0];
+    let was_x = p.scroll_x; let was_y = p.scroll_y;
+    p.scroll_y = sy; paint_view(d, &g, 0, sy, sel, false);
+    var bad = 0; var worst = 0; var all = 0;
+    for i in 0..6 { p.scroll_x = to[i * 2]; p.scroll_y = sy + to[i * 2 + 1]; all += paint_view(d, &g, p.scroll_x, p.scroll_y, sel, true); _compare(d, a, sel, &bad, &worst); }
+    println("glide ", bad, " ", worst, " ", all / 6 * 100 / (w * h));
+    // films go on, with a little scrolling in between
+    var films = 0; all = 0; bad = 0; worst = 0; var now = 1000;
+    for i in 0..5 {
+        image_changed = false;
+        if image_tick(now) < 0 && !image_changed { break; }
+        now += 130;
+        if !image_changed { continue; }
+        if i == 3 { p.scroll_y += 9; }
+        films++; all += paint_view(d, &g, p.scroll_x, p.scroll_y, sel, true); _compare(d, a, sel, &bad, &worst);
+    }
+    if films > 0 { println("films ", bad, " ", worst, " ", all / films * 100 / (w * h)); }
+    if _touch != null {
+        bad = 0; worst = 0;
+        _touch.scroll_x = _tx; _touch.scroll_y = _ty; paint_touch(_touch);
+        all = paint_view(d, &g, p.scroll_x, p.scroll_y, sel, true); _compare(d, a, sel, &bad, &worst);
+        println("touch ", bad, " ", worst, " ", all * 100 / (w * h));
+        _touch.scroll_x = 0; _touch.scroll_y = 0; _touch = null;
+    }
+    p.scroll_x = was_x; p.scroll_y = was_y;
+    rt_free(a.px as *u8); free(a);
+}
+fn _case(t: str) {
+    var i = 0; while i < t.len && t[i] != 10 { i++; }
+    var head = t[..i]; let w = _int(&head); let h = _int(&head); let sy = _int(&head);
+    let from = i + 1; var at = from;
+    while at + 4 <= t.len && t[at..at + 4] != "---\n" { while at < t.len && t[at] != 10 { at++; } at++; }
+    var html = t[min(at + 4, t.len)..]; var other = "";
+    let cut = str_find(html, "\n+++\n", 0);
+    if cut >= 0 { other = html[cut + 5..]; html = html[..cut]; }
+    let d = _page(html, w, h);
+    var sel: Selection;
+    var k = from;
+    while k < at {
+        var e = k; while e < at && t[e] != 10 { e++; }
+        var q = t[k..e]; k = e + 1;
+        match _word(&q) {
+            "select" => { sel.on = true; sel.a = _text_in(_by_id(d, _word(&q))); sel.ao = _int(&q); sel.b = _text_in(_by_id(d, _word(&q))); sel.bo = _int(&q); }
+            "focus" => { d.focus = _by_id(d, q); d.focus.flags |= NF.Focus; _ready(d, w, h); }
+            "scroll" => { let n = _by_id(d, _word(&q)); n.scroll_x = _int(&q); n.scroll_y = _int(&q); }
+            "touch" => { _touch = _by_id(d, _word(&q)); _tx = _int(&q); _ty = _int(&q); }
+            "type" => { let n = _by_id(d, _word(&q)); form_set_value(n, q); _ready(d, w, h); }
+            else => {}
+        }
+    }
+    let s = _sheet(w, h); var g = gfx_on(s);
+    paint_page(d, &g, 0, sy, sel.on ? &sel : null);
+    let u = _sheet(w, h); var bad = 0;
+    for y in 0..h / 37 + 1 { for x in 0..w / 53 + 1 { var gt = gfx_on(u); gt.clip = rect_and(gt.clip, rect(x * 53, y * 37, 53, 37)); paint_page(d, &gt, 0, sy, sel.on ? &sel : null); } }
+    for p in 0..w * h { if s.px[p] != u.px[p] { if bad == 0 { print("first ", p % w, " ", p / w, " "); } bad++; } }
+    println("tiles ", bad);
+    _glide(d, w, h, sy, sel.on ? &sel : null);
+    if other.len > 0 {
+        let d2 = _page(other, w, h); var g2 = gfx_on(u);
+        paint_page(d2, &g2, 0, sy, null);
+        var n = 0; var worst = 0; var fx = -1; var fy = -1;
+        for p in 0..w * h { if s.px[p] != u.px[p] { n++; if fx < 0 { fx = p % w; fy = p / w; } for c in 0..3 { worst = max(worst, abs((s.px[p] >> c * 8 & 255) as i32 - (u.px[p] >> c * 8 & 255) as i32)); } } }
+        println("differ ", n, " ", worst, " ", fx, " ", fy);
+        layout_free(d2);
+    }
+    k = from;
+    while k < at {
+        var e = k; while e < at && t[e] != 10 { e++; }
+        var q = t[k..e]; k = e + 1;
+        print("? ", q, " =");
+        match _word(&q) {
+            "px" => { let x = _int(&q); let c = s.px[_int(&q) * s.stride + x]; for b in 0..3 { let v = (c >> b * 8 & 255) as i32; for z in 0..2 { let o = z == 0 ? v >> 4 : v & 15; var ch: [1]u8 = [(o < 10 ? '0' + o : 'a' + o - 10) as u8]; print(ch[..]); } } }
+            "count" => { let c = _colour(_word(&q)); let x = _int(&q); let y = _int(&q); let cw = _int(&q); let ch = _int(&q); var n = 0; for j in y..y + ch { for i2 in x..x + cw { if s.px[j * s.stride + i2] == c { n++; } } } print(n); }
+            else => {}
+        }
+        println("");
+    }
+    rt_free(s.px as *u8); rt_free(u.px as *u8); free(s); free(u);
+    layout_free(d);
+}
+fn main(args: []str) -> i32 {
+    var all: Vec<u8>; var buf = new [65536]u8;
+    loop { let n = sys_read(0, buf); if n <= 0 { break; } let at = all.len; all.resize(at + n); memcopy(all.data + at, buf.ptr, n); }
+    var i = 0; let t = all.items(); var k = 0;
+    while i < t.len {
+        var e = i;
+        while e < t.len && !(t[e] == '@' && e + 4 <= t.len && t[e..e + 4] == "@@@\n" && (e == 0 || t[e - 1] == 10)) { e++; }
+        println("case ", k); k++;
+        _case(t[i..e]);
+        i = e + 4;
+    }
+    return 0;
+}

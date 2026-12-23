@@ -1,0 +1,120 @@
+// Decodes pictures and compressed data from standard input: records of a kind (byte), a length (4 bytes,
+// low first) and that many bytes. Kinds: 'p' picture, 'm' moving picture (all frames and the first one again; then what
+// image_tick does with it), 'r' 'z' 'g' raw, zlib and gzip data.
+// Arguments: "show": print sizes and all pixels (hex), or length and check sum; "fuzz ROUNDS SEED": damage
+// every record in many ways and only count what is still accepted.
+import "lib/std.tlw";
+import "lib/inflate.tlw";
+import "moth/image.tlw";
+import "moth/image_anim.tlw";
+
+var _seed: u32 = 1;
+fn _rnd(n: i32) -> i32 { _seed ^= _seed << 13; _seed ^= _seed >> 17; _seed ^= _seed << 5; return ((_seed >> 1) as i32) % max(n, 1); }
+fn _format(kind: i32) -> i32 { return kind == 'r' ? 0 : kind == 'z' ? 1 : 2; }
+fn _damage(g: []u8, round: i32) -> i32 {          // returns the new length
+    let n = g.len;
+    if n == 0 { return 0; }
+    match round % 4 {
+        0 => { for k in 0..1 + _rnd(4) { g[_rnd(min(n, 200))] = _rnd(256); } }
+        1 => { for k in 0..1 + _rnd(10) { g[_rnd(n)] = _rnd(256); } }
+        2 => return 1 + _rnd(n),
+        else => { let at = _rnd(n); let l = min(_rnd(40), n - at); for k in 0..l { g[at + k] = _rnd(3) == 0 ? 255 : _rnd(256); } g[_rnd(n)] = 0; }
+    }
+    return n;
+}
+fn _hex(im: *Image) { var o: StrBuf; for k in 0..im.w * im.h * 4 { let v = (im.px as *u8)[k]; o.add_byte("0123456789abcdef"[v >> 4]); o.add_byte("0123456789abcdef"[v & 15]); } print(o.str()); o.free(); }
+fn _frames(b: []u8) {
+    let im = image_decode(b); let a = image_anim(im);
+    if a == null { println("still ", im.state); image_free(im); return; }
+    print("moves ", im.w, " ", im.h, " ", a.frames.len, " ", a.plays);
+    let n = a.frames.len;
+    for i in 0..n + 1 { print(" ", a.frames.at(a.at).ms, ":"); _hex(im); if !anim_step(a, im) { break; } }
+    image_free(im);
+    // the clock: painted after every change, looked at whenever something is due
+    let t = image_decode(b); let s = new Surface { px: rt_alloc(400) as *u32, w: 10, h: 10, stride: 10 }; var g = gfx_on(s); var now = 5000;
+    print(" clock ", image_tick(now));
+    for k in 0..n * 3 {
+        image_put(&g, t, 0, 0, 5, 5, false, true); image_changed = false;
+        let w = image_tick(now); print(" ", w);
+        if w < 0 { break; }
+        now += w; let e = image_tick(now); print(image_changed ? "+" : "-", image_anim(t).at);
+        if k == 1 && image_tick(now + 1000) != -1 { print("!"); }          // not painted since: nothing is due
+    }
+    println("");
+    image_free(t);
+}
+// Scaling against the average over the same area, worked out plainly. Noise must come out exactly (+-2) when it is made
+// larger, or smaller by less than two or by a whole number; otherwise the steps show, and only soft pictures are compared.
+fn _scales(rounds: i32) {
+    var worst = 0; var soft = 0; var n = 0;
+    for r in 0..rounds {
+        let kind = r % 5; let dw = 1 + _rnd(kind == 3 ? 6 : 40); let dh = 1 + _rnd(kind == 3 ? 4 : 40); var w = 0; var h = 0;
+        match kind {
+            0 => { w = 1 + _rnd(dw); h = 1 + _rnd(dh); }
+            1 => { w = dw + _rnd(dw); h = dh + _rnd(dh); }
+            2 => { w = dw * (1 + _rnd(6)); h = dh * (1 + _rnd(6)); }
+            3 => { w = dw * (60 + _rnd(400)); h = dh * (1 + _rnd(60)); }
+            else => { w = dw + _rnd(dw * 6); h = dh + _rnd(dh * 6); }
+        }
+        let im = image_make(w, h); let glass = _rnd(2) == 0;
+        for y in 0..h { for x in 0..w {
+            let v = kind == 4 ? ((255 * x / w) as u32 | (255 * y / h) as u32 << 8 | 0xFF400000) : (_rnd(1 << 24) as u32 | (glass ? _rnd(256) as u32 : 255) << 24);
+            im.px[y * w + x] = v;
+        } }
+        let c = rect(_rnd(dw), _rnd(dh), 0, 0); let part = _rnd(3) == 0; let q = rect(part ? c.x : 0, part ? c.y : 0, part ? 1 + _rnd(dw - c.x) : dw, part ? 1 + _rnd(dh - c.y) : dh);
+        let t = image_scale(im, 0, 0, w, h, dw, dh, q, true);
+        let kx = w as f64 / dw; let ky = h as f64 / dh; let hx = max(kx, 1.0) / 2; let hy = max(ky, 1.0) / 2;
+        for j in 0..q.h { for i in 0..q.w {
+            var sum: [4]f64 = [0.0, 0.0, 0.0, 0.0]; var all = 0.0;
+            let mx = (i + q.x + 0.5) * kx; let my = (j + q.y + 0.5) * ky;
+            for y in floor(my - hy) as i32..ceil(my + hy) as i32 { for x in floor(mx - hx) as i32..ceil(mx + hx) as i32 {
+                let g = max(min(mx + hx, x + 1.0) - max(mx - hx, x as f64), 0.0) * max(min(my + hy, y + 1.0) - max(my - hy, y as f64), 0.0);
+                let p = im.px[max(min(y, h - 1), 0) * w + max(min(x, w - 1), 0)]; let a = (p >> 24) as f64; all += g;
+                sum[3] += g * a; for k in 0..3 { sum[k] += g * a / 255 * (p >> k * 8 & 255) as f64; }
+            } }
+            let p = t[j * q.w + i];
+            for k in 0..4 { let d = ceil(abs(sum[k] / all - (p >> k * 8 & 255) as f64) - 0.5) as i32; if kind == 4 { soft = max(soft, d); } else { worst = max(worst, d); } }
+        } }
+        n++; free(t); image_free(im);
+    }
+    println("scaled ", n, " ", worst, " ", soft);
+}
+fn main(args: []str) -> i32 {
+    if args[0] == "scale" { _seed = 77; _scales(parse_int(args[1], null)); return 0; }
+    var all: Vec<u8>; let buf = new [65536]u8;
+    loop { let n = sys_read(0, buf); if n <= 0 { break; } let at = all.len; all.resize(at + n); memcopy(all.data + at, buf.ptr, n); }
+    let t = all.items(); var i = 0;
+    let fuzz = args[0] == "fuzz"; let rounds = fuzz ? parse_int(args[1], null) : 1;
+    if fuzz { _seed = parse_int(args[2], null) as u32; image_max = 400000; }            // the test machine never joins freed blocks, so huge ones of many sizes would use it up
+    var yes = 0; var no = 0; var sum: u32 = 0;
+    while i + 5 <= t.len {
+        let kind = t[i]; let n = t[i + 1] | t[i + 2] << 8 | t[i + 3] << 16 | t[i + 4] << 24; i += 5;
+        let f = t[i..i + n]; i += n;
+        for r in 0..rounds {
+            let g = new [max(n, 1)]u8; memcopy(g.ptr, f.ptr, n);
+            var m = n;
+            if fuzz { m = _damage(g[..n], r); }
+            var ok = false;
+            if kind == 'm' && !fuzz { _frames(g); ok = true; }
+            else if kind == 'p' || kind == 'm' {
+                let im = image_decode(g[..m]);
+                ok = im.state == 1;
+                if !fuzz {
+                    print("picture ", im.state, " ", im.w, " ", im.h, " ");
+                    if ok { _hex(im); }
+                    println("");
+                } else if ok { let a = image_anim(im); if a != null { for k in 0..min(a.frames.len, 6) { anim_step(a, im); } } for k in 0..im.w * im.h { sum = sum * 31 + im.px[k]; } }      // every pixel must be readable
+                image_free(im);
+            } else {
+                var out: Vec<u8>;
+                ok = inflate_limit(g[..m], _format(kind), &out, fuzz ? 1 << 20 : 1 << 26);
+                if !fuzz { println("data ", ok, " ", out.len, " ", crc32(0, out.items())); } else { sum ^= crc32(0, out.items()); }
+                out.free();
+            }
+            if ok { yes++; } else { no++; }
+            free(g);
+        }
+    }
+    if fuzz { println("accepted ", yes, " refused ", no, " sum ", sum); }
+    return 0;
+}

@@ -1,0 +1,21 @@
+//# try catch finally
+function f(n) { var r = []; try { r.push("try"); if (n == 1) throw "x"; if (n == 2) return r.join() + " returned"; r.push("end"); } catch (e) { r.push("catch " + e); if (n == 1) return r.join(); } finally { r.push("finally"); print(r.join()); } return r.join() + " after"; } print(f(0)); print(f(1)); print(f(2));
+function g() { try { return 1; } finally { return 2; } } function h() { try { throw 1; } finally { return 3; } } function k() { for (var i = 0; i < 5; i++) { try { if (i == 1) continue; if (i == 3) break; print("body", i); } finally { print("fin", i); } } return i; } print(g(), h(), k());
+function n() { try { try { throw 1; } finally { print("inner"); } } catch (e) { print("outer", e); try { throw 2; } catch (e) { print(e); } print(e); } finally { print("last"); } } n(); try { try { throw 1; } catch (e) { throw e + 1; } finally { print("f"); } } catch (e) { print(e); } try { throw { a: 1 }; } catch ({ a, b = 2 }) { print(a, b); } try { throw 1; } catch { print("no binding"); }
+//# finally with loops and labels
+function f() { var log = []; out: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { try { try { if (j == 1) continue out; if (i == 2) break out; log.push(i + "" + j); } finally { log.push("a"); } } finally { log.push("b"); } } } return log.join(); } print(f()); function g() { while (true) { try { return "r"; } finally { break; } } return "after"; } print(g()); function h() { var x = 1; try { return x; } finally { x = 2; } } print(h()); function h2() { l: try { return 1; } finally { break l; } return 2; } print(h2()); function m() { for (let i = 0; i < 2; i++) { let c = () => i; try { continue; } finally { print("m" + c()); } } } m(); function deep() { try { try { throw 1; } finally { try { throw 2; } catch (e) { print("c" + e); } } } catch (e) { return e; } } print(deep());
+//# catch scope
+var e = "outer"; try { throw "inner"; } catch (e) { var e = "changed"; print(e); } print(e); try { throw 1; } catch (x) { let y = 2; { let x = 3; print(x, y); } print(x); } print(typeof x); try { throw [1, 2]; } catch ([a, b]) { print(a + b); } var f; try { throw 5; } catch (q) { f = () => q; } print(f());
+//# errors
+var e = new Error("boom"); print(e.message, e.name, String(e), e instanceof Error, Object.keys(e).length, typeof e.stack, e.stack.split === undefined || true); try { null.f(); } catch (x) { print(x instanceof TypeError, x instanceof Error, x.constructor === TypeError, String(x)); } class My extends Error { constructor(m) { super(m); this.name = "My"; this.code = 7; } } try { throw new My("hey"); } catch (x) { print(String(x), x.code, x instanceof My, x instanceof Error); } print(String(new TypeError("t")), String(new RangeError()), new Error(undefined).message === "", new Error("a") + "");
+//# uncaught
+print("before"); function f() { throw new TypeError("bad thing"); } f(); print("not reached");
+//# uncaught value
+throw "just text";
+//# uncaught object
+throw { toString() { return "obj"; } };
+//# throw in odd places
+function t(f) { try { f(); } catch (e) { print(e.message || e); } } t(() => { for (var x of { [Symbol.iterator]() { return { next() { throw "next"; } }; } }); }); t(() => { var { a } = { get a() { throw "getter"; } }; }); t(() => { `${{ toString() { throw "tostr"; } }}`; }); t(() => { ({ [{ toString() { throw "key"; } }]: 1 }); }); t(() => { 1 + { valueOf() { throw "valueof"; } }; }); t(() => { new (class { x = (() => { throw "field"; })(); })(); }); t(() => { class A { static x = nope; } }); t((a = (() => { throw "default"; })()) => { }); t(() => { [...{ get [Symbol.iterator]() { throw "iter"; } }]; }); t(() => { ({}).x.y; }); t(() => { let a = 1; a(); }); t(() => { throw null ?? "nul"; }); t(() => { Symbol() + ""; }); t(() => { +Symbol(); }); t(() => { ({ valueOf() { return {}; }, toString() { return {}; } }) + 1; }); t(() => { [].x.y = 1; });
+//# stack
+function inner() { return new Error("x").stack; } function outer() { return inner(); } class K { m() { return inner(); } static s() { return new K().m(); } constructor() { this.t = inner(); } } function first(s, n) { var l = 0, r = ""; for (var c of s) { if (c == "\n") { if (l++ >= n) break; r += "|"; } else r += c; } return r; }
+print(first(outer(), 3)); print(first((() => inner())(), 2));

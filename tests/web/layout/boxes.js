@@ -1,0 +1,152 @@
+'use strict';
+// Positions, flexbox, grid, tables, transforms, hit testing. See ../layout.test.js.
+module.exports = function (t) {
+  var c = t.c, d = t.d, T = t.T, w = t.w, F = t.F, at = t.at;
+  var IB = 'display:inline-block;';
+
+  // ---- positions
+  var PR = 'position:relative;width:200px;height:100px;';
+  c('absolute with left and top', d('p', PR, d('a', 'position:absolute;left:10px;top:20px;width:30px;height:40px')), { a: [10, 20, 30, 40] });
+  c('absolute with right and bottom', d('p', PR + 'padding:5px;border:3px solid', d('a', 'position:absolute;right:10px;bottom:20px;width:30px;height:40px')), { a: [173, 53, 30, 40] });
+  c('absolute stretched', d('p', PR, d('a', 'position:absolute;left:10px;right:20px;top:5px;bottom:15px')), { a: [10, 5, 170, 80] });
+  c('absolute with inset 0 and auto margins', d('p', PR, d('a', 'position:absolute;inset:0;margin:auto;width:50px;height:30px')), { a: [75, 35, 50, 30] });
+  c('absolute: percentages of the padding box', d('p', PR + 'padding:10px', d('a', 'position:absolute;left:50%;top:50%;width:50%;height:50%')), { a: [110, 60, 110, 60] });
+  c('absolute: shrink to fit', d('p', PR, d('a', 'position:absolute;right:0', 'abc')), { a: [T(function () { return 200 - w('abc'); }), 0, T(function () { return w('abc'); }), 20] });
+  c('absolute: static position', d('p', PR, d('b', 'height:30px') + d('a', 'position:absolute;width:10px;height:10px')), { a: [0, 30, 10, 10] });
+  c('absolute: static position after text', d('p', PR, 'text' + d('a', 'position:absolute;width:10px;height:10px')), { a: [0, 20, 10, 10] });
+  c('absolute: static position inside text', d('p', PR, 'text<span id=a style="position:absolute;width:10px;height:10px"></span>'), { a: [T(function () { return w('text'); }), 0, 10, 10] });
+  c('absolute out of flow', d('a', 'position:absolute;height:30px;width:5px') + d('b', 'height:10px'), { b: [0, 0, 800, 10] });
+  c('absolute without positioned parent: the window', d('p', 'padding:20px', d('a', 'position:absolute;right:0;bottom:0;width:10px;height:10px')), { a: [790, 590, 10, 10] });
+  c('absolute in inline-block parent', '<span id=p style="position:relative;vertical-align:top;' + IB + 'width:50px;height:20px">' + d('a', 'position:absolute;left:100%;top:100%;width:5px;height:5px') + '</span>', { a: [50, 20, 5, 5] });
+  c('absolute in inline parent', 'x<span id=p style="position:relative">abc<b id=a style="position:absolute;left:0;top:100%;width:5px;height:5px"></b></span>', { a: [T(function () { return w('x'); }), T(function () { return 1 + F[16].asc + F[16].desc - 1 + Math.floor((20 - F[16].asc - F[16].desc) / 2); }), 5, 5] });
+  c('absolute: min and max', d('p', PR, d('a', 'position:absolute;left:0;right:0;max-width:50px;margin:0 auto;height:10px')), { a: [75, 0, 50, 10] });
+  c('absolute image', d('p', PR, '<img id=a src="40 20" style="position:absolute;right:5px;top:5px">'), { a: [155, 5, 40, 20] });
+  c('absolute image stretched keeps its size', d('p', PR, '<img id=a src="40 20" style="position:absolute;inset:0">'), { a: [0, 0, 40, 20] });
+  c('absolute nested', d('p', PR + 'margin-left:100px', d('a', 'position:absolute;left:10px;top:10px;width:100px;height:50px', d('b', 'position:absolute;right:0;bottom:0;width:10px;height:10px'))), { b: [200, 50, 10, 10] });
+  c('absolute makes the page larger', d('a', 'position:absolute;left:900px;top:1000px;width:10px;height:10px'), {}, { page: [910, 1010] });
+  c('fixed', d('a', 'position:fixed;right:10px;top:10px;width:20px;height:20px') + d('b', 'height:2000px'), { a: [770, 310, 20, 20] }, { ask: { 'page 0 300': null } });
+  c('fixed inside transform is held by it', d('p', PR + 'transform:translateX(5px)', d('a', 'position:fixed;left:10px;top:10px;width:20px;height:20px')), { a: [15, 10, 20, 20] });
+  c('sticky stays at the top', d('p', 'height:1000px', d('s', 'position:sticky;top:10px;height:20px')) + d('b', 'height:2000px'), { s: [0, 310, 800, 20] }, { ask: { 'page 0 300': null } });
+  c('sticky stops at the end of its parent', d('p', 'height:200px', d('s', 'position:sticky;top:10px;height:20px')) + d('b', 'height:2000px'), { s: [0, 180, 800, 20] }, { ask: { 'page 0 300': null } });
+  c('sticky before it is reached', d('x', 'height:400px') + d('p', 'height:200px', d('s', 'position:sticky;top:10px;height:20px')) + d('b', 'height:2000px'), { s: [0, 400, 800, 20] }, { ask: { 'page 0 300': null } });
+  c('sticky in a scrolling box', d('p', 'height:100px;overflow:auto', d('s', 'position:sticky;top:0;height:20px') + d('b', 'height:500px')), { s: [0, 0, 800, 20], b: [0, -30, 800, 500] }, { ask: { 'scroll p 0 50': null } });
+  c('sticky bottom', d('x', 'height:700px') + d('s', 'position:sticky;bottom:0;height:20px'), { s: [0, 580, 800, 20] });
+  c('scrolling moves the contents', d('p', 'height:100px;overflow:auto', d('b', 'height:500px')), { b: [0, -40, 800, 500] }, { ask: { 'scroll p 0 40': null, 'size p': [800, 500], 'client p': [0, 0, 800, 100] } });
+  c('scroll size without overflow', d('p', 'width:100px;height:50px;padding:5px 7px;border:3px solid', 'x'), {}, { ask: { 'size p': [114, 60] } });
+  c('scroll size with padding', d('p', 'width:100px;height:100px;overflow:auto;padding:10px;border:1px solid', d('b', 'height:500px;width:50px')), {}, { ask: { 'size p': [120, 520], 'client p': [1, 1, 120, 120] } });
+
+  // ---- flexbox
+  var K = function (id, st) { return d(id, 'width:50px;height:20px;' + (st || '')); };
+  function fx(st, inner) { return d('f', 'display:flex;width:400px;' + st, inner); }
+  c('flex: row', fx('', K('a') + K('b')), { f: [0, 0, 400, 20], a: [0, 0, 50, 20], b: [50, 0, 50, 20] });
+  c('flex: grow', fx('', K('a', 'flex-grow:1') + K('b', 'flex-grow:2')), { a: [0, 0, 150, 20], b: [150, 0, 250, 20] });
+  c('flex: grow sum below one', fx('', K('a', 'flex-grow:.5')), { a: [0, 0, 225, 20] });
+  c('flex: 1 shares everything', fx('', d('a', 'flex:1;height:5px') + d('b', 'flex:3;height:5px')), { a: [0, 0, 100, 5], b: [100, 0, 300, 5] });
+  c('flex: shrink by size', fx('', d('a', 'width:300px;height:5px') + d('b', 'width:500px;height:5px')), { a: [0, 0, 150, 5], b: [150, 0, 250, 5] });
+  c('flex: no shrink', fx('', d('a', 'width:300px;height:5px;flex-shrink:0') + d('b', 'width:300px;height:5px')), { a: [0, 0, 300, 5], b: [300, 0, 100, 5] });
+  c('flex: content is the minimum', fx('', d('a', 'flex:1', d('x', 'width:300px;height:5px')) + d('b', 'flex:1', d('y', 'width:10px;height:5px'))), { a: [0, 0, 300, 5], b: [300, 0, 100, 5] });
+  c('flex: min-width 0', fx('', d('a', 'flex:1;min-width:0', d('x', 'width:300px;height:5px')) + d('b', 'flex:1', d('y', 'width:10px;height:5px'))), { a: [0, 0, 200, 5], b: [200, 0, 200, 5] });
+  c('flex: max-width hands the rest on', fx('', d('a', 'flex:1;max-width:50px;height:5px') + d('b', 'flex:1;height:5px')), { a: [0, 0, 50, 5], b: [50, 0, 350, 5] });
+  c('flex: basis', fx('', d('a', 'flex:0 0 25%;height:5px') + d('b', 'flex:0 1 80px;width:10px;height:5px')), { a: [0, 0, 100, 5], b: [100, 0, 80, 5] });
+  [['center', 150, 200], ['flex-end', 300, 350], ['space-between', 0, 350], ['space-around', 75, 275], ['space-evenly', 100, 250]].forEach(function (q) { c('flex: justify ' + q[0], fx('justify-content:' + q[0], K('a') + K('b')), { a: [q[1], 0, 50, 20], b: [q[2], 0, 50, 20] }); });
+  [['stretch', 0, 60], ['center', 20, 20], ['flex-end', 40, 20], ['flex-start', 0, 20]].forEach(function (q) { c('flex: align ' + q[0], fx('height:60px;align-items:' + q[0], d('a', 'width:50px;' + (q[0] === 'stretch' ? '' : 'height:20px'))), { a: [0, q[1], 50, q[2]] }); });
+  c('flex: align-self', fx('height:60px;align-items:flex-end', K('a', 'align-self:flex-start') + K('b')), { a: [0, 0, 50, 20], b: [50, 40, 50, 20] });
+  c('flex: baseline', fx('align-items:baseline', d('a', '', 'x') + d('b', 'padding-top:10px', 'x')), { a: [0, 10, null, 20], b: [null, 0, null, 30], f: [0, 0, 400, 30] });
+  c('flex: auto margins', fx('height:60px', K('a') + K('b', 'margin-left:auto') + K('c', 'margin:auto 0')), { a: [0, 0, 50, 20], b: [300, 0, 50, 20], c: [350, 20, 50, 20] });
+  c('flex: gap', fx('gap:10px', d('a', 'flex:1;height:5px') + d('b', 'flex:1;height:5px') + d('c', 'flex:1;height:5px')), { a: [0, 0, 380 / 3, 5], b: [380 / 3 + 10, 0, 380 / 3, 5], c: [760 / 3 + 20, 0, 380 / 3, 5] });
+  c('flex: wrap', fx('flex-wrap:wrap;gap:5px 10px', d('a', 'width:180px;height:20px') + d('b', 'width:180px;height:30px') + d('c', 'width:180px;height:10px')), { a: [0, 0, 180, 20], b: [190, 0, 180, 30], c: [0, 35, 180, 10], f: [0, 0, 400, 45] });
+  c('flex: align-content', fx('flex-wrap:wrap;height:200px;align-content:space-between', d('a', 'width:300px;height:20px') + d('b', 'width:300px;height:30px')), { a: [0, 0, 300, 20], b: [0, 170, 300, 30] });
+  c('flex: align-content stretch', fx('flex-wrap:wrap;height:200px', d('a', 'width:300px') + d('b', 'width:300px')), { a: [0, 0, 300, 100], b: [0, 100, 300, 100] });
+  c('flex: wrap-reverse', fx('flex-wrap:wrap-reverse', d('a', 'width:300px;height:20px') + d('b', 'width:300px;height:30px')), { a: [0, 30, 300, 20], b: [0, 0, 300, 30] });
+  c('flex: row-reverse', fx('flex-direction:row-reverse', K('a') + K('b')), { a: [350, 0, 50, 20], b: [300, 0, 50, 20] });
+  c('flex: column', fx('flex-direction:column', d('a', 'height:20px') + d('b', 'height:30px')), { a: [0, 0, 400, 20], b: [0, 20, 400, 30], f: [0, 0, 400, 50] });
+  c('flex: column grow', fx('flex-direction:column;height:200px', d('a', 'height:20px') + d('b', 'flex:1')), { a: [0, 0, 400, 20], b: [0, 20, 400, 180] });
+  c('flex: column with min-height', fx('flex-direction:column;min-height:200px', d('a', 'height:20px') + d('b', 'flex:1') + d('c', 'height:20px')), { b: [0, 20, 400, 160], c: [0, 180, 400, 20] });
+  c('flex: column centre', fx('flex-direction:column;align-items:center;justify-content:center;height:200px', K('a')), { a: [175, 90, 50, 20] });
+  c('flex: column-reverse', fx('flex-direction:column-reverse;height:100px', K('a') + K('b')), { a: [0, 80, 50, 20], b: [0, 60, 50, 20] });
+  c('flex: order', fx('', K('a', 'order:2') + K('b') + K('c', 'order:-1')), { c: [0, 0, 50, 20], b: [50, 0, 50, 20], a: [100, 0, 50, 20] });
+  c('flex: text becomes an item', fx('', 'abc' + K('a')), { a: [T(function () { return w('abc'); }), 0, 50, 20] });
+  c('flex: item margins do not collapse', fx('', d('a', 'margin:10px;width:20px;height:5px') + K('b', 'margin:5px')), { a: [10, 10, 20, 5], b: [45, 5, 50, 20], f: [0, 0, 400, 30] });
+  c('flex: percent height in a stretched item', fx('height:80px', d('a', 'width:50px', d('x', 'height:50%'))), { x: [0, 0, 50, 40] });
+  c('flex: nested', fx('', d('a', 'flex:1;display:flex;justify-content:flex-end', K('x')) + d('b', 'width:100px')), { a: [0, 0, 300, 20], x: [250, 0, 50, 20], b: [300, 0, 100, 20] });
+  c('flex: inline-flex shrinks', '<span id=f style="display:inline-flex;vertical-align:top">' + K('a') + K('b') + '</span>', { f: [0, 0, 100, 20] });
+  c('flex: image keeps its size', fx('align-items:flex-start', '<img id=a src="40 20">'), { a: [0, 0, 40, 20] });
+  c('flex: absolute child is aligned alone', fx('justify-content:center;align-items:center;height:100px;position:relative', d('a', 'position:absolute;width:20px;height:20px')), { a: [190, 40, 20, 20] });
+  c('flex: grow from content', fx('', d('a', 'flex:1 1 auto', 'aa') + d('b', 'flex:1 1 auto', 'bbbb')), { a: [0, 0, T(function () { return w('aa') + (400 - w('aa') - w('bbbb')) / 2; }), 20] });
+  c('flex: border-box item with padding', fx('', d('a', 'flex:1;padding:0 20px;box-sizing:border-box;height:5px') + d('b', 'flex:1;height:5px')), { a: [0, 0, 220, 5], b: [220, 0, 180, 5] });
+  c('flex: content-box items share what is left', fx('', d('a', 'flex:1;padding:0 20px;height:5px') + d('b', 'flex:1;height:5px')), { a: [0, 0, 220, 5], b: [220, 0, 180, 5] });
+  c('flex: a page of header, content, footer', '<style>body{display:flex;flex-direction:column;min-height:100vh}</style>' + d('h', 'height:50px') + d('m', 'flex:1') + d('k', 'height:30px'), { h: [0, 0, 800, 50], m: [0, 50, 800, 520], k: [0, 570, 800, 30] });
+
+  // ---- grid
+  function gr(st, inner) { return d('g', 'display:grid;width:400px;' + st, inner); }
+  var G = function (id, st) { return d(id, 'height:20px;' + (st || '')); };
+  c('grid: one column by default', gr('', G('a') + G('b')), { a: [0, 0, 400, 20], b: [0, 20, 400, 20], g: [0, 0, 400, 40] });
+  c('grid: fixed and fr', gr('grid-template-columns:100px 1fr 2fr', G('a') + G('b') + G('c') + G('d')), { a: [0, 0, 100, 20], b: [100, 0, 100, 20], c: [200, 0, 200, 20], d: [0, 20, 100, 20] });
+  c('grid: gap', gr('grid-template-columns:1fr 1fr;gap:10px 20px', G('a') + G('b') + G('c')), { a: [0, 0, 190, 20], b: [210, 0, 190, 20], c: [0, 30, 190, 20], g: [0, 0, 400, 50] });
+  c('grid: repeat', gr('grid-template-columns:repeat(4,1fr)', G('a') + G('b') + G('c') + G('d') + G('e')), { d: [300, 0, 100, 20], e: [0, 20, 100, 20] });
+  c('grid: auto-fill', gr('grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:10px', G('a') + G('b')), { a: [0, 0, 92.5, 20], b: [102.5, 0, 92.5, 20] });
+  c('grid: auto-fit drops empty tracks', gr('grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:10px', G('a') + G('b')), { a: [0, 0, 195, 20], b: [205, 0, 195, 20] });
+  c('grid: placement', gr('grid-template-columns:100px 100px 100px;grid-template-rows:20px 20px', d('a', 'grid-column:2/4;grid-row:2') + d('b', '')), { a: [100, 20, 200, 20], b: [0, 0, 100, 20] });
+  c('grid: span', gr('grid-template-columns:repeat(3,100px)', G('a', 'grid-column:span 2') + G('b', 'grid-column:span 2') + G('c')), { a: [0, 0, 200, 20], b: [0, 20, 200, 20], c: [200, 20, 100, 20] });
+  c('grid: dense', gr('grid-template-columns:repeat(3,100px);grid-auto-flow:dense', G('a', 'grid-column:span 2') + G('b', 'grid-column:span 2') + G('c')), { c: [200, 0, 100, 20] });
+  c('grid: negative lines', gr('grid-template-columns:repeat(4,100px)', G('a', 'grid-column:1/-1') + G('b', 'grid-column:-2')), { a: [0, 0, 400, 20], b: [300, 20, 100, 20] });
+  c('grid: row span stretches', gr('grid-template-columns:100px 100px', d('a', 'grid-row:span 2') + G('b') + G('c')), { a: [0, 0, 100, 40], b: [100, 0, 100, 20], c: [100, 20, 100, 20] });
+  c('grid: areas', gr("grid-template-areas:'h h' 's m';grid-template-columns:100px 1fr", G('a', 'grid-area:m') + G('b', 'grid-area:h') + G('c', 'grid-area:s')), { a: [100, 20, 300, 20], b: [0, 0, 400, 20], c: [0, 20, 100, 20] });
+  c('grid: auto columns take their content', gr('grid-template-columns:auto 1fr', d('a', '', 'abc') + G('b')), { a: [0, 0, T(function () { return w('abc'); }), 20], b: [T(function () { return w('abc'); }), 0, T(function () { return 400 - w('abc'); }), 20] });
+  c('grid: auto columns share the rest', gr('grid-template-columns:auto auto', d('a', '', d('x', 'width:100px;height:5px')) + d('b', '', d('y', 'width:200px;height:5px'))), { a: [0, 0, 150, 5], b: [150, 0, 250, 5] });
+  c('grid: auto-rows', gr('grid-auto-rows:50px;grid-template-rows:10px', d('a') + d('b') + d('c')), { a: [0, 0, 400, 10], b: [0, 10, 400, 50], c: [0, 60, 400, 50] });
+  c('grid: flow column', gr('grid-auto-flow:column;grid-auto-columns:100px;grid-template-rows:20px 20px', d('a') + d('b') + d('c')), { a: [0, 0, 100, 20], b: [0, 20, 100, 20], c: [100, 0, 100, 20] });
+  c('grid: place-items center', gr('height:100px;place-items:center', K('a')), { a: [175, 40, 50, 20] });
+  c('grid: justify-self and align-self', gr('height:100px;grid-template-columns:200px 200px', K('a', 'justify-self:end;align-self:end') + K('b', 'justify-self:center')), { a: [150, 80, 50, 20], b: [275, 0, 50, 20] });
+  c('grid: justify-content', gr('grid-template-columns:100px 100px;justify-content:space-between', G('a') + G('b')), { a: [0, 0, 100, 20], b: [300, 0, 100, 20] });
+  c('grid: align-content center', gr('grid-template-rows:20px 20px;height:100px;align-content:center', d('a') + d('b')), { a: [0, 30, 400, 20], b: [0, 50, 400, 20] });
+  c('grid: fr rows with a height', gr('grid-template-rows:1fr 3fr;height:100px', d('a') + d('b')), { a: [0, 0, 400, 25], b: [0, 25, 400, 75] });
+  c('grid: minmax(0,1fr)', gr('grid-template-columns:minmax(0,1fr) minmax(0,1fr)', d('a', '', d('x', 'width:300px;height:5px')) + G('b')), { a: [0, 0, 200, 20], b: [200, 0, 200, 20] });
+  c('grid: 1fr has a content minimum', gr('grid-template-columns:1fr 1fr', d('a', '', d('x', 'width:300px;height:5px')) + G('b')), { a: [0, 0, 300, 20], b: [300, 0, 100, 20] });
+  c('grid: margins inside the area', gr('grid-template-columns:200px', G('a', 'margin:5px')), { a: [5, 5, 190, 20], g: [0, 0, 400, 30] });
+  c('grid: percent tracks', gr('grid-template-columns:25% 75%', G('a') + G('b')), { a: [0, 0, 100, 20], b: [100, 0, 300, 20] });
+  c('grid: absolute child', gr('position:relative;height:100px', d('a', 'position:absolute;right:0;bottom:0;width:10px;height:10px')), { a: [390, 90, 10, 10] });
+  c('grid: named lines', gr('grid-template-columns:[x] 100px [y] 1fr [z]', G('a', 'grid-column:y/z')), { a: [100, 0, 300, 20] });
+
+  // ---- tables
+  var TS = '<style>table{border-spacing:0}td,th{padding:0}</style>', B = function (id, ww, h) { return '<div id=' + id + ' style="width:' + ww + 'px;height:' + h + 'px"></div>'; };
+  c('table: shrinks to its cells', TS + '<table id=t><tr><td id=a>' + B('x', 50, 10) + '<td id=b>' + B('y', 30, 20) + '</table>', { t: [0, 0, 80, 20], a: [0, 0, 50, 20], b: [50, 0, 30, 20] });
+  c('table: spacing', TS + '<table id=t style="border-spacing:5px 3px"><tr><td id=a>' + B('x', 50, 10) + '<td id=b>' + B('y', 30, 20) + '<tr><td id=c>x</table>', { t: [0, 0, 95, 49], a: [5, 3, 50, 20], b: [60, 3, 30, 20], c: [5, 26, 50, 20] });
+  c('table: width shared by content', TS + '<table id=t style="width:400px"><tr><td id=a>' + B('x', 50, 10) + '<td id=b>' + B('y', 150, 20) + '</table>', { t: [0, 0, 400, 20], a: [0, 0, 100, 20], b: [100, 0, 300, 20] });
+  c('table: column widths', TS + '<table id=t style="width:400px"><tr><td id=a style="width:100px">x<td id=b>y</table>', { a: [0, 0, 100, 20], b: [100, 0, 300, 20] });
+  c('table: percent columns', TS + '<table id=t style="width:400px"><tr><td id=a style="width:25%">x<td id=b>y</table>', { a: [0, 0, 100, 20], b: [100, 0, 300, 20] });
+  c('table: fixed layout', TS + '<table id=t style="width:400px;table-layout:fixed"><tr><td id=a style="width:100px"><td id=b>' + B('y', 900, 5) + '<td id=c></table>', { a: [0, 0, 100, 5], b: [100, 0, 150, 5], c: [250, 0, 150, 5] });
+  c('table: colspan', TS + '<table id=t><tr><td colspan=2 id=a>' + B('x', 200, 5) + '<tr><td id=b>' + B('y', 50, 5) + '<td id=c>' + B('z', 50, 5) + '</table>', { a: [0, 0, 200, 5], b: [0, 5, 100, 5], c: [100, 5, 100, 5] });
+  c('table: rowspan', TS + '<table id=t><tr><td rowspan=2 id=a>' + B('x', 20, 50) + '<td id=b>' + B('y', 20, 10) + '<tr><td id=c>' + B('z', 20, 10) + '</table>', { a: [0, 0, 20, 50], b: [20, 0, 20, null], c: [20, null, 20, null], t: [0, 0, 40, 50] });
+  c('table: vertical-align', TS + '<table><tr><td id=a style="height:100px;vertical-align:middle">' + B('x', 5, 20) + '<td style="vertical-align:bottom">' + B('y', 5, 20) + '<td style="vertical-align:top">' + B('z', 5, 20) + '</table>', { x: [0, 40, 5, 20], y: [5, 80, 5, 20], z: [10, 0, 5, 20] });
+  c('table: caption', TS + '<table id=t style="width:100px"><caption id=k>cap</caption><tr><td id=a>x</table>', { k: [0, 0, 100, 20], a: [0, 20, 100, 20], t: [0, 0, 100, 40] });
+  c('table: head and foot in order', TS + '<table><tfoot><tr><td id=f>f<tbody><tr><td id=b>b<thead><tr><td id=h>h</table>', { h: [0, 0, null, 20], b: [0, 20, null, 20], f: [0, 40, null, 20] });
+  c('table: collapsed borders', TS + '<table id=t style="border-collapse:collapse"><tr><td id=a style="border:2px solid">' + B('x', 20, 20) + '<td id=b style="border:2px solid">' + B('y', 20, 20) + '</table>', { t: [0, 0, 46, 24], x: [2, 2, 20, 20], y: [24, 2, 20, 20] });
+  c('table: cells without a table element', '<div id=t style="display:table">' + '<div id=a style="display:table-cell;width:50px;height:10px"></div><div id=b style="display:table-cell;width:60px"></div></div>', { t: [0, 0, 110, 10], a: [0, 0, 50, 10], b: [50, 0, 60, 10] });
+  c('table: lonely cells', d('p', '', '<div id=a style="display:table-cell;width:50px;height:10px"></div><div id=b style="display:table-cell;width:60px"></div>'), { p: [0, 0, 800, 10], a: [0, 0, 50, 10], b: [50, 0, 60, 10] });
+  c('table: centred by auto margins', TS + '<table id=t style="width:200px;margin:0 auto"><tr><td>x</table>', { t: [300, 0, 200, 20] });
+  c('table: row height', TS + '<table id=t><tr id=r style="height:50px"><td id=a>x</table>', { a: [0, 0, null, 50] });
+  c('table: extra height goes to the rows', TS + '<table id=t style="height:100px"><tr><td id=a>x<tr><td id=b>x</table>', { a: [0, 0, null, 50], b: [0, 50, null, 50] });
+  c('table: percent height in a cell', TS + '<table id=t style="height:100px"><tr><td id=a><div id=x style="height:100%;width:5px"></div></table>', { x: [0, 0, 5, 100] });
+  c('table: margins collapse with neighbours', TS + d('p', '', '<table id=t style="margin:10px 0"><tr><td>x</table>') + d('q', 'height:5px'), { t: [0, 10, null, 20], q: [0, 40, 800, 5] });
+  c('table: beside a float', TS + d('f', 'float:left;width:100px;height:50px') + '<table id=t><tr><td>x</table>', { t: [100, 0, null, 20] });
+
+  // ---- transforms, hits, text places
+  c('translate', d('a', 'width:100px;height:50px;transform:translate(10px,50%)') + d('b', 'height:5px'), { a: [10, 25, 100, 50], b: [0, 50, 800, 5] });
+  c('scale about the middle', d('a', 'width:100px;height:50px;transform:scale(2)'), { a: [-50, -25, 200, 100] });
+  c('rotate by a right angle', d('a', 'width:100px;height:50px;transform:rotate(90deg)'), { a: [25, -25, 50, 100] });
+  c('transform-origin', d('a', 'width:100px;height:50px;transform:scale(2);transform-origin:0 0'), { a: [0, 0, 200, 100] });
+  c('hit: innermost box', d('p', 'height:100px', d('a', 'width:50px;height:50px')), {}, { ask: { 'hit 10 10': '#a', 'hit 60 10': '#p', 'hit 10 70': '#p' } });
+  c('hit: later and higher', d('p', 'position:relative;height:100px', d('a', 'position:absolute;width:50px;height:50px;left:0;top:0') + d('b', 'position:absolute;width:50px;height:50px;left:25px;top:0') + d('c', 'position:absolute;width:50px;height:50px;left:0;top:0;z-index:-1')), {}, { ask: { 'hit 30 10': '#b', 'hit 10 10': '#a' } });
+  c('hit: z-index', d('a', 'position:absolute;width:50px;height:50px;z-index:2') + d('b', 'position:absolute;width:50px;height:50px;z-index:1'), {}, { ask: { 'hit 10 10': '#a' } });
+  c('hit: float over a block', d('f', 'float:left;width:50px;height:50px') + d('a', 'height:100px'), {}, { ask: { 'hit 10 10': '#f', 'hit 60 10': '#a' } });
+  c('hit: pointer-events none', d('p', 'position:relative;height:100px', d('a', 'position:absolute;inset:0;pointer-events:none')), {}, { ask: { 'hit 10 10': '#p' } });
+  c('hit: clipped overflow', d('p', 'width:50px;height:50px;overflow:hidden', d('a', 'width:200px;height:200px')) + d('b', 'height:50px'), {}, { ask: { 'hit 10 10': '#a', 'hit 10 60': '#b', 'hit 70 10': 'body' } });
+  c('hit: through a transform', d('a', 'width:100px;height:50px;transform:translate(200px,100px) rotate(90deg)'), {}, { ask: { 'hit 250 80': '#a', 'hit 205 125': 'html', 'hit 10 10': 'body' } });
+  c('hit: link text', '<a id=a href=x>link</a> text', {}, { ask: { 'hit 5 10': 'text in #a' } });
+  c('hit: scroller', d('p', 'width:100px;height:50px;overflow:auto', d('a', 'height:200px')), {}, { ask: { 'scroller 10 10': '#p', 'scroller 200 10': 'null' } });
+  c('hit: scrolled contents', d('p', 'width:100px;height:50px;overflow:auto', d('a', 'height:200px') + d('b', 'height:50px')), {}, { ask: { 'scroll p 0 200': null, 'hit 10 10': '#b' } });
+  c('text places', '<p id=p>hello world</p>', {}, { ask: { 'text p 0': at(0, 0), 'text p 5': at(T(function () { return w('hello'); }), 0), 'find 0 5': 'text in #p 0', 'find 700 5': 'text in #p 11' } });
+  c('selection as text', '<p id=a>one  two</p><p id=b>three<br>four</p><table><tr><td id=c>x<td id=d>y</table>', {}, { ask: { 'select a 0 b 5': 'one two|three', 'select a 5 d 1': 'two|three|four|x^y' } });
+  c('offset parent', d('p', 'position:relative', d('a', '', d('b'))), {}, { ask: { 'parent b': '#p', 'parent p': 'body' } });
+};

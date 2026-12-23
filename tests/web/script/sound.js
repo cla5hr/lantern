@@ -1,0 +1,9 @@
+// Web Audio, as far as four voices can play it: oscillators, gains, their curves; nothing sounds before somebody has pressed something.
+var c = new AudioContext(), o = c.createOscillator(), g = c.createGain(), g2 = new GainNode(c, { gain: .5 });
+eq('at first', [c.state, c.currentTime, c.sampleRate, o.type, o.frequency.value, g.gain.value, g2.gain.value, String(c), o instanceof AudioNode], ['suspended', 0, 48000, 'sine', 440, 1, .5, '[object AudioContext]', true]);
+eq('connect', [o.connect(g) === g, g.connect(g2).connect(c.destination) === c.destination], [true, true]); throws('not a node', function () { o.connect({}); }, 'TypeError'); throws('stop before start', function () { o.stop(); }, 'InvalidStateError'); throws('illegal', function () { new AudioNode(); }, 'TypeError');
+o.type = 'square'; o.type = 'nonsense'; eq('type', o.type, 'square');
+var p = g.gain; p.setValueAtTime(0, 0); p.linearRampToValueAtTime(1, 1); eq('begins', p.value, 0); throws('a curve to 0', function () { p.exponentialRampToValueAtTime(0, 1); }, 'RangeError'); throws('not a number', function () { p.value = 'x'; }, 'TypeError');
+o.start(0); throws('only once', function () { o.start(); }, 'InvalidStateError'); eq('still quiet', c.state, 'suspended');
+eq('what is missing can be seen', [typeof c.createBufferSource, typeof c.createBiquadFilter, typeof c.createAnalyser, typeof c.decodeAudioData, 'AudioBuffer' in window, 'OfflineAudioContext' in window], ['undefined', 'undefined', 'undefined', 'undefined', false, false]);
+var said = []; c.onstatechange = function () { said.push(c.state); }; c.close().then(function () { eq('closed', c.state, 'closed'); return rejects('no way back', c.resume(), 'InvalidStateError'); }).then(function () { return new Promise(function (y) { setTimeout(y, 5); }); }).then(function () { eq('told', said, ['closed']); });

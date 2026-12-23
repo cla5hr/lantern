@@ -1,0 +1,259 @@
+// Runs parser cases from data files, or prints one page's tree:
+//   html_run cases FILE…      *.lines: see _lines. *.dat: "#data" text "#document" expected tree; options "#document-fragment tag",
+//                             "#script-on", "#write" pieces (document.write from the first script), "#serialize"
+//   html_run tree FILE        the tree of FILE;  html_run entity NAME;  html_run decode FILE [content-type]
+//   html_run fuzz SEED COUNT  random input: must neither trap nor hang; html_run time FILE
+// The tree form is the usual one: "| " and two spaces per level; attributes on their own lines, sorted.
+import "moth/html.tlw";
+
+fn _line(sb: *StrBuf, depth: i32) { sb.add("| "); for i in 0..depth { sb.add("  "); } }
+fn _attr_less(a: *str, b: *str) -> bool { return str_cmp(*a, *b) < 0; }
+fn tree_dump(top: *Node, sb: *StrBuf, depth: i32) {
+    var d = depth;
+    var n = top.first;
+    while n != null {
+        _line(sb, d);
+        match n.type_ {
+            NodeType.Text => { sb.add("\""); sb.add(n.text); sb.add("\"\n"); }
+            NodeType.Comment => { sb.add("<!-- "); sb.add(n.text); sb.add(" -->\n"); }
+            NodeType.Instruct => { sb.add("<?"); sb.add(attr_get(n, At.Target)); sb.add(" "); sb.add(n.text); sb.add("?>\n"); }
+            NodeType.Doctype => {
+                sb.add("<!DOCTYPE "); sb.add(n.text);
+                if n.attrs != null { format(sb, " \"", attr_get(n, name_id("public")), "\" \"", attr_get(n, name_id("system")), "\""); }
+                sb.add(">\n");
+            }
+            else => {
+                sb.add("<"); if n.ns == Ns.Svg { sb.add("svg "); } if n.ns == Ns.Math { sb.add("math "); }
+                sb.add(html_name(n.tag, n.ns)); sb.add(">\n");
+                var v: Vec<str>;
+                for var a = n.attrs; a != null; a = a.next {
+                    var t: StrBuf; let name = html_name(a.name, n.ns);
+                    if n.ns != Ns.Html && str_starts(name, "xlink:") { t.add("xlink "); t.add(name[6..]); } else { t.add(name); }
+                    t.add("=\""); t.add(a.value); t.add("\"\n");
+                    v.push(t.str());
+                }
+                sort(v.items(), _attr_less);
+                for s in v.items() { _line(sb, d + 1); sb.add(s); free(s); }
+                v.free();
+                if n.content != null { _line(sb, d + 1); sb.add("content\n"); tree_dump(n.content, sb, d + 2); }
+            }
+        }
+        if n.first != null { n = n.first; d++; continue; }
+        while n != null && n.next == null { n = n.parent; d--; if n == top { return; } }
+        if n != null { n = n.next; }
+    }
+}
+struct Case { data: str, doc: str, frag: str, script: bool, write: str, has_write: bool, ser: str, has_ser: bool, line: i32 }
+fn _section(s: str, at: *i32, line: *i32, head: *str) -> str {      // the next "#name" line and the text up to the next one
+    var i = *at;
+    var e = str_find_char(s, '\n', i); if e < 0 { e = s.len; }
+    *head = s[i..e];
+    i = min(e + 1, s.len);
+    let from = i;
+    (*line)++;
+    while i < s.len && s[i] != '#' { e = str_find_char(s, '\n', i); if e < 0 { e = s.len; } i = min(e + 1, s.len); (*line)++; }
+    *at = i;
+    return s[from..max(from, i - 1)];
+}
+fn _show(s: str) { println("      ", s); }
+fn _parse(c: *Case, sb: *StrBuf, ser: *StrBuf) {
+    let d = doc_new("http://test.example/");
+    d.scripting = c.script;
+    if c.frag.len > 0 {
+        var name = c.frag; var ns = Ns.Html;
+        if str_starts(name, "svg ") { ns = Ns.Svg; name = name[4..]; } else if str_starts(name, "math ") { ns = Ns.Math; name = name[5..]; }
+        let cx = elem_new(d, name_any(name, true)); cx.ns = ns;
+        let f = html_fragment(d, cx, c.data);
+        tree_dump(f, sb, 0);
+        html_serialize(f, true, ser);
+    } else {
+        let p = html_begin(d, c.data);
+        var first = true;
+        while html_step(p) != null {
+            if !first || !c.has_write { continue; }
+            first = false;
+            var i = 0;
+            while i < c.write.len { var e = str_find_char(c.write, '\n', i); if e < 0 { e = c.write.len; } html_write(p, c.write[i..e]); i = e + 1; }
+        }
+        html_end(p);
+        tree_dump(d.root, sb, 0);
+        html_serialize(d.root, true, ser);
+    }
+    doc_free(d);
+}
+fn _cases(file: str, good: *i32, bad: *i32) {
+    let s = file_read(file, null);
+    var at = 0; var line = 1;
+    var c: Case;
+    var open = false;
+    while at < s.len || open {
+        var head: str = "";
+        var body: str = "";
+        let l = line;
+        if at < s.len { body = _section(s, &at, &line, &head); }
+        if open && (head == "#data" || head == "") {
+            var sb: StrBuf; var ser: StrBuf;
+            _parse(&c, &sb, &ser);
+            let got = str_trim(sb.str()); let want = str_trim(c.doc);
+            let ok = got == want && (!c.has_ser || ser.str() == c.ser);
+            if ok { (*good)++; } else {
+                (*bad)++;
+                println("FAIL ", file, ":", c.line, "\n", c.data, "\n  want\n", want, "\n  got\n", got);
+                if c.has_ser { println("  serialized\n", ser.str()); }
+            }
+            sb.free(); ser.free();
+            open = false;
+        }
+        if head == "" { break; }
+        if head == "#data" { c = Case { data: body, line: l }; open = true; }
+        else if head == "#document" { c.doc = body; }
+        else if str_starts(head, "#document-fragment ") { c.frag = head[19..]; }
+        else if head == "#script-on" { c.script = true; }
+        else if head == "#write" { c.write = body; c.has_write = true; }
+        else if head == "#serialize" { c.ser = body; c.has_ser = true; }
+        else if !str_starts(head, "#") { break; }
+    }
+    free(s);
+}
+const _BITS: []str = ["<", ">", "</", "/>", "=", "\"", "'", " ", "\n", "\r", "\0", "&", "&amp", "&#x", ";", "<!--", "-->", "--!>", "<!", "<!doctype html>", "<![CDATA[", "]]>", "<?", "a", "x y", "\xff", "\u{e9}",
+    "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>", "<th>", "<tbody>", "<caption>", "<col>", "<colgroup>", "<b>", "</b>", "<i>", "</i>", "<a href=1>", "</a>", "<nobr>", "<p>", "</p>", "<div>", "</div>", "<li>", "<ul>", "</ul>", "<select>", "</select>", "<option>", "<optgroup>", "<svg>", "</svg>", "<math>", "<mi>", "<annotation-xml encoding=text/html>", "<foreignObject>", "<desc>", "<title>", "</title>", "<textarea>", "</textarea>", "<style>", "</style>", "<script>", "</script>", "<template>", "</template>", "<frameset>", "</frameset>", "<frame>", "<body>", "</body>", "<html>", "</html>", "<head>", "</head>", "<form>", "</form>", "<input type=hidden>", "<button>", "</button>", "<h1>", "</h2>", "<pre>", "<plaintext>", "<ruby>", "<rt>", "<rtc>", "<br>", "</br>", "<hr>", "<image>", "<object>", "</object>", "<marquee>", "<noscript>", "</noscript>", "<iframe>", "<font size=1>", "<dd>", "<dt>", "<base href=x>", "<meta charset=x>"];
+var _seed: u32;
+fn _rnd(n: i32) -> i32 { _seed ^= _seed << 13; _seed ^= _seed >> 17; _seed ^= _seed << 5; return ((_seed >> 3) % (n as u32)) as i32; }
+fn _check(top: *Node) -> i32 {                    // are all links between the nodes right?
+    var n = 0;
+    for var x = top.first; x != null; x = dom_next(x, top, false) {
+        n++;
+        assert(x.parent != null);
+        assert(x.prev == null ? x.parent.first == x : x.prev.next == x);
+        assert(x.next == null ? x.parent.last == x : x.next.prev == x);
+        if x.content != null { n += _check(x.content); }
+    }
+    return n;
+}
+fn _fuzz(seed: i32, count: i32) {
+    var nodes = 0;
+    for r in 0..count {
+        _seed = (seed + r) as u32 * 2654435761 + 1;
+        var s: StrBuf; var w: StrBuf;
+        for i in 0.._rnd(60) + 1 { s.add(_rnd(12) == 0 ? "z" : _BITS[_rnd(_BITS.len)]); }
+        let d = doc_new("http://test.example/");
+        d.scripting = _rnd(2) == 0;
+        let mode = _rnd(4);
+        var out: StrBuf;
+        if mode == 0 {
+            let cx = elem_new(d, _rnd(Tag.Last - 1) + 1);
+            let f = html_fragment(d, cx, s.str());
+            nodes += _check(f); html_serialize(f, true, &out);
+        } else {
+            let p = html_begin(d, s.str());
+            var n = 0;
+            while html_step(p) != null {
+                n++;
+                if n > 40 { continue; }
+                for k in 0.._rnd(4) { w.clear(); for i in 0.._rnd(6) { w.add(_BITS[_rnd(_BITS.len)]); } let t = w.str(); let c = _rnd(t.len + 1); html_write(p, t[..c]); html_write(p, t[c..]); }
+            }
+            html_end(p);
+            nodes += _check(d.root); html_serialize(d.root, true, &out);
+        }
+        tree_dump(d.root, &out, 0);
+        doc_free(d); s.free(); w.free(); out.free();
+    }
+    println("fuzz: ", count, " documents, ", nodes, " nodes");
+}
+// ---- cases of one line: "input => tree" --------------------------------------------------------------------------
+// Sections: "#body" the input stands in a page after <!DOCTYPE html><body> and the tree is what is in <body>;
+// "#page" the input is the whole page and the tree everything; "#in TAG" innerHTML of a TAG ("svg x", "math x");
+// "#text" the input as the page's body => its text, written plainly. Escapes in both: \n \t \r \f \0 \\ \u{1F600}.
+// Tree: name[attribute="value"](children) "text" <!--comment--> <!doctype>; svg: and math: in front of foreign names.
+fn _plain(s: str, sb: *StrBuf) { for c in s { match c { '\n' => sb.add("\\n"), '\t' => sb.add("\\t"), '\r' => sb.add("\\r"), 12 => sb.add("\\f"), 0 => sb.add("\\0"), '\\' => sb.add("\\\\"), else => sb.add_byte(c), } } }
+fn _escapes(s: str, sb: *StrBuf) {
+    var i = 0;
+    while i < s.len {
+        if s[i] != '\\' || i + 1 == s.len { sb.add_byte(s[i]); i++; continue; }
+        i += 2;
+        match s[i - 1] {
+            'n' => sb.add_byte('\n'), 't' => sb.add_byte('\t'), 'r' => sb.add_byte('\r'), 'f' => sb.add_byte(12), '0' => sb.add_byte(0),
+            'u' => { var v = 0; i++; while i < s.len && s[i] != '}' { v = v * 16 + hex_digit(s[i]); i++; } i++; sb.add_char(v); }
+            else => sb.add_byte(s[i - 1]),
+        }
+    }
+}
+fn _short(top: *Node, sb: *StrBuf) {
+    var n = top.first;
+    while n != null {
+        if n.prev != null { sb.add_byte(' '); }
+        match n.type_ {
+            NodeType.Text => { sb.add_byte('"'); _plain(n.text, sb); sb.add_byte('"'); }
+            NodeType.Comment => { sb.add("<!--"); _plain(n.text, sb); sb.add("-->"); }
+            NodeType.Instruct => { sb.add("<?"); _plain(attr_get(n, At.Target), sb); sb.add(" "); _plain(n.text, sb); sb.add("?>"); }
+            NodeType.Doctype => { sb.add("<!"); _plain(n.text, sb); if n.attrs != null { format(sb, " \"", attr_get(n, name_id("public")), "\" \"", attr_get(n, name_id("system")), "\""); } sb.add(">"); }
+            else => {
+                if n.ns != Ns.Html { sb.add(n.ns == Ns.Svg ? "svg:" : "math:"); }
+                _plain(html_name(n.tag, n.ns), sb);
+                if n.attrs != null { sb.add_byte('['); for var a = n.attrs; a != null; a = a.next { if a != n.attrs { sb.add_byte(' '); } _plain(html_name(a.name, n.ns), sb); if a.value.len > 0 { sb.add("=\""); _plain(a.value, sb); sb.add_byte('"'); } } sb.add_byte(']'); }
+                if n.content != null { sb.add("{"); _short(n.content, sb); sb.add("}"); }
+                if n.first != null { sb.add_byte('('); _short(n, sb); sb.add_byte(')'); }
+            }
+        }
+        n = n.next;
+    }
+}
+fn _lines(file: str, good: *i32, bad: *i32) {
+    let s = file_read(file, null);
+    var i = 0; var line = 0; var mode: str = ""; var tag: str = "";
+    while i < s.len {
+        var e = str_find_char(s, '\n', i); if e < 0 { e = s.len; }
+        let t = str_trim(s[i..e]);
+        i = e + 1; line++;
+        if t.len == 0 || str_starts(t, "# ") { continue; }
+        if t[0] == '#' { let k = str_find_char(t, ' ', 0); mode = k < 0 ? t : t[..k]; tag = k < 0 ? "" : t[k + 1..]; continue; }
+        let k = str_find(t, "=>", 0);
+        if k < 0 { println(file, ":", line, ": no =>"); (*bad)++; continue; }
+        var src: StrBuf; var got: StrBuf;
+        let d = doc_new("http://test.example/");
+        if mode == "#body" { src.add("<!DOCTYPE html><body>"); }
+        _escapes(str_trim(t[..k]), &src);
+        if mode == "#in" {
+            var ns = Ns.Html; var name = tag;
+            if str_starts(tag, "svg ") { ns = Ns.Svg; name = tag[4..]; } else if str_starts(tag, "math ") { ns = Ns.Math; name = tag[5..]; }
+            let cx = elem_new(d, name_any(name, true)); cx.ns = ns;
+            _short(html_fragment(d, cx, src.str()), &got);
+        } else {
+            let p = html_begin(d, src.str());
+            while html_step(p) != null { }
+            html_end(p);
+            if mode == "#text" { var tx: StrBuf; dom_text(d.root, &tx); _plain(tx.str(), &got); tx.free(); }
+            else { _short(mode == "#body" ? d.body : d.root, &got); }
+        }
+        var ws: StrBuf;                          // only \u{…} is replaced here, the other escapes are compared as they are
+        let wt = str_trim(t[k + 2..]);
+        var j = 0;
+        while j < wt.len { let q = str_find(wt, "\\u{", j); if q < 0 { ws.add(wt[j..]); break; } ws.add(wt[j..q]); let z = str_find_char(wt, '}', q); _escapes(wt[q..z + 1], &ws); j = z + 1; }
+        let want = ws.str();
+        if mode == "#text" { var w: StrBuf; var p: StrBuf; _escapes(want, &w); _plain(w.str(), &p); if p.str() == got.str() { (*good)++; } else { (*bad)++; println("FAIL ", file, ":", line, "  ", t[..k], "\n   want ", p.str(), "\n   got  ", got.str()); } w.free(); p.free(); }
+        else if want == got.str() { (*good)++; } else { (*bad)++; println("FAIL ", file, ":", line, "  ", t[..k], "\n   want ", want, "\n   got  ", got.str()); }
+        src.free(); got.free(); ws.free();
+        doc_free(d);
+    }
+}
+fn main(args: []str) -> i32 {
+    if args.len < 2 { println("usage: html_run cases|tree|entity|decode|fuzz|time …"); return 2; }
+    match args[0] {
+        "cases" => { var good = 0; var bad = 0; for f in args[1..] { if str_ends(f, ".lines") { _lines(f, &good, &bad); } else { _cases(f, &good, &bad); } } println("html: ", good, " passed, ", bad, " failed"); return bad > 0 ? 1 : 0; }
+        "entity" => { for n in args[1..] { let e = entity_find(n); println(n, " ", e == null ? 0 : e.a, " ", e == null ? 0 : e.b, " ", e != null && e.old); } }
+        "decode" => { var o: StrBuf; let b = file_read(args[1], null); html_decode(b, args.len > 2 ? args[2] : "", &o); println(o.str()); }
+        "fuzz" => _fuzz(parse_int(args[1], null), parse_int(args[2], null)),
+        else => {
+            let b = file_read(args[1], null);
+            let t = time_us();
+            var o: StrBuf; html_decode(b, "", &o);
+            let t1 = time_us();
+            let d = doc_new("http://test.example/"); let p = html_begin(d, o.str());
+            while html_step(p) != null { }
+            let t2 = time_us();
+            if args[0] == "time" { println("decode ", t1 - t, " us, parse ", t2 - t1, " us, ", _check(d.root), " nodes, ", d.arena.total, " bytes"); return 0; }
+            var sb: StrBuf; tree_dump(d.root, &sb, 0); print(sb.str());
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,30 @@
+// Streams, bodies that are streams, crypto.subtle.digest. The site is in memory: see script.js.
+/*file /dir/data.txt
+some data*/
+var step = Promise.resolve();
+function then(f) { step = step.then(f).catch(function (e) { ok('no error: ' + e + ' ' + e.stack, false); }); }
+function hex(b) { return Array.from(new Uint8Array(b), function (x) { return x.toString(16).padStart(2, '0'); }).join(''); }
+async function all(s) { var l = []; for await (var x of s) l.push(x); return l; }
+function count(n, how) { var i = 0; return new ReadableStream({ pull(c) { if (i < n) c.enqueue(i++); else c.close(); } }, how); }
+then(async function () { eq('for await', await all(count(4)), [0, 1, 2, 3]); });
+then(async function () { var s = count(2), r = s.getReader(); eq('locked', s.locked, true); var a = [await r.read(), await r.read(), await r.read()]; eq('reads', a, [{ value: 0, done: false }, { value: 1, done: false }, { value: undefined, done: true }]); await r.closed; r.releaseLock(); eq('free', s.locked, false); });
+then(async function () { var c, r = new ReadableStream({ start(x) { c = x; } }).getReader(), p = r.read(); c.enqueue('late'); eq('a read that waits', (await p).value, 'late'); c.error(new RangeError('x')); await rejects('error', r.read(), 'RangeError'); await rejects('closed', r.closed, 'RangeError'); });
+then(async function () { var log = [], s = new ReadableStream({ pull(c) { log.push('pull'); c.enqueue(1); }, cancel(w) { log.push('cancel ' + w); } }, { highWaterMark: 2 }); await new Promise(function (y) { setTimeout(y, 5); }); eq('pulls up to the mark', log, ['pull', 'pull']); await s.cancel('why'); eq('cancel', log[2], 'cancel why'); });
+then(async function () { var t = count(3).tee(), a = await Promise.all([all(t[0]), all(t[1])]); eq('tee', a, [[0, 1, 2], [0, 1, 2]]); });
+then(async function () { var log = [], w = new WritableStream({ write(x) { log.push(x); }, close() { log.push('end'); } }); await count(3).pipeTo(w); eq('pipeTo', log, [0, 1, 2, 'end']); });
+then(async function () { var t = new TransformStream({ transform(x, c) { c.enqueue(x * 2); if (x === 1) c.enqueue('+'); }, flush(c) { c.enqueue('last'); } }); eq('pipeThrough', await all(count(3).pipeThrough(t)), [0, 2, '+', 4, 'last']); });
+then(async function () { var w = new WritableStream({ write() { throw new TypeError('full'); } }), k = w.getWriter(); await rejects('a sink that fails', k.write(1), 'TypeError'); await rejects('and stays so', k.write(2), 'TypeError'); await rejects('closed', k.closed, 'TypeError'); });
+then(async function () { var log = [], k = new WritableStream({ write(x) { log.push('w' + x); return new Promise(function (y) { setTimeout(y, 2); }); } }).getWriter(); await k.ready; k.write(1); eq('full', k.desiredSize, 0); k.write(2); await k.ready; await k.close(); eq('in order', log, ['w1', 'w2']); });
+then(async function () { eq('from', await all(ReadableStream.from(['a', Promise.resolve('b')])), ['a', 'b']); throws('from bad', function () { new ReadableStream({ type: 'x' }); }, 'TypeError'); });
+then(async function () { var b = new TextEncoder().encode('d\u00e9j\u00e0'), s = new ReadableStream({ start(c) { for (var x of b) c.enqueue(Uint8Array.of(x)); c.close(); } }); eq('TextDecoderStream', (await all(s.pipeThrough(new TextDecoderStream()))).join(''), 'd\u00e9j\u00e0'); });
+then(async function () { var r = await fetch('data.txt'), c = r.clone(), l = await all(r.body); eq('body of a fetch', [new TextDecoder().decode(l[0]), l.length, r.bodyUsed, c.bodyUsed], ['some data', 1, true, false]); await rejects('used', r.text(), 'TypeError'); eq('the clone', await c.text(), 'some data'); });
+then(async function () { var s = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"a":')); c.enqueue(new TextEncoder().encode('1}')); c.close(); } }), r = new Response(s, { headers: { 'content-type': 'application/json' } }), k = r.clone(); eq('Response of a stream', [await r.json(), await k.text(), r.bodyUsed], [{ a: 1 }, '{"a":1}', true]); });
+then(async function () { eq('Blob.stream', (await all(new Blob(['abc']).stream()))[0].length, 3); eq('a big one in parts', (await all(new Blob([new Uint8Array(150000)]).stream())).map(function (x) { return x.length; }), [65536, 65536, 18928]); });
+then(async function () { var c = new AbortController(), p = count(1e9).pipeTo(new WritableStream({ write(x) { if (x === 5) c.abort(); } }), { signal: c.signal }); await rejects('abort', p, 'AbortError'); });
+function digest(how, t) { return crypto.subtle.digest(how, new TextEncoder().encode(t)).then(hex); }
+then(async function () { eq('SHA-1', [await digest('SHA-1', 'abc'), await digest('SHA-1', '')], ['a9993e364706816aba3e25717850c26c9cd0d89d', 'da39a3ee5e6b4b0d3255bfef95601890afd80709']); });
+then(async function () { eq('SHA-256', [await digest('SHA-256', 'abc'), await digest({ name: 'sha-256' }, '')], ['ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855']); eq('55, 56, 64 bytes', (await Promise.all([55, 56, 64].map(function (n) { return digest('SHA-256', 'a'.repeat(n)); }))).map(function (h) { return h.slice(0, 8); }), ['9f4390f8', 'b35439a4', 'ffe054fe']); });
+then(async function () { eq('SHA-384', (await digest('SHA-384', 'abc')).slice(0, 32), 'cb00753f45a35e8bb5a03d699ac65007'); eq('SHA-512', (await digest('SHA-512', 'abc')).slice(0, 32), 'ddaf35a193617abacc417349ae204131'); await rejects('MD5', digest('MD5', 'x'), 'NotSupportedError'); });
+// What is not there must be seen to be missing, not fail half-way
+then(function () { eq('missing', ['WebSocket', 'Worker', 'SharedWorker', 'indexedDB', 'Notification', 'EventSource', 'RTCPeerConnection', 'WebGLRenderingContext', 'WebAssembly', 'BroadcastChannel'].filter(function (k) { return k in window; }), []); eq('missing in navigator', ['serviceWorker', 'geolocation', 'mediaDevices', 'usb'].filter(function (k) { return k in navigator; }), []); eq('no webgl', document.createElement('canvas').getContext('webgl'), null); });
+
