@@ -52,6 +52,13 @@ Nothing here is a port. No library is used, no font, no icon set, no sound file.
 
 ...and **Lariat**: a spark that never stops, and loops of light.
 
+## Read the book
+
+[**The Lantern Book**](book/lantern-book.pdf) (PDF, 133 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
+what a number is to a machine, what a processor does, how a language becomes instructions, how windows, files and web pages work, and how all of this was built and tested.
+
+<p align="center"><a href="book/lantern-book.pdf"><img src="book/img/pages.png" alt="Six pages of the book"></a></p>
+
 ## Real web sites, and games of your own
 
 A web page can't open network connections, so a small helper does it. It needs [Node.js](https://nodejs.org) and nothing else.

@@ -9,6 +9,7 @@ Start with `README.md`; the technical side is in `docs/GUIDE.md`, the specificat
 node tools/build.js                      # everything into build/lantern.html
 node tools/tlw.js check build/all.tlw    # only looks for mistakes, a few seconds
 node tests/run.js [words]                # all tests, or those whose name has one of the words: node tests/run.js web/ os/fs
+node book/make.js                        # the book: book/text/*.md -> book/lantern-book.pdf (needs Chrome or Edge, and Python with pymupdf)
 node relay/relay.js                      # helper for real web sites; prints the address to open
 node relay/relay.js --game FOLDER        # the same, and shows a browser game from FOLDER in the window "Porthole"
 ```
