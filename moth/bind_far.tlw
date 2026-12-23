@@ -1,0 +1,172 @@
+// What pages in frames can do with each other. Every page has a script engine of its own, with a heap of its own, so
+// nothing but plain values can go from one to the other: numbers, texts, true and false. N.cross() carries a flat list
+// of those into another page, calls the function there that the library has hung into the hook "cross", and brings a
+// list back. All else is built on that in bind_far.js: an object of the other page is a Proxy which asks over there.
+//
+// Who may do what is decided here, not in the JavaScript part: cross() works between pages of the same origin only.
+import "moth/bind_core.tlw";
+import "moth/page_world.tlw";
+
+struct FarVal { text: bool, v: Val, s: str }
+var _far_lib: i32; var _far_id: i32;
+
+fn origin_text(url: str, sb: *StrBuf) { var u: Url; if url.len > 0 && url_parse(url, "", &u) { url_origin(&u, sb); url_free(&u); } else { sb.add("null"); } }
+// May the scripts of the one page touch the other?
+fn worlds_near(a: *World, b: *World) -> bool {
+    if a == null || b == null || a.p == null || b.p == null || world_top(a) != world_top(b) { return false; }
+    if a == b { return true; }
+    let x = page_origin(a.p); let y = page_origin(b.p);
+    if x.len == 0 || y.len == 0 { return false; }
+    if str_starts(x, "http") || str_starts(y, "http") { return url_same_origin(x, y); }
+    return x == y && !str_starts(x, "data:");    // about:blank in about:blank
+}
+fn _far_need(vm: *Vm) -> bool { return jb_lib_load(vm, _far_lib); }
+fn _far_out(vm: *Vm, a: *Obj, to: *Vec<FarVal>) -> bool {        // from the heap in place to memory that all share. false: something else is among them
+    for i in 0..a.elen {
+        let v = a.elems[i];
+        if is_str(v) { var sb: StrBuf; str_out_all(as_str(v), &sb); to.push(FarVal { v: undef(), s: sb.str(), text: true }); }
+        else if is_obj(v) || is_exc(v) { return false; }
+        else { to.push(FarVal { v: v }); }
+    }
+    return true;
+}
+fn _far_in(vm: *Vm, from: *Vec<FarVal>) -> *Obj {
+    let a = arr_new(vm, 0);
+    for &q in from.items() { arr_push(a, q.text ? (q.s.len > 0 ? js_str(str_src(q.s)) : js_str(str_empty)) : is_undef(q.v) || is_num(q.v) || is_nullish(q.v) || q.v.len == Vt.Bool ? q.v : undef()); if q.s.ptr != null { free(q.s); q.s = ""; } }
+    from.free();
+    return a;
+}
+fn _cross(vm: *Vm, this: Val, args: []Val) -> Val {          // cross(world, list) → list
+    let me = world_here(); let w = is_int(arg(args, 0)) ? world_find(as_int(args[0])) : null;
+    if w == null { return jb_throw(vm, "InvalidStateError", "The page of this frame is gone"); }
+    if !worlds_near(me, w) { return jb_throw(vm, "SecurityError", "Blocked: a page of another origin is in this frame"); }
+    if !is_obj(arg(args, 1)) { return undef(); }
+    var q: Vec<FarVal>; var r: Vec<FarVal>; var state = 0;
+    if !_far_out(vm, as_obj(args[1]), &q) { return throw_type(vm, "This value cannot go to another page"); }
+    world_enter(w);
+    if jb == null || w.p.vm == null { state = 1; }
+    else {
+        let to = jb.vm;
+        jb_enter();
+        if _far_need(to) { let a = _far_in(to, &q); let v = jb_hook(to, "cross", [js_obj(a)]); if is_obj(v) { if !_far_out(to, as_obj(v), &r) { state = 2; } } else { state = 2; } } else { state = 2; }
+        if state == 2 && !to.stop { to.exc = undef(); }
+        if jb != null { jb_leave(to); }
+    }
+    w.wake = 0; for var t = w.up; t != null; t = t.up { t.wake = 0; }
+    world_leave();
+    if q.len > 0 { _far_in(vm, &q); }
+    if state != 0 { r.free(); return jb_throw(vm, "InvalidStateError", state == 1 ? "The page of this frame has no scripts" : "The other page did not answer"); }
+    return js_obj(_far_in(vm, &r));
+}
+fn _nth_frame(w: *World, i: i32, name: str) -> *World {      // of the frames of a page, in the order of the document; or by name
+    var k = 0; var r: *World = null;
+    world_enter(w);
+    if pg.frames.len > 0 && w.p.doc != null {
+        for var x = w.p.doc.root; x != null && r == null; x = dom_next(x, w.p.doc.root, false) {
+            if !is_tag(x, Tag.Iframe) { continue; }
+            let f = frame_of(x);
+            if f != null { if name.len > 0 ? f.w.name == name : k == i { r = f.w; } k++; }
+        }
+        if i < 0 && name.len == 0 { world_leave(); _far_count = k; return null; }
+    } else { _far_count = 0; }
+    world_leave();
+    return r;
+}
+var _far_count: i32;
+enum _Fq { Of, Me, Up, Top, Count, Nth, Near, Gone, Origin, Serial, Node, Named }
+fn _frame_ask(vm: *Vm, this: Val, args: []Val) -> Val {      // frame(question, world, …): what a page may know of the frames around and in it
+    let what = is_int(arg(args, 0)) ? as_int(args[0]) : -1; let me = world_here(); var sb: StrBuf;
+    if what == _Fq.Of { let n = js_node(arg(args, 1)); let f = n == null ? null : frame_of(n); return js_int(f == null ? 0 : f.w.id); }
+    if what == _Fq.Me { return js_int(me == null ? 0 : me.id); }
+    if what == _Fq.Origin { origin_text(page_origin(jb.p), &sb); return js_buf(&sb); }
+    if what == _Fq.Serial { return js_int(_far_id); }
+    let w = is_int(arg(args, 1)) ? world_find(as_int(args[1])) : null;
+    if what == _Fq.Gone { return js_bool(w == null); }
+    if w == null { return js_int(0); }
+    match what {
+        _Fq.Up => return js_int(w.up == null ? w.id : w.up.id),
+        _Fq.Top => return js_int(world_top(w).id),
+        _Fq.Count => { if w.p.doc == null { return js_int(0); } _nth_frame(w, -1, ""); return js_int(_far_count); }
+        _Fq.Nth => { let r = is_int(arg(args, 2)) && as_int(args[2]) >= 0 ? _nth_frame(w, as_int(args[2]), "") : null; return js_int(r == null ? 0 : r.id); }
+        _Fq.Named => { if !to_utf8(vm, arg(args, 2), &sb) { return exc(); } let r = sb.len > 0 ? _nth_frame(w, 0, sb.str()) : null; sb.free(); return js_int(r == null ? 0 : r.id); }
+        _Fq.Near => return js_bool(worlds_near(me, w) && w.p.vm != null),
+        _Fq.Node => return w.up == me && w.frame != null ? js_wrap(vm, w.frame) : js_null(),
+        else => {}
+    }
+    return undef();
+}
+// ---- messages ---------------------------------------------------------------------------------------------------
+fn _post(vm: *Vm, this: Val, args: []Val) -> Val {           // post(world, text, origin): "*": whoever is there
+    let me = world_here(); let w = is_int(arg(args, 0)) ? world_find(as_int(args[0])) : null; var t: StrBuf; var o: StrBuf; var is_: StrBuf; defer o.free(); defer is_.free();
+    if !to_utf8(vm, arg(args, 2), &o) { return exc(); }
+    if w == null || me == null || w.p.vm == null || !is_str(arg(args, 1)) { return js_bool(false); }
+    origin_text(page_origin(w.p), &is_);
+    if o.str() != "*" && o.str() != is_.str() { return js_bool(false); }
+    if w.mail.len > 5000 { return js_bool(false); }
+    str_out_all(as_str(args[1]), &t);
+    var from: StrBuf; origin_text(page_origin(me.p), &from);
+    w.mail.push(WMail { from: me.id, text: t.str(), origin: from.str() });
+    for var x = w; x != null; x = x.up { x.wake = 0; }
+    return js_bool(true);
+}
+fn far_poll(vm: *Vm, p: *Page) {
+    let w = world_of(p);
+    if w == null || w.mail.len == 0 { return; }
+    for i in 0..w.mail.len {
+        if w.mail.len == 0 { return; }
+        let q = w.mail.remove(0); let ok = _far_need(vm);
+        if ok { jb_enter(); let r = jb_hook(vm, "mail", [js_str(str_src(q.text)), js_text(q.origin), js_int(q.from)]); if is_exc(r) { jb_report(vm); } jb_leave(vm); }
+        free(q.text); free(q.origin);
+        if jb == null || jb.vm != vm || p.vm == null { return; }
+    }
+}
+// ---- names that lead to other pages -------------------------------------------------------------------------------
+fn _go_frame(vm: *Vm, this: Val, args: []Val) -> Val {       // go(world, address, replace)
+    var sb: StrBuf; defer sb.free(); let w = is_int(arg(args, 0)) ? world_find(as_int(args[0])) : null;
+    if !to_utf8(vm, arg(args, 1), &sb) { return exc(); }
+    let u = url_join(jb.p.doc.base, str_trim(sb.str())); defer free(u);
+    if u.len == 0 { return jb_throw(vm, "SyntaxError", "This is not a valid address"); }
+    if w != null && !page_send(jb.p, w, u, null, null, to_bool(arg(args, 2))) { return jb_throw(vm, "SecurityError", "This page may not lead that one elsewhere"); }
+    return undef();
+}
+fn _far_window(vm: *Vm, id: i32) -> Val {
+    if id == 0 { return js_null(); }
+    if world_here() != null && world_here().id == id { return js_obj(vm.global); }
+    if !_far_need(vm) { return exc(); }
+    return jb_hook(vm, "window", [js_int(id)]);
+}
+fn _content(vm: *Vm, this: Val, args: []Val) -> Val {        // iframe.contentWindow (0), .contentDocument (1)
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    let f = frame_of(n);
+    if f == null { return js_null(); }
+    if as_int(fn_data(vm)) == 1 && (!worlds_near(world_here(), f.w) || f.w.p.vm == null) { return js_null(); }
+    let w = _far_window(vm, f.w.id);
+    return as_int(fn_data(vm)) == 0 || !is_obj(w) ? w : get_named(vm, w, "document");
+}
+enum _Fw { Parent, Top, Element, Length }
+fn _around(vm: *Vm, this: Val, args: []Val) -> Val {
+    let w = world_here(); let k = as_int(fn_data(vm));
+    if k == _Fw.Length { if pg.frames.len == 0 { return js_int(0); } _nth_frame(w, -1, ""); return js_int(_far_count); }
+    if k == _Fw.Element { if w == null || w.up == null || !worlds_near(w, w.up) || !_far_need(vm) { return js_null(); } return jb_hook(vm, "element", null); }
+    if w == null || w.up == null { return js_obj(vm.global); }
+    return _far_window(vm, k == _Fw.Parent ? w.up.id : world_top(w).id);
+}
+fn far_named(vm: *Vm, i: i32, name: str) -> Val {            // window[0], window.nameOfAFrame; Hole: there is none
+    let w = world_here();
+    if w == null || pg.frames.len == 0 { return hole(); }
+    let r = _nth_frame(w, name.len > 0 ? 0 : i, name);
+    return r == null ? hole() : _far_window(vm, r.id);
+}
+fn _get_name(vm: *Vm, this: Val, args: []Val) -> Val { let w = world_here(); return w == null ? js_str(str_empty) : js_text(w.name); }
+fn _set_name(vm: *Vm, this: Val, args: []Val) -> Val { let w = world_here(); var sb: StrBuf; if !to_utf8(vm, arg(args, 0), &sb) { return exc(); } if w == null { sb.free(); return undef(); } free(w.name); w.name = sb.len > 0 ? sb.str() : ""; return undef(); }
+fn far_init(vm: *Vm) {                           // after html_init and win_init
+    let g = vm.global; jb_window = _far_window; jb_frame_named = far_named;
+    _far_id = random() as i32 >> 1 & 0x3FFFFFFF;
+    for i, w in ["parent", "top", "frameElement", "length"] { jb_accessor(vm, g, w, _around, null, js_int(i)); }
+    jb_accessor(vm, g, "name", _get_name, _set_name, undef());
+    for i, w in ["contentWindow", "contentDocument"] { jb_accessor(vm, jb.tag_proto[Tag.Iframe], w, _content, null, js_int(i)); }
+    let n = jb.natives;
+    for &d in [Fd { name: "cross", argc: 2, f: _cross, set: null }, Fd { name: "frame", argc: 2, f: _frame_ask, set: null }, Fd { name: "post", argc: 3, f: _post, set: null }, Fd { name: "goFrame", argc: 3, f: _go_frame, set: null }] { def(n, atom(d.name), js_obj(native_new(vm, d.name, d.argc, d.f)), Pa.Hidden); }
+    _far_lib = jb.libs.len; jb_lib(vm, "", embed("moth/bind_far.js"));
+}

@@ -1,0 +1,313 @@
+// WebP: the container with its frames, the lossless format (VP8L) and the transparency of lossy pictures.
+import "lib/std.tlw";
+import "moth/dom.tlw";
+import "moth/image.tlw";
+import "moth/image_vp8.tlw";
+import "moth/image_anim.tlw";
+
+fn _le16(b: []u8, i: i32) -> i32 { return b[i] | b[i + 1] << 8; }
+fn _le24(b: []u8, i: i32) -> i32 { return b[i] | b[i + 1] << 8 | b[i + 2] << 16; }
+fn _le32(b: []u8, i: i32) -> i32 { return b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24; }
+
+// The parts of a file: calls for the part at *at give its name and contents and move on; false at the end.
+fn _part(b: []u8, at: *i32, name: *str, body: *[]u8) -> bool {
+    let i = *at;
+    if i + 8 > b.len { return false; }
+    var n = _le32(b, i + 4);
+    if n < 0 || n > b.len - i - 8 { n = b.len - i - 8; }                 // cut off: what is there may still show something
+    *name = b[i..i + 4]; *body = b[i + 8..i + 8 + n];
+    *at = n >= b.len - i - 9 ? b.len : i + 8 + n + (n & 1);
+    return true;
+}
+fn webp_decode(b: []u8) -> *Image {              // null if hopeless
+    if b.len < 20 { return null; }
+    var at = 12; var name: str; var body: []u8;
+    if !_part(b, &at, &name, &body) { return null; }
+    if name != "VP8X" { return webp_frame(b[12..]); }
+    if body.len < 10 { return null; }
+    let w = _le24(body, 4) + 1; let h = _le24(body, 7) + 1;
+    if (body[0] & 2) == 0 { return webp_frame(b[at..]); }
+    if !image_size_ok(w, h) || !image_room(w as f64 * h * 8) { return null; }
+    let a = new Anim { kind: AnimKind.Webp, plays: 1 };
+    while _part(b, &at, &name, &body) {
+        if name == "ANIM" && body.len >= 6 { a.plays = _le16(body, 4); }
+        if name != "ANMF" || body.len < 24 { continue; }
+        let fr = AnimFrame { at: body.ptr - b.ptr + 16, len: body.len - 16, x: _le24(body, 0) * 2, y: _le24(body, 3) * 2, w: _le24(body, 6) + 1, h: _le24(body, 9) + 1, ms: _le24(body, 12), dispose: (body[15] & 1) != 0 ? AnimOff.Clear : AnimOff.Keep, over: (body[15] & 2) == 0 };
+        if fr.x > w - fr.w || fr.y > h - fr.h { continue; }
+        a.frames.push(fr);
+    }
+    return anim_image(a, b, w, h);
+}
+// A still picture: the parts ALPH and VP8, or VP8L. Null if hopeless.
+fn webp_frame(b: []u8) -> *Image {
+    var at = 0; var name: str; var body: []u8; var alpha: []u8;
+    while _part(b, &at, &name, &body) {
+        if name == "ALPH" { alpha = body; }
+        else if name == "VP8L" { return _lossless(body); }
+        else if name == "VP8 " { let im = vp8_decode(body); if im != null && alpha.len > 1 { _alpha(alpha, im); } return im; }
+    }
+    return null;
+}
+
+// ---- bits, the lowest first -----------------------------------------------------------------------------------------
+struct _Low { b: []u8, at: i32, acc: u32, n: i32, extra: i32 }          // extra: made-up bits after the end
+fn _fill(r: *_Low) {
+    while r.n <= 24 { if r.at < r.b.len { r.acc |= (r.b.ptr[r.at] as u32) << r.n; r.at++; } else { r.extra += 8; } r.n += 8; }
+}
+fn _get(r: *_Low, k: i32) -> i32 { if r.n < k { _fill(r); } let v = r.acc & ((1 << k) - 1); r.acc >>= k; r.n -= k; return v as i32; }      // k <= 24
+fn _out(r: *_Low) -> bool { return r.extra > r.n; }
+
+// ---- codes ----------------------------------------------------------------------------------------------------------
+const _ROOT = 8;
+struct _Code { at: i32, bits: i32 }              // place in the table; bits looked at first
+// Entries: value << 8 | length; or, for longer codes: place of a second table (from the start of this one) << 8 | 128 | its bits.
+fn _code(t: *Vec<u32>, lens: []u8, out: *_Code) -> bool {
+    var count: [16]i32; var used = 0; var last = 0; var most = 0;
+    for i in 0..lens.len { let l = lens[i] as i32; if l != 0 { count[l]++; used++; last = i; most = max(most, l); } }
+    if used == 0 { return false; }
+    out.at = t.len;
+    if used == 1 { out.bits = 0; t.push((last << 8) as u32); return true; }          // needs no bits at all
+    var free_ = 1; var next: [16]i32; var c = 0;
+    for l in 1..16 { free_ = free_ * 2 - count[l]; if free_ < 0 { return false; } c = (c + count[l - 1]) << 1; next[l] = c; }
+    if free_ != 0 { return false; }
+    let root = min(most, _ROOT); out.bits = root;
+    t.resize(out.at + (1 << root));
+    var deep: [256]u8;                           // how many bits the second table needs
+    var again = next;
+    if most > root { for i in 0..lens.len { let l = lens[i] as i32; if l == 0 { continue; } let k = _turned(again[l], l); again[l]++; if l > root { let q = k & ((1 << root) - 1); deep[q] = max(deep[q] as i32, l - root); } } }
+    for q in 0..1 << root { if deep[q] != 0 { t.data[out.at + q] = ((t.len - out.at) << 8 | 128 | deep[q]) as u32; t.resize(t.len + (1 << deep[q])); } }
+    for i in 0..lens.len {
+        let l = lens[i] as i32; if l == 0 { continue; }
+        let k = _turned(next[l], l); next[l]++;
+        if l <= root { let e = (i << 8 | l) as u32; for var j = k; j < 1 << root; j += 1 << l { t.data[out.at + j] = e; } }
+        else {
+            let s = t.data[out.at + (k & ((1 << root) - 1))]; let sub = out.at + (s >> 8) as i32; let e = (i << 8 | (l - root)) as u32;
+            for var j = k >> root; j < 1 << (s & 15); j += 1 << (l - root) { t.data[sub + j] = e; }
+        }
+    }
+    return true;
+}
+fn _turned(v: i32, n: i32) -> i32 { var r = 0; for i in 0..n { r |= (v >> i & 1) << (n - 1 - i); } return r; }
+fn _symbol(r: *_Low, t: *u32, c: *_Code) -> i32 {
+    if r.n < 15 { _fill(r); }
+    let q = t + c.at; var e = q[(r.acc & ((1 << c.bits) - 1)) as i32];
+    if (e & 128) != 0 { r.acc >>= _ROOT; r.n -= _ROOT; e = q[((e >> 8) + (r.acc & ((1 << (e & 15)) - 1))) as i32]; }
+    let l = (e & 15) as i32; r.acc >>= l; r.n -= l;
+    return (e >> 8) as i32;
+}
+const _ORDER: [19]u8 = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+fn _read_code(r: *_Low, t: *Vec<u32>, size: i32, lens: []u8, out: *_Code) -> bool {
+    let l = lens[..size]; memfill(l.ptr, 0, size);
+    if _get(r, 1) != 0 {                         // one or two values
+        let two = _get(r, 1) != 0; let a = _get(r, _get(r, 1) != 0 ? 8 : 1);
+        if a >= size { return false; }
+        l[a] = 1;
+        if two { let b = _get(r, 8); if b >= size { return false; } l[b] = 1; }
+        return !_out(r) && _code(t, l, out);
+    }
+    var cl: [19]u8; let n = 4 + _get(r, 4);
+    for i in 0..n { cl[_ORDER[i]] = _get(r, 3); }
+    let mark = t.len; var c: _Code;
+    if !_code(t, cl[..], &c) { return false; }
+    var left = size;
+    if _get(r, 1) != 0 { left = 2 + _get(r, 2 + 2 * _get(r, 3)); if left > size { return false; } }
+    var i = 0; var prev = 8;
+    while i < size && left > 0 {
+        left--;
+        let s = _symbol(r, t.data, &c);
+        if s < 16 { l[i] = s; i++; if s != 0 { prev = s; } continue; }
+        let k = s == 16 ? 3 + _get(r, 2) : s == 17 ? 3 + _get(r, 3) : 11 + _get(r, 7);
+        if i + k > size { return false; }
+        if s == 16 { memfill(l.ptr + i, prev, k); }
+        i += k;
+    }
+    t.len = mark;                                // the code of the lengths is not needed any more
+    return !_out(r) && _code(t, l, out);
+}
+
+// ---- pixels: 0xAARRGGBB ---------------------------------------------------------------------------------------------
+struct _Group { c: [5]_Code }                    // green and lengths, red, blue, alpha, distances
+// Distances 1 to 120 mean places nearby: the nearest first, then those more above, then the left one.
+var _near: []u8;                                 // rows up << 4 | 8 - steps to the left
+fn _near_make() {
+    _near = new [120]u8; var n = 0;
+    for d in 1..114 { for x in 0..9 { for y in 0..8 { if x * x + y * y != d { continue; } if y > 0 || x > 0 { _near[n] = y << 4 | (8 - x); n++; } if x > 0 && x < 8 && y > 0 { _near[n] = y << 4 | (8 + x); n++; } } } }
+}
+fn _size(r: *_Low, s: i32) -> i32 { if s < 4 { return s + 1; } let k = (s - 2) >> 1; return ((2 + (s & 1)) << k) + _get(r, k) + 1; }
+fn _pixels(r: *_Low, w: i32, h: i32, top: bool) -> []u32 {               // null if broken; the main picture may end early
+    let cb = _get(r, 1) != 0 ? _get(r, 4) : 0;
+    if cb > 11 { return null; }
+    var pb = 0; var map: []u32 = null; var groups = 1; var mw = 0;
+    if top && _get(r, 1) != 0 {
+        pb = _get(r, 3) + 2; mw = (w + (1 << pb) - 1) >> pb;
+        map = _pixels(r, mw, (h + (1 << pb) - 1) >> pb, false);
+        if map.len == 0 { return null; }
+        for &m in map { *m = *m >> 8 & 0xFFFF; groups = max(groups, *m as i32 + 1); }
+    }
+    let size = 280 + (cb > 0 ? 1 << cb : 0);
+    let lens = new [size]u8; let gs = new [groups]_Group; var t: Vec<u32>;
+    var ok = groups <= r.b.len * 2 + 1;          // every group needs some bits
+    for var i = 0; ok && i < groups * 5; i++ { let q = &gs[i / 5]; let k = i % 5; ok = _read_code(r, &t, k == 0 ? size : k == 4 ? 40 : 256, lens, &q.c[k]); }
+    free(lens);
+    var out: []u32 = null;
+    if ok {
+        let total = w * h; out = new [total]u32; let p = out.ptr; let cache = new [1 << cb]u32; let cs = 32 - cb; let td = t.data;
+        var n = 0; var x = 0; var y = 0; var g = &gs[0] as *_Group; let mask = map.len > 0 ? (1 << pb) - 1 : -1;
+        while n < total {
+            if (x & mask) == 0 && map.len > 0 { g = &gs[map[(y >> pb) * mw + (x >> pb)] as i32]; }
+            let s = _symbol(r, td, &g.c[0]);
+            if s < 256 {
+                let red = _symbol(r, td, &g.c[1]); let blue = _symbol(r, td, &g.c[2]); let a = _symbol(r, td, &g.c[3]);
+                let c = (a << 24 | red << 16 | s << 8 | blue) as u32;
+                p[n] = c; n++; x++;
+                if cb > 0 { cache[(c * 0x1E35A7BD >> cs) as i32] = c; }
+                if x == w { x = 0; y++; if _out(r) { ok = top; break; } }
+                continue;
+            }
+            if s >= 280 {
+                let c = cache[s - 280]; p[n] = c; n++; x++;
+                cache[(c * 0x1E35A7BD >> cs) as i32] = c;
+                if x == w { x = 0; y++; if _out(r) { ok = top; break; } }
+                continue;
+            }
+            var l = _size(r, s - 256); let e = _symbol(r, td, &g.c[4]); var d = _size(r, e);
+            if d > 120 { d -= 120; } else { let v = _near[d - 1] as i32; d = max((v >> 4) * w + 8 - (v & 15), 1); }
+            if d > n || _out(r) { ok = top; break; }
+            l = min(l, total - n);
+            for i in 0..l { p[n + i] = p[n + i - d]; }
+            if cb > 0 { for i in n..n + l { let c = p[i]; cache[(c * 0x1E35A7BD >> cs) as i32] = c; } }
+            n += l; x += l;
+            while x >= w { x -= w; y++; }
+            if map.len > 0 && n < total { g = &gs[map[(y >> pb) * mw + (x >> pb)] as i32]; }
+        }
+        free(cache);
+        if !ok { free(out); out = null; }
+    }
+    t.free(); free(gs); free(map);
+    return out;
+}
+
+// ---- what was done to the pixels before -----------------------------------------------------------------------------
+struct _Change { kind: i32, bits: i32, w: i32, data: []u32 }             // w: width of the picture before this change
+enum _K { Predict, Mix, Green, Palette }
+fn _plus(a: u32, b: u32) -> u32 { return ((a & 0xFF00FF00) + (b & 0xFF00FF00) & 0xFF00FF00) | ((a & 0xFF00FF) + (b & 0xFF00FF) & 0xFF00FF); }
+fn _mean(a: u32, b: u32) -> u32 { return ((a ^ b) & 0xFEFEFEFE) / 2 + (a & b); }
+fn _c8(v: i32) -> u32 { return (v < 0 ? 0 : v > 255 ? 255 : v) as u32; }
+fn _part8(c: u32, s: i32) -> i32 { return (c >> s & 255) as i32; }
+fn _apart(a: u32, b: u32) -> i32 { return abs(_part8(a, 0) - _part8(b, 0)) + abs(_part8(a, 8) - _part8(b, 8)) + abs(_part8(a, 16) - _part8(b, 16)) + abs(_part8(a, 24) - _part8(b, 24)); }
+fn _guess(m: u32, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    match m {
+        1 => return l, 2 => return t, 3 => return tr, 4 => return tl,
+        5 => return _mean(_mean(l, tr), t), 6 => return _mean(l, tl), 7 => return _mean(l, t), 8 => return _mean(tl, t), 9 => return _mean(t, tr),
+        10 => return _mean(_mean(l, tl), _mean(t, tr)),
+        11 => return _apart(t, tl) < _apart(l, tl) ? l : t,
+        12 => { var c: u32 = 0; for var s = 0; s < 32; s += 8 { c |= _c8(_part8(l, s) + _part8(t, s) - _part8(tl, s)) << s; } return c; }
+        13 => { let q = _mean(l, t); var c: u32 = 0; for var s = 0; s < 32; s += 8 { let a = _part8(q, s); c |= _c8(a + (a - _part8(tl, s)) / 2) << s; } return c; }
+        else => return 0xFF000000
+    }
+}
+fn _undo(q: *_Change, px: []u32, h: i32) -> []u32 {                      // returns the pixels, in the same place or a new one
+    let w = q.w; let p = px.ptr;
+    match q.kind {
+        _K.Green => { for i in 0..px.len { let c = p[i]; let g = c >> 8 & 255; p[i] = (c & 0xFF00FF00) | ((c & 0xFF00FF) + (g << 16 | g) & 0xFF00FF); } }
+        _K.Predict => {
+            let tw = (w + (1 << q.bits) - 1) >> q.bits;
+            p[0] = _plus(p[0], 0xFF000000);
+            for x in 1..w { p[x] = _plus(p[x], p[x - 1]); }
+            for y in 1..h {
+                let o = p + y * w; let up = o - w; let modes = q.data.ptr + (y >> q.bits) * tw;
+                o[0] = _plus(o[0], up[0]);
+                for x in 1..w { o[x] = _plus(o[x], _guess(modes[x >> q.bits] >> 8 & 15, o[x - 1], up[x], up[x - 1], up[x + 1])); }
+            }
+        }
+        _K.Mix => {
+            let tw = (w + (1 << q.bits) - 1) >> q.bits;
+            for y in 0..h {
+                let o = p + y * w; let ms = q.data.ptr + (y >> q.bits) * tw;
+                for x in 0..w {
+                    let m = ms[x >> q.bits]; let c = o[x]; let g = (c >> 8) as i8 as i32;
+                    let r = _part8(c, 16) + ((m as i8 as i32) * g >> 5) & 255;
+                    let b = _part8(c, 0) + (((m >> 8) as i8 as i32) * g >> 5) + (((m >> 16) as i8 as i32) * (r as i8 as i32) >> 5) & 255;
+                    o[x] = (c & 0xFF00FF00) | (r << 16 | b) as u32;
+                }
+            }
+        }
+        else => {
+            let n = 1 << q.bits; let each = 8 >> q.bits; let mask: u32 = (1 << each) - 1; let pw = (w + n - 1) >> q.bits;
+            let out = q.bits == 0 ? px : new [w * h]u32;
+            for y in 0..h { for x in 0..w {
+                let v = (p[y * pw + (x >> q.bits)] >> 8 & 255) >> ((x & (n - 1)) * each) & mask;
+                out[y * w + x] = v < q.data.len as u32 ? q.data[v as i32] : 0;
+            } }
+            if q.bits != 0 { free(px); }
+            return out;
+        }
+    }
+    return px;
+}
+fn _stream(r: *_Low, w: i32, h: i32) -> []u32 {  // null if broken
+    if _near.len == 0 { _near_make(); }
+    var ch: [4]_Change; var n = 0; var seen = 0; var pw = w; var ok = true;
+    while ok && _get(r, 1) != 0 {
+        let k = _get(r, 2);
+        if (seen >> k & 1) != 0 || _out(r) { ok = false; break; }
+        seen |= 1 << k;
+        let c = &ch[n]; n++;
+        *c = _Change { kind: k, w: pw };
+        if k == _K.Predict || k == _K.Mix {
+            c.bits = _get(r, 3) + 2;
+            c.data = _pixels(r, (pw + (1 << c.bits) - 1) >> c.bits, (h + (1 << c.bits) - 1) >> c.bits, false);
+            ok = c.data.len > 0;
+        } else if k == _K.Palette {
+            let size = _get(r, 8) + 1;
+            c.bits = size > 16 ? 0 : size > 4 ? 1 : size > 2 ? 2 : 3;
+            c.data = _pixels(r, size, 1, false); ok = c.data.len > 0;
+            for i in 1..c.data.len { c.data[i] = _plus(c.data[i], c.data[i - 1]); }
+            pw = (pw + (1 << c.bits) - 1) >> c.bits;
+        }
+    }
+    var px: []u32 = null;
+    if ok { px = _pixels(r, pw, h, true); }
+    if px.len > 0 { for var i = n - 1; i >= 0; i-- { px = _undo(&ch[i], px, h); } }
+    for i in 0..n { free(ch[i].data); }
+    return px;
+}
+fn _lossless(b: []u8) -> *Image {
+    if b.len < 5 || b[0] != 0x2F { return null; }
+    var r = _Low { b: b[1..] };
+    let w = _get(&r, 14) + 1; let h = _get(&r, 14) + 1; let clear = _get(&r, 1) != 0;
+    if _get(&r, 3) != 0 || !image_size_ok(w, h) || !image_room(w as f64 * h * 10) { return null; }
+    let px = _stream(&r, w, h);
+    if px.len == 0 { return null; }
+    let im = image_make(w, h);
+    let solid: u32 = clear ? 0 : 0xFF000000;
+    for i in 0..w * h { let c = px[i]; im.px[i] = (c & 0xFF00FF00) | (c >> 16 & 255) | (c & 255) << 16 | solid; }
+    free(px);
+    return im;
+}
+
+// ---- transparency ---------------------------------------------------------------------------------------------------
+fn _alpha(b: []u8, im: *Image) {
+    let w = im.w; let h = im.h; let how = b[0] & 3; let filter = b[0] >> 2 & 3;
+    let a = new [w * h]u8; var n = 0;            // n: how many are known
+    if how == 0 { n = min(b.len - 1, w * h); memcopy(a.ptr, b.ptr + 1, n); }
+    else if how == 1 && image_room(w as f64 * h * 8) {
+        var r = _Low { b: b[1..] }; let px = _stream(&r, w, h);
+        if px.len > 0 { n = w * h; for i in 0..n { a[i] = px[i] >> 8 & 255; } free(px); }
+    }
+    if n < w * h { memfill(a.ptr + n, filter == 0 ? 255 : 0, w * h - n); if n == 0 { free(a); return; } }
+    if filter != 0 {
+        for x in 1..w { a[x] = a[x] + a[x - 1]; }
+        for y in 1..h {
+            let o = a.ptr + y * w; let up = o - w;
+            o[0] = o[0] + up[0];
+            match filter {
+                1 => { for x in 1..w { o[x] = o[x] + o[x - 1]; } }
+                2 => { for x in 1..w { o[x] = o[x] + up[x]; } }
+                else => { for x in 1..w { o[x] = o[x] + _c8(o[x - 1] + up[x] - up[x - 1]) as u8; } }
+            }
+        }
+    }
+    for i in 0..w * h { im.px[i] = im.px[i] & (0xFFFFFF | (a[i] as u32) << 24); }
+    free(a);
+}

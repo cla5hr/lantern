@@ -1,0 +1,1053 @@
+// What the person at the machine does to a page: mouse, wheel, keys, focus, selecting text, typing
+// into controls, the list of a <select>, sending forms. Script events come first, what the browser
+// does by itself after them, unless a script said no.
+// Positions: events are relative to the view (its corner is 0, 0), everything else to the page.
+import "lib/glyph_join.tlw"; import "moth/page.tlw";
+import "moth/forms.tlw";
+import "moth/bind.tlw";
+import "moth/paint.tlw";
+import "moth/paint_ctl.tlw";
+import "lib/ui.tlw";
+
+enum _Drag { None, Text, Field, Slider, List, Bar }
+struct _Snap { text: str, cur: i32, sel: i32 }
+struct PageMenu { x: i32, y: i32, link: str, image: str, field: *Node, selected: bool }          // what was clicked with the right button
+struct Input {
+    mx: i32, my: i32, inside: bool, seen_x: i32, seen_y: i32,                                    // the mouse; seen: scroll position at the last look
+    over: *Node, down: *Node, count: i32, last_t: i32, last_x: i32, last_y: i32, moved: bool, buttons: i32,
+    drag: i32, held: *Node, grab: i32,
+    a: *Node, ao: i32, a2: *Node, ao2: i32, sel: Selection,                                      // a … a2: where selecting began (a point, a word, a paragraph)
+    before: str, touched: bool, undo: Vec<_Snap>, redo: Vec<_Snap>, typed: i32,                  // before: value of the focused field when scripts last heard "change"
+    pop: *Node, pop_r: Rect, pop_hot: i32, pop_y: i32, pop_fresh: bool,
+    bubble: StrBuf, bubble_n: *Node, bubble_end: i32,
+    menu: PageMenu, menu_on: bool,
+    frame: *Node, into: *Node,                   // the <iframe> the mouse is over; the one that got the button and so everything until it is let go
+    status: StrBuf, tip: *Node,
+    find: str, hits: Vec<Selection>, hit: i32, hit_v: i32, hit_doc: *Doc
+}
+var _in: Input;
+var page_save: fn(*Page, str, str);              // keep what is at this address, under this name ("" = its own)
+var page_pick_file: fn(*Page, *Node);            // <input type=file> was clicked: the program asks for a file and calls page_file_chosen
+
+fn input_reset(p: *Page) {                       // the document goes away
+    form_forget(p.doc);
+    _snaps_free(&_in.undo); _snaps_free(&_in.redo);
+    free(_in.before); _in.bubble.free(); _in.status.free(); _menu_free(); _in.hits.free();
+    let find = _in.find; let mx = _in.mx; let my = _in.my; let inside = _in.inside;
+    memfill(&_in, 0, sizeof(Input));
+    _in.find = find; _in.mx = mx; _in.my = my; _in.inside = inside; _in.seen_x = -1;
+}
+fn _alive(n: *Node) -> bool { return n != null && (n.flags & NF.InDoc) != 0; }
+fn _elem(n: *Node) -> *Node { var x = n; while x != null && x.type_ != NodeType.Element { x = flat_parent(x); } return x; }
+fn _under(p: *Page, x: i32, y: i32) -> *Node { let n = _elem(hit_test(p.doc, x + p.scroll_x, y + p.scroll_y)); return n != null ? n : p.doc.html; }
+fn _link_of(n: *Node) -> *Node { for var x = n; x != null; x = flat_parent(x) { if (is_tag(x, Tag.A) || is_tag(x, Tag.Area)) && attr_has(x, At.Href) { return x; } } return null; }
+fn _control_of(n: *Node) -> *Node { for var x = n; x != null; x = flat_parent(x) { if x.type_ == NodeType.Element && x.ns == Ns.Html { match x.tag { Tag.Input, Tag.Select, Tag.Textarea, Tag.Button => return x, else => {} } } } return null; }
+
+// ---- script events ------------------------------------------------------------------------------------------
+fn _mouse(p: *Page, n: *Node, name: str, e: *Event, button: i32, bubbles: bool) -> bool {
+    if p.vm == null || !_alive(n) { return true; }
+    var i = EventInit { x: e.x, y: e.y, button: button, buttons: _in.buttons, mods: e.mods, detail: _in.count, dx: e.x - _in.mx, dy: e.y - _in.my, bubbles: bubbles, cancelable: bubbles };
+    return js_event(p, n, name, &i);
+}
+fn _say(p: *Page, n: *Node, name: str) { if p.vm != null && _alive(n) { js_event(p, n, name, null); } }
+fn _said_input(p: *Page, n: *Node, data: str, how: str) {
+    _in.touched = true;
+    if p.vm == null || !_alive(n) { return; }
+    var i = EventInit { key: data, code: how, bubbles: true };
+    js_event(p, n, "input", &i);
+}
+fn _key_event(p: *Page, n: *Node, name: str, e: *Event) -> bool {
+    if p.vm == null { return true; }
+    var i = EventInit { mods: e.mods, bubbles: true, cancelable: true };
+    var key: [4]u8; var code: [8]u8;
+    let k = e.key;
+    match k {
+        Key.Backspace => { i.key = "Backspace"; i.key_code = 8; } Key.Tab => { i.key = "Tab"; i.key_code = 9; } Key.Enter => { i.key = "Enter"; i.key_code = 13; } Key.Escape => { i.key = "Escape"; i.key_code = 27; }
+        Key.Delete => { i.key = "Delete"; i.key_code = 46; } Key.Insert => { i.key = "Insert"; i.key_code = 45; }
+        Key.Left => { i.key = "ArrowLeft"; i.key_code = 37; } Key.Up => { i.key = "ArrowUp"; i.key_code = 38; } Key.Right => { i.key = "ArrowRight"; i.key_code = 39; } Key.Down => { i.key = "ArrowDown"; i.key_code = 40; }
+        Key.PageUp => { i.key = "PageUp"; i.key_code = 33; } Key.PageDown => { i.key = "PageDown"; i.key_code = 34; } Key.End => { i.key = "End"; i.key_code = 35; } Key.Home => { i.key = "Home"; i.key_code = 36; }
+        Key.Shift => { i.key = "Shift"; i.code = "ShiftLeft"; i.key_code = 16; } Key.Ctrl => { i.key = "Control"; i.code = "ControlLeft"; i.key_code = 17; } Key.Alt => { i.key = "Alt"; i.code = "AltLeft"; i.key_code = 18; } Key.Meta => { i.key = "Meta"; i.code = "MetaLeft"; i.key_code = 91; }
+        else => {
+            if k >= Key.F1 && k < Key.F1 + 12 { let f = k - Key.F1 + 1; code[0] = 'F'; code[1] = '0' + (f >= 10 ? 1 : f); code[2] = '0' + f % 10; i.code = code[..f >= 10 ? 3 : 2]; i.key = i.code; i.key_code = 111 + f; }
+            else {
+                let c = e.ch >= 32 ? e.ch : k; let up = to_upper(k > 0 && k < 128 ? k : c < 128 ? c : 0) as i32;
+                i.key = key[..utf8_put(&key[0], c)];
+                if up >= 'A' && up <= 'Z' { code[0] = 'K'; code[1] = 'e'; code[2] = 'y'; code[3] = up; i.code = code[..4]; i.key_code = up; }
+                else {
+                    let d = str_find_char(")!@#$%^&*(", up, 0); let digit = up >= '0' && up <= '9' ? up : d >= 0 ? '0' + d : 0;
+                    if digit > 0 { for j, q in "Digit" { code[j] = q; } code[5] = digit; i.code = code[..6]; i.key_code = digit; }
+                    else {
+                        match up {
+                            ' ' => { i.code = "Space"; i.key_code = 32; } ';', ':' => { i.code = "Semicolon"; i.key_code = 186; } '=', '+' => { i.code = "Equal"; i.key_code = 187; } ',', '<' => { i.code = "Comma"; i.key_code = 188; }
+                            '-', '_' => { i.code = "Minus"; i.key_code = 189; } '.', '>' => { i.code = "Period"; i.key_code = 190; } '/', '?' => { i.code = "Slash"; i.key_code = 191; } '`', '~' => { i.code = "Backquote"; i.key_code = 192; }
+                            '[', '{' => { i.code = "BracketLeft"; i.key_code = 219; } '\\', '|' => { i.code = "Backslash"; i.key_code = 220; } ']', '}' => { i.code = "BracketRight"; i.key_code = 221; } '\'', '"' => { i.code = "Quote"; i.key_code = 222; }
+                            else => {}
+                        }
+                    }
+                }
+                if name == "keypress" { i.key_code = c; }
+            }
+        }
+    }
+    if i.code.len == 0 { i.code = i.key; }
+    return js_event(p, n, name, &i);
+}
+
+// ---- focus ---------------------------------------------------------------------------------------------------------
+fn page_focus(p: *Page, n: *Node) { _focus(p, n, true); }
+fn _focus(p: *Page, n: *Node, show: bool) {
+    let d = p.doc;
+    if d == null || d.focus == n { return; }
+    let old = d.focus;
+    if old != null {
+        _changed_now(p, old);
+        old.flags &= ~NF.Focus; d.focus = null;
+        if is_tag(old, Tag.Iframe) { let f = frame_of(old); if f != null { var b = Event { kind: Ev.Blur }; frame_input(p, f, &b); if p.doc != d { return; } } }
+        if _alive(old) { if old.form != null && !is_tag(old, Tag.Textarea) { old.form.scroll = 0; } _say(p, old, "blur"); _say(p, old, "focusout"); }
+    }
+    _snaps_free(&_in.undo); _snaps_free(&_in.redo); _in.typed = 0;
+    d.style_dirty = true; page_repaint();
+    if !_alive(n) || d.focus != null { return; }
+    d.focus = n; n.flags |= NF.Focus;
+    _in.touched = false;
+    if form_editable(n) { var sb: StrBuf; form_value(n, &sb); free(_in.before); _in.before = sb.str(); }
+    if show { page_show(p, n); }
+    _say(p, n, "focus"); _say(p, n, "focusin");
+}
+fn _changed_now(p: *Page, n: *Node) {            // "change", if the value isn't what scripts were last told
+    if !_in.touched { return; }
+    _in.touched = false;
+    if form_editable(n) { var sb: StrBuf; form_value(n, &sb); if sb.str() == _in.before { sb.free(); return; } free(_in.before); _in.before = sb.str(); }
+    _say(p, n, "change");
+}
+// Scrolls n into view, with everything around it that scrolls.
+fn page_show(p: *Page, n: *Node) {
+    page_update(p);
+    var r: RectF;
+    if !node_rect(n, &r) { return; }
+    _show_rect(p, n, &r);
+}
+fn _show_rect(p: *Page, n: *Node, r: *RectF) {
+    for var x = flat_parent(n); x != null; x = flat_parent(x) {
+        if !_scrolls(x) { continue; }
+        var q: RectF; if !node_rect(x, &q) { continue; }
+        if r.y < q.y { let by = (q.y - r.y) as i32 + 8; let old = x.scroll_y; x.scroll_y = max(old - by, 0); r.y += old - x.scroll_y; }
+        else if r.y + r.h > q.y + q.h { let by = min(r.y + r.h - q.y - q.h + 8, r.y - q.y) as i32; let old = x.scroll_y; _scroll_node(p, x, 0, by); r.y -= x.scroll_y - old; }
+    }
+    let top = p.scroll_y as f64;
+    var y = p.scroll_y; var x = p.scroll_x;
+    if r.y < top { y = (r.y - 24) as i32; } else if r.y + r.h > top + p.height { y = min(r.y + r.h - p.height + 24, r.y - 8) as i32; }
+    if r.x < p.scroll_x { x = (r.x - 12) as i32; } else if r.x + r.w > p.scroll_x + p.width { x = min(r.x + r.w - p.width + 12, r.x - 8) as i32; }
+    if x != p.scroll_x || y != p.scroll_y { page_scroll_to(p, x, y); }
+}
+fn _flat_next(n: *Node, top: *Node) -> *Node { let c = flat_first(n); if c != null { return c; } var x = n; while x != null && x != top { let s = flat_next(x); if s != null { return s; } x = flat_parent(x); } return null; }        // as the eye sees them: with shadow trees, what is slotted in its place
+fn page_first_field(host: *Node) -> *Node { for var x = host.shadow.first; x != null; x = _flat_next(x, host) { if x.type_ == NodeType.Element && x.box != null && focusable(x) { return x; } } return null; }       // for delegatesFocus
+fn _back_over(s: str, a: i32) -> i32 { let k = utf8_back(s, a); var i = k; let c = k < a ? utf8_next(s, &i) : 0; return c >= 0x590 && c < 0x1000 ? k : glyph_back(s, a); }        // Backspace: in Arabic and Indic text only the last mark goes
+fn _tab_of(n: *Node) -> i32 { return attr_has(n, At.Tabindex) ? parse_int(str_trim(attr_get(n, At.Tabindex)), null) : 0; }
+fn _tab_order(p: *Page, back: bool) -> bool {    // the next element for the Tab key; false at the end
+    let d = p.doc; let from = d.focus;
+    let t0 = from == null ? (back ? 0 : -1) : _tab_of(from);
+    // order: positive tabindex rising, then 0 in document order
+    var best: *Node = null; var best_t = 0; var passed = from == null;
+    slots_update(d);
+    for var x = d.root; x != null; x = _flat_next(x, d.root) {
+        if x == from { passed = true; continue; }
+        if x.type_ != NodeType.Element || !focusable(x) || x.box == null { continue; }
+        if input_kind(x) == In.Radio && !form_checked(x) && form_group_checked(x) { continue; }
+        let t = _tab_of(x);
+        if t < 0 { continue; }
+        let k = t == 0 ? 0x7FFFFFFF : t; let k0 = t0 == 0 ? 0x7FFFFFFF : t0 < 0 ? 0 : t0;
+        if from == null { if best == null || (back ? k >= best_t : k < best_t) { best = x; best_t = k; } continue; }
+        if back { if k < k0 || (k == k0 && !passed) { if best == null || k >= best_t { best = x; best_t = k; } } }
+        else if k > k0 || (k == k0 && passed) { if best == null || k < best_t { best = x; best_t = k; } }
+    }
+    p.doc.focus_show = true; _focus(p, best, true);
+    if best != null && form_editable(best) { let st = form_own(best); st.sel = 0; st.cur = is_tag(best, Tag.Textarea) ? 0 : st.value.len; page_update(p); ctl_show_caret(best); }
+    return best != null;
+}
+
+// ---- clicks -----------------------------------------------------------------------------------------------------------
+fn _elsewhere(a: *Node, e: *Event) -> bool {     // should this link open a window of its own?
+    let t = attr_get(a, At.Target);
+    return e.button == 1 || (e.mods & (Mod.Ctrl | Mod.Meta)) != 0 || (t.len > 0 && !page_name_near(t) && page_named(a.doc.page as *Page, t) == null);
+}
+// how: 0 here, 1 in a new tab, 2 in one that stays behind
+fn _follow(p: *Page, a: *Node, how: i32) {
+    let href = str_trim(attr_get(a, At.Href));
+    if str_eq_fold(href[..min(href.len, 11)], "javascript:") { return; }
+    let u = url_join(p.doc.base, href);
+    if u.len == 0 { free(u); return; }
+    if page_save != null && attr_has(a, name_id("download")) && (str_starts(u, "data:") || str_starts(u, "blob:") || url_same_origin(u, p.doc.url)) { page_save(p, u, attr_get(a, name_id("download"))); free(u); return; }
+    let w = how > 0 ? null : page_named(p, attr_get(a, At.Target));
+    if w != null && w != world_of(p) { page_send(p, w, u, null, null, false); free(u); return; }
+    page_other_window = how > 0; page_navigate(p, u, false); page_other_window = false;
+    if how == 2 && p.next_method == "window" { free(p.next_method); p.next_method = str_dup("window-back"); }
+    free(u);
+}
+fn _click(p: *Page, n: *Node, e: *Event) {
+    let a = _link_of(n);
+    if a != null && _elsewhere(a, e) {
+        let go = _mouse(p, n, e.button == 0 ? "click" : "auxclick", e, e.button, true);
+        if go { _follow(p, a, e.button == 1 || (e.mods & (Mod.Ctrl | Mod.Meta)) != 0 ? 2 : 1); }
+        return;
+    }
+    if e.button != 0 { _mouse(p, n, "auxclick", e, e.button, true); return; }
+    if p.vm != null {
+        var i = EventInit { x: e.x, y: e.y, mods: e.mods, detail: max(_in.count, 1), bubbles: true, cancelable: true };
+        js_click(p, n, &i);
+    } else { _act(p, n, true); }
+}
+fn page_click(p: *Page, n: *Node) {              // as with Enter on a link or a button
+    var e = Event { x: 0, y: 0 };
+    _in.count = 0;
+    _click(p, n, &e);
+}
+fn _label_target(n: *Node) -> *Node {
+    let f = attr_get(n, At.For); let d = n.doc;
+    if f.len > 0 { for var x = d.root; x != null; x = dom_next(x, d.root, false) { if x.type_ == NodeType.Element && attr_get(x, At.Id) == f { return x; } } return null; }
+    for var x = dom_next(n, n, false); x != null; x = dom_next(x, n, false) { if is_elem(x) && x.ns == Ns.Html { match x.tag { Tag.Input, Tag.Select, Tag.Textarea, Tag.Button => return x, else => {} } } }
+    return null;
+}
+// What clicking does on a page without scripts. (With scripts js_click does the same.)
+fn _act(p: *Page, from: *Node, labels: bool) {
+    for var n = from; n != null; n = flat_parent(n) {
+        if n.type_ != NodeType.Element || n.ns != Ns.Html { continue; }
+        match n.tag {
+            Tag.A, Tag.Area => { if attr_has(n, At.Href) { _follow(p, n, 0); return; } }
+            Tag.Label => { let t = _label_target(n); if labels && t != null && !dom_contains(t, from) && !form_disabled(t) { if focusable(t) { _focus(p, t, false); } _act(p, t, false); } return; }
+            Tag.Summary => { let d = n.parent; if is_tag(d, Tag.Details) { if attr_has(d, At.Open) { attr_remove(d, At.Open); } else { attr_set(d, At.Open, ""); } return; } }
+            Tag.Input, Tag.Button => {
+                if form_disabled(n) { return; }
+                let k = input_kind(n); let f = form_owner(n); let t = attr_get(n, At.Type);
+                if k == In.Check { form_set_checked(n, !form_checked(n)); } else if k == In.Radio { form_set_checked(n, true); }
+                else if f != null && (k == In.Submit || k == In.Image || (n.tag == Tag.Button && !str_eq_fold(t, "button") && !str_eq_fold(t, "reset"))) { form_submit(p, f, n, true); }
+                else if f != null && (k == In.Reset || (n.tag == Tag.Button && str_eq_fold(t, "reset"))) { form_reset(f); }
+                return;
+            }
+            Tag.Select, Tag.Textarea => return,
+            else => {}
+        }
+    }
+}
+
+// ---- sending forms --------------------------------------------------------------------------------------------------------
+fn _complain(p: *Page, n: *Node, what: str) {
+    p.doc.focus_show = true; _focus(p, n, true); page_show(p, n);
+    _in.bubble.clear(); _in.bubble.add(what); _in.bubble_n = n; _in.bubble_end = time_ms() + 5000;
+    page_repaint();
+}
+// What is wrong with a control, "" if nothing. With scripts around the pattern= attribute is looked at too. The caller frees the result.
+fn _wrong(p: *Page, n: *Node) -> str {
+    var sb: StrBuf; sb.add(form_wrong(n));
+    if sb.len == 0 && p.vm != null && attr_has(n, name_id("pattern")) && !form_disabled(n) { js_form_wrong(p, n, &sb); }
+    return sb.str();
+}
+fn form_submit(p: *Page, form: *Node, submitter: *Node, event: bool) {       // event: check the fields and ask the scripts first
+    let d = p.doc;
+    if form.doc != d { return; }
+    if event {
+        if !attr_has(form, name_id("novalidate")) && (submitter == null || !attr_has(submitter, name_id("formnovalidate"))) {
+            var bad: Vec<*Node>; defer bad.free();
+            for var x = d.root; x != null; x = dom_next(x, d.root, false) {
+                if !is_elem(x) || (x.tag != Tag.Input && x.tag != Tag.Select && x.tag != Tag.Textarea && x.tag != Tag.Button) || form_owner(x) != form { continue; }
+                let w = _wrong(p, x); if w.len > 0 { bad.push(x); } free(w);
+            }
+            var first: *Node = null;             // the first one no script wants to deal with itself
+            for x in bad.items() { if (p.vm == null || js_event(p, x, "invalid", null)) && first == null && p.doc == d && _alive(x) { first = x; } if p.doc != d { return; } }
+            if first != null { let w = _wrong(p, first); _complain(p, first, w); free(w); }
+            if bad.len > 0 { return; }
+        }
+        if p.vm != null { var i = EventInit { bubbles: true, cancelable: true, node: submitter }; if !js_event(p, form, "submit", &i) { return; } }
+        if p.doc != d || (form.flags & NF.InDoc) == 0 { return; }
+    }
+    let by = submitter != null; let fa = name_id("formaction"); let fm = name_id("formmethod"); let fe = name_id("formenctype"); let ft = name_id("formtarget");
+    let action = str_trim(by && attr_has(submitter, fa) ? attr_get(submitter, fa) : attr_get(form, At.Action));
+    let method = by && attr_has(submitter, fm) ? attr_get(submitter, fm) : attr_get(form, At.Method);
+    let enc = by && attr_has(submitter, fe) ? attr_get(submitter, fe) : attr_get(form, name_id("enctype"));
+    let target = by && attr_has(submitter, ft) ? attr_get(submitter, ft) : attr_get(form, At.Target);
+    if str_eq_fold(method, "dialog") { for var x = form.parent; x != null; x = x.parent { if is_tag(x, Tag.Dialog) { attr_remove(x, At.Open); _say(p, x, "close"); return; } } return; }
+    let url = url_join(d.base, action.len > 0 ? action : d.url); var u: Url; defer free(url);
+    if url.len == 0 || !url_parse(url, "", &u) { return; }
+    defer url_free(&u);
+    if !url_special(u.scheme) { return; }
+    var body: StrBuf; defer body.free();
+    var v: Vec<FormEntry>; defer form_entries_free(&v);
+    if p.vm == null || !js_form_data(p, form, submitter, &v) { form_entries(form, submitter, &v); }          // scripts may add to what is sent ("formdata")
+    if p.doc != d { return; }
+    let me = world_of(p); let w = page_named(p, target); let other = w == null && !page_name_near(target);
+    if me != null && (me.sand & Sand.Forms) != 0 || (other && !page_may_open(p, url)) { return; }
+    if str_eq_fold(method, "post") {
+        var type_: StrBuf;
+        if str_eq_fold(enc, "multipart/form-data") { type_.add("multipart/form-data; boundary=----MothForm"); fmt_hex(&type_, random()); entries_multipart(&v, type_.str()[30..], &body); }
+        else if str_eq_fold(enc, "text/plain") { type_.add("text/plain"); entries_plain(&v, &body); }
+        else { entries_encode(&v, &body); }
+        if w != null && w != me { page_send(p, w, url, body.str(), type_.str(), false); } else { page_other_window = other; page_post(p, url, body.str(), type_.str()); page_other_window = false; }
+        type_.free();
+        return;
+    }
+    entries_encode(&v, &body);
+    let k = str_find_char(url, '?', 0); let h = str_find_char(url, '#', 0);
+    var to: StrBuf; format(&to, url[..k >= 0 && (h < 0 || k < h) ? k : h >= 0 ? h : url.len], "?", body.str());
+    if w != null && w != me { page_send(p, w, to.str(), null, null, false); } else { page_other_window = other; page_navigate(p, to.str(), false); page_other_window = false; }
+    to.free();
+}
+fn _enter_in_field(p: *Page, n: *Node) {         // Enter in a one-line field sends the form, by way of its first button
+    let f = form_owner(n);
+    _changed_now(p, n);
+    if f == null || !_alive(f) { return; }
+    let d = p.doc; var fields = 0;
+    for var x = d.root; x != null; x = dom_next(x, d.root, false) {
+        if !is_elem(x) || (x.tag != Tag.Input && x.tag != Tag.Button) || form_owner(x) != f { continue; }
+        let k = input_kind(x); let t = attr_get(x, At.Type);
+        if k == In.Submit || k == In.Image || (x.tag == Tag.Button && !str_eq_fold(t, "button") && !str_eq_fold(t, "reset")) { if !form_disabled(x) { page_click(p, x); } return; }
+        if k >= In.Text && k <= In.Date { fields++; }
+    }
+    if fields <= 1 { form_submit(p, f, null, true); }
+}
+fn page_file_chosen(p: *Page, n: *Node, path: str) {
+    if n.doc != p.doc { return; }                // it need not stand in the page: scripts make one just to ask
+    form_pick(n, path);
+    dom_changed(n); page_repaint();
+    if p.vm != null { js_event(p, n, "input", null); js_event(p, n, "change", null); }
+}
+
+// ---- typing ------------------------------------------------------------------------------------------------------------------
+fn _snaps_free(v: *Vec<_Snap>) { for &s in v.items() { free(s.text); } v.free(); }
+fn _snap_of(st: *FormState) -> _Snap { return _Snap { text: st.value.copy(), cur: st.cur, sel: st.sel }; }
+fn _remember(st: *FormState, typing: bool) {     // before a change. Letters typed in one go are one step.
+    let now = time_ms();
+    if !(typing && _in.typed != 0 && now - _in.typed < 1500) { _in.undo.push(_snap_of(st)); if _in.undo.len > 200 { free(_in.undo.get(0).text); _in.undo.remove(0); } }
+    _in.typed = typing ? now : 0;
+    for &s in _in.redo.items() { free(s.text); } _in.redo.clear();
+}
+fn _put_text(n: *Node, st: *FormState, s: str) { // in place of the selection
+    let a = min(st.cur, st.sel); let b = max(st.cur, st.sel); let v = &st.value;
+    v.reserve(v.len + s.len + 1);
+    memcopy(v.data + a + s.len, v.data + b, v.len - b);
+    memcopy(v.data + a, s, s.len);
+    v.len += s.len - (b - a);
+    st.cur = a + s.len; st.sel = st.cur;
+    dom_touched(n);
+}
+fn _word_char(c: i32) -> bool { return is_alnum(c) || c == '_' || c >= 0x80; }
+fn _word_left(s: str, at: i32) -> i32 { var i = at; while i > 0 && !_word_char(s[i - 1]) { i--; } while i > 0 && _word_char(s[i - 1]) { i--; } return i; }
+fn _word_right(s: str, at: i32) -> i32 { var i = at; while i < s.len && _word_char(s[i]) { i++; } while i < s.len && !_word_char(s[i]) { i++; } return i; }
+fn _type(p: *Page, n: *Node, s: str, how: str) { // letters or a pasted text
+    let st = form_own(n); var t: StrBuf; defer t.free();
+    for i, c in s { if c == 13 { if i + 1 < s.len && s[i + 1] == 10 { continue; } if n.tag == Tag.Textarea { t.add_byte(10); } } else if c == 10 { if n.tag == Tag.Textarea { t.add_byte(10); } else if s.len > 1 { t.add_byte(' '); } } else if c >= 32 || c == 9 { t.add_byte(c); } }
+    let most = attr_has(n, At.Maxlength) ? parse_int(attr_get(n, At.Maxlength), null) : -1;
+    if attr_has(n, At.Maxlength) && most >= 0 {
+        let have = utf8_len(st.value.str()) - utf8_len(st.value.str()[min(st.cur, st.sel)..max(st.cur, st.sel)]);
+        var room = max(most - have, 0); var i = 0;
+        while room > 0 && i < t.len { glyph_next(t.str(), &i); room--; }
+        t.len = min(i, t.len);
+    }
+    if t.len == 0 && st.cur == st.sel { return; }
+    _remember(st, how == "insertText");
+    _put_text(n, st, t.str());
+    _said_input(p, n, t.str(), how);
+}
+fn _erase(p: *Page, n: *Node, a: i32, b: i32, how: str) {
+    if a == b { return; }
+    let st = form_own(n);
+    _remember(st, false);
+    st.sel = a; st.cur = b;
+    _put_text(n, st, "");
+    _said_input(p, n, "", how);
+}
+fn _undo(p: *Page, n: *Node, from: *Vec<_Snap>, to: *Vec<_Snap>) {
+    if from.len == 0 { return; }
+    let st = form_own(n); let s = from.pop();
+    to.push(_snap_of(st));
+    st.value.clear(); st.value.add(s.text); st.cur = s.cur; st.sel = s.sel; free(s.text);
+    _in.typed = 0;
+    dom_changed(n);
+    _said_input(p, n, "", "historyUndo");
+}
+// Tells scripts about "copy", "cut" and "paste". False: one of them has dealt with it (and perhaps put something else on the clipboard).
+fn _clip_event(p: *Page, n: *Node, what: str) -> bool {
+    if p.vm == null || !_alive(n) { return true; }
+    let had = what == "paste" ? clip_get() : str_dup(""); var out: StrBuf; defer free(had); defer out.free();
+    let go = js_clip_event(p, n, what, had, &out);
+    if !go && what != "paste" && out.len > 0 { clip_set(out.str()); }
+    return go;
+}
+// One key for a text control. False if it means nothing to it.
+fn form_key(p: *Page, n: *Node, e: *Event) -> bool {
+    let st = form_own(n); let s = st.value.str(); let area = is_tag(n, Tag.Textarea);
+    let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0; let shift = (e.mods & Mod.Shift) != 0; let fixed = attr_has(n, At.Readonly);
+    let a = min(st.cur, st.sel); let b = max(st.cur, st.sel); var to = -1;
+    if (e.mods & Mod.Alt) != 0 { return false; }
+    if ctrl {
+        match e.key {
+            'a' => { st.sel = 0; st.cur = s.len; page_repaint(); return true; }
+            'c', 'x' => {
+                if input_kind(n) == In.Password { return true; }
+                if !_clip_event(p, n, e.key == 'x' ? "cut" : "copy") || !_alive(n) { return true; }
+                let now = form_own(n); let c = min(now.cur, now.sel); let d = max(now.cur, now.sel);              // the script may have put something else there
+                if c < d { clip_set(now.value.str()[c..d]); if e.key == 'x' && !fixed { _erase(p, n, c, d, "deleteByCut"); } }
+                return true;
+            }
+            'v' => { if _clip_event(p, n, "paste") && !fixed && _alive(n) { let c = clip_get(); if c.len > 0 { _type(p, n, c, "insertFromPaste"); _after_key(p, n); } free(c); } return true; }
+            'z' => { if !fixed { if shift { _undo(p, n, &_in.redo, &_in.undo); } else { _undo(p, n, &_in.undo, &_in.redo); } _after_key(p, n); } return true; }
+            'y' => { if !fixed { _undo(p, n, &_in.redo, &_in.undo); _after_key(p, n); } return true; }
+            else => {}
+        }
+    }
+    match e.key {
+        Key.Left => { to = st.cur != st.sel && !shift ? a : ctrl ? _word_left(s, st.cur) : glyph_back(s, st.cur); }
+        Key.Right => { if st.cur != st.sel && !shift { to = b; } else if ctrl { to = _word_right(s, st.cur); } else { to = st.cur; if to < s.len { glyph_next(s, &to); } } }
+        Key.Up, Key.Down, Key.PageUp, Key.PageDown => {
+            if !area { if input_kind(n) == In.Number && (e.key == Key.Up || e.key == Key.Down) { if !fixed { form_step(n, e.key == Key.Up ? 1 : -1); st.cur = st.value.len; st.sel = 0; _said_input(p, n, "", ""); } return true; } if e.key == Key.PageUp || e.key == Key.PageDown { return false; } to = e.key == Key.Up ? 0 : s.len; }
+            else {
+                var r: RectF; var box: RectF;
+                page_update(p);
+                if !ctl_text_pos(n, st.cur, &r) || !node_client(n, &box) { return true; }
+                let rows = e.key == Key.Up || e.key == Key.Down ? 1 : max((box.h / r.h) as i32 - 1, 1);
+                let y = r.y + (e.key == Key.Up || e.key == Key.PageUp ? -r.h * rows + r.h / 2 : r.h * rows + r.h / 2);
+                to = ctl_text_at(n, r.x as i32, y as i32);
+                var q: RectF; ctl_text_pos(n, to, &q);
+                if e.key == Key.Up && q.y >= r.y { to = 0; } else if e.key == Key.Down && q.y <= r.y { to = s.len; }
+            }
+        }
+        Key.Home => { to = area && !ctrl ? str_rfind_char(s[..st.cur], 10) + 1 : 0; }
+        Key.End => { let k = area && !ctrl ? str_find_char(s, 10, st.cur) : -1; to = k < 0 ? s.len : k; }
+        Key.Backspace => { if fixed { return true; } if a < b { _erase(p, n, a, b, "deleteContentBackward"); } else { _erase(p, n, ctrl ? _word_left(s, a) : _back_over(s, a), a, "deleteContentBackward"); } _after_key(p, n); return true; }
+        Key.Delete => { if fixed { return true; } var k = b; if a == b { if ctrl { k = _word_right(s, a); } else if k < s.len { glyph_next(s, &k); } } _erase(p, n, a, k, "deleteContentForward"); _after_key(p, n); return true; }
+        Key.Enter => { if !area { _enter_in_field(p, n); return true; } if fixed || ctrl { return false; } _type(p, n, "\n", "insertLineBreak"); _after_key(p, n); return true; }
+        else => {
+            if e.ch < 32 || ctrl { return false; }
+            if fixed { return true; }
+            var tmp: [4]u8; _type(p, n, tmp[..utf8_put(&tmp[0], e.ch)], "insertText"); _after_key(p, n);
+            return true;
+        }
+    }
+    st.cur = to; if !shift { st.sel = to; }
+    _in.typed = 0;
+    _after_key(p, n);
+    return true;
+}
+fn _after_key(p: *Page, n: *Node) { if p.doc != n.doc || !_alive(n) { return; } page_update(p); ctl_show_caret(n); page_show(p, n); page_repaint(); }
+
+// ---- controls that are not typed into ------------------------------------------------------------------------------------------
+fn _slide(p: *Page, n: *Node, x: i32) {
+    var r: RectF; var lo = 0.0; var hi = 0.0;
+    if !node_rect(n, &r) { return; }
+    ctl_range(n, &lo, &hi);
+    let k = min(16.0, r.h); let t = max(min((x - r.x - k / 2) / max(r.w - k, 1.0), 1.0), 0.0);
+    var old: StrBuf; var now: StrBuf; var v: StrBuf;
+    form_value(n, &old); fmt_f64(&v, lo + (hi - lo) * t); form_set_value(n, v.str()); form_value(n, &now);
+    if old.str() != now.str() { _said_input(p, n, "", ""); }
+    old.free(); now.free(); v.free();
+}
+fn _pick_option(p: *Page, n: *Node, o: *Node, mods: i32) {     // in a list box
+    if o == null || form_disabled(o) { return; }
+    let k = form_option_index(n, o);
+    if attr_has(n, At.Multiple) && (mods & (Mod.Ctrl | Mod.Meta | Mod.Shift)) != 0 {
+        if (mods & Mod.Shift) != 0 { let a = min(k, _in.grab); let b = max(k, _in.grab); var i = 0; loop { let x = form_option(n, i); if x == null { break; } let s = form_state(x); s.dirty = true; s.checked = i >= a && i <= b && !form_disabled(x); i++; } }
+        else { let on = !form_chosen(o); let s = form_state(o); s.dirty = true; s.checked = on; _in.grab = k; }
+        form_state(n).dirty = true; dom_changed(n);
+    } else { if form_selected(n) == k && !attr_has(n, At.Multiple) { return; } form_select(n, k); _in.grab = k; }
+    page_repaint();
+    _said_input(p, n, "", "");
+}
+fn _choose(p: *Page, n: *Node, k: i32) {         // in a drop-down
+    if k < 0 || k == form_selected(n) { return; }
+    form_select(n, k); page_repaint();
+    _said_input(p, n, "", ""); _in.touched = false; _say(p, n, "change");
+}
+fn _step_option(n: *Node, from: i32, by: i32) -> i32 {
+    var k = from;
+    loop { k += by; let o = form_option(n, k); if o == null { return from; } if !form_disabled(o) { return k; } }
+}
+fn _letter_option(n: *Node, from: i32, ch: i32) -> i32 {     // the next one beginning with this letter
+    var count = 0; while form_option(n, count) != null { count++; }
+    for i in 1..count + 1 {
+        let k = (max(from, 0) + i) % count; let o = form_option(n, k); var sb: StrBuf; option_text(o, &sb);
+        let hit = sb.len > 0 && to_lower(sb.data[0]) == to_lower(ch) && !form_disabled(o); sb.free();
+        if hit { return k; }
+    }
+    return -1;
+}
+// A mouse press in a control. x, y: in the page. True if it means something beyond a click.
+fn form_click(p: *Page, n: *Node, x: i32, y: i32) -> bool { var e = Event { x: x - p.scroll_x, y: y - p.scroll_y }; return _press_control(p, n, &e, 1); }
+fn _press_control(p: *Page, n: *Node, e: *Event, count: i32) -> bool {
+    let x = e.x + p.scroll_x; let y = e.y + p.scroll_y;
+    if form_disabled(n) { return true; }
+    if form_editable(n) {
+        let at = ctl_text_at(n, x, y); let st = form_own(n); let s = st.value.str();
+        if count >= 3 { st.sel = 0; st.cur = s.len; if n.tag == Tag.Textarea { st.sel = str_rfind_char(s[..min(at, s.len)], 10) + 1; let k = str_find_char(s, 10, at); st.cur = k < 0 ? s.len : k; } }
+        else if count == 2 && input_kind(n) != In.Password { var a = min(at, s.len); var b = a; while a > 0 && _word_char(s[a - 1]) { a--; } while b < s.len && _word_char(s[b]) { b++; } st.sel = a; st.cur = b; }
+        else { st.cur = at; if (e.mods & Mod.Shift) == 0 { st.sel = at; } _in.drag = _Drag.Field; }
+        _in.held = n; _in.typed = 0;
+        ctl_show_caret(n); page_repaint();
+        return true;
+    }
+    match ctl_kind(n) {
+        Ctl.Range => { _in.drag = _Drag.Slider; _in.held = n; _slide(p, n, x); return true; }
+        Ctl.List => { _in.drag = _Drag.List; _in.held = n; _pick_option(p, n, ctl_option_at(n, x, y), e.mods); return true; }
+        Ctl.Select, Ctl.Color => { _open_pop(p, n); return true; }
+        Ctl.File => return true,
+        Ctl.Image => { if is_tag(n, Tag.Input) { var r: RectF; if node_rect(n, &r) { let st = form_state(n); st.cur = max(x - r.x as i32, 0); st.sel = max(y - r.y as i32, 0); } } return true; }
+        Ctl.Button, Ctl.Check, Ctl.Radio => return true,
+        else => return is_tag(n, Tag.Button),
+    }
+    return false;
+}
+
+// ---- the list of a <select>, and the colours of a colour field ---------------------------------------------------------------------
+const _ROW = 22;
+const _COLORS: []i32 = [
+    0x000000, 0x444444, 0x777777, 0xAAAAAA, 0xDDDDDD, 0xFFFFFF, 0x5C3A21, 0xA9744F, 0xE8C39E, 0xFFF4DC,
+    0x7A1020, 0xC8102E, 0xF0544F, 0xFF9A8B, 0xB84A00, 0xF28C28, 0xFFC15E, 0xFFE08A, 0x8A7A00, 0xF2D600,
+    0x1B4D2B, 0x2E8B57, 0x6BBF59, 0xB5E48C, 0x0B4F6C, 0x1F7A8C, 0x46B1C9, 0xA8DADC, 0x12265C, 0x2B5BD9,
+    0x6D9DF2, 0xBBD0FF, 0x3C1361, 0x7B2CBF, 0xB57EDC, 0xE0C3FC, 0x7D1351, 0xD63384, 0xF78FB3, 0xFFD1DC
+];
+fn _rows(n: *Node, out: *Vec<*Node>) { for var x = dom_next(n, n, false); x != null; x = dom_next(x, n, false) { if (is_tag(x, Tag.Option) || is_tag(x, Tag.Optgroup)) && !attr_has(x, At.Hidden) { out.push(x); } } }
+fn _open_pop(p: *Page, n: *Node) {
+    var r: RectF;
+    if !node_rect(n, &r) { return; }
+    let x = r.x as i32 - p.scroll_x; let y = r.y as i32 - p.scroll_y; var w = r.w as i32; var h = 0;
+    if is_tag(n, Tag.Select) {
+        var rows: Vec<*Node>; _rows(n, &rows); let f = font(14, 0); let sel = form_selected(n); var at = 0; var k = 0;
+        for i, o in rows.items() { var sb: StrBuf; if is_tag(o, Tag.Option) { option_text(o, &sb); if k == sel { at = i; } k++; } else { sb.add(attr_get(o, name_id("label"))); } w = max(w, f.width(sb.str()) + 40); sb.free(); }
+        h = rows.len * _ROW + 8; _in.pop_hot = at;
+        if rows.len == 0 { rows.free(); return; }
+        rows.free();
+    } else { w = 10 * 24 + 10; h = 4 * 24 + 10; _in.pop_hot = -1; }
+    w = min(w, p.width - 8);
+    let below = p.height - (y + r.h as i32) - 4; let above = y - 4;
+    let up = h > below && above > below;
+    h = min(h, max(max(up ? above : below, 60), 0));
+    _in.pop = n; _in.pop_fresh = true;
+    _in.pop_r = rect(max(min(x, p.width - w - 4), 4), up ? y - h - 1 : y + r.h as i32 + 1, w, h);
+    _in.pop_y = 0; _pop_show(p);
+    page_repaint();
+}
+fn _pop_height() -> i32 { if !is_tag(_in.pop, Tag.Select) { return _in.pop_r.h; } var rows: Vec<*Node>; _rows(_in.pop, &rows); let h = rows.len * _ROW + 8; rows.free(); return h; }
+fn _pop_limit() { _in.pop_y = max(min(_in.pop_y, _pop_height() - _in.pop_r.h), 0); }
+fn _pop_show(p: *Page) { if _in.pop_hot < 0 { return; } let y = _in.pop_hot * _ROW; _in.pop_y = max(min(_in.pop_y, y), y + _ROW + 8 - _in.pop_r.h); _pop_limit(); }
+fn _pop_at(x: i32, y: i32) -> i32 {              // row (or colour) under the mouse
+    let r = &_in.pop_r;
+    if !rect_has(r, x, y) { return -1; }
+    if is_tag(_in.pop, Tag.Select) { let k = (y - r.y - 4 + _in.pop_y) / _ROW; return y - r.y < 4 ? -1 : k; }
+    let cx = (x - r.x - 5) / 24; let cy = (y - r.y - 5) / 24;
+    return cx >= 0 && cx < 10 && cy >= 0 && cy < 4 ? cy * 10 + cx : -1;
+}
+fn _pop_take(p: *Page, k: i32) -> bool {         // false: this row can't be chosen
+    let n = _in.pop;
+    if is_tag(n, Tag.Select) {
+        var rows: Vec<*Node>; _rows(n, &rows); defer rows.free();
+        if k < 0 || k >= rows.len || !is_tag(rows.get(k), Tag.Option) || form_disabled(rows.get(k)) { return false; }
+        let i = form_option_index(n, rows.get(k));
+        _in.pop = null; page_repaint();
+        _choose(p, n, i);
+        return true;
+    }
+    if k < 0 { return false; }
+    var sb: StrBuf; sb.add_byte('#'); for i in 0..6 { let h = (_COLORS[k] >> (20 - i * 4)) & 15; sb.add_byte(h < 10 ? '0' + h : 'a' + h - 10); }
+    _in.pop = null; page_repaint();
+    form_set_value(n, sb.str()); sb.free();
+    _said_input(p, n, "", ""); _in.touched = false; _say(p, n, "change");
+    return true;
+}
+fn _pop_event(p: *Page, e: *Event) -> bool {     // while the list is open it gets everything
+    if !_alive(_in.pop) { _in.pop = null; page_repaint(); return false; }
+    match e.kind {
+        Ev.MouseMove => { let k = _pop_at(e.x, e.y); if k != _in.pop_hot && k >= 0 { _in.pop_hot = k; page_repaint(); } return true; }
+        Ev.MouseDown => { if !rect_has(&_in.pop_r, e.x, e.y) { _in.pop = null; page_repaint(); } _in.pop_fresh = false; return true; }
+        Ev.MouseUp => { let k = _pop_at(e.x, e.y); if k >= 0 { _pop_take(p, k); } _in.buttons = 0; if p.doc != null { p.doc.active = null; p.doc.style_dirty = true; } return true; }
+        Ev.Wheel => { _in.pop_y += e.button; _pop_limit(); page_repaint(); return true; }
+        Ev.KeyDown => {
+            let list = is_tag(_in.pop, Tag.Select); var rows: Vec<*Node>; if list { _rows(_in.pop, &rows); } defer rows.free();
+            let count = list ? rows.len : 40; var by = 0;
+            match e.key {
+                Key.Escape, Key.Tab => { _in.pop = null; page_repaint(); return e.key == Key.Escape; }
+                Key.Enter, ' ' => { if !_pop_take(p, _in.pop_hot) { _in.pop = null; page_repaint(); } return true; }
+                Key.Up => { by = list ? -1 : -10; } Key.Down => { by = list ? 1 : 10; } Key.Left => { by = -1; } Key.Right => { by = 1; }
+                Key.PageUp => { by = -8; } Key.PageDown => { by = 8; } Key.Home => { by = -count; } Key.End => { by = count; }
+                else => { if list && e.ch >= 32 { let o = form_option(_in.pop, _letter_option(_in.pop, _in.pop_hot, e.ch)); for i, x in rows.items() { if x == o { _in.pop_hot = i; } } _pop_show(p); page_repaint(); } return true; }
+            }
+            var k = max(min(_in.pop_hot + by, count - 1), 0); let dir = by < 0 ? -1 : 1;
+            while list && k >= 0 && k < count && (!is_tag(rows.get(k), Tag.Option) || form_disabled(rows.get(k))) { k += dir; }
+            if k >= 0 && k < count { _in.pop_hot = k; }
+            if list { _pop_show(p); }
+            page_repaint();
+            return true;
+        }
+        Ev.Blur => { _in.pop = null; page_repaint(); return false; }
+        else => return false,
+    }
+    return false;
+}
+fn _paint_pop(p: *Page, g: *Gfx) {
+    let r = _in.pop_r; let n = _in.pop;
+    if !_alive(n) { return; }
+    ui_shadow(g, r);
+    g.round(r.x, r.y, r.w, r.h, 6, 0xFFFFFFFF); g.round_frame(r.x, r.y, r.w, r.h, 6, 0xFFB8ACA4);
+    if !is_tag(n, Tag.Select) {
+        for i, c in _COLORS { let x = r.x + 5 + i % 10 * 24; let y = r.y + 5 + i / 10 * 24; if i == _in.pop_hot { g.round(x, y, 24, 24, 5, CTL_ACCENT); } g.round(x + 3, y + 3, 18, 18, 3, hexc(c)); g.round_frame(x + 3, y + 3, 18, 18, 3, 0x40000000); }
+        return;
+    }
+    var rows: Vec<*Node>; _rows(n, &rows); let f = font(14, 0); let bold = font(14, Face.Bold);
+    let old = g.push_clip(rect(r.x + 1, r.y + 3, r.w - 2, r.h - 6)); let sel = form_selected(n); var k = 0;
+    for i, o in rows.items() {
+        let y = r.y + 4 + i * _ROW - _in.pop_y; let is_opt = is_tag(o, Tag.Option);
+        if y + _ROW > r.y && y < r.y + r.h {
+            var sb: StrBuf; let on = i == _in.pop_hot && is_opt && !form_disabled(o);
+            if is_opt { option_text(o, &sb); } else { sb.add(attr_get(o, name_id("label"))); }
+            if on { g.round(r.x + 4, y, r.w - 8, _ROW, 4, CTL_ACCENT); }
+            if is_opt && k == sel { let c = on ? 0xFFFFFFFF : CTL_ACCENT; g.line(r.x + 10.0, y + 11.0, r.x + 13.0, y + 14.5, 1.8, c); g.line(r.x + 13.0, y + 14.5, r.x + 18.5, y + 7.0, 1.8, c); }
+            g.text_fit(r.x + 24, y + 15, sb.str(), r.w - 32, is_opt ? f : bold, on ? 0xFFFFFFFF : is_opt && form_disabled(o) ? 0xFFA9A19B : 0xFF302824);
+            sb.free();
+        }
+        if is_opt { k++; }
+    }
+    let all = rows.len * _ROW + 8;
+    if all > r.h { let t = max(r.h * r.h / all, 18); g.round(r.x + r.w - 8, r.y + 3 + (r.h - 6 - t) * _in.pop_y / (all - r.h), 5, t, 2, 0x80605850); }
+    g.clip = old; rows.free();
+}
+
+// ---- selecting text --------------------------------------------------------------------------------------------------------------------
+fn input_selection() -> *Selection { return _in.sel.on ? &_in.sel : null; }
+fn _after(a: *Node, ao: i32, b: *Node, bo: i32) -> bool {     // does (a, ao) come after (b, bo)?
+    if a == b { return ao > bo; }
+    for var x = dom_next(b, b.doc.root, false); x != null; x = dom_next(x, b.doc.root, false) { if x == a { return true; } }
+    return false;
+}
+fn _select(a: *Node, ao: i32, b: *Node, bo: i32) {
+    let swap = _after(a, ao, b, bo);
+    _in.sel = swap ? Selection { a: b, ao: bo, b: a, bo: ao } : Selection { a: a, ao: ao, b: b, bo: bo };
+    _in.sel.on = a != b || ao != bo;
+    page_repaint();
+}
+fn page_unselect() { if _in.sel.on { _in.sel.on = false; page_repaint(); } }
+fn _word_at(n: *Node, off: i32, a: *i32, b: *i32) { let s = n.text; var i = max(min(off, s.len), 0); var j = i; while i > 0 && _word_char(s[i - 1]) { i--; } while j < s.len && _word_char(s[j]) { j++; } if i == j && j < s.len { utf8_next(s, &j); } *a = i; *b = j; }
+fn _block_of(n: *Node) -> *Node { var x = n.parent; while x != null && x.parent != null && is_elem(x) && x.style != null && (x.style.display == Display.Inline || x.style.display == Display.Contents) { x = x.parent; } return x; }
+fn _texts(top: *Node, first: **Node, last: **Node) { *first = null; *last = null; for var x = top; x != null; x = dom_next(x, top, false) { if x.type_ == NodeType.Text && x.box != null { if *first == null { *first = x; } *last = x; } } }
+fn _begin_select(p: *Page, e: *Event, count: i32) {
+    var n: *Node = null; var off = 0;
+    if !text_hit(p.doc, e.x + p.scroll_x, e.y + p.scroll_y, &n, &off) || n == null { page_unselect(); return; }
+    if (e.mods & Mod.Shift) != 0 && _alive(_in.a) { _in.drag = _Drag.Text; _drag_text(p, e); return; }
+    _in.a = n; _in.a2 = n; _in.ao = off; _in.ao2 = off;
+    if count == 2 { _word_at(n, off, &_in.ao, &_in.ao2); }
+    else if count >= 3 { var f: *Node = null; var l: *Node = null; _texts(_block_of(n), &f, &l); if f != null { _in.a = f; _in.ao = 0; _in.a2 = l; _in.ao2 = l.text.len; } }
+    _in.drag = _Drag.Text;
+    if count >= 2 { _select(_in.a, _in.ao, _in.a2, _in.ao2); } else { page_unselect(); }
+    _in.grab = count;
+}
+fn _drag_text(p: *Page, e: *Event) {
+    var n: *Node = null; var off = 0;
+    if !_alive(_in.a) || !_alive(_in.a2) || !text_hit(p.doc, e.x + p.scroll_x, e.y + p.scroll_y, &n, &off) || n == null { return; }
+    var a = off; var b = off;
+    if _in.grab == 2 { _word_at(n, off, &a, &b); }
+    if _after(_in.a, _in.ao, n, a) { _select(_in.a2, _in.ao2, n, a); } else if _after(n, b, _in.a2, _in.ao2) { _select(_in.a, _in.ao, n, b); } else { _select(_in.a, _in.ao, _in.a2, _in.ao2); }
+}
+fn page_select_all(p: *Page) {
+    let n = p.doc.focus;
+    if n != null && form_editable(n) { let st = form_own(n); st.sel = 0; st.cur = st.value.len; page_repaint(); return; }
+    var f: *Node = null; var l: *Node = null; _texts(p.doc.root, &f, &l);
+    if f != null { _in.a = f; _in.ao = 0; _in.a2 = f; _in.ao2 = 0; _select(f, 0, l, l.text.len); }
+}
+fn page_selected(p: *Page, sb: *StrBuf) -> bool { if p.doc == null || !_in.sel.on || !_alive(_in.sel.a) || !_alive(_in.sel.b) { return false; } selection_text(p.doc, &_in.sel, sb); return sb.len > 0; }
+fn page_copy(p: *Page) -> bool { var sb: StrBuf; let r = page_selected(p, &sb); if r { clip_set(sb.str()); } sb.free(); return r; }
+
+// ---- the mouse -----------------------------------------------------------------------------------------------------------------------------
+fn _scrolls(n: *Node) -> bool { return is_elem(n) && n != n.doc.html && n.style != null && (n != n.doc.body || (n.doc.html.style != null && (n.doc.html.style.overflow_x != Overflow.Visible || n.doc.html.style.overflow_y != Overflow.Visible))) && (n.style.overflow_y == Overflow.Auto || n.style.overflow_y == Overflow.Scroll || n.style.overflow_x == Overflow.Auto || n.style.overflow_x == Overflow.Scroll); }
+fn _scroll_node(p: *Page, n: *Node, dx: i32, dy: i32) -> bool {              // false: it was at the end already
+    var w = 0; var h = 0; var c: RectF; var top = 0;
+    if is_tag(n, Tag.Textarea) {
+        var r: RectF; var q: RectF; let st = form_own(n);
+        if !ctl_text_pos(n, st.value.len, &r) || !node_rect(n, &q) { return false; }
+        let to = max(min(st.scroll + dy, st.scroll + ceil(r.y + r.h - q.y - q.h + 6) as i32), 0);
+        if to == st.scroll { return false; }
+        st.scroll = to; page_touch(n);
+        return true;
+    }
+    if !node_client(n, &c) { return false; }
+    if ctl_kind(n) == Ctl.List { h = ctl_list_height(n); c.h -= 4; } else { node_scroll_size(n, &w, &h); }
+    let x = max(min(n.scroll_x + dx, w - c.w as i32), 0); let y = max(min(n.scroll_y + dy, h - c.h as i32), 0);
+    if x == n.scroll_x && y == n.scroll_y { return false; }
+    n.scroll_x = x; n.scroll_y = y;
+    page_touch(n);
+    if p.vm != null { var i: EventInit; js_event(p, n, "scroll", &i); }
+    return true;
+}
+fn _on_bar(p: *Page, n: *Node, x: i32, y: i32) -> bool {     // is the point on the scroll bar at the right edge of n?
+    var r: RectF; var c: RectF; var w = 0; var h = 0;
+    if !node_rect(n, &r) || !node_client(n, &c) { return false; }
+    node_scroll_size(n, &w, &h);
+    let right = r.x + c.x + c.w;
+    return h > c.h as i32 + 1 && x >= right - 10 && x < right && y >= r.y + c.y && y < r.y + c.y + c.h;
+}
+fn _drag_bar(p: *Page, n: *Node, y: i32, first: bool) {
+    var r: RectF; var c: RectF; var w = 0; var h = 0;
+    if !node_rect(n, &r) || !node_client(n, &c) { return; }
+    node_scroll_size(n, &w, &h);
+    let knob = max(c.h * c.h / h, 16.0); let room = max(c.h - knob, 1.0); let all = h - c.h; let top = r.y + c.y;
+    if first { let at = top + room * n.scroll_y / all; _in.grab = y >= at && y < at + knob ? (y - at) as i32 : (knob / 2) as i32; }
+    _scroll_node(p, n, 0, ((y - _in.grab - top) / room * all) as i32 - n.scroll_y);
+}
+fn _hover(p: *Page, e: *Event) {
+    let d = p.doc; let n = _in.inside ? _under(p, e.x, e.y) : null as *Node;
+    _in.seen_x = p.scroll_x; _in.seen_y = p.scroll_y;
+    let old = _alive(_in.over) ? _in.over : null as *Node;
+    if n == old { return; }
+    if p.vm != null {
+        if old != null { _mouse(p, old, "pointerout", e, 0, true); _mouse(p, old, "mouseout", e, 0, true); for var x = old; x != null && x.type_ == NodeType.Element; x = flat_parent(x) { if n == null || !flat_contains(x, n) { _mouse(p, x, "pointerleave", e, 0, false); _mouse(p, x, "mouseleave", e, 0, false); } } }
+        if _alive(n) {
+            _mouse(p, n, "pointerover", e, 0, true); _mouse(p, n, "mouseover", e, 0, true);
+            var way: Vec<*Node>; for var x = n; x != null && x.type_ == NodeType.Element; x = flat_parent(x) { if old == null || !flat_contains(x, old) { way.push(x); } }
+            for var i = way.len - 1; i >= 0; i-- { _mouse(p, way.get(i), "pointerenter", e, 0, false); _mouse(p, way.get(i), "mouseenter", e, 0, false); }
+            way.free();
+        }
+    }
+    _in.over = _alive(n) ? n : null;
+    if d.hover != _in.over { d.hover = _in.over; d.style_dirty = true; }
+    let a = _link_of(_in.over);
+    _in.status.clear();
+    if a != null { let u = url_join(d.base, str_trim(attr_get(a, At.Href))); _in.status.add(u.len > 0 ? u : attr_get(a, At.Href)); free(u); }
+    p.status = _in.status.str();
+}
+fn page_tip(p: *Page) -> str { let q = _alive(_in.frame) ? frame_of(_in.frame) : null; if q != null { let s = frame_tip(q); if s.len > 0 { return s; } } for var x = _alive(_in.over) ? _in.over : null as *Node; x != null; x = flat_parent(x) { if x.type_ == NodeType.Element && attr_has(x, At.Title) { return attr_get(x, At.Title); } } return ""; }
+fn page_cursor(p: *Page) -> i32 {
+    if p.doc == null || !_in.inside || _in.pop != null { return Cursor.Arrow; }
+    if _in.drag == _Drag.Text { return Cursor.Text; }
+    let n = _in.over;
+    if !_alive(n) || n.style == null { return Cursor.Arrow; }
+    if n.style.cursor >= 0 { return n.style.cursor; }
+    if _link_of(n) != null { return Cursor.Hand; }
+    let f = is_tag(n, Tag.Iframe) ? frame_of(n) : null; if f != null { return frame_cursor(f); }
+    let c = _control_of(n);
+    if c != null { return form_editable(c) && !form_disabled(c) ? Cursor.Text : Cursor.Arrow; }
+    let t = hit_test(p.doc, _in.mx + p.scroll_x, _in.my + p.scroll_y);
+    return t != null && t.type_ == NodeType.Text && n.style.user_select && !is_tag(n, Tag.Label) && !is_tag(n, Tag.Summary) ? Cursor.Text : Cursor.Arrow;
+}
+fn _menu_url(p: *Page, s: str) -> str {          // what the menu opens is opened by the window, so the page's rights are looked at here
+    let u = s.len > 0 ? url_join(p.doc.base, str_trim(s)) : str_dup("");
+    if u.len > 0 && !page_may(p, u) { free(u); return str_dup(""); }
+    return u;
+}
+fn _menu_free() { free(_in.menu.link); free(_in.menu.image); _in.menu = PageMenu { }; _in.menu_on = false; }
+fn page_menu(p: *Page, out: *PageMenu) -> bool { // was the right button pressed? The texts in *out stay valid until the next press.
+    if !_in.menu_on { return false; }
+    _in.menu_on = false; *out = _in.menu;
+    return true;
+}
+fn _mouse_down(p: *Page, e: *Event) {
+    let d = p.doc; let n = _under(p, e.x, e.y);
+    d.focus_show = false; if p.vm != null { js_lightly(p, n, false); if p.doc != d || !_alive(n) { return; } }
+    if _in.bubble_end != 0 { _in.bubble_end = 0; page_repaint(); }
+    if n == null { return; }
+    let now = time_ms();
+    _in.count = e.button == 0 && _in.count > 0 && now - _in.last_t < 400 && abs(e.x - _in.last_x) + abs(e.y - _in.last_y) < 6 ? _in.count % 3 + 1 : 1;
+    _in.last_t = now; _in.last_x = e.x; _in.last_y = e.y; _in.moved = false;
+    _in.buttons |= e.button == 0 ? 1 : e.button == 2 ? 2 : 4;
+    _in.down = n; _in.drag = _Drag.None;
+    _mouse(p, n, "pointerdown", e, e.button, true);
+    let go = _mouse(p, n, "mousedown", e, e.button, true);
+    if p.doc != d { return; }
+    if e.button == 0 { d.active = _alive(n) ? n : null; d.style_dirty = true; }
+    if !_alive(n) { return; }
+    page_update(p);
+    let c = _control_of(n);
+    if e.button == 2 {
+        if c != null && form_editable(c) && !form_disabled(c) { _focus(p, c, false); }
+        if _mouse(p, n, "contextmenu", e, 2, true) {
+            _menu_free();
+            let a = _link_of(n); _in.menu.x = e.x; _in.menu.y = e.y; _in.menu.selected = _in.sel.on;
+            _in.menu.link = _menu_url(p, a != null ? attr_get(a, At.Href) : "");
+            _in.menu.image = _menu_url(p, is_tag(n, Tag.Img) ? attr_get(n, At.Src) : "");
+            _in.menu.field = c != null && form_editable(c) && !form_disabled(c) ? c : null;
+            _in.menu_on = true;
+        }
+        return;
+    }
+    if e.button != 0 || !go { return; }
+    let s = hit_scroller(d, e.x + p.scroll_x, e.y + p.scroll_y);
+    if s != null && _scrolls(s) && _on_bar(p, s, e.x + p.scroll_x, e.y + p.scroll_y) { _in.drag = _Drag.Bar; _in.held = s; _drag_bar(p, s, e.y + p.scroll_y, true); return; }
+    var f = n; while f != null && !focusable(f) { if f.shadow != null && attr_has(f.shadow, name_id("delegates")) { let t = page_first_field(f); if t != null { f = t; break; } } f = flat_parent(f); }
+    _focus(p, f, false);
+    if !_alive(n) { return; }
+    page_update(p);
+    if c != null && _press_control(p, c, e, _in.count) { page_unselect(); return; }
+    if n.style != null && !n.style.user_select { return; }
+    if is_tag(n, Tag.Img) || is_tag(n, Tag.Canvas) || is_tag(n, Tag.Summary) { page_unselect(); return; }
+    if is_tag(n, Tag.Label) && _in.count > 1 { return; }
+    _begin_select(p, e, _in.count);
+}
+fn _mouse_move(p: *Page, e: *Event) {
+    let d = p.doc;
+    if abs(e.x - _in.last_x) + abs(e.y - _in.last_y) > 4 { _in.moved = true; }
+    _hover(p, e);
+    if p.doc == d && _alive(_in.over) { _mouse(p, _in.over, "pointermove", e, 0, true); _mouse(p, _in.over, "mousemove", e, 0, true); }
+    _in.mx = e.x; _in.my = e.y;
+    if p.doc != d || _in.drag == _Drag.None { return; }
+    page_update(p);
+    _dragged(p, e);
+}
+fn _dragged(p: *Page, e: *Event) {
+    let x = e.x + p.scroll_x; let y = e.y + p.scroll_y; let n = _in.held;
+    if _in.drag == _Drag.Text { if _in.moved || _in.grab > 1 { _drag_text(p, e); } return; }
+    if !_alive(n) { _in.drag = _Drag.None; return; }
+    match _in.drag {
+        _Drag.Field => { let st = form_own(n); st.cur = ctl_text_at(n, x, y); ctl_show_caret(n); page_repaint(); }
+        _Drag.Slider => _slide(p, n, x),
+        _Drag.List => { let o = ctl_option_at(n, x, y); if o != null { _pick_option(p, n, o, attr_has(n, At.Multiple) ? Mod.Shift : 0); } }
+        _Drag.Bar => _drag_bar(p, n, y, false),
+        else => {}
+    }
+}
+fn _mouse_up(p: *Page, e: *Event) {
+    let d = p.doc; let n = _under(p, e.x, e.y); let drag = _in.drag;
+    _in.drag = _Drag.None;
+    _in.buttons &= ~(e.button == 0 ? 1 : e.button == 2 ? 2 : 4);
+    if d.active != null { d.active = null; d.style_dirty = true; }
+    if n != null { _mouse(p, n, "pointerup", e, e.button, true); _mouse(p, n, "mouseup", e, e.button, true); }
+    if p.doc != d { return; }
+    if (drag == _Drag.Slider || drag == _Drag.List) && _in.touched { _in.touched = false; _say(p, _in.held, "change"); }
+    let down = _in.down; _in.down = null;
+    if drag == _Drag.Bar || !_alive(down) || !_alive(n) || e.button == 2 { return; }
+    var t = n; while t != null && !flat_contains(t, down) { t = flat_parent(t); }
+    if t == null || t.type_ != NodeType.Element { return; }
+    if drag == _Drag.Text && _in.moved && _in.sel.on && _link_of(t) != null { return; }              // text of a link was selected, not the link clicked
+    let c = _control_of(t);
+    if e.button == 0 && c != null && ctl_kind(c) == Ctl.File && !form_disabled(c) { if _mouse(p, t, "click", e, 0, true) && page_pick_file != null { page_pick_file(p, c); } return; }
+    _click(p, t, e);
+    if p.doc == d && e.button == 0 && _in.count == 2 && _alive(t) { _mouse(p, t, "dblclick", e, 0, true); }
+}
+fn _wheel(p: *Page, e: *Event) {
+    let d = p.doc; let n = _under(p, e.x, e.y); let side = (e.mods & Mod.Shift) != 0;
+    if p.vm != null && n != null {
+        var i = EventInit { x: e.x, y: e.y, mods: e.mods, buttons: _in.buttons, dx: side ? e.button : 0, dy: side ? 0 : e.button, bubbles: true, cancelable: true };
+        if !js_event(p, n, "wheel", &i) || p.doc != d { return; }
+    }
+    page_update(p);
+    var s = hit_scroller(d, e.x + p.scroll_x, e.y + p.scroll_y);
+    let c = _control_of(n);
+    if c != null && (is_tag(c, Tag.Textarea) || ctl_kind(c) == Ctl.List) && !side && _scroll_node(p, c, 0, e.button) { return; }
+    while s != null { if _scrolls(s) && _scroll_node(p, s, side ? e.button : 0, side ? 0 : e.button) { return; } s = flat_parent(s); }
+    page_scroll_by(p, side ? e.button : 0, side ? 0 : e.button);
+}
+
+// ---- keys ------------------------------------------------------------------------------------------------------------------------------------
+fn _key_down(p: *Page, e: *Event) -> bool {
+    let d = p.doc; var n = d.focus;
+    if n != null && !_alive(n) { d.focus = null; n = null; }
+    let to = n != null ? n : d.body != null ? d.body : d.html;
+    _in.bubble_end = 0;
+    if to != null {
+        if !_key_event(p, to, "keydown", e) { return true; }
+        if p.doc != d { return true; }
+        if (e.ch >= 32 || e.key == Key.Enter) && (e.mods & (Mod.Ctrl | Mod.Alt | Mod.Meta)) == 0 && !_key_event(p, to, "keypress", e) { return true; }
+        if p.doc != d { return true; }
+    }
+    if e.key == Key.Escape && p.vm != null && js_lightly(p, null, true) { return true; }
+    n = d.focus;                                 // a script may have moved it
+    let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0; let shift = (e.mods & Mod.Shift) != 0; let alt = (e.mods & Mod.Alt) != 0;
+    if e.key == Key.Tab && !ctrl && !alt { return _tab_order(p, shift); }
+    if n != null && _alive(n) && n.type_ == NodeType.Element {
+        if form_editable(n) { if form_key(p, n, e) { return true; } }
+        else if _control_key(p, n, e) { return true; }
+    }
+    if ctrl {
+        match e.key {
+            'a' => { page_select_all(p); return true; }
+            'c', 'x', 'v' => {
+                let at = n != null && _alive(n) ? n : d.body;
+                if !_clip_event(p, at, e.key == 'c' ? "copy" : e.key == 'x' ? "cut" : "paste") { return true; }
+                return e.key == 'c' && p.doc == d && page_copy(p);
+            }
+            Key.Home => { page_scroll_by(p, 0, -100000000); return true; }
+            Key.End => { page_scroll_by(p, 0, 100000000); return true; }
+            else => return false,
+        }
+    }
+    if alt { return false; }
+    let page = max(p.height - 60, 40);
+    match e.key {
+        Key.Up => page_scroll_by(p, 0, -60), Key.Down => page_scroll_by(p, 0, 60), Key.Left => page_scroll_by(p, -50, 0), Key.Right => page_scroll_by(p, 50, 0),
+        Key.PageUp => page_scroll_by(p, 0, -page), Key.PageDown => page_scroll_by(p, 0, page), ' ' => page_scroll_by(p, 0, shift ? -page : page),
+        Key.Home => page_scroll_by(p, 0, -100000000), Key.End => page_scroll_by(p, 0, 100000000),
+        else => return false,
+    }
+    return true;
+}
+fn _control_key(p: *Page, n: *Node, e: *Event) -> bool {
+    if (e.mods & (Mod.Ctrl | Mod.Alt | Mod.Meta)) != 0 && !(e.key == Key.Down && is_tag(n, Tag.Select)) { return false; }
+    let k = ctl_kind(n); let by = e.key == Key.Down || e.key == Key.Right ? 1 : e.key == Key.Up || e.key == Key.Left ? -1 : 0;
+    match k {
+        Ctl.Select => {
+            if e.key == ' ' || e.key == Key.Enter || (e.mods & Mod.Alt) != 0 { _open_pop(p, n); return true; }
+            if by != 0 { _choose(p, n, _step_option(n, form_selected(n), by)); return true; }
+            if e.ch > 32 { _choose(p, n, _letter_option(n, form_selected(n), e.ch)); return true; }
+            return false;
+        }
+        Ctl.List => {
+            if by == 0 && e.ch <= 32 { return false; }
+            let now = form_selected(n); let to = by != 0 ? _step_option(n, now, by) : _letter_option(n, now, e.ch);
+            if to >= 0 && to != now { form_select(n, to); _in.grab = to; let h = ctl_list_height(n); var count = 0; while form_option(n, count) != null { count++; } let y = h / max(count, 1) * to; var c: RectF; if node_client(n, &c) { if y < n.scroll_y { n.scroll_y = y; } else if y + h / max(count, 1) > n.scroll_y + c.h as i32 - 4 { n.scroll_y = y + h / max(count, 1) - c.h as i32 + 4; } } page_repaint(); _said_input(p, n, "", ""); _in.touched = false; _say(p, n, "change"); }
+            return true;
+        }
+        Ctl.Range => { if by == 0 { return false; } form_step(n, e.key == Key.Up || e.key == Key.Right ? 1 : -1); page_repaint(); _said_input(p, n, "", ""); _in.touched = false; _say(p, n, "change"); return true; }
+        Ctl.Radio => {
+            if by == 0 { if e.key == Key.Enter { _enter_in_field(p, n); return true; } if e.key != ' ' { return false; } page_click(p, n); return true; }
+            let name = attr_get(n, At.Name); let f = form_owner(n); var group: Vec<*Node>; var at = 0;
+            for var x = n.doc.root; x != null; x = dom_next(x, n.doc.root, false) { if is_tag(x, Tag.Input) && input_kind(x) == In.Radio && attr_get(x, At.Name) == name && form_owner(x) == f && !form_disabled(x) { if x == n { at = group.len; } group.push(x); } }
+            if group.len > 1 { let x = group.get((at + by + group.len) % group.len); p.doc.focus_show = true; _focus(p, x, true); page_click(p, x); }
+            group.free();
+            return true;
+        }
+        Ctl.Check => { if e.key == Key.Enter { _enter_in_field(p, n); return true; } if e.key != ' ' { return false; } page_click(p, n); return true; }
+        Ctl.Color => { if e.key != ' ' && e.key != Key.Enter { return false; } _open_pop(p, n); return true; }
+        Ctl.File => { if e.key != ' ' && e.key != Key.Enter { return false; } if page_pick_file != null { page_pick_file(p, n); } return true; }
+        else => {}
+    }
+    let button = is_tag(n, Tag.Button) || k == Ctl.Button || k == Ctl.Image && is_tag(n, Tag.Input);
+    if e.key == Key.Enter || (e.key == ' ' && (button || is_tag(n, Tag.Summary))) { if (e.mods & Mod.Repeat) == 0 && (button || is_tag(n, Tag.Summary) || _link_of(n) == n) { page_click(p, n); return true; } }
+    return false;
+}
+
+// ---- everything that comes in ------------------------------------------------------------------------------------------------------------------
+// Is this event one for a frame? 0: no, 1: yes, 2: yes, but it had no use for it.
+fn _to_frame(p: *Page, e: *Event) -> i32 {
+    let d = p.doc;
+    match e.kind {
+        Ev.MouseMove, Ev.MouseDown, Ev.MouseUp, Ev.Wheel => {
+            let n = _alive(_in.into) ? _in.into : _in.inside ? _under(p, e.x, e.y) : null as *Node; let f = is_tag(n, Tag.Iframe) ? frame_of(n) : null;
+            if _in.frame != null && (f == null || _in.frame != n) { _frame_left(p, e); }
+            if f == null || (_in.buttons != 0 && _in.into == null) { return 0; }
+            _in.frame = n; _in.mx = e.x; _in.my = e.y;
+            if e.kind != Ev.Wheel { _hover(p, e); }
+            if p.doc != d || !_alive(n) { return 1; }
+            if e.kind == Ev.MouseDown { _in.into = n; page_unselect(); if d.focus != n { _focus(p, n, false); if p.doc != d || !_alive(n) || frame_of(n) != f { return 1; } } }
+            let used = frame_input(p, f, e);
+            if p.doc != d { return 1; }
+            if e.kind == Ev.MouseUp { _in.into = null; }
+            if e.kind == Ev.Wheel { return used ? 1 : 0; }
+            if _alive(n) && frame_of(n) == f {
+                _in.status.clear(); _in.status.add(f.w.p.status); p.status = _in.status.str();
+                var m: PageMenu; if frame_menu(p, f, &m) { _menu_free(); _in.menu = m; _in.menu.link = str_dup(m.link); _in.menu.image = str_dup(m.image); _in.menu_on = true; }
+            }
+            return 1;
+        }
+        Ev.MouseLeave => { if _in.frame != null { _frame_left(p, e); } return 0; }
+        Ev.KeyDown, Ev.KeyUp => {
+            let f = is_tag(d.focus, Tag.Iframe) && _alive(d.focus) ? frame_of(d.focus) : null;
+            if f == null { return 0; }
+            if frame_input(p, f, e) { return 1; }
+            return e.kind == Ev.KeyDown && p.doc == d ? (e.key == Key.Tab ? 0 : 2) : 1;
+        }
+        Ev.Focus, Ev.Blur => { let f = is_tag(d.focus, Tag.Iframe) && _alive(d.focus) ? frame_of(d.focus) : null; if f != null { frame_input(p, f, e); } return 0; }
+        else => return 0,
+    }
+    return 0;
+}
+fn _frame_left(p: *Page, e: *Event) {
+    let f = _alive(_in.frame) ? frame_of(_in.frame) : null; _in.frame = null;
+    if f != null { var k = *e; k.kind = Ev.MouseLeave; frame_input(p, f, &k); }
+}
+fn page_input(p: *Page, e: *Event) -> bool {     // false: the page has no use for it
+    if p.doc == null || p.doc.html == null { return false; }
+    page_update(p);
+    if e.kind == Ev.MouseMove || e.kind == Ev.MouseDown || e.kind == Ev.MouseUp || e.kind == Ev.Wheel { _in.inside = e.x >= 0 && e.y >= 0 && e.x < p.width && e.y < p.height; }
+    if _in.pop != null { let fresh = _in.pop_fresh; if e.kind == Ev.MouseUp && fresh && !rect_has(&_in.pop_r, e.x, e.y) { _in.pop_fresh = false; _in.buttons = 0; p.doc.active = null; p.doc.style_dirty = true; return true; } if _pop_event(p, e) { return true; } }
+    if e.kind == Ev.MouseDown || e.kind == Ev.KeyDown || e.kind == Ev.MouseUp { page_acted = max(time_ms(), 1); }
+    if pg.frames.len > 0 && _in.pop == null { let r = _to_frame(p, e); if r != 0 { return r == 1; } }
+    match e.kind {
+        Ev.MouseMove => { _mouse_move(p, e); return true; }
+        Ev.MouseDown => { _in.mx = e.x; _in.my = e.y; _hover(p, e); if p.doc != null { _mouse_down(p, e); } return true; }
+        Ev.MouseUp => { _mouse_up(p, e); return true; }
+        Ev.MouseLeave => { _in.inside = false; if _in.drag == _Drag.None { _hover(p, e); } return true; }
+        Ev.Wheel => { _wheel(p, e); return true; }
+        Ev.KeyDown => return _key_down(p, e),
+        Ev.KeyUp => { let n = p.doc.focus != null ? p.doc.focus : p.doc.body; if n != null && _alive(n) { _key_event(p, n, "keyup", e); } return true; }
+        Ev.Focus => { if p.vm != null { js_event(p, null, "focus", null); } return false; }
+        Ev.Blur => { if p.vm != null { js_event(p, null, "blur", null); } return false; }
+        else => return false,
+    }
+    return false;
+}
+fn input_poll(p: *Page) -> i32 {                 // for things that go on while nothing comes in
+    var ms = -1;
+    if _in.drag == _Drag.Text && (_in.my < 0 || _in.my >= p.height) && _in.moved {                // selecting beyond the edge scrolls
+        var e = Event { x: _in.mx, y: _in.my };
+        let old = p.scroll_y;
+        page_scroll_to(p, p.scroll_x, max(p.scroll_y + (_in.my < 0 ? max(_in.my, -60) / 2 - 2 : min(_in.my - p.height, 60) / 2 + 2), 0));
+        if p.scroll_y != old { _drag_text(p, &e); ms = 25; }
+    }
+    if _in.inside && _in.drag == _Drag.None && _in.pop == null && (p.scroll_x != _in.seen_x || p.scroll_y != _in.seen_y) && p.doc.html != null && !p.doc.style_dirty && !p.doc.layout_dirty { var e = Event { x: _in.mx, y: _in.my }; _hover(p, &e); }
+    if _in.bubble_end != 0 { let left = _in.bubble_end - time_ms(); if left <= 0 { _in.bubble_end = 0; page_repaint(); } else { ms = ms < 0 ? left : min(ms, left); } }
+    return ms;
+}
+fn input_over(p: *Page) -> bool { return _in.find.len > 0 || _in.pop != null || (_in.bubble_end != 0 && _alive(_in.bubble_n)); }          // is there anything?
+fn input_paint(p: *Page, g: *Gfx) {              // what lies over the page
+    if _in.find.len > 0 { _paint_hits(p, g); }
+    if _in.pop != null { _paint_pop(p, g); }
+    if _in.bubble_end != 0 && _alive(_in.bubble_n) {
+        var r: RectF;
+        if node_rect(_in.bubble_n, &r) {
+            let f = font(13, 0); let t = _in.bubble.str(); let w = f.width(t) + 40; let x = max(min(r.x as i32 - p.scroll_x, p.width - w - 6), 6); let y = (r.y + r.h) as i32 - p.scroll_y + 9;
+            let tip = min(max(r.x as i32 - p.scroll_x + 18, x + 14), x + w - 14);
+            ui_shadow(g, rect(x, y, w, 30));
+            for i in 0..8 { g.fill(tip - i, y - 7 + i, i * 2 + 1, 1, 0xFFF4FAFF); }
+            g.round(x, y, w, 30, 6, 0xFFF4FAFF); g.round_frame(x, y, w, 30, 6, 0xFF7FB2E8);
+            g.disc(x + 16.0, y + 15.0, 7.0, 0xFF2B77D9); g.fill(x + 15, y + 11, 2, 5, 0xFFFFFFFF); g.fill(x + 15, y + 18, 2, 2, 0xFFFFFFFF);
+            g.text(x + 30, y + 20, t, f, 0xFF302824);
+        }
+    }
+}
+
+// ---- find in page ---------------------------------------------------------------------------------------------------------------------------------
+// All places where the words stand, white space counting as it shows. Upper and lower case are the same.
+fn _find_all(p: *Page) {
+    let d = p.doc;
+    _in.hits.clear(); _in.hit_v = d.version; _in.hit_doc = d;
+    if _in.find.len == 0 { return; }
+    var t: StrBuf; var nodes: Vec<*Node>; var which: Vec<i32>; var at: Vec<i32>; var block: *Node = null;
+    for var x = d.root; x != null; x = _flat_next(x, d.root) {
+        if x.type_ != NodeType.Text || x.box == null { continue; }
+        let b = _block_of(x);
+        if b != block { if t.len > 0 { t.add_byte(10); which.push(nodes.len); at.push(0); } block = b; }
+        nodes.push(x);
+        let pre = x.parent.style != null && x.parent.style.white_space != WhiteSpace.Normal && x.parent.style.white_space != WhiteSpace.Nowrap;
+        for i, c in x.text { if is_space(c) && !pre { if t.len == 0 || t.data[t.len - 1] == ' ' || t.data[t.len - 1] == 10 { continue; } t.add_byte(' '); } else { t.add_byte(to_lower(c)); } which.push(nodes.len - 1); at.push(i); }
+    }
+    let w = _in.find; var i = 0; let s = t.str();
+    while i + w.len <= s.len && _in.hits.len < 1000 {
+        if s[i] == to_lower(w[0]) && str_eq_fold(s[i..i + w.len], w) { let e = i + w.len - 1; _in.hits.push(Selection { a: nodes.get(which.get(i)), ao: at.get(i), b: nodes.get(which.get(e)), bo: at.get(e) + 1, on: true }); i += w.len; }
+        else { i++; }
+    }
+    t.free(); nodes.free(); which.free(); at.free();
+}
+// Goes to the next (dir 1), previous (-1) or, after the words have changed, nearest (0) place. Returns how many there are.
+fn page_find(p: *Page, words: str, dir: i32) -> i32 {
+    if p.doc == null { return 0; }
+    page_update(p);
+    if words != _in.find { free(_in.find); _in.find = str_dup(words); _in.hit_doc = null; }
+    if _in.hit_doc != p.doc || _in.hit_v != p.doc.version { _find_all(p); }
+    page_repaint();
+    let n = _in.hits.len;
+    if n == 0 { _in.hit = -1; page_unselect(); return 0; }
+    if dir == 0 || _in.hit < 0 {                 // the first one from the top of the view on
+        _in.hit = 0; var r: RectF;
+        for i in 0..n { let h = _in.hits.at(i); if text_pos(h.a, h.ao, &r) && r.y >= p.scroll_y { _in.hit = i; break; } }
+    } else { _in.hit = (_in.hit + dir + n) % n; }
+    let h = _in.hits.at(_in.hit); var r: RectF;
+    _in.sel = *h; _in.a = h.a; _in.ao = h.ao; _in.a2 = h.b; _in.ao2 = h.bo;
+    if text_pos(h.a, h.ao, &r) { r.w = 40; if r.y < p.scroll_y + 20 || r.y + r.h > p.scroll_y + p.height - 20 { page_scroll_to(p, p.scroll_x, max(r.y as i32 - p.height / 3, 0)); } _show_rect(p, h.a, &r); }
+    return n;
+}
+fn page_find_at() -> i32 { return _in.hit; }
+fn page_find_end() { free(_in.find); _in.find = ""; _in.hits.clear(); page_repaint(); }
+fn _paint_hits(p: *Page, g: *Gfx) {
+    if _in.hit_doc != p.doc { return; }
+    if _in.hit_v != p.doc.version { _find_all(p); _in.hit = min(_in.hit, _in.hits.len - 1); }
+    for i in 0.._in.hits.len {
+        let h = _in.hits.at(i); var r: RectF; var q: RectF;
+        if i == _in.hit || !_alive(h.a) || !_alive(h.b) || h.a != h.b || !text_pos(h.a, h.ao, &r) { continue; }
+        let y = r.y as i32 - p.scroll_y;
+        if y + r.h < 0 || y > p.height || !text_pos(h.b, h.bo, &q) { continue; }
+        if q.y == r.y { g.fill(r.x as i32 - p.scroll_x, y, (q.x - r.x) as i32, r.h as i32, 0x5000D8FF); }
+    }
+}

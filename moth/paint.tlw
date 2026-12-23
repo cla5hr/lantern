@@ -1,0 +1,654 @@
+// Painting a laid-out page. Order as in CSS 2.1, appendix E: background, layers below, block
+// backgrounds, floats, lines, layers above. Only what is inside the clip is touched.
+import "moth/layout.tlw";
+import "moth/image.tlw";
+import "moth/paint_prim.tlw";
+import "moth/paint_fill.tlw";
+import "moth/paint_fx.tlw";
+import "moth/paint_ctl.tlw";
+import "moth/paint_svg.tlw";
+
+struct Selection { a: *Node, ao: i32, b: *Node, bo: i32, on: bool }     // text nodes and byte offsets, in document order
+struct Paint {
+    g: *Gfx, doc: *Doc, sx: f64, sy: f64,        // scroll position
+    stop: *Box, x0: f64, y0: f64, fx: f64, fy: f64,        // where the origin of `stop` (or the page; fx, fy: the window) is drawn
+    sel: *Selection, s0: i32, s1: i32,           // the selection as box numbers
+    skip: *Box,                                  // its background is already painted: it covers the whole window
+    deco_of: *Box, deco: [3]TextDeco, decos: i32,          // decorations of the last text's parent
+    depth: i32,
+    cap: *Box,                                   // a table whose captions are already painted
+    ink: u32,                                    // not 0: only text, all of it in this colour
+    log: *TextLog                                // text inside a transform is noted here, see paint_fx.tlw
+}
+struct TextDeco { c: u32, style: i32, t: f64, off: f64, auto: bool }       // a line at the text: thickness (0: from the font), distance below the baseline unless `auto`
+fn _px(v: f64) -> i32 { return floor(max(min(v, 2e8), -2e8) + 0.5) as i32; }       // halves always go down the page: the same at any scroll position
+
+fn paint_page(doc: *Doc, g: *Gfx, scroll_x: i32, scroll_y: i32, sel: *Selection) {       // sel may be null
+    let l = lay_find(doc);
+    if l == null || l.root == null { g.fill(g.clip.x - g.ox, g.clip.y - g.oy, g.clip.w, g.clip.h, 0xFFFFFFFF); return; }
+    lay = l; fx_left = 2e8;
+    var p = Paint { g: g, doc: doc, sx: scroll_x, sy: scroll_y, x0: -scroll_x, y0: -scroll_y, sel: sel };
+    if sel != null && sel.on && sel.a != null && sel.b != null { p.s0 = _seq(sel.a, false); p.s1 = _seq(sel.b, true); } else { p.sel = null; }
+    // the page's background is that of <html>, or of <body> if that has none
+    let c = g.clip;
+    g.fill(c.x - g.ox, c.y - g.oy, c.w, c.h, 0xFFFFFFFF);
+    var from: *Box = null;
+    let html = doc.html != null ? doc.html.box as *Box : null;
+    if html != null { from = html; if !_has_bg(html.style) { let body = doc.body != null ? doc.body.box as *Box : null; if body != null && body.kind != Bk.Inline { from = body; } } }
+    if from != null && _has_bg(from.style) {
+        p.skip = from;
+        let s = from.style;
+        g.fill(c.x - g.ox, c.y - g.oy, c.w, c.h, s.bg_color);
+        let full = rect(c.x - g.ox, c.y - g.oy, c.w, c.h);
+        var bx = _boxes(&p, html, html.x - scroll_x, html.y - scroll_y, html.w, html.h);
+        var tmp: [2]BgLayer; var n = 0; let ls = bg_layers(s, &tmp, &n);
+        for var i = n - 1; i >= 0; i-- { paint_layer(g, ls + i, full, &bx, !s.pixelated); }
+    }
+    _whole(&p, l.root, p.x0, p.y0);
+}
+fn _has_bg(s: *Style) -> bool { return (s.bg_color >> 24) != 0 || _has_layer(s); }
+fn _has_layer(s: *Style) -> bool {
+    if s.nbg == 0 && s.bg_gradient == null && s.bg_image == null { return false; }
+    var tmp: [2]BgLayer; var n = 0; let ls = bg_layers(s, &tmp, &n);
+    for i in 0..n { if layer_ready(ls + i) { return true; } }
+    return false;
+}
+fn _boxes(p: *Paint, b: *Box, x: f64, y: f64, w: f64, h: f64) -> Boxes {          // border, padding and content box of b, with its borders on whole pixels
+    let x0 = _px(x); let y0 = _px(y); let x1 = _px(x + w); let y1 = _px(y + h);
+    var r = Boxes { fx: p.fx, fy: p.fy };
+    if p.stop == null { r.vw = lay.vw; r.vh = lay.vh; }
+    r.x[0] = x0; r.y[0] = y0; r.w[0] = x1 - x0; r.h[0] = y1 - y0;
+    for k in 1..3 { let e = k == 1 ? &b.b : &b.p; r.x[k] = r.x[k - 1] + (*e)[3]; r.y[k] = r.y[k - 1] + (*e)[0]; r.w[k] = max(r.w[k - 1] - (*e)[1] - (*e)[3], 0.0); r.h[k] = max(r.h[k - 1] - (*e)[0] - (*e)[2], 0.0); }
+    return r;
+}
+fn _seq(n: *Node, end: bool) -> i32 {            // number of a node's box; of its neighbour if it has none
+    var x = n;
+    while x != null { if x.box != null { return (x.box as *Box).seq; } x = dom_next(x, x.doc.root, false); }
+    return 0x7fffffff;
+}
+
+// ---- layers ----------------------------------------------------------------------------------------------------
+// Narrows the clip to what the overflow of b's containing blocks leaves visible.
+struct _Rounded { c: [4]*Corners, n: i32 }       // rounded boxes that cut the layer: their corners are put back afterwards
+fn _clip_for(p: *Paint, b: *Box, rounded: *_Rounded) {
+    var q = lay_base(b);
+    if q == null || q == p.stop { return; }
+    var x = 0.0; var y = 0.0; var fixed = false;
+    lay_origin(q, p.stop, &x, &y, &fixed);       // of the first; the others follow from it, step by step
+    x += fixed ? p.fx : p.x0; y += fixed ? p.fy : p.y0;
+    while q != null && q != p.stop {
+        if (q.flags & Bf.Clip) != 0 {
+            _push_padding(p, q, x, y);
+            var r: Radii;
+            _radii(q, q.w, q.h, &r);
+            if r.any && rounded.n < 4 { let k = _corners(p, q, x, y, &r); if k != null { rounded.c[rounded.n] = k; rounded.n++; } }
+        }
+        let up = lay_base(q);
+        x -= q.x; y -= q.y;
+        if (q.flags & Bf.Sticky) != 0 { var ax = 0.0; var ay = 0.0; lay_sticky(q, &ax, &ay); x -= ax; y -= ay; }
+        if up != null && (up.flags & Bf.Clip) != 0 && up.node != null { x += up.node.scroll_x; y += up.node.scroll_y; }
+        q = up;
+    }
+}
+fn _push_padding(p: *Paint, b: *Box, x: f64, y: f64) -> Rect {
+    let x0 = _px(x + b.b[3]); let y0 = _px(y + b.b[0]); let x1 = _px(x + b.w - b.b[1]); let y1 = _px(y + b.h - b.b[2]);
+    return p.g.push_clip(rect(x0, y0, max(x1 - x0, 0), max(y1 - y0, 0)));
+}
+fn _corners(p: *Paint, b: *Box, x: f64, y: f64, r: *Radii) -> *Corners {          // of the padding box
+    radii_inset(r, b.b[0], b.b[1], b.b[2], b.b[3]);
+    let ix = _px(x + b.b[3]); let iy = _px(y + b.b[0]);
+    return corners_begin(p.g, ix, iy, _px(x + b.w - b.b[1]) - ix, _px(y + b.h - b.b[2]) - iy, r);
+}
+fn _layers(p: *Paint, first: *Box) { for var b = first; b != null; b = b.lnext { _layer(p, b); } }
+fn _layer(p: *Paint, b: *Box) {
+    if lay_deep() || b.style.opacity <= 0 || b.style.away { return; }
+    let old = p.g.clip;
+    let c = b.kind == Bk.Inline ? lay_block_of(b) : b;
+    var x = 0.0; var y = 0.0; var fixed = false;
+    lay_origin(c, p.stop, &x, &y, &fixed);
+    x += fixed ? p.fx : p.x0; y += fixed ? p.fy : p.y0;
+    var rounded: _Rounded;
+    _clip_for(p, b, &rounded);
+    if b.kind == Bk.Inline { if (c.flags & Bf.Clip) != 0 { _push_padding(p, c, x, y); if c.node != null { x -= c.node.scroll_x; y -= c.node.scroll_y; } } }
+    if p.g.clip.w <= 0 || p.g.clip.h <= 0 { for i in 0..rounded.n { corners_end(p.g, rounded.c[i]); } p.g.clip = old; return; }
+    let faded = b.style.opacity < 1;
+    var under: Under;
+    if faded {
+        let cl = &p.g.clip;
+        if b.neg == null && b.zero == null && b.pos == null && b.kind != Bk.Inline && !lay_moved(b) && !fx_any(b.style) { under = under_begin(p.g, _px(x + b.ox0) - 1, _px(y + b.oy0) - 1, _px(b.ox1 - b.ox0) + 3, _px(b.oy1 - b.oy0) + 3); }
+        else { under = under_begin(p.g, cl.x - p.g.ox, cl.y - p.g.oy, cl.w, cl.h); }
+    }
+    if b.style.blend != 0 { fx_blended(p, b, x, y); } else { layer_body(p, b, x, y); }
+    if faded { under_end(p.g, &under, b.style.opacity); }
+    for var i = rounded.n - 1; i >= 0; i-- { corners_end(p.g, rounded.c[i]); }
+    p.g.clip = old;
+}
+fn layer_body(p: *Paint, b: *Box, x: f64, y: f64) {        // a layer without its opacity and clips; of an inline box: x, y are those of its block
+    if b.kind != Bk.Inline && lay_moved(b) { fx_moved(p, b, x, y); } else if fx_own(b.style) { fx_paint(p, b, x, y); } else { layer_plain(p, b, x, y); }
+}
+fn layer_plain(p: *Paint, b: *Box, x: f64, y: f64) {
+    if b.kind != Bk.Inline { _whole(p, b, x, y); return; }
+    let c = lay_block_of(b);
+    if (b.flags & Bf.Ctx) != 0 { _layers(p, b.neg); }
+    for &it in c.items { if it.kind == It.Float && (it.box.flags & Bf.Layer) == 0 && lay_holder(it.box, c) == b { _whole(p, it.box, x + it.box.x, y + it.box.y); } }
+    _lines(p, c, x, y, b.f0, min(b.f1, c.frags.len), b);
+    if (b.flags & Bf.Ctx) != 0 { _layers(p, b.zero); _layers(p, b.pos); }
+}
+// Everything that is drawn for b, relative to its own place (of an inline box: to its block): its pieces, layers inside, effects.
+fn paint_extent(b: *Box, depth: i32) -> RectF {
+    var e: [4]f64 = [0.0, 0.0, 0.0, 0.0];
+    if b.kind == Bk.Inline { let c = lay_block_of(b); e = [c.ox0 as f64, c.oy0, c.ox1, c.oy1]; } else { e = [b.ox0 as f64, b.oy0, b.ox1, b.oy1]; }
+    if depth < 20 { for i in 0..3 { for var q = i == 0 ? b.neg : i == 1 ? b.zero : b.pos; q != null; q = q.lnext {
+        let c = q.kind == Bk.Inline ? lay_block_of(q) : q; let base = b.kind == Bk.Inline ? lay_block_of(b) : b;
+        var x = 0.0; var y = 0.0; var fixed = false; lay_origin(c, base, &x, &y, &fixed);
+        var r = paint_extent(q, depth + 1);
+        if lay_moved(q) { var m: Xform; lay_xform(q, &m); xform_rect(&m, &r); }
+        e[0] = min(e[0], x + r.x); e[1] = min(e[1], y + r.y); e[2] = max(e[2], x + r.x + r.w); e[3] = max(e[3], y + r.y + r.h);
+    } } }
+    let room = fx_room(b.style);
+    for i in 0..4 { e[i] = max(min(e[i], 1e7), -1e7); }
+    return RectF { x: e[0] - 1 - room, y: e[1] - 1 - room, w: e[2] - e[0] + 2 + room * 2, h: e[3] - e[1] + 2 + room * 2 };
+}
+fn paint_inside(p: *Paint, b: *Box, x: f64, y: f64) { _inside(p, b, x, y); }
+fn paint_pieces(p: *Paint, c: *Box, x: f64, y: f64, b: *Box) { _lines(p, c, x, y, b.f0, min(b.f1, c.frags.len), null); }
+// ---- boxes ---------------------------------------------------------------------------------------------------------
+fn _seen(p: *Paint, b: *Box, x: f64, y: f64) -> bool {
+    let c = &p.g.clip; let ox = p.g.ox; let oy = p.g.oy;
+    return x + b.ox0 < c.x + c.w - ox && x + b.ox1 > c.x - ox - 1 && y + b.oy0 < c.y + c.h - oy && y + b.oy1 > c.y - oy - 1;
+}
+// b at x, y with everything in it, except layers of outer contexts.
+fn _whole(p: *Paint, b: *Box, x: f64, y: f64) {
+    let seen = _seen(p, b, x, y);
+    let ctx = (b.flags & Bf.Ctx) != 0;
+    if lay_deep() || (!seen && !(ctx && (b.neg != null || b.zero != null || b.pos != null))) || b.style.away { return; }
+    if seen { _decorate(p, b, x, y); }
+    if ctx { _layers(p, b.neg); }
+    if seen { _inside(p, b, x, y); }
+    if ctx { _layers(p, b.zero); _layers(p, b.pos); }
+    if seen && b.style.outline_width > 0 && b.style.visible { _outline(p, b.style, x, y, b.w, b.h); }
+}
+fn _inside(p: *Paint, b: *Box, x: f64, y: f64) {
+    if b.kind == Bk.Replaced {
+        if !b.style.visible || p.ink != 0 { return; }
+        if ctl_kind(b.node) == Ctl.Svg { paint_svg(p.g, b, x, y); } else { paint_control(p, b, x, y); }
+        return;
+    }
+    if b.kind == Bk.Table && _clips(b) { _cut_table(p, b, x, y); return; }
+    if (b.flags & Bf.Clip) == 0 {
+        if !_strip(b) { _phases(p, b, x, y); return; }
+        let old = p.g.clip; let r = _push_padding(p, b, x, y); let c = p.g.clip;
+        if b.style.overflow_x == Overflow.Clip { p.g.clip = rect_and(r, rect(c.x, r.y, c.w, r.h)); } else { p.g.clip = rect_and(r, rect(r.x, c.y, r.w, c.h)); }
+        _phases(p, b, x, y);
+        p.g.clip = old;
+        return;
+    }
+    let old = _push_padding(p, b, x, y);
+    if p.g.clip.w > 0 && p.g.clip.h > 0 {
+        var r: Radii;
+        var cs: *Corners = null;
+        _radii(b, b.w, b.h, &r);
+        if r.any { cs = _corners(p, b, x, y, &r); }
+        let n = b.node;
+        if n != null { _phases(p, b, x - n.scroll_x, y - n.scroll_y); } else { _phases(p, b, x, y); }
+        corners_end(p.g, cs);
+        if n != null && (b.flags & Bf.Scroll) != 0 { _bars(p, b, x, y); }
+    }
+    p.g.clip = old;
+}
+fn _strip(b: *Box) -> bool { let s = b.style; return (s.overflow_x == Overflow.Clip && s.overflow_y == Overflow.Visible) || (s.overflow_y == Overflow.Clip && s.overflow_x == Overflow.Visible); }      // cut in one direction only
+fn _clips(b: *Box) -> bool { let s = b.style; return s.overflow_x != Overflow.Visible && s.overflow_y != Overflow.Visible && (b.kind != Bk.Table || (s.overflow_x != Overflow.Auto && s.overflow_y != Overflow.Auto && s.overflow_x != Overflow.Scroll && s.overflow_y != Overflow.Scroll)); }        // tables only cut when they hide
+// Tables with overflow: hidden cut off their cells, mostly for round corners; captions stand outside.
+fn _cut_table(p: *Paint, b: *Box, x: f64, y: f64) {
+    for var c = b.first; c != null; c = c.next { if c.kind == Bk.Caption && (c.flags & Bf.Layer) == 0 { _whole(p, c, x + c.x, y + c.y); } }
+    let all = b.tab != null && b.tab.collapse;   // collapsed borders are part of the cells
+    let x0 = _px(x + (all ? 0.0 : b.b[3])); let y0 = _px(y + b.gy + (all ? 0.0 : b.b[0])); let x1 = _px(x + b.w - (all ? 0.0 : b.b[1])); let y1 = _px(y + b.gy + b.gh - (all ? 0.0 : b.b[2]));
+    let old = p.g.push_clip(rect(x0, y0, max(x1 - x0, 0), max(y1 - y0, 0)));
+    if p.g.clip.w > 0 && p.g.clip.h > 0 {
+        var r: Radii; var cs: *Corners = null;
+        _radii(b, b.w, b.gh, &r);
+        if r.any { if !all { radii_inset(&r, b.b[0], b.b[1], b.b[2], b.b[3]); } cs = corners_begin(p.g, x0, y0, x1 - x0, y1 - y0, &r); }
+        let was = p.cap; p.cap = b;
+        _phases(p, b, x, y);
+        p.cap = was;
+        corners_end(p.g, cs);
+    }
+    p.g.clip = old;
+}
+fn _bars(p: *Paint, b: *Box, x: f64, y: f64) {   // thin scroll bars on top of the contents
+    let s = b.style; let n = b.node;
+    if p.ink != 0 || s.bar == 2 { return; }
+    let w = b.w - b.b[1] - b.b[3]; let h = b.h - b.b[0] - b.b[2];
+    let x0 = x + b.b[3]; let y0 = y + b.b[0];
+    let down = s.overflow_y != Overflow.Hidden && b.sh > h + 0.5; let side = s.overflow_x != Overflow.Hidden && b.sw > w + 0.5;
+    if down && h > 24 { let t = max(h * h / b.sh, 20.0); let at = (h - t) * n.scroll_y / max(b.sh - h, 1.0); p.g.round(_px(x0 + w) - 8, _px(y0 + at) + 2, 6, _px(t) - 4, 3, 0x80605850); }
+    if side && w > 24 { let t = max(w * w / b.sw, 20.0); let at = (w - t) * n.scroll_x / max(b.sw - w, 1.0); p.g.round(_px(x0 + at) + 2, _px(y0 + h) - 8, _px(t) - 4, 6, 3, 0x80605850); }
+}
+fn _phases(p: *Paint, b: *Box, x: f64, y: f64) {
+    _blocks(p, b, x, y);
+    if (b.flags & Bf.Floats) != 0 { _floats(p, b, x, y); }
+    _texts(p, b, x, y);
+    if (b.flags & Bf.Marker) != 0 && b.style.visible { _marker(p, b, x, y); }
+}
+// Boxes that are painted in one go: they can't overlap their neighbours in interesting ways.
+fn _atomic(b: *Box, c: *Box) -> bool { return (c.flags & Bf.Clip) != 0 || c.kind == Bk.Replaced || _strip(c) || b.kind == Bk.Flex || b.kind == Bk.Grid || (c.kind == Bk.Table && _clips(c)); }
+fn _no_box(p: *Paint, b: *Box, c: *Box) -> bool { return c.kind == Bk.Col || c.kind == Bk.ColGroup || (c.kind == Bk.Caption && p.cap == b); }          // nothing to paint here
+fn _blocks(p: *Paint, b: *Box, x: f64, y: f64) { // backgrounds and borders of the blocks inside
+    if lay_deep() { return; }
+    if (b.flags & Bf.InlineKids) != 0 { for &l in b.lines { if l.block != null && lay_holder(l.block, b) == null { _block(p, b, l.block, x, y); } } return; }
+    if b.kind == Bk.Table && b.tab != null && b.tab.collapse { _table(p, b, x, y); return; }
+    for var c = b.first; c != null; c = c.next { if (c.flags & (Bf.Float | Bf.Layer)) == 0 && !_no_box(p, b, c) { _block(p, b, c, x, y); } }
+}
+fn _block(p: *Paint, b: *Box, c: *Box, x: f64, y: f64) {
+    let cx = x + c.x; let cy = y + c.y;
+    if (c.flags & (Bf.Float | Bf.Layer)) != 0 || !_seen(p, c, cx, cy) { return; }
+    if _atomic(b, c) { _whole(p, c, cx, cy); return; }
+    _decorate(p, c, cx, cy);
+    _blocks(p, c, cx, cy);
+    if c.style.outline_width > 0 && c.style.visible { _outline(p, c.style, cx, cy, c.w, c.h); }
+}
+fn _floats(p: *Paint, b: *Box, x: f64, y: f64) {
+    if lay_deep() { return; }
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &it in b.items { let c = it.box; if (it.kind == It.Float || it.kind == It.Block) && lay_holder(c, b) != null { continue; } if it.kind == It.Float { if (c.flags & Bf.Layer) == 0 { _whole(p, c, x + c.x, y + c.y); } } else if it.kind == It.Block { _float_in(p, b, c, x, y); } }
+        return;
+    }
+    for var c = b.first; c != null; c = c.next {
+        if (c.flags & Bf.Layer) != 0 || (c.kind == Bk.Caption && p.cap == b) { continue; }
+        if (c.flags & Bf.Float) != 0 { _whole(p, c, x + c.x, y + c.y); } else { _float_in(p, b, c, x, y); }
+    }
+}
+fn _float_in(p: *Paint, b: *Box, c: *Box, x: f64, y: f64) { if (c.flags & Bf.Floats) != 0 && (c.flags & Bf.Layer) == 0 && !_atomic(b, c) && _seen(p, c, x + c.x, y + c.y) { _floats(p, c, x + c.x, y + c.y); } }
+fn _texts(p: *Paint, b: *Box, x: f64, y: f64) {
+    if lay_deep() { return; }
+    if (b.flags & Bf.InlineKids) != 0 { _lines(p, b, x, y, 0, -1, null); return; }
+    for var c = b.first; c != null; c = c.next {
+        if (c.flags & (Bf.Float | Bf.Layer)) != 0 || _no_box(p, b, c) || _atomic(b, c) { continue; }
+        let cx = x + c.x; let cy = y + c.y;
+        if !_seen(p, c, cx, cy) { continue; }
+        _texts(p, c, cx, cy);
+        if (c.flags & Bf.Marker) != 0 && c.style.visible { _marker(p, c, cx, cy); }
+    }
+}
+fn _marker(p: *Paint, b: *Box, x: f64, y: f64) {
+    var f = b.font; var s = b.style; let g = p.g; let back = s.rtl;      // back: on the right of the item
+    if p.ink != 0 { return; }
+    let up = b.wm == 4; let under = b.wm != 0 && back != up;       // the item runs down or up: the marker is above it, or under it
+    let base = _px(y + (b.base1 >= 0 ? b.base1 : lay_strut_base(b)));
+    let list = s.list_style;
+    if b.node != null && b.node.marker != null { s = b.node.marker; f = style_font(s); }
+    if b.wm != 0 && b.text.len > 0 {
+        let e = max(f.size * 2 / 5, 4); let w = f.width(b.text); let top = under ? _px(y + b.h) + e : _px(y) - e - w; let bx = _px(x + b.base1);
+        let r = rect_and(g.clip, rect(bx - f.size * 2 + g.ox, top - 2 + g.oy, f.size * 4, w + 4));
+        if r.w <= 0 || r.h <= 0 { return; }
+        let t = &g.s; let px = new [r.w * r.h]u32; var sheet = Surface { px: px.ptr, w: r.h, h: r.w, stride: r.h }; var q = gfx_on(&sheet);
+        _turn_over(t.px + (r.y * t.stride + r.x), t.stride, px.ptr, r.w, r.h, !up, true);
+        q.text(up ? r.y + r.h - (top + w + g.oy) : top + g.oy - r.y, up ? bx + g.ox - r.x : r.x + r.w - (bx + g.ox), b.text, f, s.color);
+        _turn_over(t.px + (r.y * t.stride + r.x), t.stride, px.ptr, r.w, r.h, !up, false);
+        free(px);
+        return;
+    }
+    if b.text.len > 0 { let e = max(f.size * 2 / 5, 4); g.text(back ? _px(x + b.w) + e : _px(x) - f.width(b.text) - e, base, b.text, f, s.color); return; }
+    var cx = back ? x + b.w + s.font_size * 0.95 : x - s.font_size * 0.95; var cy = base - f.xheight / 2.0;
+    if b.wm != 0 { cx = _px(x + b.base1) + (up ? -f.xheight : f.xheight) / 2.0; cy = under ? y + b.h + s.font_size * 0.95 : y - s.font_size * 0.95; }
+    let r = max(s.font_size * 0.17, 1.8) as f64;
+    match list {
+        ListStyle.Circle => { let q = r + 0.4; for i in 0..24 { var sn = 0.0; var cs = 0.0; sin_cos(i * 0.2617993877991494, &sn, &cs); g.disc(cx + cs * q, cy + sn * q, 0.35, s.color); } }
+        ListStyle.Square => { let k = max(_px(r * 1.8), 3); g.fill(_px(cx - r), _px(cy - r), k, k, s.color); }
+        else => g.disc(cx, cy, r, s.color)
+    }
+}
+
+// ---- backgrounds and borders -------------------------------------------------------------------------------------------
+// open: the sides where a piece of an inline box goes on elsewhere, 1 << 0..3 for top, right, bottom, left.
+fn border_of(b: *Style, w: *[4]f64, open: i32) -> Border {          // snapped to pixels
+    var r: Border;
+    for i in 0..4 { let v = (*w)[i]; r.w[i] = v <= 0 || (open >> i & 1) != 0 ? 0 : max(floor(v + 0.001) as i32, 1); r.s[i] = b.border_style[i]; r.c[i] = b.border_color[i]; }
+    return r;
+}
+// The corners of a box. Where a column ends in the middle of it, it is cut straight: the rest of it are boxes with the
+// same node (Bf.Cont), which stand right before the child of the columns that it is in.
+fn _radii(b: *Box, w: f64, h: f64, r: *Radii) {
+    radii_of(b.style, w, h, r);
+    if !r.any || b.node == null || b.style.box_clone { return; }
+    var above = false; var below = false;
+    if (b.flags & Bf.Cont) != 0 { above = true; let e = b.next; below = e != null && (e.flags & Bf.Cont) != 0 && e.node == b.node; }
+    else { for var q = b; q != null && !below; q = q.parent { for var e = q.prev; e != null && (e.flags & Bf.Cont) != 0; e = e.prev { if e.node == b.node { below = true; break; } } } }
+    if above { r.x[0] = 0; r.y[0] = 0; r.x[1] = 0; r.y[1] = 0; }
+    if below { r.x[2] = 0; r.y[2] = 0; r.x[3] = 0; r.y[3] = 0; }
+}
+fn _open(f: *Frag) -> i32 {                      // text that runs down begins at the top, text that runs up at the bottom
+    if f.box.style.box_clone { return 0; }
+    let a = (f.flags & _DOWN) != 0 ? 1 : (f.flags & _UP) != 0 ? 4 : 8; let z = a == 1 ? 4 : a == 4 ? 1 : 2;
+    return ((f.flags & Fg.First) != 0 ? 0 : a) | ((f.flags & Fg.Last) != 0 ? 0 : z);
+}
+fn _decorate(p: *Paint, b: *Box, x: f64, y: f64) {         // the box itself: shadow, background, border
+    let s = b.style;
+    if !s.visible || (b.flags & Bf.Anon) != 0 { return; }
+    if s.hide_empty && b.kind == Bk.Cell && !s.border_collapse && b.first == null && b.lines.len == 0 { return; }
+    var by = y; var bh = b.h; var gap: *Box = null;
+    if b.kind == Bk.Table { by = y + b.gy; bh = b.gh; }
+    else if b.gy > 0 { by = y + b.gy; bh = b.h - b.gy; }
+    if b.first != null && (b.first.flags & Bf.Legend) != 0 && b.b[0] > 0 { gap = b.first; }
+    let bare = b.kind == Bk.Cell && b.parent != null && b.parent.parent != null && s.border_collapse;
+    _surface(p, b, b == p.skip, x, by, b.w, bh, 0, gap, x, bare, x, y);
+}
+// ox, oy: where the contents of b count from (its block's place for an inline box).
+fn _surface(p: *Paint, b: *Box, skip: bool, x: f64, y: f64, w: f64, h: f64, open: i32, legend: *Box, lx: f64, bare: bool, ox: f64, oy: f64) {
+    if p.ink != 0 { return; }
+    let s = b.style; let bw = &b.b;
+    let has_bg = !skip && ((s.bg_color >> 24) != 0 || s.nbg > 0 || s.bg_gradient != null || s.bg_image != null);
+    let has_border = !bare && ((*bw)[0] > 0 || (*bw)[1] > 0 || (*bw)[2] > 0 || (*bw)[3] > 0);
+    if !has_bg && !has_border && s.nshadow == 0 { return; }
+    let g = p.g;
+    let x0 = _px(x); let y0 = _px(y); var x1 = _px(x + w); var y1 = _px(y + h);
+    if x1 == x0 && w > 0.0625 { x1++; } if y1 == y0 && h > 0.0625 { y1++; }          // thin, but there
+    let iw = x1 - x0; let ih = y1 - y0;
+    if iw <= 0 || ih <= 0 { if s.nshadow == 0 { return; } }
+    var r: Radii;
+    _radii(b, w, h, &r);
+    for i in 0..4 { if (open >> i & 1) != 0 { let k = (i + 1) % 4; r.x[i] = 0; r.y[i] = 0; r.x[k] = 0; r.y[k] = 0; } }
+    for var i = s.nshadow - 1; i >= 0; i-- { let q = s.shadow + i; if !q.inset { draw_shadow(g, x0, y0, iw, ih, &r, q); } }
+    if iw <= 0 || ih <= 0 || !visible_in(g, x0, y0, iw, ih) { return; }
+    var bd = border_of(s, bw, open);
+    if has_bg {
+        var hide = r.any && has_border;          // under a border that covers it, the edge of the background must not shine through
+        if hide { for i in 0..4 { let k = bd.s[i]; if bd.w[i] < 2 || (bd.c[i] >> 24) != 255 || k <= BorderStyle.Hidden || k == BorderStyle.Dashed || k == BorderStyle.Dotted || k == BorderStyle.Double { hide = false; } } }
+        _background(p, b, x0, y0, iw, ih, &r, hide, open, ox, oy);
+    }
+    for i in 0..s.nshadow {
+        let q = s.shadow + i;
+        if !q.inset { continue; }
+        var ri = r;
+        radii_inset(&ri, bd.w[0], bd.w[1], bd.w[2], bd.w[3]);
+        let px = x0 + bd.w[3]; let py = y0 + bd.w[0]; let pw = iw - bd.w[1] - bd.w[3]; let ph = ih - bd.w[0] - bd.w[2];
+        let cs = corners_begin(g, px, py, pw, ph, &ri);
+        draw_inset_shadow(g, px, py, pw, ph, &ri, q);
+        corners_end(g, cs);
+    }
+    if !has_border { return; }
+    if legend != null {                          // the border is interrupted by the legend
+        let a = _px(lx + legend.x) - 2; let e = _px(lx + legend.x + legend.w) + 2;
+        let old = g.push_clip(rect(x0, y0, max(a - x0, 0), ih)); draw_border(g, x0, y0, iw, ih, &bd, &r); g.clip = old;
+        g.push_clip(rect(e, y0, max(x1 - e, 0), ih)); draw_border(g, x0, y0, iw, ih, &bd, &r); g.clip = old;
+        g.push_clip(rect(a, y0 + bd.w[0], max(e - a, 0), ih - bd.w[0])); draw_border(g, x0, y0, iw, ih, &bd, &r); g.clip = old;
+        return;
+    }
+    draw_border(g, x0, y0, iw, ih, &bd, &r);
+}
+fn _background(p: *Paint, b: *Box, x: i32, y: i32, w: i32, h: i32, r: *Radii, hide: bool, open: i32, ox: f64, oy: f64) {
+    let s = b.style; let g = p.g;
+    var tmp: [2]BgLayer; var n = 0; let ls = bg_layers(s, &tmp, &n);
+    var any = false; var text = s.bg_clip == 3;
+    for i in 0..n { let l = ls + i; if layer_ready(l) { any = true; if l.clip == 3 { text = true; } } }
+    if !any && s.bg_clip == 0 {
+        if hide { var ra = *r; radii_inset(&ra, 1.0, 1.0, 1.0, 1.0); fill_round(g, x + 1, y + 1, w - 2, h - 2, &ra, s.bg_color); } else { fill_round(g, x, y, w, h, r, s.bg_color); }
+        return;
+    }
+    var bx = _boxes(p, b, x, y, w, h);
+    if open != 0 { for k in 1..3 {
+        if (open & 8) != 0 { let e = bx.x[k] - bx.x[0]; bx.x[k] -= e; bx.w[k] += e; } if (open & 2) != 0 { bx.w[k] = bx.x[0] + bx.w[0] - bx.x[k]; }
+        if (open & 1) != 0 { let e = bx.y[k] - bx.y[0]; bx.y[k] -= e; bx.h[k] += e; } if (open & 4) != 0 { bx.h[k] = bx.y[0] + bx.h[0] - bx.y[k]; }
+    } }
+    // from the lowest up; neighbours that are cut to the same box share the round corners
+    var kind = -1; var cs: *Corners = null; var a: Rect;
+    for var i = n; i >= 0; i-- {                 // n: the colour
+        let l = i < n ? ls + i : null; let k = l != null ? l.clip : s.bg_clip;
+        if k == 3 || (l != null && !layer_ready(l)) || (l == null && (s.bg_color >> 24) == 0) { continue; }
+        if k != kind {
+            corners_end(g, cs); kind = k;
+            var ra = *r;
+            a = rect(_px(bx.x[k]), _px(bx.y[k]), 0, 0); a.w = _px(bx.x[k] + bx.w[k]) - a.x; a.h = _px(bx.y[k] + bx.h[k]) - a.y;
+            if k == 0 && hide { a = rect(x + 1, y + 1, w - 2, h - 2); radii_inset(&ra, 1.0, 1.0, 1.0, 1.0); }
+            else if k > 0 { radii_inset(&ra, a.y - y, x + w - a.x - a.w, y + h - a.y - a.h, a.x - x); }
+            if l == null && !any { fill_round(g, a.x, a.y, a.w, a.h, &ra, s.bg_color); cs = null; kind = -1; continue; }
+            cs = corners_begin(g, a.x, a.y, a.w, a.h, &ra);
+        }
+        if l == null { g.fill(a.x, a.y, a.w, a.h, s.bg_color); } else { paint_layer(g, l, a, &bx, !s.pixelated); }
+    }
+    corners_end(g, cs);
+    if !text { return; }
+    var u = under_begin(g, x, y, w, h);          // background-clip: text: seen through the letters
+    if u.px.len == 0 { return; }
+    if s.bg_clip == 3 { g.fill(x, y, w, h, s.bg_color); }
+    for var i = n - 1; i >= 0; i-- { if (ls + i).clip == 3 { paint_layer(g, ls + i, rect(x, y, w, h), &bx, !s.pixelated); } }
+    let cover = fx_text_cover(p, b, ox, oy, u.r);
+    under_cover(g, &u, cover, 1.0);
+    free(cover);
+}
+fn _outline(p: *Paint, s: *Style, x: f64, y: f64, w: f64, h: f64) { if (s.outline_color >> 24) != 0 && p.ink == 0 { ring_of(p.g, s, x, y, w, h, s.outline_offset, max(_px(s.outline_width), 1), s.outline_color, s.outline_style > BorderStyle.Hidden ? s.outline_style : BorderStyle.Solid as i32); } }
+fn draw_ring(g: *Gfx, s: *Style, x: f64, y: f64, w: f64, h: f64, gap: f64, t: i32, c: u32) { ring_of(g, s, x, y, w, h, gap, t, c, BorderStyle.Solid); }
+fn ring_of(g: *Gfx, s: *Style, x: f64, y: f64, w: f64, h: f64, gap: f64, t: i32, c: u32, style: i32) {
+    let e = gap + t;
+    var r: Radii; var b: Border;
+    radii_of(s, w, h, &r);
+    if r.any { radii_inset(&r, -e, -e, -e, -e); }
+    for i in 0..4 { b.w[i] = t; b.s[i] = style; b.c[i] = c; }
+    let x0 = _px(x - e); let y0 = _px(y - e);
+    draw_border(g, x0, y0, _px(x + w + e) - x0, _px(y + h + e) - y0, &b, &r);
+}
+// A table with collapsed borders: backgrounds first, then the grid lines of all cells.
+fn _table(p: *Paint, b: *Box, x: f64, y: f64) {
+    for var c = b.first; c != null; c = c.next { if (c.flags & (Bf.Float | Bf.Layer)) == 0 && !_no_box(p, b, c) { _block(p, b, c, x, y); } }
+    let t = b.tab;
+    if p.ink != 0 { return; }
+    for &c in t.cells {
+        let q = c.box;
+        if !q.style.visible || (q.flags & Bf.Layer) != 0 { continue; }
+        var ox = 0.0; var oy = 0.0;
+        var u = q; while u != b && u != null { ox += u.x; oy += u.y; u = u.parent; }
+        let x0 = _px(x + ox); let y0 = _px(y + oy); let x1 = _px(x + ox + q.w); let y1 = _px(y + oy + q.h);
+        if !visible_in(p.g, x0 - 20, y0 - 20, x1 - x0 + 40, y1 - y0 + 40) { continue; }
+        let lt = _half(c.bw[3]); let tp = _half(c.bw[0]); let rt = _more(c.bw[1]); let bt = _more(c.bw[2]);
+        // a cell draws its upper and left lines; the others only where nobody else does
+        for i in 0..4 {
+            let w = c.bw[i] as i32;
+            if w <= 0 || c.bs[i] <= BorderStyle.Hidden || (i == 1 && c.col + c.cs < t.cols.len && _neighbour(t, c.row, c.col + c.cs)) || (i == 2 && c.row + c.rs < t.rows.len && _neighbour(t, c.row + c.rs, c.col)) { continue; }
+            var bd: Border; var none: Radii;
+            bd.w[i] = w; bd.s[i] = c.bs[i]; bd.c[i] = c.bc[i];
+            match i {
+                0 => _straight_line(p.g, &bd, 0, x0 - lt, y0 - tp, x1 - x0 + lt + rt),
+                1 => _straight_line(p.g, &bd, 1, x1 + rt - w, y0 - tp, y1 - y0 + tp + bt),
+                2 => _straight_line(p.g, &bd, 2, x0 - lt, y1 + bt - w, x1 - x0 + lt + rt),
+                else => _straight_line(p.g, &bd, 3, x0 - lt, y0 - tp, y1 - y0 + tp + bt)
+            }
+        }
+    }
+}
+fn _half(w: f64) -> i32 { return floor(w / 2) as i32; }
+fn _more(w: f64) -> i32 { return w as i32 - floor(w / 2) as i32; }
+fn _neighbour(t: *Table, r: i32, k: i32) -> bool { let q = &t.rows[r]; return q.last > q.first; }
+fn _straight_line(g: *Gfx, b: *Border, i: i32, x: i32, y: i32, n: i32) { border_line(g, b, i, x, y, n); }
+
+// ---- lines of text ----------------------------------------------------------------------------------------------------------
+fn _lines(p: *Paint, c: *Box, x: f64, y: f64, from: i32, to: i32, layer: *Box) {         // to < 0: everything
+    let g = p.g;
+    let top = g.clip.y - g.oy - y; let bottom = top + g.clip.h;
+    var lo = 0; var hi = c.lines.len; let pad = c.lpad + 1;            // the first line that may reach into the clip
+    while lo < hi { let m = (lo + hi) / 2; if c.lines[m].y + c.lines[m].h + pad < top { lo = m + 1; } else { hi = m; } }
+    let has = layer != null || c.first != null;
+    for k in lo..c.lines.len {
+        let l = &c.lines[k];
+        if l.y - pad > bottom { break; }
+        if l.block != null {
+            let q = l.block;
+            if (q.flags & Bf.Layer) != 0 || lay_holder(q, c) != layer { continue; }
+            if layer != null { _whole(p, q, x + q.x, y + q.y); }
+            else if !_atomic(c, q) && _seen(p, q, x + q.x, y + q.y) { _texts(p, q, x + q.x, y + q.y); if (q.flags & Bf.Marker) != 0 && q.style.visible { _marker(p, q, x + q.x, y + q.y); } }
+            continue;
+        }
+        var i = max(l.a, from);
+        let end = to >= 0 ? min(l.b, to) : l.b;
+        while i < end {
+            let f = &c.frags[i]; let b = f.box;
+            if (f.flags & Fg.Box) != 0 {
+                if (b.flags & Bf.Layer) != 0 && b != layer { while i < end && lay_in(c.frags[i].box, b) { i++; } continue; }
+                if b.style.visible { _surface(p, b, false, x + f.x, y + f.y, f.w, f.h, _open(f), null, 0.0, false, x, y); if b.style.outline_width > 0 { _outline(p, b.style, x + f.x, y + f.y, f.w, f.h); } }
+            } else if (f.flags & (Fg.Text | Fg.Gone)) == Fg.Text { if b.style.visible { _text(p, c, f, l, x, y); } }
+            else if (f.flags & (Fg.Atom | Fg.Gone)) == Fg.Atom && (b.flags & Bf.Layer) == 0 { _whole(p, b, x + b.x, y + b.y); }
+            i++;
+        }
+    }
+}
+fn lay_in(b: *Box, top: *Box) -> bool { var q = b; while q != null { if q == top || (q.orig != null && q.orig == top) { return true; } if q.kind != Bk.Inline && q.kind != Bk.Text && q != b { return false; } q = q.parent; } return false; }
+
+// Collects the decoration lines that apply to text inside `b`.
+fn _find_deco(p: *Paint, b: *Box) {
+    if p.deco_of == b { return; }
+    p.deco_of = b; p.decos = 0;
+    var q = b;
+    while q != null {
+        let s = q.style;
+        if (q.flags & Bf.Anon) == 0 && s.decoration != 0 {
+            let c = (s.deco_color >> 24) != 0 ? s.deco_color : s.has_text_fill ? s.text_fill : s.color;
+            for i in 0..3 { if (s.decoration & (1 << i)) != 0 && (p.decos & (1 << i)) == 0 {
+                p.decos |= 1 << i;
+                p.deco[i] = TextDeco { c: c, style: s.deco_style, t: s.deco_thick.kind == LenKind.Px ? max(len_of(&s.deco_thick, s.font_size), 0.01) : 0.0, auto: s.deco_offset.kind != LenKind.Px, off: s.deco_offset.kind == LenKind.Px ? len_of(&s.deco_offset, s.font_size) : 0.0 };
+            } }
+        }
+        if (q.flags & (Bf.Abs | Bf.Float)) != 0 || ((q.flags & Bf.InlineLevel) != 0 && q.kind != Bk.Inline) { break; }
+        q = q.parent;
+    }
+}
+// Line number i (underline, overline, through) along text of w pixels that begins at x0 with its baseline at base.
+fn _deco(p: *Paint, i: i32, f: *Frag, x0: i32, base: i32, w: i32) {
+    if (p.decos & (1 << i)) == 0 || w <= 0 { return; }
+    let g = p.g; let d = &p.deco[i]; let ft = f.box.font; let c = p.ink != 0 ? p.ink : d.c;
+    let t = d.t > 0 ? max(_px(d.t), 1) : max(ft.size / 14, 1);
+    let more = d.style == 1 ? t * 2 : d.style == 4 ? wave_height(t) - t : 0;           // a double line needs more room, away from the text
+    let y = i == 0 ? base + (d.auto ? max(ft.size / 9, 2) : _px(d.off)) : i == 1 ? base - ft.ascent - more : base - ft.xheight / 2 - t / 2 - more / 2;
+    if i != 0 || d.style == 4 { deco_line(g, x0, y, w, t, d.style, c, x0); return; }
+    // an underline leaves room for the tails of letters
+    let b = f.box; var r: Run; var pen = x0 as f64; var at = x0;
+    run_start(&r, b, f.a, f.b, f.pen, f.gap);
+    while run_next(&r) {
+        if r.code > ' ' && r.code != 0xA0 {
+            let q = ft.glyph(r.code); let r0 = max(y - base + q.y - 1, 0); let r1 = min(y - base + q.y + t + more + 1, q.h);
+            if r0 < r1 && q.mask != null && q.w < ft.size * 2 && q.y > 0 {
+                var a = q.w; var e = -1;
+                for j in r0..r1 { for k in 0..q.w { if q.mask[j * q.w + k] > 40 { a = min(a, k); e = max(e, k); } } }
+                if e >= a { let px = _px(pen) + q.x; let to = px + a - max(t, 1); if to > at { deco_line(g, at, y, to - at, t, d.style, c, x0); } at = max(at, px + e + 1 + max(t, 1)); }
+            }
+        }
+        pen += r.adv;
+    }
+    if at < x0 + w { deco_line(g, at, y, x0 + w - at, t, d.style, c, x0); }
+}
+const PAINT_SELECT = 0x70F09A2E;                 // tint over selected text (AABBGGRR, see _text)
+const _DOWN = Fg.Down as i32; const _UP = Fg.Up as i32;
+// Text that runs up or down the page: what is under it is copied to a sheet turned by 90 degrees, the text is drawn
+// there as if it were level, and the sheet is turned back.
+fn _turned_text(p: *Paint, c: *Box, f: *Frag, l: *LineBox, x: f64, y: f64) {
+    let g = p.g; let down = (f.flags & _DOWN) != 0; let b = f.box; let s = b.style; let t = &g.s;
+    let m = _px(_shadow_reach(s)) + _px(lay_backwards(f));
+    let bx = _px(x + f.base); let y0 = _px(y + f.y); let y1 = _px(y + f.y + f.h); let x0 = _px(x + f.x);
+    let r = rect_and(g.clip, rect(x0 - m + g.ox, y0 - m + g.oy, _px(f.w) + m * 2, y1 - y0 + m * 2));
+    if r.w <= 0 || r.h <= 0 || !image_room(r.w as f64 * r.h * 4) { return; }
+    let px = new [r.w * r.h]u32; let rx = r.x - g.ox; let ry = r.y - g.oy;
+    var sheet = Surface { px: px.ptr, w: r.h, h: r.w, stride: r.h }; var q = gfx_on(&sheet);
+    if down { q.ox = y0 - ry; q.oy = rx + r.w - bx; } else { q.ox = ry + r.h - y1; q.oy = bx - rx; }        // where the baseline begins on the sheet
+    _turn_over(t.px + (r.y * t.stride + r.x), t.stride, px.ptr, r.w, r.h, down, true);
+    var level = *f; level.flags &= ~(_DOWN | _UP); level.x = 0; level.y = 0; level.base = 0; level.w = f.h; level.h = f.w;
+    var line = *l; line.y = down ? f.base - f.x - f.w : f.x - f.base; line.h = f.w;
+    var box: Box; var st: Style; let sh = s.ntext_shadow > 0 ? new [s.ntext_shadow]Shadow : slice_of(null as *Shadow, 0);
+    if sh.len > 0 {                              // shadows fall where they fall on the page
+        for i in 0..sh.len { sh[i] = s.text_shadow[i]; let u = sh[i].x; sh[i].x = down ? sh[i].y : -sh[i].y; sh[i].y = down ? -u : u; }
+        box = *b; st = *s; st.text_shadow = sh.ptr; box.style = &st; level.box = &box;
+    }
+    let keep = *p; p.g = &q; p.log = null; p.deco_of = null;
+    _text(p, c, &level, &line, 0.0, 0.0);
+    *p = keep; p.deco_of = null;
+    _turn_over(t.px + (r.y * t.stride + r.x), t.stride, px.ptr, r.w, r.h, down, false);
+    free(px); if sh.len > 0 { free(sh); }
+}
+fn _turn_over(d: *u32, stride: i32, s: *u32, w: i32, h: i32, down: bool, there: bool) {      // w x h pixels of the page at d <-> a sheet h wide
+    for j in 0..h {
+        let a = d + j * stride; var q = s + (down ? (w - 1) * h + j : h - 1 - j); let step = down ? -h : h;
+        for i in 0..w { if there { *q = a[i]; } else { a[i] = *q; } q = q + step; }
+    }
+}
+fn _shadow_reach(s: *Style) -> f64 { var far = 24.0; for i in 0..s.ntext_shadow { let q = s.text_shadow + i; far = max(far, max(abs(q.x as f64), abs(q.y as f64)) + q.blur * 1.5 + 4); } return far; }
+fn _text(p: *Paint, c: *Box, f: *Frag, l: *LineBox, x: f64, y: f64) {
+    if (f.flags & (_DOWN | _UP)) != 0 { _turned_text(p, c, f, l, x, y); return; }
+    let b = f.box; let s = b.style; let g = p.g; let ft = b.font;
+    let base = _px(y + f.base); let x0 = _px(x + f.x);
+    let up = _px(_shadow_reach(s)); let out = up + _px(lay_backwards(f));       // how far something may stick out of the piece
+    if base + ft.descent + 2 < g.clip.y - g.oy - up || base - ft.ascent - 2 > g.clip.y + g.clip.h - g.oy + up || min(x0, x0 + _px(f.w)) > g.clip.x + g.clip.w - g.ox + out || max(x0, x0 + _px(f.w)) < g.clip.x - g.ox - out { return; }
+    // selection behind the text
+    var sa = 0; var se = 0; var chosen: *Style = null;                 // selected from sa to se in pixels; ::selection
+    if p.sel != null && b.node != null && b.seq >= p.s0 && b.seq <= p.s1 && p.ink == 0 && b.style.user_select {
+        let from = b.node == p.sel.a ? max(p.sel.ao, f.a) : f.a; let to = b.node == p.sel.b ? min(p.sel.bo, f.b) : f.b;
+        if from < to || (from <= f.b && to >= f.b && f.b > f.a && b.node != p.sel.b) {
+            let u = lay_frag_x(f, from); let v = lay_frag_x(f, to); var a = min(u, v); var e = max(u, v);
+            if to >= f.b { if f.pen <= PEN_BACK { a = min(a, 0.0); } else { e = max(e, f.w as f64); } }
+            for var q = b.node; q != null && chosen == null; q = q.parent { chosen = q.selection; }
+            sa = _px(x + f.x + a); se = max(_px(x + f.x + e), sa + 1);
+            g.fill(sa, _px(y + l.y), se - sa, _px(y + l.y + l.h) - _px(y + l.y), chosen == null ? PAINT_SELECT : chosen.bg_color);
+        }
+    }
+    _find_deco(p, b.parent);
+    let w = _px(x + f.x + f.w) - x0;
+    if p.ink != 0 { _deco(p, 0, f, x0, base, w); _deco(p, 1, f, x0, base, w); _glyphs(g, f, x0, base, p.ink); _deco(p, 2, f, x0, base, w); return; }
+    for var i = s.ntext_shadow - 1; i >= 0; i-- {
+        let q = s.text_shadow + i;
+        if (q.color >> 24) == 0 { continue; }
+        if q.blur < 0.5 { _glyphs(g, f, x0 + _px(q.x), base + _px(q.y), q.color); } else { fx_soft_text(g, f, x0 + _px(q.x), base + _px(q.y), w, q.color, min(q.blur / 2, 100.0)); }
+    }
+    _deco(p, 0, f, x0, base, w); _deco(p, 1, f, x0, base, w);
+    let c = s.has_text_fill ? s.text_fill : s.color;
+    if s.text_stroke > 0 && chosen == null { fx_outlined(g, f, x0, base, w, c, s.text_stroke_color != 0 ? s.text_stroke_color : s.color, s.text_stroke); _deco(p, 2, f, x0, base, w); return; }
+    let note = p.log != null && chosen == null && log_text(p, f, x0, base, w);
+    if chosen != null && chosen.color != s.color {         // the selected part in a colour of its own
+        let old = g.clip;
+        for k in 0..3 { let a = k == 0 ? x0 - 1000 : k == 1 ? sa : se; let e = k == 0 ? sa : k == 1 ? se : x0 + w + 1000; g.push_clip(rect(a, base - 5000, e - a, 10000)); _glyphs(g, f, x0, base, k == 1 ? chosen.color : c); g.clip = old; }
+    } else { _glyphs(g, f, x0, base, c); if note { log_end(p, c); } }
+    _deco(p, 2, f, x0, base, w);
+}
+fn glyphs_of(g: *Gfx, f: *Frag, x: i32, y: i32, c: u32) { _glyphs(g, f, x, y, c); }
+fn _glyphs(g: *Gfx, f: *Frag, x: i32, y: i32, c: u32) {
+    let b = f.box; let ft = b.font;
+    var r: Run;
+    run_start(&r, b, f.a, f.b, f.pen, f.gap);
+    let end = g.clip.x + g.clip.w - g.ox + ft.size / 4;
+    var pen = x as f64;
+    while run_next(&r) {
+        if r.code > ' ' && r.code != 0xA0 { let px = _px(pen); if px <= end { g.glyph(px, y, r.code, ft, c); } else if b.style.letter_spacing >= 0 && b.style.word_spacing >= 0 { return; } }
+        pen += r.adv;
+    }
+}
+
+// ---- the selection as text ------------------------------------------------------------------------------------------------------
+fn selection_text(doc: *Doc, sel: *Selection, sb: *StrBuf) {         // as copied to the clipboard
+    let l = lay_find(doc);
+    if l == null || sel == null || !sel.on || sel.a == null || sel.b == null { return; }
+    lay = l;
+    var last: *Box = null; var lines = -1;       // block and line of the text before
+    var n = sel.a;
+    loop {
+        let b = n.type_ == NodeType.Text ? n.box as *Box : null;
+        if b != null && b.f1 > b.f0 {
+            let c = lay_block_of(b);
+            if last != null && last != c { var u = c; let cell = last.parent != null && _cell_of(last) != null && _cell_of(c) != null && _cell_of(last) != _cell_of(c) && _cell_of(last).parent == _cell_of(c).parent; sb.add(cell ? "\t" : "\n"); u = null; }
+            else if last == c {                  // a <br> between them?
+                for k in max(lines, 0)..b.f0 { if (c.frags[k].flags & Fg.Br) != 0 { sb.add("\n"); } }
+            }
+            let from = n == sel.a ? sel.ao : 0; let to = n == sel.b ? sel.bo : b.text.len;
+            let keep = !lay_collapses(b.style);
+            for i in b.f0..min(b.f1, c.frags.len) {
+                let f = &c.frags[i];
+                if f.box != b { continue; }
+                if from > f.b || to < f.a { continue; }
+                if f.a > 0 && i > b.f0 && from < f.a && sb.len > 0 && sb.data[sb.len - 1] > ' ' && f.a > 0 && is_space(b.text[f.a - 1]) { sb.add_byte(keep && _newline_before(b.text, f.a) ? '\n' : ' '); }
+                var r: Run;
+                run_start(&r, b, max(from, f.a), min(to, f.b), 0.0, 0.0);
+                while run_next(&r) { if r.code == 0 { if keep && b.text[r.at] == '\t' { sb.add("\t"); } continue; } if r.code == ' ' && !keep && sb.len > 0 && sb.data[sb.len - 1] <= ' ' { continue; } sb.add_char(r.code == 0xA0 ? ' ' : r.code); }
+            }
+            if n != sel.b && !keep && b.text.len > 0 && is_space(b.text[b.text.len - 1]) && sb.len > 0 && sb.data[sb.len - 1] > ' ' { sb.add(" "); }
+            last = c; lines = b.f1;
+        }
+        if n == sel.b { break; }
+        n = dom_next(n, doc.root, false);
+        if n == null { break; }
+    }
+}
+fn _newline_before(t: str, i: i32) -> bool { var k = i - 1; while k >= 0 && is_space(t[k]) { if t[k] == '\n' { return true; } k--; } return false; }
+fn _cell_of(b: *Box) -> *Box { var q = b; while q != null && q.kind != Bk.Cell { q = q.parent; } return q; }

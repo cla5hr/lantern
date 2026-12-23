@@ -1,0 +1,1987 @@
+// The cascade: which declarations apply to an element, and the finished struct Style of every element.
+//
+// All rules of a document are kept in one list sorted by weight, reached through the id, class or tag their last
+// compound asks for. Elements that match the same rules and inherit the same values share one Style. After a
+// change only elements that can look different are visited: dom.tlw reports every change to _hook, which knows which
+// names the selectors mention and how far each reaches (the element, what is in it, its siblings).
+//
+// Styles live in a "generation", an arena. When it has grown large everything is computed anew into a fresh
+// one, and the old one is freed two updates later.
+import "moth/css.tlw";
+
+struct _Entry { rule: *CssRule, o: *SelComplex, level: i32, boxed: bool, sheet: i32 }      // boxed: inside @container; sheet: _Seen.id
+// An entry in the list of a name: elements only look through the lists of the names they have. next: index + 1; rest: what the
+// name leaves to be tested, 0 nothing, 1 what stands to the left, 2 all of it; need: places in _bloom that must not be empty.
+struct _Link { e: i32, next: i32, rest: i32, pseudo: i32, boxed: bool, sheet: i32, need: [4]i32 }
+struct _Block { d: []CssDecl, text: str, hash: u32, next: *_Block, parental: bool }       // declarations of a style attribute or of attributes like bgcolor
+// Custom properties, sorted by name. A page may have a thousand of them at its root and change a few further in: these are kept
+// as what differs from a large set, the base (which has none itself). Equal sets are the same object.
+struct _Env { base: *_Env, names: []i32, vals: []str, hash: u32, next: *_Env, local: bool }
+struct _Vars { hash: u32, up: *_Env, ranks: []i32, env: *_Env, next: *_Vars }              // what rules make of a set
+struct _Done { raw: *CssRaw, text: str, d: []CssDecl, next: *_Done }                       // a value with var() in it: its text after the replacements, and what that means
+struct _Inh { hash: u32, st: *Style, id: i32, next: *_Inh }                               // sets of inherited values
+struct _Rec { hash: u32, next: *_Rec, ranks: []i32, hints: *_Block, inline_: *_Block, inh: i32, from: *Style, ctx: i32, st: *Style }
+const _BUCKETS = 2048;
+struct _Gen { ar: Arena, blocks: [256]*_Block, envs: [256]*_Env, vars: [256]*_Vars, done: [512]*_Done, inhs: [256]*_Inh, ninh: i32, recs: [_BUCKETS]*_Rec }      // recs last: the compiler cannot reach fields behind it
+struct _State { kind: i32, key: i32, how: i32 }  // a :hover, :active or :focus in a selector: which elements it is about and what it reaches
+// id: 0 ours, 1 the document's, others belong to shadow trees; sheets with the same text (every element of a kind brings its own)
+// have one id, `twin` for all but the first.
+struct _Seen { sh: *Sheet, version: i32, on: bool, id: i32, twin: bool }
+struct _Tree { ids: Vec<i32> }                   // hangs at a shadow root's inline_: the sheets that are about it
+struct _Box { n: *Node, w: f64, h: f64, units: bool, asked: Vec<_Asked> }                  // units: cqw and the like were used
+struct _Asked { c: *CssCond, hit: bool }
+enum _How { Self = 1, Below = 2, Next = 4, NextBelow = 8, All = 16 }                      // what a change to an element can reach
+struct _Styles {
+    doc: *Doc, vw: i32, vh: i32, quirks: bool, url: str,
+    seen: Vec<_Seen>, entries: Vec<_Entry>, links: Vec<_Link>, by_id: []i32, by_class: []i32, by_tag: []i32, by_attr: []i32, any: i32, hosts: i32, slotted: i32, trees: Vec<*Node>, now: *Node, top_in: i32, top: i32,       // top: level of rules outside of layers
+    names: []u8, states: Vec<_State>,            // names: _How bits for every id, class and attribute name
+    other: i32, after_: i32, before_: i32, ends: i32, empty: i32, target: i32, has: bool,                           // _How bits: form states; siblings in front of / behind the element counted; :last-child; :empty; :target
+    frames: Vec<CssFrames>, regs: Map<i32, CssReg>, local_vars: bool,
+    gen: *_Gen, old: *_Gen, older: *_Gen,
+    hover: Vec<*Node>, active: Vec<*Node>, focus: *Node, focus_shown: *Node, rem: f64, zoom: f64, inherits: bool, counters: bool, marked: bool, auto_dir: bool,
+    boxes: Vec<_Box>,                            // the containers whose size counted in the last update
+    worst: i32,                                  // the largest _differs of this update
+    size: i32,                                   // of the generation when everything in it was new
+    computed: i32, visited: i32                  // for tests and tuning
+}
+var _init: Style;                                // initial values
+var _ua: *Sheet; var _ua_quirks: *Sheet;
+var _hint_names: []bool;                      // by attribute name
+var _alink: i32;
+
+fn _start() {
+    let s = &_init;
+    s.color = 0xFF000000; s.font_size = 16; s.font_weight = 400; s.text_align = TextAlign.Start; s.visible = true; s.cursor = -1; s.pointer_events = true; s.user_select = true;
+    s.fill = 0xFF000000; s.stroke_width = 1; s.tab_size = 8;
+    s.display = Display.Inline; s.z_auto = true; s.opacity = 1; s.width = len_auto(); s.height = len_auto(); s.min_width = len_auto(); s.min_height = len_auto();
+    s.max_width.kind = LenKind.None; s.max_height.kind = LenKind.None;
+    for i in 0..4 { s.inset[i] = len_auto(); s.border_width[i] = 3; }
+    s.outline_width = 3; s.rule_width = 3; s.column_w = len_auto(); s.contain_w = len_auto(); s.contain_h = len_auto(); s.deco_thick = len_auto(); s.deco_offset = len_auto(); s.obj_x.pct = 50; s.obj_y.pct = 50; s.row_gap = len_auto(); s.col_gap = len_auto(); s.bg_repeat = 3; s.bg_w = len_auto(); s.bg_h = len_auto();
+    s.align_self = Al.Auto; s.justify_self = Al.Auto; s.shrink = 1; s.basis = len_auto(); s.scale = 1; s.origin_x.pct = 50; s.origin_y.pct = 50; s.auto_rows.kind = 2; s.auto_rows.size.kind = LenKind.Auto; s.auto_cols = s.auto_rows;
+    let text: str = embed("moth/default.css");
+    let cut = str_find(text, "@layer quirks;", 0);
+    let d = doc_new(""); let q = doc_new("");
+    q.quirks = true;
+    _ua = css_parse(d, text[..cut], ""); _ua_quirks = css_parse(q, text[cut + 14..], "");
+    css_counter_text = _counter_text; css_style_query = _style_query;
+    let hints = ["bgcolor", "background", "text", "width", "height", "border", "align", "valign", "nowrap", "color", "size", "face", "clear", "type", "hspace", "vspace", "bordercolor", "cellpadding", "cellspacing", "noshade", "topmargin", "leftmargin", "marginwidth", "marginheight", "dir"];
+    for w in hints { name_id(w); }
+    _alink = name_id("alink");
+    _hint_names = new [name_count()]bool;
+    for w in hints { _hint_names[name_id(w)] = true; }
+    _hint_names[Tag.Link] = true; _hint_names[_alink] = true;
+}
+
+// ---- index of the rules ------------------------------------------------------------------------------------------
+struct _Layer { name: i32, parent: i32, level: i32 }
+fn _layer_add(v: *Vec<_Layer>, name: i32) -> i32 {             // index; makes the layers around it too
+    for i in 0..v.len { if v.data[i].name == name { return i; } }
+    let s = name_of(name);
+    let dot = str_rfind_char(s, '.');
+    let p = dot > 0 ? _layer_add(v, name_any(s[..dot], false)) : -1;
+    v.push(_Layer { name: name, parent: p });
+    return v.len - 1;
+}
+fn _layer_levels(v: *Vec<_Layer>, parent: i32, level: *i32) {  // layers inside another come before what is directly in it
+    for i in 0..v.len { if v.data[i].parent == parent { _layer_levels(v, i, level); v.data[i].level = *level; *level = *level + 1; } }
+}
+fn _sheet_on(sx: *_Styles, sh: *Sheet) -> bool {
+    var n = 0;
+    for var s = sh; s != null && n < 50; s = s.parent { if s.disabled || (s.media.len > 0 && !css_media(s.media, sx.vw, sx.vh)) { return false; } n++; }
+    return true;
+}
+fn _cond_on(sx: *_Styles, c: *CssCond, stamp: i32) -> bool {
+    if c == null { return true; }
+    if c.seen != stamp { c.seen = stamp; c.hit = css_cond_holds(c, sx.vw, sx.vh); }
+    return c.hit;
+}
+var _stamp: i32;
+fn _entry_less(a: *_Entry, b: *_Entry) -> bool { return a.level != b.level ? a.level < b.level : a.o.spec < b.o.spec; }
+fn _index(sx: *_Styles) {
+    let d = sx.doc;
+    _stamp++;
+    let stamp = _stamp;
+    sx.entries.clear(); sx.states.clear(); sx.frames.clear(); sx.regs.clear();
+    sx.any = 0; sx.hosts = 0; sx.slotted = 0; sx.other = 0; sx.after_ = 0; sx.before_ = 0; sx.ends = 0; sx.empty = 0; sx.target = 0; sx.has = false; sx.inherits = false; sx.local_vars = false;
+    if sx.names.len > 0 { free(sx.names); free(sx.by_id); free(sx.by_class); free(sx.by_tag); free(sx.by_attr); }
+    var layers: Vec<_Layer>; var inner: Vec<_Layer>;             // inner: those of all shadow trees
+    let ids = _sheet_ids(sx);
+    for &q in sx.seen.items() {
+        if !q.on || q.twin { continue; }
+        let v = q.id == 1 ? &layers : &inner;
+        if q.sh.layer != 0 { _layer_add(v, q.sh.layer); }
+        for &l in q.sh.layers.items() { if _cond_on(sx, l.cond, stamp) { _layer_add(v, css_layer_in(q.sh.layer, l.name)); } }
+    }
+    var level = 2;                               // 0: ours, 1: attributes like bgcolor
+    if ids > 1 { _layer_levels(&inner, -1, &level); sx.top_in = level; level++; }          // what the document says about a host counts more than what its shadow tree says
+    _layer_levels(&layers, -1, &level);
+    sx.top = level;
+    _add_rules(sx, _ua, 0, 0, stamp, null, 0);
+    if sx.quirks { _add_rules(sx, _ua_quirks, 0, 0, stamp, null, 0); }
+    for &q in sx.seen.items() { if q.on && !q.twin { _add_rules(sx, q.sh, q.id == 1 ? sx.top : sx.top_in, q.sh.layer, stamp, q.id == 1 ? &layers : &inner, q.id); } }
+    layers.free(); inner.free();
+    sort(sx.entries.items(), _entry_less);       // stable: equal weights stay in order
+    let n = name_count();
+    sx.names = new [n]u8; sx.by_id = new [n]i32; sx.by_class = new [n]i32; sx.by_tag = new [n]i32; sx.by_attr = new [n]i32;
+    sx.links.clear();
+    for var i = sx.entries.len - 1; i >= 0; i-- {
+        let last = sx.entries.data[i].o.last; let s = last.first; let one = s != null && s.next == null;
+        var k = css_key(last);
+        if last.comb == SelComb.Slot || _of_host(last) { let head = last.comb == SelComb.Slot ? &sx.slotted : &sx.hosts; _link(sx, 0, i, last.comb == SelComb.Slot ? 2 : 3); let l = sx.links.last(); sx.any = l.next; l.next = *head; *head = sx.links.len; continue; }
+        if k == 0 { for var a = s; a != null; a = a.next { if a.kind == SelK.Attr { k = a.name | 0x40000000; break; } } }
+        if k == 0 && one && s.kind == SelK.Is {  // :where(.a, .b): in the lists of both
+            var all = true;
+            for var c = s.sub.first; c != null; c = c.next { if css_key(c.last) == 0 { all = false; } }
+            if all { for var c = s.sub.first; c != null; c = c.next { _link(sx, css_key(c.last), i, 2); } continue; }
+        }
+        _link(sx, k, i, !one || k == 0 || k >> 28 == 4 || sx.entries.data[i].o.scope != null ? 2 : last.left != null ? 1 : 0);
+    }
+    _deps_left = 200000;
+    for &e in sx.entries.items() {
+        _deps(sx, e.o, _How.Self);
+        for var s = e.o.scope; s != null; s = s.outer { for l in [s.root, s.limit] { for var c = l != null ? l.first : null; c != null; c = c.next { _deps(sx, c, _How.Self | _How.Below); } } }
+        if e.rule.from_parent { sx.inherits = true; }
+        if e.rule.attrs { for &x in e.rule.decls { if (x.prop == CssP.Content && x.kind == CssV.Raw) || x.kind == CssV.Var || (x.prop == CssP.Custom && x.p != null) { let t = (x.p as *CssRaw).t; for i in 1..t.len { if t[i - 1].kind == CssT.Func && str_eq_fold(t[i - 1].s, "attr") && t[i].kind == CssT.Ident { let a = name_any(t[i].s, true); if a < n { sx.names[a] |= _How.Self; } } } } } }
+    }
+    if _deps_left <= 0 { memfill(sx.names, 255, n); sx.has = true; }
+}
+fn _of_host(k: *SelCompound) -> bool { for var s = k.first; s != null; s = s.next { if s.kind == SelK.Host { return true; } } return false; }
+// Which sheets are about which trees. Returns the largest id.
+var _on: Vec<bool>;                              // by _Seen.id: is this sheet about the tree sx.now (null: the document)?
+fn _sheet_ids(sx: *_Styles) -> i32 {
+    for t in sx.trees.items() { let q = t.inline_ as *_Tree; if q != null { q.ids.free(); free(q); t.inline_ = null; } }
+    sx.trees.clear(); sx.now = null;
+    var ids = 1; var known: Map<i32, i32>;       // hash of a text -> its place in seen, + 1
+    for i in 0..sx.seen.len {
+        let q = &sx.seen.data[i]; q.id = 1;
+        if !sx.doc.shadowed || !q.on { continue; }
+        var top = q.sh; while top.parent != null { top = top.parent; }
+        let own = top.owner != null ? shadow_root(top.owner) : null;
+        if own == null && top.roots.len == 0 { continue; }
+        let h = str_hash(q.sh.text) as i32; let p = known.get(h);
+        let f = p != null ? &sx.seen.data[*p - 1] : null;
+        if f != null && f.sh.text == q.sh.text && (f.sh == q.sh || (f.version == 0 && q.version == 0 && f.sh.url == q.sh.url && f.sh.media == q.sh.media && f.sh.layer == q.sh.layer)) { q.id = f.id; q.twin = true; }
+        else { ids++; q.id = ids; if p == null { known.put(h, i + 1); } }
+        if own != null { _about(sx, own, q.id); }
+        for r in top.roots.items() { _about(sx, r, q.id); }
+    }
+    known.free();
+    _on.clear(); for i in 0..ids + 1 { _on.push(i < 2); }
+    if sx.doc.root.inline_ != null { for k in (sx.doc.root.inline_ as *_Tree).ids.items() { _on.data[k] = true; } }
+    return ids;
+}
+fn _about(sx: *_Styles, root: *Node, id: i32) {
+    if root.inline_ == null { root.inline_ = new _Tree; sx.trees.push(root); }
+    (root.inline_ as *_Tree).ids.push(id);
+}
+fn _enter(sx: *_Styles, root: *Node) {           // from now on it is about elements of this tree
+    if root == sx.now { return; }
+    for on in [false, true] {
+        let r = sx.now == null ? sx.doc.root : sx.now; let t = r.inline_ as *_Tree;
+        if sx.now == null { _on.data[1] = on; }
+        if t != null { for k in t.ids.items() { _on.data[k] = on; } }
+        if !on { sx.now = root; }
+    }
+}
+fn _link(sx: *_Styles, k: i32, i: i32, rest: i32) {
+    let name = k & 0xFFFFFFF; let e = &sx.entries.data[i];
+    let head = k == 0 ? &sx.any : k >> 28 == 4 ? &sx.by_attr[name] : k >> 28 == 3 ? &sx.by_id[name] : k >> 28 == 2 ? &sx.by_class[name] : &sx.by_tag[name];
+    let l = sx.links.add();
+    l.e = i; l.next = *head; l.rest = rest; l.pseudo = e.o.pseudo; l.boxed = e.boxed; l.sheet = e.sheet;
+    for q in 0..4 { l.need[q] = e.o.need[q] != 0 ? _slot(e.o.need[q]) : 4096; }
+    *head = sx.links.len;
+}
+fn _add_rules(sx: *_Styles, sh: *Sheet, plain: i32, outer: i32, stamp: i32, layers: *Vec<_Layer>, id: i32) {
+    for r in sh.rules.items() {
+        if !_cond_on(sx, r.cond, stamp) { continue; }
+        var level = plain; let boxed = r.cond != null && css_cond_contained(r.cond);
+        let l = css_layer_in(outer, r.layer);
+        if l != 0 && layers != null { level = layers.data[_layer_add(layers, l)].level; }
+        for var o = r.sel.first; o != null; o = o.next { if o.pseudo != SelPseudo.Other { sx.entries.push(_Entry { rule: r, o: o, level: level, boxed: boxed, sheet: id }); } }
+    }
+    for &f in sh.frames.items() { if _cond_on(sx, f.cond, stamp) { sx.frames.push(*f); } }
+    for &g in sh.regs.items() { sx.regs.put(g.name, *g); if !g.inherits { sx.local_vars = true; } }
+}
+// Notes for every name in a selector what a change of it reaches. how: the same for the element the compound is about.
+var _deps_left: i32;
+fn _deps(sx: *_Styles, o: *SelComplex, start: i32) {
+    var how = start;
+    for var k = o.last; k != null; k = k.left {
+        let key = css_key(k);
+        for var s = k.first; s != null; s = s.next {
+            _deps_left--;
+            if _deps_left <= 0 { return; }
+            match s.kind {
+                SelK.Id, SelK.Class, SelK.Attr => { sx.names[s.name] |= how; }
+                SelK.Hover, SelK.Active, SelK.Focus, SelK.FocusIn, SelK.FocusShow => {
+                    var have = false;
+                    for &q in sx.states.items() { if q.kind == s.kind && q.key == key { q.how |= how; have = true; break; } }
+                    if !have { sx.states.push(_State { kind: s.kind, key: key, how: how }); }
+                }
+                SelK.Nth => {
+                    if (s.op & 1) != 0 { if s.sub == null && s.op == 1 && s.a == 0 && s.b == 1 { sx.ends |= how; } else { sx.after_ |= how; } } else { sx.before_ |= how; }
+                    for var c = s.sub != null ? s.sub.first : null; c != null; c = c.next { _deps(sx, c, how | (how == _How.Self ? _How.Next : _How.NextBelow)); }
+                }
+                SelK.Only => { sx.after_ |= how; sx.before_ |= how; }
+                SelK.Is, SelK.Not => { for var c = s.sub.first; c != null; c = c.next { _deps(sx, c, how); } }
+                SelK.Host => { for var c = s.sub != null ? s.sub.first : null; c != null; c = c.next { _deps(sx, c, s.op == 1 ? how | _How.Below : how); } }
+                SelK.Has => { sx.has = true; for var c = s.sub.first; c != null; c = c.next { _deps(sx, c, _How.All); } }
+                SelK.Empty => { sx.empty |= how; }
+                SelK.Target => { sx.target |= how; }
+                SelK.Link => { sx.names[At.Href] |= how; }
+                SelK.Lang => { sx.names[At.Lang] |= _How.Below; } SelK.Dir => { sx.names[At.Dir] |= _How.Below; }
+                SelK.Open => { sx.names[At.Open] |= how; } SelK.Shown, SelK.Modal => { sx.other |= how; }
+                SelK.Checked, SelK.Disabled, SelK.Enabled, SelK.Required, SelK.Optional, SelK.ReadOnly, SelK.ReadWrite, SelK.Default, SelK.Blank, SelK.Indeterminate, SelK.Invalid, SelK.Valid => {
+                    sx.other |= how;
+                    for a in [At.Checked, At.Selected, At.Type, At.Value, At.Readonly, At.Placeholder, At.Multiple] { sx.names[a] |= how; }
+                    sx.names[At.Disabled] |= how | _How.Below;
+                    let q = name_find("required"); if q >= 0 && q < sx.names.len { sx.names[q] |= how; }
+                }
+                else => {}
+            }
+        }
+        if how == _How.All || k.left == null { continue; }
+        if k.comb == SelComb.Descendant || k.comb == SelComb.Child || k.comb == SelComb.Slot { how = _How.Below; }
+        else { how = (how & (_How.Below | _How.NextBelow)) != 0 ? _How.NextBelow : _How.Next; if k.comb == SelComb.Next || k.comb == SelComb.Later { sx.before_ |= how == _How.NextBelow ? _How.Below : _How.Self; } }
+    }
+}
+
+// ---- what a change reaches -----------------------------------------------------------------------------------------
+fn _reach(sx: *_Styles, n: *Node, how: i32) {
+    if how == 0 { return; }
+    sx.marked = true;
+    if (how & _How.All) != 0 { if n.doc.html != null { style_mark(n.doc.html, NF.TreeDirty); } return; }
+    if (how & _How.Below) != 0 { style_mark(n, NF.TreeDirty); } else if (how & _How.Self) != 0 { style_mark(n, NF.StyleDirty); }
+    if (how & (_How.Next | _How.NextBelow)) != 0 { _mark_kids(n.parent, (how & _How.NextBelow) != 0); }
+}
+fn _mark_kids(p: *Node, tree: bool) {            // the walk goes along the flat tree, where children of a host stand further down
+    if p == null { return; }
+    if p.host != null { style_mark(p.host, tree ? NF.KidsTree : NF.KidsDirty); return; }
+    if _elem(p) { style_mark(p, tree || p.shadow != null ? NF.KidsTree : NF.KidsDirty); }
+}
+fn _elem(n: *Node) -> bool { return n != null && n.type_ == NodeType.Element; }
+fn _kids(sx: *_Styles, p: *Node, how: i32) {     // elements among p's children came or went: how reaches from each of them
+    if how == 0 { return; }
+    sx.marked = true;
+    _mark_kids(p, (how & ~_How.Self) != 0);
+}
+fn _hook(n: *Node, what: i32, name: i32) {
+    let d = n.doc;
+    let sx = d.styles as *_Styles;
+    if sx.auto_dir && what != Change.Attr { for var p = n; p != null; p = p.parent { if p.type_ == NodeType.Element && (p.tag == Tag.Bdi || (p.attrs != null && str_eq_fold(attr_get(p, At.Dir), "auto"))) { sx.marked = true; style_mark(p, NF.TreeDirty); } } }
+    if !_elem(n) && what != Change.Remove && what != Change.Insert && what != Change.Text { return; }
+    match what {
+        Change.Attr => {
+            if name == At.Class {
+                for c in n.classes { if c < sx.names.len && sx.names[c] != 0 && !_in(dom_old_classes, c) { _reach(sx, n, sx.names[c]); } }
+                for c in dom_old_classes { if c < sx.names.len && sx.names[c] != 0 && !_in(n.classes, c) { _reach(sx, n, sx.names[c]); } }
+            } else if name == At.Id {
+                if n.id < sx.names.len { _reach(sx, n, sx.names[n.id]); }
+                if dom_old_id < sx.names.len { _reach(sx, n, sx.names[dom_old_id]); }
+            } else if name == At.Style { n.inline_ = null; _reach(sx, n, _How.Self); }
+            if name < sx.names.len { _reach(sx, n, sx.names[name]); }
+            if n.ns != Ns.Html || (name < _hint_names.len && _hint_names[name]) { _reach(sx, n, n.tag == Tag.Table || (n.tag == Tag.Body && (name == Tag.Link || name == _alink)) ? _How.Below : _How.Self); }
+        }
+        Change.Insert => {
+            if n.type_ == NodeType.Element {
+                sx.marked = true;
+                style_mark(n, NF.TreeDirty);
+                let p = n.parent;
+                if sx.has { _reach(sx, n, _How.All); return; }
+                var q = n.next; while q != null && q.type_ != NodeType.Element { q = q.next; }
+                if q == null {                   // at the end, as while a page is read: little to do
+                    _kids(sx, p, sx.after_);
+                    if sx.ends != 0 { var w = n.prev; while w != null && w.type_ != NodeType.Element { w = w.prev; } if w != null { _reach(sx, w, (sx.ends & (_How.Next | _How.NextBelow)) != 0 ? _How.Below : sx.ends); } }
+                } else { _kids(sx, p, sx.after_ | sx.before_ | sx.ends); }
+            }
+            if sx.empty != 0 && _elem(n.parent) { _reach(sx, n.parent, sx.empty); }
+        }
+        Change.Remove => {
+            if sx.focus_shown != null && d.focus == null { sx.focus_shown = null; }
+            if sx.focus != null && d.focus == null && flat_contains(n, sx.focus) { for var x = n; x != null; x = flat_parent(x) { if x.type_ == NodeType.Element { _state_changed(sx, x, SelK.FocusIn); } } }        // it went with the focus
+            if sx.has { _reach(sx, n, _How.All); return; }
+            _kids(sx, n, sx.after_ | sx.before_ | sx.ends);
+            if sx.empty != 0 && _elem(n) { _reach(sx, n, sx.empty); }
+        }
+        Change.Text => { if sx.empty != 0 && _elem(n.parent) { _reach(sx, n.parent, sx.empty); } }
+        else => { _reach(sx, n, _How.Below); _reach(sx, n, sx.other); }
+    }
+}
+fn _in(v: []i32, x: i32) -> bool { for y in v { if y == x { return true; } } return false; }
+fn _key_fits(n: *Node, key: i32) -> bool {
+    let name = key & 0xFFFFFFF;
+    match key >> 28 { 0 => return true, 1 => return n.tag == name, 2 => return _in(n.classes, name), else => return n.id == name, }
+    return true;
+}
+fn _state_changed(sx: *_Styles, n: *Node, kind: i32) { if (n.flags & NF.InDoc) == 0 { return; } for &s in sx.states.items() { if s.kind == kind && _key_fits(n, s.key) { _reach(sx, n, s.how); } } }
+// Brings the flag NF.Hover or NF.Active from the elements in `list` to n and what is around it.
+fn _move_flag(sx: *_Styles, list: *Vec<*Node>, n: *Node, flag: i32, kind: i32) -> bool {
+    var x = n;
+    while x != null && x.type_ != NodeType.Element { x = flat_parent(x); }
+    if list.len == 0 ? x == null : list.data[0] == x { return false; }
+    var changed: Vec<*Node>;
+    for o in list.items() { o.flags &= ~flag; }
+    for var y = x; y != null; y = flat_parent(y) { if y.type_ == NodeType.Element { y.flags |= flag; changed.push(y); } }
+    for o in list.items() { if (o.flags & flag) == 0 { _state_changed(sx, o, kind); } }
+    for o in changed.items() {
+        var had = false;
+        for q in list.items() { if q == o { had = true; break; } }
+        if had { break; }                        // everything further out was in the list too
+        _state_changed(sx, o, kind);
+    }
+    list.free();
+    *list = changed;
+    return true;
+}
+fn _move_focus(sx: *_Styles) -> bool {
+    let n = sx.doc.focus; let show = n != null && (sx.doc.focus_show || css_takes_text(n));
+    var changed = false;
+    if (n != sx.focus || !show) && sx.focus_shown != null { _state_changed(sx, sx.focus_shown, SelK.FocusShow); sx.focus_shown = null; changed = true; }
+    if show && sx.focus_shown != n { _state_changed(sx, n, SelK.FocusShow); sx.focus_shown = n; changed = true; }
+    if n == sx.focus { return changed; }
+    let old = sx.focus;
+    sx.focus = n;
+    if old != null { _state_changed(sx, old, SelK.Focus); }
+    if n != null { _state_changed(sx, n, SelK.Focus); }
+    for var x = old; x != null; x = flat_parent(x) { if x.type_ == NodeType.Element && (n == null || !flat_contains(x, n)) { _state_changed(sx, x, SelK.FocusIn); } }
+    for var x = n; x != null; x = flat_parent(x) { if x.type_ == NodeType.Element && (old == null || !flat_contains(x, old)) { _state_changed(sx, x, SelK.FocusIn); } }
+    return true;
+}
+
+// ---- attributes that act like style (bgcolor, width, align …) ----------------------------------------------------------
+var _hv: Vec<CssDecl>;
+fn _hint(prop: i32, kind: i32, f: f64) -> *CssDecl { let d = _hv.add(); d.prop = prop; d.kind = kind; d.f = f; return d; }
+fn _hint_px(prop: i32, f: f64) { _hint(prop, CssV.Len, f).unit = CssU.Px; }
+fn _hint_size(prop: i32, s: str, zero: bool) {   // "120", "120px", "50%"
+    let t = str_trim(s); var used = 0;
+    if t.len == 0 || !(is_digit(t[0]) || t[0] == '.' || t[0] == '+') { return; }
+    let v = str_to_f64(t[0] == '+' ? t[1..] : t, &used);
+    if used == 0 || v < 0 || (v == 0 && !zero) { return; }
+    if t[0] == '+' { used++; }
+    if used < t.len && t[used] == '%' { _hint(prop, CssV.Pct, v); } else { _hint_px(prop, v); }
+}
+// Colours in attributes: names, #rgb, #rrggbb, and for anything else the ancient rules that make "chucknorris" red.
+fn css_attr_color(text: str, out: *u32) -> bool {
+    var s = str_trim(text);
+    if s.len == 0 || str_eq_fold(s, "transparent") { return false; }
+    if css_named_color(s, out) { return true; }
+    if s[0] == '#' && (s.len == 4 || s.len == 7) && css_hex_color(s[1..], out) { return true; }
+    if s[0] == '#' { s = s[1..]; }
+    var d: [128]u8; var n = 0; var i = 0;
+    while i < s.len && n < 126 { let c = utf8_next(s, &i); if c > 0xFFFF { d[n] = 0; d[n + 1] = 0; n += 2; } else { let h = c < 128 ? hex_digit(c) : -1; d[n] = h < 0 ? 0 : h; n++; } }
+    while n == 0 || n % 3 != 0 { d[n] = 0; n++; }
+    let part = n / 3;
+    let len = min(part, 8);
+    var skip = part - len;
+    while part - skip > 2 && d[skip] == 0 && d[part + skip] == 0 && d[part * 2 + skip] == 0 { skip++; }
+    var r = 0xFF000000 as u32;
+    for k in 0..3 { let a = d[part * k + skip] as u32; let v = part - skip > 1 ? a << 4 | d[part * k + skip + 1] : a; r |= v << (k * 8) as u32; }
+    *out = r;
+    return true;
+}
+fn _hint_color(prop: i32, s: str) { var c: u32 = 0; if css_attr_color(s, &c) { _hint(prop, CssV.Color, 0).unit = c as i32; } }
+fn _hint_url(d: *Doc, s: str) {
+    var t = str_trim(s);
+    if t.len == 0 { return; }
+    let ar = &_work;
+    let u = url_join(d.base, t); if u.len > 0 { t = ar.dup(u); } free(u);
+    let k = arena_array(ar, null as *CssTok, 1);
+    k[0].kind = CssT.Url; k[0].s = t;
+    let r = arena_new(ar, null as *CssRaw);
+    r.t = k; r.text = t; r.prop = CssP.BackgroundImage;
+    _hint(CssP.BackgroundImage, CssV.Raw, 0).p = r;
+}
+fn _hint_border(px: f64, style: i32) { for i in 0..4 { _hint_px(CssP.BorderTopWidth + i, px); _hint(CssP.BorderTopStyle + i, CssV.Key, style); } }
+fn _align_text(v: str) -> i32 { let k = css_key_of("? left right center middle justify", v); return k <= 0 ? -1 : k == 1 ? 16 : k == 2 ? 33 : k == 5 ? 3 : 50; }      // as for text-align
+fn _svg_prop(p: i32) -> bool {
+    match p { CssP.Fill, CssP.Stroke, CssP.StrokeWidth, CssP.Color, CssP.Opacity, CssP.Display, CssP.Visibility, CssP.FontSize, CssP.FontFamily, CssP.FontWeight, CssP.FontStyle, CssP.Cursor, CssP.PointerEvents, CssP.LetterSpacing, CssP.LineCap..=CssP.StopOpacity => return true, else => return false, }
+    return false;
+}
+fn _table_of(n: *Node) -> *Node { var p = n.parent; for i in 0..3 { if p == null || p.tag == Tag.Table { return p; } p = p.parent; } return null; }
+fn _cell_hints(n: *Node) {                       // what a table says about its cells
+    let t = _table_of(n);
+    if t == null { return; }
+    let b = attr_find(t, At.Border);
+    if b != null && parse_int(b.value, null) != 0 || (b != null && !is_digit(b.value.len > 0 ? b.value[0] as i32 : 'x')) { _hint_border(1, BorderStyle.Inset); for i in 0..4 { _hint(CssP.BorderTopColor + i, CssV.Color, 0).unit = 0xFFA8A8A8 as i32; } }
+    let p = attr_find(t, At.Cellpadding);
+    if p != null { for i in 0..4 { _hint_size(CssP.PaddingTop + i, p.value, true); } }
+}
+fn _hints(sx: *_Styles, n: *Node) -> *_Block {
+    _hv.clear();
+    if n.ns != Ns.Html {
+        for var a = n.attrs; a != null; a = a.next {
+            if n.tag == Tag.Svg && (a.name == At.Width || a.name == At.Height) { _hint_size(a.name == At.Width ? CssP.Width : CssP.Height, a.value, true); continue; }
+            let p = css_prop_id(name_of(a.name));
+            if p > 0 && _svg_prop(p) { var v = CssPv { ar: &_work, src: a.value, quirks: true, out: &_hv }; css_declare(&v, name_of(a.name), css_tokens(&_work, a.value)); }
+        }
+        return _hv.len > 0 ? _block(sx, "", _hv.items()) : null;
+    }
+    let g = n.tag;
+    if g == Tag.Td || g == Tag.Th { _cell_hints(n); }
+    if g == Tag.Bdi && !attr_has(n, At.Dir) { sx.auto_dir = true; _hint(CssP.Direction, CssV.Key, css_auto_rtl(n) ? 1 : 0); }
+    if (g == Tag.Img || g == Tag.Video) && attr_has(n, At.Width) && attr_has(n, At.Height) {          // room for a picture that isn't here yet
+        var a = false; var b = false; let w = parse_int(str_trim(attr_get(n, At.Width)), &a); let h = parse_int(str_trim(attr_get(n, At.Height)), &b);
+        if a && b && w > 0 && h > 0 { _hint(CssP.AspectRatio, CssV.Num, w as f64 / h).unit = 1; }
+    }
+    if g == Tag.A && sx.doc.body != null && sx.doc.body.attrs != null && attr_has(n, At.Href) { _hint_color(CssP.Color, attr_get(sx.doc.body, (n.flags & NF.Active) != 0 ? _alink : Tag.Link as i32)); }     // <body link=… alink=…>
+    for var a = n.attrs; a != null; a = a.next {
+        if a.name >= _hint_names.len || !_hint_names[a.name] { continue; }
+        let v = a.value;
+        match a.name {
+            At.Dir => { if str_eq_fold(str_trim(v), "auto") { sx.auto_dir = true; _hint(CssP.Direction, CssV.Key, css_auto_rtl(n) ? 1 : 0); } }
+            At.Bgcolor => { match g { Tag.Body, Tag.Table, Tag.Tr, Tag.Td, Tag.Th, Tag.Tbody, Tag.Thead, Tag.Tfoot, Tag.Marquee, Tag.Col, Tag.Colgroup => _hint_color(CssP.BackgroundColor, v), else => {} } }
+            At.Background => { match g { Tag.Body, Tag.Table, Tag.Tr, Tag.Td, Tag.Th, Tag.Tbody, Tag.Thead, Tag.Tfoot => _hint_url(n.doc, v), else => {} } }
+            Tag.Text => { if g == Tag.Body { _hint_color(CssP.Color, v); } }
+            At.Color => { if g == Tag.Font || g == Tag.Basefont { _hint_color(CssP.Color, v); } else if g == Tag.Hr { for i in 0..4 { _hint_color(CssP.BorderTopColor + i, v); } _hint_color(CssP.BackgroundColor, v); } }
+            At.Face => { if g == Tag.Font { var q = CssPv { ar: &_work, src: v, out: &_hv }; css_declare(&q, "font-family", css_tokens(&_work, v)); } }
+            At.Size => {
+                if g == Tag.Font {
+                    let t = str_trim(v);
+                    if t.len == 0 { continue; }
+                    let rel = t[0] == '+' || t[0] == '-';
+                    var k = parse_int(rel ? t[1..] : t, null);
+                    if rel { k = t[0] == '+' ? 3 + k : 3 - k; }
+                    _hint_px(CssP.FontSize, [10, 13, 16, 18, 24, 32, 48][max(1, min(7, k)) - 1]);
+                } else if g == Tag.Hr { _hint_size(CssP.Height, v, false); }
+            }
+            At.Width => {
+                match g {
+                    Tag.Table, Tag.Td, Tag.Th, Tag.Col, Tag.Colgroup, Tag.Hr, Tag.Img, Tag.Iframe, Tag.Video, Tag.Embed, Tag.Object, Tag.Applet, Tag.Marquee => _hint_size(CssP.Width, v, g != Tag.Td && g != Tag.Th && g != Tag.Table),
+                    Tag.Input => { if str_eq_fold(attr_get(n, At.Type), "image") { _hint_size(CssP.Width, v, true); } }
+                    else => {}
+                }
+            }
+            At.Height => {
+                match g {
+                    Tag.Table, Tag.Tr, Tag.Td, Tag.Th, Tag.Tbody, Tag.Thead, Tag.Tfoot, Tag.Img, Tag.Iframe, Tag.Video, Tag.Embed, Tag.Object, Tag.Applet, Tag.Marquee => _hint_size(CssP.Height, v, g == Tag.Img || g == Tag.Iframe || g == Tag.Video || g == Tag.Embed || g == Tag.Object),
+                    Tag.Input => { if str_eq_fold(attr_get(n, At.Type), "image") { _hint_size(CssP.Height, v, true); } }
+                    else => {}
+                }
+            }
+            At.Border => {
+                let px = is_digit(v.len > 0 ? v[0] as i32 : 'x') ? parse_int(v, null) : 1;
+                if g == Tag.Table && px > 0 { _hint_border(px, BorderStyle.Outset); for i in 0..4 { _hint(CssP.BorderTopColor + i, CssV.Color, 0).unit = 0xFFA8A8A8 as i32; } }
+                else if (g == Tag.Img || g == Tag.Object || g == Tag.Input) && v.len > 0 && is_digit(v[0]) { _hint_border(px, BorderStyle.Solid); }
+            }
+            At.Align => {
+                match g {
+                    Tag.Div, Tag.P, Tag.H1, Tag.H2, Tag.H3, Tag.H4, Tag.H5, Tag.H6, Tag.Td, Tag.Th, Tag.Tr, Tag.Tbody, Tag.Thead, Tag.Tfoot, Tag.Center => {
+                        var k = _align_text(v);
+                        if k >= 0 && (g == Tag.P || (g >= Tag.H1 && g <= Tag.H6)) { k &= 15; }
+                        if k >= 0 { _hint(CssP.TextAlign, CssV.Key, k); }
+                    }
+                    Tag.Table, Tag.Img, Tag.Iframe, Tag.Object, Tag.Embed, Tag.Applet, Tag.Input, Tag.Legend, Tag.Hr => {
+                        match css_key_of("? left right center middle top bottom absmiddle texttop baseline", v) {
+                            1 => { if g == Tag.Hr { _hint_px(CssP.MarginLeft, 0); } else if g != Tag.Legend { _hint(CssP.Float, CssV.Key, Float.Left); } }
+                            2 => { if g == Tag.Hr { _hint_px(CssP.MarginRight, 0); } else if g != Tag.Legend { _hint(CssP.Float, CssV.Key, Float.Right); } }
+                            3, 4, 7 => { if g == Tag.Table || g == Tag.Legend { _hint(CssP.MarginLeft, CssV.Key, LenKind.Auto); _hint(CssP.MarginRight, CssV.Key, LenKind.Auto); } else if g != Tag.Hr { _hint(CssP.VerticalAlign, CssV.Key, VAlign.Middle); } }
+                            5 => { _hint(CssP.VerticalAlign, CssV.Key, VAlign.Top); } 6 => { _hint(CssP.VerticalAlign, CssV.Key, VAlign.Baseline); } 8 => { _hint(CssP.VerticalAlign, CssV.Key, VAlign.TextTop); }
+                            else => {}
+                        }
+                    }
+                    Tag.Caption => { if str_eq_fold(v, "bottom") { _hint(CssP.CaptionSide, CssV.Key, 1); } }
+                    else => {}
+                }
+            }
+            At.Valign => { match g { Tag.Td, Tag.Th, Tag.Tr, Tag.Tbody, Tag.Thead, Tag.Tfoot => { let k = css_key_of("baseline top middle bottom center=2", v); if k >= 0 { _hint(CssP.VerticalAlign, CssV.Key, k); } } else => {} } }
+            At.Cellspacing => { if g == Tag.Table { let k = max(0, min(1000, parse_int(v, null))); var q = CssPv { ar: &_work, out: &_hv }; var sb: StrBuf; format(&sb, k, "px"); let s = _work.dup(sb.str()); sb.free(); q.src = s; css_declare(&q, "border-spacing", css_tokens(&_work, s)); } }
+            At.Type => {
+                if g == Tag.Ol || g == Tag.Ul || g == Tag.Li {
+                    if v.len == 1 { let k = css_key_of("1=3 a=4 i=6", v); if k >= 0 { _hint(CssP.ListStyleType, CssV.Key, k + (v == "A" || v == "I" ? 1 : 0)); } }
+                    else { let k = css_key_of("disc circle square none=8", v); if k >= 0 { _hint(CssP.ListStyleType, CssV.Key, k); } }
+                }
+            }
+            else => {
+                let w = name_of(a.name);
+                if w == "nowrap" { if g == Tag.Td || g == Tag.Th { _hint(CssP.WhiteSpace, CssV.Key, WhiteSpace.Nowrap); } }
+                else if w == "clear" { if g == Tag.Br { let k = css_key_of("none left right all both=3", v); if k >= 0 { _hint(CssP.Clear, CssV.Key, k); } } }
+                else if w == "noshade" { if g == Tag.Hr { for i in 0..4 { _hint(CssP.BorderTopStyle + i, CssV.Key, BorderStyle.Solid); } _hint(CssP.BackgroundColor, CssV.Color, 0).unit = 0xFF808080 as i32; } }
+                else if w == "bordercolor" { if g == Tag.Table || g == Tag.Td || g == Tag.Th { for i in 0..4 { _hint_color(CssP.BorderTopColor + i, v); } } }
+                else if w == "hspace" { if g == Tag.Img || g == Tag.Iframe || g == Tag.Object { _hint_size(CssP.MarginLeft, v, true); _hint_size(CssP.MarginRight, v, true); } }
+                else if w == "vspace" { if g == Tag.Img || g == Tag.Iframe || g == Tag.Object { _hint_size(CssP.MarginTop, v, true); _hint_size(CssP.MarginBottom, v, true); } }
+                else if g == Tag.Body {
+                    if w == "topmargin" || w == "marginheight" { _hint_size(CssP.MarginTop, v, true); _hint_size(CssP.MarginBottom, v, true); }
+                    if w == "leftmargin" || w == "marginwidth" { _hint_size(CssP.MarginLeft, v, true); _hint_size(CssP.MarginRight, v, true); }
+                }
+            }
+        }
+    }
+    return _hv.len > 0 ? _block(sx, "", _hv.items()) : null;
+}
+
+// ---- things that exist once per generation -------------------------------------------------------------------------------
+var _work: Arena;                                // tokens needed only while styles are computed; freed after each update
+fn _hash_bytes(p: *u8, n: i32, start: u32) -> u32 {
+    var h = start; let w = p as *u32;
+    for i in 0..n >> 2 { h = (h ^ w[i]) * 0x9E3779B1; h ^= h >> 15; }
+    return h;
+}
+fn _block(sx: *_Styles, text: str, d: []CssDecl) -> *_Block {
+    var h = str_hash(text);
+    if text.len == 0 { for &x in d { h = (h ^ x.prop as u32 ^ (x.unit as u32) * 31 ^ (x.f * 64) as i32 as u32) * 0x9E3779B1; h ^= h >> 15; } }
+    let head = &sx.gen.blocks[h as i32 & 255];
+    for var b = *head; b != null; b = b.next {
+        if b.hash != h || b.text != text || b.d.len != d.len { continue; }
+        var same = true;
+        if text.len == 0 { for i, &x in d { let y = &b.d[i]; if x.prop != y.prop || x.kind != y.kind || x.unit != y.unit || x.f != y.f || (x.p != null && !(x.kind == CssV.Raw && y.p != null && (x.p as *CssRaw).text == (y.p as *CssRaw).text)) { same = false; break; } } }
+        if same { return b; }
+    }
+    let ar = &sx.gen.ar;
+    let b = arena_new(ar, null as *_Block);
+    b.hash = h; b.text = ar.dup(text); b.next = *head;
+    *head = b;
+    b.d = arena_array(ar, null as *CssDecl, d.len);
+    memcopy(b.d, d, d.len * sizeof(CssDecl));
+    for &x in b.d {
+        if x.kind == CssV.Raw && x.p != null {   // made in _work: keep
+            let from = x.p as *CssRaw; let r = arena_new(ar, null as *CssRaw);
+            r.text = ar.dup(from.text); r.prop = from.prop; r.t = arena_array(ar, null as *CssTok, from.t.len);
+            for i in 0..r.t.len { r.t[i] = from.t[i]; r.t[i].s = ar.dup(from.t[i].s); }
+            x.p = r;
+        }
+        if (x.kind == CssV.Inherit && x.prop < CssP.Last && !CSS_PROPS[x.prop].inherited) || (x.prop >= CssP.GridColumnStart && x.prop <= CssP.GridRowEnd) || x.kind == CssV.Var { b.parental = true; }
+    }
+    return b;
+}
+// The parsed style attribute of n.
+fn _inline(sx: *_Styles, n: *Node) -> *_Block {
+    if n.inline_ != null { return n.inline_ as *_Block; }
+    let a = attr_find(n, At.Style);
+    if a == null || a.value.len == 0 { return null; }
+    let h = str_hash(a.value);
+    for var b = sx.gen.blocks[h as i32 & 255]; b != null; b = b.next { if b.hash == h && b.text == a.value { n.inline_ = b; return b; } }
+    var v: Vec<CssDecl>;
+    let text = sx.gen.ar.dup(a.value);
+    css_parse_block_at(&sx.gen.ar, text, n.doc.base, sx.quirks, &v);
+    let b = arena_new(&sx.gen.ar, null as *_Block);
+    b.hash = h; b.text = text; b.next = sx.gen.blocks[h as i32 & 255];
+    sx.gen.blocks[h as i32 & 255] = b;
+    b.d = arena_array(&sx.gen.ar, null as *CssDecl, v.len);
+    memcopy(b.d, v.items(), v.len * sizeof(CssDecl));
+    for &x in b.d { if (x.kind == CssV.Inherit && x.prop < CssP.Last && !CSS_PROPS[x.prop].inherited) || (x.prop >= CssP.GridColumnStart && x.prop <= CssP.GridRowEnd) || (x.kind == CssV.Var && css_from_parent(x.p as *CssRaw)) { b.parental = true; } }
+    v.free();
+    n.inline_ = b;
+    return b;
+}
+
+// ---- custom properties ------------------------------------------------------------------------------------------------------
+struct _Cust { name: i32, d: *CssDecl, state: i32, val: str, ok: bool }                   // state 0 new, 1 being worked on, 2 done
+var _cust: Vec<_Cust>; var _cust_at: Map<i32, i32>;
+var _env: *_Env;                                 // what names outside of _cust mean: the parent's, or the finished one
+var _env_regs: *Map<i32, CssReg>;
+var _budget: i32;                                // bytes that var() may still produce for this element
+var _none: [1]u8;                                // where the "value" of a name points that has none although the base has it
+fn _env_find(e: *_Env, name: i32, out: *str) -> bool {
+    for var x = e; x != null; x = x.base {
+        var a = 0; var b = x.names.len;
+        while a < b { let m = (a + b) >> 1; if x.names[m] < name { a = m + 1; } else { b = m; } }
+        if a < x.names.len && x.names[a] == name { if x.vals[a].ptr == &_none[0] { return false; } *out = x.vals[a]; return true; }
+    }
+    return false;
+}
+fn _var(name: i32, out: *str) -> bool {
+    if _cust.len > 0 { let p = _cust_at.get(name); if p != null { let i = *p; _cust_solve(i); if _cust.data[i].ok { *out = _cust.data[i].val; } return _cust.data[i].ok; } }
+    let r = _env_regs.len > 0 ? _env_regs.get(name) : null;
+    if (r == null || r.inherits || _cust.len == 0) && _env_find(_env, name, out) { return true; }
+    if r != null && r.value.len > 0 { *out = r.value; return true; }
+    return false;
+}
+fn _cust_solve(i: i32) {
+    let c = &_cust.data[i];                      // _cust doesn't grow meanwhile
+    if c.state == 2 { return; }
+    if c.state == 1 { c.ok = false; c.state = 3; return; }     // a circle
+    c.state = 1;
+    let d = c.d;
+    let r = _env_regs.len > 0 ? _env_regs.get(c.name) : null;
+    if d.kind == CssV.Raw {
+        let raw = d.p as *CssRaw;
+        if str_find(raw.text, "(", 0) < 0 || !css_mentions_var(raw.text) { c.val = raw.text; c.ok = true; }
+        else {
+            var sb: StrBuf;
+            let ok = _subst(raw.text, &sb, 0);
+            if c.state != 3 { c.ok = ok; }
+            if c.ok { c.val = _work.dup(sb.str()); }
+            sb.free();
+        }
+    } else if d.kind == CssV.Initial || (d.kind == CssV.Unset && r != null && !r.inherits) { if r != null && r.value.len > 0 { c.val = r.value; c.ok = true; } }
+    else { c.ok = _env_find(_env, c.name, &c.val); }
+    c.state = 2;
+}
+fn css_mentions_var(s: str) -> bool {
+    var i = 0;
+    loop { i = str_find_char(s, '(', i); if i < 0 { return false; } if i >= 3 && (str_eq_fold(s[i - 3..i], "var") || str_eq_fold(s[i - 3..i], "env") || str_eq_fold(s[i - 3..i], "ttr")) { return true; } i++; }
+}
+fn _glue(sb: *StrBuf, s: str) {                  // appends; two pieces mustn't grow into one token
+    if s.len == 0 { return; }
+    if sb.len > 0 { let c = sb.data[sb.len - 1] as i32; if (css_name_char(c) || c == '#' || c == '@' || c == '.' || c == '+' || c == '%' || c == '\\' || c == '/') && (css_name_char(s[0]) || s[0] == '(' || s[0] == '.' || s[0] == '%' || (s[0] == '*' && c == '/') || s[0] == '\\') { sb.add("/**/"); } }
+    sb.add(s);
+}
+// attr(name type(<length>), 10px): the value of an attribute as something else than text. t: what stands in the parentheses.
+var _whose: *Node; var _saw_attr: bool;
+fn _fits(what: str, t: []CssTok) -> bool {      // one word of a syntax
+    if what == "*" { return true; }
+    if t.len == 0 { return false; }
+    var c = CssCur { t: t }; var u: u32 = 0; var n: CssNval;
+    if what == "<color>" { return css_read_color(&c, &u, &_work, 0) && c.end(); }
+    if what[0] != '<' || what == "<custom-ident>" { return t.len == 1 && t[0].kind == CssT.Ident && (what[0] == '<' || str_eq_fold(what, t[0].s)); }
+    if what == "<string>" { return t.len == 1 && t[0].kind == CssT.Str; } if what == "<url>" || what == "<image>" { return false; }
+    if !css_num(&c, &n, &_work) || !c.end() { return false; }
+    match what {
+        "<number>" => return n.kind == CssN.Num, "<integer>" => return n.kind == CssN.Num && n.f == floor(n.f), "<percentage>" => return n.kind == CssN.Pct, "<angle>" => return n.kind == CssN.Angle, "<time>" => return n.kind == CssN.Time,
+        "<length>" => return n.kind == CssN.Len || (n.kind == CssN.Num && n.f == 0), "<length-percentage>" => return n.kind == CssN.Len || n.kind == CssN.Pct || n.kind == CssN.Calc || (n.kind == CssN.Num && n.f == 0),
+        else => return false,
+    }
+    return false;
+}
+fn _attr_value(t: []CssTok, s: str, sb: *StrBuf, depth: i32) -> bool {
+    var c = CssCur { t: t };
+    if c.kind() != CssT.Ident || depth > 30 { return false; }
+    _saw_attr = true;
+    let a = _whose != null ? attr_find(_whose, name_any(c.tok().s, true)) : null;
+    c.i++;
+    var ok = a != null; var text = false;
+    if c.is_func("type") {
+        let q = c.inner(); let v = a != null ? css_tokens(&_work, _work.dup(a.value)) : t[..0];
+        var hit = false; var i = 0;
+        let syn = q.t.len > 0 ? s[q.t[0].at..q.t[q.t.len - 1].end] : "";
+        loop { var e = str_find_char(syn, '|', i); if e < 0 { e = syn.len; } let w = str_trim(syn[i..e]); if w.len > 0 && _fits(w, v) { hit = true; } if e >= syn.len { break; } i = e + 1; }
+        if ok && hit { _glue(sb, a.value); return true; }
+        ok = false;
+    } else if c.kind() == CssT.Ident && !c.is("raw-string") && !c.is("string") || c.kind() == CssT.Delim {        // attr(width px)
+        let v = a != null ? css_tokens(&_work, _work.dup(a.value)) : t[..0];
+        if v.len == 1 && v[0].kind == CssT.Num { _glue(sb, str_trim(a.value)); if !c.is("number") { sb.add(s[c.tok().at..c.tok().end]); } return true; }
+        ok = false; c.i++;
+    } else { text = true; if !c.end() && c.kind() != CssT.Comma { c.i++; } if ok { css_quote(a.value, sb); return true; } }
+    if c.eat_kind(CssT.Comma) { return c.end() || _subst(str_trim(s[c.tok().at..t[t.len - 1].end]), sb, depth + 1); }
+    if text { sb.add("\"\""); }
+    return text;
+}
+// Replaces var(), env() and attr() in s. False: some name has no value and there is no fallback.
+fn _subst(s: str, sb: *StrBuf, depth: i32) -> bool {
+    if depth > 30 { return false; }
+    let t = css_tokens(&_work, s);
+    var from = 0; var i = 0;
+    while i < t.len {
+        let k = &t[i];
+        let is_env = k.kind == CssT.Func && str_eq_fold(k.s, "env");
+        let is_attr = k.kind == CssT.Func && str_eq_fold(k.s, "attr");
+        if !is_env && !is_attr && !(k.kind == CssT.Func && str_eq_fold(k.s, "var")) { i++; continue; }
+        var e = i + 1; var d = 1;                // to the closing parenthesis
+        while e < t.len { let q = t[e].kind; if q == CssT.Func || q == CssT.LPar { d++; } else if q == CssT.RPar { d--; if d == 0 { break; } } e++; }
+        if i + 1 >= e || t[i + 1].kind != CssT.Ident { return false; }
+        if from < k.at { _glue(sb, s[from..k.at]); }
+        if is_attr { if !_attr_value(t[i + 1..e], s, sb, depth + 1) { return false; } from = e < t.len ? t[e].end : s.len; i = e + 1; continue; }
+        var v: str = "";
+        let end = e < t.len ? t[e].at : s.len;
+        if !is_env && str_starts(t[i + 1].s, "--") && _var(name_any(t[i + 1].s, false), &v) { _budget -= v.len; if _budget < 0 { return false; } _glue(sb, v); }
+        else if i + 2 < e && t[i + 2].kind == CssT.Comma { if !_subst(str_trim(s[t[i + 2].end..end]), sb, depth + 1) { return false; } }
+        else if is_env && str_starts(t[i + 1].s, "safe-area") { _glue(sb, "0px"); }
+        else { return false; }
+        from = e < t.len ? t[e].end : s.len;
+        i = e + 1;
+    }
+    if from < s.len { _glue(sb, s[from..]); }
+    return true;
+}
+fn _cust_less(a: *_Cust, b: *_Cust) -> bool { return a.name < b.name; }
+// The custom properties of an element whose own ones are in _cust.
+fn _env_make(sx: *_Styles, up: *_Env) -> *_Env {
+    if _cust.len == 0 && (up == null || !up.local) { return up; }
+    _env = up;
+    if sx.regs.len > 0 && up != null && up.local {                                        // names registered as not inherited stay behind
+        for var x = up; x != null; x = x.base { for k in x.names { let r = sx.regs.get(k); if r != null && !r.inherits && !_cust_at.has(r.name) { _cust_at.put(r.name, _cust.len); _cust.push(_Cust { name: r.name, state: 2 }); } } }
+    }
+    for i in 0.._cust.len { _cust_solve(i); }
+    _cust_at.clear();                            // the order changes now
+    sort(_cust.items(), _cust_less);
+    var same = true;                             // often everything has these values already ("* { --x: 0 }")
+    for &c in _cust.items() { var v: str = ""; let had = _env_find(up, c.name, &v); if had != c.ok || (had && v != c.val) { same = false; break; } }
+    if same { return up; }
+    var base = up == null ? null : up.base != null ? up.base : up.names.len > 16 ? up : null;
+    let old = up == base ? null : up;            // what up has beside the base
+    let n = old != null ? old.names.len : 0;
+    var names: Vec<i32>; var vals: Vec<str>; var i = 0; var h: u32 = 7; var local = base != null && base.local;
+    for &c in _cust.items() {
+        while i < n && old.names[i] < c.name { names.push(old.names[i]); vals.push(old.vals[i]); i++; }
+        if i < n && old.names[i] == c.name { i++; }
+        var v: str = ""; let had = _env_find(base, c.name, &v);
+        if c.ok ? had && v == c.val : !had { continue; }
+        names.push(c.name); vals.push(c.ok ? c.val : slice_of(&_none[0], 0));
+    }
+    while i < n { names.push(old.names[i]); vals.push(old.vals[i]); i++; }
+    if base != null && names.len == 0 { names.free(); vals.free(); return base; }
+    if base != null && names.len > 64 && names.len > base.names.len / 4 {                 // too much of it: a new base
+        var nn: Vec<i32>; var vv: Vec<str>; var k = 0;
+        for j in 0..names.len + 1 {
+            while k < base.names.len && (j == names.len || base.names[k] < names.data[j]) { nn.push(base.names[k]); vv.push(base.vals[k]); k++; }
+            if j == names.len { break; }
+            if k < base.names.len && base.names[k] == names.data[j] { k++; }
+            if vals.data[j].ptr != &_none[0] { nn.push(names.data[j]); vv.push(vals.data[j]); }
+        }
+        names.free(); vals.free(); names = nn; vals = vv; base = null;
+    }
+    h ^= base as u32;
+    for k in 0..names.len { h = (h ^ names.data[k] as u32) * 0x9E3779B1 ^ str_hash(vals.data[k]); if sx.local_vars { let r = sx.regs.get(names.data[k]); if r != null && !r.inherits { local = true; } } }
+    h ^= h >> 15;
+    let head = &sx.gen.envs[h as i32 & 255];
+    var e = *head;
+    while e != null { if e.hash == h && e.base == base && e.names.len == names.len { var eq = true; for k in 0..names.len { if e.names[k] != names.data[k] || (e.vals[k].ptr != vals.data[k].ptr && (e.vals[k] != vals.data[k] || e.vals[k].ptr == &_none[0] || vals.data[k].ptr == &_none[0])) { eq = false; break; } } if eq { break; } } e = e.next; }
+    if e == null {
+        let ar = &sx.gen.ar;
+        e = arena_new(ar, null as *_Env);
+        e.base = base; e.hash = h; e.next = *head; e.local = local; *head = e;
+        e.names = arena_array(ar, null as *i32, names.len); memcopy(e.names, names.items(), names.len * 4);
+        e.vals = arena_array(ar, null as *str, names.len);
+        for k in 0..names.len { var v: str = ""; let w = vals.data[k]; e.vals[k] = w.ptr == &_none[0] || (_env_find(up, names.data[k], &v) && v.ptr == w.ptr) ? w : ar.dup(w); }
+    }
+    names.free(); vals.free();
+    return e;
+}
+
+// ---- the cascade ---------------------------------------------------------------------------------------------------------------
+const _NP = 280;                                 // more than CssP.Last
+var _win: [_NP]*CssDecl; var _lev: [_NP]i32;     // the winning declaration of each property, its level
+var _ranks: [SelPseudo.Other]Vec<i32>;           // matching entries of the element and of each of its pseudo-elements, by SelPseudo
+var _in_rules: bool; var _skip_vars: bool; var _own_vars: bool;                           // _own_vars: some came from elsewhere, like a style attribute
+fn _take(sx: *_Styles, d: *CssDecl, level: i32) {
+    if d.prop < CssP.Last { let p = css_phys(d.prop); _win[p] = d; _lev[p] = level; return; }
+    if d.prop != CssP.Custom { return; }
+    if !_in_rules { _own_vars = true; } else if _skip_vars { return; }
+    let p = _cust_at.slot(d.unit);
+    if *p == 0 { _cust.push(_Cust { name: d.unit }); *p = _cust.len; }                    // index + 1 for now
+    _cust.data[*p - 1].d = d;
+}
+fn _take_rules(sx: *_Styles, ranks: []i32, from: i32, to: i32, imp: bool) {               // levels from ≤ level < to
+    _in_rules = true;
+    for k in ranks {
+        let e = &sx.entries.data[k];
+        if e.level < from || e.level >= to || (imp && !e.rule.has_imp) { continue; }
+        for &d in e.rule.decls { if d.imp == imp { _take(sx, d, e.level); } }
+    }
+    _in_rules = false;
+}
+// What would apply to property p if only levels below `level` existed.
+fn _lower(sx: *_Styles, ranks: []i32, hints: *_Block, p: i32, level: i32) -> *CssDecl {
+    for var i = ranks.len - 1; i >= -1; i-- {
+        let e = i >= 0 ? &sx.entries.data[ranks[i]] : null;
+        if (e == null || e.level == 0) && hints != null && level > 1 { for var j = hints.d.len - 1; j >= 0; j-- { if css_phys(hints.d[j].prop) == p { return &hints.d[j]; } } }
+        if e == null { break; }
+        if e.level >= level { continue; }
+        for var j = e.rule.decls.len - 1; j >= 0; j-- { let d = &e.rule.decls[j]; if css_phys(d.prop) == p && !d.imp { if d.kind == CssV.Revert || d.kind == CssV.RevertLayer { return _lower(sx, ranks, hints, p, d.kind == CssV.Revert ? min(1, e.level) : e.level); } _lev[p] = e.level; return d; } }
+    }
+    return null;
+}
+var _last_raw: *CssRaw; var _last: []CssDecl;                  // declarations that came out of the last var()
+var _hash_url: str;
+struct _Seen1 { raw: *CssRaw, env: *_Env, d: []CssDecl }
+var _seen: [512]_Seen1;                          // of this update: the same value with the same custom properties
+fn _with_vars(sx: *_Styles, raw: *CssRaw, p: i32) -> *CssDecl {
+    let known = &_seen[((raw as u32 >> 3) ^ (_env as u32 >> 4)) as i32 & 511];
+    if raw != _last_raw && known.raw == raw && known.env == _env { _last_raw = raw; _last = known.d; }
+    if raw != _last_raw {
+        _last_raw = raw; _last = _last[..0];
+        var sb: StrBuf;
+        if _subst(raw.text, &sb, 0) {
+            let head = &sx.gen.done[(raw as u32 >> 4) as i32 & 511];
+            var q = *head; var others = 0;
+            while q != null && !(q.raw == raw && q.text == sb.str()) { others++; q = q.next; }
+            if q == null {
+                let ar = others < 100 ? &sx.gen.ar : &_work;
+                var out: Vec<CssDecl>;
+                q = arena_new(ar, null as *_Done); q.raw = raw; q.text = ar.dup(sb.str());
+                var v = CssPv { ar: ar, src: q.text, quirks: false, out: &out };
+                css_declare(&v, raw.prop < CssP.Last ? CSS_PROPS[raw.prop].name : css_short_name(raw.prop), css_tokens(ar, q.text));
+                q.d = arena_array(ar, null as *CssDecl, out.len); memcopy(q.d, out.items(), out.len * sizeof(CssDecl));
+                out.free();
+                if others < 100 { q.next = *head; *head = q; }
+            }
+            _last = q.d;
+        }
+        sb.free();
+        if !_saw_attr { known.raw = raw; known.env = _env; known.d = _last; }
+    }
+    for var i = _last.len - 1; i >= 0; i-- { if css_phys(_last[i].prop) == p { return &_last[i]; } }
+    return null;
+}
+fn _apply_one(sx: *_Styles, cx: *CssCx, ranks: []i32, hints: *_Block, p: i32, first: *CssDecl) {
+    var d = first;
+    for i in 0..4 {
+        if d == null || (d.kind != CssV.Revert && d.kind != CssV.RevertLayer) { break; }
+        d = _lower(sx, ranks, hints, p, d.kind == CssV.Revert ? min(1, _lev[p]) : _lev[p]);
+    }
+    if d != null && d.kind == CssV.Var { d = _with_vars(sx, d.p as *CssRaw, p); }
+    let inh = CSS_PROPS[p].inherited;
+    if d == null || d.kind == CssV.Unset || d.kind == CssV.Var || d.kind >= CssV.Revert { _copy_or_first(cx, p, inh); return; }
+    if d.kind == CssV.Inherit { _copy_or_first(cx, p, true); return; }
+    if d.kind == CssV.Initial { _copy_or_first(cx, p, false); return; }
+    if p == CssP.Color && d.kind == CssV.Current { _copy_or_first(cx, p, true); return; }
+    css_apply(cx, d, p);
+}
+fn _copy_or_first(cx: *CssCx, p: i32, inherit: bool) {
+    if inherit && cx.parent != null { css_copy(cx.st, cx.parent, p, cx.len.arena, false); return; }
+    if CSS_PROPS[p].type_ == CssPt.Color && p != CssP.Color && p != CssP.BackgroundColor { *(css_field(cx.st, p) as *u32) = cx.st.color; return; }
+    css_copy(cx.st, &_init, p, cx.len.arena, true);
+}
+fn _cq_size(sx: *_Styles, n: *Node, own: bool, cx: *CssLenCx) {     // what 100cqw and 100cqh are: usually the window
+    let a = _container(n, own, 0, 1); let b = _container(n, own, 0, 2);
+    if a != null { let k = _box_of(sx, a); k.units = true; if k.w >= 0 { cx.cqw = k.w; } }
+    if b != null { let k = _box_of(sx, b); k.units = true; if k.h >= 0 { cx.cqh = k.h; } }
+}
+fn _way(d: *CssDecl, up: i32, sx: *_Styles, p: i32) -> i32 {                               // the value of direction or writing-mode
+    let k = d != null && d.kind == CssV.Var ? _with_vars(sx, d.p as *CssRaw, p) : d;
+    return k == null ? up : k.kind == CssV.Key ? k.f as i32 : k.kind == CssV.Initial ? 0 : up;
+}
+// Without a clock animations show how they end, if they stay that way.
+fn _last_frames(sx: *_Styles) {
+    let an = _win[CssP.AnimationName]; let af = _win[CssP.AnimationFill];
+    if an.kind != CssV.Raw || af.kind != CssV.Raw { return; }
+    let a = (an.p as *CssRaw).t; let b = (af.p as *CssRaw).t;
+    if a.len == 0 || b.len == 0 || (a[0].kind != CssT.Ident && a[0].kind != CssT.Str) || !(str_eq_fold(b[0].s, "forwards") || str_eq_fold(b[0].s, "both")) { return; }
+    let name = name_any(a[0].s, false);
+    for var i = sx.frames.len - 1; i >= 0; i-- { let f = &sx.frames.data[i]; if f.name == name { for &k in f.list { if k.at == 1 { for &d in k.decls { _take(sx, d, sx.top + 2); } } } break; } }
+}
+// Fills _win: the least important first.
+fn _cascade(sx: *_Styles, ranks: []i32, hints: *_Block, inl: *_Block) {
+    memfill(&_win[0], 0, sizeof(*CssDecl) * CssP.Last);
+    _cust.clear(); if _cust_at.len > 0 { _cust_at.clear(); } _own_vars = false;
+    _take_rules(sx, ranks, 0, 1, false);
+    if hints != null { for &d in hints.d { _take(sx, d, 1); } }
+    _take_rules(sx, ranks, 1, 1000000, false);
+    if inl != null { for &d in inl.d { if !d.imp { _take(sx, d, sx.top + 1); } } }
+    if _extra.len > 0 { for &d in _extra { _take(sx, d, sx.top + 2); } }
+    else if sx.doc.anims == null && _win[CssP.AnimationName] != null && _win[CssP.AnimationFill] != null { _last_frames(sx); }
+    var imp = inl != null; var most = 0;
+    for k in ranks { let e = &sx.entries.data[k]; if e.rule.has_imp { imp = true; most = max(most, e.level); } }
+    if imp {
+        for var l = most; l >= 2; l-- { _take_rules(sx, ranks, l, l + 1, true); }
+        if inl != null { for &d in inl.d { if d.imp { _take(sx, d, sx.top + 1); } } }
+        _take_rules(sx, ranks, 0, 1, true);
+    }
+}
+// The same rules make the same set out of the same one ("* { --a: 0; --b: 0 … }" is about every element), unless they look at attributes.
+var _var_ranks: Vec<i32>;
+fn _vars_of(sx: *_Styles, up: *_Env, ranks: []i32, slot: ***_Vars) -> *_Vars {             // *slot: where to put a new one, null: don't
+    *slot = null; _var_ranks.len = 0;
+    var h = up as u32;
+    for k in ranks { let e = &sx.entries.data[k]; if !e.rule.vars { continue; } if e.rule.attrs { return null; } _var_ranks.push(k); h = (h ^ k as u32) * 0x9E3779B1; h ^= h >> 15; }
+    if _var_ranks.len == 0 { return null; }
+    let head = &sx.gen.vars[h as i32 & 255];
+    for var v = *head; v != null; v = v.next { if v.hash == h && v.up == up && v.ranks.len == _var_ranks.len && rt_same(v.ranks.ptr as *u8, _var_ranks.data as *u8, v.ranks.len * 4) { return v; } }
+    let v = arena_new(&_work, null as *_Vars); v.hash = h; v.up = up;
+    *slot = head;
+    return v;
+}
+// The style for these declarations below `parent`. ctx: bit 0: parent lays out items (flex, grid), 1: root, 2-3: 1 ::before 2 ::after.
+fn _compute(sx: *_Styles, n: *Node, parent: *Style, ranks: []i32, hints: *_Block, inl: *_Block, ctx: i32, own: *bool) -> *Style {
+    sx.computed++;
+    _last_raw = null; _budget = 1 << 20; _env_regs = &sx.regs; _whose = n; _saw_attr = false;
+    css_turn(parent != null && parent.rtl, parent != null ? parent.writing : 0);
+    let up = parent != null ? parent.vars as *_Env : null; var slot: **_Vars = null;
+    let made = _vars_of(sx, up, ranks, &slot);
+    _skip_vars = made != null && slot == null;
+    _cascade(sx, ranks, hints, inl);
+    if _win[CssP.Direction] != null || _win[CssP.WritingMode] != null {        // what "start" means may be another thing here than in the parent
+        let was = css_phys(CssP.MarginBS) << 8 | css_phys(CssP.MarginIS);
+        css_turn(_way(_win[CssP.Direction], parent != null && parent.rtl ? 1 : 0, sx, CssP.Direction) == 1, _way(_win[CssP.WritingMode], parent != null ? parent.writing : 0, sx, CssP.WritingMode));
+        if css_phys(CssP.MarginBS) << 8 | css_phys(CssP.MarginIS) != was { _cascade(sx, ranks, hints, inl); }
+    }
+    if _skip_vars && _own_vars { _skip_vars = false; _cascade(sx, ranks, hints, inl); }
+    let st = arena_new(&sx.gen.ar, null as *Style);
+    *st = _init;
+    if parent != null { memcopy(st as *u8, parent as *u8, ((&st.display) as *u8 - (st as *u8)) as i32); }
+    if _skip_vars { st.vars = made.env; }
+    else {
+        for &q in _cust_at.entries() { if q.used { q.val--; } }
+        st.vars = _env_make(sx, up);
+        if slot != null && !_own_vars {
+            let v = arena_new(&sx.gen.ar, null as *_Vars);
+            v.hash = made.hash; v.up = up; v.env = st.vars as *_Env; v.next = *slot; *slot = v;
+            v.ranks = arena_array(&sx.gen.ar, null as *i32, _var_ranks.len); memcopy(v.ranks, _var_ranks.items(), _var_ranks.len * 4);
+        }
+    }
+    _env = st.vars as *_Env;
+    _cust.clear();
+    var cx = CssCx { doc: sx.doc, node: n, st: st, parent: parent };
+    let pf = parent != null ? parent.font_size as f64 : 16.0 * style_zoom;
+    cx.len.arena = &sx.gen.ar; cx.len.em = pf; cx.len.ex = pf / 2; cx.len.ch = pf * 0.56; cx.len.rem = (ctx & 2) != 0 ? 16.0 * style_zoom : sx.rem; cx.len.vw = sx.vw; cx.len.vh = sx.vh;
+    cx.len.rlh = cx.len.rem * 1.3; cx.len.lh = pf * 1.3; cx.len.cqw = sx.vw; cx.len.cqh = sx.vh;
+    if css_ch_seen && _win[CssP.FontSize] != null && parent != null { cx.len.ch = style_font(parent).glyph('0').adv; }
+    cx.len.tall = _win[CssP.WritingMode] != null ? _way(_win[CssP.WritingMode], 0, sx, CssP.WritingMode) != 0 : parent != null && parent.writing != 0;
+    if css_cq_seen { _cq_size(sx, n, (ctx & 28) != 0, &cx.len); css_cq_used = false; }
+    for p in 1..CssP.Color as i32 {              // the font first: other lengths depend on it
+        if _win[p] != null { _apply_one(sx, &cx, ranks, hints, p, _win[p]); }
+        if p == CssP.FontSize { let f = st.font_size as f64; if (ctx & 2) != 0 { cx.len.rem = f; sx.rem = f; } cx.len.em = f; cx.len.ex = f / 2; cx.len.ch = f * 0.56; }
+    }
+    if css_ch_seen { cx.len.ch = style_font(st).glyph('0').adv; }
+    cx.len.lh = st.line_height == 0 ? cx.len.em * 1.3 : st.line_height > 0 ? st.line_height * cx.len.em : -st.line_height;
+    css_current = parent != null ? parent.color : _init.color; css_dark = parent != null && parent.dark;
+    if _win[CssP.ColorScheme] != null { _apply_one(sx, &cx, ranks, hints, CssP.ColorScheme, _win[CssP.ColorScheme]); css_dark = st.dark; }
+    if _win[CssP.Color] != null { _apply_one(sx, &cx, ranks, hints, CssP.Color, _win[CssP.Color]); }
+    css_current = st.color;
+    for i in 0..4 { st.border_color[i] = st.color; }
+    st.outline_color = st.color; st.deco_color = st.color; st.rule_color = st.color;
+    for p in CssP.Color as i32 + 1..CssP.MarginBS as i32 { if _win[p] != null { _apply_one(sx, &cx, ranks, hints, p, _win[p]); } }
+    css_layers(st, &sx.gen.ar); css_times(st, &sx.gen.ar); css_tf_done(st, parent);
+    // used values
+    for i in 0..4 { if st.border_style[i] <= BorderStyle.Hidden { st.border_width[i] = 0; } }
+    if st.outline_style <= BorderStyle.Hidden { st.outline_width = 0; } if st.rule_style <= BorderStyle.Hidden { st.rule_width = 0; }
+    if st.radius_v != null { for i in 0..4 { if st.radius_v[i].kind == LenKind.None { st.radius_v[i] = st.radius[i]; } } }
+    if st.float_ > Float.Right || st.clear > 3 { let r = parent != null && parent.rtl; if st.float_ > Float.Right { st.float_ = (st.float_ == 4) != r ? Float.Left : Float.Right; } if st.clear > 3 { st.clear = (st.clear == 4) != r ? Float.Left : Float.Right; } }
+    if st.position == Position.Absolute || st.position == Position.Fixed { st.float_ = 0; }
+    if st.overflow_x != st.overflow_y && st.overflow_x + st.overflow_y != Overflow.Clip {        // visible and clip go together, but with nothing else
+        st.overflow_x = _scrolls(st.overflow_x); st.overflow_y = _scrolls(st.overflow_y);
+    }
+    st.was_inline = st.display == Display.Inline || st.display == Display.InlineBlock || st.display == Display.InlineFlex || st.display == Display.InlineGrid || st.display == Display.InlineTable;
+    if st.float_ != 0 || st.position == Position.Absolute || st.position == Position.Fixed || (ctx & 3) != 0 { st.display = _as_block(st.display); }
+    if st.display == Display.Contents && (ctx & 12) == 0 { if css_replaced(n) { st.display = Display.None; } }
+    if parent != null && parent.blocks != 0 && st.float_ == 0 && (st.display == Display.Block || st.display == Display.Table || st.display == Display.Flex || st.display == Display.Grid || st.display == Display.FlowRoot) {
+        let l = &st.margin[3]; let r = &st.margin[1];
+        if _zero(l) && _zero(r) { if parent.blocks >= 2 { *l = len_auto(); } if parent.blocks != 2 { *r = len_auto(); } }
+    }
+    if (st.contain & 64) != 0 { st.contain = (st.contain & 15) | (st.skipped ? 13 : 12); }                // content-visibility
+    st.item = st.display == Display.Flex || st.display == Display.InlineFlex || st.display == Display.Grid || st.display == Display.InlineGrid;
+    if _win[CssP.Content] != null && _win[CssP.Content].kind == CssV.Raw && _counting(_win[CssP.Content]) { st.raw = _win[CssP.Content].p; }
+    else if _win[CssP.Content] != null && _win[CssP.Content].kind == CssV.Var { let d = _with_vars(sx, _win[CssP.Content].p as *CssRaw, CssP.Content); if d != null && _counting(d) { st.raw = _keep_raw(sx, d.p as *CssRaw); } }
+    if st.raw != null || st.counters != null { sx.counters = true; }
+    *own = (cx.own && st.raw == null) || (css_cq_seen && css_cq_used) || _saw_attr;
+    st.inh = _inherited(sx, st);
+    return st;
+}
+fn _counting(d: *CssDecl) -> bool { if d.kind != CssV.Raw { return false; } for &t in (d.p as *CssRaw).t { if t.kind == CssT.Func && (str_eq_fold(t.s, "counter") || str_eq_fold(t.s, "counters")) { return true; } } return false; }
+fn _keep_raw(sx: *_Styles, r: *CssRaw) -> *CssRaw { let k = arena_new(&sx.gen.ar, null as *CssRaw); k.text = sx.gen.ar.dup(r.text); k.t = css_tokens(&sx.gen.ar, k.text); k.prop = r.prop; return k; }
+fn _scrolls(o: i32) -> i32 { return o == Overflow.Visible ? Overflow.Auto as i32 : o == Overflow.Clip ? Overflow.Hidden as i32 : o; }
+fn _zero(l: *Len) -> bool { return l.kind == LenKind.Px && l.px == 0 && l.pct == 0; }
+fn css_replaced(n: *Node) -> bool { match n.tag { Tag.Img, Tag.Input, Tag.Select, Tag.Textarea, Tag.Video, Tag.Canvas, Tag.Iframe, Tag.Object, Tag.Embed, Tag.Br, Tag.Progress, Tag.Meter, Tag.Audio => return n.ns == Ns.Html, Tag.Svg => return true, else => return false, } return false; }
+fn _as_block(d: i32) -> i32 {
+    match d {
+        Display.Inline, Display.InlineBlock, Display.TableRow, Display.TableCell, Display.TableRowGroup, Display.TableHeaderGroup, Display.TableFooterGroup, Display.TableColumn, Display.TableColumnGroup, Display.TableCaption => return Display.Block,
+        Display.InlineFlex => return Display.Flex, Display.InlineGrid => return Display.Grid, Display.InlineTable => return Display.Table,
+        else => return d,
+    }
+    return d;
+}
+fn _inherited(sx: *_Styles, st: *Style) -> i32 { // the number of this set of inherited values
+    let size = ((&st.display) as *u8 - (st as *u8)) as i32;
+    let h = _hash_bytes(st as *u8, size, 1);
+    let head = &sx.gen.inhs[h as i32 & 255];
+    for var i = *head; i != null; i = i.next { if i.hash == h && rt_same(i.st as *u8, st as *u8, size) { return i.id; } }
+    let i = arena_new(&sx.gen.ar, null as *_Inh);
+    sx.gen.ninh++;
+    i.hash = h; i.st = st; i.id = sx.gen.ninh; i.next = *head; *head = i;
+    return i.id;
+}
+var style_alone: bool;                           // for tests: every element gets a style of its own
+fn _lookup(sx: *_Styles, n: *Node, parent: *Style, ranks: []i32, hints: *_Block, inl: *_Block, ctx: i32) -> *Style {
+    if style_alone { var no: bool; let s = _compute(sx, n, parent, ranks, hints, inl, ctx, &no); return (ctx & 12) != 0 && !s.has_content ? null : s; }
+    let inh = parent != null ? parent.inh : 0;
+    var from: *Style = null;                     // the parent itself, if more of it counts than what is inherited
+    if sx.inherits { for k in ranks { if sx.entries.data[k].rule.from_parent { from = parent; break; } } }
+    if (hints != null && hints.parental) || (inl != null && inl.parental) { from = parent; }
+    if from != null && from.tmpl != null { var no = false; let s = _compute(sx, n, parent, ranks, hints, inl, ctx, &no); return (ctx & 12) != 0 && !s.has_content ? null : s; }       // the parent's style is there for a moment only
+    var h = (inh ^ ctx << 20) as u32 * 0x9E3779B1;
+    for k in ranks { h = (h ^ k as u32) * 0x9E3779B1; h ^= h >> 15; }
+    if hints != null { h ^= hints.hash; } if inl != null { h ^= inl.hash * 31; }
+    h = (h ^ h >> 13) * 0x9E3779B1; h ^= h >> 16;
+    let head = &sx.gen.recs[h as i32 & _BUCKETS - 1];
+    for var r = *head; r != null; r = r.next {
+        if r.hash != h || r.inh != inh || r.from != from || r.ctx != ctx || r.hints != hints || r.inline_ != inl || r.ranks.len != ranks.len { continue; }
+        if rt_same(r.ranks.ptr as *u8, ranks.ptr as *u8, ranks.len * 4) { return r.st; }
+    }
+    var own = false;
+    var st = _compute(sx, n, parent, ranks, hints, inl, ctx, &own);
+    if (ctx & 12) != 0 && !st.has_content { st = null; }
+    if !own {
+        let ar = &sx.gen.ar;
+        let r = arena_new(ar, null as *_Rec);
+        r.hash = h; r.next = *head; r.inh = inh; r.from = from; r.ctx = ctx; r.hints = hints; r.inline_ = inl; r.st = st;
+        r.ranks = arena_array(ar, null as *i32, ranks.len); memcopy(r.ranks, ranks, ranks.len * 4);
+        *head = r;
+    }
+    return st;
+}
+
+// ---- containers ------------------------------------------------------------------------------------------------------------------------
+// Rules inside @container ask for the size of a box around the element, which only the last layout knows. What was asked is
+// kept; when a layout is done, style_settle looks whether the answers are still right.
+var style_box: fn(*Node, *f64, *f64) -> bool;    // the size of n's content box in the last layout, set by layout; false: it has none
+fn _box_of(sx: *_Styles, n: *Node) -> *_Box {
+    for var i = sx.boxes.len - 1; i >= 0; i-- { if sx.boxes.data[i].n == n { return &sx.boxes.data[i]; } }
+    let b = sx.boxes.add();
+    b.n = n; b.w = -1; b.h = -1;
+    if style_box != null { style_box(n, &b.w, &b.h); }
+    return b;
+}
+fn _has_name(s: *Style, name: i32) -> bool { var q = s.cont_names as *i32; while q != null && *q != 0 { if *q == name { return true; } q = q + 1; } return false; }
+fn _container(n: *Node, own: bool, name: i32, axes: i32) -> *Node {                          // the nearest one that fits
+    for var x = own ? n : flat_parent(n); _elem(x); x = flat_parent(x) { if x.style != null && x.style.cont >= axes && (name == 0 || _has_name(x.style, name)) { return x; } }
+    return null;
+}
+var _asked_style: *Node;                         // whose custom properties style() asks for
+fn _contained(sx: *_Styles, cond: *CssCond, n: *Node, own: bool) -> bool {
+    for var c = cond; c != null; c = c.parent {
+        if !c.container { continue; }
+        var name = 0; var rest: CssCur;
+        let axes = css_container_asks(c, &name, &rest);
+        let x = _container(n, own, name, axes);
+        if x == null { return false; }
+        _asked_style = x;
+        if axes == 0 { if !css_container_holds(rest, 0, 0) { return false; } continue; }
+        let b = _box_of(sx, x);
+        var hit = false; var known = false;
+        for &a in b.asked.items() { if a.c == c { hit = a.hit; known = true; break; } }
+        if !known { hit = b.w >= 0 && css_container_holds(rest, b.w, b.h); b.asked.push(_Asked { c: c, hit: hit }); }
+        if !hit { return false; }
+    }
+    return true;
+}
+fn _style_query(q: CssCur) -> i32 {              // style(--name) or style(--name: value)
+    var c = q; var v: str = "";
+    if c.kind() != CssT.Ident || !str_starts(c.tok().s, "--") || _asked_style == null || _asked_style.style == null { return -1; }
+    let have = _env_find(_asked_style.style.vars as *_Env, name_any(c.tok().s, false), &v);
+    c.i++;
+    if c.end() { return have as i32; }
+    if !c.eat_kind(CssT.Colon) { return -1; }
+    let w = css_tokens(&_work, v); let t = c.t[c.i..];
+    if !have || w.len != t.len { return 0; }
+    for i in 0..t.len { if w[i].kind != t[i].kind || w[i].f != t[i].f || w[i].s != t[i].s || w[i].ch != t[i].ch { return 0; } }
+    return 1;
+}
+// To be called after a layout: true if a container has another size now than the styles believed, and elements in it must be
+// looked at again. The caller then updates styles and layout once more (a few times at most: the size may depend on the styles).
+fn style_settle(doc: *Doc) -> bool {
+    let sx = doc.styles as *_Styles;
+    if sx == null || sx.boxes.len == 0 || style_box == null { return false; }
+    var changed = false;
+    for &b in sx.boxes.items() {
+        var w = -1.0; var h = -1.0;
+        if (b.n.flags & NF.InDoc) == 0 || b.n.doc != doc || !style_box(b.n, &w, &h) || (w == b.w && h == b.h) { continue; }
+        b.w = w; b.h = h;
+        var other = b.units;
+        for &a in b.asked.items() { var name = 0; var rest: CssCur; css_container_asks(a.c, &name, &rest); let hit = css_container_holds(rest, w, h); if hit != a.hit { a.hit = hit; other = true; } }
+        if other { sx.marked = true; style_mark(b.n, NF.TreeDirty); changed = true; }
+    }
+    return changed;
+}
+fn _boxes_clear(sx: *_Styles) { for &b in sx.boxes.items() { b.asked.free(); } sx.boxes.clear(); }
+
+// ---- matching ----------------------------------------------------------------------------------------------------------------------
+var _bloom: [4097]u8;                            // counts the names of all ancestors, by hash; the last one is never empty
+fn _slot(key: i32) -> i32 { return ((key as u32 * 0x9E3779B1) >> 20) as i32; }
+fn _bloom_add(n: *Node, by: i32) {
+    _bloom_put(n.tag | 0x10000000, by);
+    if n.id != 0 { _bloom_put(n.id | 0x30000000, by); }
+    for c in n.classes { _bloom_put(c | 0x20000000, by); }
+}
+fn _bloom_put(key: i32, by: i32) { let p = &_bloom[_slot(key)]; if *p != 255 { *p += by; } }        // 255: too many to count, stays
+fn _match_list(sx: *_Styles, n: *Node, first: i32) {
+    var i = first;
+    while i != 0 {
+        let l = &sx.links.data[i - 1];
+        i = l.next;
+        if !_on.data[l.sheet] { continue; }
+        if _bloom[l.need[0]] == 0 || _bloom[l.need[1]] == 0 || _bloom[l.need[2]] == 0 || _bloom[l.need[3]] == 0 { continue; }
+        if l.rest == 1 { if css_left(sx.entries.data[l.e].o.last, n) != 0 { continue; } }
+        else if l.rest == 2 && !css_complex(sx.entries.data[l.e].o, n) { continue; }
+        else if l.rest == 3 && !css_as_host(sx.entries.data[l.e].o.last, n) { continue; }
+        if l.boxed && !_contained(sx, sx.entries.data[l.e].rule.cond, n, l.pseudo != 0) { continue; }
+        _ranks[l.pseudo].push(l.e);
+    }
+}
+fn _sort_ranks(v: *Vec<i32>) {
+    if v.len > 64 { sort(v.items(), _int_less); }
+    else { for i in 1..v.len { let x = v.data[i]; var j = i - 1; while j >= 0 && v.data[j] > x { v.data[j + 1] = v.data[j]; j--; } v.data[j + 1] = x; } }
+    var k = 0;                                   // class="a a"
+    for i in 0..v.len { if i == 0 || v.data[i] != v.data[i - 1] { v.data[k] = v.data[i]; k++; } }
+    v.len = k;
+}
+fn _int_less(a: *i32, b: *i32) -> bool { return *a < *b; }
+fn _match(sx: *_Styles, n: *Node) {
+    for i in 0..SelPseudo.Other { _ranks[i].len = 0; }
+    if sx.doc.shadowed { _enter(sx, shadow_root(n)); }
+    _match_list(sx, n, sx.any);
+    if n.tag < sx.by_tag.len { _match_list(sx, n, sx.by_tag[n.tag]); }
+    for c in n.classes { if c < sx.by_class.len { _match_list(sx, n, sx.by_class[c]); } }
+    for var a = n.attrs; a != null; a = a.next { if a.name < sx.by_attr.len && sx.by_attr[a.name] != 0 { _match_list(sx, n, sx.by_attr[a.name]); } }
+    if n.id != 0 && n.id < sx.by_id.len { _match_list(sx, n, sx.by_id[n.id]); }
+    if n.shadow != null && sx.hosts != 0 { _enter(sx, n.shadow); _match_list(sx, n, sx.hosts); }          // see css_as_host
+    if n.slot_of != null && sx.slotted != 0 {
+        for var s = n.slot_of; s != null; s = s.slot_of { css_slot = s; _enter(sx, shadow_root(s)); _match_list(sx, n, sx.slotted); }
+        css_slot = null;
+    }
+    for i in 0..SelPseudo.Other { if _ranks[i].len > 1 { _sort_ranks(&_ranks[i]); } }
+}
+
+// ---- comparing styles ------------------------------------------------------------------------------------------------------------------
+fn _same_list(a: *void, b: *void, bytes: i32) -> bool { return a == b || (a != null && b != null && rt_same(a as *u8, b as *u8, bytes)); }
+fn _same_grad(a: *Gradient, b: *Gradient) -> bool { return _same_list(a, b, sizeof(Gradient)); }
+fn _same_layers(a: *BgLayer, b: *BgLayer, n: i32) -> bool {
+    if a == b { return true; }
+    for i in 0..n { let x = a + i; var y = b[i]; if x.url != y.url || !_same_grad(x.grad, y.grad) { return false; } y.url = x.url; y.grad = x.grad; y.image = x.image; if !rt_same(x as *u8, &y as *u8, sizeof(BgLayer)) { return false; } }
+    return true;
+}
+fn _same_clip(a: *ClipShape, b: *ClipShape) -> bool {
+    if a == b { return true; }
+    if a == null || b == null || a.n != b.n || a.path != b.path || !_same_list(a.pts, b.pts, a.n * 2 * sizeof(Len)) { return false; }
+    var y = *b; y.pts = a.pts; y.path = a.path;
+    return rt_same(a as *u8, &y as *u8, sizeof(ClipShape));
+}
+fn _same_tf(a: *TfSet, b: *TfSet) -> bool {
+    if a == b { return true; }
+    if a == null || b == null || a.n != b.n || a.have != b.have || !rt_same(&a.own as *u8, &b.own as *u8, 3 * sizeof(Tf)) { return false; }
+    for i in 0..a.n { let x = a.list + i; var y = b.list[i]; if x.m != null && y.m != null && rt_same(x.m as *u8, y.m as *u8, 128) { y.m = x.m; } if !rt_same(x as *u8, &y as *u8, sizeof(Tf)) { return false; } }
+    return true;
+}
+var _tmp: Style;
+// 0 the same, 1 other colours and the like, 2 a transform, a filter, opacity: every box stays what and where it is, 3 anything else.
+fn _same_len(a: *Len, b: *Len) -> bool { return a.kind == b.kind && a.px == b.px && a.pct == b.pct && (a.calc == b.calc || _same_calc(a.calc, b.calc)); }
+fn _same_calc(a: *LenCalc, b: *LenCalc) -> bool { return a == b || (a != null && b != null && a.op == b.op && a.px == b.px && a.pct == b.pct && _same_calc(a.a, b.a) && _same_calc(a.b, b.b)); }
+fn style_same(a: *Style, b: *Style, p: i32) -> bool {        // do they agree on this property?
+    if a == b { return true; }
+    let k = css_layer_part(p);
+    if k >= 0 {
+        let m = k >= 10; let n = m ? a.nmask : a.nbg;
+        if n != (m ? b.nmask : b.nbg) { return false; }
+        for i in 0..n {
+            let x = m ? a.mask + i : a.bg + i; let y = m ? b.mask + i : b.bg + i;
+            match k % 10 {
+                0 => { if x.url != y.url || !_same_grad(x.grad, y.grad) { return false; } } 1 => { if x.repeat != y.repeat { return false; } }
+                2 => { if !_same_len(&x.x, &y.x) { return false; } } 3 => { if !_same_len(&x.y, &y.y) { return false; } }
+                4 => { if x.size != y.size || !_same_len(&x.w, &y.w) || !_same_len(&x.h, &y.h) { return false; } }
+                else => {}
+            }
+        }
+        return true;
+    }
+    match p {
+        CssP.LineCap..=CssP.StopOpacity => return css_look(a, p - CssP.LineCap) == css_look(b, p - CssP.LineCap), CssP.TextStrokeC => return a.text_stroke_color == b.text_stroke_color && (a.text_stroke_color != 0 || a.color == b.color),
+        CssP.BoxShadow => return a.nshadow == b.nshadow && _same_list(a.shadow, b.shadow, a.nshadow * sizeof(Shadow)), CssP.TextShadow => return a.ntext_shadow == b.ntext_shadow && _same_list(a.text_shadow, b.text_shadow, a.ntext_shadow * sizeof(Shadow)),
+        CssP.Filter => return a.nfilter == b.nfilter && _same_list(a.filter, b.filter, a.nfilter * sizeof(Filter)), CssP.Backdrop => return a.nbackdrop == b.nbackdrop && _same_list(a.backdrop, b.backdrop, a.nbackdrop * sizeof(Filter)),
+        CssP.ClipPath => return _same_clip(a.clip_path, b.clip_path),
+        CssP.GridColumns => return a.ngrid_cols == b.ngrid_cols && _same_list(a.grid_cols, b.grid_cols, a.ngrid_cols * sizeof(Track)), CssP.GridRows => return a.ngrid_rows == b.ngrid_rows && _same_list(a.grid_rows, b.grid_rows, a.ngrid_rows * sizeof(Track)),
+        CssP.ZIndex => return a.z_auto == b.z_auto && a.z_index == b.z_index, CssP.AspectRatio => return a.ratio == b.ratio && a.ratio_auto == b.ratio_auto, CssP.Visibility => return a.visible == b.visible && a.collapse == b.collapse,
+        CssP.BorderSpacing => return a.border_spacing == b.border_spacing && a.border_spacing_v == b.border_spacing_v, CssP.VerticalAlign => return a.valign == b.valign && _same_len(&a.valign_len, &b.valign_len),
+        CssP.Fill => return a.fill == b.fill, CssP.Stroke => return a.stroke == b.stroke, CssP.TextFill => return (a.has_text_fill ? a.text_fill : a.color) == (b.has_text_fill ? b.text_fill : b.color),
+        CssP.ObjectPosition => return _same_len(&a.obj_x, &b.obj_x) && _same_len(&a.obj_y, &b.obj_y), CssP.TransformOrigin => return _same_len(&a.origin_x, &b.origin_x) && _same_len(&a.origin_y, &b.origin_y),
+        CssP.Transform => {
+            let x = a.tf as *TfSet; let y = b.tf as *TfSet; let n = x != null ? x.n : 0;
+            if n != (y != null ? y.n : 0) { return false; }
+            for i in 0..n { let u = x.list + i; var v = y.list[i]; if u.m != null && v.m != null && rt_same(u.m as *u8, v.m as *u8, 128) { v.m = u.m; } if _same_len(&u.a, &v.a) && _same_len(&u.b, &v.b) { v.a = u.a; v.b = u.b; } if !rt_same(u as *u8, &v as *u8, sizeof(Tf)) { return false; } }
+            return true;
+        }
+        CssP.Translate, CssP.Rotate, CssP.Scale => {
+            let x = a.tf as *TfSet; let y = b.tf as *TfSet; let i = p - CssP.Translate; let u = x != null && (x.have >> i & 1) != 0; let v = y != null && (y.have >> i & 1) != 0;
+            if !u || !v { return u == v; }
+            return _same_len(&x.own[i].a, &y.own[i].a) && _same_len(&x.own[i].b, &y.own[i].b) && x.own[i].x == y.own[i].x && x.own[i].y == y.own[i].y && x.own[i].z == y.own[i].z && x.own[i].w == y.own[i].w;
+        }
+        else => {}
+    }
+    let x = css_field(a, p); let y = css_field(b, p); let n = css_size_of(p);
+    if x == null { return true; }
+    if n == sizeof(Len) { if CSS_PROPS[p].type_ == CssPt.Radius && (a.radius_v != null || b.radius_v != null) { let i = p - CssP.RadiusTL; if !_same_len(a.radius_v != null ? a.radius_v + i : &a.radius[i], b.radius_v != null ? b.radius_v + i : &b.radius[i]) { return false; } } return _same_len(x as *Len, y as *Len); }
+    return rt_same(x as *u8, y as *u8, n);
+}
+fn _same_look(a: *SvgLook, b: *SvgLook) -> bool { if a == b { return true; } if a == null || b == null { return false; } for i in 0..SvgV.Last as i32 { if a.v[i] != b.v[i] { return false; } } return true; }
+fn style_differ(a: *Style, b: *Style) -> bool { return _differs(a, b) != 0 || a.vars != b.vars; }
+fn _differs(a: *Style, b: *Style) -> i32 {
+    if a == b { return 0; }
+    if a == null || b == null { return 3; }
+    let t = &_tmp;
+    *t = *b;
+    t.inh = a.inh; t.counters = a.counters; t.raw = a.raw; t.tmpl = a.tmpl; t.areas = a.areas; t.vars = a.vars; t.item = a.item; t.bg_image = a.bg_image; t.trans = a.trans; t.anims = a.anims; t.quotes = a.quotes; t.cont = a.cont; t.cont_names = a.cont_names;
+    if a.content == b.content { t.content = a.content; }
+    if _same_look(a.svg, b.svg) { t.svg = a.svg; } if _same_look(a.stop, b.stop) { t.stop = a.stop; }
+    if a.bg_url == b.bg_url { t.bg_url = a.bg_url; }
+    if a.ngrid_cols == b.ngrid_cols && _same_list(a.grid_cols, b.grid_cols, a.ngrid_cols * sizeof(Track)) { t.grid_cols = a.grid_cols; }
+    if a.ngrid_rows == b.ngrid_rows && _same_list(a.grid_rows, b.grid_rows, a.ngrid_rows * sizeof(Track)) { t.grid_rows = a.grid_rows; }
+    if a.nshadow == b.nshadow && _same_list(a.shadow, b.shadow, a.nshadow * sizeof(Shadow)) { t.shadow = a.shadow; }
+    if a.ntext_shadow == b.ntext_shadow && _same_list(a.text_shadow, b.text_shadow, a.ntext_shadow * sizeof(Shadow)) { t.text_shadow = a.text_shadow; }
+    if _same_grad(a.bg_gradient, b.bg_gradient) { t.bg_gradient = a.bg_gradient; }
+    if a.nbg == b.nbg && a.bg != b.bg && _same_layers(a.bg, b.bg, a.nbg) { t.bg = a.bg; }
+    if a.nmask == b.nmask && a.mask != b.mask && _same_layers(a.mask, b.mask, a.nmask) { t.mask = a.mask; }
+    if a.nfilter == b.nfilter && _same_list(a.filter, b.filter, a.nfilter * sizeof(Filter)) { t.filter = a.filter; }
+    if a.nbackdrop == b.nbackdrop && _same_list(a.backdrop, b.backdrop, a.nbackdrop * sizeof(Filter)) { t.backdrop = a.backdrop; }
+    if _same_list(a.radius_v, b.radius_v, 4 * sizeof(Len)) { t.radius_v = a.radius_v; }
+    if _same_clip(a.clip_path, b.clip_path) { t.clip_path = a.clip_path; }
+    if a.tf != b.tf && _same_tf(a.tf as *TfSet, b.tf as *TfSet) { t.tf = a.tf; }
+    if rt_same(a as *u8, t as *u8, sizeof(Style)) { return 0; }
+    t.color = a.color; t.cursor = a.cursor; t.pointer_events = a.pointer_events; t.user_select = a.user_select; t.fill = a.fill; t.stroke = a.stroke; t.border_color = a.border_color; t.outline_color = a.outline_color;
+    t.bg_color = a.bg_color; t.bg_gradient = a.bg_gradient; t.bg_repeat = a.bg_repeat; t.bg_x = a.bg_x; t.bg_y = a.bg_y; t.bg_size = a.bg_size; t.bg_w = a.bg_w; t.bg_h = a.bg_h; t.bg_clip = a.bg_clip;
+    t.decoration = a.decoration; t.deco_color = a.deco_color; t.deco_style = a.deco_style; t.deco_thick = a.deco_thick; t.deco_offset = a.deco_offset;
+    t.svg = a.svg; t.stop = a.stop; t.text_stroke = a.text_stroke; t.text_stroke_color = a.text_stroke_color;
+    t.text_fill = a.text_fill; t.has_text_fill = a.has_text_fill; t.accent = a.accent; t.caret = a.caret; t.pixelated = a.pixelated; t.dark = a.dark; t.rule_color = a.rule_color; t.smooth = a.smooth; t.scroll_margin = a.scroll_margin; t.scroll_pad = a.scroll_pad;
+    if a.nbg == b.nbg { t.bg = a.bg; }
+    if rt_same(a as *u8, t as *u8, sizeof(Style)) { return 1; }
+    if a.moved != b.moved || (a.opacity < 1) != (b.opacity < 1) || (a.nfilter > 0) != (b.nfilter > 0) || (a.nbackdrop > 0) != (b.nbackdrop > 0) { return 3; }
+    t.tf = a.tf; t.tx = a.tx; t.ty = a.ty; t.scale = a.scale; t.rotate = a.rotate; t.origin_x = a.origin_x; t.origin_y = a.origin_y; t.away = a.away; t.turned = a.turned;
+    t.opacity = a.opacity; t.filter = a.filter; t.nfilter = a.nfilter; t.backdrop = a.backdrop; t.nbackdrop = a.nbackdrop;
+    return rt_same(a as *u8, t as *u8, sizeof(Style)) ? 2 : 3;
+}
+fn _keep_images(old: *BgLayer, n: i32, s: *BgLayer, m: i32) { for i in 0..min(n, m) { if s[i].image == null && s[i].url == old[i].url { s[i].image = old[i].image; } } }
+// ---- things that move: moth/anim.tlw puts its own functions here when somebody drives its clock ------------------------
+var style_motion: fn(*Node, i32, *Style, *Style, *Style) -> *Style;        // (element, 0 itself 1 ::before 2 ::after, the style shown until now, the new one or null: only time went on, the parent's): the style to show
+var style_motion_free: fn(*Doc);                 // forget everything about this page
+var style_motion_done: fn(*Doc);                 // an update is over
+struct _At { sx: *_Styles, n: *Node, parent: *Style, ranks: []i32, hints: *_Block, inl: *_Block, ctx: i32 }
+var _at: _At;                                    // what the style now being worked out is made of
+var _extra: []CssDecl;                           // declarations above everything but !important: a key frame
+fn style_frame(d: []CssDecl) -> *Style {         // for style_motion: the element's style with these declarations too
+    var own = false;
+    _extra = d;
+    let s = _compute(_at.sx, _at.n, _at.parent, _at.ranks, _at.hints, _at.inl, _at.ctx, &own);
+    _extra = _extra[..0];
+    return s;
+}
+fn style_keyframes(doc: *Doc, name: i32) -> *CssFrames { let sx = doc.styles as *_Styles; for var i = sx.frames.len - 1; i >= 0; i-- { if sx.frames.data[i].name == name { return &sx.frames.data[i]; } } return null; }
+fn style_var(doc: *Doc, s: *Style, name: i32, out: *str) -> bool {          // a custom property, or its registered value
+    if _env_find(s.vars as *_Env, name, out) { return true; }
+    let r = (doc.styles as *_Styles).regs.get(name);
+    if r != null { *out = r.value; }
+    return r != null && r.value.len > 0;
+}
+fn style_registered(doc: *Doc, name: i32) -> bool { let r = (doc.styles as *_Styles).regs.get(name); return r != null && r.typed; }
+fn style_refresh(doc: *Doc) { let sx = doc.styles as *_Styles; if sx == null || doc.html == null { return; } _forget(sx); sx.marked = true; style_mark(doc.html, NF.TreeDirty); }      // every element again
+fn _moves(n: *Node, s: *Style) -> bool { return n.doc.anims != null && (n.motion != null || (s != null && (s.trans != null || s.anims != null))); }
+fn _moving(sx: *_Styles, n: *Node, which: i32, at: **Style, s: *Style, parent: *Style, hints: *_Block, inl: *_Block, ctx: i32, fresh: bool) -> bool {      // like _put_style
+    _at = _At { sx: sx, n: n, parent: parent, ranks: _ranks[which].items(), hints: hints, inl: inl, ctx: ctx };
+    let was = *at;
+    let c = s == null ? null : style_motion(n, which, *at, s, parent);
+    let r = _put_style(sx, at, c, true);
+    if was != *at { sx.doc.layout_dirty = true; if sx.worst == 0 { sx.worst = 1; } }       // boxes must not keep a style that is about to be used again
+    return r || fresh;
+}
+fn _tick(sx: *_Styles, n: *Node) {               // nothing but time changed for this element
+    for w in 0..3 {
+        let at = w == 0 ? &n.style : w == 1 ? &n.before : &n.after;
+        if *at == null { continue; }
+        let c = style_motion(n, w, *at, null, null);
+        if c == *at { continue; }
+        _put_style(sx, at, c, true);
+        sx.doc.layout_dirty = true; if sx.worst == 0 { sx.worst = 1; }
+    }
+}
+struct _Pair { a: *Style, b: *Style, k: i32 }
+var _pairs: [256]_Pair;
+fn _put_style(sx: *_Styles, at: **Style, s: *Style, fresh: bool) -> bool {                // true: replaced
+    let old = *at;
+    if old == s || (old != null && s != null && !fresh && old.tmpl == s) { return false; }
+    let pair = &_pairs[(old as u32 >> 4 ^ s as u32 >> 6) as i32 & 255];               // when everything is new, many elements change alike
+    if pair.a != old || pair.b != s || old == null || s == null { pair.a = old; pair.b = s; pair.k = _differs(old, s); }
+    let k = pair.k;
+    if k == 0 && !fresh && old.vars == s.vars && old.areas == s.areas && old.raw == s.raw && old.counters == s.counters { return false; }
+    *at = s;
+    if old != null && s != null { if s.bg_image == null && s.bg_url == old.bg_url { s.bg_image = old.bg_image; } _keep_images(old.bg, old.nbg, s.bg, s.nbg); _keep_images(old.mask, old.nmask, s.mask, s.nmask); }
+    if k > sx.worst { sx.worst = k; }
+    if k > 0 { sx.doc.layout_dirty = true; }
+    return true;
+}
+
+// ---- the walk ------------------------------------------------------------------------------------------------------------------------------
+// Computes the style of n. Returns whether its children must be looked at because of that.
+fn _restyle(sx: *_Styles, n: *Node, fresh: bool) -> bool {
+    sx.visited++;
+    let around = flat_parent(n);
+    let parent = _elem(around) ? around.style : null;
+    var ctx = n == sx.doc.html ? 2 : 0;
+    var p = around;
+    while _elem(p) && p.style != null && p.style.display == Display.Contents { p = flat_parent(p); }
+    if _elem(p) && p.style != null && p.style.item { ctx |= 1; }
+    _match(sx, n);
+    var hints: *_Block = null;
+    if n.attrs != null || n.tag == Tag.Td || n.tag == Tag.Th || n.tag == Tag.Bdi { hints = _hints(sx, n); }
+    var s = _lookup(sx, n, parent, _ranks[0].items(), hints, n.attrs != null ? _inline(sx, n) : null, ctx);
+    let old = n.style;
+    if _ranks[SelPseudo.Bar].len > 0 && s.bar != 2 {       // ::-webkit-scrollbar { display: none } or without any width
+        let b = _lookup(sx, n, s, _ranks[SelPseudo.Bar].items(), null, null, 16);
+        if b.display == Display.None || (b.width.kind == LenKind.Px && b.width.px == 0 && b.width.pct == 0) { if old != null && old.tmpl == s && !fresh { s = old; } else { let k = arena_new(&sx.gen.ar, null as *Style); *k = *s; k.bar = 2; k.tmpl = s; s = k; } }
+    }
+    let inl = n.inline_ as *_Block;
+    let changed = _moves(n, s) ? _moving(sx, n, 0, &n.style, s, parent, hints, inl, ctx, fresh) : _put_style(sx, &n.style, s, fresh);
+    let c2 = n.style.item ? 1 : 0;
+    for w in 1..3 {
+        let at = w == 1 ? &n.before : &n.after;
+        let q = _ranks[w].len > 0 ? _lookup(sx, n, n.style, _ranks[w].items(), null, null, c2 | w << 2) : null;
+        if _moves(n, q) { _moving(sx, n, w, at, q, n.style, null, null, c2 | w << 2, fresh); } else { _put_style(sx, at, q, fresh); }
+    }
+    for k in SelPseudo.FirstLetter as i32..SelPseudo.Bar as i32 {
+        let at = &n.first_letter + (k - SelPseudo.FirstLetter);              // the five fields stand in this order
+        if _ranks[k].len > 0 || *at != null { _put_style(sx, at, _ranks[k].len > 0 ? _lookup(sx, n, n.style, _ranks[k].items(), null, null, 16) : null, fresh); }
+    }
+    return changed && (old == null || fresh || sx.inherits || old.inh != n.style.inh || old.item != n.style.item || old.display != n.style.display);
+}
+const _DIRTY = NF.StyleDirty | NF.TreeDirty | NF.ChildDirty | NF.KidsDirty | NF.KidsTree | NF.Ticked;
+fn _walk(sx: *_Styles, all: bool, fresh: bool) {
+    let html = sx.doc.html;
+    if html == null { return; }
+    memfill(&_bloom[0], 0, 4096); _bloom[4096] = 1;
+    var force: Vec<u8>;                          // for each open element: what its children get: 0 nothing, 1 themselves, 2 everything below too
+    force.push(all ? 2 : 0);
+    var n = html;
+    loop {
+        let f = force.last();
+        let flags = n.flags;
+        n.flags = flags & ~_DIRTY;
+        var kids = 0;
+        if *f != 0 || (flags & (NF.StyleDirty | NF.TreeDirty)) != 0 || n.style == null {
+            let rem = sx.rem;
+            if _restyle(sx, n, fresh) || (*f != 0 && n.style.display == Display.Contents) { kids = 1; }          // contents: its children may be flex items of something further up
+            if n == html && sx.rem != rem { kids = 2; _forget(sx); }                       // rem units everywhere
+        } else if (flags & NF.Ticked) != 0 && n.motion != null { _tick(sx, n); }
+        if *f == 2 || (flags & (NF.TreeDirty | NF.KidsTree)) != 0 { kids = 2; } else if (flags & NF.KidsDirty) != 0 { kids = 1; }
+        if kids != 0 || (flags & NF.ChildDirty) != 0 {
+            if n.shadow != null { for var c = n.first; c != null; c = c.next { if c.slot_of == null && c.style != null { _no_style(c); } } }
+            else if n.slot_first != null { for var c = n.first; c != null; c = c.next { if c.style != null { _no_style(c); } } }
+            var c = flat_first(n);
+            while c != null && c.type_ != NodeType.Element { c = flat_next(c); }
+            if c != null { _bloom_add(n, 1); force.push(kids); n = c; continue; }
+        }
+        loop {                                   // on to the next element
+            if n == html { force.free(); return; }
+            var c = flat_next(n);
+            while c != null && c.type_ != NodeType.Element { c = flat_next(c); }
+            if c != null { n = c; break; }
+            n = flat_parent(n);
+            _bloom_add(n, -1);
+            force.len--;
+        }
+    }
+}
+// Not shown: a host's child without a slot, what a <slot> holds itself while it shows others, and everything below them.
+fn _no_style(n: *Node) {
+    for var x = n; x != null; x = dom_next(x, n, false) {
+        x.style = null; x.before = null; x.after = null; x.first_letter = null; x.first_line = null; x.marker = null; x.placeholder = null; x.selection = null; x.box = null;
+        if x.shadow != null { for var c = x.shadow.first; c != null; c = c.next { _no_style(c); } }
+        for var c = x.slot_first; c != null; c = c.slot_next { if c.style != null { _no_style(c); } }
+    }
+}
+fn _forget(sx: *_Styles) { for i in 0.._BUCKETS { sx.gen.recs[i] = null; } }
+fn _gen_free(g: *_Gen) { if g != null { g.ar.free(); free(g); } }
+
+// ---- counters --------------------------------------------------------------------------------------------------------------------------------
+struct _Count { name: i32, value: i32, depth: i32 }
+var _counts: Vec<_Count>;
+fn _count_do(s: *Style, depth: i32) {
+    while _counts.len > 0 && _counts.last().depth > depth { _counts.len--; }
+    if s == null || s.counters == null || s.display == Display.None { return; }
+    let k = s.counters as *CssCounters;
+    for &r in k.reset {
+        var had = false;
+        for &c in _counts.items() { if c.name == r.name && c.depth == depth { c.value = r.value; had = true; } }
+        if !had && _counts.len < 5000 { _counts.push(_Count { name: r.name, value: r.value, depth: depth }); }
+    }
+    for &r in k.inc {
+        var i = _counts.len - 1;
+        while i >= 0 && _counts.data[i].name != r.name { i--; }
+        if i >= 0 { _counts.data[i].value += r.value; } else { _counts.push(_Count { name: r.name, value: r.value, depth: depth }); }
+    }
+}
+fn _count_text(v: i32, style: i32, sb: *StrBuf) {
+    match style {
+        ListStyle.None => {}
+        ListStyle.Disc => { sb.add("\u{2022}"); } ListStyle.Circle => { sb.add("\u{25E6}"); } ListStyle.Square => { sb.add("\u{25AA}"); }
+        ListStyle.LowerAlpha, ListStyle.UpperAlpha => {
+            if v < 1 { sb.add_int(v); return; }
+            var t: [8]u8; var n = 0; var x = v;
+            while x > 0 { x--; t[n] = (style == ListStyle.LowerAlpha ? 'a' : 'A') + x % 26; x /= 26; n++; }
+            while n > 0 { n--; sb.add_byte(t[n]); }
+        }
+        ListStyle.LowerRoman, ListStyle.UpperRoman => {
+            if v < 1 || v > 3999 { sb.add_int(v); return; }
+            var x = v;
+            let names = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]; let vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+            for i in 0..13 { while x >= vals[i] { x -= vals[i]; for c in names[i] { sb.add_byte(style == ListStyle.UpperRoman ? to_upper(c) : c); } } }
+        }
+        else => { sb.add_int(v); }
+    }
+}
+fn _counter_text(name: i32, style: i32, sep: str, sb: *StrBuf) {
+    var any = false;
+    if sep.len > 0 { for &c in _counts.items() { if c.name == name { if any && sep != "\0" { sb.add(sep); } _count_text(c.value, style, sb); any = true; } } }
+    else { for var i = _counts.len - 1; i >= 0; i-- { if _counts.data[i].name == name { _count_text(_counts.data[i].value, style, sb); return; } } }
+    if !any { _count_text(0, style, sb); }
+}
+fn _count_content(sx: *_Styles, n: *Node, at: **Style) {       // ::before or ::after with counter() in its content
+    let s = *at;
+    if s == null || s.raw == null { return; }
+    let base = s.tmpl != null ? s.tmpl : s;
+    var tmp: Style;
+    var cx = CssCx { doc: sx.doc, node: n, st: &tmp };
+    cx.len.arena = &_work;
+    var c = CssCur { t: (s.raw as *CssRaw).t };
+    if !css_structured(CssP.Content, &c, &cx, &_work) || tmp.content == s.content { return; }
+    let k = arena_new(&sx.gen.ar, null as *Style);
+    *k = *base;
+    k.content = sx.gen.ar.dup(tmp.content); k.tmpl = base;
+    *at = k;
+    sx.doc.layout_dirty = true; sx.worst = 3;
+}
+fn _count_all(sx: *_Styles) {
+    defer _counts.clear();                       // what is computed later must not see the end of this page
+    _counts.clear();
+    var n = sx.doc.html; var depth = 0;
+    while n != null {
+        if n.type_ == NodeType.Element {
+            _count_do(n.style, depth);
+            _count_do(n.before, depth + 1); _count_content(sx, n, &n.before);
+        }
+        var hidden = n.style != null && n.style.display == Display.None;
+        if flat_first(n) != null && !hidden { n = flat_first(n); depth++; continue; }
+        loop {
+            if n.type_ == NodeType.Element && !hidden { _count_do(n.after, depth + 1); _count_content(sx, n, &n.after); }
+            if n == sx.doc.html { return; }
+            if flat_next(n) != null { n = flat_next(n); break; }
+            n = flat_parent(n); depth--; hidden = false;           // nothing inside hidden elements is visited
+        }
+    }
+}
+
+// ---- the interface -------------------------------------------------------------------------------------------------------------------------------
+fn _styles_free(d: *Doc) {
+    if d.anims != null { style_motion_free(d); }
+    let sx = d.styles as *_Styles;
+    if sx == null { return; }
+    d.styles = null; d.style_hook = null;
+    _gen_free(sx.gen); _gen_free(sx.old); _gen_free(sx.older);
+    if sx.names.len > 0 { free(sx.names); free(sx.by_id); free(sx.by_class); free(sx.by_tag); free(sx.by_attr); }
+    for t in sx.trees.items() { let q = t.inline_ as *_Tree; q.ids.free(); free(q); t.inline_ = null; }
+    sx.trees.free(); sx.seen.free(); sx.entries.free(); sx.links.free(); sx.states.free(); sx.frames.free(); sx.regs.free(); sx.hover.free(); sx.active.free(); _boxes_clear(sx); sx.boxes.free();
+    for s in d.sheets.items() { css_free(s as *Sheet); }
+    free(sx);
+}
+// Sets node.style (and before, after) of every element in the document. Cheap when little has changed.
+fn style_update(doc: *Doc, vw: i32, vh: i32) {
+    var sx = doc.styles as *_Styles;
+    let first = sx == null;
+    if first {
+        if _ua == null { _start(); }
+        sx = new _Styles { doc: doc, rem: 16, gen: new _Gen };
+        doc.styles = sx; doc.style_hook = _hook; doc.style_free = _styles_free;
+    }
+    let resized = sx.vw != vw || sx.vh != vh || sx.quirks != doc.quirks || sx.zoom != style_zoom;
+    _init.font_size = 16 * style_zoom; _init.outline_width = floor(3 * style_zoom); _init.rule_width = _init.outline_width;
+    for i in 0..4 { _init.border_width[i] = _init.outline_width; }
+    if !first && !resized && !doc.style_dirty { return; }
+    sx.vw = vw; sx.vh = vh; sx.quirks = doc.quirks; sx.zoom = style_zoom;
+    slots_update(doc);
+    let edited = doc.edits.len > 0;                                    // moth/layout.tlw reads and empties the list
+    let was = doc.layout_dirty;
+    sx.worst = was ? 3 : 0;
+    // other sheets?
+    var other = first || resized || sx.seen.len != doc.sheets.len;
+    for i in 0..other ? 0 : sx.seen.len { let q = &sx.seen.data[i]; let sh = doc.sheets.data[i] as *Sheet; if q.sh != sh || q.version != sh.version || q.on != _sheet_on(sx, sh) { other = true; break; } }
+    var all = false;
+    if other {
+        sx.seen.clear();
+        for p in doc.sheets.items() { let sh = p as *Sheet; sx.seen.push(_Seen { sh: sh, version: sh.version, on: _sheet_on(sx, sh) }); }
+        _index(sx);
+        all = true;
+    }
+    css_budget = 20000000;
+    var known = other || sx.marked || edited || (doc.html != null && (doc.html.flags & _DIRTY) != 0);
+    if _move_flag(sx, &sx.hover, doc.hover, NF.Hover, SelK.Hover) { known = true; }
+    if _move_flag(sx, &sx.active, doc.active, NF.Active, SelK.Active) { known = true; }
+    if _move_focus(sx) { known = true; }
+    if sx.url != doc.url { sx.url = doc.url; if sx.target != 0 { all = true; } known = true; }
+    if !known { all = true; }                    // style_dirty was set by hand: look at everything
+    let fresh = !first && (other || sx.gen.ar.total - sx.size > 12 << 20);
+    _gen_free(sx.older); sx.older = sx.old; sx.old = null;
+    if other || first { _boxes_clear(sx); } else { for var i = sx.boxes.len - 1; i >= 0; i-- { let b = &sx.boxes.data[i]; if (b.n.flags & NF.InDoc) == 0 || b.n.style == null || b.n.style.cont == 0 { b.asked.free(); sx.boxes.remove(i); } } }
+    if fresh { sx.old = sx.gen; sx.gen = new _Gen; sx.counters = false; all = true; _drop_inline(doc); doc.layout_dirty = true; sx.worst = 3; }
+    sx.computed = 0; sx.visited = 0;
+    memfill(&_pairs[0] as *u8, 0, 256 * sizeof(_Pair)); memfill(&_seen[0] as *u8, 0, 512 * sizeof(_Seen1));
+    _walk(sx, all, fresh);
+    if first || fresh { sx.size = sx.gen.ar.total; }
+    if sx.counters && sx.visited > 0 { _count_all(sx); }
+    doc.restyle = min(sx.worst, 2); doc.moved = sx.worst == 2;
+    _work.free();
+    sx.marked = false;
+    doc.style_dirty = false;
+    if doc.anims != null && sx.visited > 0 { style_motion_done(doc); }
+}
+fn _drop_inline(doc: *Doc) { _drop_in(doc.root); for h in doc.hosts.items() { _drop_in(h.shadow); } }
+fn _drop_in(top: *Node) { for var n = dom_next(top, top, false); n != null; n = dom_next(n, top, false) { n.inline_ = null; } }
+fn style_counts(doc: *Doc, visited: *i32, computed: *i32) { let sx = doc.styles as *_Styles; *visited = sx.visited; *computed = sx.computed; }        // of the last update
+fn css_inline(n: *Node) { n.inline_ = null; style_mark(n, NF.StyleDirty); }               // the style attribute changed (attr_set says so itself)
+fn style_font(s: *Style) -> *Font { let k = (s.font_weight >= 600 ? Face.Bold : 0) | (s.italic ? Face.Italic : 0) | (s.family == Family.Mono ? Face.Mono : s.family == Family.Serif ? Face.Serif : 0); return font(max(1, rint(s.font_size) as i32), k); }
+
+// ---- values as text: getComputedStyle and element.style -----------------------------------------------------------------------------------------------
+var style_used: fn(*Node, str, *f64) -> bool;    // set by whoever knows the layout: the pixels of "width", "height", "top", "margin-left" …; false: not known
+fn _num(sb: *StrBuf, v: f64) {                   // six digits, as other browsers do it
+    var t: StrBuf;
+    var k = 1000000.0;
+    for i in 0..6 { if abs(v) * k >= 1e6 && k > 1 { k /= 10; } }
+    fmt_f64(&t, abs(v) < 1e6 ? rint(v * k) / k : rint(v));
+    sb.add(t.str() == "-0" ? "0" : t.str());
+    t.free();
+}
+fn _px(sb: *StrBuf, v: f64) { _num(sb, v / style_zoom); sb.add("px"); }
+fn css_color_text(c: u32, sb: *StrBuf) {
+    let a = c >> 24;
+    format(sb, a == 255 ? "rgb(" : "rgba(", c & 255, ", ", c >> 8 & 255, ", ", c >> 16 & 255);
+    if a != 255 { sb.add(", "); let two = rint(a as f64 * 100 / 255) / 100; _num(sb, rint(two * 255) as u32 == a ? two : rint(a as f64 * 1000 / 255) / 1000); }
+    sb.add(")");
+}
+fn _calc_text(c: *LenCalc, sb: *StrBuf) {
+    match c.op {
+        0 => { if c.pct != 0 && c.px != 0 { sb.add("("); } if c.pct != 0 || c.px == 0 { _num(sb, c.pct); sb.add("%"); } if c.px != 0 { if c.pct != 0 { sb.add(c.px < 0 ? " - " : " + "); } _px(sb, c.pct != 0 ? abs(c.px as f64) : c.px as f64); } if c.pct != 0 && c.px != 0 { sb.add(")"); } }
+        1 => { sb.add("("); _calc_text(c.a, sb); sb.add(" + "); _calc_text(c.b, sb); sb.add(")"); }
+        4 => { _calc_text(c.a, sb); sb.add(" * "); _num(sb, c.px); }
+        else => { sb.add(c.op == 2 ? "min(" : "max("); _calc_text(c.a, sb); sb.add(", "); _calc_text(c.b, sb); sb.add(")"); }
+    }
+}
+fn css_len_text(l: *Len, sb: *StrBuf) {
+    match l.kind {
+        LenKind.Auto => { sb.add("auto"); } LenKind.None => { sb.add("none"); } LenKind.MinContent => { sb.add("min-content"); } LenKind.MaxContent => { sb.add("max-content"); } LenKind.FitContent => { sb.add("fit-content"); if l.px != 0 || l.pct != 0 { sb.add("("); var k = *l; k.kind = LenKind.Px; css_len_text(&k, sb); sb.add(")"); } } LenKind.Stretch => { sb.add("stretch"); }
+        else => {
+            if l.calc != null { let wrap = l.calc.op == 1 || l.calc.op == 4; if wrap { sb.add("calc("); } _calc_text(l.calc, sb); if wrap { sb.add(")"); } }
+            else if l.pct == 0 { _px(sb, l.px); } else if l.px == 0 { _num(sb, l.pct); sb.add("%"); }
+            else { sb.add("calc("); _num(sb, l.pct); sb.add(l.px < 0 ? "% - " : "% + "); _px(sb, abs(l.px as f64)); sb.add(")"); }
+        }
+    }
+}
+fn _gradient_text(g: *Gradient, sb: *StrBuf) {
+    if g.repeat { sb.add("repeating-"); }
+    sb.add(g.radial ? "radial-gradient(" : g.conic ? "conic-gradient(" : "linear-gradient(");
+    let from = sb.len;
+    if g.radial {
+        if g.circle { sb.add("circle"); }
+        if g.extent == 4 { if g.circle { sb.len = from; } css_len_text(&g.rx, sb); if !g.circle { sb.add(" "); css_len_text(&g.ry, sb); } }
+        else if g.extent > 0 { if g.circle { sb.add(" "); } sb.add(["", "closest-side", "farthest-side", "closest-corner"][g.extent]); }
+    }
+    else if g.conic { if g.angle != 0 { sb.add("from "); _num(sb, g.angle); sb.add("deg"); } }
+    else if g.corner > 0 { sb.add(["", "to right top", "to right bottom", "to left bottom", "to left top"][g.corner]); }
+    else if g.angle != 180 { _num(sb, g.angle); sb.add("deg"); }
+    if (g.radial || g.conic) && !(g.cx.pct == 50 && g.cx.px == 0 && g.cy.pct == 50 && g.cy.px == 0) { if sb.len > from { sb.add(" "); } sb.add("at "); _place_text(&g.cx, sb); sb.add(" "); _place_text(&g.cy, sb); }
+    if sb.len > from { sb.add(", "); }
+    for i in 0..g.n { if i > 0 { sb.add(", "); } css_color_text(g.stops[i].color, sb); if !(i == 0 && _zero(&g.stops[i].at)) && !(i == g.n - 1 && g.stops[i].at.pct == 100) { sb.add(" "); css_len_text(&g.stops[i].at, sb); } }
+    sb.add(")");
+}
+// One part of all layers (numbers as in css_props.tlw).
+fn _layers_text(s: *Style, k: i32, sb: *StrBuf) {
+    let mask = k >= 10; let n = mask ? s.nmask : s.nbg;
+    var one = BgLayer { repeat: mask ? 3 : s.bg_repeat, x: s.bg_x, y: s.bg_y, size: s.bg_size, w: s.bg_w, h: s.bg_h, origin: mask ? 0 : 1, clip: mask ? 0 : s.bg_clip };
+    if mask { one.x = len_px(0); one.y = one.x; one.w = len_auto(); one.h = one.w; one.size = 0; }
+    let v = n == 0 ? slice_of(&one, 1) : slice_of(mask ? s.mask : s.bg, n);
+    if k % 10 != 0 && n > 1 { var same = true; for i in 1..n { if !_same_part(&v[0], &v[i], k % 10) { same = false; } } if same { _layer_text(&v[0], k, sb); return; } }
+    for i, &l in v { if i > 0 { sb.add(", "); } _layer_text(l, k, sb); }
+}
+fn _same_part(a: *BgLayer, b: *BgLayer, k: i32) -> bool { var x: BgLayer; var y: BgLayer; css_layer_set(&x, k, a); css_layer_set(&y, k, b); return rt_same(&x as *u8, &y as *u8, sizeof(BgLayer)); }
+fn _layer_text(l: *BgLayer, k: i32, sb: *StrBuf) {
+    match k % 10 {
+        0 => { if l.url.len > 0 { sb.add("url("); css_quote(l.url, sb); sb.add(")"); } else if l.grad != null { _gradient_text(l.grad, sb); } else { sb.add("none"); } }
+        1 => sb.add(["no-repeat", "repeat-x", "repeat-y", "repeat"][l.repeat & 3]),
+        2 => _place_text(&l.x, sb), 3 => _place_text(&l.y, sb),
+        4 => { if l.size > 0 { sb.add(l.size == 1 ? "cover" : "contain"); } else { css_len_text(&l.w, sb); if l.h.kind != LenKind.Auto || l.w.kind != LenKind.Auto { sb.add(" "); css_len_text(&l.h, sb); } } }
+        5 => sb.add(["scroll", "fixed", "local"][l.attach]), 6 => sb.add(["border-box", "padding-box", "content-box"][l.origin]), 7 => sb.add(["border-box", "padding-box", "content-box", "text"][l.clip]),
+        8 => sb.add(k > 10 ? (l.lum ? "luminance" : "match-source") : css_key_name(CSS_PROPS[CssP.MixBlend].keys, l.blend)),
+        else => sb.add(["add", "subtract", "intersect", "exclude"][l.composite]),
+    }
+}
+fn _filter_text(p: *Filter, n: i32, sb: *StrBuf) {
+    if n == 0 { sb.add("none"); }
+    for i in 0..n {
+        let f = p + i;
+        if i > 0 { sb.add(" "); }
+        format(sb, ["blur", "brightness", "contrast", "grayscale", "sepia", "saturate", "hue-rotate", "invert", "opacity", "drop-shadow"][f.op], "(");
+        if f.op == 9 { _shadow_text(&f.shadow, 1, false, sb); } else if f.op == 0 { _px(sb, f.v); } else { _num(sb, f.v); if f.op == 6 { sb.add("deg"); } }
+        sb.add(")");
+    }
+}
+fn _clip_text(c: *ClipShape, sb: *StrBuf) {
+    if c == null { sb.add("none"); return; }
+    let side = ["", "closest-side", "farthest-side"];
+    sb.add(["", "inset(", "circle(", "ellipse(", "polygon(", "path("][c.kind]);
+    match c.kind {
+        1 => {
+            var v: [4]str; for i in 0..4 { var t: StrBuf; css_len_text(&c.v[i], &t); v[i] = t.str(); } _four(v[..], sb); for x in v { free(x); }
+            if !_zero(&c.radius[0]) || !_zero(&c.radius[1]) || !_zero(&c.radius[2]) || !_zero(&c.radius[3]) { sb.add(" round "); for i in 0..4 { var t: StrBuf; css_len_text(&c.radius[i], &t); v[i] = t.str(); } _four(v[..], sb); for x in v { free(x); } }
+        }
+        2, 3 => { for i in 0..c.kind - 1 { if c.extent != 1 { if c.extent > 0 { sb.add(side[c.extent]); } else { css_len_text(&c.v[i], sb); } sb.add(" "); } } sb.add("at "); _place_text(&c.cx, sb); sb.add(" "); _place_text(&c.cy, sb); }
+        4 => { if c.evenodd { sb.add("evenodd, "); } for i in 0..c.n { if i > 0 { sb.add(", "); } css_len_text(c.pts + i * 2, sb); sb.add(" "); css_len_text(c.pts + (i * 2 + 1), sb); } }
+        else => { if c.evenodd { sb.add("evenodd, "); } css_quote(c.path, sb); }
+    }
+    sb.add(")");
+}
+fn _ease_text(e: *CssEase, sb: *StrBuf) {
+    match e.kind {
+        0 => { sb.add("linear"); }
+        1 => { let k = e.x1 == 0.25 && e.y1 == 0.1 && e.x2 == 0.25 && e.y2 == 1 ? "ease" : e.x1 == 0.42 && e.y1 == 0 && e.x2 == 1 && e.y2 == 1 ? "ease-in" : e.x1 == 0 && e.y1 == 0 && e.x2 == 0.58 && e.y2 == 1 ? "ease-out" : e.x1 == 0.42 && e.y1 == 0 && e.x2 == 0.58 && e.y2 == 1 ? "ease-in-out" : ""; if k.len > 0 { sb.add(k); return; } sb.add("cubic-bezier("); _num(sb, e.x1); sb.add(", "); _num(sb, e.y1); sb.add(", "); _num(sb, e.x2); sb.add(", "); _num(sb, e.y2); sb.add(")"); }
+        2 => { format(sb, "steps(", e.n); sb.add(["", ", start", ", jump-none", ", jump-both"][e.mode]); sb.add(")"); }
+        else => { sb.add("linear("); for i in 0..e.n { if i > 0 { sb.add(", "); } _num(sb, e.pts[i * 2 + 1]); sb.add(" "); _num(sb, e.pts[i * 2] * 100); sb.add("%"); } sb.add(")"); }
+    }
+}
+fn _secs(v: f64, sb: *StrBuf) { _num(sb, v / 1000); sb.add("s"); }
+fn _times_text(s: *Style, p: i32, sb: *StrBuf) {
+    if css_time_part(p) < 5 {
+        let set = s.trans as *CssTransSet; let n = set != null ? set.v.len : 1;
+        for i in 0..n {
+            var t = CssTrans { ease: CssEase { kind: 1, x1: 0.25, y1: 0.1, x2: 0.25, y2: 1 } };
+            if set != null { t = set.v[i]; }
+            if i > 0 { sb.add(", "); }
+            match p { CssP.TransProperty => sb.add(t.prop == 0 ? "all" : t.prop < 0 ? name_of(-t.prop) : CSS_PROPS[t.prop].name), CssP.TransDuration => _secs(t.dur, sb), CssP.TransDelay => _secs(t.delay, sb), CssP.TransTiming => _ease_text(&t.ease, sb), else => sb.add(t.discrete ? "allow-discrete" : "normal"), }
+        }
+        return;
+    }
+    let set = s.anims as *CssAnimSet; let n = set != null ? set.v.len : 1;
+    for i in 0..n {
+        var t = CssAnim { count: 1, ease: CssEase { kind: 1, x1: 0.25, y1: 0.1, x2: 0.25, y2: 1 } };
+        if set != null { t = set.v[i]; }
+        if i > 0 { sb.add(", "); }
+        match p {
+            CssP.AnimationName => sb.add(t.name == 0 ? "none" : name_of(t.name)), CssP.AnimDuration => _secs(t.dur, sb), CssP.AnimDelay => _secs(t.delay, sb), CssP.AnimTiming => _ease_text(&t.ease, sb),
+            CssP.AnimCount => { if t.count >= 1e9 { sb.add("infinite"); } else { _num(sb, t.count); } } CssP.AnimDirection => sb.add(["normal", "reverse", "alternate", "alternate-reverse"][t.dir]),
+            CssP.AnimationFill => sb.add(["none", "forwards", "backwards", "both"][t.fill]), else => sb.add(t.paused ? "paused" : "running"),
+        }
+    }
+}
+fn _transform_text(s: *Style, w: f64, h: f64, sb: *StrBuf) {
+    let t = s.tf as *TfSet; var k: [16]f64; var m: [16]f64;
+    if t == null || t.n == 0 { sb.add("none"); return; }
+    css_unit4(&m[0]);
+    for i in 0..t.n { css_tf_matrix(t.list + i, w, h, &k[0]); css_mul4(&m[0], &k[0]); }
+    for i in [12, 13, 14] { m[i] /= style_zoom; }
+    let flat = m[2] == 0 && m[3] == 0 && m[6] == 0 && m[7] == 0 && m[8] == 0 && m[9] == 0 && m[10] == 1 && m[11] == 0 && m[14] == 0 && m[15] == 1;
+    sb.add(flat ? "matrix(" : "matrix3d(");
+    if flat { for i, j in [0, 1, 4, 5, 12, 13] { if i > 0 { sb.add(", "); } _num(sb, m[j]); } } else { for i in 0..16 { if i > 0 { sb.add(", "); } _num(sb, m[i]); } }
+    sb.add(")");
+}
+fn _shadow_text(p: *Shadow, n: i32, box: bool, sb: *StrBuf) {
+    if n == 0 { sb.add("none"); }
+    for i in 0..n { let s = p + i; if i > 0 { sb.add(", "); } css_color_text(s.color, sb); sb.add(" "); _px(sb, s.x); sb.add(" "); _px(sb, s.y); sb.add(" "); _px(sb, s.blur); if box { sb.add(" "); _px(sb, s.spread); if s.inset { sb.add(" inset"); } } }
+}
+fn _tracks_text(t: *Track, n: i32, sb: *StrBuf) {
+    if n == 0 { sb.add("none"); }
+    for i in 0..n {
+        let k = t + i;
+        if i > 0 { sb.add(" "); }
+        match k.kind { 1 => { _num(sb, k.fr); sb.add("fr"); } 3 => { sb.add("minmax("); css_len_text(&k.min, sb); sb.add(", "); if k.fr > 0 { _num(sb, k.fr); sb.add("fr"); } else { css_len_text(&k.size, sb); } sb.add(")"); } else => css_len_text(&k.size, sb), }
+    }
+}
+fn css_quote(s: str, sb: *StrBuf) { sb.add_byte('"'); for c in s { if c == '"' || c == '\\' { sb.add_byte('\\'); } if c == '\n' { sb.add("\\a "); } else { sb.add_byte(c); } } sb.add_byte('"'); }
+fn _place_text(l: *Len, sb: *StrBuf) { if _zero(l) { sb.add("0%"); } else { css_len_text(l, sb); } }
+fn _align_name(k: i32, sb: *StrBuf) { if (k & Al.Safe) != 0 { sb.add("safe "); } sb.add((k & 31) == Al.LastBaseline ? "last baseline" : css_key_name(CSS_ALIGNS, k & 31)); }
+fn _auto_color(c: u32, sb: *StrBuf) { if c == 0 { sb.add("auto"); } else { css_color_text(c == 1 ? 0 : c, sb); } }
+fn _computed(s: *Style, p: i32, sb: *StrBuf) {   // a longhand
+    let d = &CSS_PROPS[p];
+    if css_layer_part(p) >= 0 { _layers_text(s, css_layer_part(p), sb); return; }
+    if css_time_part(p) >= 0 { _times_text(s, p, sb); return; }
+    if p >= CssP.LineCap && p <= CssP.StopOpacity {
+        let t = css_look(s, p - CssP.LineCap); sb.add(t);
+        if p == CssP.StopColor { var x = 0 as u32; for i in 0..min(4, (t.len - 1) / 2) { x |= (hex_digit(t[1 + i * 2]) * 16 + hex_digit(t[2 + i * 2])) as u32 << (i * 8); } if t.len < 9 { x |= 0xFF000000; } sb.len -= t.len; css_color_text(x, sb); }
+        return;
+    }
+    if p == CssP.TextStrokeC { css_color_text(s.text_stroke_color == 0 ? s.color : s.text_stroke_color, sb); return; }
+    let at = css_field(s, p);
+    match d.type_ {
+        CssPt.Key => { if p == CssP.FlexWrap && s.flex_wrap == 4 { sb.add("wrap-reverse balance"); } else if at != null { sb.add(css_key_name(d.keys, *(at as *i32))); } else { sb.add("none"); } return; }
+        CssPt.Bool => { sb.add(css_key_name(d.keys, *(at as *bool) ? 1 : 0)); return; }
+        CssPt.Align => { _align_name(*(at as *i32), sb); return; }
+        CssPt.Len, CssPt.LenPos, CssPt.LenAuto, CssPt.Size, CssPt.Radius => {
+            if p == CssP.FlexBasis { _place_text(at as *Len, sb); } else if (at as *Len).kind == LenKind.Auto && (p == CssP.RowGap || p == CssP.ColumnGap || p == CssP.ContainW || p == CssP.ContainH) { sb.add(p == CssP.RowGap || p == CssP.ColumnGap ? "normal" : "none"); } else { css_len_text(at as *Len, sb); }
+            if d.type_ == CssPt.Radius && s.radius_v != null { let v = s.radius_v + (p - CssP.RadiusTL); let h = &s.radius[p - CssP.RadiusTL]; if v.px != h.px || v.pct != h.pct { sb.add(" "); css_len_text(v, sb); } }
+            return;
+        }
+        CssPt.Px, CssPt.Width => { if p == CssP.LetterSpacing && s.letter_spacing == 0 { sb.add("normal"); } else { _px(sb, *(at as *f32)); } return; }
+        CssPt.Num => { _num(sb, *(at as *f32)); return; }
+        CssPt.Int => { sb.add_int(*(at as *i32)); return; }
+        CssPt.Color => { css_color_text(*(at as *u32), sb); return; }
+        else => {}
+    }
+    match p {
+        CssP.FontSize => _px(sb, s.font_size), CssP.FontWeight => sb.add_int(s.font_weight), CssP.FontFamily => sb.add(s.family == Family.Mono ? "monospace" : s.family == Family.Serif ? "serif" : "sans-serif"),
+        CssP.LineHeight => { if s.line_height == 0 { sb.add("normal"); } else { _px(sb, s.line_height > 0 ? s.line_height * s.font_size : -s.line_height); } }
+        CssP.TextAlign => sb.add(s.blocks == 0 ? css_key_name(d.keys, s.text_align) : s.blocks == 1 ? "-webkit-left" : s.blocks == 2 ? "-webkit-right" : "-webkit-center"),
+        CssP.WordBreak => sb.add(s.break_all ? "break-all" : s.keep_all ? "keep-all" : "normal"), CssP.OverflowWrap => sb.add(s.wrap_any ? "anywhere" : s.break_word ? "break-word" : "normal"),
+        CssP.WhiteSpace => sb.add(css_key_name(d.keys, s.break_spaces ? 5 : s.white_space)), CssP.Visibility => sb.add(s.visible ? "visible" : s.collapse ? "collapse" : "hidden"),
+        CssP.BreakBefore, CssP.BreakAfter => sb.add((s.brk & 1 << p - CssP.BreakBefore) != 0 ? "always" : "auto"), CssP.BreakInside => sb.add((s.brk & 4) != 0 ? "avoid" : "auto"),
+        CssP.Cursor => sb.add(css_key_name("auto default text pointer move nwse-resize progress ew-resize ns-resize none nesw-resize", s.cursor + 1)),
+        CssP.BorderSpacing => { _px(sb, s.border_spacing); if s.border_spacing_v != s.border_spacing { sb.add(" "); _px(sb, s.border_spacing_v); } }
+        CssP.TextShadow => _shadow_text(s.text_shadow, s.ntext_shadow, false, sb), CssP.BoxShadow => _shadow_text(s.shadow, s.nshadow, true, sb),
+        CssP.TabSize => { if s.tab_px > 0 { _px(sb, s.tab_px); } else { sb.add_int(s.tab_size); } } CssP.Fill => { if s.fill >> 24 == 0 { sb.add("none"); } else { css_color_text(s.fill, sb); } } CssP.Stroke => { if s.stroke >> 24 == 0 { sb.add("none"); } else { css_color_text(s.stroke, sb); } } CssP.StrokeWidth => _px(sb, s.stroke_width * style_zoom),
+        CssP.ZIndex => { if s.z_auto { sb.add("auto"); } else { sb.add_int(s.z_index); } } CssP.Opacity => _num(sb, s.opacity),
+        CssP.AspectRatio => { if s.ratio == 0 { sb.add("auto"); } else { if s.ratio_auto { sb.add("auto "); } _num(sb, s.ratio); sb.add(" / 1"); } }
+        CssP.Filter => _filter_text(s.filter, s.nfilter, sb), CssP.Backdrop => _filter_text(s.backdrop, s.nbackdrop, sb), CssP.ClipPath => _clip_text(s.clip_path, sb), CssP.Clip => sb.add("auto"),
+        CssP.ObjectPosition => { _place_text(&s.obj_x, sb); sb.add(" "); _place_text(&s.obj_y, sb); }
+        CssP.DecoThick, CssP.UnderlineOffset => css_len_text(at as *Len, sb), CssP.AccentColor, CssP.CaretColor => _auto_color(*(at as *u32), sb), CssP.TextFill => css_color_text(s.has_text_fill ? s.text_fill : s.color, sb),
+        CssP.ContentVis => sb.add(s.skipped ? "hidden" : "visible"), CssP.ColorScheme => sb.add(s.dark ? "dark" : "normal"), CssP.WillChange => sb.add("auto"), CssP.ColumnCount => { if s.columns == 0 { sb.add("auto"); } else { sb.add_int(s.columns); } }
+        CssP.Quotes => { let q = s.quotes as *CssQuotes; if q == null { sb.add("auto"); } else if q.n == 0 { sb.add("none"); } else { for i in 0..q.n { if i > 0 { sb.add(" "); } css_quote(q.v[i], sb); } } }
+        CssP.Contain => { if s.contain == 0 { sb.add("none"); } else if s.contain == 15 { sb.add("strict"); } else if s.contain == 12 { sb.add("content"); } else { var any = false; for i, w in ["size", "inline-size", "layout", "paint"] { if (s.contain >> i & 1) != 0 { if any { sb.add(" "); } sb.add(w); any = true; } } } }
+        CssP.ContainerName => { var q = s.cont_names as *i32; if q == null { sb.add("none"); return; } while *q != 0 { if q != s.cont_names as *i32 { sb.add(" "); } sb.add(name_of(*q)); q = q + 1; } }
+        CssP.DecorationLine => { var any = false; for i, w in ["underline", "overline", "line-through"] { if (s.decoration & 1 << i) != 0 { if any { sb.add(" "); } sb.add(w); any = true; } } if !any { sb.add("none"); } }
+        CssP.VerticalAlign => { if s.valign == VAlign.Length { css_len_text(&s.valign_len, sb); } else { sb.add(css_key_name(d.keys, s.valign)); } }
+        CssP.GridColumns => _tracks_text(s.grid_cols, s.ngrid_cols, sb), CssP.GridRows => _tracks_text(s.grid_rows, s.ngrid_rows, sb),
+        CssP.GridAreas => sb.add("none"), CssP.GridAutoRows => _tracks_text(&s.auto_rows, 1, sb), CssP.GridAutoColumns => _tracks_text(&s.auto_cols, 1, sb),
+        CssP.GridAutoFlow => sb.add(["row", "column", "row dense", "column dense"][s.grid_auto_flow & 3]),
+        CssP.GridColumnStart, CssP.GridColumnEnd, CssP.GridRowStart, CssP.GridRowEnd => { let v = *(at as *i32); if v == 0 { sb.add("auto"); } else if v < 0 { sb.add("span "); sb.add_int(-v); } else { sb.add_int(v > 10000 ? 10000 - v : v); } }
+        CssP.Content => { if s.has_content { css_quote(s.content, sb); } else { sb.add("normal"); } }
+        CssP.Transform => _transform_text(s, 0, 0, sb),
+        CssP.Translate => { let t = s.tf as *TfSet; if t == null || (t.have & 1) == 0 { sb.add("none"); } else { css_len_text(&t.own[0].a, sb); if !_zero(&t.own[0].b) || t.own[0].x != 0 { sb.add(" "); css_len_text(&t.own[0].b, sb); } if t.own[0].x != 0 { sb.add(" "); _px(sb, t.own[0].x); } } }
+        CssP.Rotate => { let t = s.tf as *TfSet; if t == null || (t.have & 2) == 0 { sb.add("none"); } else { let q = &t.own[1]; if q.x != 0 || q.y != 0 { if q.y == 0 && q.z == 0 { sb.add("x "); } else if q.x == 0 && q.z == 0 { sb.add("y "); } else { _num(sb, q.x); sb.add(" "); _num(sb, q.y); sb.add(" "); _num(sb, q.z); sb.add(" "); } } _num(sb, q.w); sb.add("deg"); } }
+        CssP.Scale => { let t = s.tf as *TfSet; if t == null || (t.have & 4) == 0 { sb.add("none"); } else { let q = &t.own[2]; _num(sb, q.x); if q.y != q.x || q.z != 1 { sb.add(" "); _num(sb, q.y); } if q.z != 1 { sb.add(" "); _num(sb, q.z); } } }
+        CssP.TransformOrigin => { _place_text(&s.origin_x, sb); sb.add(" "); _place_text(&s.origin_y, sb); }
+        CssP.LineClamp => { if s.line_clamp == 0 { sb.add("none"); } else { sb.add_int(s.line_clamp); } }
+        else => sb.add("none"),
+    }
+}
+// "color 1s ease 0s, opacity 2s": item i of every list.
+fn _join_times(p: i32, v: []str, sb: *StrBuf) {
+    var at: [8]i32; let first = p == CssP.STransition ? "all 0s ease 0s normal" : "0s ease 0s 1 normal none running none";
+    loop {
+        var any = false; var f = 0; let from = sb.len;
+        for i in 0..v.len {
+            let s = v[i]; var e = at[i]; var d = 0;
+            while e < s.len && (d > 0 || s[e] != ',') { if s[e] == '(' { d++; } else if s[e] == ')' { d--; } e++; }
+            let w = str_trim(s[min(at[i], s.len)..e]);
+            at[i] = e + 1;
+            var g = f; while g < first.len && first[g] != ' ' { g++; }
+            if w.len > 0 && w != first[f..g] && w != "initial" { if any { sb.add(" "); } sb.add(w); any = true; }
+            f = g + 1;
+        }
+        if !any { sb.add(p == CssP.STransition ? "all" : "none"); }
+        if at[p == CssP.STransition ? 0 : 7] >= v[p == CssP.STransition ? 0 : 7].len { break; }
+        sb.add(", ");
+    }
+}
+// Four sides as one value: "1px 2px" for 1px 2px 1px 2px.
+fn _four(v: []str, sb: *StrBuf) {
+    let n = v[3] != v[1] ? 4 : v[2] != v[0] ? 3 : v[1] != v[0] ? 2 : 1;
+    for i in 0..n { if i > 0 { sb.add(" "); } sb.add(v[i]); }
+}
+fn _join_all(p: i32, v: []str, sb: *StrBuf) {    // the value of a shorthand from those of its longhands
+    match p {
+        CssP.SMargin, CssP.SPadding, CssP.SInset, CssP.SBorderWidth, CssP.SBorderStyle, CssP.SBorderColor, CssP.SBorderRadius, CssP.SScrollMargin, CssP.SScrollPadding => _four(v, sb),
+        CssP.SBorder => {                        // only if all sides agree
+            let n = v.len / 3;
+            for i in 0..v.len { if v[i] != v[i % 3 + (i / 3 == 0 ? 0 : 0)] && v.len == 12 { return; } }
+            if n > 0 { for i in 0..3 { if i > 0 { sb.add(" "); } sb.add(v[i]); } }
+        }
+        CssP.SFont => { if v.len == 5 { if v[0] != "normal" { sb.add(v[0]); sb.add(" "); } if v[1] != "400" && v[1] != "normal" { sb.add(v[1]); sb.add(" "); } sb.add(v[2]); if v[3] != "normal" { sb.add(" / "); sb.add(v[3]); } sb.add(" "); sb.add(v[4]); } }
+        CssP.SGridColumn, CssP.SGridRow, CssP.SGridArea => { for i in 0..v.len { if i > 0 && v[i] == "auto" { continue; } if i > 0 { sb.add(" / "); } sb.add(v[i]); } }
+        CssP.STextDecoration => { sb.add(v[0]); if v[1] != "solid" && v[1] != "initial" { format(sb, " ", v[1]); } if v[3] != "auto" && v[3] != "initial" { format(sb, " ", v[3]); } }
+        CssP.SMask => { sb.add(v[0]); if v[0] != "none" && v.len > 4 { format(sb, " ", v[1], " ", v[2], " ", v[3]); if v[4] != "auto" { format(sb, " / ", v[4]); } } }
+        CssP.STransition, CssP.SAnimation => _join_times(p, v, sb),
+        CssP.SContainer => { sb.add(v[0]); if v[1] != "normal" { format(sb, " / ", v[1]); } }
+        CssP.SBackgroundPosition, CssP.SMaskPosition => { sb.add(v[0]); sb.add(" "); sb.add(v[1]); }
+        CssP.SBackground => { sb.add(v[9]); if v[0] != "none" { format(sb, " ", v[0], " ", v[1], " ", v[2], " ", v[3]); if v[4] != "auto" { format(sb, " / ", v[4]); } } }
+        else => {
+            var same = v.len == 2;
+            if same && v[0] == v[1] { sb.add(v[0]); return; }
+            for i in 0..v.len { if i > 0 { sb.add(" "); } sb.add(v[i]); }
+        }
+    }
+}
+fn _all_sides(p: i32) -> []i32 {                 // like css_longhands, but in the order in which _join_all wants them
+    let l = css_longhands(p);
+    if p != CssP.SBorder { return l; }
+    for i in 0..4 { _bs[i * 3] = CssP.BorderTopWidth + i; _bs[i * 3 + 1] = CssP.BorderTopStyle + i; _bs[i * 3 + 2] = CssP.BorderTopColor + i; }
+    return _bs[..12];
+}
+var _bs: [12]i32;
+fn style_text(n: *Node, prop: str, sb: *StrBuf) {              // getComputedStyle; prop like "margin-left"
+    let s = n.style;
+    if s == null { return; }
+    if str_starts(prop, "--") { var v: str = ""; if _env_find(s.vars as *_Env, name_any(prop, false), &v) { sb.add(v); } return; }
+    var p = css_prop_id(prop);
+    if p == 0 || p == CssP.Ignored { sb.add(_ignored_default(prop)); return; }
+    if p >= CssP.MarginBS && p < CssP.Last { css_turn(s.rtl, s.writing); p = css_phys(p); }
+    if p < CssP.Last {
+        var v = 0.0;
+        let boxy = (p >= CssP.Width && p <= CssP.Height) || (p >= CssP.MarginTop && p <= CssP.PaddingLeft) || (p >= CssP.Top && p <= CssP.Left && s.position != Position.Static);
+        if boxy && s.display != Display.None && style_used != null && style_used(n, CSS_PROPS[p].name, &v) { _px(sb, v); return; }
+        if p == CssP.Transform { var w = 0.0; var h = 0.0; if s.tf != null && style_used != null { style_used(n, "width", &w); style_used(n, "height", &h); if !s.border_box { w += len_of(&s.padding[1], 0) + len_of(&s.padding[3], 0) + s.border_width[1] + s.border_width[3]; h += len_of(&s.padding[0], 0) + len_of(&s.padding[2], 0) + s.border_width[0] + s.border_width[2]; } } _transform_text(s, w, h, sb); return; }
+        _computed(s, p, sb);
+        return;
+    }
+    if p == CssP.SAll { return; }
+    var v: Vec<str>;
+    var ids: [16]i32; let l = _all_sides(p); let k = min(l.len, 16);
+    for i in 0..k { ids[i] = l[i]; }
+    for i in 0..k { var t: StrBuf; style_text(n, CSS_PROPS[ids[i]].name, &t); v.push(t.str()); }
+    if k > 0 { _join_all(p, v.items(), sb); }
+    for x in v.items() { free(x); }
+    v.free();
+}
+fn _ignored_default(p: str) -> str {
+    match p { "resize", "perspective", "touch-action" => return p == "touch-action" ? "auto" : "none", "font-variant", "font-kerning", "font-stretch", "overflow-anchor" => return p == "font-variant" ? "normal" : "auto", "zoom" => return "1", else => return "", }
+    return "";
+}
+
+// The value of one declaration as a script sees it: "rgb(255, 0, 0)", "auto", "calc(1px + 2em)".
+fn _decl_text(d: *CssDecl, sb: *StrBuf) {
+    let q = &CSS_PROPS[d.prop < CssP.Last ? d.prop : 0];
+    match d.kind {
+        CssV.Key => {
+            match d.prop {
+                CssP.FontWeight => { if d.f <= 2 { sb.add(d.f == 1 ? "bolder" : "lighter"); } else { _num(sb, d.f); } } CssP.LineHeight => sb.add("normal"), CssP.FontFamily => sb.add(d.f == Family.Mono ? "monospace" : d.f == Family.Serif ? "serif" : "sans-serif"),
+                CssP.Cursor => sb.add(css_key_name("auto default text pointer move nwse-resize progress ew-resize ns-resize none nesw-resize", d.f as i32)),
+                CssP.ZIndex => { sb.add("auto"); } CssP.LineClamp => { sb.add("none"); }
+                CssP.DecorationLine => { var any = false; for i, w in ["underline", "overline", "line-through"] { if (d.f as i32 & 1 << i) != 0 { if any { sb.add(" "); } sb.add(w); any = true; } } if !any { sb.add("none"); } }
+                CssP.GridAutoFlow => sb.add(["row", "column", "row dense", "column dense"][d.f as i32 & 3]),
+                CssP.AspectRatio => { if d.f == 0 { sb.add("auto"); } else { _num(sb, d.f); } }
+                CssP.Fill, CssP.Stroke => sb.add("none"),
+                else => {
+                    match q.type_ {
+                        CssPt.Align => _align_name(d.f as i32, sb),
+                        CssPt.LenAuto, CssPt.Size, CssPt.Len, CssPt.LenPos => { if q.keys.len > 0 { sb.add("normal"); } else { var l = Len { kind: d.f as i32 }; css_len_text(&l, sb); } }
+                        else => { let w = css_key_name(q.keys, d.f as i32); if w.len > 0 { sb.add(w); } else { _num(sb, d.f); } }
+                    }
+                }
+            }
+        }
+        CssV.Num => { _num(sb, d.f); }
+        CssV.Pct => { _num(sb, d.f); sb.add("%"); }
+        CssV.Len => { _num(sb, d.f); sb.add(css_unit_name(d.unit)); }
+        CssV.Color => css_color_text(d.unit as u32, sb), CssV.Current => sb.add("currentcolor"),
+        CssV.Inherit => sb.add("inherit"), CssV.Initial => sb.add("initial"), CssV.Unset => sb.add("unset"), CssV.Revert => sb.add("revert"), CssV.RevertLayer => sb.add("revert-layer"),
+        CssV.Raw, CssV.Var => { let r = d.p as *CssRaw; if d.kind == CssV.Var && r.prop != d.prop { return; } sb.add(str_trim(r.text)); }
+        else => {}
+    }
+}
+struct _Written { name: str, value: str, imp: bool, prop: i32 }                           // a declaration in a style attribute, as text
+fn _written(text: str, ar: *Arena, out: *Vec<_Written>) {
+    let t = css_tokens(ar, text);
+    var i = 0;
+    while i < t.len {
+        var e = i; var d = 0;
+        while e < t.len { let k = t[e].kind; if k == CssT.Func || k == CssT.LPar || k == CssT.LBrack || k == CssT.LBrace { d++; } else if k == CssT.RPar || k == CssT.RBrack || k == CssT.RBrace { d = max(0, d - 1); } else if k == CssT.Semi && d == 0 { break; } e++; }
+        let q = t[i..e];
+        i = e + 1;
+        if q.len < 2 || q[0].kind != CssT.Ident || q[1].kind != CssT.Colon { continue; }
+        let k = css_important(q); let end = k >= 0 ? k : q.len;
+        if end <= 2 && !str_starts(q[0].s, "--") { continue; }
+        out.push(_Written { name: q[0].s, value: end > 2 ? text[q[2].at..q[end - 1].end] : "", imp: k >= 0, prop: str_starts(q[0].s, "--") ? CssP.Custom as i32 : css_prop_id(q[0].s) });
+    }
+}
+fn _covers(short: i32, p: i32) -> bool { if short <= CssP.Last || short >= CssP.Custom { return false; } for q in css_longhands(short) { if q == p { return true; } } return false; }
+fn _declared(ar: *Arena, w: *_Written, out: *Vec<CssDecl>) -> bool { var v = CssPv { ar: ar, src: w.value, imp: w.imp, out: out }; return css_declare(&v, w.name, css_tokens(ar, w.value)); }
+// The text of longhand p in these declarations; "" if it isn't there.
+fn _find_written(ar: *Arena, w: []_Written, p: i32, sb: *StrBuf) {
+    var imp = false; let from = sb.len;
+    for &x in w {
+        if (x.prop != p && !_covers(x.prop, p)) || (imp && !x.imp) { continue; }
+        var v: Vec<CssDecl>;
+        if _declared(ar, x, &v) { for &d in v.items() { if d.prop == p { sb.len = from; _decl_text(d, sb); if sb.len == from && x.prop == p { sb.add(x.value); } imp = x.imp; } } }
+        v.free();
+    }
+}
+fn style_inline_get(n: *Node, prop: str, sb: *StrBuf) {
+    let a = attr_find(n, At.Style);
+    if a == null || a.value.len == 0 { return; }
+    var ar: Arena; var w: Vec<_Written>;
+    _written(a.value, &ar, &w);
+    if str_starts(prop, "--") { for var i = w.len - 1; i >= 0; i-- { if w.data[i].name == prop { sb.add(w.data[i].value); break; } } }
+    else {
+        let p = css_prop_id(prop);
+        if p == CssP.Ignored { for var i = w.len - 1; i >= 0; i-- { if str_eq_fold(w.data[i].name, prop) { sb.add(w.data[i].value); break; } } }
+        else if p > 0 && p < CssP.Last { _find_written(&ar, w.items(), p, sb); }
+        else if p > CssP.Last && p != CssP.SAll {
+            var v: Vec<str>; var ids: [16]i32; let l = _all_sides(p); let k = min(l.len, 16); var all = k > 0; var plain: str = "";
+            for i in 0..k { ids[i] = l[i]; }
+            for &x in w.items() { if x.prop == p && css_mentions_var(x.value) { plain = x.value; } }
+            for i in 0..k { var t: StrBuf; _find_written(&ar, w.items(), ids[i], &t); if t.len == 0 { all = false; } v.push(t.str()); }
+            if all { _join_written(p, v.items(), sb); } else { sb.add(plain); }
+            for x in v.items() { free(x); }
+            v.free();
+        }
+    }
+    w.free(); ar.free();
+}
+// A shorthand in a style attribute: parts that were not written say nothing, "none" if there is nothing else.
+fn _join_written(p: i32, v: []str, sb: *StrBuf) {
+    var n = v.len; let from = sb.len; var size = "";
+    match p {
+        CssP.SBorder => { for i in 3..n { if v[i] != v[i % 3] { return; } } n = min(n, 3); }
+        CssP.SBackground, CssP.SMask => { if v.len < 5 { return; } if v[4] != "initial" && v[4] != "auto" { size = v[4]; } n = 4; if p == CssP.SBackground && v[v.len - 1] != "initial" { sb.add(v[v.len - 1]); } }
+        CssP.SBorderTop, CssP.SBorderRight, CssP.SBorderBottom, CssP.SBorderLeft, CssP.SOutline, CssP.SListStyle, CssP.SColumns, CssP.SColumnRule => {}
+        CssP.SFont => { var w: [5]str; for i in 0..min(n, 5) { w[i] = v[i] == "initial" ? "normal" : v[i]; } _join_all(p, w[..min(n, 5)], sb); return; }
+        else => { _join_all(p, v, sb); return; }
+    }
+    for i in 0..n {
+        if (v[i] == "initial" || (v[i] == "currentcolor" && p != CssP.SOutline)) && !(i > 1 && size.len > 0) { continue; }
+        if sb.len > from { sb.add(" "); }
+        sb.add(v[i] == "initial" ? "0%" : v[i]);
+    }
+    if size.len > 0 { format(sb, " / ", size); }
+    if sb.len == from { sb.add(p == CssP.SColumns ? "auto" : "none"); }
+}
+fn _write(sb: *StrBuf, name: str, value: str, imp: bool) { if sb.len > 0 { sb.add(" "); } format(sb, name, ": ", value, imp ? " !important;" : ";"); }
+// Closes what the text of a value leaves open: "calc(1px" is fine as a value, but more follows in the attribute.
+fn _closed(ar: *Arena, s: str) -> str {
+    let t = css_tokens(ar, s);
+    var open: StrBuf;
+    for &x in t {
+        match x.kind {
+            CssT.Func, CssT.LPar => open.add_byte(')'), CssT.LBrack => open.add_byte(']'), CssT.LBrace => open.add_byte('}'),
+            CssT.RPar, CssT.RBrack, CssT.RBrace => { if open.len > 0 && open.data[open.len - 1] == s[x.at] { open.len--; } }
+            else => {}
+        }
+    }
+    let last = t.len > 0 ? &t[t.len - 1] : null;
+    let quote = last != null && last.kind == CssT.Str && last.end == s.len && (last.end - last.at < 2 || s[s.len - 1] != s[last.at]);
+    if open.len == 0 && !quote { open.free(); return s; }
+    var sb: StrBuf;
+    sb.add(s);
+    if quote { sb.add_byte(s[last.at]); }
+    while open.len > 0 { open.len--; sb.add_byte(open.data[open.len]); }
+    let r = ar.dup(sb.str());
+    sb.free(); open.free();
+    return r;
+}
+// Changes the style attribute; "" removes the property. Invalid values change nothing.
+fn style_inline_set(n: *Node, prop: str, value: str, important: bool) {
+    var ar: Arena; var w: Vec<_Written>; var sb: StrBuf;
+    let custom = str_starts(prop, "--");
+    let p = custom ? CssP.Custom as i32 : css_prop_id(prop);
+    if p == 0 { return; }
+    let val = _closed(&ar, str_trim(value));
+    let t = css_tokens(&ar, val);
+    var ok = true;
+    var v: Vec<CssDecl>;
+    if val.len > 0 {                             // must be one valid value, without anything after it
+        var depth = 0;
+        for &x in t { match x.kind { CssT.Func, CssT.LPar, CssT.LBrack, CssT.LBrace => { depth++; } CssT.RPar, CssT.RBrack, CssT.RBrace => { depth--; if depth < 0 { ok = false; } } CssT.Semi => { if depth == 0 { ok = false; } } CssT.Bad => { ok = false; } else => {} } }
+        if css_important(t) >= 0 { ok = false; }
+        var pv = CssPv { ar: &ar, src: val, out: &v };
+        ok = ok && css_declare(&pv, prop, t);
+    }
+    if ok {
+        let old = attr_get(n, At.Style);
+        _written(old, &ar, &w);
+        var gone: [64]i32; var ngone = 0;        // longhands that the new value replaces
+        if p < CssP.Last { gone[0] = p; ngone = 1; } else if p < CssP.Custom && p != CssP.SAll { for q in css_longhands(p) { if ngone < 64 { gone[ngone] = q; ngone++; } } }
+        var had = false; var put = false;
+        for &x in w.items() {
+            if x.prop == 0 { continue; }
+            if (custom && x.prop == CssP.Custom && x.name == prop) || (p == CssP.Ignored && str_eq_fold(x.name, prop)) || (p < CssP.Custom && x.prop == p) {
+                had = true;
+                if val.len > 0 && !put && (custom || p >= CssP.Last || p == CssP.Ignored || _last_of(w.items(), p, x)) { _write(&sb, prop, val, important); put = true; }
+                continue;
+            }
+            var hit = 0;
+            for i in 0..ngone { if x.prop == gone[i] || _covers(x.prop, gone[i]) { hit++; } }
+            if hit == 0 { _write(&sb, x.name, x.value, x.imp); continue; }
+            had = true;
+            if x.prop < CssP.Last { continue; }
+            if val.len > 0 && (important || !x.imp) { _write(&sb, x.name, x.value, x.imp); continue; }          // the new one comes behind it
+            v.clear();                           // a shorthand that sets more than what goes: write out the rest
+            if _declared(&ar, x, &v) {
+                for &d in v.items() {
+                    var out = false; for i in 0..ngone { if d.prop == gone[i] { out = true; } }
+                    for i in 0..w.len { let y = &w.data[i]; if y as *u8 > x as *u8 && (y.prop == d.prop || _covers(y.prop, d.prop)) && (y.imp || !x.imp) { out = true; } }
+                    if out || d.prop >= CssP.Last { continue; }
+                    var one: StrBuf; _decl_text(d, &one);
+                    if one.len > 0 { _write(&sb, CSS_PROPS[d.prop].name, one.str(), x.imp); }
+                    one.free();
+                }
+            }
+        }
+        if val.len > 0 && !put { _write(&sb, prop, val, important); }
+        if val.len > 0 || had { if sb.len == 0 && !attr_has(n, At.Style) { } else { attr_set(n, At.Style, sb.str()); } }
+    }
+    v.free(); w.free(); sb.free(); ar.free();
+}
+// Is x the last declaration about p? (A shorthand behind it would win over a value put in its place.)
+fn _last_of(w: []_Written, p: i32, x: *_Written) -> bool {
+    var seen = false;
+    for &q in w { if q == x { seen = true; continue; } if seen && (q.prop == p || _covers(q.prop, p)) { return false; } }
+    return true;
+}

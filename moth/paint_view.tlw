@@ -1,0 +1,142 @@
+// The page in a surface that is kept from one painting to the next. After scrolling its pixels move along, and only what
+// has come into view is painted, and what stands still while the rest moves: fixed and sticky boxes. A film (an animated
+// picture) that shows its next frame repaints its own place, and paint_touch does so for a single element.
+import "moth/paint.tlw";
+import "moth/image_anim.tlw";
+
+struct _Pin { b: *Box, e: RectF, r: Rect, whole: bool }          // e: its extent around its origin; r: where it is in the surface; whole: never in parts
+struct _Film { a: *Anim, r: Rect }
+struct _View {
+    px: *u32, w: i32, h: i32, doc: *Doc, sx: i32, sy: i32,       // what the surface shows
+    all: bool,                                   // the next painting has to be a whole one
+    deep: bool,                                  // some film is inside an effect: where it shows is not known
+    pins: Vec<_Pin>, films: Vec<_Film>, todo: Vec<Rect>, touched: Vec<Rect>
+}
+var _v: _View;
+
+// Paints like paint_page. same: since the last call for this surface the page has been scrolled, films have moved on,
+// paint_touch was called, and nothing else happened. Then as little as possible is painted. The result is the number of
+// pixels painted. Nothing may have been drawn over the page in between.
+fn paint_view(doc: *Doc, g: *Gfx, sx: i32, sy: i32, sel: *Selection, same: bool) -> i32 {
+    let l = lay_find(doc); let old = g.clip; let s = &g.s;
+    let dx = _v.sx - sx; let dy = _v.sy - sy;
+    var keep = same && !_v.all && !paint_by_window && _v.px == s.px && _v.w == s.w && _v.h == s.h && _v.doc == doc && l != null && l.root != null && abs(dx) < s.w && abs(dy) < s.h;
+    if keep {
+        lay = l; _v.sx = sx; _v.sy = sy;
+        keep = _collect(s, dx, dy);
+    }
+    let was = image_film; image_film = &_film;
+    var n = 0;
+    if keep {
+        if dx != 0 || dy != 0 { _shift(s, dx, dy); }
+        for i in 0.._v.todo.len { let r = _v.todo.data[i]; g.clip = rect_and(old, r); n += r.w * r.h; paint_page(doc, g, sx, sy, sel); }
+        g.clip = old;
+    } else {
+        _v.px = s.px; _v.w = s.w; _v.h = s.h; _v.doc = doc; _v.sx = sx; _v.sy = sy; _v.all = false; _v.deep = false;
+        _v.pins.clear(); _v.films.clear(); paint_by_window = false;
+        paint_page(doc, g, sx, sy, sel);
+        if l != null && l.root != null { lay = l; _pins_in(l.root, false, 0); }
+        n = s.w * s.h;
+    }
+    image_film = was;
+    _v.touched.clear();
+    for i in 0..image_extras() { let a = image_anim_at(i); if a != null { a.fresh = false; } }
+    return n;
+}
+// n looks different but has kept its size and place: a caret that blinks, text in a field, a box whose contents were scrolled.
+fn paint_touch(n: *Node) {
+    let l = n != null ? lay_find(n.doc) : null; let b = n != null ? n.box as *Box : null;
+    if n == null || n.doc != _v.doc || _v.all { return; }
+    if l == null || b == null || n.doc.layout_dirty || n.doc.style_dirty || _v.touched.len > 20 { _v.all = true; return; }
+    lay = l;
+    for var q = b; q != null; q = q.parent { if _through(q) { _v.all = true; return; } }
+    var p = _pin(b); _v.touched.push(_place(&p));
+}
+
+// ---- what has to be painted ----
+fn _through(b: *Box) -> bool { return (lay_moved(b) && b.kind != Bk.Inline) || fx_any(b.style); }
+fn _pin(b: *Box) -> _Pin {
+    var p = _Pin { b: b, e: paint_extent(b, 0), whole: b.style.nbackdrop > 0 || _turned(b) };
+    if lay_moved(b) && b.kind != Bk.Inline { var m: Xform; lay_xform(b, &m); xform_rect(&m, &p.e); }
+    return p;
+}
+fn _place(p: *_Pin) -> Rect {                    // at the present scroll position
+    let c = p.b.kind == Bk.Inline ? lay_block_of(p.b) : p.b;
+    var x = 0.0; var y = 0.0; var fixed = false;
+    lay_origin(c, null, &x, &y, &fixed);
+    if !fixed { x -= _v.sx; y -= _v.sy; }
+    x = max(min(x + p.e.x, 1e7), -1e7); y = max(min(y + p.e.y, 1e7), -1e7);
+    let a = floor(x) as i32; let b = floor(y) as i32;
+    return rect(a, b, ceil(x + min(p.e.w, 1e7)) as i32 - a, ceil(y + min(p.e.h, 1e7)) as i32 - b);
+}
+// Scaled or turned: how its text is drawn depends on what lies over it, see _untouched in paint_fx.tlw; so no parts.
+fn _turned(b: *Box) -> bool { if !lay_moved(b) || b.kind == Bk.Inline { return false; } var m: Xform; lay_xform(b, &m); return m.a != 1 || m.b != 0 || m.c != 0 || m.d != 1; }
+fn _pins_in(b: *Box, inside: bool, depth: i32) { // inside: of a box with a transform or an effect
+    if depth > 60 { _v.all = true; return; }
+    for i in 0..3 { for var q = i == 0 ? b.neg : i == 1 ? b.zero : b.pos; q != null; q = q.lnext {
+        let stays = (q.flags & Bf.Fixed) != 0; let sticks = (q.flags & Bf.Sticky) != 0; let glass = q.style.nbackdrop > 0;
+        if inside { if sticks || glass { _v.all = true; return; } }
+        else if stays || sticks || glass || _turned(q) { var p = _pin(q); p.r = _place(&p); _v.pins.push(p); }
+        if (q.flags & Bf.Ctx) != 0 { _pins_in(q, inside || (_through(q) && !(glass && !_other(q))), depth + 1); }
+    } }
+}
+fn _other(b: *Box) -> bool { let s = b.style; return lay_moved(b) || s.blend != 0 || s.nfilter > 0 || s.nmask > 0 || s.clip_path != null; }       // something besides the backdrop
+fn _same(a: Rect, b: Rect) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+fn _holds(a: Rect, b: Rect) -> bool { return b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h; }
+fn _meet(a: Rect, b: Rect) -> bool { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+fn _both(a: Rect, b: Rect) -> Rect { let x = min(a.x, b.x); let y = min(a.y, b.y); return rect(x, y, max(a.x + a.w, b.x + b.w) - x, max(a.y + a.h, b.y + b.h) - y); }
+fn _add(r: Rect) { let q = rect_and(r, rect(0, 0, _v.w, _v.h)); if q.w > 0 && q.h > 0 { _v.todo.push(q); } }
+fn _moved(r: Rect, dx: i32, dy: i32) -> Rect { return rect(r.x + dx, r.y + dy, r.w, r.h); }
+fn _collect(s: *Surface, dx: i32, dy: i32) -> bool {       // fills todo; false: everything
+    let t = &_v.todo; t.clear(); let all = rect(0, 0, _v.w, _v.h);
+    if dy != 0 { _add(rect(0, dy > 0 ? 0 : _v.h + dy, _v.w, abs(dy))); }
+    if dx != 0 { _add(rect(dx > 0 ? 0 : _v.w + dx, 0, abs(dx), _v.h)); }
+    for i in 0.._v.pins.len {
+        let p = &_v.pins.data[i]; let was = _moved(p.r, dx, dy); p.r = _place(p);
+        if !_same(was, p.r) { _add(was); _add(p.r); }
+        else if p.whole && !_same(_moved(rect_and(_moved(was, -dx, -dy), all), dx, dy), rect_and(p.r, all)) { _add(p.r); }     // more or less of it is in the window: the blur at the edge changes
+    }
+    for i in 0.._v.touched.len { _add(_moved(_v.touched.data[i], dx, dy)); }
+    for i in 0..image_extras() { let a = image_anim_at(i); if a != null && a.fresh && _v.deep { return false; } }
+    var k = 0;
+    for i in 0.._v.films.len {                   // those that went out of sight are forgotten
+        var f = _v.films.data[i]; f.r = rect_and(_moved(f.r, dx, dy), all);
+        if f.r.w <= 0 || f.r.h <= 0 { continue; }
+        if f.a.fresh { _add(f.r); }
+        _v.films.data[k] = f; k++;
+    }
+    _v.films.len = k;
+    // boxes that show what is behind them are painted whole; areas that meet become one
+    var again = true; var rounds = 0;
+    while again {
+        again = false; rounds++;
+        if rounds > 50 || t.len > 60 { return false; }
+        for i in 0.._v.pins.len {
+            let p = &_v.pins.data[i]; let r = rect_and(p.r, all);
+            if !p.whole || r.w <= 0 || r.h <= 0 { continue; }
+            for j in 0..t.len { if _meet(t.data[j], r) && !_holds(t.data[j], r) { t.data[j] = _both(t.data[j], r); again = true; } }
+        }
+        for var i = 0; i < t.len; i++ { for var j = i + 1; j < t.len; j++ {
+            let a = t.data[i]; let b = t.data[j]; let u = _both(a, b);
+            if u.w * u.h * 4 <= (a.w * a.h + b.w * b.h) * 5 { t.data[i] = u; t.data[j] = t.data[t.len - 1]; t.len--; j = i; again = true; }
+        } }
+    }
+    var n = 0; for i in 0..t.len { n += t.data[i].w * t.data[i].h; }
+    return n < _v.w * _v.h / 4 * 3;
+}
+fn _shift(s: *Surface, dx: i32, dy: i32) {
+    let n = s.w - abs(dx); let from = max(-dx, 0); let to = max(dx, 0);
+    let row = dy == 0 ? new [n]u32 : slice_of(null as *u32, 0);          // a row onto itself: by way of a copy
+    for i in 0..s.h - abs(dy) {
+        let y = dy > 0 ? s.h - 1 - i : i;        // to
+        let d = s.px + (y * s.stride + to); let q = s.px + ((y - dy) * s.stride + from);
+        if dy == 0 { memcopy(row.ptr as *u8, q as *u8, n * 4); memcopy(d as *u8, row.ptr as *u8, n * 4); } else { memcopy(d as *u8, q as *u8, n * 4); }
+    }
+    if dy == 0 { free(row); }
+}
+fn _film(g: *Gfx, a: *Anim, r: Rect) {           // called for every film that is painted
+    if g.s.px != _v.px { _v.deep = true; return; }
+    for i in 0.._v.films.len { let f = &_v.films.data[i]; if f.a == a && _holds(f.r, r) { return; } }
+    if _v.films.len > 400 { _v.deep = true; return; }
+    _v.films.push(_Film { a: a, r: r });
+}

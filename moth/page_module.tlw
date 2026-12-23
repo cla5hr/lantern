@@ -1,0 +1,94 @@
+// <script type=module> and <script type=importmap>: what the engine's flit/module.tlw leaves to the page, which is
+// to say which address a name stands for, and to fetch it.
+import "flit/module.tlw";
+import "moth/bind_core.tlw";
+
+struct PgName { scope: str, key: str, url: str } // one line of an import map. scope: "" = for every module; url "": not to be had
+struct _PgFetch { url: str, kind: i32 }
+var _names: Vec<PgName>; var _mapped: bool;      // _mapped: a module has been asked for: too late for an import map
+
+fn modules_begin(vm: *Vm) { _mapped = false; vm.on_resolve = _resolve; vm.on_fetch = _fetch_module; }
+fn modules_end() { for &m in _names.items() { free(m.scope); free(m.key); free(m.url); } _names.free(); }
+
+fn _absolute(s: str, base: str) -> str {         // the address of "./a.js", "/a.js" or "http://…"; "": s is a bare name
+    if str_starts(s, "/") || str_starts(s, "./") || str_starts(s, "../") { return url_join(base, s); }
+    var u: Url; if !url_parse(s, "", &u) { return ""; }
+    url_free(&u);
+    return url_join(base, s);
+}
+fn _resolve(vm: *Vm, spec: str, from: str, out: *StrBuf) -> bool {
+    _mapped = true;
+    let d = jb.p.doc; let base = from.len > 0 ? from : d.base;
+    let whole = _absolute(spec, base); defer free(whole);
+    let name = whole.len > 0 ? whole : spec; var best: *PgName = null;
+    for i in 0.._names.len {                     // the longest scope first, in it the longest name
+        let m = _names.at(i); let dir = m.key[m.key.len - 1] == '/';
+        if m.scope.len > 0 && m.scope != base && !(m.scope[m.scope.len - 1] == '/' && str_starts(base, m.scope)) { continue; }
+        if m.key != name && !(dir && str_starts(name, m.key)) { continue; }
+        if best == null || m.scope.len > best.scope.len || (m.scope.len == best.scope.len && m.key.len > best.key.len) { best = m; }
+    }
+    if best != null {
+        if best.url.len == 0 { format(out, "The import map gives no address for '", spec, "'"); return false; }
+        if best.key == name { out.add(best.url); return true; }
+        let u = url_join(best.url, name[best.key.len..]); let ok = str_starts(u, best.url);
+        if ok { out.add(u); } else { format(out, "'", spec, "' leads out of its place in the import map"); }
+        free(u);
+        return ok;
+    }
+    if whole.len == 0 { format(out, "Failed to resolve module specifier '", spec, "': a name must start with /, ./ or ../, or be in an import map"); return false; }
+    out.add(whole);
+    return true;
+}
+fn _fetch_module(vm: *Vm, url: str, kind: i32) {
+    if kind > 1 { module_failed(vm, url, kind, "Modules of this type are not known here"); return; }
+    if !page_may(jb.p, url) { module_failed(vm, url, kind, "A page from the net cannot import a file of this machine"); return; }
+    request_priority(page_request(jb.p, url, "GET", "", "", _module_came, new _PgFetch { url: str_dup(url), kind: kind }), 6);
+}
+fn _is_js(r: *Resource) -> bool {
+    let t = r.type_; let k = str_find_char(t, ';', 0); let s = str_trim(k < 0 ? t : t[..k]);
+    for w in ["text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript"] { if str_eq_fold(s, w) { return true; } }
+    return str_starts(r.url, "file:") && (str_ends(r.url, ".js") || str_ends(r.url, ".mjs"));
+}
+fn _module_came(p: *Page, r: *Resource) {
+    let q = r.ctx as *_PgFetch; var why: StrBuf; defer why.free();
+    if p.vm != null && jb != null {
+        let vm = jb.vm;
+        if r.error != 0 || r.status < 200 || r.status >= 300 { format(&why, "Failed to fetch the module ", q.url); }
+        else if !cors_ok(page_origin(p), r) { format(&why, "The module ", q.url, " is on another site, which does not allow this"); }
+        else if q.kind == 0 && !_is_js(r) { format(&why, "The module ", q.url, " is no JavaScript, but ", r.type_); }
+        jb_enter();
+        if why.len > 0 { module_failed(vm, q.url, q.kind, why.str()); vm.exc = undef(); }
+        else { var t: StrBuf; html_decode(r.body.items(), "text/plain; charset=utf-8", &t); module_arrived(vm, q.url, q.kind, t.str()); t.free(); }
+        jb_leave(vm);
+    }
+    free(q.url); free(q);
+}
+// ---- import maps --------------------------------------------------------------------------------------------------
+fn _map_part(vm: *Vm, o: Val, scope: str) {
+    if !is_obj(o) { return; }
+    let keys = own_keys(vm, as_obj(o), 1);
+    if keys == null { vm.exc = undef(); return; }
+    for i in 0..keys.elen {
+        var k: StrBuf; var u: StrBuf; defer k.free(); defer u.free();
+        if !is_str(keys.elems[i]) { continue; }
+        str_out(as_str(keys.elems[i]), &k);
+        if k.len == 0 { continue; }
+        let v = get_named(vm, o, k.str()); var url: str = "";
+        if is_str(v) { str_out(as_str(v), &u); url = _absolute(u.str(), jb.p.doc.base); if k.str()[k.len - 1] == '/' && url.len > 0 && url[url.len - 1] != '/' { free(url); url = ""; } }
+        if url.len == 0 { var m: StrBuf; format(&m, "Import map: no valid address for '", k.str(), "'"); jb_log(1, m.str()); m.free(); }
+        let whole = _absolute(k.str(), jb.p.doc.base);
+        _names.push(PgName { scope: str_dup(scope), key: whole.len > 0 ? whole : str_dup(k.str()), url: url });
+    }
+}
+fn module_map(vm: *Vm, text: str) -> bool {      // <script type=importmap>. False: there is something wrong with it
+    if _mapped || _names.len > 0 { jb_log(1, "An import map must come before the first module, and there can only be one"); return false; }
+    let v = json_parse(vm, str_utf8(text));
+    if is_exc(v) || !is_obj(v) { vm.exc = undef(); jb_log(2, "This import map is not valid JSON"); return false; }
+    _map_part(vm, get_named(vm, v, "imports"), "");
+    let s = get_named(vm, v, "scopes");
+    if is_obj(s) {
+        let keys = own_keys(vm, as_obj(s), 1);
+        for i in 0..(keys == null ? 0 : keys.elen) { if is_str(keys.elems[i]) { var k: StrBuf; str_out(as_str(keys.elems[i]), &k); let u = url_join(jb.p.doc.base, k.str()); if u.len > 0 { _map_part(vm, get_named(vm, s, k.str()), u); } free(u); k.free(); } }
+    }
+    return true;
+}

@@ -1,0 +1,224 @@
+// Layout, part 9: writing-mode. Text that runs downwards is laid out as if it ran to the right: inside a vertical box
+// everything is measured in a frame of its own, x along the lines and y across them, with copies of the styles in which
+// width and height, and the four sides, have changed places. So no other part of the layout knows about it. At the end
+// turn_back() gives every box its place on the page and its real style.
+// Box.fr: the writing mode of the frame a box stands in (that of its parent's contents), Box.wm: that of its own contents.
+import "moth/layout_box.tlw";
+import "lib/glyph_join.tlw";
+
+// Which side of the page is the side i (top right bottom left) of the frame?
+fn _side(mode: i32, i: i32) -> i32 {
+    if mode == 0 { return i; }
+    let top = mode == 2 || mode == 4 ? 3 : 1; let left = mode == 4 ? 2 : 0;
+    return i == 0 ? top : i == 2 ? top ^ 2 : i == 3 ? left : left ^ 2;
+}
+fn lay_orth(b: *Box) -> bool { return (b.fr != 0) != (b.wm != 0); }              // its lines run across those around it
+fn _style_in(s: *Style, mode: i32) -> *Style {   // the style as it looks in a frame
+    if mode == 0 { return s; }
+    let t = arena_new(&lay.arena, null as *Style);
+    *t = *s;
+    t.width = s.height; t.height = s.width; t.min_width = s.min_height; t.min_height = s.min_width; t.max_width = s.max_height; t.max_height = s.max_width;
+    t.contain_w = s.contain_h; t.contain_h = s.contain_w; t.overflow_x = s.overflow_y; t.overflow_y = s.overflow_x;
+    if s.ratio > 0 { t.ratio = 1 / s.ratio; }
+    for i in 0..4 {
+        let k = _side(mode, i);
+        t.margin[i] = s.margin[k]; t.padding[i] = s.padding[k]; t.inset[i] = s.inset[k];
+        t.border_width[i] = s.border_width[k]; t.border_style[i] = s.border_style[k]; t.border_color[i] = s.border_color[k];
+    }
+    return t;
+}
+// b, whose flags and kind are known, gets its frames. p: its parent.
+fn turn_box(b: *Box, p: *Box) {
+    let s = b.style;
+    b.fr = (b.flags & Bf.Abs) != 0 ? 0 : p.wm;             // absolute boxes are placed when all others have been turned back
+    if b.fr == 2 && (b.kind == Bk.Inline || lay_is_inline(b)) { b.fr = 1; }           // see _mirror
+    b.wm = b.kind == Bk.Replaced ? b.fr : b.kind == Bk.Inline || b.kind == Bk.Row || b.kind == Bk.RowGroup || b.kind == Bk.Col || b.kind == Bk.ColGroup || p.parent == null ? p.wm : s.writing;
+    if b.fr != b.wm { b.flags |= Bf.Bfc; }
+    if b.fr != 0 { b.own = s; b.style = _style_in(s, b.fr); }
+    if (b.fr | b.wm) != 0 { lay.turned = true; }
+}
+fn _sides(v: *[4]f64, from: i32, to: i32) {      // four sides of one frame as those of another
+    var r: [4]f64;
+    for i in 0..4 { r[_side(from, i)] = (*v)[i]; }
+    for i in 0..4 { (*v)[i] = r[_side(to, i)]; }
+}
+fn _edges_to(b: *Box, from: i32, to: i32) { _sides(&b.m, from, to); _sides(&b.b, from, to); _sides(&b.p, from, to); }
+
+// lay_box for a box whose contents have another frame than itself. w: -1 when it is to be found out.
+fn turn_lay(b: *Box, w: f64, fh: f64, cbh: f64, fin: bool) {
+    let outer = b.style; let fr = b.fr; let orth = lay_orth(b);
+    if b.alt == null { b.alt = _style_in(b.own != null ? b.own : b.style, b.wm); }
+    _edges_to(b, fr, b.wm);
+    b.style = b.alt; b.fr = b.wm;                // from here on it stands in its own frame
+    if orth {
+        let h = b.w; b.w = b.h; b.h = h;
+        var room = lay_room_h(b, true);             // how long lines may get
+        if room < 0 { room = cbh >= 0 ? cbh : b.wm != 0 ? lay.vh : lay.vw; }
+        let base = cbh >= 0 ? cbh : room;
+        var along = fh; let l = &b.style.width;
+        if along < 0 && (l.pct == 0 || cbh >= 0) { along = lay_len_w(b, l, base, base - b.m[1] - b.m[3]); }
+        if along < 0 {
+            var mn = 0.0; var mx = 0.0; let e = lay_hedge(b);
+            lay_content_w(b, &mn, &mx);
+            along = min(max(mn + e, room - b.m[1] - b.m[3]), mx + e);
+        }
+        if fh < 0 { along = lay_clamp_w(b, along, base); }
+        let p = b.parent;                        // a width that comes from the contents is none that percentages could refer to
+        let own = w >= 0 && b.style.height.kind == LenKind.Auto && b.style.ratio <= 0 && p != null && p.kind == Bk.Block && b.kind != Bk.Replaced && (b.flags & Bf.Abs) == 0;
+        lay_box(b, along, own ? -1.0 : w, -1.0, fin);
+        let t = b.w; b.w = b.h; b.h = t;
+        b.base1 = -1; b.base2 = -1;
+    } else { lay_box(b, w, fh, cbh, fin); }
+    _edges_to(b, b.wm, fr);
+    b.style = outer; b.fr = fr;
+}
+fn turn_across(b: *Box) -> f64 {                 // how wide the contents of a box with crossing lines are
+    lay_edges(b, 0.0);
+    let w = b.w; let h = b.h;
+    turn_lay(b, -1.0, -1.0, lay_room_h(b, false), false);
+    let r = max(b.w - lay_hpb(b), 0.0);
+    b.w = w; b.h = h; b.kw = -1;
+    return r;
+}
+
+fn turn_along(b: *Box) -> f64 {                  // how far the contents of a box with crossing lines reach along them
+    if b.wm == 4 || b.wm == 0 { return b.h; }
+    var x = b.b[0] + b.p[0];
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &r in b.frags { x = max(x, max(r.x, r.x + r.w) as f64); }
+        for &it in b.items { if it.kind == It.Float { x = max(x, it.box.x + it.box.w); } }
+    } else { for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Abs) == 0 { x = max(x, c.x + c.w); } } }
+    return x + b.p[2] + b.b[2];
+}
+fn turn_move(b: *Box, d: f64) {                  // lay_move_contents for crossing lines: they move along
+    if b.wm == 4 || b.wm == 0 { return; }
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &r in b.frags { r.x += d; }
+        for &it in b.items { if it.kind == It.Atom || it.kind == It.Float || it.kind == It.Block { it.box.x += d; } else if it.kind == It.Abs { it.box.sx += d; } }
+    } else { for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Abs) != 0 { c.sx += d; } else { c.x += d; } } }
+    b.lw = -1; b.kw = -1;
+}
+
+// ---- back to the page ------------------------------------------------------------------------------------------------
+struct _Turn { mode: i32, w: f64, h: f64 }       // a frame, and the size of its box on the page
+fn _rect(t: *_Turn, x: *f64, y: *f64, w: *f64, h: *f64) {
+    let lx = *x; let ly = *y; let lw = *w; let lh = *h;
+    *w = lh; *h = lw;
+    *x = t.mode == 2 || t.mode == 4 ? ly : t.w - ly - lh;
+    *y = t.mode == 4 ? t.h - lx - lw : lx;
+}
+// Letters that stay upright in lines that run down: Chinese, Japanese and Korean ones, but not their brackets and dashes.
+fn _stands(c: i32) -> bool {
+    if c < 0x1100 { return false; }
+    if c >= 0x3008 && c <= 0x301F && c != 0x3012 && c != 0x3013 { return false; }
+    if c == 0x30FC || c == 0x301C || c == 0xFF5E || c == 0xFF08 || c == 0xFF09 || c == 0xFF0D || c == 0xFF1A || c == 0xFF1B || c == 0xFF3B || c == 0xFF3D || (c >= 0xFF5B && c <= 0xFF65) { return false; }
+    return c < 0x1200 || (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xAC00 && c < 0xD7A4) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFE30 && c < 0xFE50) || (c >= 0xFF01 && c < 0xFF61) || c >= 0x1F000;
+}
+fn _set_upright(b: *Box) {                       // cuts the text so that every such letter is a piece of its own
+    var any = false;
+    for &r in b.frags { if (r.flags & Fg.Text) != 0 && r.b > r.a { let t = r.box.text; var i = r.a; while i < r.b && !any { any = _stands(glyph_next(t, &i)); } } }
+    if !any { return; }
+    var v: Vec<Frag>; var at: Vec<i32>;          // at: where the old pieces are now
+    for &r in b.frags {
+        at.push(v.len);
+        if (r.flags & Fg.Text) == 0 || r.b <= r.a || r.pen <= PEN_BACK { v.push(*r); continue; }
+        let t = r.box.text; var i = r.a; var from = r.a; var x = 0.0;
+        while i < r.b {
+            let was = i; let stands = _stands(glyph_next(t, &i));
+            if !stands && i < r.b { continue; }
+            for k in 0..2 {                      // what came before, then the letter
+                let a = k == 0 ? from : was; let e = k == 0 ? (stands ? was : i) : i;
+                if e <= a || (k == 1 && !stands) { continue; }
+                var q = *r; let x1 = e >= r.b ? r.w as f64 : lay_frag_x(r, e);
+                q.a = a; q.b = e; q.x = r.x + x; q.w = x1 - x; q.pen = r.pen + x; x = x1;
+                if k == 1 { q.flags |= Fg.Upright; }
+                v.push(q);
+            }
+            from = i;
+        }
+    }
+    at.push(v.len);
+    b.frags = arena_array(&lay.arena, null as *Frag, v.len);
+    memcopy(b.frags.ptr, v.data, v.len * sizeof(Frag));
+    for &l in b.lines { l.a = *at.at(l.a); l.b = *at.at(l.b); }
+    _shift_pieces(b, &at);
+    v.free(); at.free();
+}
+fn _shift_pieces(p: *Box, at: *Vec<i32>) {
+    for var c = p.first; c != null; c = c.next {
+        if (c.kind == Bk.Text || c.kind == Bk.Inline || lay_is_inline(c)) && c.f1 > c.f0 && c.f1 < at.len { c.f0 = *at.at(c.f0); c.f1 = *at.at(c.f1); }
+        if c.kind == Bk.Inline { _shift_pieces(c, at); }
+    }
+}
+fn _upright(r: *Frag) {                          // its area is that of the turned letter: it stands in the middle of that
+    let f = r.box.font; let t = r.box.text; var i = r.a; let c = glyph_next(t, &i);
+    let adv = f.glyph(c).adv as f64; var x = r.x + (r.w - adv) / 2; var y = r.y + (r.h - f.ascent - f.descent) / 2;
+    if c == 0x3001 || c == 0x3002 || c == 0xFF0C || c == 0xFF0E { x += adv / 2; y -= adv / 2; }          // these stand at the upper right
+    r.x = x; r.w = adv; r.y = y; r.h = f.ascent + f.descent; r.base = y + f.ascent; r.pen = 0; r.gap = 0;
+}
+// vertical-lr: the lines follow each other to the right, yet the upper side of the letters is on the right as well. So
+// what stands in the lines has the frame of vertical-rl, and each line is turned over at the end.
+fn _mirror(b: *Box) {
+    for &l in b.lines {
+        let z = 2 * l.y + l.h;
+        for i in l.a..l.b {
+            let r = &b.frags[i]; let c = r.box;
+            r.y = z - r.y - r.h; r.base = z - r.base;
+            if (r.flags & Fg.Atom) != 0 && (c.flags & Bf.Abs) == 0 { c.y = z - c.y - c.h; }
+        }
+    }
+}
+// b itself has its place and size already; now everything in it.
+fn turn_back(b: *Box) {
+    if lay_deep() { return; }
+    let m = b.wm;
+    var t = _Turn { mode: m, w: b.w, h: b.h };
+    if m != 0 {
+        if (b.flags & Bf.Marker) != 0 {          // where the painter puts the marker: base1 is an x now
+            let y = b.base1 >= 0 ? b.base1 : lay_strut_base(b);
+            b.base1 = m == 2 ? 2 * (b.b[3] + b.p[3]) + b.font.line - y : m == 4 ? y : b.w - y;
+        }
+        if (b.flags & Bf.InlineKids) != 0 {
+            if m < 3 { _set_upright(b); }
+            if m == 2 { _mirror(b); }
+            for &l in b.lines { l.y = 0; l.h = b.h; }                        // the painter looks for lines from top to bottom: all of them are everywhere
+            for &r in b.frags {
+                var x = r.x as f64; var y = r.y as f64; var w = r.w as f64; var h = r.h as f64;
+                _rect(&t, &x, &y, &w, &h);
+                r.base = m == 2 || m == 4 ? r.base : b.w - r.base;           // where the letters stand: an x
+                r.x = x; r.y = y; r.w = w; r.h = h;
+                if (r.flags & Fg.Upright) != 0 { _upright(r); } else if (r.flags & Fg.Atom) == 0 { r.flags |= m == 4 ? Fg.Up : Fg.Down; }
+            }
+        }
+        if b.kind == Bk.Table { b.gy = 0; b.gh = b.h; }
+    }
+    _kids_back(b, b, &t);
+}
+fn _kids_back(b: *Box, p: *Box, t: *_Turn) {     // children of p, which is b or an inline box in it
+    for var c = p.first; c != null; c = c.next {
+        if c.kind == Bk.Text || c.kind == Bk.Br || c.kind == Bk.Wbr { continue; }
+        if (c.flags & Bf.Abs) != 0 {             // only its static position is known yet
+            if t.mode != 0 {
+                var w = 0.0; var h = 0.0;
+                _rect(t, &c.sx, &c.sy, &w, &h);
+                if c.area != null { var q = _Turn { mode: t.mode, w: b.w - b.b[1] - b.b[3], h: b.h - b.b[0] - b.b[2] }; _rect(&q, &c.area.x, &c.area.y, &c.area.w, &c.area.h); }
+            }
+            continue;
+        }
+        if t.mode != 0 {
+            if c.kind != Bk.Inline {
+                _rect(t, &c.x, &c.y, &c.w, &c.h);
+                if (c.flags & Bf.Rel) != 0 { let dx = c.sx; c.sx = c.fr == 2 || c.fr == 4 ? c.sy : -c.sy; c.sy = c.fr == 4 ? -dx : dx; }
+            }
+            _edges_to(c, c.fr, 0);
+            if c.own != null { c.style = c.own; }
+        }
+        if c.kind == Bk.Inline { _kids_back(b, c, t); } else { turn_back(c); }
+    }
+}
+// The whole page. Lines that follow each other to the left can reach over the left edge, where nobody could scroll to.
+fn turn_page(root: *Box) {
+    turn_back(root);
+    let c = root.first;
+    if c != null && c.x - c.m[3] < 0 { c.x = c.m[3]; }
+}

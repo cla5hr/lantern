@@ -1,0 +1,115 @@
+// The tabs of a Moth window: a page each, with a way back and forward of its own. All of them live in this program
+// (moth/page_world.tlw); the world of the one on show stays in place, the others are visited when they want something.
+import "lib/ui.tlw";
+import "moth/page_world.tlw";
+import "apps/moth/store.tlw";
+
+struct Entry { url: str, title: str, x: i32, y: i32, body: str, type_: str, post: bool }                     // one step of the way back and forward
+struct Tab {
+    w: *World, p: *Page,
+    way: Vec<Entry>, at: i32, going: i32,        // going: the entry we are on the way to, -1 = somewhere new
+    inner: i32, deep: i32, quiet: bool,          // steps scripts and #fragments made inside this document
+    told: bool, name: str, zoom: i32,            // told: it is in the history
+    asks: str,                                   // the address it was opened with
+    asked: i32, said: i32, hush: bool,           // asked: questions its scripts put in a row, the last one answered at `said`; hush: no more of them
+    kept: i32, kept_at: i32, full: bool,         // kept: files it has sent since the press at kept_at; full: no more of them
+    news: bool                                   // news: something changed while it was behind
+}
+var tabs: Vec<*Tab>;
+var tab: *Tab;                                   // the one on show
+var closed_tabs: Vec<str>;                       // addresses, for "Reopen closed tab"
+var tab_shown: fn();                             // the window wants to know when another one comes to the front
+var tab_asks: fn(str) -> bool;                   // "send the form again?"
+const TABS_MOST = 60;
+
+fn tab_of(p: *Page) -> *Tab { for t in tabs.items() { if t.p == p { return t; } } return null; }
+fn _entry_free(e: *Entry) { free(e.url); free(e.title); free(e.body); free(e.type_); }
+fn _cut_way(t: *Tab) { while t.way.len > t.at + 1 { _entry_free(t.way.last()); t.way.pop(); } }
+
+// front: it is shown at once. beside: next to the one that is on show, else at the end.
+fn tab_new(url: str, front: bool, beside: bool) -> *Tab {
+    if tabs.len >= TABS_MOST { return null; }
+    let w = world_new(tab == null ? 800 : tab.p.width, tab == null ? 600 : tab.p.height);
+    let t = new Tab { w: w, p: w.p, at: -1, going: -1, zoom: 100, name: str_dup(""), asks: str_dup(url) };
+    var k = tabs.len;
+    if beside { for i in 0..tabs.len { if tabs.get(i) == tab { k = i + 1; } } }
+    tabs.push(t); for var i = tabs.len - 1; i > k; i-- { tabs.data[i] = tabs.data[i - 1]; } tabs.data[k] = t;
+    _share();
+    if front || tab == null { tab_show(t); }
+    if url.len > 0 { world_enter(w); page_open(t.p, url, "GET", "", ""); world_leave(); w.wake = 0; }
+    return t;
+}
+fn _share() { gc_min = max(24 / max(tabs.len, 1), 6) << 20; }                            // many pages: each cleans up earlier
+fn tab_show(t: *Tab) {
+    if t == tab { return; }
+    if tab != null { page_hide(tab.p, true); tab.w.wake = 0; world_leave(); }
+    tab = t; t.news = false;
+    world_enter(t.w); page_hide(t.p, false);
+    if tab_shown != null { tab_shown(); }
+}
+fn tab_index(t: *Tab) -> i32 { for i in 0..tabs.len { if tabs.get(i) == t { return i; } } return -1; }
+fn tab_step(by: i32) { if tabs.len > 1 { tab_show(tabs.get((tab_index(tab) + by + tabs.len) % tabs.len)); } }
+fn tab_move(t: *Tab, to: i32) { let k = tab_index(t); if k < 0 || to < 0 || to >= tabs.len { return; } tabs.remove(k); tabs.push(t); for var i = tabs.len - 1; i > to; i-- { tabs.data[i] = tabs.data[i - 1]; } tabs.data[to] = t; }
+// Closes t; its memory goes back at once. The last one can't be closed: false, the window goes instead.
+fn tab_close(t: *Tab) -> bool {
+    if tabs.len < 2 { return false; }
+    if t.p.url.len > 0 && t.p.url != "about:newtab" { closed_tabs.push(str_dup(t.p.url)); if closed_tabs.len > 20 { free(closed_tabs.remove(0)); } }
+    let k = tab_index(t);
+    if t == tab { tab_show(tabs.get(k + 1 < tabs.len ? k + 1 : k - 1)); }
+    tabs.remove(k);
+    world_close(t.w);
+    for &e in t.way.items() { _entry_free(e); }
+    t.way.free(); free(t.name); free(t.asks); free(t);
+    _share();
+    return true;
+}
+fn tab_reopen() { if closed_tabs.len > 0 { let u = closed_tabs.pop(); tab_new(u, true, false); free(u); } }
+
+// ---- going places. The page of t is in place ------------------------------------------------------------------------
+fn tab_go(t: *Tab, url: str) { t.going = -1; page_open(t.p, url, "GET", "", ""); if pg.nav != null { request_typed(pg.nav); } }       // typed or chosen: nobody led there
+fn tab_reload(t: *Tab) {
+    if t.at < 0 { return; }
+    if t.way.at(t.at).post && !tab_asks("This page is the answer to a form. To load it again, the form has to be sent again.") { return; }
+    let e = t.way.at(t.at); t.going = t.at;
+    page_go(t.p, e.url, e.post ? "POST" : "GET", e.body, e.type_, true, Fetch.Reload, t.p.scroll_x, t.p.scroll_y);
+}
+fn tab_travel(t: *Tab, by: i32) {                // back and forward
+    let in_ = by == 0 ? 0 : js_history_step(t.p, by);
+    if in_ != 0 && js_history_go(t.p, in_) { t.inner += in_; t.quiet = true; tab_sync(t); t.quiet = false; return; }
+    let to = t.at + by;
+    if by == 0 { tab_reload(t); return; }
+    if to < 0 || to >= t.way.len { return; }
+    if t.way.at(to).post && !tab_asks("This page was the answer to a form. To see it, the form has to be sent again.") { return; }
+    if to >= t.way.len { return; }
+    let e = t.way.at(to); t.going = to;
+    page_go(t.p, e.url, e.post ? "POST" : "GET", e.body, e.type_, false, Fetch.Prefer, e.x, e.y);
+}
+fn tab_can(t: *Tab, by: i32) -> bool { return (t.at + by >= 0 && t.at + by < t.way.len) || (t.p.vm != null && t.inner + by >= 0 && t.inner + by <= t.deep); }
+fn tab_new_doc(p: *Page, replace: bool) {        // another document has taken over
+    let t = tab_of(p); if t == null { return; }
+    let r = pg.nav; var i = t.going; t.going = -1;
+    if i < 0 && t.at >= 0 && (replace || page_alone || t.way.at(t.at).url == p.url) { i = t.at; }
+    if i < 0 { _cut_way(t); t.way.push(Entry { url: "" }); i = t.way.len - 1; }
+    t.at = i;
+    let e = t.way.at(i);
+    _entry_free(e);
+    *e = Entry { url: str_dup(p.url), title: str_dup(""), x: 0, y: 0, body: "", type_: "" };
+    if r != null && r.method == "POST" { e.post = true; e.body = str_dup(r.req_body); e.type_ = str_dup(http_header(r.req_headers, "content-type")); }
+    t.told = false; t.inner = 0; t.deep = 0; if !page_alone { t.hush = false; t.full = false; t.kept = 0; }
+    let z = zoom_of(p.url); if z != t.zoom { t.zoom = z; page_zoom(p, z); }
+}
+fn tab_zoom(t: *Tab, z: i32) { let to = max(min(z, 300), 50); if to == t.zoom { return; } let k = to as f64 / t.zoom; t.zoom = to; zoom_keep(t.p.url, to); page_zoom(t.p, to); t.p.scroll_y = (t.p.scroll_y * k) as i32; }
+fn tab_sync(t: *Tab) {                           // keeps what we know in step with the page
+    let p = t.p;
+    if t.at < 0 || p.doc == null { return; }
+    let e = t.way.at(t.at);
+    if e.url != p.url {                          // moved inside the document
+        if p.vm == null { _cut_way(t); t.way.push(Entry { url: str_dup(p.url), title: str_dup(p.doc.title), body: "", type_: "" }); t.at++; }
+        else { free(e.url); e.url = str_dup(p.url); if !t.quiet { t.inner++; t.deep = t.inner; } }
+    }
+    let q = t.way.at(t.at);
+    if pg.want == 0 { q.x = p.scroll_x; q.y = p.scroll_y; }
+    let s = p.doc.title.len > 0 ? p.doc.title : p.url;
+    if s != t.name { free(t.name); t.name = str_dup(s); free(q.title); q.title = str_dup(s); t.news = t != tab; }
+    if !t.told && page_done(p) { t.told = true; if !pg.failed && !q.post { visit_add(p.url, s); } }
+}

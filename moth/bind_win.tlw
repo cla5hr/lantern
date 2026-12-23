@@ -1,0 +1,944 @@
+// The window: timers, console, address and history, storage, screen, random numbers, and what the JavaScript part of
+// the library needs from the machine (network, text encodings).
+import "moth/bind_html.tlw";
+import "moth/html_decode.tlw";
+
+// ---- timers and animation frames ------------------------------------------------------------------------------
+fn _timer_add(vm: *Vm, f: Val, ms: f64, every: bool, args: Val) -> i32 {
+    var d = ms - ms == 0 && ms > 0 ? min(ms, 2147483647.0) : 0.0;
+    if jb.nest >= 5 && d < 4 { d = 4; }
+    jb.timer_id++; jb.timer_seq++;
+    jb.timers.push(JbTimer { id: jb.timer_id, due: jb_now() + d, every: every ? d : -1.0, f: f, args: args, nest: jb.nest + 1, seq: jb.timer_seq });
+    return jb.timer_id;
+}
+fn _set_timer(vm: *Vm, this: Val, args: []Val) -> Val {      // setTimeout, setInterval (fn data 0, 1)
+    let every = as_int(fn_data(vm)) == 1; var ms = 0.0;
+    if !jb_need(vm, args, 1) { return exc(); }
+    var f = args[0];
+    if !callable(f) { let s = to_str(vm, f); if s == null { return exc(); } f = js_str(s); }
+    if !is_undef(arg(args, 1)) && !to_num(vm, args[1], &ms) { return exc(); }
+    let extra = args.len > 2 ? js_obj(arr_from(vm, args[2..])) : undef();
+    return js_int(_timer_add(vm, f, ms, every, extra));
+}
+fn _clear_timer(vm: *Vm, this: Val, args: []Val) -> Val {
+    var id: i32;
+    if is_nullish(arg(args, 0)) { return undef(); }
+    if !to_i32(vm, args[0], &id) { return exc(); }
+    for i in 0..jb.timers.len { if jb.timers.data[i].id == id { jb.timers.remove(i); break; } }
+    return undef();
+}
+fn _later(vm: *Vm, f: Val) { let n = jb.nest; jb.nest = 0; _timer_add(vm, f, 0, false, undef()); jb.nest = n; }
+fn _frame(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !callable(arg(args, 0)) { return throw_type(vm, "The callback is not a function"); }
+    jb.timer_id++;
+    jb.frames.push(JbFrame { id: jb.timer_id, f: args[0] });
+    return js_int(jb.timer_id);
+}
+fn _cancel_frame(vm: *Vm, this: Val, args: []Val) -> Val { var id: i32; if !to_i32(vm, arg(args, 0), &id) { return exc(); } for &f in jb.frames.items() { if f.id == id { f.f = undef(); } } return undef(); }
+fn _micro(vm: *Vm, this: Val, args: []Val) -> Val { if !callable(arg(args, 0)) { return throw_type(vm, "The callback is not a function"); } enqueue(vm, _run_micro, args[0], undef(), undef(), undef()); return undef(); }
+fn _run_micro(vm: *Vm, a: *Val) { if is_exc(call(vm, a[0], undef(), null)) { jb_report(vm); } }
+const FRAME_MS = 16.0;
+// Runs what is due; ms until there is more to do, -1 if only events can bring something.
+fn win_poll(p: *Page, now: f64) -> i32 {
+    let vm = jb.vm;
+    p.now = now; jb_clock_us = time_us();
+    if vm.jobs.len > 0 { jb_enter(); jb_leave(vm); }
+    if jb.customs.len > 0 { jb_upgrade(vm); }
+    let last = jb.timer_seq; let start = time_us();
+    loop {                                       // timers set from now on wait for the next round
+        var best = -1;
+        for i in 0..jb.timers.len { let t = jb.timers.data + i; if t.due <= now && t.seq <= last && (best < 0 || t.due < jb.timers.data[best].due || (t.due == jb.timers.data[best].due && t.seq < jb.timers.data[best].seq)) { best = i; } }
+        if best < 0 { break; }
+        var t = jb.timers.get(best);
+        if t.every >= 0 { let q = jb.timers.at(best); jb.timer_seq++; q.seq = jb.timer_seq; q.due = max(q.due + q.every, now); if q.nest < 6 { q.nest++; } if q.nest >= 5 && q.every < 4 { q.every = 4; } } else { jb.timers.remove(best); }
+        jb.nest = t.nest;
+        if is_str(t.f) { var sb: StrBuf; str_out(as_str(t.f), &sb); js_run_script(p, null, sb.str(), p.doc.url, 1); sb.free(); }
+        else { jb_call(vm, t.f, js_obj(vm.global), is_obj(t.args) ? slice_of(as_obj(t.args).elems, as_obj(t.args).elen) : null); }
+        jb.nest = 0;
+        if p.vm == null || jb == null { return -1; }
+        if vm.stop || jb.starved || time_us() - start > 12000 { break; }
+    }
+    if jb.frames.len > 0 && !page_hidden && now - jb.frame_at >= FRAME_MS - 0.5 {
+        jb.frame_at = now;
+        let n = jb.frames.len; let t = js_num(now);
+        for i in 0..n { let f = jb.frames.get(i).f; jb.frames.at(i).f = undef(); if is_obj(f) { jb_call(vm, f, undef(), [t]); if vm.stop || jb == null { return -1; } } }
+        var k = 0; for i in n..jb.frames.len { jb.frames.data[k] = jb.frames.data[i]; k++; }
+        jb.frames.len = k;
+    }
+    _look(vm, p); _hear(vm, p); if p.vm != null && jb != null { far_poll(vm, p); }
+    if p.vm == null || jb == null { return -1; }
+    storage_save(false);
+    let draws = jb.frames.len > 0 && !page_hidden; if !draws && jb.timers.len == 0 { return -1; }
+    var wait = 1e9; let at = jb_now();
+    if draws { wait = max(0.0, jb.frame_at + FRAME_MS - at); }
+    for &t in jb.timers.items() { wait = min(wait, max(0.0, t.due - at)); }
+    return ceil(min(wait, 60000.0)) as i32;
+}
+// ResizeObserver, IntersectionObserver and matchMedia look again after the page moved or changed.
+var _seen: [5]i32;
+fn _look(vm: *Vm, p: *Page) {
+    if jb.watching == 0 || p.doc == null { return; }
+    let s = [p.doc.version, p.scroll_x, p.scroll_y, p.width, p.height];
+    var same = true;
+    for i in 0..5 { if _seen[i] != s[i] { same = false; } }
+    if same { return; }
+    _seen = s;
+    jb_enter();
+    if is_exc(jb_hook(vm, "look", null)) { jb_report(vm); }
+    jb_leave(vm);
+}
+
+// ---- console --------------------------------------------------------------------------------------------------------
+var _group: i32; var _counts: Map<str, i32>; var _clocks: Map<str, f64>;
+fn jb_inspect(vm: *Vm, v: Val, sb: *StrBuf, depth: i32) {    // as the console shows it
+    if is_str(v) { if depth == 0 { str_out(as_str(v), sb); } else { sb.add_byte('"'); str_out(as_str(v), sb); sb.add_byte('"'); } return; }
+    if !is_obj(v) {
+        if v.len == Vt.Sym { sb.add("Symbol("); let d = as_sym(v).desc; if d != null { str_out(d, sb); } sb.add_byte(')'); return; }
+        if v.len == Vt.Int || is_dbl(v) { if is_dbl(v) && as_num(v) == 0 { sb.add("-0"); return; } }
+        let s = to_str(vm, v);
+        if s == null { vm.exc = undef(); return; }
+        str_out(s, sb);
+        if v.len == Vt.Big { sb.add_byte('n'); }
+        return;
+    }
+    let o = as_obj(v);
+    let n = js_node(v);
+    if n != null {
+        if n.type_ == NodeType.Element { format(sb, "<", html_name(n.tag, n.ns)); for var a = n.attrs; a != null; a = a.next { format(sb, " ", html_name(a.name, n.ns), "=\"", a.value, "\""); } sb.add_byte('>'); }
+        else if n.type_ == NodeType.Text { format(sb, "\"", n.text, "\""); } else { sb.add(n.type_ == NodeType.Document ? "#document" : n.type_ == NodeType.Comment ? "<!---->" : "#document-fragment"); }
+        return;
+    }
+    if o.c.cls == Cls.Error { error_text(vm, v, sb); return; }
+    if o.c.cls == Cls.Date || o.c.cls == Cls.RegExp { let s = to_str(vm, v); if s == null { vm.exc = undef(); } else { str_out(s, sb); } return; }
+    if callable(v) { let nm = get(vm, v, k_name); if is_exc(nm) { vm.exc = undef(); } sb.add(constructor(v) && own_find(o, k_prototype) >= 0 ? "function " : "function "); if is_str(nm) { str_out(as_str(nm), sb); } sb.add("()"); return; }
+    if o.c.cls == Cls.Array {
+        if depth > 3 { sb.add("[…]"); return; }
+        sb.add_byte('[');
+        let m = min(o.elen, 100);
+        for i in 0..m { if i > 0 { sb.add(", "); } let e = o.elems[i]; if e.len != Vt.Hole { jb_inspect(vm, e, sb, depth + 1); } if sb.len > 20000 { break; } }
+        if o.len > m as u32 { format(sb, m > 0 ? ", " : "", "… ", o.len - m as u32, " more"); }
+        sb.add_byte(']');
+        return;
+    }
+    // Name {key: value, …}
+    let t = get(vm, v, sym_to_tag as PKey);
+    if is_exc(t) { vm.exc = undef(); }
+    if is_str(t) { str_out(as_str(t), sb); sb.add_byte(' '); }
+    else { let c = get(vm, v, k_constructor); if is_exc(c) { vm.exc = undef(); } else if callable(c) && c.ptr != vm.object_proto.slots[max(0, own_find(vm.object_proto, k_constructor))].ptr { let nm = get(vm, c, k_name); if is_str(nm) { str_out(as_str(nm), sb); sb.add_byte(' '); } } }
+    if depth > 3 { sb.add("{…}"); return; }
+    let keys = own_keys(vm, o, KeysOf.Strings | KeysOf.EnumOnly);
+    if keys == null { vm.exc = undef(); sb.add("{}"); return; }
+    sb.add_byte('{');
+    for i in 0..keys.elen {
+        if i > 0 { sb.add(", "); }
+        if i >= 100 || sb.len > 20000 { sb.add("…"); break; }
+        str_out(as_str(keys.elems[i]), sb); sb.add(": ");
+        let e = get_val(vm, v, keys.elems[i]);
+        if is_exc(e) { vm.exc = undef(); sb.add("(error)"); } else { jb_inspect(vm, e, sb, depth + 1); }
+    }
+    sb.add_byte('}');
+}
+fn _console_text(vm: *Vm, args: []Val, sb: *StrBuf) {
+    var k = 0;
+    if args.len > 1 && is_str(args[0]) {         // %s and friends
+        var f: StrBuf; str_out(as_str(args[0]), &f); let t = f.str(); k = 1; var i = 0;
+        while i < t.len {
+            if t[i] == '%' && i + 1 < t.len {
+                let c: i32 = t[i + 1];
+                if c == '%' { sb.add_byte('%'); i += 2; continue; }
+                if k < args.len && (c == 's' || c == 'd' || c == 'i' || c == 'f' || c == 'o' || c == 'O' || c == 'c') {
+                    if c == 'd' || c == 'i' { var d: f64; if is_num(args[k]) { d = as_num(args[k]); } else if is_str(args[k]) { var t2: StrBuf; str_out(as_str(args[k]), &t2); let w = str_trim(t2.str()); let neg = w.len > 0 && w[0] == '-'; var used = 0; d = str_to_f64(neg ? w[1..] : w, &used); if used == 0 { d = nan(); } else if neg { d = -d; } t2.free(); } else { d = nan(); } if d - d == 0 { d = trunc(d); } str_out(num_to_str(d), sb); } else if c != 'c' { jb_inspect(vm, args[k], sb, c == 's' ? 0 : 1); }
+                    k++; i += 2; continue;
+                }
+            }
+            sb.add_byte(t[i]); i++;
+        }
+        f.free();
+    }
+    let first = k;
+    while k < args.len { if k > first || first > 0 { sb.add_byte(' '); } jb_inspect(vm, args[k], sb, 0); k++; }
+}
+fn _console_line(level: i32, sb: *StrBuf) { var t: StrBuf; for i in 0..min(_group, 20) { t.add("  "); } t.add(sb.str()); jb_log(level, t.str()); t.free(); sb.free(); }
+enum _Con { Log = 0, Warn, Error, Assert, Trace, Group, GroupEnd, Count, CountReset, Time, TimeEnd, TimeLog, Clear, Table }
+fn _console(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); var sb: StrBuf; var label: StrBuf; defer label.free();
+    match what {
+        _Con.Log, _Con.Warn, _Con.Error, _Con.Table => { _console_text(vm, args, &sb); _console_line(what == _Con.Table ? 0 : what, &sb); return undef(); }
+        _Con.Assert => { if !to_bool(arg(args, 0)) { sb.add("Assertion failed"); if args.len > 1 { sb.add(": "); _console_text(vm, args[1..], &sb); } _console_line(2, &sb); } return undef(); }
+        _Con.Trace => { sb.add("Trace: "); _console_text(vm, args, &sb); let e = error_new(vm, vm.error_proto, str_empty); var t: StrBuf; error_text(vm, js_obj(e), &t); let k = str_find_char(t.str(), '\n', 0); if k >= 0 { sb.add(t.str()[k..]); } t.free(); _console_line(0, &sb); return undef(); }
+        _Con.Group => { if args.len > 0 { _console_text(vm, args, &sb); _console_line(0, &sb); } _group++; return undef(); }
+        _Con.GroupEnd => { if _group > 0 { _group--; } return undef(); }
+        _Con.Clear => { _group = 0; return undef(); }
+        else => {}
+    }
+    if is_undef(arg(args, 0)) { label.add("default"); } else if !to_utf8(vm, args[0], &label) { return exc(); }
+    let key = label.str();
+    if what == _Con.CountReset { _counts.remove(key); return undef(); }
+    if what == _Con.Count { if !_counts.has(key) { _counts.put(str_dup(key), 0); } let n = _counts.get(key); (*n)++; format(&sb, key, ": ", *n); _console_line(0, &sb); return undef(); }
+    if what == _Con.Time { if !_clocks.has(key) { _clocks.put(str_dup(key), jb_now()); } return undef(); }
+    let t = _clocks.get(key);
+    if t == null { format(&sb, "There is no timer called ", key); _console_line(1, &sb); return undef(); }
+    format(&sb, key, ": "); str_out(num_format(jb_now() - *t, 0, 3), &sb); sb.add(" ms");
+    if what == _Con.TimeEnd { _clocks.remove(key); }
+    _console_line(0, &sb);
+    return undef();
+}
+
+// ---- address and history ---------------------------------------------------------------------------------------------------
+struct JbPast { url: str, state: Val, passed: bool }          // passed: the page went on from here by itself, nobody had touched it: Back does not stop here
+var _past: Vec<JbPast>; var _past_at: i32; var _past_since: i32;                                // since: time_ms() when the entry we are at became the one
+fn _mark_past() { for &e in _past.items() { gc_mark_val(e.state); } }
+fn _set_url(u: str) { let d = jb.p.doc; let base = d.base.ptr == d.url.ptr; d.url = d.arena.dup(u); if base { d.base = d.url; } jb.p.url = str_dup(u); }
+fn _hash_of(u: str) -> str { let k = str_find_char(u, '#', 0); return k < 0 ? "" : u[k..]; }
+fn _to_hash() {                                  // scrolls to what the address points at
+    let p = jb.p; let h = _hash_of(p.doc.url);
+    if h.len <= 1 || str_eq_fold(h, "#top") { page_scroll_to(p, 0, 0); return; }
+    var sb: StrBuf; url_decode(h[1..], &sb);
+    var n = jb_by_id(p.doc.root, sb.str());
+    if n == null { for var x = p.doc.root; x != null; x = dom_next(x, p.doc.root, false) { if is_tag(x, Tag.A) && attr_get(x, At.Name) == sb.str() { n = x; break; } } }
+    sb.free();
+    if n == null { return; }
+    jb_layout();
+    var r: RectF;
+    if node_rect(n, &r) { page_scroll_to(p, p.scroll_x, max(0.0, r.y) as i32); }
+}
+fn _moved(vm: *Vm, old: str, state: Val, pop: bool) {        // popstate and hashchange events for a move inside the page; both as tasks
+    let d = arr_from(vm, [js_text(old), js_text(jb.p.doc.url), state, js_bool(pop)]);
+    _later(vm, closure(vm, "", 0, _moved_task, js_obj(d)));
+}
+fn _moved_task(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = as_obj(fn_data(vm)).elems;
+    if to_bool(d[3]) { let ev = event_new(vm, Ek.PopState, atom("popstate"), Ef.Trusted | Ef.Ready); jb_event_set(vm, ev, "state", d[2]); jb_dispatch(vm, vm.global, ev); }
+    var a: StrBuf; var b: StrBuf; str_out(as_str(d[0]), &a); str_out(as_str(d[1]), &b);
+    if _hash_of(a.str()) != _hash_of(b.str()) && url_strip_hash(a.str()) == url_strip_hash(b.str()) { let ev = event_new(vm, Ek.HashChange, atom("hashchange"), Ef.Trusted | Ef.Ready); jb_event_set(vm, ev, "oldURL", d[0]); jb_event_set(vm, ev, "newURL", d[1]); jb_dispatch(vm, vm.global, ev); }
+    a.free(); b.free();
+    return undef();
+}
+fn _navigate(vm: *Vm, url: str, replace: bool) {
+    let d = jb.p.doc;
+    if str_starts(url, "javascript:") { var sb: StrBuf; url_decode(url[11..], &sb); js_run_script(jb.p, null, sb.str(), d.url, 1); sb.free(); return; }
+    if !js_fragment(jb.p, url, replace) { page_navigate(jb.p, url, replace); }
+}
+// Going to another #fragment of the same document: true if url is that, and then it is done, with history entry and events.
+fn js_fragment(p: *Page, url: str, replace: bool) -> bool {
+    if jb == null || p.vm == null || p.doc == null || str_find_char(url, '#', 0) < 0 || url_strip_hash(url) != url_strip_hash(p.doc.url) { return false; }
+    let vm = jb.vm;
+    let old = str_dup(p.doc.url); defer free(old);
+    if url != old {
+        _set_url(url);
+        if replace { _past.at(_past_at).url = str_dup(url); _past.at(_past_at).state = js_null(); } else { _push(url, js_null()); }
+        _moved(vm, old, js_null(), true);
+    }
+    _to_hash();
+    return true;
+}
+fn _push(url: str, state: Val) { _past.at(_past_at).passed = page_acted == 0 || page_acted - _past_since < 0; _past_since = time_ms() + 1; while _past.len > _past_at + 1 { free(_past.pop().url); } if _past.len > 999 { free(_past.remove(0).url); } _past.push(JbPast { url: str_dup(url), state: state }); _past_at = _past.len - 1; }
+// How many entries does a step back or forward by hand go? 0: out of this document. A page can't hold anybody by adding entries.
+fn js_history_step(p: *Page, by: i32) -> i32 {
+    if jb == null || p.vm == null { return 0; }
+    var to = _past_at + by;
+    while to >= 0 && to < _past.len && _past.at(to).passed { to += by < 0 ? -1 : 1; }
+    return to >= 0 && to < _past.len ? to - _past_at : 0;
+}
+// Moves by delta entries if that stays inside this document (pushState, fragments). False: another document.
+fn js_history_go(p: *Page, delta: i32) -> bool {
+    if jb == null || p.vm == null { return false; }
+    let to = _past_at + delta;
+    if to < 0 || to >= _past.len { return false; }
+    if delta == 0 { return true; }
+    let old = str_dup(p.doc.url); defer free(old);
+    _past_at = to; _past_since = time_ms() + 1;
+    let e = _past.at(to);
+    _set_url(e.url);
+    _moved(jb.vm, old, e.state, true);
+    if url_strip_hash(old) == url_strip_hash(e.url) && _hash_of(old) != _hash_of(e.url) { _to_hash(); }
+    return true;
+}
+fn _go_task(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = as_int(fn_data(vm)); let p = jb.p;
+    if n == 0 { page_navigate(p, p.doc.url, true); return undef(); }
+    if js_history_go(p, n) { return undef(); }
+    page_history(p, n);
+    return undef();
+}
+fn _history_go(vm: *Vm, this: Val, args: []Val) -> Val {     // go, back, forward (fn data 0, -1, 1)
+    var n = as_int(fn_data(vm));
+    if n == 0 && !is_undef(arg(args, 0)) && !to_i32(vm, args[0], &n) { return exc(); }
+    _later(vm, closure(vm, "", 0, _go_task, js_int(n)));
+    return undef();
+}
+fn _clone(vm: *Vm, v: Val) -> Val {              // structured clone; Exc if v can't be copied
+    if !is_obj(v) { return v; }
+    if !jb_lib_need(vm, "structuredClone") { return exc(); }
+    return jb_hook(vm, "clone", [v]);
+}
+fn _push_state(vm: *Vm, this: Val, args: []Val) -> Val {     // pushState, replaceState (fn data 0, 1)
+    let replace = as_int(fn_data(vm)) == 1; var sb: StrBuf; defer sb.free();
+    if !jb_need(vm, args, 2) { return exc(); }
+    let state = _clone(vm, args[0]);
+    if is_exc(state) { return state; }
+    let d = jb.p.doc;
+    if !is_nullish(arg(args, 2)) {
+        if !to_utf8(vm, args[2], &sb) { return exc(); }
+        let u = url_join(d.base, sb.str()); defer free(u);
+        if u.len == 0 || !_same_place(u, d.url) { return jb_throw(vm, "SecurityError", "A history entry must stay on the same site"); }
+        _set_url(u);
+    }
+    if replace { let e = _past.at(_past_at); free(e.url); e.url = str_dup(d.url); e.state = state; } else { _push(d.url, state); }
+    return undef();
+}
+fn _same_place(a: str, b: str) -> bool { return url_strip_hash(a) == url_strip_hash(b) || (str_starts(a, "http") && url_same_origin(a, b)); }
+fn _history_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    match as_int(fn_data(vm)) { 0 => return js_int(_past.len), 1 => return _past.at(_past_at).state, else => {} }
+    return js_text(jb.scroll_manual ? "manual" : "auto");
+}
+fn _set_restoration(vm: *Vm, this: Val, args: []Val) -> Val { let v = arg(args, 0); jb.scroll_manual = is_str(v) && str_is(as_str(v), "manual"); return undef(); }
+fn _loc_get(vm: *Vm, this: Val, args: []Val) -> Val { let what = as_int(fn_data(vm)); var sb: StrBuf; jb_url_part(jb.p.doc.url, what, &sb); return js_buf(&sb); }
+fn _go_to(vm: *Vm, v: Val, replace: bool) -> Val {           // an address from a script, relative to the document
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, v, &sb) { return exc(); }
+    let s = str_trim(sb.str());
+    if str_starts(s, "javascript:") { _navigate(vm, s, replace); return undef(); }
+    let u = url_join(jb.p.doc.base, s); defer free(u);
+    if u.len == 0 { return jb_throw(vm, "SyntaxError", "This is not a valid address"); }
+    _navigate(vm, u, replace || jb.p.ready < 2);
+    return undef();
+}
+fn _loc_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); var v: StrBuf; var sb: StrBuf; defer v.free(); defer sb.free();
+    if what == 0 { return _go_to(vm, arg(args, 0), false); }
+    if !to_utf8(vm, arg(args, 0), &v) { return exc(); }
+    if jb_url_set(jb.p.doc.url, what, v.str(), &sb) && (what != 7 || sb.str() != jb.p.doc.url) {
+        if what == 7 && str_find_char(sb.str(), '#', 0) < 0 { sb.add_byte('#'); }
+        _navigate(vm, sb.str(), false);
+    }
+    return undef();
+}
+fn _loc_call(vm: *Vm, this: Val, args: []Val) -> Val {       // assign, replace, reload, toString (fn data 0-3)
+    let what = as_int(fn_data(vm));
+    if what == 3 { return js_text(jb.p.doc.url); }
+    if what == 2 { page_navigate(jb.p, jb.p.doc.url, true); return undef(); }
+    if !jb_need(vm, args, 1) { return exc(); }
+    return _go_to(vm, args[0], what == 1);
+}
+
+// ---- localStorage and sessionStorage: aux 0, 1 -----------------------------------------------------------------------------------
+// Pages of one site share one localStorage, also when they are in several tabs or frames; each hears of what the others change.
+struct JbTold { by: *Page, key: str, was: str, now: str, how: i32, url: str }                 // how: bit 0 there was a value, 1 there is one, 2 all was cleared
+struct JbStore { m: Map<str, str>, bytes: i32, dirty: bool, file: str, users: i32, told: Vec<JbTold>, seq: i32 }
+var jb_stores: Vec<*JbStore>;                    // one for all pages of the program: see page_world.tlw
+var jb_wake: fn();                               // the other pages should have a look
+var _heard: i32;
+fn _tell_others(s: *JbStore, k: str, was: str, now: str, how: i32) {
+    if s != _local || s.users < 2 { return; }
+    if s.told.len > 99 { _told_free(s.told.at(0)); s.told.remove(0); }
+    s.told.push(JbTold { by: jb.p, key: str_dup(k), was: str_dup(was), now: str_dup(now), how: how, url: str_dup(jb.p.doc.url) }); s.seq++;
+    if jb_wake != null { jb_wake(); }
+}
+fn _told_free(t: *JbTold) { free(t.key); free(t.was); free(t.now); free(t.url); }
+fn _hear(vm: *Vm, p: *Page) {                    // "storage" events
+    let s = _local;
+    if s == null || _heard == s.seq { return; }
+    for var i = max(s.told.len - (s.seq - _heard), 0); i < s.told.len; i++ {
+        let t = s.told.at(i); _heard = s.seq - (s.told.len - 1 - i);
+        if t.by != p && jb_lib_need(vm, "DataTransfer") {
+            jb_enter();
+            jb_hook(vm, "storage", [(t.how & 4) != 0 ? js_null() : js_text(t.key), (t.how & 1) != 0 ? js_text(t.was) : js_null(), (t.how & 2) != 0 ? js_text(t.now) : js_null(), js_text(t.url)]);
+            jb_leave(vm);
+            if jb == null || p.vm == null || _local != s { return; }
+        }
+    }
+}
+fn _no_store(vm: *Vm, this: Val, args: []Val) -> Val { return jb_throw(vm, "SecurityError", "This page has no origin, and so no storage"); }
+var _local: *JbStore; var _sessions: Map<str, *JbStore>; var _session: *JbStore; var _saved_at: f64;
+const _QUOTA = 5000000;
+const _DIR = "/home/.moth";
+fn _store_open() {
+    var o: StrBuf; var u: Url; defer o.free();
+    if url_parse(page_origin(jb.p), "", &u) { url_origin(&u, &o); if o.str() == "null" { o.clear(); format(&o, u.scheme); } url_free(&u); }
+    let old = _sessions.get(o.str());
+    if old != null { _session = *old; } else { _session = new JbStore {}; _sessions.put(o.copy(), _session); }
+    var f: StrBuf; format(&f, _DIR, "/storage/"); form_escape(o.str(), &f); defer f.free();
+    for s in jb_stores.items() { if s.file == f.str() { s.users++; _local = s; _heard = s.seq; return; } }
+    _local = new JbStore { file: f.copy(), users: 1 }; _heard = 0;
+    jb_stores.push(_local);
+    if net_private { return; }
+    var err = 0; let b = file_read(_local.file, &err);
+    if err < 0 { return; }
+    var i = 0;                                   // "KEYLEN VALUELEN\n" key value, again and again
+    while i < b.len {
+        var n: [2]i32; var ok = true;
+        for j in 0..2 { let a = i; while i < b.len && is_digit(b[i]) { i++; } n[j] = parse_int(b[a..i], &ok); if !ok { break; } i++; }
+        if !ok || n[0] < 0 || n[1] < 0 || n[0] > b.len - i || n[1] > b.len - i - n[0] { break; }
+        _local.m.put(str_dup(b[i..i + n[0]]), str_dup(b[i + n[0]..i + n[0] + n[1]]));
+        _local.bytes += n[0] + n[1];
+        i += n[0] + n[1];
+    }
+    free(b);
+}
+fn storage_save(now: bool) {                     // at most once a second, and when the page goes
+    let s = _local;
+    if s == null || !s.dirty || (!now && jb_now() - _saved_at < 1000) { return; }
+    s.dirty = false; _saved_at = jb_now();
+    if net_private { return; }
+    file_mkdir(_DIR); file_mkdir("/home/.moth/storage");
+    if s.m.len == 0 { file_remove(s.file); return; }
+    var sb: StrBuf;
+    for &e in s.m.entries() { if e.used { format(&sb, e.key.len, " ", e.val.len, "\n", e.key, e.val); } }
+    file_write(s.file, sb.str());
+    sb.free();
+}
+fn sessions_free() { for e in _sessions.entries() { if e.used { let s = e.val; for &x in s.m.entries() { if x.used { free(x.key); free(x.val); } } s.m.free(); free(s); free(e.key); } } _sessions.free(); _session = null; }      // the tab is closed
+fn _store_close() {
+    storage_save(true);
+    if _local == null { return; }
+    _local.users--;
+    if _local.users > 0 { _local = null; return; }
+    for i in 0..jb_stores.len { if jb_stores.get(i) == _local { jb_stores.remove(i); break; } }
+    for &t in _local.told.items() { _told_free(t); } _local.told.free();
+    { for &e in _local.m.entries() { if e.used { free(e.key); free(e.val); } } _local.m.free(); free(_local.file); free(_local); _local = null; }
+}
+fn _store(o: *Obj) -> *JbStore { return o.aux == 0 ? _local : _session; }
+fn _store_put(vm: *Vm, o: *Obj, k: str, v: str) -> bool {
+    let s = _store(o); let old = s.m.get(k);
+    let more = v.len - (old == null ? -k.len : (*old).len);
+    if s.bytes + more > _QUOTA { jb_throw(vm, "QuotaExceededError", "The storage of this site is full"); return false; }
+    s.bytes += more; s.dirty = true;
+    if old == null || *old != v { _tell_others(s, k, old == null ? "" : *old, v, old == null ? 2 : 3); }
+    if old != null { free(*old); *old = str_dup(v); } else { s.m.put(str_dup(k), str_dup(v)); }
+    return true;
+}
+fn _store_del(o: *Obj, k: str) -> bool {
+    let s = _store(o); let i = s.m._find(k, hash_of(k));
+    if i < 0 { return false; }
+    let e = s.m.ents.data + (s.m.index.ptr[i] - 1);
+    _tell_others(s, e.key, e.val, "", 1);
+    s.bytes -= e.key.len + e.val.len; s.dirty = true;
+    let a = e.key; let b = e.val;
+    s.m.remove(k); free(a); free(b);
+    return true;
+}
+fn _store_key(k: PKey, i: u32, sb: *StrBuf) -> bool { if k == null { fmt_uint(sb, i); return true; } return jb_key_text(k, sb); }
+fn _store_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {
+    var sb: StrBuf; defer sb.free();
+    if (k != null && jb_on_proto(o, k)) || !_store_key(k, i, &sb) { return hole(); }
+    let v = _store(o).m.get(sb.str());
+    return v == null ? hole() : js_text(*v);
+}
+fn _store_set(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 {
+    var sb: StrBuf; var t: StrBuf; defer sb.free(); defer t.free();
+    if (k != null && jb_on_proto(o, k)) || !_store_key(k, i, &sb) { return 0; }
+    return to_utf8(vm, v, &t) && _store_put(vm, o, sb.str(), t.str()) ? 1 : -1;
+}
+fn _store_remove(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 { var sb: StrBuf; defer sb.free(); return _store_key(k, i, &sb) && _store_del(o, sb.str()) ? 1 : 0; }
+fn _store_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) { for &e in _store(o).m.entries() { if e.used { out.push(js_text(e.key)); } } }
+fn _storage_call(vm: *Vm, this: Val, args: []Val) -> Val {   // getItem setItem removeItem clear key length (fn data 0-5)
+    let what = as_int(fn_data(vm)); var k: StrBuf; var v: StrBuf; defer k.free(); defer v.free();
+    if !jb_is(this, Hc.Storage) { return jb_illegal(vm); }
+    let o = as_obj(this); let s = _store(o);
+    if what < 3 && (!jb_need(vm, args, what == 1 ? 2 : 1) || !to_utf8(vm, args[0], &k)) { return exc(); }
+    match what {
+        0 => { let r = s.m.get(k.str()); return r == null ? js_null() : js_text(*r); }
+        1 => { if !to_utf8(vm, args[1], &v) || !_store_put(vm, o, k.str(), v.str()) { return exc(); } }
+        2 => { _store_del(o, k.str()); }
+        3 => { for &e in s.m.entries() { if e.used { free(e.key); free(e.val); } } if s.m.len > 0 { s.dirty = true; _tell_others(s, "", "", "", 4); } s.m.clear(); s.bytes = 0; }
+        4 => { var i: i32; if !to_i32(vm, arg(args, 0), &i) { return exc(); } for &e in s.m.entries() { if e.used { if i == 0 { return js_text(e.key); } i--; } } return js_null(); }
+        else => return js_int(s.m.len),
+    }
+    return undef();
+}
+
+// ---- the window's own functions ----------------------------------------------------------------------------------------------------------
+// Set by the browser window to show a box and wait. kind 0 alert, 1 confirm, 2 prompt; out gets the text typed. False: cancelled.
+var js_dialog: fn(*Page, i32, str, str, *StrBuf) -> bool;
+fn _dialog(vm: *Vm, this: Val, args: []Val) -> Val {
+    let kind = as_int(fn_data(vm)); var m: StrBuf; var d: StrBuf; var out: StrBuf; defer m.free(); defer d.free(); defer out.free();
+    if args.len > 0 && !to_utf8(vm, args[0], &m) { return exc(); }
+    if kind == 2 && !is_undef(arg(args, 1)) && !to_utf8(vm, args[1], &d) { return exc(); }
+    var ok = false;
+    let w = world_here();
+    if w != null && (w.sand & Sand.Modals) != 0 { jb_log(1, "A sandbox without allow-modals: no alert, confirm or prompt"); }
+    else if js_dialog != null { ok = js_dialog(jb.p, kind, m.str(), d.str(), &out); }
+    else { var t: StrBuf; format(&t, kind == 0 ? "alert: " : kind == 1 ? "confirm: " : "prompt: ", m.str()); jb_log(0, t.str()); t.free(); }
+    return kind == 0 ? undef() : kind == 1 ? js_bool(ok) : ok ? js_text(out.str()) : js_null();
+}
+// Style sheets for scripts: N.sheet(element, what, a, b). what: 0 number of rules (-1: no sheet), 1 text of rule a,
+// 2 insert the text a at b, 3 delete rule a, 4 is it switched off?, 5 switch it off (a) or on, 6 a number that is another one
+// when the sheet has been read anew, 7 does it come from the page's own site?
+fn _n_sheet(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = js_node(arg(args, 0)); let what = arg(args, 1); var sh: *Sheet = null; var i: i32;
+    if n == null || !is_int(what) || n.doc != jb.p.doc { return js_int(-1); }
+    sh = page_made_of(n);
+    if sh == null && (n.flags & NF.InDoc) == 0 { return js_int(-1); }
+    jb_restyle();
+    for turn in 0..sh == null ? 2 : 0 {
+        for s in jb.p.doc.sheets.items() { let x = s as *Sheet; if x.owner == n && x.parent == null { sh = x; } }
+        if sh != null || turn == 1 { break; }
+        jb_layout();                             // its text changed: the page reads it now
+    }
+    if sh == null { return js_int(-1); }
+    match as_int(what) {
+        0 => return js_int(sh.tops.len),
+        1 => { if !to_i32(vm, arg(args, 2), &i) { return exc(); } return i >= 0 && i < sh.tops.len ? js_text(sh.tops.data[i].text) : undef(); }
+        2 => {
+            var sb: StrBuf; defer sb.free();
+            if !to_utf8(vm, arg(args, 2), &sb) || !to_i32(vm, arg(args, 3), &i) { return exc(); }
+            let ok = css_insert_rule(sh, sh.doc.arena.dup(sb.str()), i);       // the rules point into their text
+            if ok { style_mark(jb.p.doc.html, NF.TreeDirty); }
+            return js_bool(ok);
+        }
+        3 => { if !to_i32(vm, arg(args, 2), &i) { return exc(); } let ok = css_delete_rule(sh, i); if ok { style_mark(jb.p.doc.html, NF.TreeDirty); } return js_bool(ok); }
+        4 => return js_bool(sh.disabled),
+        6 => return js_int(sh as *void as i32),
+        7 => return js_bool(n.tag != Tag.Link || url_same_origin(sh.url, page_origin(jb.p))),        // may scripts read it?
+        else => { sh.disabled = to_bool(arg(args, 2)); jb.p.doc.style_dirty = true; style_mark(jb.p.doc.html, NF.TreeDirty); }
+    }
+    return undef();
+}
+fn _win_num(vm: *Vm, this: Val, args: []Val) -> Val {        // innerWidth innerHeight scrollX scrollY (fn data 0-3)
+    let p = jb.p;
+    let v = [p.width, p.height, p.scroll_x, p.scroll_y][as_int(fn_data(vm))];
+    return style_zoom == 1.0 ? js_int(v) : js_int(rint(v / style_zoom) as i32);
+}
+fn _replace(vm: *Vm, this: Val, args: []Val) -> Val {        // `var top = …`, `innerWidth = …`: the script's own variable takes over
+    let k = str_atom(as_str(fn_data(vm))) as PKey;
+    let at = own_find(vm.global, k);
+    if at >= 0 { own_delete(vm.global, at); }
+    def(vm.global, k, arg(args, 0), Pa.All); gc_epoch(vm);
+    return undef();
+}
+fn _win_get(vm: *Vm, name: str, f: Native, data: Val) {      // a replaceable property of the window
+    let g = native_new(vm, name, 0, f); func_data(g).data = data;
+    let s = native_new(vm, name, 1, _replace); func_data(s).data = js_str(atom(name) as *Str);
+    def_accessor(vm.global, atom(name), g, s, Pa.Enum | Pa.Config);
+}
+fn _give(vm: *Vm, this: Val, args: []Val) -> Val { return fn_data(vm); }
+fn _document(vm: *Vm, this: Val, args: []Val) -> Val { return js_wrap(vm, jb.p.doc.root); }
+fn _set_location(vm: *Vm, this: Val, args: []Val) -> Val { return _go_to(vm, arg(args, 0), false); }
+fn _current_event(vm: *Vm, this: Val, args: []Val) -> Val { return jb.event == null ? undef() : js_obj(jb.event); }
+fn _win_scroll(vm: *Vm, this: Val, args: []Val) -> Val {     // scroll, scrollTo; scrollBy (fn data 1)
+    let by = as_int(fn_data(vm)) == 1; let p = jb.p; var x: f64; var y: f64;
+    if !jb_scroll_args(vm, args, &x, &y) { return exc(); }
+    jb_layout();
+    x = jb_px(x); y = jb_px(y);
+    let nx = x - x != 0 ? p.scroll_x as f64 : by ? p.scroll_x + x : x; let ny = y - y != 0 ? p.scroll_y as f64 : by ? p.scroll_y + y : y;
+    page_scroll_to(p, max(0.0, min(nx, 1e9)) as i32, max(0.0, min(ny, 1e9)) as i32);
+    return undef();
+}
+fn _win_open(vm: *Vm, this: Val, args: []Val) -> Val {       // window.open: a new tab. What comes back is null, we have no hold on it
+    var sb: StrBuf; var t: StrBuf; defer sb.free(); defer t.free();
+    if !is_undef(arg(args, 0)) && !to_utf8(vm, args[0], &sb) { return exc(); }
+    if !is_undef(arg(args, 1)) && !to_utf8(vm, args[1], &t) { return exc(); }
+    let s = str_trim(sb.str());
+    let w = t.len > 0 ? page_named(jb.p, t.str()) : null;
+    if w != null && w != world_here() {
+        if s.len > 0 { let v = url_join(jb.p.doc.base, s); defer free(v); if v.len == 0 { return jb_throw(vm, "SyntaxError", "This is not a valid address"); } page_send(jb.p, w, v, null, null, false); }
+        return jb_window(vm, w.id);
+    }
+    if t.len > 0 && jb_here(t.str()) { if s.len > 0 { let r = _go_to(vm, args[0], false); if is_exc(r) { return r; } } return js_obj(vm.global); }
+    let u = s.len > 0 ? url_join(jb.p.doc.base, s) : str_dup("about:blank"); defer free(u);
+    if u.len == 0 { return jb_throw(vm, "SyntaxError", "This is not a valid address"); }
+    if !str_starts(u, "javascript:") { jb_beside(u); }
+    return js_null();
+}
+var jb_window: fn(*Vm, i32) -> Val;               // the window with this id: bind_far.tlw
+var jb_frame_named: fn(*Vm, i32, str) -> Val;
+fn _win_nothing(vm: *Vm, this: Val, args: []Val) -> Val { return undef(); }
+fn _named_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {    // elements with an id (and some with a name) as globals
+    if jb == null || jb.p.doc == null { return hole(); }
+    if k == null { return pg.frames.len > 0 ? jb_frame_named(vm, i as i32, "") : hole(); }
+    if k.kind != Ck.Str { return hole(); }
+    if jb_on_proto(o, k) { return hole(); }
+    var sb: StrBuf; defer sb.free(); str_out(k as *Str, &sb);
+    if pg.frames.len > 0 && sb.len > 0 { let f = jb_frame_named(vm, -1, sb.str()); if f.len != Vt.Hole { return f; } }
+    let id = name_find(sb.str());
+    if id < 0 { return hole(); }
+    let top = jb.p.doc.root;
+    let n = jb_by_id(top, sb.str());
+    if n != null { return js_wrap(vm, n); }
+    for var x = top; x != null; x = dom_next(x, top, false) { if x.attrs != null && x.ns == Ns.Html && (x.tag == Tag.Form || x.tag == Tag.Img || x.tag == Tag.Embed || x.tag == Tag.Object) && attr_get(x, At.Name) == sb.str() { return js_wrap(vm, x); } }
+    return hole();
+}
+fn _dpr(vm: *Vm, this: Val, args: []Val) -> Val { return js_num(style_zoom); }
+
+// btoa and atob work on units 0-255
+const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn jb_base64(b: []u8, sb: *StrBuf) {
+    sb.reserve(b.len / 3 * 4 + 4);
+    var i = 0;
+    while i < b.len {
+        let left = b.len - i;
+        let v = b[i] as i32 << 16 | (left > 1 ? b[i + 1] as i32 << 8 : 0) | (left > 2 ? b[i + 2] as i32 : 0);
+        sb.add_byte(_B64[v >> 18]); sb.add_byte(_B64[v >> 12 & 63]); sb.add_byte(left > 1 ? _B64[v >> 6 & 63] as i32 : '='); sb.add_byte(left > 2 ? _B64[v & 63] as i32 : '=');
+        i += 3;
+    }
+}
+fn _btoa(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !jb_need(vm, args, 1) { return exc(); }
+    let t = to_str(vm, args[0]);
+    if t == null { return exc(); }
+    let s = str_flat(t); var b: StrBuf; defer b.free();
+    for i in 0..s.len { let u = str_at(s, i); if u > 255 { return jb_throw(vm, "InvalidCharacterError", "The text has characters outside of Latin-1"); } b.add_byte(u); }
+    var sb: StrBuf; jb_base64(b.str(), &sb);
+    let r = js_str(str_ascii(sb.str())); sb.free();
+    return r;
+}
+fn _atob(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf; var out: Vec<u8>; defer sb.free(); defer out.free();
+    if !jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    var pad = 0; var k = 0;                      // "=" only at the end, and then the length must fit
+    for c in sb.str() { if is_space(c) { continue; } k++; if c == '=' { pad++; } }
+    if (pad > 0 && k % 4 != 0) || !base64_decode(sb.str(), &out) { return jb_throw(vm, "InvalidCharacterError", "The text is not correctly encoded"); }
+    return js_str(str_ascii(slice_of(out.data, out.len)));
+}
+fn _subtle(vm: *Vm, this: Val, args: []Val) -> Val { return jb_lib_need(vm, "SubtleCrypto") ? jb_hook(vm, "subtle", null) : exc(); }
+fn _random_values(vm: *Vm, this: Val, args: []Val) -> Val {
+    var t: TypedInfo;
+    if !typed_info(arg(args, 0), &t) || t.kind == Tk.F32 || t.kind == Tk.F64 { return jb_throw(vm, "TypeMismatchError", "The argument must be an integer typed array"); }
+    if t.bytes > 65536 { return jb_throw(vm, "QuotaExceededError", "At most 65536 bytes at a time"); }
+    var i = 0;
+    while i < t.bytes { var r = random(); for j in 0..4 { if i < t.bytes { t.p[i] = r & 255; r >>= 8; i++; } } }
+    return args[0];
+}
+fn _uuid(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf; var b: [16]u8;
+    for i in 0..16 { b[i] = random() & 255; }
+    b[6] = (b[6] & 15) | 0x40; b[8] = (b[8] & 63) | 0x80;
+    for i in 0..16 { if i == 4 || i == 6 || i == 8 || i == 10 { sb.add_byte('-'); } sb.add_byte("0123456789abcdef"[b[i] >> 4]); sb.add_byte("0123456789abcdef"[b[i] & 15]); }
+    return js_buf(&sb);
+}
+fn _perf_now(vm: *Vm, this: Val, args: []Val) -> Val { return js_num(jb_now()); }
+fn _on_line(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(true); }
+
+// ---- for the JavaScript part: N.… --------------------------------------------------------------------------------------------------------------
+struct JbReq { id: i32, r: *Resource, f: Val }
+var _reqs_js: Vec<*JbReq>; var _req_id: i32;
+fn _mark_reqs() { for q in _reqs_js.items() { gc_mark_val(q.f); } }
+fn jb_bytes(vm: *Vm, b: []u8) -> Val {             // a Uint8Array with a copy of b
+    let a = typed_new(vm, Tk.U8, b.len); var t: TypedInfo;
+    if a == null { return exc(); }
+    if typed_info(js_obj(a), &t) { memcopy(t.p, b, min(b.len, t.bytes)); }
+    return js_obj(a);
+}
+fn _body_arg(vm: *Vm, v: Val, sb: *StrBuf) -> bool {         // text, bytes or nothing
+    var t: TypedInfo;
+    if is_nullish(v) { return true; }
+    if typed_info(v, &t) { sb.add(slice_of(t.p, t.bytes)); return true; }
+    return to_utf8(vm, v, sb);
+}
+// Of an answer the page may not read nothing gets into its heap: the library is JavaScript, a page can look over its shoulder.
+fn _answer(vm: *Vm, r: *Resource) -> Val {       // [error or null, status, headers, body, address, may be read]
+    let ok = r.error == 0 && cors_ok(page_origin(jb.p), r); let none: str = "";
+    return js_obj(arr_from(vm, [r.error != 0 ? js_text(request_reason(r)) : js_null(), js_int(ok ? r.status : 0), js_text(ok ? r.headers : none), jb_bytes(vm, ok ? r.body.items() : none), js_text(ok ? r.url : none), js_bool(ok)]));
+}
+fn _net_done(p: *Page, r: *Resource) {
+    let q = r.ctx as *JbReq;
+    q.r = null;
+    if jb != null && p.vm != null { let vm = jb.vm; jb_enter(); let a = _answer(vm, r); if is_exc(a) { jb_report(vm); } else { jb_call(vm, q.f, undef(), [a]); } jb_leave(vm); }
+    for i in 0.._reqs_js.len { if _reqs_js.data[i] == q { _reqs_js.remove(i); free(q); break; } }
+}
+fn _n_send(vm: *Vm, this: Val, args: []Val) -> Val {         // send(method, url, headers, body, cache mode, callback or null, cookies: see request_script) → id, or the answer at once
+    var m: StrBuf; var u: StrBuf; var h: StrBuf; var b: StrBuf; defer m.free(); defer u.free(); defer h.free(); defer b.free();
+    if !to_utf8(vm, arg(args, 0), &m) || !to_utf8(vm, arg(args, 1), &u) || !to_utf8(vm, arg(args, 2), &h) || !_body_arg(vm, arg(args, 3), &b) { return exc(); }
+    let mode = is_int(arg(args, 4)) ? as_int(args[4]) : 0; let f = arg(args, 5); let cred = is_int(arg(args, 6)) ? as_int(args[6]) : 2;
+    if !callable(f) {
+        let r = page_request(jb.p, u.str(), m.str(), h.str(), b.str(), _net_none, null); request_script(r, cred);
+        if mode != 0 { request_mode(r, mode); }
+        request_wait(r, 30000);
+        let a = r.finished ? _answer(vm, r) : js_obj(arr_from(vm, [js_text("The server took too long."), js_int(0)]));
+        request_cancel(r);
+        return a;
+    }
+    _req_id++;
+    let q = new JbReq { id: _req_id, f: f };
+    _reqs_js.push(q);
+    let r = page_request(jb.p, u.str(), m.str(), h.str(), b.str(), _net_done, q); request_script(r, cred);
+    q.r = r;
+    if mode != 0 { request_mode(r, mode); }
+    return js_int(q.id);
+}
+fn _net_none(p: *Page, r: *Resource) {}
+fn _n_abort(vm: *Vm, this: Val, args: []Val) -> Val {
+    let v = arg(args, 0);
+    if is_int(v) { for i in 0.._reqs_js.len { let q = _reqs_js.data[i]; if q.id == as_int(v) && q.r != null { request_cancel(q.r); _reqs_js.remove(i); free(q); break; } } }
+    return undef();
+}
+fn _n_utf8(vm: *Vm, this: Val, args: []Val) -> Val { var sb: StrBuf; defer sb.free(); if !to_utf8(vm, arg(args, 0), &sb) { return exc(); } return jb_bytes(vm, sb.str()); }
+fn _utf8_ok(s: str) -> bool {
+    var i = 0;
+    while i < s.len {
+        let c: i32 = s[i];
+        if c < 0x80 { i++; continue; }
+        let n = c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0;
+        if n == 0 || i + n >= s.len + 0 && i + n > s.len - 1 { return false; }
+        for j in 1..n + 1 { if (s[i + j] & 0xC0) != 0x80 { return false; } }
+        let d: i32 = s[i + 1];
+        if (c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F) { return false; }
+        i += n + 1;
+    }
+    return true;
+}
+fn _n_text(vm: *Vm, this: Val, args: []Val) -> Val {         // text(bytes, label, fatal, keep the byte order mark): null if fatal and malformed
+    var t: TypedInfo; var l: StrBuf; defer l.free();
+    if !is_undef(arg(args, 1)) && !to_utf8(vm, args[1], &l) { return exc(); }
+    if !typed_info(arg(args, 0), &t) { return js_str(str_empty); }
+    var b = slice_of(t.p, t.bytes);
+    if l.len > 0 && !str_eq_fold(l.str(), "utf-8") { var sb: StrBuf; var ct: StrBuf; format(&ct, "text/plain;charset=", l.str()); html_decode(b, ct.str(), &sb); ct.free(); return js_buf(&sb); }
+    if to_bool(arg(args, 2)) && !_utf8_ok(b) { return js_null(); }
+    if b.len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF && !to_bool(arg(args, 3)) { b = b[3..]; }
+    return js_text(b);
+}
+fn _n_latin(vm: *Vm, this: Val, args: []Val) -> Val {        // latin(bytes) → one unit per byte; latin(text) → bytes
+    var t: TypedInfo;
+    if typed_info(arg(args, 0), &t) { return js_str(str_ascii(slice_of(t.p, t.bytes))); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    var sb: StrBuf; defer sb.free(); str_flat(s);
+    for i in 0..s.len { sb.add_byte(str_at(s, i) & 255); }
+    return jb_bytes(vm, sb.str());
+}
+fn _n_base64(vm: *Vm, this: Val, args: []Val) -> Val { var t: TypedInfo; if !typed_info(arg(args, 0), &t) { return js_str(str_empty); } var sb: StrBuf; jb_base64(slice_of(t.p, t.bytes), &sb); let r = js_str(str_ascii(sb.str())); sb.free(); return r; }
+fn _parts(vm: *Vm, href: str) -> Val {
+    var v: [11]Val; var u: Url; let ok = url_parse(href, "", &u);
+    for i in 0..11 { var sb: StrBuf; if ok { jb_url_piece(&u, i, &sb); } else if i == 0 { sb.add(href); } v[i] = js_buf(&sb); }
+    if ok { url_free(&u); }
+    return js_obj(arr_from(vm, v));
+}
+fn _n_url(vm: *Vm, this: Val, args: []Val) -> Val {          // url(text, base) → [href, protocol …] or null
+    var s: StrBuf; var b: StrBuf; defer s.free(); defer b.free();
+    if !to_utf8(vm, arg(args, 0), &s) || (!is_undef(arg(args, 1)) && !to_utf8(vm, args[1], &b)) { return exc(); }
+    let u = url_join(b.str(), s.str()); defer free(u);
+    return u.len == 0 ? js_null() : _parts(vm, u);
+}
+fn _n_url_set(vm: *Vm, this: Val, args: []Val) -> Val {      // urlSet(href, which part, text) → parts or null
+    var s: StrBuf; var v: StrBuf; var out: StrBuf; defer s.free(); defer v.free(); defer out.free(); var i: i32;
+    if !to_utf8(vm, arg(args, 0), &s) || !to_i32(vm, arg(args, 1), &i) || !to_utf8(vm, arg(args, 2), &v) { return exc(); }
+    return jb_url_set(s.str(), i, v.str(), &out) ? _parts(vm, out.str()) : js_null();
+}
+fn _n_query(vm: *Vm, this: Val, args: []Val) -> Val {        // query("a=1&b") → ["a", "1", "b", ""]
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let a = arr_new(vm, 0); let s = sb.str(); var i = 0;
+    while i <= s.len {
+        var e = str_find_char(s, '&', i); if e < 0 { e = s.len; }
+        if e > i {
+            let part = s[i..e]; let q = str_find_char(part, '=', 0);
+            var k: StrBuf; var v: StrBuf;
+            form_unescape(q < 0 ? part : part[..q], &k); if q >= 0 { form_unescape(part[q + 1..], &v); }
+            arr_push(a, js_buf(&k)); arr_push(a, js_buf(&v));
+        }
+        i = e + 1;
+    }
+    return js_obj(a);
+}
+fn _n_query_text(vm: *Vm, this: Val, args: []Val) -> Val {   // the other way round
+    if !is_obj(arg(args, 0)) { return js_str(str_empty); }
+    let a = as_obj(args[0]); var sb: StrBuf;
+    for i in 0..a.elen { var t: StrBuf; if !to_utf8(vm, a.elems[i], &t) { return exc(); } if i > 0 { sb.add_byte((i & 1) == 1 ? '=' : '&'); } form_escape(t.str(), &sb); t.free(); }
+    return js_buf(&sb);
+}
+fn _n_hook(vm: *Vm, this: Val, args: []Val) -> Val { let k = to_str(vm, arg(args, 0)); if k == null { return exc(); } def(jb.hooks, str_atom(k) as PKey, arg(args, 1), Pa.All); return undef(); }
+fn _n_call(vm: *Vm, this: Val, args: []Val) -> Val { var sb: StrBuf; defer sb.free(); if !to_utf8(vm, arg(args, 0), &sb) { return exc(); } return jb_hook(vm, sb.str(), args[1..]); }     // call(hook, arguments…)
+fn _n_sound(vm: *Vm, this: Val, args: []Val) -> Val { let n = js_node(arg(args, 0)); if n != null { jb_sound_ready(vm, n); } return undef(); }
+fn _n_count(vm: *Vm, this: Val, args: []Val) -> Val {        // observers(±1), watch(±1) (fn data 0, 1)
+    let what = as_int(fn_data(vm)); var d: i32;
+    if !to_i32(vm, arg(args, 0), &d) { return exc(); }
+    if what == 0 { jb.observers = max(0, jb.observers + d); } else { jb.watching = max(0, jb.watching + d); _seen[0] = -1; }
+    return undef();
+}
+fn _n_media(vm: *Vm, this: Val, args: []Val) -> Val { var sb: StrBuf; defer sb.free(); if !to_utf8(vm, arg(args, 0), &sb) { return exc(); } return js_bool(css_media(sb.str(), jb.p.width, jb.p.height)); }
+fn _n_supports(vm: *Vm, this: Val, args: []Val) -> Val { var sb: StrBuf; defer sb.free(); if !to_utf8(vm, arg(args, 0), &sb) { return exc(); } if args.len > 1 { sb.add(": "); if !to_utf8(vm, args[1], &sb) { return exc(); } } return js_bool(css_supports(sb.str())); }
+fn _n_fire(vm: *Vm, this: Val, args: []Val) -> Val {         // fire(target, event): an event of the browser's own
+    if !is_obj(arg(args, 0)) || !jb_is(arg(args, 1), Hc.Event) { return undef(); }
+    let c = as_obj(args[0]).c.cls;
+    if c != Hc.Node && c != Hc.Window && c != Hc.Target { return undef(); }
+    let e = as_obj(args[1]); jb_event(e).flags |= Ef.Trusted;
+    return js_bool(jb_dispatch(vm, as_obj(args[0]), e));
+}
+fn _n_task(vm: *Vm, this: Val, args: []Val) -> Val { _later(vm, arg(args, 0)); return undef(); }
+fn _n_report(vm: *Vm, this: Val, args: []Val) -> Val { vm.exc = arg(args, 0); jb_report(vm); return undef(); }
+fn _n_clip(vm: *Vm, this: Val, args: []Val) -> Val { if args.len == 0 { if !page_by_hand() { return js_bool(false); } let s = clip_get(); let r = js_text(s); free(s); return r; } var sb: StrBuf; defer sb.free(); if !to_utf8(vm, args[0], &sb) { return exc(); } clip_set(sb.str()); return undef(); }
+fn _n_image(vm: *Vm, this: Val, args: []Val) -> Val { let n = js_node(arg(args, 0)); return js_int(n == null || n.image == null ? 0 : n.image.state); }
+fn _n_error(vm: *Vm, this: Val, args: []Val) -> Val { var n: StrBuf; var m: StrBuf; defer n.free(); defer m.free(); if !to_utf8(vm, arg(args, 0), &n) || !to_utf8(vm, arg(args, 1), &m) { return exc(); } return js_obj(jb_dom_error(vm, n.str(), m.str())); }
+fn _n_navigate(vm: *Vm, this: Val, args: []Val) -> Val { return _go_to(vm, arg(args, 0), to_bool(arg(args, 1))); }
+fn _n_form(vm: *Vm, this: Val, args: []Val) -> Val {         // the entries a form would send: [name, value, …]
+    let f = js_node(arg(args, 0)); let by = js_node(arg(args, 1)); let a = arr_new(vm, 0);
+    if f == null { return js_obj(a); }
+    var v: Vec<FormEntry>; form_entries(f, by, &v);
+    for &e in v.items() { arr_push(a, js_text(e.name)); arr_push(a, js_text(e.value)); arr_push(a, js_bool(e.file)); }
+    form_entries_free(&v);
+    return js_obj(a);
+}
+// The file somebody chose in an <input type=file>: picked(input) → [name, size, time in ms, type] or null; pickedBytes(input).
+fn _n_picked(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = js_node(arg(args, 0)); let path = n == null ? "" : form_picked(n); var st: Stat;
+    if path.len == 0 || file_stat(path, &st) < 0 { return js_null(); }
+    let name = path[str_rfind_char(path, '/') + 1..]; var t = type_of_name(name); let k = str_find_char(t, ';', 0); if k > 0 { t = t[..k]; }
+    return js_obj(arr_from(vm, [js_text(name), js_int(st.size), js_num(st.mtime * 1000.0), js_text(t)]));
+}
+fn _n_picked_bytes(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = js_node(arg(args, 0)); let path = n == null ? "" : form_picked(n); var err = 0;
+    if path.len == 0 { return js_null(); }
+    let d = file_read(path, &err);
+    if err < 0 { return js_null(); }
+    let v = jb_bytes(vm, d); free(d);
+    return v;
+}
+fn _n_blame(vm: *Vm, this: Val, args: []Val) -> Val {        // setCustomValidity
+    let n = js_node(arg(args, 0)); var sb: StrBuf; defer sb.free();
+    if n == null || !to_utf8(vm, arg(args, 1), &sb) { return exc(); }
+    if form_blamed(n) != sb.str() { form_blame(n, sb.str()); if (n.flags & NF.InDoc) != 0 { style_mark(n, NF.TreeDirty); n.doc.style_dirty = true; } }
+    return undef();
+}
+// What scripts make of the entries of a form that is being sent (event "formdata"). False: nobody listens, out is empty.
+fn js_form_data(p: *Page, form: *Node, by: *Node, out: *Vec<FormEntry>) -> bool {
+    if jb == null || !jb_heard(jb.vm, form, atom("formdata")) { return false; }
+    let vm = jb.vm;
+    jb_enter(); defer jb_leave(vm);
+    let v = jb_lib_need(vm, "FormData") ? jb_hook(vm, "formdata", [js_wrap(vm, form), js_wrap(vm, by)]) : exc();
+    if is_exc(v) { jb_report(vm); return false; }
+    if !is_obj(v) { return false; }
+    let a = as_obj(v); var i = 0;                // [name, text] or [name, file name, bytes, type], one after the other, with null at the end of each
+    while i + 2 < a.elen {
+        var n: StrBuf; var t: StrBuf; str_out(as_str(a.elems[i]), &n); str_out(as_str(a.elems[i + 1]), &t);
+        let e = form_entry(out, n.str(), t.str()); n.free(); t.free(); i += 2;
+        if i + 1 < a.elen && is_obj(a.elems[i]) {
+            var q: TypedInfo; e.file = true;
+            if typed_info(a.elems[i], &q) { e.data = str_dup(slice_of(q.p, q.bytes)); }
+            var k: StrBuf; str_out(as_str(a.elems[i + 1]), &k); e.kind = k.str(); i += 2;
+        }
+        i++;
+    }
+    return true;
+}
+// "copy", "cut" or "paste" at n. text: what is on the clipboard; out: what a script wants there. False: a script prevented the usual.
+fn js_clip_event(p: *Page, n: *Node, what: str, text: str, out: *StrBuf) -> bool {
+    if jb == null || !jb_heard(jb.vm, n, atom(what)) { return true; }
+    let vm = jb.vm;
+    jb_enter(); defer jb_leave(vm);
+    let v = jb_lib_need(vm, "DataTransfer") ? jb_hook(vm, "clip", [js_wrap(vm, n), js_text(what), js_text(text)]) : exc();
+    if is_exc(v) { jb_report(vm); return true; }
+    if is_str(v) { str_out(as_str(v), out); return false; }
+    return true;
+}
+fn js_form_wrong(p: *Page, n: *Node, sb: *StrBuf) {          // what the script side finds wrong with a control
+    if jb == null { return; }
+    let vm = jb.vm;
+    jb_enter(); defer jb_leave(vm);
+    let v = jb_lib_need(vm, "CSSRule") ? jb_hook(vm, "wrong", [js_wrap(vm, n)]) : exc();
+    if is_exc(v) { jb_report(vm); } else if is_str(v) { str_out(as_str(v), sb); }
+}
+
+fn _obj(vm: *Vm, proto: *Obj, name: str) -> *Obj { let o = obj_with(vm, Cls.Object, proto); global_set(vm, name, js_obj(o)); return o; }
+fn _data_with(vm: *Vm, o: *Obj, name: str, argc: i32, f: Native, data: i32) { def(o, atom(name), closure(vm, name, argc, f, js_int(data)), Pa.All); }
+fn win_begin(vm: *Vm) {                          // before the element classes: they put handlers on the window
+    let g = vm.global;
+    let w = jb_iface(vm, "Window", jb.proto[Jp.EventTarget], null, 0);
+    jb.proto[Jp.Window] = w;
+    vm.classes[Hc.Named].name = "WindowProperties"; vm.classes[Hc.Named].get = _named_get; vm.classes[Hc.Named].set = jb_set_nothing;
+    let named = obj_with(vm, Hc.Named, jb.proto[Jp.EventTarget]);
+    named.c.flags |= OF.HostProps;
+    jb.proto[Jp.Named] = named;
+    set_proto(w, named);
+    g.c.cls = Hc.Window;
+    set_proto(g, w);
+}
+fn win_init(vm: *Vm) {
+    let g = vm.global; let me = js_obj(g);
+    jb_later = _later; jb_navigate = _navigate;
+    gc_tracer(_mark_past); gc_tracer(_mark_reqs);
+    _group = 0; _counts.clear(); _clocks.clear(); _past.clear(); _reqs_js.clear(); _past_at = 0; _past_since = 0; _seen[0] = -1;
+    _past.push(JbPast { url: str_dup(jb.p.doc.url), state: js_null() });
+
+    for i, w in ["setTimeout", "setInterval"] { def(g, atom(w), closure(vm, w, 1, _set_timer, js_int(i)), Pa.All); }
+    let clear = native_new(vm, "clearTimeout", 1, _clear_timer);
+    def(g, atom("clearTimeout"), js_obj(clear), Pa.All); def(g, atom("clearInterval"), js_obj(clear), Pa.All);
+    for &d in [Fd { name: "requestAnimationFrame", argc: 1, f: _frame, set: null }, Fd { name: "cancelAnimationFrame", argc: 1, f: _cancel_frame, set: null }, Fd { name: "queueMicrotask", argc: 1, f: _micro, set: null },
+        Fd { name: "atob", argc: 1, f: _atob, set: null }, Fd { name: "btoa", argc: 1, f: _btoa, set: null }, Fd { name: "getComputedStyle", argc: 1, f: jb_computed, set: null }, Fd { name: "open", argc: 0, f: _win_open, set: null },
+        Fd { name: "close", argc: 0, f: _win_nothing, set: null }, Fd { name: "stop", argc: 0, f: _win_nothing, set: null }, Fd { name: "focus", argc: 0, f: _win_nothing, set: null }, Fd { name: "blur", argc: 0, f: _win_nothing, set: null }, Fd { name: "print", argc: 0, f: _win_nothing, set: null },
+        Fd { name: "moveTo", argc: 0, f: _win_nothing, set: null }, Fd { name: "resizeTo", argc: 0, f: _win_nothing, set: null }] { def(g, atom(d.name), js_obj(native_new(vm, d.name, d.argc, d.f)), Pa.All); }
+    for i, w in ["alert", "confirm", "prompt"] { _data_with(vm, g, w, 0, _dialog, i); }
+    _data_with(vm, g, "scroll", 0, _win_scroll, 0); _data_with(vm, g, "scrollTo", 0, _win_scroll, 0); _data_with(vm, g, "scrollBy", 0, _win_scroll, 1);
+
+    def(g, atom("window"), me, Pa.Enum);
+    for w in ["self", "frames"] { _win_get(vm, w, _give, me); }
+    jb_accessor(vm, g, "document", _document, null, undef());
+    for i, w in ["innerWidth", "innerHeight", "scrollX", "scrollY"] { _win_get(vm, w, _win_num, js_int(i)); }
+    for i, w in ["outerWidth", "outerHeight", "pageXOffset", "pageYOffset"] { _win_get(vm, w, _win_num, js_int(i)); }
+    for w in ["screenX", "screenY", "screenLeft", "screenTop"] { _win_get(vm, w, _give, js_int(0)); }
+    _win_get(vm, "devicePixelRatio", _dpr, undef()); _win_get(vm, "event", _current_event, undef());
+    def(g, atom("status"), js_str(str_empty), Pa.All); def(g, atom("closed"), js_bool(false), Pa.Hidden);
+    def(g, atom("opener"), js_null(), Pa.All); def(g, atom("isSecureContext"), js_bool(false), Pa.Hidden); def(g, atom("crossOriginIsolated"), js_bool(false), Pa.Hidden);
+    let bars = jb_iface(vm, "BarProp", null, null, 0);
+    for w in ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"] { put(_obj(vm, bars, w), "visible", js_bool(true)); }
+
+    let lp = jb_iface(vm, "Location", null, null, 0); let lo = obj_with(vm, Cls.Object, lp);
+    jb.proto[Jp.Location] = lp;
+    var i = 0; var k = 0;
+    loop { let w = jb_word(JB_URL_PARTS, &i); if w.len == 0 || k > 8 { break; } jb_accessor(vm, lo, w, _loc_get, k == 8 ? null as Native : _loc_set, js_int(k)); k++; }
+    for j, w in ["assign", "replace", "reload", "toString"] { _data_with(vm, lo, w, j < 2 ? 1 : 0, _loc_call, j); }
+    jb_accessor(vm, g, "location", _give, _set_location, js_obj(lo)); func_data(as_accessor(g, "location").set).data = undef();
+    jb_accessor(vm, jb.proto[Jp.Document].shape.proto, "location", _give, _set_location, js_obj(lo));
+    { var o: StrBuf; origin_text(page_origin(jb.p), &o); _win_get(vm, "origin", _give, js_buf(&o)); }
+
+    let hp = jb_iface(vm, "History", null, null, 0); _obj(vm, hp, "history");
+    jb_accessor(vm, hp, "length", _history_get, null, js_int(0)); jb_accessor(vm, hp, "state", _history_get, null, js_int(1)); jb_accessor(vm, hp, "scrollRestoration", _history_get, _set_restoration, js_int(2));
+    _data_with(vm, hp, "go", 0, _history_go, 0); _data_with(vm, hp, "back", 0, _history_go, -1); _data_with(vm, hp, "forward", 0, _history_go, 1);
+    _data_with(vm, hp, "pushState", 2, _push_state, 0); _data_with(vm, hp, "replaceState", 2, _push_state, 1);
+
+    vm.classes[Hc.Storage] = ClassInfo { name: "Storage", get: _store_get, set: _store_set, keys: _store_keys, del: _store_remove };
+    let sp = jb_iface(vm, "Storage", null, null, 0);
+    jb.proto[Jp.Storage] = sp;
+    for j, w in ["getItem", "setItem", "removeItem", "clear", "key"] { _data_with(vm, sp, w, j == 1 ? 2 : j == 3 ? 0 : 1, _storage_call, j); }
+    jb_accessor(vm, sp, "length", _storage_call, null, js_int(5));
+    _store_open();
+    for j, w in ["localStorage", "sessionStorage"] { let o = obj_with(vm, Hc.Storage, sp); o.aux = j; o.c.flags |= OF.HostProps; if page_origin(jb.p).len == 0 { _win_get(vm, w, _no_store, undef()); } else { global_set(vm, w, js_obj(o)); } }
+
+    let np = jb_iface(vm, "Navigator", null, null, 0); let nav = _obj(vm, np, "navigator");
+    jb.proto[Jp.Navigator] = np;
+    var here: Url; let known = url_parse(page_origin(jb.p), "", &here); let agent = http_agent(known ? here.host : ""); url_free(&here);      // the same as in the header
+    put(np, "userAgent", js_text(agent)); put(np, "appName", js_text("Moth")); put(np, "appVersion", js_text(agent[8..])); put(np, "appCodeName", js_text("Mozilla")); put(np, "product", js_text("Flit")); put(np, "productSub", js_text("1")); put(np, "platform", js_text("Lantern"));
+    put(np, "vendor", js_text("")); put(np, "language", js_text("en-US")); put(np, "languages", js_obj(arr_from(vm, [js_text("en-US"), js_text("en")]))); put(np, "cookieEnabled", js_bool(true)); put(np, "doNotTrack", js_null()); put(np, "webdriver", js_bool(false));
+    put(np, "hardwareConcurrency", js_int(1)); put(np, "maxTouchPoints", js_int(0)); put(np, "plugins", js_obj(arr_new(vm, 0))); put(np, "mimeTypes", js_obj(arr_new(vm, 0))); put(np, "pdfViewerEnabled", js_bool(false));
+    jb_accessor(vm, np, "onLine", _on_line, null, undef()); method(vm, np, "javaEnabled", 0, _win_java);
+
+    var size: [2]i32; sys(48, &size);
+    if size[0] <= 0 { size[0] = jb.p.width; size[1] = jb.p.height; }
+    let sc = _obj(vm, jb_iface(vm, "Screen", null, null, 0), "screen");
+    for w in ["width", "availWidth"] { put(sc, w, js_int(size[0])); } for w in ["height", "availHeight"] { put(sc, w, js_int(size[1])); }
+    for w in ["colorDepth", "pixelDepth"] { put(sc, w, js_int(24)); } for w in ["availLeft", "availTop"] { put(sc, w, js_int(0)); }
+
+    let pp = jb_iface(vm, "Performance", jb.proto[Jp.EventTarget], null, 0); let pf = obj_with(vm, Hc.Target, pp); global_set(vm, "performance", js_obj(pf));
+    method(vm, pp, "now", 0, _perf_now);
+    var c: [2]i32; clock(&c);
+    let origin = c[0] as f64 * 1000 - jb.p.now;
+    put(pp, "timeOrigin", js_num(origin));
+    let ti = obj_new(vm); for w in ["navigationStart", "fetchStart", "requestStart", "responseStart", "responseEnd", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"] { put(ti, w, js_num(origin)); }
+    put(pp, "timing", js_obj(ti));
+    let cp = jb_iface(vm, "Crypto", null, null, 0); _obj(vm, cp, "crypto");
+    method(vm, cp, "getRandomValues", 1, _random_values); method(vm, cp, "randomUUID", 0, _uuid); jb_accessor(vm, cp, "subtle", _subtle, null, undef());
+
+    let co = _obj(vm, vm.object_proto, "console");
+    tag(co, "console");
+    let names = ["log", "warn", "error", "assert", "trace", "group", "groupEnd", "count", "countReset", "time", "timeEnd", "timeLog", "clear", "table"];
+    for j, w in names { _data_with(vm, co, w, 0, _console, j); }
+    for w in ["info", "debug", "dir", "dirxml"] { _data_with(vm, co, w, 0, _console, 0); }
+    _data_with(vm, co, "groupCollapsed", 0, _console, _Con.Group);
+
+    let n = jb.natives;
+    for &d in [Fd { name: "send", argc: 6, f: _n_send, set: null }, Fd { name: "abort", argc: 1, f: _n_abort, set: null }, Fd { name: "utf8", argc: 1, f: _n_utf8, set: null }, Fd { name: "text", argc: 4, f: _n_text, set: null }, Fd { name: "latin", argc: 1, f: _n_latin, set: null },
+        Fd { name: "base64", argc: 1, f: _n_base64, set: null }, Fd { name: "url", argc: 2, f: _n_url, set: null }, Fd { name: "urlSet", argc: 3, f: _n_url_set, set: null }, Fd { name: "query", argc: 1, f: _n_query, set: null }, Fd { name: "queryText", argc: 1, f: _n_query_text, set: null },
+        Fd { name: "hook", argc: 2, f: _n_hook, set: null }, Fd { name: "media", argc: 1, f: _n_media, set: null }, Fd { name: "supports", argc: 1, f: _n_supports, set: null }, Fd { name: "fire", argc: 2, f: _n_fire, set: null }, Fd { name: "task", argc: 1, f: _n_task, set: null },
+        Fd { name: "report", argc: 1, f: _n_report, set: null }, Fd { name: "clip", argc: 0, f: _n_clip, set: null }, Fd { name: "imageState", argc: 1, f: _n_image, set: null }, Fd { name: "error", argc: 2, f: _n_error, set: null }, Fd { name: "go", argc: 2, f: _n_navigate, set: null },
+        Fd { name: "formEntries", argc: 2, f: _n_form, set: null }, Fd { name: "picked", argc: 1, f: _n_picked, set: null }, Fd { name: "pickedBytes", argc: 1, f: _n_picked_bytes, set: null }, Fd { name: "blame", argc: 2, f: _n_blame, set: null }, Fd { name: "call", argc: 1, f: _n_call, set: null }, Fd { name: "sound", argc: 1, f: _n_sound, set: null }, Fd { name: "sheet", argc: 4, f: _n_sheet, set: null }] { method(vm, n, d.name, d.argc, d.f); }
+    _data_with(vm, n, "observers", 1, _n_count, 0); _data_with(vm, n, "watch", 1, _n_count, 1);
+}
+fn as_accessor(o: *Obj, name: str) -> *Accessor { return o.slots[own_find(o, atom(name))].ptr as *Accessor; }
+fn _win_java(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(false); }
+fn win_end() {
+    _store_close();
+    for q in _reqs_js.items() { if q.r != null { request_cancel(q.r); } free(q); }
+    _reqs_js.free();
+    for &e in _past.items() { free(e.url); }
+    _past.free();
+}

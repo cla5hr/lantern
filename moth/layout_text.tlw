@@ -1,0 +1,877 @@
+// Layout, part 3: text and lines. A block container whose children are inline-level turns them
+// into a flat list of items; lines are filled from it one after the other. White space is
+// collapsed while reading: a run of it counts as one space, so byte offsets always refer to
+// the text as it is in the document.
+import "moth/layout_box.tlw";
+import "moth/layout_bidi.tlw";
+import "lib/glyph_join.tlw";
+
+// ---- characters -------------------------------------------------------------------------------------------
+fn _blank(c: i32) -> bool { return c == ' ' || (c <= 13 && c >= 9); }
+fn lay_no_width(c: i32) -> bool { return c == 0xAD || (c >= 0x200B && c <= 0x200F) || c == 0x2060 || c == 0xFEFF || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0x300 && c < 0x370) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2061 && c <= 0x2069) || c < 32; }
+fn _wide(c: i32) -> bool { return (c >= 0x2E80 && c < 0xA000 && c != 0x3000) || (c >= 0xAC00 && c < 0xD7B0) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF00 && c < 0xFFF0) || (c >= 0x1F300 && c < 0x1FB00) || (c >= 0x20000 && c < 0x40000); }
+// The character that decides about line ends for a code of glyph_next.
+fn _chief(code: i32) -> i32 {
+    if code < 0x110000 { return code; }
+    if code < PIECE { return code & 0x1FFFFF; }
+    var p: [CLUSTER]i32; cluster_parts(code, &p);
+    return p[0] == 0x200D || p[0] == 0x20E3 || p[0] >= 0x1F1E6 ? 0x1F300 : p[0];
+}
+fn _closing(c: i32) -> bool {                    // never at the start of a line
+    match c {
+        ',', '.', '!', '?', ':', ';', ')', ']', '}', '\'', '"', '%', 0xA0, 0xBB, 0x2019, 0x201D, 0x2026, 0x202F, 0x2060, 0xFEFF, 0x200D, 0x3001, 0x3002, 0xFF0C, 0xFF0E, 0xFF01, 0xFF1F, 0xFF1A, 0xFF1B, 0xFF09, 0x300D, 0x300F, 0x3011, 0x3015, 0x3009, 0x300B, 0x30FC, 0x3005 => return true,
+        else => return c >= 0xFE00 && c <= 0xFE0F || c >= 0x1F3FB && c <= 0x1F3FF
+    }
+}
+fn _opening(c: i32) -> bool { return c == '(' || c == '[' || c == '{' || c == 0xAB || c == 0x2018 || c == 0x201C || c == 0x300C || c == 0x300E || c == 0x3010 || c == 0x3014 || c == 0x3008 || c == 0x300A || c == 0xFF08 || c == 0xA0 || c == 0x202F || c == 0x2060 || c == 0xFEFF || c == 0x200D || c == 0x2011; }
+const OBJ = 0xFFFC;                              // stands for an image or inline-block
+// May a line end between p and c (neither is a space)? pp is the character before p.
+fn lay_can_break(pp: i32, p: i32, c: i32) -> bool {
+    if p < 0x80 && c < 0x80 { return p == '-' ? is_alpha(c) && is_alnum(pp) : p == '?' && is_alnum(c) && pp != 0; }
+    if _closing(c) || _opening(p) { return false; }
+    if p == 0xAD || p == 0x200B || p == 0x2010 || p == OBJ || c == OBJ || p == 0x2014 || p == 0x3000 { return true; }
+    if p == 0x2013 { return is_alpha(c) || c > 0x80; }
+    return _wide(p) || _wide(c);
+}
+fn text_case(c: i32, tr: i32, start: bool) -> i32 {        // text-transform; start: first letter of a word
+    if tr == 2 {
+        if c < 128 { return to_lower(c); }
+        if (c >= 0xC0 && c < 0xDF && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) || (c >= 0x410 && c < 0x430) { return c + 32; }
+        if c >= 0x400 && c < 0x410 { return c + 80; }
+        if c >= 0x100 && c < 0x178 && c != 0x130 { return (c >= 0x139 && c < 0x149) ? c + (c & 1) : c | 1; }
+        return c == 0x178 ? 0xFF : c >= 0x179 && c < 0x17F ? c + (c & 1) : c;
+    }
+    if tr == 0 || (tr == 3 && !start) { return c; }
+    if c < 128 { return to_upper(c); }
+    if (c >= 0xE0 && c < 0xFF && c != 0xF7) || (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) || (c >= 0x430 && c < 0x450) { return c - 32; }
+    if c >= 0x450 && c < 0x460 { return c - 80; }
+    if c >= 0x100 && c < 0x178 && c != 0x131 && c != 0x138 && c != 0x149 { return (c >= 0x139 && c < 0x149) ? (c & 1) == 0 ? c - 1 : c : c & ~1; }
+    return c == 0xFF ? 0x178 : c >= 0x179 && c < 0x17F ? (c & 1) == 0 ? c - 1 : c : c;
+}
+// The same with the style's word: hyphens: none, word-break: keep-all.
+fn _may_break(s: *Style, pp: i32, p: i32, c: i32) -> bool {
+    if p == 0xAD { return s.hyphens != 1 && !_closing(c); }
+    if s.keep_all && p >= 0x80 && c >= 0x80 && _letterlike(p) && _letterlike(c) { return false; }
+    return lay_can_break(pp, p, c);
+}
+fn _letterlike(c: i32) -> bool { return _wide(c) && c != 0x3001 && c != 0x3002 && !(c >= 0x3008 && c <= 0x301F) && !(c >= 0xFF00 && c < 0xFF10) && c < 0x1F000; }
+
+// Reads the visible characters of a piece of text one by one: collapsed, transformed, with
+// their advance. Used for measuring, painting and finding positions. A piece that runs from right to left
+// has the `pen` PEN_BACK and is read from its end: from the left as it stands on the screen.
+const PEN_BACK = -1e6;
+struct Run { t: str, i: i32, end: i32, s: *Style, f: *Font, keep: bool, space: bool, word: bool, back: bool, none: bool, lo: i32, pen: f64, gap: f64, extra: f64, code: i32, adv: f64, at: i32, to: i32 }        // the character is t[at..to]
+fn run_start(r: *Run, b: *Box, from: i32, to: i32, pen: f64, gap: f64) {
+    let s = b.style;
+    r.t = b.text; r.i = from; r.end = min(to, b.text.len); r.s = s; r.f = b.font; r.keep = !lay_collapses(s); r.space = false; r.pen = pen; r.gap = gap;
+    r.extra = s.letter_spacing; r.adv = 0; r.none = s.font_size < 1;
+    r.word = from == 0 || !_letter_before(b.text, from);
+    r.back = pen <= PEN_BACK; if r.back { r.lo = from; r.i = max(r.end, from); r.pen = 0; }
+}
+fn _letter_before(t: str, i: i32) -> bool { let c = t[i - 1]; return is_alnum(c) || c >= 0x80 || c == '\''; }
+fn _tab_w(s: *Style, f: *Font, pen: f64) -> f64 {         // how far it is to the next tab stop
+    let tab = s.tab_px > 0 ? s.tab_px as f64 : max(s.tab_size, 0) * (f.glyph(' ').adv + s.letter_spacing + s.word_spacing);
+    return tab <= 0 ? 0.0 : (floor(pen / tab + 0.001) + 1) * tab - pen;
+}
+fn _run_space(r: *Run) { if r.none { r.code = 0; return; } r.code = ' '; r.adv = r.f.glyph(' ').adv + r.gap + r.extra + r.s.word_spacing; }
+fn run_next(r: *Run) -> bool {                   // code 0: nothing to draw
+    r.pen += r.adv; r.adv = 0;
+    if r.back { return _run_back(r); }
+    while r.i < r.end {
+        let c0 = r.t[r.i] as i32;
+        r.at = r.i;
+        if _blank(c0) {
+            r.i++; r.to = r.i; r.word = true;
+            if r.keep {
+                r.code = 0;
+                if c0 == '\t' { r.adv = _tab_w(r.s, r.f, r.pen); } else if c0 == ' ' { _run_space(r); }
+                return true;
+            }
+            if r.space { continue; }
+            r.space = true; _run_space(r);
+            return true;
+        }
+        r.space = false;
+        var c = glyph_next(r.t, &r.i);
+        r.to = r.i;
+        if lay_no_width(c) || r.none { r.code = 0; return true; }
+        if r.s.text_transform != 0 { c = text_case(c, r.s.text_transform, r.word); }
+        r.word = !(c < 128 ? is_alnum(c) || c == '\'' : true);
+        if r.i > r.end { r.i = r.end; r.to = r.end; }
+        r.code = c;
+        r.adv = r.f.glyph(c).adv + r.extra;
+        return true;
+    }
+    r.code = 0; r.at = r.end; r.to = r.end;
+    return false;
+}
+fn _run_back(r: *Run) -> bool {
+    r.code = 0; r.to = r.i;
+    if r.i <= r.lo { r.at = r.lo; return false; }
+    var j = r.i - 1;
+    while j > r.lo && (r.t[j] & 0xC0) == 0x80 { j--; }
+    var c = r.t[j] as i32;
+    if _blank(c) {
+        if !r.keep { while j > r.lo && _blank(r.t[j - 1]) { j--; } c = ' '; }
+        r.i = j; r.at = j;
+        if c == '\t' { r.adv = _tab_w(r.s, r.f, 0.0); } else if c == ' ' { _run_space(r); }
+        return true;
+    }
+    j = max(glyph_back(r.t, r.i), r.lo);
+    r.i = j; r.at = j;
+    var k = j; c = glyph_next(r.t, &k);
+    if lay_no_width(c) || r.none { return true; }
+    if r.s.text_transform != 0 { c = text_case(c, r.s.text_transform, j == 0 || !_letter_before(r.t, j)); }
+    r.code = bidi_mirror(c);
+    r.adv = r.f.glyph(r.code).adv + r.extra;
+    return true;
+}
+// Distance from the left edge of a piece of text to the caret before byte `off`.
+fn lay_frag_x(f: *Frag, off: i32) -> f64 {
+    var r: Run; var x = 0.0; let o = min(max(off, f.a), f.b);
+    if f.pen <= PEN_BACK { run_start(&r, f.box, o, f.b, f.pen, f.gap); } else { run_start(&r, f.box, f.a, o, f.pen, f.gap); }
+    while run_next(&r) { x += r.adv; }
+    return x;
+}
+fn _plain(s: *Style) -> bool { return s.letter_spacing == 0 && s.word_spacing == 0 && s.text_transform == 0 && s.font_size >= 1; }
+fn lay_text_w(b: *Box, from: i32, to: i32, pen: f64) -> f64 {
+    let t = b.text; let f = b.font;
+    if _plain(b.style) && lay_collapses(b.style) {          // the usual case, without the machinery
+        var w = 0; var i = from; var space = false;
+        while i < to {
+            let c = t[i] as i32;
+            if _blank(c) { if !space { w += f.glyph(' ').adv; space = true; } i++; continue; }
+            space = false;
+            if c < 128 && (i + 1 >= to || t[i + 1] < 0xCC) { w += f.glyph(c).adv; i++; continue; }
+            let u = glyph_next(t, &i);
+            if !lay_no_width(u) { w += f.glyph(u).adv; }
+        }
+        return w;
+    }
+    var r: Run;
+    run_start(&r, b, from, to, max(pen, 0.0), 0.0);
+    var w = 0.0;
+    while run_next(&r) { w += r.adv; }
+    return w;
+}
+// The longest beginning of from..to that is at most `room` wide.
+fn lay_text_fit(b: *Box, from: i32, to: i32, pen: f64, room: f64) -> i32 {
+    var r: Run;
+    run_start(&r, b, from, to, max(pen, 0.0), 0.0);
+    var w = 0.0;
+    while run_next(&r) { w += r.adv; if w > room + 0.01 { return r.at; } }
+    return to;
+}
+fn _spaces(b: *Box, from: i32, to: i32) -> i32 { var n = 0; var r: Run; run_start(&r, b, from, to, 0.0, 0.0); while run_next(&r) { if r.code == ' ' || r.code == 0xA0 { n++; } } return n; }
+
+fn lay_line_h(s: *Style, f: *Font) -> f64 { let l = s.line_height as f64; return l == 0 ? (s.font_size < 1 ? 0.0 : f.line as f64) : l > 0 ? l * s.font_size : -l; }
+// How far the line box of this font reaches above the baseline.
+fn lay_asc(s: *Style, f: *Font) -> f64 { if s.font_size < 1 { return floor(lay_line_h(s, f) / 2); } return f.ascent + floor((lay_line_h(s, f) - f.ascent - f.descent) / 2); }
+fn lay_strut_base(c: *Box) -> f64 { return c.b[0] + c.p[0] + lay_asc(c.style, c.font); }
+
+// ---- pieces that can't be broken ---------------------------------------------------------------------------
+// wt: width without the spaces at its end; opp: a line may end after it; ink: something besides spaces that collapse; hy: it ends in a soft hyphen
+struct Seg { e: i32, w: f64, wt: f64, opp: bool, nl: bool, ink: bool, hy: bool, last: i32, last2: i32 }
+fn _wraps(s: *Style) -> bool { return s.white_space != WhiteSpace.Pre && s.white_space != WhiteSpace.Nowrap && s.text_wrap != 1; }
+fn _keeps_nl(s: *Style) -> bool { return s.white_space >= WhiteSpace.Pre && s.white_space != WhiteSpace.Nowrap; }
+fn _seg(b: *Box, from: i32, end: i32, pen: f64, o: *Seg) {
+    let s = b.style; let f = b.font; let t = b.text;
+    let plain = _plain(s); let keep = !lay_collapses(s); let wrap = _wraps(s); let nls = _keeps_nl(s); let all = s.break_all; let none = s.font_size < 1;
+    let own = s.break_spaces && wrap;            // spaces are like letters
+    var w = 0.0; var wt = 0.0; var i = from; var space = false; var p = 0; var pp = 0;
+    var word = !plain && (from == 0 || !_letter_before(t, from));
+    let fast = plain && (!all || !wrap);
+    o.opp = false; o.nl = false; o.ink = false; o.hy = false;
+    let pre = plain && keep && !wrap;
+    loop {
+        if pre && i < end {                      // lines that are never broken: straight to the next line end or tab
+            var q = 0; var solid = -1;
+            while i < end { let d = t[i] as i32; if d < ' ' || d > '~' || (i + 1 < end && t[i + 1] >= 0xCC) { break; } let g = &f.ascii[d]; if !g.ready { f.glyph(d); } q += g.adv; i++; if d == ' ' { space = true; } else { solid = q; space = false; pp = p; p = d; } }
+            if solid >= 0 { wt = w + solid; o.ink = true; }
+            w += q;
+        }
+        if i >= end { o.opp = space && wrap; break; }
+        var c = t[i] as i32;
+        if _blank(c) {
+            if c == '\n' && nls { i++; o.nl = true; break; }
+            i++; word = true;
+            if keep { if c == '\t' { w += none ? 0.0 : _tab_w(s, f, pen + w); } else if c == ' ' { if !none { w += f.glyph(' ').adv + s.letter_spacing + s.word_spacing; } } else { continue; } }
+            else { if space { continue; } if !none { w += f.glyph(' ').adv + s.letter_spacing + s.word_spacing; } }
+            space = true;
+            if own { o.ink = true; wt = w; o.opp = true; break; }
+            continue;
+        }
+        if space && wrap { o.opp = true; break; }
+        space = false;
+        var j = i + 1;
+        var u = c;                               // what is drawn
+        if c >= 128 || (j < end && t[j] >= 0xCC) { j = i; u = glyph_next(t, &j); j = min(j, end); c = _chief(u); }
+        if p != 0 && wrap && (_may_break(s, pp, p, c) || (all && !_closing(c) && !_opening(p) && !lay_no_width(c))) { o.opp = true; o.hy = p == 0xAD; break; }
+        i = j; pp = p; p = c; o.ink = true;
+        if c >= 128 && lay_no_width(c) { wt = w; continue; }
+        if plain { w += f.glyph(u).adv; }
+        else if !none { w += f.glyph(text_case(u, s.text_transform, word)).adv + s.letter_spacing; word = !(c < 128 ? is_alnum(c) || c == '\'' : true); }
+        if fast && is_alnum(c) {                 // letters after letters: nothing can happen here
+            var q = 0;
+            while i < end { let d = t[i] as i32; if !is_alnum(d) || (i + 1 < end && t[i + 1] >= 0xCC) { break; } pp = p; p = d; q += f.glyph(d).adv; i++; }
+            w += q;
+        }
+        wt = w;
+    }
+    o.e = i; o.w = w; o.wt = wt; o.last = space ? ' ' : p; o.last2 = pp;
+}
+
+// ---- items ----------------------------------------------------------------------------------------------------
+enum It { Text = 0, Open, Close, Atom, Br, Wbr, Float, Abs, Block }
+fn _item(out: []Item, n: *i32, kind: i32, b: *Box, a: i32, e: i32) { if out.len > 0 { out[*n] = Item { kind: kind, box: b, a: a, b: e }; } (*n)++; }
+fn _collect(c: *Box, out: []Item) -> i32 {       // with an empty `out`: only counts
+    var n = 0;
+    var space = true;                            // white space here would collapse
+    var b = c.first;
+    while b != null {
+        var inside = false;
+        if (b.flags & Bf.Abs) != 0 { _item(out, &n, It.Abs, b, 0, 0); }
+        else if (b.flags & Bf.Float) != 0 { _item(out, &n, It.Float, b, 0, 0); }
+        else if b.kind == Bk.Text {
+            var a = b.ta; let t = b.text; let e = b.tb;
+            if lay_collapses(b.style) {
+                let nl = b.style.white_space == WhiteSpace.PreLine;
+                if space { while a < e && _blank(t[a]) && !(nl && t[a] == '\n') { a++; } }
+                if a < e { space = _blank(t[e - 1]); }
+            } else if e > a { space = false; }
+            if a < e { _item(out, &n, It.Text, b, a, e); }
+        }
+        else if b.kind == Bk.Br { _item(out, &n, It.Br, b, 0, 0); space = true; }
+        else if b.kind == Bk.Wbr { _item(out, &n, It.Wbr, b, 0, 0); }
+        else if b.kind == Bk.Inline { _item(out, &n, It.Open, b, 0, 0); inside = b.first != null; if !inside { _item(out, &n, It.Close, b, 0, 0); } }
+        else if lay_is_inline(b) { _item(out, &n, It.Atom, b, 0, 0); space = false; }
+        else { _item(out, &n, It.Block, b, 0, 0); space = true; }
+        if inside { b = b.first; continue; }
+        while b.next == null && b.parent != c { b = b.parent; _item(out, &n, It.Close, b, 0, 0); }
+        b = b.next;
+    }
+    return n;
+}
+fn _items(c: *Box) {
+    if (c.flags & Bf.Items) != 0 { return; }
+    c.flags |= Bf.Items;
+    c.items = arena_array(&lay.arena, null as *Item, _collect(c, null));
+    _collect(c, c.items);
+    if bidi_needed(c) { bidi_items(c); }
+}
+// Does the inline box start (side 3) or end (side 1) with a margin, border or padding?
+fn _inline_edge(b: *Box, side: i32) -> bool { let s = b.style; return b.b[side] != 0 || _nonzero(&(*(&s.margin))[side]) || _nonzero(&(*(&s.padding))[side]); }
+fn _nonzero(l: *Len) -> bool { return l.kind == LenKind.Px && (l.px != 0 || l.pct != 0); }
+// The sides of an inline box where its text begins and ends.
+fn lay_side0(b: *Box) -> i32 { return b.style.rtl ? 1 : 3; }
+fn lay_side1(b: *Box) -> i32 { return b.style.rtl ? 3 : 1; }
+
+struct _Mm { mn: f64, mx: f64, line: f64, linet: f64, word: f64, wordt: f64, fl: f64 }     // …t: without the spaces at the end
+fn _mm_word(m: *_Mm) { m.mn = max(m.mn, m.wordt); m.word = 0; m.wordt = 0; }
+fn _mm_line(m: *_Mm) { _mm_word(m); m.mx = max(m.mx, m.linet + m.fl); m.line = 0; m.linet = 0; }
+fn _mm_edge(m: *_Mm, e: f64) { if e != 0 { m.line += e; m.linet = m.line; m.word += e; m.wordt = m.word; } }
+fn lay_lines_minmax(c: *Box, mn: *f64, mx: *f64) {
+    _items(c); c.lw = -1;
+    var m: _Mm;
+    let ind = c.style.text_indent.kind == LenKind.Px ? c.style.text_indent.px as f64 : 0.0;
+    m.line = ind; m.linet = ind; m.word = ind; m.wordt = ind;
+    var p = 0; var pp = 0; var ready = false;    // ready: a line may end here, but what closes next still belongs to the word before
+    var first = c.fline != null;
+    for &it in c.items {
+        let b = first && it.kind == It.Text ? lay_first_line(c, it.box) : it.box;
+        if it.kind == It.Br || it.kind == It.Block { first = false; }
+        if ready && it.kind != It.Close && it.kind != It.Float && it.kind != It.Abs { ready = false; _mm_word(&m); }
+        match it.kind {
+            It.Text => {
+                let wrap = _wraps(b.style); let any = b.style.wrap_any && wrap;
+                var at = it.a; var g: Seg;
+                if p != 0 && p != ' ' && wrap && !_blank(b.text[at]) { var j = at; if _may_break(b.style, pp, p, utf8_next(b.text, &j)) { _mm_word(&m); } }
+                while at < it.b {
+                    _seg(b, at, it.b, m.line, &g);
+                    if g.ink { m.linet = m.line + g.wt; m.wordt = m.word + g.wt; if g.hy { m.wordt += _hyphen_w(b); } }
+                    m.line += g.w; m.word += g.w;
+                    if any && g.ink { m.mn = max(m.mn, _widest_char(b, at, g.e)); m.word = 0; m.wordt = 0; }
+                    if !lay_collapses(b.style) && !wrap { m.linet = m.line; m.wordt = m.word; }
+                    at = g.e; p = g.last; pp = g.last2;
+                    if g.nl { _mm_line(&m); p = 0; } else if g.opp { if at < it.b { _mm_word(&m); } else { ready = true; } }
+                }
+                if p == ' ' && !wrap { p = 0xA0; }
+            }
+            It.Open, It.Close => {
+                let i = it.kind == It.Open ? lay_side0(b) : lay_side1(b); let s = b.style;
+                let e = lay_px(&s.margin[i]) + s.border_width[i] + lay_px(&s.padding[i]);
+                if it.kind == It.Open || !ready { _mm_edge(&m, e); } else if e != 0 { m.line += e; m.linet = m.line; m.wordt += e; m.word += e; }
+            }
+            It.Atom => {
+                lay_minmax(b);
+                let e = lay_hmargin(b); let wrap = _wraps(b.parent.style);
+                if wrap && p != 0 && p != ' ' && lay_can_break(0, p, OBJ) { _mm_word(&m); }
+                m.word += b.minw + e; m.wordt = m.word;
+                m.line += b.maxw + e; m.linet = m.line;
+                p = wrap ? OBJ : 0xA0; pp = 0;
+            }
+            It.Br => { _mm_line(&m); p = 0; m.fl = 0; }
+            It.Wbr => { _mm_word(&m); p = 0; }
+            It.Float => { lay_minmax(b); let e = lay_hmargin(b); m.mn = max(m.mn, b.minw + e); if b.style.clear != 0 { m.fl = 0; } m.fl += max(b.maxw + e, 0.0); }
+            It.Block => { _mm_line(&m); p = 0; lay_minmax(b); let e = lay_hmargin(b); m.mn = max(m.mn, b.minw + e); m.mx = max(m.mx, b.maxw + e); }
+            else => {}
+        }
+    }
+    _mm_line(&m);
+    *mn = max(*mn, m.mn); *mx = max(*mx, max(m.mx, 0.0));
+    *mx = ceil(*mx - 0.01);                      // so that the text surely fits into what it asked for
+}
+fn _widest_char(b: *Box, from: i32, to: i32) -> f64 { var r: Run; run_start(&r, b, from, to, 0.0, 0.0); var w = 0.0; while run_next(&r) { if r.code != ' ' { w = max(w, r.adv); } } return w; }
+fn _hyphen_w(b: *Box) -> f64 { return b.style.font_size < 1 ? 0.0 : b.font.glyph('-').adv + b.style.letter_spacing; }
+
+// ---- lines -------------------------------------------------------------------------------------------------------
+struct Opn { box: *Box, frag: i32, shift: f64, sub: i32, lv: i32 }         // an inline box that is open; shift: its baseline against that of the line; lv: bidi level around it
+struct Sub { asc: f64, desc: f64, mode: i32, dy: f64 }             // [0]: the line; others: subtrees aligned to its top or bottom
+struct Ifc {
+    c: *Box, f: *Flow, items: []Item, i: i32, off: i32, ei: i32, eoff: i32,          // the line goes from (i, off) to (ei, eoff)
+    forced: bool, over: bool, narrow: bool, rel: bool, first: bool,
+    cx: f64, cw: f64, cbh: f64, l: f64, r: f64, y: f64,          // l, r: edges of the line, in the coordinates of the flow
+    fdone: i32, later: Vec<*Box>, open: Vec<Opn>, subs: Vec<Sub>, fbase: i32, dots: bool,
+    // while the end of a line is looked for: pen, the same without spaces at the end, room; the last place where the line may end
+    x: f64, xt: f64, avail: f64, even: f64, has: bool, bi: i32, boff: i32,
+    ink: bool, wink: bool,                       // something stands on the line; something stands after the last place where it may end
+    pend: Vec<i32>, endw: f64, dry: bool,        // floats inside the present word; edges that box-decoration-break: clone puts at the end; dry: only counting lines
+    mk: i32, ma: i32, me: i32, mw: f64, mt: f64  // text ma..me of item mk is mw wide, mt without the spaces at its end
+}
+fn _indent(st: *Ifc) -> f64 { return st.first ? _edge_px(&st.c.style.text_indent, st.cw) : 0.0; }
+fn _edge_px(l: *Len, base: f64) -> f64 { return l.kind == LenKind.Px ? lay_sane(len_of(l, base)) : 0.0; }
+// The text box to use on this line: ::first-line has fonts and colours of its own.
+fn _tb(st: *Ifc, b: *Box) -> *Box { return st.first && st.c.fline != null ? lay_first_line(st.c, b) : b; }
+
+// 0: only things without size are left; 1: a line comes next; 2: a block comes next (*at: its item)
+fn _rest(st: *Ifc, at: *i32) -> i32 {
+    var k = st.i;
+    while k < st.items.len {
+        let it = &st.items[k];
+        match it.kind {
+            It.Text => {
+                if !lay_collapses(it.box.style) { return 1; }
+                var i = k == st.i ? max(st.off, it.a) : it.a;
+                let nl = it.box.style.white_space == WhiteSpace.PreLine;
+                while i < it.b { if !_blank(it.box.text[i]) || (nl && it.box.text[i] == '\n') { return 1; } i++; }
+            }
+            It.Atom, It.Br => return 1,
+            It.Open => { if _inline_edge(it.box, lay_side0(it.box)) { return 1; } }
+            It.Close => { if _inline_edge(it.box, lay_side1(it.box)) { return 1; } }
+            It.Block => { *at = k; return 2; }
+            else => {}
+        }
+        k++;
+    }
+    *at = k;
+    return 0;
+}
+fn _open_edge(b: *Box) -> f64 { let i = lay_side0(b); return b.m[i] + b.b[i] + b.p[i]; }
+fn _close_edge(b: *Box) -> f64 { let i = lay_side1(b); return b.m[i] + b.b[i] + b.p[i]; }
+// Puts the float of item k beside the line if it still fits there; else it waits until the line is done.
+fn _put_float(st: *Ifc, k: i32) {
+    let c = st.c; let b = st.items[k].box;
+    st.fdone = k + 1;
+    lay_shrink(b, st.cw, st.cbh, st.cw, st.f.fin);
+    if st.later.len == 0 && (!(st.ink || st.wink) || st.xt + st.endw + b.m[3] + b.w + b.m[1] <= st.avail + 0.01) {
+        flow_float(st.f, b, st.y, st.cx, st.cx + st.cw);
+        b.x -= c.x; b.y -= c.y;
+        lay_rel(b, st.cw, st.cbh);
+        var l = st.cx; var r = st.cx + st.cw;
+        flow_edges(st.f, st.y, 1.0, &l, &r);
+        if l > st.l || r < st.r { st.narrow = true; st.l = max(st.l, l); st.r = min(st.r, r); st.avail = st.r - st.l; }
+    } else { st.later.push(b); }
+}
+// The line may end at (k, off). True: it does end, here or at an earlier place.
+fn _may_end(st: *Ifc, k: i32, off: i32, hyphen: f64) -> bool {
+    if st.wink && st.xt + st.endw + hyphen > st.avail + 0.01 {
+        if hyphen > 0 && st.xt + st.endw <= st.avail + 0.01 { return false; }          // no room for the hyphen, but perhaps for the word
+        if st.has { st.ei = st.bi; st.eoff = st.boff; return true; }
+        if st.narrow { st.over = true; return true; }
+        if !_split_word(st, k, off) { st.ei = k; st.eoff = off; }
+        for q in st.pend.items() { if q < st.ei { _put_float(st, q); } }
+        return true;
+    }
+    for q in st.pend.items() { _put_float(st, q); }
+    st.pend.len = 0;
+    if st.wink { st.ink = true; st.wink = false; }
+    if st.ink { st.has = true; st.bi = k; st.boff = off; }
+    return false;
+}
+// The first word is too long for the line: cuts it where the style allows that (overflow-wrap).
+fn _split_word(st: *Ifc, ek: i32, eoff: i32) -> bool {
+    var x = _indent(st); var some = false;
+    for k in st.i..min(ek + 1, st.items.len) {
+        let it = &st.items[k]; let b = _tb(st, it.box);
+        match it.kind {
+            It.Open => x += _open_edge(b),
+            It.Close => x += _close_edge(b),
+            It.Atom => { x += b.m[3] + b.w + b.m[1]; some = true; }
+            It.Text => {
+                let a = k == st.i ? max(st.off, it.a) : it.a; let z = k == ek ? eoff : it.b;
+                if a >= z { continue; }
+                if b.style.break_word && _wraps(b.style) {
+                    var e = lay_text_fit(b, a, z, x, st.avail - x - st.endw);
+                    if e <= a && !some { var j = a; glyph_next(b.text, &j); while j < z { var q = j; if !lay_no_width(utf8_next(b.text, &q)) || b.text[j] == 0xC2 { break; } j = q; } e = min(j, z); }
+                    while e < z && e > a && _blank(b.text[e]) { e++; }
+                    if e < z && (e > a || some) { st.ei = k; st.eoff = e; return true; }
+                }
+                x += lay_text_w(b, a, z, x); some = true;
+            }
+            else => {}
+        }
+    }
+    return false;
+}
+fn _find_end(st: *Ifc) {
+    _search_end(st);
+    // does the line end because it must?
+    let n = st.items.len;
+    if st.ei >= n { st.forced = true; }
+    else if st.eoff == 0 { st.forced = st.items[st.ei].kind == It.Block || (st.ei > st.i && st.items[st.ei - 1].kind == It.Br); }
+    else { let b = st.items[st.ei].box; st.forced = b.text[st.eoff - 1] == '\n' && _keeps_nl(b.style); }
+}
+fn _search_end(st: *Ifc) {
+    let n = st.items.len;
+    st.x = _indent(st); st.endw = 0;
+    for o in st.open.items() { if o.box.style.box_clone { st.x += _open_edge(o.box) - o.box.m[lay_side0(o.box)]; st.endw += _close_edge(o.box) - o.box.m[lay_side1(o.box)]; } }
+    st.xt = st.x; st.avail = st.r - st.l; if st.even > 0 { st.avail = min(st.avail, st.even); }
+    st.has = false; st.ink = false; st.wink = false; st.over = false; st.mk = -1; st.pend.len = 0;
+    var p = 0; var pp = 0;
+    var ready = false; var ri = 0; var roff = 0; var rh = 0.0; var ra = 0; var rw = 0.0; var rt = 0.0;       // a line may end at (ri, roff), but what closes there still belongs to it
+    var g: Seg; var lead = true;                 // lead: nothing stands on the line yet
+    var k = st.i;
+    while k < n {
+        let it = &st.items[k];
+        if ready && it.kind != It.Close && it.kind != It.Abs {
+            ready = false;
+            if _may_end(st, ri, roff, rh) { return; }
+            if st.items[ri].kind == It.Text { st.mk = ri; st.ma = ra; st.me = roff; st.mw = rw; st.mt = rt; }
+        }
+        match it.kind {
+            It.Open => { let e = _open_edge(it.box); if it.box.style.box_clone { st.endw += _close_edge(it.box) - it.box.m[lay_side1(it.box)]; } if e != 0 { st.x += e; st.xt = st.x; if e > 0 { st.wink = true; } } }
+            It.Close => { let e = _close_edge(it.box); if it.box.style.box_clone { st.endw -= e - it.box.m[lay_side1(it.box)]; } if e != 0 { st.x += e; st.xt = ready ? st.xt + e : st.x; if e > 0 { st.wink = true; } } }
+            It.Text => {
+                let b = _tb(st, it.box);
+                let s = b.style; let wrap = _wraps(s); let keep = !lay_collapses(s);
+                var at = k == st.i ? max(st.off, it.a) : it.a;
+                if lead && !keep { while at < it.b && b.text[at] == ' ' { at++; } }
+                if at < it.b { lead = false; }
+                if p != 0 && p != ' ' && at < it.b && wrap && !_blank(b.text[at]) { var j = at; if _may_break(s, pp, p, utf8_next(b.text, &j)) && _may_end(st, k, 0, 0.0) { return; } }
+                let a0 = at; let x0 = st.x; var end = x0;
+                while at < it.b {
+                    _seg(b, at, it.b, st.x, &g);
+                    if g.ink { st.xt = st.x + g.wt; end = st.xt; st.wink = true; } else if keep && g.w > 0 { st.wink = true; if !wrap { st.xt = st.x + g.w; } }
+                    st.x += g.w; at = g.e;
+                    p = g.last; pp = g.last2;
+                    if g.nl { if !_may_end(st, k, at, 0.0) { st.ei = k; st.eoff = at; } return; }
+                    if g.opp {
+                        let h = g.hy ? _hyphen_w(b) : 0.0;
+                        if at < it.b { if _may_end(st, k, at, h) { return; } st.mk = k; st.ma = a0; st.me = at; st.mw = st.x - x0; st.mt = end - x0; }
+                        else { ready = true; ri = k; roff = at; rh = h; ra = a0; rw = st.x - x0; rt = end - x0; }
+                    }
+                }
+                if p == ' ' && !wrap { p = 0xA0; }
+            }
+            It.Atom => {
+                let b = it.box;
+                let wrap = _wraps(b.parent.style);
+                if wrap && p != 0 && p != ' ' && lay_can_break(pp, p, OBJ) && _may_end(st, k, 0, 0.0) { return; }
+                lay_shrink(b, st.cw, st.cbh, st.cw, st.f.fin && !st.dry);
+                st.x += b.m[3] + b.w + b.m[1]; st.xt = st.x; st.wink = true; lead = false; p = wrap ? OBJ : 0xA0; pp = 0;
+            }
+            It.Br => { if !_may_end(st, k + 1, 0, 0.0) { st.ei = k + 1; st.eoff = 0; } return; }
+            It.Wbr => { if _wraps(it.box.parent.style) { if _may_end(st, k + 1, 0, 0.0) { return; } p = 0; } }
+            It.Float => { if k >= st.fdone { if st.wink { st.pend.push(k); } else { _put_float(st, k); } } }
+            It.Block => { if !_may_end(st, k, 0, 0.0) { st.ei = k; st.eoff = 0; } return; }
+            else => {}
+        }
+        if ready && it.kind == It.Close { ri = k + 1; roff = 0; if ri >= n { break; } }
+        k++;
+    }
+    if !_may_end(st, n, 0, 0.0) { st.ei = n; st.eoff = 0; }
+}
+// Where the spaces at the end of the line begin: text from (*ti, *toff) on is left out.
+fn _trim(st: *Ifc, ti: *i32, toff: *i32) {
+    var k = st.ei;
+    *ti = k; *toff = st.eoff;
+    if st.eoff == 0 || k >= st.items.len || st.items[k].kind != It.Text { k--; }
+    while k >= st.i {
+        let it = &st.items[k];
+        match it.kind {
+            It.Text => {
+                if !lay_collapses(it.box.style) { return; }
+                let from = k == st.i ? max(st.off, it.a) : it.a;
+                var e = k == st.ei ? st.eoff : it.b;
+                while e > from && _blank(it.box.text[e - 1]) { e--; }
+                *ti = k; *toff = e;
+                if e > from { return; }
+            }
+            It.Atom => return,
+            else => {}
+        }
+        k--;
+    }
+}
+fn _extent(st: *Ifc, sub: i32, asc: f64, desc: f64) { let s = st.subs.at(sub); if asc > s.asc { s.asc = asc; } if desc > s.desc { s.desc = desc; } }
+// Vertical position of a box with the given extent whose parent inline box is o (null: the line).
+fn _shift(st: *Ifc, b: *Box, asc: f64, desc: f64, o: *Opn, sub: *i32) -> f64 {
+    let ps = o != null ? o.box.style : st.c.style; let pf = o != null ? o.box.font : st.c.font;
+    let at = o != null ? o.shift : 0.0;
+    *sub = o != null ? o.sub : 0;
+    match b.style.valign {
+        VAlign.Sub => return at + rint(ps.font_size / 5 + 1),
+        VAlign.Super => return at - rint(ps.font_size / 3 + 1),
+        VAlign.Middle => return rint(at - pf.xheight / 2.0 - (desc - asc) / 2),
+        VAlign.TextTop => return at - pf.ascent + asc,
+        VAlign.TextBottom => return at + pf.descent - desc,
+        VAlign.Length => return rint(at - lay_sane(len_of(&b.style.valign_len, lay_line_h(b.style, b.font)))),
+        VAlign.Top, VAlign.Bottom => { st.subs.push(Sub { asc: -1e9, desc: -1e9, mode: b.style.valign }); *sub = st.subs.len - 1; return 0; }
+        else => return at
+    }
+}
+fn _push(st: *Ifc, box: *Box, x: f64, w: f64, flags: i32) -> *Frag { let r = lay.frags.add(); r.box = box; r.x = x; r.w = w; r.flags = flags; return r; }
+fn _strut(st: *Ifc, q: *Box, sub: i32, shift: f64) { let b = _tb(st, q); let a = lay_asc(b.style, b.font); _extent(st, sub, a - shift, lay_line_h(b.style, b.font) - a + shift); }
+// A piece of text that isn't in the document, in the look of b: a hyphen, the dots of an ellipsis.
+fn _extra(st: *Ifc, b: *Box, t: str, like: *Frag, x: f64) -> *Frag {
+    let q = arena_new(&lay.arena, null as *Box);
+    *q = *b; q.node = null; q.text = t; q.orig = null; q.f0 = 0; q.f1 = 0;
+    let flags = Fg.Text | (like.flags & ~0xFFFF); let y = like.y; let sub = like.sub; let pen = like.pen <= PEN_BACK ? PEN_BACK : 0.0;
+    let r = _push(st, q, x, lay_text_w(q, 0, t.len, 0.0), flags);
+    r.a = 0; r.b = t.len; r.y = y; r.sub = sub; r.pen = pen;
+    return r;
+}
+
+// Makes the pieces of the line and returns its height.
+fn _make_line(st: *Ifc) -> f64 {
+    let c = st.c; let from = lay.frags.len; let quirks = lay.quirks; let bidi = (c.flags & Bf.Bidi) != 0;
+    var ti = 0; var toff = 0;
+    _trim(st, &ti, &toff);
+    let ind = _indent(st);
+    var x = ind; var lead = true;                // lead: nothing stands on the line yet
+    var hang = 0.0;                              // preserved spaces at the end don't count for alignment
+    st.subs.clear();
+    st.subs.push(Sub { asc: -1e9, desc: -1e9 });
+    if st.first && c.fline != null {
+        let l = c.fline;
+        if !quirks { _strut(st, l, 0, 0.0); }
+        let r = _push(st, l, c.style.rtl ? 0.0 : ind, 0.0, Fg.Box | Fg.First | Fg.Last); r.y = 0;
+    } else if !quirks { _strut(st, c, 0, 0.0); }
+    for &o in st.open.items() {                  // continued from the line before
+        o.frag = lay.frags.len; o.sub = 0;
+        if !quirks { _strut(st, o.box, 0, o.shift); }
+        let r = _push(st, o.box, x, 0.0, Fg.Box | (o.lv << 16)); r.y = o.shift;
+        if o.box.style.box_clone { x += _open_edge(o.box) - o.box.m[lay_side0(o.box)]; r.flags |= Fg.First; }
+    }
+    var k = st.i; var base_lv = c.style.rtl ? 1 : 0;
+    let part = st.eoff > 0 && st.ei < st.items.len;
+    if bidi && k < st.items.len { base_lv = st.items[k].base; }
+    while k < st.ei || (part && k == st.ei) {
+        let it = &st.items[k]; let b = it.box;
+        let o: *Opn = st.open.len > 0 ? st.open.last() : null;
+        match it.kind {
+            It.Text => {
+                let t = _tb(st, b);
+                var a = k == st.i ? max(st.off, it.a) : it.a;
+                var e = k == st.ei ? st.eoff : it.b;
+                if lead && lay_collapses(b.style) { while a < e && b.text[a] == ' ' { a++; } }
+                if k > ti || (k == ti && toff < e) { e = k > ti ? a : max(toff, a); }
+                if a >= e { k++; continue; }
+                lead = false;
+                // often measured already while the end of the line was looked for
+                let w = k != st.mk || a != st.ma || k != st.ei || st.eoff != st.me ? lay_text_w(t, a, e, x) : e == st.me ? st.mw : k == ti && e == toff ? st.mt : lay_text_w(t, a, e, x);
+                hang = 0; var q = e;
+                if b.style.white_space == WhiteSpace.PreWrap && !b.style.break_spaces { while q > a && b.text[q - 1] == ' ' { q--; } if q < e { hang = w - lay_text_w(t, a, q, x); } }
+                let y = o != null ? o.shift : 0.0; let sub = o != null ? o.sub : 0;
+                let cut = bidi && hang > 0 && q > a && it.lv != base_lv && k + 1 >= st.ei;          // spaces at the end of a line go in the direction of the line
+                var r = _push(st, t, x, cut ? w - hang : w, Fg.Text | (it.lv << 16));
+                r.a = a; r.b = cut ? q : e; r.pen = (it.lv & 1) != 0 ? PEN_BACK : max(x, -99999.0); r.y = y; r.sub = sub;
+                x += w;
+                if cut { r = _push(st, t, x - hang, hang, Fg.Text | (base_lv << 16)); r.a = q; r.b = e; r.pen = (base_lv & 1) != 0 ? PEN_BACK : max(x - hang, -99999.0); r.y = y; r.sub = sub; }
+                if !st.forced && e >= 2 && b.text[e - 1] == 0xAD && b.text[e - 2] == 0xC2 && b.style.hyphens != 1 && b.style.font_size >= 1 && (k == st.ei || (k + 1 >= st.ei && st.eoff == 0)) { let h = _extra(st, t, "-", r, x); x += h.w; }
+                if quirks { if o != null { _strut(st, o.box, o.sub, o.shift); } else { _strut(st, c, 0, 0.0); } }
+            }
+            It.Open => {
+                let i = lay_side0(b); let q = _tb(st, b);
+                x += b.m[i];
+                let a = lay_asc(q.style, q.font); let d = lay_line_h(q.style, q.font) - a;
+                var sub = 0;
+                let sh = _shift(st, b, a, d, o, &sub);
+                st.open.push(Opn { box: b, frag: lay.frags.len, shift: sh, sub: sub, lv: it.lv });
+                if !quirks { _extent(st, sub, a - sh, d + sh); }
+                let r = _push(st, b, x, 0.0, Fg.Box | Fg.First | (it.lv << 16));
+                r.y = sh; r.sub = sub;
+                x += b.b[i] + b.p[i];
+                if (b.flags & Bf.Rel) != 0 { st.rel = true; }
+            }
+            It.Close => {
+                let i = lay_side1(b);
+                x += b.p[i] + b.b[i];
+                let q = st.open.pop();
+                let r = lay.frags.at(q.frag);
+                r.w = x - r.x; r.flags |= Fg.Last;
+                x += b.m[i];
+            }
+            It.Atom => {
+                var asc = b.m[0] + b.h + b.m[2]; var desc = 0.0;
+                let base = b.base2 >= 0 && ((b.flags & Bf.Clip) == 0 || b.kind == Bk.Replaced) ? (b.kind == Bk.Table || b.kind == Bk.Flex || b.kind == Bk.Grid ? b.base1 : b.base2) : -1.0;
+                if base >= 0 { asc = b.m[0] + base; desc = b.h - base + b.m[2]; }
+                var sub = 0;
+                let sh = _shift(st, b, asc, desc, o, &sub);
+                _extent(st, sub, asc - sh, desc + sh);
+                let r = _push(st, b, x + b.m[3], b.w, Fg.Atom | (it.lv << 16));
+                r.y = sh - asc + b.m[0]; r.h = b.h; r.sub = sub;
+                x += b.m[3] + b.w + b.m[1]; hang = 0; lead = false;
+            }
+            It.Br => {
+                let r = _push(st, b, x, 0.0, Fg.Br | (it.lv << 16)); r.y = o != null ? o.shift : 0.0; r.sub = o != null ? o.sub : 0;
+                if quirks { if o != null { _strut(st, o.box, o.sub, o.shift); } else { _strut(st, c, 0, 0.0); } }
+            }
+            It.Abs => { b.sx = x; b.sflags = 1; if (b.flags & Bf.Below) != 0 { b.sflags = lead ? 4 : 3; } }
+            else => {}
+        }
+        k++;
+    }
+    for &o in st.open.items() { let r = lay.frags.at(o.frag); if o.box.style.box_clone { x += _close_edge(o.box) - o.box.m[lay_side1(o.box)]; r.flags |= Fg.Last; } r.w = x - r.x; }
+    // height of the line and what is aligned to its top or bottom
+    let root = st.subs.at(0);
+    var asc = root.asc; var desc = root.desc;
+    if asc < -1e8 { asc = 0; desc = 0; }
+    for i in 1..st.subs.len { let s = st.subs.at(i); if s.asc > -1e8 && s.asc + s.desc > asc + desc { if s.mode == VAlign.Top { desc = s.asc + s.desc - asc; } else { asc = s.asc + s.desc - desc; } } }
+    for i in 1..st.subs.len { let s = st.subs.at(i); s.dy = s.mode == VAlign.Top ? s.asc - asc : desc - s.desc; }
+    let base = st.y - c.y + asc;
+    // alignment
+    var width = x - hang; let avail = st.r - st.l;
+    let boss = (c.flags & Bf.Anon) != 0 && c.parent != null ? c.parent : c;
+    if (st.dots || (width > avail + 0.01 && boss.style.ellipsis && (boss.flags & Bf.Clip) != 0)) && _dots(st, from, avail, st.dots) { width = min(width, avail); hang = 0; }
+    var dx = 0.0;
+    var align = c.style.text_align;
+    if st.forced && c.style.align_last != 0 { align = c.style.align_last - 1; } else if st.forced && align == TextAlign.Justify { align = TextAlign.Start; }
+    let rtl = (base_lv & 1) != 0;
+    if align == TextAlign.Start { align = rtl ? TextAlign.Right : TextAlign.Left; } else if align == TextAlign.End { align = rtl ? TextAlign.Left : TextAlign.Right; }
+    else if align == TextAlign.Justify && rtl { dx = avail - width; }
+    if align == TextAlign.Center { dx = (avail - width) / 2; } else if align == TextAlign.Right { dx = avail - width; }
+    if width > avail { dx = rtl ? avail - width : 0.0; }
+    if bidi { bidi_line(c, from); if rtl { dx -= hang; } }
+    let to = lay.frags.len;
+    if align == TextAlign.Justify && avail > width { if _justify(from, to, avail - width) && rtl { dx -= avail - width; } }
+    let left = st.l - c.x + dx;
+    for i in from..to {
+        let r = lay.frags.at(i); let b = r.box;
+        r.x += left;
+        var y = base + r.y + st.subs.at(r.sub).dy;
+        if (r.flags & Fg.Atom) != 0 { r.y = y; b.x = r.x; b.y = y; if (b.flags & Bf.Rel) != 0 { lay_rel(b, st.cw, st.cbh); r.x = b.x; r.y = b.y; } }
+        else {
+            let f = _tb(st, b).font; r.base = y;
+            r.y = y - f.ascent; r.h = f.ascent + f.descent;
+            if b == c.fline { r.w = width - ind; }          // around everything on the line
+            else if (r.flags & Fg.Box) != 0 { r.y -= b.p[0] + b.b[0]; r.h += lay_vpb(b); }
+        }
+        if st.rel {
+            var q = (r.flags & Fg.Box) != 0 ? b : b.parent;
+            var ox = 0.0; var oy = 0.0;
+            while q != c && q != null { if (q.flags & Bf.Rel) != 0 { lay_shift(q, st.cw, st.cbh, &ox, &oy); } q = q.parent; }
+            r.x += ox; r.y += oy; r.base += oy;
+            if (r.flags & Fg.Atom) != 0 { b.x += ox; b.y += oy; }
+        }
+    }
+    // static positions: beside the text before them; blocks (3, 4): below it, or where the line begins if there is none
+    for q in st.i..min(k, st.items.len) {
+        let b = st.items[q].box;
+        if st.items[q].kind != It.Abs || b.sflags == 0 { continue; }
+        if b.sflags == 1 { b.sx = rtl ? left + x - (b.sx - ind) : left + b.sx; } else { b.sx = (rtl ? st.cx + st.cw : st.cx) - c.x; }
+        b.sy = st.y - c.y + (b.sflags == 3 ? asc + desc : 0.0); b.sflags = 0;
+    }
+    lay.lines.push(LineBox { y: st.y - c.y, h: asc + desc, base: base, a: from - st.fbase, b: to - st.fbase });
+    return asc + desc;
+}
+fn _justify(from: i32, to: i32, room: f64) -> bool {
+    var n = 0;
+    for i in from..to { let r = lay.frags.at(i); if (r.flags & Fg.Text) != 0 { r.h = _spaces(r.box, r.a, r.b); n += r.h as i32; } }
+    if n == 0 { return false; }
+    let gap = room / n;
+    for i in from..to {                          // inline boxes grow with the text inside
+        let r = lay.frags.at(i);
+        if (r.flags & Fg.Box) == 0 { continue; }
+        var grow = 0.0;
+        for j in i + 1..to { let q = lay.frags.at(j); if (q.flags & Fg.Text) != 0 && q.x + q.w <= r.x + r.w + 0.01 { grow += q.h * gap; } }
+        r.gap = grow;
+    }
+    var acc = 0.0;
+    for i in from..to { let r = lay.frags.at(i); r.x += acc; if (r.flags & Fg.Text) != 0 { acc += r.h * gap; r.w += r.h * gap; r.gap = gap; } else if (r.flags & Fg.Box) != 0 { r.w += r.gap; r.gap = 0; } }
+    return true;
+}
+// text-overflow: ellipsis, and the last line of -webkit-line-clamp (more: text follows, so dots are needed in any case).
+fn _dots(st: *Ifc, from: i32, avail: f64, more: bool) -> bool {
+    var last: *Box = null; var end = 0.0; var cut = -1; let to = lay.frags.len;
+    for i in from..to { let r = lay.frags.at(i); if (r.flags & Fg.Text) != 0 { last = r.box; } }
+    if last == null { return false; }
+    var like: *Frag = null;
+    for i in from..to {
+        let r = lay.frags.at(i);
+        if (r.flags & (Fg.Text | Fg.Atom)) == 0 { continue; }
+        if cut >= 0 { r.flags |= Fg.Gone; r.w = 0; continue; }
+        let t = (r.flags & Fg.Text) != 0 ? r.box : last; let d = lay_dots_w(t);
+        if r.x + r.w <= avail - d + 0.01 { like = r; end = r.x as f64 + r.w; continue; }
+        cut = i;
+        if (r.flags & Fg.Atom) != 0 { if like == null { return false; } r.flags |= Fg.Gone; r.w = 0; continue; }
+        r.b = lay_text_fit(t, r.a, r.b, max(r.pen as f64, 0.0), avail - r.x - d);
+        while r.b > r.a && _blank(t.text[r.b - 1]) { r.b--; }
+        r.w = lay_text_w(t, r.a, r.b, max(r.pen as f64, 0.0));
+        like = r; end = r.x as f64 + r.w;
+    }
+    if cut < 0 && !more { return false; }
+    let b = (like.flags & Fg.Text) != 0 ? like.box : last;
+    let q = _extra(st, b, "\u{2026}", like, end);
+    for i in from..to { let r = lay.frags.at(i); if (r.flags & Fg.Box) != 0 { r.w = min(r.w, max(end + q.w - r.x, 0.0)); } }
+    return true;
+}
+fn lay_dots_w(b: *Box) -> f64 { return b.style.font_size < 1 ? 0.0 : b.font.glyph(0x2026).adv + b.style.letter_spacing; }
+
+// Items up to `to` that take no room on a line.
+fn _skim(st: *Ifc, to: i32) {
+    let c = st.c;
+    let y = (c.flags & Bf.Open) != 0 ? 0.0 : flow_here(st.f) - c.y;
+    let x = (c.style.rtl ? st.cx + st.cw : st.cx) - c.x;
+    for k in st.i..to {
+        let it = &st.items[k]; let b = it.box;
+        match it.kind {
+            It.Float => { if k >= st.fdone { st.fdone = k + 1; lay_float(st.f, c, b, st.cx, st.cw, st.cbh); } }
+            It.Abs => { b.sx = x; b.sy = y; b.sflags = 0; }
+            It.Open => { st.open.push(Opn { box: b }); let r = _push(st, b, x, 0.0, Fg.Box | Fg.First | Fg.Last); r.y = y; r.base = y; if (b.flags & Bf.Rel) != 0 { st.rel = true; } }
+            It.Close => st.open.pop(),
+            else => {}
+        }
+    }
+}
+// text-wrap: balance: the smallest width that needs no more lines than the full one; 0: leave it.
+fn _count_lines(st: *Ifc, w: f64, most: i32) -> i32 {
+    var t = *st; var n = 0; var at = 0;
+    memfill(&t.open, 0, sizeof(Vec<Opn>)); memfill(&t.pend, 0, sizeof(Vec<i32>)); memfill(&t.later, 0, sizeof(Vec<*Box>));
+    t.l = 0; t.r = w; t.dry = true; t.i = 0; t.off = 0; t.first = true; t.even = 0;
+    while n <= most && _rest(&t, &at) == 1 {
+        _find_end(&t); n++;
+        if t.eoff > 0 && t.ei < t.items.len && t.eoff >= t.items[t.ei].b { t.ei++; t.eoff = 0; }
+        if t.i == t.ei && t.off == t.eoff { t.ei++; t.eoff = 0; }
+        t.i = t.ei; t.off = t.eoff; t.first = false;
+        if t.over || t.xt > w + 0.01 && !t.has && w < st.cw { n = most + 1; }
+    }
+    t.open.free(); t.pend.free(); t.later.free();
+    return n;
+}
+fn _even_width(st: *Ifc) -> f64 {
+    for &it in st.items { if it.kind == It.Float || it.kind == It.Block || it.box.style.box_clone { return 0; } }
+    let n = _count_lines(st, st.cw, 10);
+    if n < 2 || n > 10 { return 0; }
+    var lo = st.cw / n; var hi = st.cw;
+    while hi - lo > 1 { let m = floor((lo + hi) / 2); if m <= lo { break; } if _count_lines(st, m, n) <= n { hi = m; } else { lo = m; } }
+    return hi;
+}
+fn _has_float(c: *Box) -> bool { for &it in c.items { if it.kind == It.Float { return true; } } return false; }
+// The lines of the last time, if no float stands beside them now.
+fn _lines_again(f: *Flow, c: *Box) -> bool {
+    flow_resolve(f);
+    if f.y < f.lb || f.y < f.rb { return false; }
+    let d = f.y - c.y - c.ly;
+    if d != 0 { lay_move_contents(c, d); }
+    c.base1 = c.lines[0].base; c.base2 = c.lines[c.lines.len - 1].base;
+    f.y += c.lh;
+    return true;
+}
+// Lays out the inline contents of c in lines. cx, cw: its content box in flow coordinates.
+fn lay_lines(f: *Flow, c: *Box, cx: f64, cw: f64, cbh: f64) {
+    _items(c);
+    if f.clamp == 0 && c.lw == cw && c.lx == cx - c.x && c.lcbh == cbh && (c.lfin || !f.fin) && _lines_again(f, c) { return; }
+    c.lw = -1;
+    var st: Ifc;
+    st.c = c; st.f = f; st.items = c.items; st.cx = cx; st.cw = cw; st.cbh = cbh; st.first = true;
+    st.fbase = lay.frags.len;
+    let lbase = lay.lines.len;
+    var save: Vec<Opn>;
+    for &it in st.items { it.box.f0 = 0; it.box.f1 = 0; if it.kind == It.Open { lay_edges(it.box, cw); } }
+    c.base1 = -1; c.base2 = -1;
+    let even = c.style.text_wrap == 2 && f.fin ? _even_width(&st) : 0.0;
+    var count = 0; var y0 = 0.0; var alone = true;               // alone: nothing but the width has made these lines what they are
+    loop {
+        var at = 0;
+        let what = _rest(&st, &at);
+        if what == 0 { _skim(&st, at); break; }
+        if what == 2 {
+            alone = false;
+            _skim(&st, at);
+            let b = st.items[at].box;
+            lay_child(f, c, b, cx, cw, cbh);
+            if (c.flags & Bf.Open) == 0 {
+                if b.base1 >= 0 && c.base1 < 0 { c.base1 = b.y + b.base1; }
+                if b.base2 >= 0 { c.base2 = b.y + b.base2; }
+            }
+            lay.lines.push(LineBox { y: b.y, h: b.h, a: lay.frags.len - st.fbase, b: lay.frags.len - st.fbase, block: b });
+            var q = b.parent; while q != c && q != null { if (q.flags & Bf.Rel) != 0 { lay_shift(q, cw, cbh, &b.x, &b.y); } q = q.parent; }
+            st.i = at + 1; st.off = 0; st.first = false;
+            continue;
+        }
+        flow_resolve(f);
+        var h = 1.0; var hh = 0.0; var tries = 0;
+        st.y = f.y; if count == 0 { y0 = f.y; }
+        let nf = lay.frags.len;
+        let floats = st.y < f.lb || st.y < f.rb;
+        if floats { alone = false; save.clear(); for o in st.open.items() { save.push(o); } }
+        loop {
+            st.l = cx; st.r = cx + cw;
+            flow_edges(f, st.y, h, &st.l, &st.r);
+            st.narrow = st.l > cx || st.r < cx + cw;
+            if even > 0 { st.even = min(even, st.r - st.l); }
+            _find_end(&st);
+            tries++;
+            if st.over && tries < 300 { let n = flow_next(f, st.y); if n > st.y { st.y = n; continue; } st.narrow = false; }
+            if st.over { st.over = false; st.l = cx; st.r = cx + cw; st.narrow = false; _find_end(&st); }
+            if st.eoff > 0 && st.ei < st.items.len && st.eoff >= st.items[st.ei].b { st.ei++; st.eoff = 0; }
+            if st.eoff == 0 { while st.ei < st.items.len && st.items[st.ei].kind == It.Close { st.ei++; } }
+            if f.clamp > 0 && f.lines == f.clamp - 1 && (st.ei < st.items.len || _goes_on(c)) { st.dots = true; }
+            hh = _make_line(&st);
+            if !floats || hh <= h || tries > 8 { break; }
+            var l = cx; var r = cx + cw;
+            flow_edges(f, st.y, hh, &l, &r);
+            if l <= st.l + 0.01 && r >= st.r - 0.01 { break; }
+            h = hh;                              // the line is higher than thought and touches another float
+            lay.frags.len = nf; lay.lines.len--;
+            st.open.clear(); for o in save.items() { st.open.push(o); }
+        }
+        let ln = lay.lines.last();
+        if c.base1 < 0 { c.base1 = ln.base; }
+        c.base2 = ln.base;
+        f.y = st.y + hh;
+        st.first = false; count++;
+        if f.clamp > 0 { f.lines++; if f.lines == f.clamp { f.cut = f.y; } }
+        if st.later.len > 0 || st.dots || f.clamp > 0 { alone = false; }
+        for b in st.later.items() { flow_float(f, b, f.y, cx, cx + cw); b.x -= c.x; b.y -= c.y; lay_rel(b, cw, cbh); }
+        st.later.clear();
+        var z = st.eoff == 0 ? st.ei - 1 : -1; while z > st.i && st.items[z].kind == It.Close { z--; }
+        if z >= 0 && st.items[z].kind == It.Br && st.items[z].box.style.clear != 0 { f.y = max(f.y, flow_clear(f, st.items[z].box.style.clear)); }           // <br clear=all>
+        if st.i == st.ei && st.off == st.eoff { st.ei++; st.eoff = 0; }           // can't happen; never loop for ever
+        st.i = st.ei; st.off = st.eoff;
+        if st.dots { break; }
+    }
+    // keep what was made
+    let n = lay.frags.len - st.fbase; let nl = lay.lines.len - lbase;
+    if c.frags.len < n { c.frags = arena_array(&lay.arena, null as *Frag, n); }
+    if n > 0 { memcopy(c.frags.ptr, lay.frags.data + st.fbase, n * sizeof(Frag)); }
+    c.frags = slice_of(c.frags.ptr, max(c.frags.len, n));
+    if c.lines.len < nl { c.lines = arena_array(&lay.arena, null as *LineBox, nl); } else { c.lines = c.lines[..nl]; }
+    if nl > 0 { memcopy(c.lines.ptr, lay.lines.data + lbase, nl * sizeof(LineBox)); }
+    lay.frags.len = st.fbase; lay.lines.len = lbase;
+    for i in 0..n {
+        var b = c.frags[i].box;
+        if b.orig != null { b.f0 = i; b.f1 = i + 1; b = b.orig; }
+        while b != c && b != null { if b.f1 == 0 { b.f0 = i; } b.f1 = i + 1; b = b.parent; }
+    }
+    if alone && count > 0 && !_has_float(c) { c.lw = cw; c.lx = cx - c.x; c.ly = y0 - c.y; c.lh = f.y - y0; c.lcbh = cbh; c.lfin = f.fin; }
+    save.free(); st.open.free(); st.subs.free(); st.later.free(); st.pend.free();
+}
+// Is there anything after the paragraph c, up to the box with line-clamp?
+fn _goes_on(c: *Box) -> bool {
+    for var q = c; q != null && ((q.flags & Bf.Anon) != 0 || q.style.line_clamp == 0); q = q.parent {
+        for var k = q.next; k != null; k = k.next { if !lay_out_of_flow(k) && (k.flags & Bf.Space) == 0 { return true; } }
+    }
+    return false;
+}

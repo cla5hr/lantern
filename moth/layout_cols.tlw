@@ -1,0 +1,225 @@
+// Layout, part 8: several columns (columns, column-count, column-width). The contents are laid out as one long strip as
+// wide as a column. The strip is then cut where that hurts nothing (between lines and blocks, not through pictures), and
+// the parts are moved up beside each other. A box that goes on in the next column keeps its place in the first one; for
+// the rest of its background and border there are extra boxes without contents (Bf.Cont).
+// Between two boxes with column-span: all every part of the contents is such a strip of its own.
+import "moth/layout_box.tlw";
+
+struct _Range { a: f64, b: f64 }
+// from, to: what of the strip stands in each column; keep: pieces that stay whole; holes: margins between two boxes, which
+// vanish where a column ends; ends: where a new column is asked for; top: where the strip begins; h: height of the columns
+struct _Cols {
+    b: *Box, n: i32, w: f64, gap: f64, step: f64, x0: f64, top: f64, end: f64, h: f64,
+    from: Vec<f64>, to: Vec<f64>, keep: Vec<_Range>, holes: Vec<_Range>, ends: Vec<f64>
+}
+const COLS_MAX = 500;
+
+fn lay_in_columns(b: *Box) -> bool { let s = b.style; return b.kind == Bk.Block && (b.flags & (Bf.Anon | Bf.Pseudo)) == 0 && (s.columns > 0 || s.column_w.kind == LenKind.Px) && (b.first == null || (b.first.flags & Bf.Legend) == 0); }
+fn _gap(b: *Box, base: f64) -> f64 { let s = b.style; return s.col_gap.kind == LenKind.Px ? lay_gap(&s.col_gap, base) : s.font_size as f64; }
+fn _count(b: *Box, room: f64, gap: f64, w: *f64) -> i32 {
+    let s = b.style; var n = min(s.columns, COLS_MAX);
+    if s.column_w.kind == LenKind.Px {
+        let want = max(lay_sane(s.column_w.px), 1.0);
+        let fit = max(floor(min((room + gap) / (want + gap), COLS_MAX as f64) + 0.001) as i32, 1);
+        n = n > 0 ? min(n, fit) : fit;
+    }
+    n = max(n, 1);
+    *w = max((room - gap * (n - 1)) / n, 0.0);
+    return n;
+}
+// From the least and most width of the contents to that of the box.
+fn lay_cols_minmax(b: *Box, mn: *f64, mx: *f64) {
+    let s = b.style; let gap = _gap(b, 0.0); let n = max(min(s.columns, COLS_MAX), 1);
+    if s.column_w.kind == LenKind.Px { let w = max(s.column_w.px as f64, 1.0); *mn = min(*mn, w); *mx = max(*mx, w) * n + gap * (n - 1); }
+    else { *mn = *mn * n + gap * (n - 1); *mx = *mx * n + gap * (n - 1); }
+}
+
+// ---- where the strip may be cut ------------------------------------------------------------------------------------
+fn _whole(c: *Box) -> bool { return c.kind != Bk.Block || (c.flags & Bf.Clip) != 0 || (c.style.brk & 4) != 0 || lay_in_columns(c); }
+fn _up(c: *Box) -> f64 { return (c.flags & Bf.Rel) != 0 ? c.sy : 0.0; }          // relative boxes are cut as if they were not moved
+fn _marks(q: *_Cols, c: *Box, y: f64) {          // y: where c begins on the strip
+    q.end = max(q.end, y + c.h);                 // what hangs out of its box needs room as well
+    if _whole(c) { q.keep.push(_Range { a: y, b: y + c.h }); return; }
+    if lay_deep() { return; }
+    let head = c.b[0] + c.p[0]; let foot = c.b[2] + c.p[2];
+    if (c.flags & Bf.InlineKids) != 0 {
+        let n = c.lines.len;
+        for i, &l in c.lines {
+            if l.block != null { _marks(q, l.block, y + l.block.y - _up(l.block)); continue; }
+            q.keep.push(_Range { a: i == 0 && head > 0 ? y : y + l.y, b: i == n - 1 && foot > 0 && c.h - l.y - l.h < foot + 1 ? y + c.h : y + l.y + l.h });
+            if (i == 1 || i == n - 1) && i > 0 && c.lines[i - 1].block == null { q.keep.push(_Range { a: y + c.lines[n == 3 ? 0 : i - 1].y, b: y + l.y + l.h }); }          // no single lines at the end or start of a column
+        }
+        for &it in c.items { if it.kind == It.Float { _marks(q, it.box, y + it.box.y - _up(it.box)); } }
+        return;
+    }
+    var prev: *Box = null;
+    for var k = c.first; k != null; k = k.next {
+        if (k.flags & Bf.Abs) != 0 { continue; }
+        let ky = y + k.y - _up(k);
+        if (k.flags & Bf.Float) == 0 {
+            if prev == null { if head > 0 { q.keep.push(_Range { a: y, b: ky + 1 }); } }
+            else { _between(q, prev, y + prev.y - _up(prev), k, ky); }
+            prev = k;
+        }
+        _marks(q, k, ky);
+    }
+}
+fn _between(q: *_Cols, prev: *Box, py: f64, k: *Box, ky: f64) {
+    if (k.style.brk & 1) != 0 || (prev.style.brk & 2) != 0 { q.ends.push(ky); }
+    let e = py + prev.h;
+    if ky > e && k.style.clear == 0 { q.holes.push(_Range { a: e, b: ky }); }
+}
+
+// ---- cutting ---------------------------------------------------------------------------------------------------------
+fn _fill(q: *_Cols, h: f64) -> i32 {             // cuts the strip into columns of height h; returns how many
+    q.from.clear(); q.to.clear();
+    var s = q.top;
+    loop {
+        var y = s + h; var asked = false;
+        for e in q.ends.items() { if e > s + 0.01 && e <= y + 0.01 && e < q.end { y = e; asked = true; } }
+        q.from.push(s);
+        if (y >= q.end - 0.01 && !asked) || q.from.len >= COLS_MAX { q.to.push(q.end); return q.from.len; }
+        var high = y;                            // what is higher than a column stands out below it
+        loop {
+            var again = false;
+            for &k in q.keep.items() {
+                if k.a >= y - 0.01 || k.b <= y + 0.01 { continue; }
+                if k.a > s + 0.01 { y = k.a; again = true; } else if k.b - k.a > h { high = max(high, k.b); }
+            }
+            if !again { break; }
+        }
+        if y <= s + 0.01 { y = s + h; }
+        if high > y { y = high; for &k in q.keep.items() { if k.a > s + 0.01 && k.a < y && k.b > y + 0.01 { y = k.a; } } }
+        var next = y;
+        for &o in q.holes.items() { if y >= o.a - 0.01 && y <= o.b + 0.01 { y = min(y, o.a); next = max(next, o.b); } }
+        if next >= q.end - 0.01 { q.to.push(q.end); return q.from.len; }
+        q.to.push(max(y, s)); s = max(next, s + 0.02);
+    }
+}
+fn _balance(q: *_Cols) -> f64 {                  // the least height for which the columns there are will do
+    var h = (q.end - q.top) / q.n;
+    for &k in q.keep.items() { h = max(h, min(k.b - k.a, q.end - q.top)); }
+    var tries = 0;
+    while _fill(q, h) > q.n && tries < 400 {
+        tries++;
+        var more = 1e9;                          // the least that would let one of the columns take another piece
+        for i in 0..q.from.len - 1 { let e = *q.from.at(i) + h; for &k in q.keep.items() { if k.b > e + 0.01 { more = min(more, k.b - e); } } }
+        h += max(min(more, max(h, 1.0)), 0.1);
+    }
+    var used = 0.0;
+    for i in 0..q.from.len { used = max(used, *q.to.at(i) - *q.from.at(i)); }
+    return min(h, used);
+}
+
+// ---- moving the parts --------------------------------------------------------------------------------------------------
+fn _col_at(q: *_Cols, y: f64) -> i32 { var k = q.from.len - 1; while k > 0 && *q.from.at(k) > y + 0.01 { k--; } return k; }
+fn _extra_box(q: *_Cols, before: *Box, node: *Node, s: *Style) -> *Box {
+    let e = arena_new(&lay.arena, null as *Box);
+    e.kind = Bk.Block; e.node = node; e.style = s; e.font = style_font(s); e.flags = Bf.Cont | Bf.Bfc | Bf.Sized; e.base1 = -1; e.base2 = -1; e.kw = -1; e.seq = before != null ? before.seq : q.b.seq;
+    e.fr = q.b.wm; e.wm = q.b.wm; e.parent = q.b; e.next = before; e.prev = before != null ? before.prev : q.b.last;
+    if e.prev != null { e.prev.next = e; } else { q.b.first = e; }
+    if before != null { before.prev = e; } else { q.b.last = e; }
+    return e;
+}
+fn _shows(s: *Style) -> bool { return (s.bg_color >> 24) != 0 || s.nbg > 0 || s.nshadow > 0 || s.border_width[0] + s.border_width[1] + s.border_width[2] + s.border_width[3] > 0; }
+// c, in column k on the strip at y, reaches over the end of its column. x: its place in q.b.
+fn _cut(q: *_Cols, c: *Box, y: f64, k: i32, x: f64, top: *Box) {
+    let end = y + c.h; let last = _col_at(q, end - 0.02);
+    if last <= k { return; }
+    if _shows(c.style) {
+        for i in k + 1..last + 1 {
+            let e = _extra_box(q, top, c.node, c.style); let from = *q.from.at(i);
+            e.x = x + q.step * (i - k); e.y = q.top; e.w = c.w; e.h = i == last ? end - from : q.h;
+            for j in 0..4 { e.b[j] = c.b[j]; e.p[j] = c.p[j]; }
+            if !c.style.box_clone { e.b[0] = 0; e.p[0] = 0; if i < last { e.b[2] = 0; e.p[2] = 0; } }
+        }
+        if !c.style.box_clone { c.b[2] = 0; c.p[2] = 0; }
+    }
+    c.h = max(*q.from.at(k) + q.h - y, 0.0);
+}
+// One box of the contents. y: its place on the strip; pk: the column of its parent; px: x of the parent in q.b.
+fn _move(q: *_Cols, c: *Box, y: f64, pk: i32, px: f64, top: *Box) {
+    let k = _col_at(q, y);
+    if k != pk { c.x += q.step * (k - pk); c.y += *q.from.at(pk) - *q.from.at(k); }
+    if _whole(c) { return; }
+    let x = px + c.x; let h = c.h;
+    if y + h > *q.to.at(k) + 0.02 { _cut(q, c, y, k, x, top); }
+    _spread(q, c, y, k, x, top);
+}
+fn _spread(q: *_Cols, c: *Box, y: f64, k: i32, x: f64, top: *Box) {
+    if lay_deep() { return; }
+    c.kw = -1; c.lw = -1; c.mn = 0;                         // not what lay_box made any more
+    if (c.flags & Bf.InlineKids) != 0 {
+        for &l in c.lines {
+            if l.block != null { let to = l.block; let was = to.y; _move(q, to, y + to.y - _up(to), k, x, top); l.y += to.y - was; continue; }
+            let j = _col_at(q, y + l.y);
+            if j == k { continue; }
+            let dx = q.step * (j - k); let dy = *q.from.at(k) - *q.from.at(j);
+            l.y += dy; l.base += dy;
+            for i in l.a..l.b { let r = &c.frags[i]; r.x += dx; r.y += dy; r.base += dy; if (r.flags & Fg.Atom) != 0 { r.box.x += dx; r.box.y += dy; } }
+        }
+        for &it in c.items { if it.kind == It.Float { _move(q, it.box, y + it.box.y - _up(it.box), k, x, top); } else if it.kind == It.Abs { _move_static(q, it.box, y, k); } }
+        return;
+    }
+    for var i = c.first; i != null; i = i.next { if (i.flags & Bf.Abs) != 0 { _move_static(q, i, y, k); } else { _move(q, i, y + i.y - _up(i), k, x, top); } }
+}
+fn _move_static(q: *_Cols, c: *Box, y: f64, k: i32) { let j = _col_at(q, y + c.sy); c.sx += q.step * (j - k); c.sy += *q.from.at(k) - *q.from.at(j); }
+
+// ---- the box itself ------------------------------------------------------------------------------------------------------
+fn _spans(c: *Box) -> bool { return c.style.column_all && !lay_out_of_flow(c); }
+fn lay_cols(b: *Box, fh: f64, cbh: f64, fin: bool) {
+    let s = b.style; let x = b.x; let y0 = b.y;
+    for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Cont) != 0 { if c.prev != null { c.prev.next = c.next; } else { b.first = c.next; } if c.next != null { c.next.prev = c.prev; } else { b.last = c.prev; } } }          // from the last time
+    b.x = 0; b.y = 0; b.gy = 0;
+    var q: _Cols;
+    let room = max(b.w - lay_hpb(b), 0.0);
+    q.b = b; q.gap = _gap(b, room); q.n = _count(b, room, q.gap, &q.w); q.x0 = b.b[3] + b.p[3];
+    q.step = q.w + q.gap; if s.rtl { q.x0 += room - q.w; q.step = -q.step; }
+    let kh = lay_kids_cbh(b, fh, cbh); let top = b.b[0] + b.p[0];
+    var most = kh;                               // the height that must not be exceeded
+    if most < 0 { let m = lay_len_h(b, &s.max_height, cbh); if m >= 0 { most = max(m - lay_vpb(b), 0.0); } }
+    var y = top; var c = b.first;
+    while c != null {
+        var f: Flow;
+        f.fin = true; f.y = y;                   // the lines are needed in any case
+        if _spans(c) {
+            while c != null && (_spans(c) || (c.flags & Bf.Abs) != 0) { lay_child(&f, b, c, b.b[3] + b.p[3], room, kh); c = c.next; }
+            y = max(flow_settle(&f), max(f.lb, f.rb)); flow_free(&f);
+            continue;
+        }
+        let from = c; var prev: *Box = null;
+        while c != null && !_spans(c) { lay_child(&f, b, c, q.x0, q.w, kh); c = c.next; }
+        let margin = f.pos + f.neg;
+        let low = max(flow_settle(&f), max(f.lb, f.rb)); flow_free(&f);
+        q.top = y; q.end = max(low - max(margin, 0.0), max(f.lb, f.rb)); q.keep.clear(); q.holes.clear(); q.ends.clear();
+        for var k = from; k != c; k = k.next {
+            if (k.flags & Bf.Abs) != 0 { continue; }
+            let ky = k.y - _up(k);
+            if (k.flags & Bf.Float) == 0 { if prev != null { _between(&q, prev, prev.y - _up(prev), k, ky); } prev = k; }
+            _marks(&q, k, ky);
+        }
+        let left = most >= 0 ? max(most - (y - top), 1.0) : -1.0;          // height there still is
+        if q.end - q.top < 0.01 { y = low; continue; }
+        if s.column_fill == 1 && c == null { q.h = left >= 0 ? (kh >= 0 ? left : min(left, q.end - q.top)) : 1e7; _fill(&q, q.h); if left < 0 { q.h = 0; for i in 0..q.from.len { q.h = max(q.h, *q.to.at(i) - *q.from.at(i)); } } }
+        else { q.h = _balance(&q); if left >= 0 && q.h > left { q.h = left; _fill(&q, q.h); } }
+        if q.h < 0.02 { y = low; continue; }
+        if fin {
+            var k = from;
+            while k != c { let next = k.next; if (k.flags & Bf.Abs) != 0 { _move_static(&q, k, 0.0, 0); } else { _move(&q, k, k.y - _up(k), 0, 0.0, k); } k = next; }
+            if s.rule_width > 0 && s.rule_style > BorderStyle.Hidden {
+                for i in 1..q.from.len {
+                    let rs = arena_new(&lay.arena, null as *Style); style_initial(rs);
+                    rs.color = s.color; rs.visible = s.visible; rs.border_width[3] = s.rule_width; rs.border_style[3] = s.rule_style; rs.border_color[3] = s.rule_color;
+                    let e = _extra_box(&q, from, null, rs);
+                    e.b[3] = s.rule_width; e.w = s.rule_width; e.h = q.h; e.y = q.top; e.x = q.x0 + q.step * i + (s.rtl ? q.w + (q.gap - e.w) / 2 : -(q.gap + e.w) / 2);
+                }
+            }
+        }
+        let tail = *q.to.last() - *q.from.last() + max(margin, 0.0);          // the last margin counts in the last column
+        y += max(q.h, left >= 0 ? min(tail, left) : tail);
+    }
+    lay_baselines(b);
+    b.h = lay_final_h(b, y + b.b[2] + b.p[2], fh, cbh);
+    b.x = x; b.y = y0;
+    q.from.free(); q.to.free(); q.keep.free(); q.holes.free(); q.ends.free();
+}

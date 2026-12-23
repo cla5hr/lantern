@@ -1,0 +1,97 @@
+// Writes PNG files: for canvas.toDataURL and toBlob. Deflate with matches and fixed codes, one filter per row
+// chosen by the usual rule of thumb (smallest sum of absolute differences).
+import "lib/std.tlw";
+import "lib/inflate.tlw";
+
+struct _Bits { out: *Vec<u8>, v: u32, n: i32 }
+fn _bits(b: *_Bits, v: i32, n: i32) {            // n <= 16, lowest bit first
+    b.v |= v as u32 << b.n; b.n += n;
+    while b.n >= 8 { b.out.push(b.v & 255); b.v >>= 8; b.n -= 8; }
+}
+fn _rev(v: i32, n: i32) -> i32 { var r = 0; var x = v; for i in 0..n { r = r << 1 | (x & 1); x >>= 1; } return r; }
+fn _sym(b: *_Bits, s: i32) {                     // literal/length symbol in the fixed code
+    if s < 144 { _bits(b, _rev(48 + s, 8), 8); } else if s < 256 { _bits(b, _rev(400 + s - 144, 9), 9); } else if s < 280 { _bits(b, _rev(s - 256, 7), 7); } else { _bits(b, _rev(192 + s - 280, 8), 8); }
+}
+const _LB: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const _LX: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const _DB: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const _HASH = 32768;
+fn deflate_zlib(s: []u8, out: *Vec<u8>) {        // appends s, compressed, in zlib format
+    out.push(0x78); out.push(0x5E);
+    var b = _Bits { out: out };
+    _bits(&b, 1, 1); _bits(&b, 1, 2);            // one last block, fixed codes
+    let head = new [_HASH]i32; let prev = new [32768]i32;
+    defer free(head); defer free(prev);
+    var i = 0;
+    while i < s.len {
+        var len = 0; var dist = 0;
+        if i + 4 <= s.len {
+            let h = ((s.ptr[i] as u32 | s.ptr[i + 1] as u32 << 8 | s.ptr[i + 2] as u32 << 16 | s.ptr[i + 3] as u32 << 24) * 0x9E3779B1 >> 17) as i32;
+            var c = head.ptr[h]; var tries = 12; let most = min(258, s.len - i);
+            while c > 0 && i - (c - 1) <= 32768 && tries > 0 {
+                let j = c - 1;
+                if len == 0 || s.ptr[j + len] == s.ptr[i + len] { var k = 0; while k < most && s.ptr[j + k] == s.ptr[i + k] { k++; } if k > len { len = k; dist = i - j; if k == most { break; } } }
+                let q = prev.ptr[j & 32767];
+                if q >= c { break; }
+                c = q; tries--;
+            }
+            prev.ptr[i & 32767] = head.ptr[h]; head.ptr[h] = i + 1;
+        }
+        if len < 4 { _sym(&b, s.ptr[i]); i++; continue; }
+        var k = 28; while _LB[k] > len { k--; }
+        _sym(&b, 257 + k); _bits(&b, len - _LB[k], _LX[k]);
+        var d = 29; while _DB[d] > dist { d--; }
+        _bits(&b, _rev(d, 5), 5);
+        let x = d < 4 ? 0 : d / 2 - 1; let rest = dist - _DB[d];
+        _bits(&b, rest & 255, min(x, 8)); if x > 8 { _bits(&b, rest >> 8, x - 8); }
+        // remember a few places inside the match, enough for flat areas
+        let end = i + len; i++;
+        var n = 0;
+        while i < end { if n < 16 && i + 4 <= s.len { let h = ((s.ptr[i] as u32 | s.ptr[i + 1] as u32 << 8 | s.ptr[i + 2] as u32 << 16 | s.ptr[i + 3] as u32 << 24) * 0x9E3779B1 >> 17) as i32; prev.ptr[i & 32767] = head.ptr[h]; head.ptr[h] = i + 1; n++; } i++; }
+    }
+    _sym(&b, 256);
+    if b.n > 0 { _bits(&b, 0, 8 - b.n); }
+    _be(out, adler32(s));
+}
+fn _be(out: *Vec<u8>, v: u32) { out.push((v >> 24) as i32); out.push((v >> 16 & 255) as i32); out.push((v >> 8 & 255) as i32); out.push((v & 255) as i32); }
+fn _chunk(out: *Vec<u8>, name: str, data: []u8) {
+    _be(out, data.len as u32);
+    let at = out.len;
+    for c in name { out.push(c); }
+    out.reserve(out.len + data.len + 8);
+    memcopy(out.data + out.len, data, data.len); out.len += data.len;
+    _be(out, crc32(0, slice_of(out.data + at, out.len - at)));
+}
+fn png_encode(px: *u32, w: i32, h: i32, out: *Vec<u8>) {     // px: 0xAABBGGRR, not premultiplied
+    var opaque = true;
+    for i in 0..w * h { if px[i] >> 24 != 255 { opaque = false; break; } }
+    let bpp = opaque ? 3 : 4; let row = w * bpp;
+    let raw_ = new [(row + 1) * h]u8; let line = new [row * 6]u8;        // two rows of pixels, four filtered ones
+    defer free(raw_); defer free(line);
+    var cur = line.ptr; var up = line.ptr + row;
+    for y in 0..h {
+        for x in 0..w { let c = px[y * w + x]; let p = cur + x * bpp; p[0] = c & 255; p[1] = c >> 8 & 255; p[2] = c >> 16 & 255; if !opaque { p[3] = c >> 24; } }
+        var best = 0; var low = 0x7FFFFFFF;
+        for f in 0..4 {                          // none, left, up, average … and Paeth instead of average
+            let o = line.ptr + row * (2 + f); var sum = 0;
+            for x in 0..row {
+                let a: i32 = x >= bpp ? cur[x - bpp] as i32 : 0; let b: i32 = up[x]; var g = 0;
+                if f == 1 { g = a; } else if f == 2 { g = b; } else if f == 3 { let c: i32 = x >= bpp ? up[x - bpp] as i32 : 0; let pa = abs(b - c); let pb = abs(a - c); let pc = abs(a + b - 2 * c); g = pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+                let v = (cur[x] - g) & 255;
+                o[x] = v; sum += v < 128 ? v : 256 - v;
+            }
+            if sum < low { low = sum; best = f; }
+        }
+        let q = raw_.ptr + (row + 1) * y;
+        q[0] = best == 3 ? 4 : best;
+        memcopy(q + 1, line.ptr + row * (2 + best), row);
+        let t = cur; cur = up; up = t;
+    }
+    for c in [0x89, 'P', 'N', 'G', 13, 10, 26, 10] { out.push(c); }
+    var head: Vec<u8>; _be(&head, w as u32); _be(&head, h as u32);
+    head.push(8); head.push(opaque ? 2 : 6); head.push(0); head.push(0); head.push(0);
+    _chunk(out, "IHDR", head.items()); head.free();
+    var z: Vec<u8>; deflate_zlib(raw_, &z);
+    _chunk(out, "IDAT", z.items()); z.free();
+    _chunk(out, "IEND", null);
+}

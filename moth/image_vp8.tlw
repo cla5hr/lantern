@@ -1,0 +1,411 @@
+// Lossy WebP: one VP8 key frame. Every macroblock (16x16) is guessed from its neighbours, corrected by what the
+// file says, and at the end the edges between blocks are smoothed. The result matches the format bit by bit.
+import "lib/std.tlw";
+import "moth/dom.tlw";
+import "moth/image.tlw";
+import "moth/image_vp8_tab.tlw";
+
+// ---- bits: each has its own probability -----------------------------------------------------------------------------
+struct _Bits { b: *u8, at: i32, end: i32, value: u32, range: i32, n: i32 }       // n: bits of value below the 8 that are compared
+fn _open(d: *_Bits, b: []u8) { *d = _Bits { b: b.ptr, end: b.len, range: 255, n: -8 }; }
+fn _more(d: *_Bits) {
+    let a = d.at; var v: u32 = 0;
+    if a + 1 < d.end { v = (d.b[a] as u32) << 8 | d.b[a + 1]; } else if a < d.end { v = (d.b[a] as u32) << 8; }
+    d.value = d.value << 16 | v; d.at = a + 2; d.n += 16;
+}
+fn _bit(d: *_Bits, p: i32) -> i32 {
+    if d.n < 0 { _more(d); }
+    let split = 1 + ((d.range - 1) * p >> 8); let big = (split as u32) << d.n;
+    var r = 0; var left = split;
+    if d.value >= big { d.value -= big; left = d.range - split; r = 1; }
+    if left < 128 { let s = clz(left) - 24; left <<= s; d.n -= s; }
+    d.range = left;
+    return r;
+}
+fn _num(d: *_Bits, k: i32) -> i32 { var v = 0; for i in 0..k { v = v << 1 | _bit(d, 128); } return v; }
+fn _snum(d: *_Bits, k: i32) -> i32 { let v = _num(d, k); return _bit(d, 128) != 0 ? -v : v; }
+fn _opt(d: *_Bits, k: i32) -> i32 { return _bit(d, 128) != 0 ? _snum(d, k) : 0; }
+fn _ended(d: *_Bits) -> bool { return d.at > d.end + 4; }                // nothing but made-up zeros any more
+
+// ---- the frame ------------------------------------------------------------------------------------------------------
+struct _Steps { y1: [2]i32, y2: [2]i32, uv: [2]i32 }                     // for the first and the other coefficients
+struct _Frame {
+    w: i32, h: i32, mw: i32, mh: i32, ys: i32, us: i32,
+    all: []u8, y: *u8, u: *u8, v: *u8,           // planes with a row above and a column on the left of what is known there
+    prob: [1056]u8, step: [4]_Steps,
+    seg: bool, segmap: bool, segabs: bool, segq: [4]i32, segf: [4]i32, segp: [3]i32,
+    simple: bool, level: i32, sharp: i32, delta: bool, refd: [4]i32, moded: [4]i32,
+    skip: i32,                                   // probability, or -1
+    limit: []u8,                                 // per macroblock: level << 1 | inner edges too
+    above: []u8, left: [4]u8,                    // modes of the 4x4 blocks next to this one
+    nzt: []u8, nzl: [9]u8,                       // were there coefficients in the blocks above (9 per macroblock) and on the left
+    co: [400]i16, modes: [16]u8, nz: [25]i32
+}
+enum _B { Dc, Tm, Ve, He, Rd, Vr, Ld, Vl, Hd, Hu }
+
+fn vp8_size(b: []u8, w: *i32, h: *i32) -> bool {
+    if b.len < 10 || (b[0] & 1) != 0 || b[3] != 0x9D || b[4] != 1 || b[5] != 0x2A { return false; }
+    *w = (b[6] | b[7] << 8) & 0x3FFF; *h = (b[8] | b[9] << 8) & 0x3FFF;
+    return true;
+}
+// null if hopeless. If the end of the file is missing, the lower part stays see-through.
+fn vp8_decode(b: []u8) -> *Image {
+    var w: i32; var h: i32;
+    if !vp8_size(b, &w, &h) || !image_size_ok(w, h) || !image_room(w as f64 * h * 6) { return null; }
+    let first = (b[0] | b[1] << 8 | b[2] << 16) >> 5;
+    if first > b.len - 10 { return null; }
+    let f = new _Frame { w: w, h: h, mw: (w + 15) / 16, mh: (h + 15) / 16, skip: -1 };
+    var d: _Bits; _open(&d, b[10..10 + first]);
+    var part: [8]_Bits;
+    let np = _header(f, &d, b[10 + first..], &part);
+    var im: *Image = null;
+    if np > 0 {
+        f.ys = f.mw * 16 + 32; f.us = f.mw * 8 + 32;
+        let rows = f.mh * 16 + 1; let urows = f.mh * 8 + 1;
+        f.all = new [f.ys * rows + 2 * f.us * urows]u8;
+        f.y = f.all.ptr + (f.ys + 16); f.u = f.all.ptr + (f.ys * rows + f.us + 16); f.v = f.u + f.us * urows;
+        _borders(f.y, f.ys, rows - 1); _borders(f.u, f.us, urows - 1); _borders(f.v, f.us, urows - 1);
+        f.limit = new [f.mw * f.mh]u8; f.above = new [f.mw * 4]u8; f.nzt = new [f.mw * 9]u8;
+        var rows_ok = 0;
+        while rows_ok < f.mh {
+            let q = &part[rows_ok & (np - 1)];
+            if !_row(f, &d, q, rows_ok) { break; }
+            rows_ok++;
+        }
+        if rows_ok > 0 {
+            if f.level > 0 { for y in 0..rows_ok { for x in 0..f.mw { _smooth(f, x, y); } } }
+            im = image_make(w, h);
+            _colors(f, im, min(rows_ok * 16, h));
+        }
+    }
+    free(f.all); free(f.limit); free(f.above); free(f.nzt); free(f);
+    return im;
+}
+fn _borders(p: *u8, s: i32, rows: i32) { memfill(p - s - 16, 127, s); for y in 0..rows { p[y * s - 1] = 129; } }
+fn _header(f: *_Frame, d: *_Bits, rest: []u8, part: *[8]_Bits) -> i32 {      // number of partitions, 0 = broken
+    _num(d, 2);                                  // colour space, clamping: no meaning for pictures
+    f.seg = _bit(d, 128) != 0;
+    for i in 0..3 { f.segp[i] = 255; }
+    if f.seg {
+        f.segmap = _bit(d, 128) != 0;
+        if _bit(d, 128) != 0 {
+            f.segabs = _bit(d, 128) != 0;
+            for i in 0..4 { f.segq[i] = _opt(d, 7); }
+            for i in 0..4 { f.segf[i] = _opt(d, 6); }
+        }
+        if f.segmap { for i in 0..3 { if _bit(d, 128) != 0 { f.segp[i] = _num(d, 8); } } }
+    }
+    f.simple = _bit(d, 128) != 0; f.level = _num(d, 6); f.sharp = _num(d, 3);
+    f.delta = _bit(d, 128) != 0;
+    if f.delta && _bit(d, 128) != 0 {
+        for i in 0..4 { if _bit(d, 128) != 0 { f.refd[i] = _snum(d, 6); } }
+        for i in 0..4 { if _bit(d, 128) != 0 { f.moded[i] = _snum(d, 6); } }
+    }
+    let np = 1 << _num(d, 2);
+    if rest.len < (np - 1) * 3 { return 0; }
+    var at = (np - 1) * 3;
+    for i in 0..np {
+        var n = rest.len - at;
+        if i < np - 1 { n = min(n, rest[i * 3] | rest[i * 3 + 1] << 8 | rest[i * 3 + 2] << 16); }
+        _open(&(*part)[i], rest[at..at + n]); at += n;
+    }
+    let q = _num(d, 7); let a = _opt(d, 4); let b = _opt(d, 4); let c = _opt(d, 4); let e = _opt(d, 4); let g = _opt(d, 4);
+    for i in 0..4 {
+        let k = f.seg ? (f.segabs ? f.segq[i] : f.segq[i] + q) : q; let s = &f.step[i];
+        s.y1[0] = VP8_DC[_q(k + a)]; s.y1[1] = VP8_AC[_q(k)];
+        s.y2[0] = VP8_DC[_q(k + b)] * 2; s.y2[1] = max(VP8_AC[_q(k + c)] * 155 / 100, 8);
+        s.uv[0] = VP8_DC[min(_q(k + e), 117)]; s.uv[1] = VP8_AC[_q(k + g)];
+    }
+    _bit(d, 128);                                // is for the next frame, there is none
+    for i in 0..1056 { f.prob[i] = _bit(d, VP8_UPDATE[i]) != 0 ? _num(d, 8) : VP8_COEF[i] as i32; }
+    if _bit(d, 128) != 0 { f.skip = _num(d, 8); }
+    return _ended(d) ? 0 : np;
+}
+fn _q(v: i32) -> i32 { return v < 0 ? 0 : v > 127 ? 127 : v; }
+
+fn _row(f: *_Frame, d: *_Bits, q: *_Bits, my: i32) -> bool {              // false: the data ends in this row
+    for i in 0..4 { f.left[i] = 0; }
+    for i in 0..9 { f.nzl[i] = 0; }
+    for mx in 0..f.mw {
+        var s = 0;
+        if f.segmap { s = _bit(d, f.segp[0]) == 0 ? _bit(d, f.segp[1]) : _bit(d, f.segp[2]) + 2; }
+        let skip = f.skip >= 0 && _bit(d, f.skip) != 0;
+        let up = &f.above[mx * 4] as *u8;
+        var big = -1;                            // mode of the whole block, or -1: sixteen modes
+        if _bit(d, 145) != 0 {
+            big = _bit(d, 156) != 0 ? (_bit(d, 128) != 0 ? _B.Tm : _B.He) : (_bit(d, 163) != 0 ? _B.Ve : _B.Dc);
+            for i in 0..4 { up[i] = big; f.left[i] = big; }
+        } else {
+            for y in 0..4 { var l = f.left[y] as i32; for x in 0..4 { l = _mode(d, up[x], l); up[x] = l; f.modes[y * 4 + x] = l; } f.left[y] = l; }
+        }
+        let uv = _bit(d, 142) == 0 ? _B.Dc : _bit(d, 114) == 0 ? _B.Ve : _bit(d, 183) != 0 ? _B.Tm : _B.He;
+        if _ended(d) { return false; }
+        var some = false;
+        if !skip { some = _coeffs(f, q, &f.step[s], mx, big >= 0); if _ended(q) { return false; } }
+        else { let t = &f.nzt[mx * 9] as *u8; for i in 0..(big >= 0 ? 9 : 8) { t[i] = 0; f.nzl[i] = 0; } }
+        _paint(f, mx, my, big, uv, some);
+        var l = f.seg ? (f.segabs ? f.segf[s] : f.segf[s] + f.level) : f.level;
+        if f.delta { l += f.refd[0]; if big < 0 { l += f.moded[0]; } }
+        l = l < 0 ? 0 : l > 63 ? 63 : l;
+        f.limit[my * f.mw + mx] = l << 1 | (some || big < 0 ? 1 : 0);
+    }
+    // the block below the last one also looks to the right
+    let e = f.y + ((my * 16 + 15) * f.ys + f.mw * 16);
+    for i in 0..4 { e[i] = e[-1]; }
+    return true;
+}
+fn _mode(d: *_Bits, a: i32, l: i32) -> i32 {
+    let p = &VP8_MODES[(a * 10 + l) * 9] as *u8;
+    if _bit(d, p[0]) == 0 { return _B.Dc; }
+    if _bit(d, p[1]) == 0 { return _B.Tm; }
+    if _bit(d, p[2]) == 0 { return _B.Ve; }
+    if _bit(d, p[3]) == 0 { return _bit(d, p[4]) == 0 ? _B.He : _bit(d, p[5]) == 0 ? _B.Rd : _B.Vr; }
+    if _bit(d, p[6]) == 0 { return _B.Ld; }
+    if _bit(d, p[7]) == 0 { return _B.Vl; }
+    return _bit(d, p[8]) == 0 ? _B.Hd : _B.Hu;
+}
+
+// ---- coefficients ---------------------------------------------------------------------------------------------------
+const _BAND: [17]u8 = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+const _ZIG: [16]u8 = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+const _CAT: [48]u8 = [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0, 176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0, 180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0];
+fn _large(d: *_Bits, p: *u8) -> i32 {
+    if _bit(d, p[3]) == 0 { return _bit(d, p[4]) == 0 ? 2 : 3 + _bit(d, p[5]); }
+    if _bit(d, p[6]) == 0 {
+        if _bit(d, p[7]) == 0 { return 5 + _bit(d, 159); }
+        let v = 7 + 2 * _bit(d, 165);
+        return v + _bit(d, 145);
+    }
+    let a = _bit(d, p[8]); let k = 2 * a + _bit(d, p[9 + a]);
+    var v = 0; var i = k * 12;
+    while _CAT[i] != 0 { v = v + v + _bit(d, _CAT[i]); i++; }
+    return v + 3 + (8 << k);
+}
+fn _block(d: *_Bits, t: *u8, ctx: i32, from: i32, step: *[2]i32, out: *i16) -> i32 {      // place after the last coefficient
+    var n = from; var p = t + _BAND[n] * 33 + ctx * 11;
+    while n < 16 {
+        if _bit(d, p[0]) == 0 { return n; }
+        while _bit(d, p[1]) == 0 { n++; if n == 16 { return 16; } p = t + _BAND[n] * 33; }
+        let next = t + _BAND[n + 1] * 33; var v = 1;
+        if _bit(d, p[2]) == 0 { p = next + 11; } else { v = _large(d, p); p = next + 22; }
+        out[_ZIG[n]] = (_bit(d, 128) != 0 ? -v : v) * (*step)[n > 0 ? 1 : 0];
+        n++;
+    }
+    return 16;
+}
+fn _coeffs(f: *_Frame, d: *_Bits, s: *_Steps, mx: i32, whole: bool) -> bool {      // is there anything?
+    let c = &f.co[0] as *i16; let t = &f.nzt[mx * 9] as *u8; let l = &f.nzl[0] as *u8; let pr = &f.prob[0] as *u8;
+    memfill(c, 0, 800);
+    var any = false; var from = 0; var kind = pr + 3 * 264;
+    if whole {
+        let e = c + 384;
+        let n = _block(d, pr + 264, t[8] + l[8], 0, &s.y2, e);
+        t[8] = n > 0 ? 1 : 0; l[8] = t[8];
+        if n > 1 { _walsh(e, c); } else { let v = (e[0] + 3) >> 3; for i in 0..16 { c[i * 16] = v; } }
+        from = 1; kind = pr;
+    }
+    for y in 0..4 { for x in 0..4 {
+        let o = c + (y * 4 + x) * 16;
+        let n = _block(d, kind, t[x] + l[y], from, &s.y1, o);
+        let z: u8 = n > from ? 1 : 0;
+        t[x] = z; l[y] = z;
+        f.nz[y * 4 + x] = n > 1 ? 2 : o[0] != 0 ? 1 : 0;
+        if n > from || o[0] != 0 { any = true; }
+    } }
+    for k in 0..2 { for y in 0..2 { for x in 0..2 {
+        let i = 16 + k * 4 + y * 2 + x; let o = c + i * 16; let a = 4 + k * 2;
+        let n = _block(d, pr + 2 * 264, t[a + x] + l[a + y], 0, &s.uv, o);
+        t[a + x] = n > 0 ? 1 : 0; l[a + y] = t[a + x];
+        f.nz[i] = n > 1 ? 2 : o[0] != 0 ? 1 : 0;
+        if n > 0 { any = true; }
+    } } }
+    return any;
+}
+fn _walsh(e: *i16, out: *i16) {                  // the averages of the sixteen blocks are coded together
+    var t: [16]i32;
+    for i in 0..4 {
+        let a = e[i] + e[12 + i]; let b = e[4 + i] + e[8 + i]; let c = e[4 + i] - e[8 + i]; let d = e[i] - e[12 + i];
+        t[i] = a + b; t[8 + i] = a - b; t[4 + i] = d + c; t[12 + i] = d - c;
+    }
+    for i in 0..4 {
+        let k = i * 4; let o = out + i * 64;
+        let a = t[k] + 3 + t[k + 3]; let b = t[k + 1] + t[k + 2]; let c = t[k + 1] - t[k + 2]; let d = t[k] + 3 - t[k + 3];
+        o[0] = (a + b) >> 3; o[16] = (d + c) >> 3; o[32] = (a - b) >> 3; o[48] = (d - c) >> 3;
+    }
+}
+
+// ---- guessing and correcting ----------------------------------------------------------------------------------------
+fn _clip(v: i32) -> i32 { return (v & -256) == 0 ? v : v < 0 ? 0 : 255; }
+fn _add(c: *i16, p: *u8, s: i32) {
+    var t: [16]i32;
+    for i in 0..4 {
+        let a = c[i] + c[8 + i]; let b = c[i] - c[8 + i]; let u = c[4 + i] as i32; let v = c[12 + i] as i32;
+        let e = (u * 35468 >> 16) - ((v * 20091 >> 16) + v); let g = (u * 20091 >> 16) + u + (v * 35468 >> 16);
+        t[i * 4] = a + g; t[i * 4 + 1] = b + e; t[i * 4 + 2] = b - e; t[i * 4 + 3] = a - g;
+    }
+    for i in 0..4 {
+        let o = p + i * s; let dc = t[i] + 4; let u = t[4 + i]; let v = t[12 + i];
+        let a = dc + t[8 + i]; let b = dc - t[8 + i];
+        let e = (u * 35468 >> 16) - ((v * 20091 >> 16) + v); let g = (u * 20091 >> 16) + u + (v * 35468 >> 16);
+        o[0] = _clip(o[0] + ((a + g) >> 3)); o[1] = _clip(o[1] + ((b + e) >> 3)); o[2] = _clip(o[2] + ((b - e) >> 3)); o[3] = _clip(o[3] + ((a - g) >> 3));
+    }
+}
+fn _add_dc(v: i32, p: *u8, s: i32) { let k = (v + 4) >> 3; for y in 0..4 { let o = p + y * s; o[0] = _clip(o[0] + k); o[1] = _clip(o[1] + k); o[2] = _clip(o[2] + k); o[3] = _clip(o[3] + k); } }
+fn _fix(f: *_Frame, i: i32, p: *u8, s: i32) { let c = &f.co[i * 16] as *i16; if f.nz[i] == 2 { _add(c, p, s); } else if f.nz[i] == 1 { _add_dc(c[0], p, s); } }
+fn _guess(p: *u8, s: i32, n: i32, mode: i32, mx: i32, my: i32) {          // a square of n
+    let up = p - s;
+    match mode {
+        _B.Dc => {
+            var v = 128; let k = n == 16 ? 4 : 3; var sum = 0;
+            if my > 0 { for i in 0..n { sum += up[i]; } }
+            if mx > 0 { for i in 0..n { sum += p[i * s - 1]; } }
+            if mx > 0 && my > 0 { v = (sum + n) >> (k + 1); } else if mx > 0 || my > 0 { v = (sum + (n >> 1)) >> k; }
+            for y in 0..n { memfill(p + y * s, v, n); }
+        }
+        _B.Ve => { for y in 0..n { memcopy(p + y * s, up, n); } }
+        _B.He => { for y in 0..n { memfill(p + y * s, p[y * s - 1], n); } }
+        else => { for y in 0..n { let o = p + y * s; let k = o[-1] - up[-1]; for x in 0..n { o[x] = _clip(up[x] + k); } } }
+    }
+}
+fn _a2(a: i32, b: i32) -> u8 { return (a + b + 1) >> 1; }
+fn _a3(a: i32, b: i32, c: i32) -> u8 { return (a + 2 * b + c + 2) >> 2; }
+fn _small(p: *u8, s: i32, mode: i32, tr: *u8) {  // 4x4; tr: the four pixels above on the right
+    let up = p - s; let q1 = p + s; let q2 = q1 + s; let q3 = q2 + s;
+    let x = up[-1] as i32; let a = up[0] as i32; let b = up[1] as i32; let c = up[2] as i32; let d = up[3] as i32;
+    let i = p[-1] as i32; let j = q1[-1] as i32; let k = q2[-1] as i32; let l = q3[-1] as i32;
+    match mode {
+        _B.Dc => { let v = (a + b + c + d + i + j + k + l + 4) >> 3; for y in 0..4 { memfill(p + y * s, v, 4); } }
+        _B.Tm => { for y in 0..4 { let o = p + y * s; let e = o[-1] - x; o[0] = _clip(a + e); o[1] = _clip(b + e); o[2] = _clip(c + e); o[3] = _clip(d + e); } }
+        _B.Ve => { p[0] = _a3(x, a, b); p[1] = _a3(a, b, c); p[2] = _a3(b, c, d); p[3] = _a3(c, d, tr[0]); for y in 1..4 { memcopy(p + y * s, p, 4); } }
+        _B.He => { memfill(p, _a3(x, i, j), 4); memfill(q1, _a3(i, j, k), 4); memfill(q2, _a3(j, k, l), 4); memfill(q3, _a3(k, l, l), 4); }
+        _B.Rd => {
+            q3[0] = _a3(j, k, l); q3[1] = _a3(i, j, k); q2[0] = q3[1]; q3[2] = _a3(x, i, j); q2[1] = q3[2]; q1[0] = q3[2];
+            q3[3] = _a3(a, x, i); q2[2] = q3[3]; q1[1] = q3[3]; p[0] = q3[3];
+            q2[3] = _a3(b, a, x); q1[2] = q2[3]; p[1] = q2[3]; q1[3] = _a3(c, b, a); p[2] = q1[3]; p[3] = _a3(d, c, b);
+        }
+        _B.Vr => {
+            p[0] = _a2(x, a); q2[1] = p[0]; p[1] = _a2(a, b); q2[2] = p[1]; p[2] = _a2(b, c); q2[3] = p[2]; p[3] = _a2(c, d);
+            q3[0] = _a3(k, j, i); q2[0] = _a3(j, i, x); q1[0] = _a3(i, x, a); q3[1] = q1[0]; q1[1] = _a3(x, a, b); q3[2] = q1[1];
+            q1[2] = _a3(a, b, c); q3[3] = q1[2]; q1[3] = _a3(b, c, d);
+        }
+        _B.Ld, _B.Vl => {
+            let e = tr[0] as i32; let g = tr[1] as i32; let h = tr[2] as i32; let m = tr[3] as i32;
+            if mode == _B.Ld {
+                p[0] = _a3(a, b, c); p[1] = _a3(b, c, d); q1[0] = p[1]; p[2] = _a3(c, d, e); q1[1] = p[2]; q2[0] = p[2];
+                p[3] = _a3(d, e, g); q1[2] = p[3]; q2[1] = p[3]; q3[0] = p[3]; q1[3] = _a3(e, g, h); q2[2] = q1[3]; q3[1] = q1[3];
+                q2[3] = _a3(g, h, m); q3[2] = q2[3]; q3[3] = _a3(h, m, m);
+            } else {
+                p[0] = _a2(a, b); p[1] = _a2(b, c); q2[0] = p[1]; p[2] = _a2(c, d); q2[1] = p[2]; p[3] = _a2(d, e); q2[2] = p[3];
+                q1[0] = _a3(a, b, c); q1[1] = _a3(b, c, d); q3[0] = q1[1]; q1[2] = _a3(c, d, e); q3[1] = q1[2]; q1[3] = _a3(d, e, g); q3[2] = q1[3];
+                q2[3] = _a3(e, g, h); q3[3] = _a3(g, h, m);
+            }
+        }
+        _B.Hd => {
+            p[0] = _a2(i, x); q1[2] = p[0]; q1[0] = _a2(j, i); q2[2] = q1[0]; q2[0] = _a2(k, j); q3[2] = q2[0]; q3[0] = _a2(l, k);
+            p[3] = _a3(a, b, c); p[2] = _a3(x, a, b); p[1] = _a3(i, x, a); q1[3] = p[1]; q1[1] = _a3(j, i, x); q2[3] = q1[1];
+            q2[1] = _a3(k, j, i); q3[3] = q2[1]; q3[1] = _a3(l, k, j);
+        }
+        else => {
+            p[0] = _a2(i, j); p[2] = _a2(j, k); q1[0] = p[2]; q1[2] = _a2(k, l); q2[0] = q1[2]; p[1] = _a3(i, j, k);
+            p[3] = _a3(j, k, l); q1[1] = p[3]; q1[3] = _a3(k, l, l); q2[1] = q1[3];
+            q2[2] = l; q2[3] = l; memfill(q3, l, 4);
+        }
+    }
+}
+fn _paint(f: *_Frame, mx: i32, my: i32, big: i32, uv: i32, some: bool) {
+    let p = f.y + (my * 16 * f.ys + mx * 16); let s = f.ys;
+    if big >= 0 {
+        _guess(p, s, 16, big, mx, my);
+        if some { for i in 0..16 { _fix(f, i, p + ((i >> 2) * 4 * s + (i & 3) * 4), s); } }
+    } else {
+        let right = p - s + 16;                  // the lower blocks at the right edge use this row too
+        for i in 0..16 {
+            let o = p + ((i >> 2) * 4 * s + (i & 3) * 4);
+            _small(o, s, f.modes[i], (i & 3) == 3 ? right : o - s + 4);
+            if some { _fix(f, i, o, s); }
+        }
+    }
+    let at = my * 8 * f.us + mx * 8;
+    _guess(f.u + at, f.us, 8, uv, mx, my); _guess(f.v + at, f.us, 8, uv, mx, my);
+    if some { for i in 0..4 { let k = (i >> 1) * 4 * f.us + (i & 1) * 4; _fix(f, 16 + i, f.u + (at + k), f.us); _fix(f, 20 + i, f.v + (at + k), f.us); } }
+}
+
+// ---- smoothing the edges --------------------------------------------------------------------------------------------
+fn _s8(v: i32) -> i32 { return v < -128 ? -128 : v > 127 ? 127 : v; }
+fn _soft(p: *u8, k: i32, along: i32, n: i32, t: i32) {                    // the simple filter; k: step across the edge
+    for i in 0..n {
+        let q = p + i * along; let p1 = q[-2 * k] as i32; let p0 = q[-k] as i32; let q0 = q[0] as i32; let q1 = q[k] as i32;
+        if 4 * abs(p0 - q0) + abs(p1 - q1) > t { continue; }
+        let a = _s8(3 * (q0 - p0) + _s8(p1 - q1));
+        q[0] = _clip(q0 - (_s8(a + 4) >> 3)); q[-k] = _clip(p0 + (_s8(a + 3) >> 3));
+    }
+}
+fn _edge(p: *u8, k: i32, along: i32, n: i32, t: i32, it: i32, hev: i32, outer: bool) {
+    for i in 0..n {
+        let q = p + i * along;
+        let p1 = q[-2 * k] as i32; let p0 = q[-k] as i32; let q0 = q[0] as i32; let q1 = q[k] as i32;
+        if 4 * abs(p0 - q0) + abs(p1 - q1) > t { continue; }
+        let p3 = q[-4 * k] as i32; let p2 = q[-3 * k] as i32; let q2 = q[2 * k] as i32; let q3 = q[3 * k] as i32;
+        if abs(p3 - p2) > it || abs(p2 - p1) > it || abs(p1 - p0) > it || abs(q3 - q2) > it || abs(q2 - q1) > it || abs(q1 - q0) > it { continue; }
+        if abs(p1 - p0) > hev || abs(q1 - q0) > hev {
+            let a = _s8(3 * (q0 - p0) + _s8(p1 - q1));
+            q[0] = _clip(q0 - (_s8(a + 4) >> 3)); q[-k] = _clip(p0 + (_s8(a + 3) >> 3));
+        } else if outer {
+            let a = _s8(3 * (q0 - p0) + _s8(p1 - q1));
+            let a1 = (27 * a + 63) >> 7; let a2 = (18 * a + 63) >> 7; let a3 = (9 * a + 63) >> 7;
+            q[-3 * k] = _clip(p2 + a3); q[-2 * k] = _clip(p1 + a2); q[-k] = _clip(p0 + a1); q[0] = _clip(q0 - a1); q[k] = _clip(q1 - a2); q[2 * k] = _clip(q2 - a3);
+        } else {
+            let a = 3 * (q0 - p0); let a1 = _s8(a + 4) >> 3; let a2 = _s8(a + 3) >> 3; let a3 = (a1 + 1) >> 1;
+            q[-2 * k] = _clip(p1 + a3); q[-k] = _clip(p0 + a2); q[0] = _clip(q0 - a1); q[k] = _clip(q1 - a3);
+        }
+    }
+}
+fn _smooth(f: *_Frame, mx: i32, my: i32) {
+    let e = f.limit[my * f.mw + mx] as i32; let level = e >> 1;
+    if level == 0 { return; }
+    let inner = (e & 1) != 0; var it = level;
+    if f.sharp > 0 { it >>= f.sharp > 4 ? 2 : 1; it = min(it, 9 - f.sharp); }
+    it = max(it, 1);
+    let limit = 2 * level + it; let hev = level >= 40 ? 2 : level >= 15 ? 1 : 0;
+    let t = 2 * limit + 1; let te = 2 * (limit + 4) + 1;
+    let s = f.ys; let p = f.y + (my * 16 * s + mx * 16);
+    if f.simple {
+        if mx > 0 { _soft(p, 1, s, 16, te); }
+        if inner { for i in 1..4 { _soft(p + i * 4, 1, s, 16, t); } }
+        if my > 0 { _soft(p, s, 1, 16, te); }
+        if inner { for i in 1..4 { _soft(p + i * 4 * s, s, 1, 16, t); } }
+        return;
+    }
+    let us = f.us; let at = my * 8 * us + mx * 8; let u = f.u + at; let v = f.v + at;
+    if mx > 0 { _edge(p, 1, s, 16, te, it, hev, true); _edge(u, 1, us, 8, te, it, hev, true); _edge(v, 1, us, 8, te, it, hev, true); }
+    if inner { for i in 1..4 { _edge(p + i * 4, 1, s, 16, t, it, hev, false); } _edge(u + 4, 1, us, 8, t, it, hev, false); _edge(v + 4, 1, us, 8, t, it, hev, false); }
+    if my > 0 { _edge(p, s, 1, 16, te, it, hev, true); _edge(u, us, 1, 8, te, it, hev, true); _edge(v, us, 1, 8, te, it, hev, true); }
+    if inner { for i in 1..4 { _edge(p + i * 4 * s, s, 1, 16, t, it, hev, false); } _edge(u + 4 * us, us, 1, 8, t, it, hev, false); _edge(v + 4 * us, us, 1, 8, t, it, hev, false); }
+}
+
+// ---- colours: the planes of colour have half the size and are stretched smoothly ------------------------------------
+fn _stretch(near: *u8, far: *u8, w: i32, out: *u8) {
+    var n0 = near[0] as i32; var f0 = far[0] as i32;
+    out[0] = (3 * n0 + f0 + 2) >> 2;
+    for x in 1..((w - 1) >> 1) + 1 {
+        let n1 = near[x] as i32; let f1 = far[x] as i32; let sum = n0 + n1 + f0 + f1 + 8;
+        out[2 * x - 1] = (((sum + 2 * (n1 + f0)) >> 3) + n0) >> 1; out[2 * x] = (((sum + 2 * (n0 + f1)) >> 3) + n1) >> 1;
+        n0 = n1; f0 = f1;
+    }
+    if (w & 1) == 0 { out[w - 1] = (3 * n0 + f0 + 2) >> 2; }
+}
+fn _c6(v: i32) -> i32 { return (v & ~16383) == 0 ? v >> 6 : v < 0 ? 0 : 255; }
+fn _colors(f: *_Frame, im: *Image, rows: i32) {
+    let w = f.w; let uh = (rows + 1) >> 1; let us = new [w + 2]u8; let vs = new [w + 2]u8;
+    for y in 0..rows {
+        let n = y >> 1; let o = (y & 1) != 0 ? min(n + 1, uh - 1) : max(n - 1, 0);
+        _stretch(f.u + n * f.us, f.u + o * f.us, w, us.ptr); _stretch(f.v + n * f.us, f.v + o * f.us, w, vs.ptr);
+        let out = im.px + y * w; let l = f.y + y * f.ys; let pu = us.ptr; let pv = vs.ptr;
+        for x in 0..w {
+            let k = l[x] * 19077 >> 8; let u = pu[x] as i32; let v = pv[x] as i32;
+            let r = _c6(k + (v * 26149 >> 8) - 14234); let g = _c6(k - (u * 6419 >> 8) - (v * 13320 >> 8) + 8708); let b = _c6(k + (u * 33050 >> 8) - 17685);
+            out[x] = 0xFF000000 | (b << 16 | g << 8 | r) as u32;
+        }
+    }
+    free(us); free(vs);
+}

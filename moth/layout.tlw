@@ -1,0 +1,600 @@
+// Layout: from styled nodes to boxes with places, and questions about them. The parts:
+// layout_box (making boxes), layout_flow (sizes, blocks, floats, absolute boxes), layout_text
+// (lines), layout_table, layout_flex, layout_grid, layout_ctl (images and form controls).
+import "moth/style.tlw";
+import "moth/layout_box.tlw";
+
+struct RectF { x: f64, y: f64, w: f64, h: f64 }
+
+var lay_gen = 0;                                 // counts layouts: what is derived from boxes is valid for one
+fn layout_update(doc: *Doc, vw: i32, vh: i32) {  // calls style_update when needed
+    if style_used == null { style_used = lay_used; style_box = _content_size; }
+    _update(doc, vw, vh);
+    for i in 0..3 { if !style_settle(doc) { break; } doc.style_dirty = true; _update(doc, vw, vh); }           // size containers: styles that depend on the layout
+}
+fn _content_size(n: *Node, w: *f64, h: *f64) -> bool {      // of the last layout; never starts one
+    let l = lay_find(n.doc); let b = n.box as *Box;
+    if l == null || l.root == null || b == null || b.kind == Bk.Inline || b.kind == Bk.Text { return false; }
+    *w = max(b.w - lay_hpb(b), 0.0); *h = max(b.h - lay_vpb(b), 0.0);
+    return true;
+}
+fn _edits(doc: *Doc) -> []*Node { return doc.edits.items(); }         // text nodes whose text has changed since the last layout
+fn _edits_done(doc: *Doc) { doc.edits.clear(); }
+fn _update(doc: *Doc, vw: i32, vh: i32) {
+    var l = lay_find(doc);
+    let resized = l == null || l.root == null || l.vw != vw || l.vh != vh;
+    let calm = !doc.layout_dirty && !resized;     // nothing but styles and texts can have changed
+    if doc.style_dirty || resized { style_update(doc, vw, vh); }
+    let texts = _edits(doc).len > 0;
+    if !doc.layout_dirty && !resized && !texts { return; }
+    let new_styles = doc.layout_dirty;
+    if l != null { l.tries = 0; }
+    if calm && !l.odd && (!new_styles || doc.restyle == 1 || (doc.restyle == 2 && doc.moved)) && (!texts || _patch(l, doc)) {               // the boxes stay
+        lay = l; lay_gen++; doc.layout_dirty = false;
+        if new_styles { lay_recolour(l.root); }
+        if texts { lay_box(l.root, vw, vh, vh, true); lay_absolutes(l); }
+        if texts || doc.restyle == 2 { _measure(l, doc); }
+        if texts { _edits_done(doc); }
+        return;
+    }
+    _edits_done(doc);
+    if l == null { l = lay_open(doc); }
+    lay = l;
+    for n in l.nodes.items() { n.box = null; }   // also of those that are not shown any more and will not be visited
+    l.nodes.clear(); l.arena.free();
+    l.root = null; l.abs = null; l.abs_last = null; l.seq = 0; l.boxes = 0; l.sticky = false; l.fixed = false; for i in 0..64 { l.astyle_of[i] = null; } l.odd = false; l.turned = false; l.frags.clear(); l.lines.clear();
+    lay_gen++;
+    l.vw = vw; l.vh = vh; l.quirks = doc.quirks;
+    lay_build(doc); l.built++;
+    doc.layout_dirty = false;
+    lay_box(l.root, vw, vh, vh, true);
+    if l.turned { turn_page(l.root); }
+    lay_absolutes(l);
+    _measure(l, doc);
+    l.size = l.arena.total;
+}
+// Gives the changed texts to the boxes there are and marks what has to be laid out again: everything around them. The
+// paragraphs beside them keep their lines. False: this needs new boxes.
+fn _patch(l: *Lay, doc: *Doc) -> bool {
+    if l.turned || l.arena.total > 2 * l.size + 100000 { return false; }              // time to throw away what isn't used any more
+    for n in _edits(doc) {
+        let b = n.box as *Box;
+        if b == null || b.node != n || b.ta != 0 || b.tb != b.text.len || (b.flags & Bf.Space) != 0 || n.text.len == 0 || lay_blank(b.style, n.text) { return false; }
+    }
+    for n in _edits(doc) {
+        let b = n.box as *Box;
+        b.text = n.text; b.tb = n.text.len;
+        for var q = b.parent; q != null; q = q.parent { q.flags &= ~(Bf.Sized | Bf.Items | Bf.Bidi); q.kw = -1; q.lw = -1; q.mn = 0; q.tab = null; }
+    }
+    return true;
+}
+fn _measure(l: *Lay, doc: *Doc) {
+    let vw = l.vw as i32; let vh = l.vh as i32;
+    _finish(l.root, l.root);
+    let html = l.root.first;
+    var cut = false;                             // overflow-x: hidden on html or body: no sideways scrolling
+    if doc.html != null && doc.html.style != null { cut = doc.html.style.overflow_x != Overflow.Visible && doc.html.style.overflow_x != Overflow.Auto && doc.html.style.overflow_x != Overflow.Scroll; if doc.body != null && doc.body.style != null && doc.html.style.overflow_x == Overflow.Visible { cut = doc.body.style.overflow_x == Overflow.Hidden; } }
+    l.w = cut || html == null ? vw : ceil(min(max(l.root.sw, l.vw), 1e8) - 0.01) as i32;
+    l.h = html == null ? vh : ceil(min(max(l.root.sh, l.vh), 1e8) - 0.01) as i32;
+}
+fn layout_size(doc: *Doc, w: *i32, h: *i32) {    // the whole page, at least the window
+    let l = lay_find(doc);
+    *w = l != null ? l.w : 0; *h = l != null ? l.h : 0;
+}
+
+// For getComputedStyle: the used value of a property in pixels.
+fn lay_used(n: *Node, prop: str, px: *f64) -> bool {
+    let l = lay_find(n.doc);
+    if l == null { return false; }
+    if n.doc.layout_dirty || n.doc.style_dirty { layout_update(n.doc, l.vw as i32, l.vh as i32); }
+    let b = node_box(n);
+    if b == null || b.kind == Bk.Text { return false; }
+    let s = b.style; let line = b.kind == Bk.Inline;
+    var side = -1;
+    if str_ends(prop, "top") { side = 0; } else if str_ends(prop, "right") { side = 1; } else if str_ends(prop, "bottom") { side = 2; } else if str_ends(prop, "left") { side = 3; }
+    if side >= 0 && str_starts(prop, "margin-") { *px = b.m[side]; return true; }
+    if side >= 0 && str_starts(prop, "padding-") { *px = b.p[side]; return true; }
+    match prop {
+        "width" => { if line { return false; } *px = s.border_box ? b.w : max(b.w - lay_hpb(b), 0.0); return true; }
+        "height" => { if line { return false; } *px = s.border_box ? b.h : max(b.h - lay_vpb(b), 0.0); return true; }
+        "top", "right", "bottom", "left" => {
+            if (b.flags & Bf.Abs) != 0 {
+                var cw = l.vw as f64; var ch = l.vh as f64; let c = b.cb;
+                if c != null && c.kind == Bk.Inline { return false; }
+                if c != null { cw = c.w - c.b[1] - c.b[3]; ch = c.h - c.b[0] - c.b[2]; }
+                let x = b.x - (c != null ? c.b[3] : 0.0) - b.m[3]; let y = b.y - (c != null ? c.b[0] : 0.0) - b.m[0];
+                *px = side == 0 ? y : side == 3 ? x : side == 1 ? cw - x - b.w - b.m[1] - b.m[3] : ch - y - b.h - b.m[0] - b.m[2];
+                return true;
+            }
+            if (b.flags & Bf.Rel) == 0 { return false; }
+            let base = lay_block_of(b);
+            let kind = s.inset[side].kind; let o = (side + 2) & 3; let from = &s.inset[kind == LenKind.Px ? side : o];
+            if from.kind != LenKind.Px { *px = 0; return true; }
+            *px = len_of(from, (side & 1) != 0 ? base.w - lay_hpb(base) : base.h - lay_vpb(base)) * (kind == LenKind.Px ? 1.0 : -1.0);
+            return true;
+        }
+        else => return false
+    }
+}
+
+// ---- after the layout: extents, scrollable sizes, painting order ------------------------------------------------
+fn _add_layer(ctx: *Box, b: *Box) {              // those below and above are put in front of their list and sorted when all are there
+    let z = b.style.z_auto ? 0 : b.style.z_index;
+    b.lnext = null;
+    if z == 0 { if ctx.zlast != null { ctx.zlast.lnext = b; } else { ctx.zero = b; } ctx.zlast = b; return; }
+    var link = z < 0 ? &ctx.neg : &ctx.pos;
+    b.lnext = *link; *link = b;
+}
+// Sorts by z-index a list in which what comes later in the page stands first; equal ones end in the order of the page.
+fn _by_z(list: *Box) -> *Box {
+    var runs: [32]*Box; var b = list;            // runs[i]: null or 2^i sorted ones, all of them later in the page than those in lower runs
+    while b != null {
+        let next = b.lnext; b.lnext = null;
+        var i = 0; while i < 31 && runs[i] != null { b = _merge(b, runs[i]); runs[i] = null; i++; }
+        runs[i] = b; b = next;
+    }
+    var all: *Box = null;
+    for i in 0..32 { if runs[i] != null { all = _merge(all, runs[i]); } }
+    return all;
+}
+fn _merge(a: *Box, b: *Box) -> *Box {            // equal ones: those of a first
+    var x = a; var y = b; var out: *Box = null; var link = &out;
+    while x != null && y != null { if x.style.z_index <= y.style.z_index { *link = x; link = &x.lnext; x = x.lnext; } else { *link = y; link = &y.lnext; y = y.lnext; } }
+    *link = x != null ? x : y;
+    return out;
+}
+fn _grow(b: *Box, x0: f64, y0: f64, x1: f64, y1: f64) { if x0 < b.ox0 { b.ox0 = x0; } if y0 < b.oy0 { b.oy0 = y0; } if x1 > b.ox1 { b.ox1 = x1; } if y1 > b.oy1 { b.oy1 = y1; } }
+// Extents of what b paints itself.
+fn _own_extent(b: *Box) {
+    let s = b.style;
+    b.ox0 = 0; b.oy0 = 0; b.ox1 = b.w; b.oy1 = b.h; b.sw = b.w; b.sh = b.h;
+    if s.outline_width > 0 { let o = s.outline_width + max(s.outline_offset as f64, 0.0); _grow(b, -o, -o, b.w + o, b.h + o); }
+    for i in 0..s.nshadow { let q = s.shadow + i; if !q.inset { let e = q.blur + q.spread + 1; _grow(b, q.x - e, q.y - e, b.w + q.x + e, b.h + q.y + e); } }
+    if (b.flags & Bf.Marker) != 0 {
+        let m = b.node != null && b.node.marker != null ? style_font(b.node.marker) : b.font; let e = m.width(b.text) + m.size * 2.0; let d = max(m.line - b.font.line, 0) as f64;
+        if b.wm != 0 { let up = s.rtl == (b.wm == 4); _grow(b, min(b.base1 - m.line, 0.0), up ? -e : 0.0, max(b.base1 + m.line, b.w), up ? 0.0 : b.h + e); }
+        else { _grow(b, s.rtl ? 0.0 : -e, -d, s.rtl ? b.w + e : 0.0, b.font.line + d); }
+    }
+    if b.node != null && (b.node.flags & NF.Focus) != 0 { _grow(b, -4.0, -4.0, b.w + 4, b.h + 4); }
+}
+// Negative spacing can move the pen backwards: how far, at most, glyphs may stand outside of their piece of text.
+fn lay_backwards(f: *Frag) -> f64 { let s = f.box.style; let d = min(s.letter_spacing as f64, 0.0) + min(s.word_spacing as f64, 0.0); return d < 0 ? -d * (f.b - f.a) : 0.0; }
+fn _soft(s: *Style) -> f64 {                     // how far shadows of text may reach
+    var e = 3.0;
+    for i in 0..s.ntext_shadow { let q = s.text_shadow + i; e = max(e, max(abs(q.x as f64), abs(q.y as f64)) + 1.5 * q.blur + 4); }
+    return e;
+}
+fn _finish(b: *Box, ctx: *Box) {
+    _own_extent(b);
+    b.neg = null; b.zero = null; b.zlast = null; b.pos = null;
+    if (b.flags & Bf.Clip) != 0 { b.sw = b.w - b.b[1]; b.sh = b.h - b.b[2]; }
+    if !lay_deep() { _finish_kids(b, b, (b.flags & Bf.Ctx) != 0 ? b : ctx); }
+    if (b.flags & Bf.Ctx) != 0 || b == ctx { b.neg = _by_z(b.neg); b.pos = _by_z(b.pos); }
+    if (b.flags & Bf.InlineKids) != 0 {
+        var low = -1e18; var high = -1e18; b.lpad = 0;
+        for &l in b.lines {
+            var x1 = 0.0; var t = l.y; var u = l.y + l.h;
+            if l.block != null { t = min(t, l.block.y + l.block.oy0); u = max(u, l.block.y + l.block.oy1); }
+            for i in l.a..l.b {
+                let r = &b.frags[i];
+                if (r.flags & Fg.Atom) != 0 { t = min(t, r.box.y + r.box.oy0); u = max(u, r.box.y + r.box.oy1); }
+                else { let e = (r.flags & Fg.Box) != 0 ? 1.0 + max(r.box.style.outline_width + r.box.style.outline_offset, 0.0) + (r.box.style.nshadow > 0 ? 400.0 : 0.0) : _soft(r.box.style); t = min(t, r.y - e); u = max(u, r.y + r.h + e); }
+            }
+            low = max(low, u); high = max(high, l.y);
+            b.lpad = max(b.lpad, max(low - l.y - l.h, high - t));
+            if l.block != null { continue; }
+            for i in l.a..l.b {
+                let r = &b.frags[i];
+                x1 = max(x1, r.x as f64 + r.w);
+                if (r.flags & Fg.Box) != 0 { let s = r.box.style; let e = 1.0 + s.outline_width + s.outline_offset; var k = e; for j in 0..s.nshadow { let q = s.shadow + j; k = max(k, abs(q.x as f64) + abs(q.y as f64) + q.blur + q.spread + 1); } _grow(b, r.x - k, r.y - k, r.x + r.w + k, r.y + r.h + k); }
+                else if (r.flags & Fg.Text) != 0 { let e = _soft(r.box.style) + lay_backwards(r); _grow(b, min(r.x, r.x + r.w) - e, r.y - e, max(r.x, r.x + r.w) + e, r.y + r.h + e); }
+            }
+            b.sw = max(b.sw, x1); b.sh = max(b.sh, l.y + l.h + ((b.flags & Bf.Clip) != 0 ? b.p[2] : 0.0));
+        }
+    }
+    if (b.flags & Bf.Clip) != 0 {                // nothing shows outside, but there is something to scroll
+        b.sw = max(b.sw - b.b[3], b.w - b.b[1] - b.b[3]); b.sh = max(b.sh - b.b[0], b.h - b.b[0] - b.b[2]);
+        let sw = b.sw; let sh = b.sh;
+        _own_extent(b);
+        b.sw = sw; b.sh = sh;
+        if b.node != null {
+            b.node.scroll_x = max(min(b.node.scroll_x, ceil(sw - (b.w - b.b[1] - b.b[3]) - 0.01) as i32), 0);
+            b.node.scroll_y = max(min(b.node.scroll_y, ceil(sh - (b.h - b.b[0] - b.b[2]) - 0.01) as i32), 0);
+        }
+    }
+}
+// The inline box around q (a block or float in the lines of c) that is a layer of its own, if any.
+fn lay_holder(q: *Box, c: *Box) -> *Box { var p = q.parent; while p != c && p != null { if (p.flags & Bf.Layer) != 0 { return p; } p = p.parent; } return null; }
+fn _finish_kids(b: *Box, p: *Box, ctx: *Box) {   // children of p, which is b or an inline box in b
+    for var c = p.first; c != null; c = c.next {
+        if c.kind == Bk.Inline {
+            var cx = ctx;
+            if (c.flags & Bf.Layer) != 0 { _add_layer(ctx, c); if (c.flags & Bf.Ctx) != 0 { cx = c; } }
+            _finish_kids(b, c, cx);
+            if cx == c { c.neg = _by_z(c.neg); c.pos = _by_z(c.pos); }
+            continue;
+        }
+        if c.kind == Bk.Text || c.kind == Bk.Br || c.kind == Bk.Wbr || c.kind == Bk.Col || c.kind == Bk.ColGroup { continue; }
+        if (c.flags & Bf.Layer) != 0 { _add_layer(ctx, c); }
+        _finish(c, ctx);
+        let to = lay_base(c);
+        if (c.flags & (Bf.Float | Bf.Floats)) != 0 { b.flags |= Bf.Floats; }
+        if to == null { if (c.flags & Bf.Fixed) == 0 { let r = lay.root; r.sw = max(r.sw, c.x + c.sw); r.sh = max(r.sh, c.y + c.sh); } continue; }
+        var r = RectF { x: 0, y: 0, w: (c.flags & Bf.Clip) != 0 ? c.w : c.sw, h: (c.flags & Bf.Clip) != 0 ? c.h : c.sh };
+        if lay_moved(c) { _moved_rect(c, &r); }
+        let clip = (to.flags & Bf.Clip) != 0;
+        if (c.flags & Bf.Rel) != 0 && clip {     // moved boxes don't take the padding of the scrolling box with them
+            to.sw = max(to.sw, c.x + r.x + r.w); to.sh = max(to.sh, c.y + r.y + r.h);
+            r.x -= c.sx; r.y -= c.sy;
+        }
+        to.sw = max(to.sw, c.x + r.x + r.w); to.sh = max(to.sh, c.y + r.y + r.h);
+        if clip && (c.flags & Bf.Abs) == 0 {     // the padding stands behind the box itself, not behind what sticks out of it
+            let rel = (c.flags & Bf.Rel) != 0; let x = rel ? c.x - c.sx : c.x; let y = rel ? c.y - c.sy : c.y;
+            if c.kind != Bk.Inline && (c.flags & Bf.InlineLevel) == 0 && to.kind != Bk.Block { to.sw = max(to.sw, x + c.w + c.m[1] + to.p[1]); }
+            to.sh = max(to.sh, y + c.h + max(c.m[2], 0.0) + to.p[2]);
+        }
+        if (c.flags & Bf.Layer) == 0 { _grow(to, c.x + c.ox0, c.y + c.oy0, c.x + c.ox1, c.y + c.oy1); }       // layers are looked at one by one
+    }
+}
+
+// ---- transforms and places ------------------------------------------------------------------------------------------
+struct Xform { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }      // x' = a x + c y + e, y' = b x + d y + f
+fn lay_xform(b: *Box, m: *Xform) {               // from b's border box to itself, moved
+    var k: [6]f64;
+    style_matrix(b.style, b.w, b.h, &k[0]);
+    m.a = k[0]; m.b = k[1]; m.c = k[2]; m.d = k[3]; m.e = lay_sane(k[4]); m.f = lay_sane(k[5]);
+}
+fn sin_cos(v: f64, sn: *f64, cs: *f64) {         // |error| < 1e-9
+    let q = rint(v / 1.5707963267948966); let x = v - q * 1.5707963267948966; let y = x * x;
+    let s = x * (1 - y / 6 * (1 - y / 20 * (1 - y / 42 * (1 - y / 72 * (1 - y / 110)))));
+    let c = 1 - y / 2 * (1 - y / 12 * (1 - y / 30 * (1 - y / 56 * (1 - y / 90 * (1 - y / 132)))));
+    match (q - floor(q / 4) * 4) as i32 { 0 => { *sn = s; *cs = c; } 1 => { *sn = c; *cs = -s; } 2 => { *sn = -s; *cs = -c; } else => { *sn = -c; *cs = s; } }
+}
+fn xform_rect(m: *Xform, r: *RectF) {            // bounding box of the moved rectangle
+    var x0 = 1e18; var y0 = 1e18; var x1 = -1e18; var y1 = -1e18;
+    for i in 0..4 {
+        let x = r.x + ((i & 1) != 0 ? r.w : 0.0); let y = r.y + ((i & 2) != 0 ? r.h : 0.0);
+        let u = m.a * x + m.c * y + m.e; let v = m.b * x + m.d * y + m.f;
+        x0 = min(x0, u); x1 = max(x1, u); y0 = min(y0, v); y1 = max(y1, v);
+    }
+    r.x = x0; r.y = y0; r.w = x1 - x0; r.h = y1 - y0;
+}
+fn _moved_rect(b: *Box, r: *RectF) { var m: Xform; lay_xform(b, &m); xform_rect(&m, r); }
+fn _page_scroll(doc: *Doc, x: *f64, y: *f64) { *x = 0; *y = 0; if doc.page != null { *x = doc.page.scroll_x; *y = doc.page.scroll_y; } }
+
+// How far a sticky box is moved from its normal place at the present scroll position.
+fn lay_sticky(b: *Box, dx: *f64, dy: *f64) { var v: [4]f64; _stick(b, dx, dy, &v); }
+fn _stick(b: *Box, dx: *f64, dy: *f64, v: *[4]f64) {       // v: its normal place in what scrolls, and the size of that
+    *dx = 0; *dy = 0;
+    if lay_deep() { return; }
+    var x = b.x; var y = b.y;                    // relative to p
+    var p = lay_base(b);
+    while p != null && p.kind >= Bk.RowGroup && p.kind <= Bk.Row { x += p.x; y += p.y; p = lay_base(p); }          // cells may move about their whole table
+    if p == null { return; }
+    let room_t = y - p.b[0] - p.p[0] - b.m[0]; let room_b = p.h - p.b[2] - p.p[2] - b.m[2] - y - b.h;
+    let room_l = x - p.b[3] - p.p[3] - b.m[3]; let room_r = p.w - p.b[1] - p.p[1] - b.m[1] - x - b.w;
+    var q = p; var vx = 0.0; var vy = 0.0; var vw = lay.vw; var vh = lay.vh;       // position in the scrolling box
+    loop {
+        if (q.flags & Bf.Clip) != 0 && q.node != null { x -= q.b[3] + q.node.scroll_x; y -= q.b[0] + q.node.scroll_y; vw = q.w - q.b[1] - q.b[3]; vh = q.h - q.b[0] - q.b[2]; break; }
+        if q.parent == null { _page_scroll(lay.doc, &vx, &vy); x -= vx; y -= vy; break; }
+        if (q.flags & Bf.Sticky) != 0 { var ax = 0.0; var ay = 0.0; _stick(q, &ax, &ay, v); x += ax + (*v)[0]; y += ay + (*v)[1]; vw = (*v)[2]; vh = (*v)[3]; break; }        // it scrolls with the same box
+        x += q.x; y += q.y;
+        let n = lay_base(q);
+        if n == null { if (q.flags & Bf.Fixed) == 0 { _page_scroll(lay.doc, &vx, &vy); x -= vx; y -= vy; } break; }
+        q = n;
+    }
+    (*v)[0] = x; (*v)[1] = y; (*v)[2] = vw; (*v)[3] = vh;
+    let i = &b.style.inset;
+    if (*i)[0].kind == LenKind.Px { let t = len_of(&(*i)[0], vh); if y < t { *dy = min(t - y, max(room_b, 0.0)); } }
+    if (*i)[2].kind == LenKind.Px && *dy == 0 { let t = vh - len_of(&(*i)[2], vh) - b.h; if y > t { *dy = -min(y - t, max(room_t, 0.0)); } }
+    if (*i)[3].kind == LenKind.Px { let t = len_of(&(*i)[3], vw); if x < t { *dx = min(t - x, max(room_r, 0.0)); } }
+    if (*i)[1].kind == LenKind.Px && *dx == 0 { let t = vw - len_of(&(*i)[1], vw) - b.w; if x > t { *dx = -min(x - t, max(room_l, 0.0)); } }
+}
+// Origin of b's border box relative to that of `stop` (an ancestor with a transform, or null
+// for the page). *fixed: the way up ended at the window instead of the page.
+fn lay_origin(b: *Box, stop: *Box, x: *f64, y: *f64, fixed: *bool) {
+    *x = 0; *y = 0; *fixed = false;
+    var q = b;
+    while q != null && q != stop {
+        *x += q.x; *y += q.y;
+        if (q.flags & Bf.Sticky) != 0 { var ax = 0.0; var ay = 0.0; lay_sticky(q, &ax, &ay); *x += ax; *y += ay; }
+        let p = lay_base(q);
+        if p == null { *fixed = (q.flags & Bf.Fixed) != 0; return; }
+        if (p.flags & Bf.Clip) != 0 && p.node != null { *x -= p.node.scroll_x; *y -= p.node.scroll_y; }
+        q = p;
+    }
+}
+// r: in the coordinates of b's border box -> page coordinates.
+fn _to_page(b: *Box, r: *RectF) {
+    var q = b;
+    while q != null {
+        if lay_moved(q) { _moved_rect(q, r); }
+        r.x += q.x; r.y += q.y;
+        if (q.flags & Bf.Sticky) != 0 { var ax = 0.0; var ay = 0.0; lay_sticky(q, &ax, &ay); r.x += ax; r.y += ay; }
+        let p = lay_base(q);
+        if p == null { if (q.flags & Bf.Fixed) != 0 { var sx = 0.0; var sy = 0.0; _page_scroll(lay.doc, &sx, &sy); r.x += sx; r.y += sy; } return; }
+        if (p.flags & Bf.Clip) != 0 && p.node != null { r.x -= p.node.scroll_x; r.y -= p.node.scroll_y; }
+        q = p;
+    }
+}
+
+// ---- questions about nodes -----------------------------------------------------------------------------------------------
+fn node_box(n: *Node) -> *Box {                  // null if not rendered; sets `lay`
+    if n == null || n.box == null { return null; }
+    let l = lay_find(n.doc);
+    if l == null || l.root == null { return null; }
+    lay = l;
+    return n.box as *Box;
+}
+fn _same(q: *Box, b: *Box) -> bool { return q == b || (q.orig == b && b.kind == Bk.Text); }          // the piece of box q stands for b
+fn node_rect(n: *Node, out: *RectF) -> bool {    // border box in page coordinates
+    memfill(out, 0, sizeof(RectF));
+    let b = node_box(n);
+    if b == null { return false; }
+    if b.kind == Bk.Inline || b.kind == Bk.Text || b.kind == Bk.Br || b.kind == Bk.Wbr {
+        let c = lay_block_of(b);
+        var any = false; var x0 = 0.0; var y0 = 0.0; var x1 = 0.0; var y1 = 0.0;
+        for i in b.f0..min(b.f1, c.frags.len) {
+            let r = &c.frags[i];
+            if !_same(r.box, b) { continue; }
+            if !any { x0 = r.x; y0 = r.y; x1 = r.x + r.w; y1 = r.y + r.h; any = true; }
+            else { x0 = min(x0, r.x as f64); y0 = min(y0, r.y as f64); x1 = max(x1, r.x as f64 + r.w); y1 = max(y1, r.y as f64 + r.h); }
+        }
+        if !any { return false; }
+        *out = RectF { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        _to_page(c, out);
+        return true;
+    }
+    out.w = b.w; out.h = b.h;
+    _to_page(b, out);
+    return true;
+}
+fn node_rects(n: *Node, out: *Vec<RectF>) {      // one per line for inline elements
+    let b = node_box(n);
+    if b == null { return; }
+    if b.kind == Bk.Inline || b.kind == Bk.Text {
+        let c = lay_block_of(b);
+        for i in b.f0..min(b.f1, c.frags.len) { let r = &c.frags[i]; if _same(r.box, b) { var q = RectF { x: r.x, y: r.y, w: r.w, h: r.h }; _to_page(c, &q); out.push(q); } }
+        return;
+    }
+    var q: RectF;
+    if node_rect(n, &q) { out.push(q); }
+}
+fn node_client(n: *Node, out: *RectF) -> bool {  // padding box; x, y = border widths (scroll bars lie on top and take no room)
+    memfill(out, 0, sizeof(RectF));
+    let b = node_box(n);
+    if b == null || b.kind == Bk.Inline || b.kind == Bk.Text { return false; }
+    if n == n.doc.html { *out = RectF { x: 0, y: 0, w: lay.vw, h: lay.vh }; return true; }
+    *out = RectF { x: b.b[3], y: b.b[0], w: max(b.w - b.b[1] - b.b[3], 0.0), h: max(b.h - b.b[0] - b.b[2], 0.0) };
+    return true;
+}
+fn node_scroll_size(n: *Node, w: *i32, h: *i32) {
+    *w = 0; *h = 0;
+    let b = node_box(n);
+    if b == null || b.kind == Bk.Inline || b.kind == Bk.Text { return; }
+    if n == n.doc.html || (n == n.doc.body && n.doc.quirks) { *w = lay.w; *h = lay.h; return; }
+    let clip = (b.flags & Bf.Clip) != 0;
+    *w = ceil(min(clip ? b.sw : b.sw > b.w ? b.sw - b.b[3] : b.w - b.b[1] - b.b[3], 1e8) - 0.01) as i32;
+    *h = ceil(min(clip ? b.sh : b.sh > b.h ? b.sh - b.b[0] : b.h - b.b[0] - b.b[2], 1e8) - 0.01) as i32;
+}
+fn node_offset_parent(n: *Node) -> *Node {
+    let b = node_box(n);
+    if b == null || n == n.doc.body || n == n.doc.html || (b.flags & Bf.Fixed) != 0 { return null; }
+    var p = flat_parent(n);
+    while p != null && p.type_ == NodeType.Element {
+        if p == n.doc.body { return p; }
+        if p.style != null && (p.style.position != Position.Static || (b.style.position == Position.Static && (is_tag(p, Tag.Td) || is_tag(p, Tag.Th) || is_tag(p, Tag.Table)))) { return p; }
+        p = flat_parent(p);
+    }
+    return null;
+}
+
+// ---- what is under the mouse ------------------------------------------------------------------------------------------------
+// Goes through the boxes in the opposite order of painting.
+struct _Hit { x: f64, y: f64, stop: *Box, fx: f64, fy: f64 }         // the point, relative to `stop` or the page; fx, fy: relative to the window
+fn _node_of(b: *Box) -> *Node { var q = b; while q != null && q.node == null { q = q.parent; } return q != null ? q.node : null; }
+fn _solid(b: *Box) -> bool { return b.style.visible && b.style.pointer_events; }
+fn _in_round(b: *Box, x: f64, y: f64) -> bool { return x >= 0 && y >= 0 && x < b.w && y < b.h; }
+// Is the point inside the clipping ancestors of layer b?
+fn _unclipped(h: *_Hit, b: *Box) -> bool {
+    var q = lay_base(b);
+    while q != null && q != h.stop {
+        if (q.flags & Bf.Clip) != 0 {
+            var x = 0.0; var y = 0.0; var fixed = false;
+            lay_origin(q, h.stop, &x, &y, &fixed);
+            let px = (fixed ? h.fx : h.x) - x; let py = (fixed ? h.fy : h.y) - y;
+            if px < q.b[3] || py < q.b[0] || px >= q.w - q.b[1] || py >= q.h - q.b[2] { return false; }
+        }
+        q = lay_base(q);
+    }
+    return true;
+}
+fn _hit_layer(h: *_Hit, b: *Box) -> *Node {
+    if lay_deep() || !_unclipped(h, b) { return null; }
+    if b.kind == Bk.Inline {
+        let c = lay_block_of(b);
+        var x = 0.0; var y = 0.0; var fixed = false;
+        lay_origin(c, h.stop, &x, &y, &fixed);
+        if (c.flags & Bf.Clip) != 0 && c.node != null { x -= c.node.scroll_x; y -= c.node.scroll_y; }
+        return _hit_frags(h, c, (fixed ? h.fx : h.x) - x, (fixed ? h.fy : h.y) - y, b.f0, min(b.f1, c.frags.len), b);
+    }
+    var x = 0.0; var y = 0.0; var fixed = false;
+    lay_origin(b, h.stop, &x, &y, &fixed);
+    x = (fixed ? h.fx : h.x) - x; y = (fixed ? h.fy : h.y) - y;
+    if lay_moved(b) {
+        var m: Xform;
+        lay_xform(b, &m);
+        let det = m.a * m.d - m.b * m.c;
+        if abs(det) < 1e-9 { return null; }
+        let u = x - m.e; let v = y - m.f;
+        var g = _Hit { stop: b, x: (m.d * u - m.c * v) / det, y: (m.a * v - m.b * u) / det };
+        g.fx = g.x; g.fy = g.y;
+        return _hit_whole(&g, b, g.x, g.y);
+    }
+    return _hit_whole(h, b, x, y);
+}
+// b with everything in it that isn't a layer of an outer context. x, y: relative to its border box.
+fn _hit_whole(h: *_Hit, b: *Box, x: f64, y: f64) -> *Node {
+    var r: *Node = null;
+    if (b.flags & Bf.Ctx) != 0 { r = _hit_layers(h, b.pos); if r == null { r = _hit_layers(h, b.zero); } if r != null { return r; } }
+    let clip = (b.flags & Bf.Clip) != 0;
+    if !clip || (x >= b.b[3] && y >= b.b[0] && x < b.w - b.b[1] && y < b.h - b.b[2]) {
+        var ix = x; var iy = y;
+        if clip && b.node != null { ix += b.node.scroll_x; iy += b.node.scroll_y; }
+        r = _hit_in(h, b, ix, iy);
+        if r != null { return r; }
+    }
+    if (b.flags & Bf.Ctx) != 0 { r = _hit_layers(h, b.neg); if r != null { return r; } }
+    return _in_round(b, x, y) && _solid(b) ? _node_of(b) : null;
+}
+fn _hit_layers(h: *_Hit, first: *Box) -> *Node {           // the last of the list that is hit
+    var r: *Node = null;
+    var n = 0;
+    for var b = first; b != null; b = b.lnext { n++; }
+    var tmp = new [n]*Box;
+    n = 0;
+    for var b = first; b != null; b = b.lnext { tmp[n] = b; n++; }
+    for var i = n - 1; i >= 0 && r == null; i-- { r = _hit_layer(h, tmp[i]); }
+    free(tmp);
+    return r;
+}
+fn _hit_in(h: *_Hit, b: *Box, x: f64, y: f64) -> *Node {   // contents of b: lines, floats, blocks
+    if lay_deep() { return null; }
+    if (b.flags & Bf.InlineKids) != 0 { return _hit_frags(h, b, x, y, 0, -1, null); }
+    var r: *Node = null;
+    for phase in 0..2 {
+        for var c = b.last; c != null; c = c.prev {
+            if (c.flags & Bf.Layer) != 0 || c.kind == Bk.Col || c.kind == Bk.ColGroup || c.kind == Bk.Text { continue; }
+            if ((c.flags & Bf.Float) != 0) != (phase == 0) { continue; }
+            let cx = x - c.x; let cy = y - c.y;
+            if cx < c.ox0 || cy < c.oy0 || cx >= c.ox1 || cy >= c.oy1 { continue; }
+            r = _hit_whole(h, c, cx, cy);
+            if r != null { return r; }
+        }
+    }
+    return null;
+}
+fn _hit_frags(h: *_Hit, c: *Box, x: f64, y: f64, from: i32, to: i32, layer: *Box) -> *Node {     // to < 0: all lines
+    // atomic boxes and text first, then the areas of inline boxes
+    var best: *Node = null;
+    if layer == null { for &it in c.items { if it.kind == It.Float && (it.box.flags & Bf.Layer) == 0 { let q = it.box; let r = _hit_whole(h, q, x - q.x, y - q.y); if r != null { return r; } } } }
+    for var k = c.lines.len - 1; k >= 0; k-- {
+        let l = &c.lines[k];
+        if l.block != null {
+            let q = l.block;
+            if (q.flags & Bf.Layer) == 0 && lay_holder(q, c) == layer { let r = _hit_whole(h, q, x - q.x, y - q.y); if r != null { return r; } }
+            continue;
+        }
+        for var i = l.b - 1; i >= l.a; i-- {
+            if to >= 0 && (i < from || i >= to) { continue; }
+            let f = &c.frags[i]; let q = f.box;
+            if (f.flags & Fg.Gone) != 0 || _in_layer(q, c, layer) { continue; }
+            if (f.flags & Fg.Atom) != 0 { if (q.flags & Bf.Layer) == 0 { let r = _hit_whole(h, q, x - q.x, y - q.y); if r != null { return r; } } continue; }
+            if x < f.x || y < f.y || x >= f.x + f.w || y >= f.y + f.h || !_solid(q) { continue; }
+            if (f.flags & Fg.Text) != 0 { return _node_of(q); }
+            if (f.flags & Fg.Box) != 0 && best == null { best = _node_of(q); }
+        }
+    }
+    return best;
+}
+fn _under(b: *Box, top: *Box) -> bool { var q = b; while q != null { if q == top { return true; } q = q.parent; } return false; }
+// Does the inline box q (or one around it) belong to another layer than `layer`?
+fn _in_layer(q: *Box, c: *Box, layer: *Box) -> bool {
+    var p = q.kind == Bk.Inline ? q : q.parent;
+    while p != c && p != layer && p != null { if (p.flags & Bf.Layer) != 0 { return true; } p = p.parent; }
+    return false;
+}
+fn hit_test(doc: *Doc, x: i32, y: i32) -> *Node {          // page coordinates; may return a text node
+    let l = lay_find(doc);
+    if l == null || l.root == null { return null; }
+    lay = l;
+    var sx = 0.0; var sy = 0.0;
+    _page_scroll(doc, &sx, &sy);
+    var h = _Hit { x: x + 0.5, y: y + 0.5, fx: x + 0.5 - sx, fy: y + 0.5 - sy };
+    let r = _hit_whole(&h, l.root, h.x, h.y);
+    return r != null ? r : doc.html;
+}
+// The innermost box there that can scroll by itself, or null.
+fn hit_scroller(doc: *Doc, x: i32, y: i32) -> *Node {
+    let b = node_box(hit_test(doc, x, y));
+    var q = b;
+    while q != null {
+        if (q.flags & Bf.Clip) != 0 && q.node != null && q.kind != Bk.Replaced {
+            let s = q.style;
+            let my = s.overflow_y == Overflow.Auto || s.overflow_y == Overflow.Scroll; let mx = s.overflow_x == Overflow.Auto || s.overflow_x == Overflow.Scroll;
+            if (my && q.sh > q.h - q.b[0] - q.b[2] + 0.5) || (mx && q.sw > q.w - q.b[1] - q.b[3] + 0.5) { return q.node; }
+        }
+        if q.kind == Bk.Text || q.kind == Bk.Inline { q = lay_block_of(q); } else { q = lay_base(q); }
+    }
+    return null;
+}
+
+// ---- places in text ----------------------------------------------------------------------------------------------------------------
+struct _Near { x: f64, y: f64, fx: f64, fy: f64, d: f64, frag: *Frag, at: f64 }      // the best piece so far; at: x inside it
+fn _near(n: *_Near, b: *Box, x: f64, y: f64) {   // x, y: the point relative to b's border box
+    if lay_deep() { return; }
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &l in b.lines {
+            if l.block != null { continue; }
+            let dy = y < l.y ? l.y - y : y >= l.y + l.h ? y - l.y - l.h + 1 : 0.0;
+            if dy * dy >= n.d { continue; }
+            for i in l.a..l.b {
+                let f = &b.frags[i];
+                if (f.flags & Fg.Text) == 0 || f.box.node == null || (f.flags & Fg.Gone) != 0 || !f.box.style.visible || !f.box.style.user_select { continue; }
+                let dx = x < f.x ? f.x - x : x > f.x + f.w ? x - f.x - f.w : 0.0;
+                var d = dy * dy + dx * dx * 0.1;
+                if b.wm != 0 { let v = y < f.y ? f.y - y : y > f.y + f.h ? y - f.y - f.h : 0.0; d = dx * dx + v * v * 0.1; }        // lines stand side by side
+                if d < n.d { n.d = d; n.frag = f; n.at = (f.flags & Fg.Down) != 0 ? y - f.y : (f.flags & Fg.Up) != 0 ? f.y + f.h - y : (f.flags & Fg.Upright) != 0 ? (y - f.y) * f.w / max(f.h as f64, 1.0) : x - f.x; }
+            }
+        }
+    }
+}
+fn _near_all(n: *_Near, p: *Box) {
+    for var c = p.first; c != null; c = c.next {
+        if c.kind == Bk.Text || c.kind == Bk.Br { continue; }
+        if (c.flags & Bf.InlineKids) != 0 {
+            var x = 0.0; var y = 0.0; var fixed = false;
+            lay_origin(c, null, &x, &y, &fixed);
+            if (c.flags & Bf.Clip) != 0 && c.node != null { x -= c.node.scroll_x; y -= c.node.scroll_y; }
+            _near(n, c, (fixed ? n.fx : n.x) - x, (fixed ? n.fy : n.y) - y);
+        }
+        if c.first != null && !lay_deep() { _near_all(n, c); }
+    }
+}
+// Byte offset in the text for the distance `at` from the start of a piece.
+fn _offset_at(f: *Frag, at: f64) -> i32 {
+    var r: Run; let back = f.pen <= PEN_BACK;
+    run_start(&r, f.box, f.a, f.b, f.pen, f.gap);
+    var x = 0.0;
+    while run_next(&r) { if at < x + r.adv / 2 { return back ? r.to : r.at; } x += r.adv; }
+    return back ? f.a : f.b;
+}
+// The text position nearest to a point of the page: for selecting with the mouse.
+fn text_hit(doc: *Doc, x: i32, y: i32, node: **Node, off: *i32) -> bool {
+    let l = lay_find(doc);
+    if l == null || l.root == null { return false; }
+    lay = l;
+    var sx = 0.0; var sy = 0.0;
+    _page_scroll(doc, &sx, &sy);
+    var n = _Near { x: x + 0.5, y: y + 0.5, fx: x + 0.5 - sx, fy: y + 0.5 - sy, d: 1e18 };
+    _near_all(&n, l.root);
+    if n.frag == null { return false; }
+    *node = n.frag.box.node; *off = _offset_at(n.frag, n.at);
+    return true;
+}
+fn text_pos(n: *Node, off: i32, out: *RectF) -> bool {     // where the caret stands before byte `off`
+    memfill(out, 0, sizeof(RectF));
+    var b = node_box(n);
+    if b == null || b.kind != Bk.Text { return false; }
+    if b.twin != null && off < b.twin.tb { b = b.twin; }
+    let c = lay_block_of(b);
+    var best: *Frag = null;                      // the last piece that begins at or before the place; pieces may stand in any order
+    for i in b.f0..min(b.f1, c.frags.len) { let f = &c.frags[i]; if _same(f.box, b) && (best == null || (off >= f.a ? f.a >= best.a || best.a > off : f.a < best.a)) { best = f; } }
+    if best == null { return false; }
+    let u = lay_frag_x(best, off);
+    if (best.flags & (Fg.Down | Fg.Up)) != 0 { *out = RectF { x: best.x, y: (best.flags & Fg.Up) != 0 ? best.y + best.h - u : best.y + u, w: best.w, h: 1 }; }
+    else if (best.flags & Fg.Upright) != 0 { *out = RectF { x: best.x, y: off > best.a ? best.y + best.h : best.y as f64, w: best.w, h: 1 }; }
+    else { *out = RectF { x: best.x + u, y: best.y, w: 1, h: best.h }; }
+    _to_page(c, out);
+    return true;
+}

@@ -1,0 +1,696 @@
+// <canvas> for scripts: the 2D context on top of moth/canvas.tlw, gradients, patterns, Path2D, ImageData.
+import "moth/bind_win.tlw";
+import "moth/canvas.tlw";
+import "moth/canvas_png.tlw";
+
+struct JbCanvas { c: *Canvas2D, node: *Node, obj: *Obj }     // Obj.data of a context
+struct _Paint { p: CvPaint, own: Image }         // Obj.data of gradients and patterns; own: the pattern's copy of its picture
+var _all: Vec<*JbCanvas>;
+const _MAX_SIDE = 16384; const _MAX_PX = 16777216;
+
+// ---- the element ---------------------------------------------------------------------------------------------
+fn _side(n: *Node, name: i32, dflt: i32) -> i32 {
+    let a = attr_find(n, name);
+    if a == null { return dflt; }
+    let s = str_trim(a.value); var i = 0; var v = 0.0;
+    while i < s.len && is_digit(s[i]) { v = v * 10 + (s[i] - '0'); i++; }
+    return i == 0 || v > 2147483647.0 ? dflt : v as i32;
+}
+fn _surface(n: *Node) -> *Image {                // a new, empty picture in the size of the attributes
+    let w = _side(n, At.Width, 300); let h = _side(n, At.Height, 150);
+    let ok = w > 0 && h > 0 && w <= _MAX_SIDE && h <= _MAX_SIDE && w <= _MAX_PX / h;
+    if n.image == null { n.image = new Image {}; jb.canvases.push(n); }
+    let im = n.image; im.foreign = false;
+    if ok && im.px != null && im.w == w && im.h == h { memfill(im.px, 0, w * h * 4); return im; }
+    if im.px != null { rt_free(im.px as *u8); im.px = null; }
+    im.w = w; im.h = h; im.state = 1; im.frames = 1;
+    if ok { im.px = rt_alloc(w * h * 4) as *u32; memfill(im.px, 0, w * h * 4); }
+    return im;
+}
+fn _find(n: *Node) -> *JbCanvas { for k in _all.items() { if k.node == n { return k; } } return null; }
+fn _resized(vm: *Vm, n: *Node) {                 // the attributes were set
+    let k = _find(n);
+    if k == null { if n.image != null { _surface(n); } return; }
+    let im = _surface(n);
+    if im.px == null { k.c.im = &_nothing_im; _nothing_im = Image { w: 0, h: 0, px: &_one_px, state: 1 }; } else { k.c.im = im; }
+    k.c.reset();
+}
+var _nothing_im: Image; var _one_px: u32;        // drawn on by canvases without pixels
+fn _canvas_size(vm: *Vm, this: Val, args: []Val) -> Val { let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); if n == null { return exc(); } return js_int(_side(n, what == 0 ? At.Width : At.Height, what == 0 ? 300 : 150)); }
+fn _set_canvas_size(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); var v: i32; var sb: StrBuf; defer sb.free();
+    if n == null || !to_i32(vm, arg(args, 0), &v) { return exc(); }
+    fmt_int(&sb, v < 0 ? (what == 0 ? 300 : 150) : v);
+    jb_attr_set(vm, n, what == 0 ? At.Width : At.Height, sb.str());
+    return undef();
+}
+fn _get_context(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || !jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    if sb.str() != "2d" { return js_null(); }
+    let old = _find(n);
+    if old != null { return js_obj(old.obj); }
+    let im = _surface(n);
+    let k = new JbCanvas { node: n };
+    _nothing_im = Image { w: 0, h: 0, px: &_one_px, state: 1 };
+    k.c = canvas_new(im.px == null ? &_nothing_im : im);
+    k.obj = jb_host(vm, Hc.Canvas, Jp.Canvas2D, k);
+    _all.push(k);
+    dom_changed(n);
+    return js_obj(k.obj);
+}
+fn _mark_all_canvases() {
+    for k in _all.items() {
+        gc_mark(k.obj as *Cell);
+        for var s = k.c.st; s != null; s = s.prev { gc_mark(s.fill_cell as *Cell); gc_mark(s.stroke_cell as *Cell); gc_mark(s.font_cell as *Cell); }
+    }
+    for &e in _colors { gc_mark(e.s as *Cell); }
+}
+fn js_painted(p: *Page) -> bool {                // did a canvas change since the last time? Then paint again, layout is as it was
+    if jb == null { return false; }
+    var any = jb.painted; jb.painted = false;
+    for k in _all.items() { if k.c.changed { k.c.changed = false; if (k.node.flags & NF.InDoc) != 0 { any = true; } } }
+    return any;
+}
+// A canvas on which something from another site has been drawn can be seen but no longer read, until it is made anew.
+fn _readable(vm: *Vm, im: *Image) -> bool { if im == null || !im.foreign { return true; } jb_throw(vm, "SecurityError", "This canvas holds a picture from another site"); return false; }
+fn _export(n: *Node, out: *Vec<u8>) -> bool {
+    if n.image == null { _surface(n); }
+    let im = n.image;
+    if im.px == null { return false; }
+    png_encode(im.px, im.w, im.h, out);
+    return true;
+}
+fn _to_data_url(vm: *Vm, this: Val, args: []Val) -> Val {    // always PNG, as the standards allow
+    let n = jb_elem(vm, this); var b: Vec<u8>; defer b.free();
+    if n == null || !_readable(vm, n.image) { return exc(); }
+    if !_export(n, &b) { return js_text("data:,"); }
+    var sb: StrBuf; sb.add("data:image/png;base64,"); jb_base64(b.items(), &sb);
+    let r = js_str(str_ascii(sb.str())); sb.free();
+    return r;
+}
+fn _to_blob(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this); var b: Vec<u8>; defer b.free();
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    if !callable(args[0]) { return throw_type(vm, "The callback is not a function"); }
+    if !_readable(vm, n.image) { return exc(); }
+    var v = js_null();
+    if _export(n, &b) {
+        v = jb_bytes(vm, b.items());
+        if is_exc(v) || !jb_lib_need(vm, "Blob") { return exc(); }
+        v = jb_hook(vm, "blob", [v, js_text("image/png")]);
+        if is_exc(v) { return v; }
+    }
+    jb_later(vm, closure(vm, "", 0, _blob_task, js_obj(arr_from(vm, [args[0], v]))));
+    return undef();
+}
+fn _blob_task(vm: *Vm, this: Val, args: []Val) -> Val { let d = as_obj(fn_data(vm)).elems; return call(vm, d[0], undef(), [d[1]]); }
+
+// ---- arguments ----------------------------------------------------------------------------------------------------
+fn _ctx(vm: *Vm, v: Val) -> *Canvas2D { if jb_is(v, Hc.Canvas) { return (as_obj(v).data as *JbCanvas).c; } jb_illegal(vm); return null; }
+enum _A { Bad = -1, Skip = 0, Ok = 1 }           // Bad: exception; Skip: NaN or infinity somewhere, the call does nothing
+fn _nums(vm: *Vm, args: []Val, out: *f64, n: i32) -> i32 {
+    if !jb_need(vm, args, n) { return _A.Bad; }
+    var ok = true;
+    for i in 0..n {
+        let v = *(args.ptr + i);
+        if is_num(v) { out[i] = as_num(v); } else if !to_num(vm, v, out + i) { return _A.Bad; }
+        if out[i] - out[i] != 0 { ok = false; }
+    }
+    return ok ? _A.Ok : _A.Skip;
+}
+// Colours: parsed once per string object
+struct _Color { s: *Str, c: u32 }
+var _colors: [64]_Color;
+fn jb_color(vm: *Vm, v: Val, out: *u32) -> i32 { // 1 a colour, 0 not one, -1 exception
+    let s = to_str(vm, v);
+    if s == null { return -1; }
+    let e = &_colors[(s as i32 >> 4) & 63];
+    if e.s == s { *out = e.c; return 1; }
+    var sb: StrBuf; defer sb.free(); str_out(s, &sb);
+    var c: u32;
+    let t = str_trim(sb.str());
+    if str_eq_fold(t, "currentcolor") { c = 0xFF000000; } else if !css_color(t, &c) { return 0; }
+    e.s = s; e.c = c; *out = c;
+    return 1;
+}
+fn _color_text(c: u32) -> Val {                  // "#rrggbb", or "rgba(r, g, b, a)" when see-through
+    var sb: StrBuf;
+    let a = (c >> 24) as i32;
+    if a == 255 { sb.add_byte('#'); for i in 0..3 { let v = (c >> i * 8 & 255) as i32; sb.add_byte("0123456789abcdef"[v >> 4]); sb.add_byte("0123456789abcdef"[v & 15]); } return js_buf(&sb); }
+    format(&sb, "rgba(", c & 255, ", ", c >> 8 & 255, ", ", c >> 16 & 255, ", ");
+    var d = rint(a / 2.55) / 100;                // two places if that gives the same byte back, else three
+    if rint(d * 255) != a { d = rint(a / 0.255) / 1000; }
+    str_out(num_to_str(d), &sb); sb.add_byte(')');
+    return js_buf(&sb);
+}
+
+// ---- state ----------------------------------------------------------------------------------------------------------
+fn _style_get(vm: *Vm, this: Val, args: []Val) -> Val {      // fillStyle, strokeStyle (fn data 0, 1)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let s = c.st;
+    if what == 0 { return s.fill != null ? js_obj(s.fill_cell as *Obj) : _color_text(s.fill_color); }
+    return s.stroke != null ? js_obj(s.stroke_cell as *Obj) : _color_text(s.stroke_color);
+}
+fn _style_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let v = arg(args, 0); let s = c.st;
+    if jb_is(v, Hc.Paint) {
+        let p = &(as_obj(v).data as *_Paint).p; if p.im != null && p.im.foreign { c.im.foreign = true; }
+        if what == 0 { s.fill = p; s.fill_cell = v.ptr; } else { s.stroke = p; s.stroke_cell = v.ptr; }
+        return undef();
+    }
+    var col: u32;
+    let r = jb_color(vm, v, &col);
+    if r < 0 { return exc(); }
+    if r == 0 { return undef(); }
+    if what == 0 { s.fill = null; s.fill_cell = null; s.fill_color = col; } else { s.stroke = null; s.stroke_cell = null; s.stroke_color = col; }
+    return undef();
+}
+fn _num_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let s = c.st;
+    match what { 0 => return js_num(s.width), 1 => return js_num(s.miter), 2 => return js_num(s.dash_off), 3 => return js_num(s.alpha), 4 => return js_num(s.sh_blur), 5 => return js_num(s.sh_x), 6 => return js_num(s.sh_y), else => {} }
+    return undef();
+}
+fn _num_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var d: f64;
+    if c == null || !to_num(vm, arg(args, 0), &d) { return exc(); }
+    if d - d != 0 { return undef(); }
+    let s = c.st;
+    match what {
+        0 => { if d > 0 { s.width = d; } }
+        1 => { if d > 0 { s.miter = d; } }
+        2 => { s.dash_off = d; }
+        3 => { if d >= 0 && d <= 1 { s.alpha = d; } }
+        4 => { if d >= 0 { s.sh_blur = d; } }
+        5 => { s.sh_x = d; }
+        else => { s.sh_y = d; }
+    }
+    return undef();
+}
+fn _words(what: i32) -> str {
+    match what { 0 => return "butt round square", 1 => return "miter round bevel", 2 => return "start end left right center", 3 => return "alphabetic top hanging middle ideographic bottom", else => {} }
+    return "low medium high";
+}
+fn _word_get(vm: *Vm, this: Val, args: []Val) -> Val {       // lineCap lineJoin textAlign textBaseline (fn data 0-3), globalCompositeOperation 4
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let s = c.st;
+    if what == 4 { return js_text(CV_OPS[s.op]); }
+    var k = what == 0 ? s.cap : what == 1 ? s.join : what == 2 ? s.align : s.baseline; var i = 0;
+    loop { let w = jb_word(_words(what), &i); if k == 0 { return js_text(w); } k--; }
+}
+fn _word_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var sb: StrBuf; defer sb.free();
+    if c == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let s = c.st;
+    if what == 4 { for i, o in CV_OPS { if o == sb.str() { s.op = i; } } return undef(); }
+    var k = 0; var i = 0;
+    loop {
+        let w = jb_word(_words(what), &i);
+        if w.len == 0 { return undef(); }
+        if w == sb.str() { if what == 0 { s.cap = k; } else if what == 1 { s.join = k; } else if what == 2 { s.align = k; } else { s.baseline = k; } return undef(); }
+        k++;
+    }
+}
+fn _smooth(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); return c == null ? exc() : js_bool(c.st.smooth); }
+fn _set_smooth(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); if c == null { return exc(); } c.st.smooth = to_bool(arg(args, 0)); return undef(); }
+fn _shadow_color(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); return c == null ? exc() : _color_text(c.st.sh_color); }
+fn _set_shadow_color(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); var col: u32; if c == null { return exc(); } let r = jb_color(vm, arg(args, 0), &col); if r > 0 { c.st.sh_color = col; } return r < 0 ? exc() : undef(); }
+// "italic bold 16px/1.4 Name, monospace" → size and style of the machine's typeface
+fn _font_parse(s: str, size: *f64, style: *i32) -> bool {
+    var i = 0; var st = 0; var got = false;
+    loop {
+        let w = jb_word(s, &i);
+        if w.len == 0 { return false; }
+        if str_eq_fold(w, "bold") || str_eq_fold(w, "bolder") { st |= Face.Bold; continue; }
+        if str_eq_fold(w, "italic") || str_eq_fold(w, "oblique") { st |= Face.Italic; continue; }
+        if str_eq_fold(w, "normal") || str_eq_fold(w, "small-caps") || str_eq_fold(w, "lighter") || str_ends(w, "condensed") || str_ends(w, "expanded") { continue; }
+        var k = 0; while k < w.len && (is_digit(w[k]) || w[k] == '.') { k++; }
+        if k == w.len { var ok = false; let v = parse_int(w, &ok); if !ok || got { return false; } if v >= 600 { st |= Face.Bold; } continue; }
+        if k == 0 { return false; }
+        let d = str_to_num(str_ascii(w[..k])); var u = w[k..];
+        let slash = str_find_char(u, '/', 0); if slash >= 0 { u = u[..slash]; }
+        var z = 0.0;
+        if str_eq_fold(u, "px") { z = d; } else if str_eq_fold(u, "pt") { z = d * 4 / 3; } else if str_eq_fold(u, "em") || str_eq_fold(u, "rem") { z = d * 16; } else if u == "%" { z = d * 0.16; } else if str_eq_fold(u, "pc") { z = d * 16; } else if str_eq_fold(u, "in") { z = d * 96; } else if str_eq_fold(u, "cm") { z = d * 96 / 2.54; } else if str_eq_fold(u, "mm") { z = d * 96 / 25.4; } else { return false; }
+        if d != d { return false; }
+        *size = z;
+        break;
+    }
+    var fam = str_trim(s[i..]);
+    if fam.len > 0 && fam[0] == '/' { var j = i; while j < s.len && s[j] != '/' { j++; } j++; jb_word(s, &j); fam = str_trim(s[j..]); }
+    if fam.len == 0 { return false; }
+    var low: StrBuf; low.add(fam); jb_lower(&low);
+    for w in ["mono", "courier", "consol", "typewriter", "menlo"] { if str_find(low.str(), w, 0) >= 0 { st |= Face.Mono; } }
+    low.free();
+    *style = st;
+    return true;
+}
+fn _font_get(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); if c == null { return exc(); } return c.st.font_cell == null ? js_text("10px sans-serif") : js_str(c.st.font_cell as *Str); }
+fn _font_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    if s == c.st.font_cell as *Str { return undef(); }
+    var sb: StrBuf; defer sb.free(); str_out(s, &sb);
+    var z: f64; var st: i32;
+    if _font_parse(sb.str(), &z, &st) { c.st.font_size = z; c.st.font_style = st; c.st.font_cell = s; }
+    return undef();
+}
+fn _letter_get(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); if c == null { return exc(); } var sb: StrBuf; str_out(num_to_str(c.st.letter), &sb); sb.add("px"); return js_buf(&sb); }
+fn _letter_set(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); var sb: StrBuf; defer sb.free(); if c == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); } if str_ends(sb.str(), "px") { let d = str_to_num(str_ascii(sb.str()[..sb.len - 2])); if d - d == 0 { c.st.letter = d; } } return undef(); }
+
+fn _state(vm: *Vm, this: Val, args: []Val) -> Val {          // save restore reset beginPath closePath resetTransform (fn data 0-5)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    match what {
+        0 => { if c.depth < 20000 { c.save(); } }
+        1 => { c.restore(); }
+        2 => { if c.im.px != &_one_px { memfill(c.im.px, 0, c.im.w * c.im.h * 4); } c.reset(); }
+        3 => { c.path.clear(); }
+        4 => { c.path.close(); }
+        else => { c.st.m = cvm_id(); }
+    }
+    return undef();
+}
+fn _mat_arg(vm: *Vm, v: Val, m: *CvMat) -> i32 {             // {a, b, c, d, e, f} or {m11 …}
+    *m = cvm_id();
+    if is_nullish(v) { return _A.Ok; }
+    if !is_obj(v) { throw_type(vm, "The argument is not a matrix"); return _A.Bad; }
+    let out = [&m.a, &m.b, &m.c, &m.d, &m.e, &m.f];
+    for i, n in ["a", "b", "c", "d", "e", "f"] {
+        var x = get_named(vm, v, n);
+        if is_undef(x) { x = get_named(vm, v, ["m11", "m12", "m21", "m22", "m41", "m42"][i]); }
+        if is_exc(x) || (!is_undef(x) && !to_num(vm, x, out[i])) { return _A.Bad; }
+        if *out[i] - *out[i] != 0 { return _A.Skip; }
+    }
+    return _A.Ok;
+}
+fn _transform(vm: *Vm, this: Val, args: []Val) -> Val {      // translate scale rotate transform setTransform (fn data 0-4)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var v: [6]f64; var m: CvMat;
+    if c == null { return exc(); }
+    var r = 0;
+    if what == 4 && (args.len == 0 || !is_num(args[0])) { r = _mat_arg(vm, arg(args, 0), &m); if r == _A.Ok { c.st.m = m; } return r == _A.Bad ? exc() : undef(); }
+    r = _nums(vm, args, &v[0], what < 2 ? 2 : what == 2 ? 1 : 6);
+    if r != _A.Ok { return r == _A.Bad ? exc() : undef(); }
+    let s = c.st;
+    match what {
+        0 => { m = CvMat { a: 1, d: 1, e: v[0], f: v[1] }; }
+        1 => { m = CvMat { a: v[0], d: v[1] }; }
+        2 => { var sn: f64; var cs: f64; cv_sincos(v[0], &sn, &cs); m = CvMat { a: cs, b: sn, c: -sn, d: cs }; }
+        else => { m = CvMat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }; }
+    }
+    s.m = what == 4 ? m : cvm_mul(&s.m, &m);
+    return undef();
+}
+fn _get_transform(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this);
+    if c == null || !jb_lib_need(vm, "DOMMatrix") { return exc(); }
+    let m = &c.st.m;
+    return jb_hook(vm, "matrix", [js_num(m.a), js_num(m.b), js_num(m.c), js_num(m.d), js_num(m.e), js_num(m.f)]);
+}
+fn _get_dash(vm: *Vm, this: Val, args: []Val) -> Val { let c = _ctx(vm, this); if c == null { return exc(); } let a = arr_new(vm, 0); for d in c.st.dash.items() { arr_push(a, js_num(d)); } return js_obj(a); }
+fn _set_dash(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this); var it: Iter; var v: Val; var t: Vec<f64>; defer t.free();
+    if c == null { return exc(); }
+    if !iter_open(vm, arg(args, 0), &it) { return exc(); }
+    var ok = true;
+    loop {
+        let r = iter_next(vm, &it, &v); var d: f64;
+        if r < 0 || (r > 0 && !to_num(vm, v, &d)) { return exc(); }
+        if r == 0 { break; }
+        if d - d != 0 || d < 0 { ok = false; }
+        if t.len > 10000 { ok = false; iter_close(vm, &it); break; }
+        t.push(d);
+    }
+    if !ok { return undef(); }
+    let n = t.len;
+    if (n & 1) == 1 { for i in 0..n { t.push(t.get(i)); } }
+    c.st.dash.clear();
+    for d in t.items() { c.st.dash.push(d); }
+    return undef();
+}
+
+// ---- paths: the same functions for contexts and Path2D objects ----------------------------------------------------------
+var _identity: CvMat;
+fn _path(vm: *Vm, v: Val, m: **CvMat) -> *CvPath {
+    if jb_is(v, Hc.Canvas) { let c = (as_obj(v).data as *JbCanvas).c; *m = &c.st.m; return &c.path; }
+    if jb_is(v, Hc.Path) { _identity = cvm_id(); *m = &_identity; return as_obj(v).data as *CvPath; }
+    jb_illegal(vm);
+    return null;
+}
+const _PATH_N: []i32 = [2, 2, 4, 6, 5, 4, 5, 7];
+fn _path_do(vm: *Vm, this: Val, args: []Val) -> Val {        // moveTo lineTo quadraticCurveTo bezierCurveTo arc rect arcTo ellipse (fn data 0-7)
+    let what = as_int(fn_data(vm)); var m: *CvMat; var v: [8]f64;
+    let p = _path(vm, this, &m);
+    if p == null { return exc(); }
+    let r = _nums(vm, args, &v[0], _PATH_N[what]);
+    if r != _A.Ok { return r == _A.Bad ? exc() : undef(); }
+    if p.pts.len > 4000000 { return undef(); }
+    match what {
+        0 => { p.move_to(cvm_x(m, v[0], v[1]), cvm_y(m, v[0], v[1])); }
+        1 => { p.line_to(cvm_x(m, v[0], v[1]), cvm_y(m, v[0], v[1])); }
+        2 => { p.quad_to(cvm_x(m, v[0], v[1]), cvm_y(m, v[0], v[1]), cvm_x(m, v[2], v[3]), cvm_y(m, v[2], v[3])); }
+        3 => { p.cubic_to(cvm_x(m, v[0], v[1]), cvm_y(m, v[0], v[1]), cvm_x(m, v[2], v[3]), cvm_y(m, v[2], v[3]), cvm_x(m, v[4], v[5]), cvm_y(m, v[4], v[5])); }
+        4 => { if v[2] < 0 { return jb_throw(vm, "IndexSizeError", "The radius is negative"); } p.arc(m, v[0], v[1], v[2], v[2], 0, v[3], v[4], to_bool(arg(args, 5))); }
+        5 => { p.rect(m, v[0], v[1], v[2], v[3]); }
+        6 => { if v[4] < 0 { return jb_throw(vm, "IndexSizeError", "The radius is negative"); } p.arc_to(m, v[0], v[1], v[2], v[3], v[4]); }
+        else => { if v[2] < 0 || v[3] < 0 { return jb_throw(vm, "IndexSizeError", "The radius is negative"); } p.arc(m, v[0], v[1], v[2], v[3], v[4], v[5], v[6], to_bool(arg(args, 7))); }
+    }
+    return undef();
+}
+fn _radius(vm: *Vm, v: Val, x: *f64, y: *f64) -> i32 {       // a number or {x, y}
+    if is_obj(v) { let a = get_named(vm, v, "x"); let b = get_named(vm, v, "y"); if is_exc(a) || is_exc(b) || (!is_undef(a) && !to_num(vm, a, x)) || (!is_undef(b) && !to_num(vm, b, y)) { return _A.Bad; } }
+    else { if !to_num(vm, v, x) { return _A.Bad; } *y = *x; }
+    if *x < 0 || *y < 0 { throw_range(vm, "The radius is negative"); return _A.Bad; }
+    return *x - *x != 0 || *y - *y != 0 ? _A.Skip : _A.Ok;
+}
+fn _round_rect(vm: *Vm, this: Val, args: []Val) -> Val {
+    var m: *CvMat; var v: [4]f64; var r: [8]f64;
+    let p = _path(vm, this, &m);
+    if p == null { return exc(); }
+    let q = _nums(vm, args, &v[0], 4);
+    if q == _A.Bad { return exc(); }
+    let a = arg(args, 4); var n = 1; var c: [4]f64; var d: [4]f64;
+    if is_obj(a) && as_obj(a).c.cls == Cls.Array {
+        n = as_obj(a).elen;
+        if n < 1 || n > 4 { return throw_range(vm, "One to four radii are allowed"); }
+        for i in 0..n { let k = _radius(vm, as_obj(a).elems[i], &c[i], &d[i]); if k != _A.Ok { return k == _A.Bad ? exc() : undef(); } }
+    } else if !is_undef(a) { let k = _radius(vm, a, &c[0], &d[0]); if k != _A.Ok { return k == _A.Bad ? exc() : undef(); } }
+    if q == _A.Skip { return undef(); }
+    let at = n == 1 ? [0, 0, 0, 0] : n == 2 ? [0, 1, 0, 1] : n == 3 ? [0, 1, 2, 1] : [0, 1, 2, 3];
+    for i in 0..4 { r[i * 2] = c[at[i]]; r[i * 2 + 1] = d[at[i]]; }
+    p.round_rect(m, v[0], v[1], v[2], v[3], &r[0]);
+    return undef();
+}
+fn _path_ctor(vm: *Vm, this: Val, args: []Val) -> Val {      // new Path2D(path or SVG text)
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    let p = new CvPath;
+    let o = jb_host(vm, Hc.Path, Jp.Path2D, p); let a = arg(args, 0);
+    if jb_is(a, Hc.Path) { var m = cvm_id(); p.append(as_obj(a).data as *CvPath, &m); }
+    else if !is_undef(a) { var sb: StrBuf; if !to_utf8(vm, a, &sb) { return exc(); } cv_path_svg(p, sb.str()); sb.free(); }
+    return js_obj(o);
+}
+fn _finish_path(o: *Obj) { let p = o.data as *CvPath; if p != null { p.free(); free(p); o.data = null; } }
+fn _add_path(vm: *Vm, this: Val, args: []Val) -> Val {
+    let a = arg(args, 0); var m: CvMat;
+    if !jb_is(this, Hc.Path) { return jb_illegal(vm); }
+    if !jb_is(a, Hc.Path) { return throw_type(vm, "The argument is not a Path2D"); }
+    let r = _mat_arg(vm, arg(args, 1), &m);
+    if r != _A.Ok { return r == _A.Bad ? exc() : undef(); }
+    if a.ptr == this.ptr { var t = CvPath {}; var id = cvm_id(); t.append(as_obj(a).data as *CvPath, &id); (as_obj(this).data as *CvPath).append(&t, &m); t.free(); }
+    else { (as_obj(this).data as *CvPath).append(as_obj(a).data as *CvPath, &m); }
+    return undef();
+}
+fn _evenodd(v: Val) -> bool { return is_str(v) && str_is(as_str(v), "evenodd"); }
+fn _draw_path(vm: *Vm, this: Val, args: []Val) -> Val {      // fill, stroke, clip (fn data 0-2)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this);
+    if c == null { return exc(); }
+    let a = arg(args, 0); let user = jb_is(a, Hc.Path);
+    let p = user ? as_obj(a).data as *CvPath : &c.path; let eo = _evenodd(arg(args, user ? 1 : 0));
+    match what { 0 => { c.fill_path(p, user, eo); } 1 => { c.stroke_path(p, user); } else => { c.clip_path(p, user, eo); } }
+    return undef();
+}
+fn _in_path(vm: *Vm, this: Val, args: []Val) -> Val {        // isPointInPath, isPointInStroke (fn data 0, 1)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var v: [2]f64;
+    if c == null { return exc(); }
+    let a = arg(args, 0); let user = jb_is(a, Hc.Path); let k = user ? 1 : 0;
+    let r = _nums(vm, args.len > k ? args[k..] : null, &v[0], 2);
+    if r != _A.Ok { return r == _A.Bad ? exc() : js_bool(false); }
+    return js_bool(c.contains(user ? as_obj(a).data as *CvPath : &c.path, user, v[0], v[1], _evenodd(arg(args, k + 2)), what == 1));
+}
+fn _rects(vm: *Vm, this: Val, args: []Val) -> Val {          // fillRect strokeRect clearRect (fn data 0-2)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var v: [4]f64;
+    if c == null { return exc(); }
+    let r = _nums(vm, args, &v[0], 4);
+    if r != _A.Ok { return r == _A.Bad ? exc() : undef(); }
+    match what { 0 => { c.fill_rect(v[0], v[1], v[2], v[3]); } 1 => { c.stroke_rect(v[0], v[1], v[2], v[3]); } else => { c.clear_rect(v[0], v[1], v[2], v[3]); } }
+    return undef();
+}
+
+// ---- text -------------------------------------------------------------------------------------------------------------------
+fn _text_arg(vm: *Vm, v: Val, sb: *StrBuf) -> bool { if !to_utf8(vm, v, sb) { return false; } for i in 0..sb.len { if is_space(sb.data[i]) { sb.data[i] = ' '; } } return true; }
+fn _fill_text(vm: *Vm, this: Val, args: []Val) -> Val {      // fillText, strokeText (fn data 0, 1)
+    let what = as_int(fn_data(vm)); let c = _ctx(vm, this); var sb: StrBuf; defer sb.free(); var v: [2]f64; var most = 1e9;
+    if c == null || !jb_need(vm, args, 3) || !_text_arg(vm, args[0], &sb) { return exc(); }
+    let r = _nums(vm, args[1..], &v[0], 2);
+    if r == _A.Bad { return exc(); }
+    if !is_undef(arg(args, 3)) { if !to_num(vm, args[3], &most) { return exc(); } if !(most > 0) { return undef(); } most = min(most, 1e9); }
+    if r == _A.Ok { c.text(sb.str(), v[0], v[1], most, what == 1); }
+    return undef();
+}
+fn _measure(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this); var sb: StrBuf; defer sb.free();
+    if c == null || !jb_need(vm, args, 1) || !_text_arg(vm, args[0], &sb) { return exc(); }
+    let f = c.text_font(); let k = c._unit(); let w = c.text_width(sb.str());
+    let o = obj_with(vm, Cls.Object, jb.proto[Jp.TextMetrics]);
+    var dx: f64; var dy: f64; c.text_offset(w, &dx, &dy);    // dy: from the anchor down to the baseline
+    // what the letters of this text really cover
+    var left = 1e9; var right = -1e9; var top = 0.0; var low = 0.0; var x = 0.0; var i = 0; let t = sb.str(); var any = false;
+    while i < t.len {
+        let g = f.glyph(utf8_next(t, &i));
+        if g.w > 0 && g.h > 0 { if !any { top = g.y; low = g.h - g.y; any = true; } left = min(left, x + g.x); right = max(right, x + g.x + g.w); top = max(top, g.y as f64); low = max(low, (g.h - g.y) as f64); }
+        x += g.adv;
+    }
+    if !any { left = 0; right = 0; }
+    let v = [w, -(left * k + dx), right * k + dx, top * k - dy, low * k + dy, f.ascent * k - dy, f.descent * k + dy, f.ascent * k - dy, f.descent * k + dy, f.ascent * 0.8 * k - dy, -dy, -(f.descent * k) - dy];
+    for j, n in ["width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "actualBoundingBoxAscent", "actualBoundingBoxDescent", "fontBoundingBoxAscent", "fontBoundingBoxDescent", "emHeightAscent", "emHeightDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline"] { def(o, atom(n), js_num(v[j] + 0.0), Pa.Enum | Pa.Config); }
+    return js_obj(o);
+}
+
+// ---- pictures --------------------------------------------------------------------------------------------------------------------
+// The pixels of an <img> or <canvas>. *r: 1 there, 0 nothing to draw yet, -1 exception.
+fn _picture(vm: *Vm, v: Val, r: *i32) -> *Image {
+    let n = js_node(v);
+    *r = -1;
+    if n == null || n.type_ != NodeType.Element || (n.tag != Tag.Img && n.tag != Tag.Canvas && n.tag != Tag.Video && n.tag != Tag.Image) { throw_type(vm, "The source is not a picture"); return null; }
+    if n.tag == Tag.Canvas {
+        if n.image == null { _surface(n); }
+        if n.image.px == null { jb_throw(vm, "InvalidStateError", "The source canvas is empty"); return null; }
+        *r = 1;
+        return n.image;
+    }
+    *r = 0;
+    if n.image == null || n.image.state == 0 { return null; }
+    if n.image.state == 2 || image_pixels(n.image) == null { jb_throw(vm, "InvalidStateError", "The picture could not be loaded"); *r = -1; return null; }
+    *r = 1;
+    return n.image;
+}
+fn _draw_image(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this); var v: [8]f64; var got: i32;
+    if c == null || !jb_need(vm, args, 3) { return exc(); }
+    let im = _picture(vm, args[0], &got);
+    if got < 0 { return exc(); }
+    let n = args.len >= 9 ? 8 : args.len >= 5 ? 4 : 2;
+    let r = _nums(vm, args[1..], &v[0], n);
+    if r == _A.Bad { return exc(); }
+    if r == _A.Skip || got == 0 || im.px == null { return undef(); }      // the numbers may have come from a script that emptied it
+    if im.foreign { c.im.foreign = true; }
+    if n == 2 { c.draw_image(im, 0, 0, im.w, im.h, v[0], v[1], im.w, im.h); }
+    else if n == 4 { c.draw_image(im, 0, 0, im.w, im.h, v[0], v[1], v[2], v[3]); }
+    else { c.draw_image(im, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]); }
+    return undef();
+}
+fn _paint_new(vm: *Vm, proto: i32, kind: i32) -> *_Paint { let q = new _Paint {}; q.p.kind = kind; return jb_host(vm, Hc.Paint, proto, q).data as *_Paint; }
+fn _finish_paint(o: *Obj) { let q = o.data as *_Paint; if q == null { return; } q.p.free(); if q.own.px != null { rt_free(q.own.px as *u8); } free(q); o.data = null; }
+fn _gradient(vm: *Vm, this: Val, args: []Val) -> Val {       // createLinearGradient createRadialGradient createConicGradient (fn data 0-2)
+    let what = as_int(fn_data(vm)); var v: [6]f64;
+    if _ctx(vm, this) == null { return exc(); }
+    let r = _nums(vm, args, &v[0], what == 0 ? 4 : what == 1 ? 6 : 3);
+    if r == _A.Bad { return exc(); }
+    if r == _A.Skip { return throw_type(vm, "The numbers must be finite"); }
+    if what == 1 && (v[2] < 0 || v[5] < 0) { return jb_throw(vm, "IndexSizeError", "The radius is negative"); }
+    let q = new _Paint {}; let p = &q.p;
+    match what {
+        0 => { p.kind = CvPk.Linear; p.x0 = v[0]; p.y0 = v[1]; p.x1 = v[2]; p.y1 = v[3]; }
+        1 => { p.kind = CvPk.Radial; p.x0 = v[0]; p.y0 = v[1]; p.r0 = v[2]; p.x1 = v[3]; p.y1 = v[4]; p.r1 = v[5]; }
+        else => { p.kind = CvPk.Conic; p.r0 = v[0]; p.x0 = v[1]; p.y0 = v[2]; }
+    }
+    p.m = cvm_id();
+    return js_obj(jb_host(vm, Hc.Paint, Jp.Gradient, q));
+}
+fn _add_stop(vm: *Vm, this: Val, args: []Val) -> Val {
+    var d: f64; var col: u32;
+    if !jb_is(this, Hc.Paint) { return jb_illegal(vm); }
+    if !jb_need(vm, args, 2) || !to_num(vm, args[0], &d) { return exc(); }
+    if !(d >= 0 && d <= 1) { return jb_throw(vm, "IndexSizeError", "The offset must be between 0 and 1"); }
+    let r = jb_color(vm, args[1], &col);
+    if r < 0 { return exc(); }
+    if r == 0 { return jb_throw(vm, "SyntaxError", "This is not a colour"); }
+    (as_obj(this).data as *_Paint).p.add_stop(d, col);
+    return undef();
+}
+fn _pattern(vm: *Vm, this: Val, args: []Val) -> Val {
+    var got: i32; var sb: StrBuf; defer sb.free();
+    if _ctx(vm, this) == null || !jb_need(vm, args, 2) { return exc(); }
+    if args[1].len != Vt.Null && !to_utf8(vm, args[1], &sb) { return exc(); }                // first: it may run a script that changes the picture
+    let im = _picture(vm, args[0], &got);
+    if got < 0 { return exc(); }
+    if got == 0 { return js_null(); }
+    var rep = 3;
+    match sb.str() { "", "repeat" => {} "repeat-x" => { rep = 1; } "repeat-y" => { rep = 2; } "no-repeat" => { rep = 0; } else => return jb_throw(vm, "SyntaxError", "The second argument must be repeat, repeat-x, repeat-y or no-repeat"), }
+    let q = new _Paint {}; let n = im.w * im.h * 4;
+    q.own = Image { w: im.w, h: im.h, state: 1, foreign: im.foreign }; q.own.px = rt_alloc(n) as *u32;      // later changes of the picture don't show
+    memcopy(q.own.px, im.px, n);
+    q.p.kind = CvPk.Image; q.p.im = &q.own; q.p.repeat = rep; q.p.smooth = true; q.p.x1 = im.w; q.p.y1 = im.h; q.p.m = cvm_id();
+    let r = jb_host(vm, Hc.Paint, Jp.Pattern, q); gc_external(n);                       // in this order: it may not come back
+    return js_obj(r);
+}
+fn _pattern_transform(vm: *Vm, this: Val, args: []Val) -> Val {
+    var m: CvMat;
+    if !jb_is(this, Hc.Paint) { return jb_illegal(vm); }
+    let r = _mat_arg(vm, arg(args, 0), &m);
+    if r == _A.Bad { return exc(); }
+    if r == _A.Ok { (as_obj(this).data as *_Paint).p.m = m; }
+    return undef();
+}
+
+// ---- ImageData: slots data, width, height --------------------------------------------------------------------------------------------
+var _k_data: PKey; var _k_width: PKey; var _k_height: PKey;
+fn _pixels(vm: *Vm, w: i32, h: i32, data: Val) -> *Obj {     // data: hole for a new array; null: exception
+    var d = data;
+    if d.len == Vt.Hole {
+        if w <= 0 || h <= 0 || w > 65535 || h > 65535 || w > _MAX_PX * 2 / h { throw_range(vm, "Such an ImageData is too large"); return null; }
+        let a = typed_new(vm, Tk.U8C, w * h * 4);
+        if a == null { return null; }
+        d = js_obj(a);
+    }
+    let o = obj_with(vm, Cls.Object, jb.proto[Jp.ImageData]);
+    def(o, _k_data, d, Pa.Enum); def(o, _k_width, js_int(w), Pa.Enum); def(o, _k_height, js_int(h), Pa.Enum);
+    return o;
+}
+fn _pixels_of(vm: *Vm, v: Val, t: *TypedInfo, w: *i32, h: *i32) -> bool {
+    if is_obj(v) && as_obj(v).shape.proto == jb.proto[Jp.ImageData] {
+        let o = as_obj(v); let i = own_find(o, _k_data); let j = own_find(o, _k_width); let k = own_find(o, _k_height);
+        if i >= 0 && j >= 0 && k >= 0 && is_int(o.slots[j]) && is_int(o.slots[k]) && typed_info(o.slots[i], t) { *w = as_int(o.slots[j]); *h = as_int(o.slots[k]); if t.bytes / 4 / max(*w, 1) >= *h { return true; } jb_throw(vm, "InvalidStateError", "The pixels of this ImageData are gone"); return false; }
+    }
+    throw_type(vm, "The argument is not an ImageData");
+    return false;
+}
+fn _pixels_ctor(vm: *Vm, this: Val, args: []Val) -> Val {    // new ImageData(w, h) or (Uint8ClampedArray, w, h)
+    var w: i32; var h: i32; var t: TypedInfo;
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    if !jb_need(vm, args, 2) { return exc(); }
+    if is_obj(args[0]) {
+        if !typed_info(args[0], &t) || t.kind != Tk.U8C || as_obj(args[0]).c.cls != Cls.TypedArray { return throw_type(vm, "The first argument is not a Uint8ClampedArray"); }
+        if !to_i32(vm, args[1], &w) { return exc(); }
+        if t.bytes == 0 || t.bytes % 4 != 0 { return jb_throw(vm, "InvalidStateError", "The length is not a multiple of 4"); }
+        if w <= 0 || t.bytes / 4 % w != 0 { return jb_throw(vm, "IndexSizeError", "The length does not fit the width"); }
+        h = t.bytes / 4 / w;
+        if !is_undef(arg(args, 2)) { var x: i32; if !to_i32(vm, args[2], &x) { return exc(); } if x != h { return jb_throw(vm, "IndexSizeError", "The length does not fit the height"); } }
+        let o = _pixels(vm, w, h, args[0]);
+        return o == null ? exc() : js_obj(o);
+    }
+    if !to_i32(vm, args[0], &w) || !to_i32(vm, args[1], &h) { return exc(); }
+    if w == 0 || h == 0 { return jb_throw(vm, "IndexSizeError", "The size must not be 0"); }
+    let o = _pixels(vm, abs(w), abs(h), hole());
+    return o == null ? exc() : js_obj(o);
+}
+fn _create_pixels(vm: *Vm, this: Val, args: []Val) -> Val {
+    var w: i32; var h: i32; var t: TypedInfo;
+    if _ctx(vm, this) == null { return exc(); }
+    if args.len == 1 && is_obj(args[0]) { if !_pixels_of(vm, args[0], &t, &w, &h) { return exc(); } }
+    else if !jb_need(vm, args, 2) || !to_i32(vm, args[0], &w) || !to_i32(vm, args[1], &h) { return exc(); }
+    if w == 0 || h == 0 { return jb_throw(vm, "IndexSizeError", "The size must not be 0"); }
+    let o = _pixels(vm, abs(w), abs(h), hole());
+    return o == null ? exc() : js_obj(o);
+}
+fn _get_pixels(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this); var v: [4]i32; var t: TypedInfo;
+    if c == null || !jb_need(vm, args, 4) { return exc(); }
+    for i in 0..4 { if !to_i32(vm, args[i], &v[i]) { return exc(); } }
+    var x = v[0]; var y = v[1]; var w = v[2]; var h = v[3];
+    if w == 0 || h == 0 { return jb_throw(vm, "IndexSizeError", "The size must not be 0"); }
+    if w == 0x80000000 as i32 || h == 0x80000000 as i32 { return throw_range(vm, "Such an ImageData is too large"); }
+    if w < 0 { x += w; w = -w; } if h < 0 { y += h; h = -h; }
+    let o = _pixels(vm, w, h, hole());
+    if o == null || !typed_info(o.slots[0], &t) { return o == null ? exc() : js_obj(o); }
+    let im = c.im; let q = t.p as *u32;
+    if !_readable(vm, im) { return exc(); }
+    let x0 = max(x, 0); let x1 = min(x as f64 + w, im.w as f64) as i32;
+    if x1 > x0 { for j in max(0, -y)..h { let sy = y + j; if sy < 0 { continue; } if sy >= im.h { break; } memcopy(q + j * w + (x0 - x), im.px + sy * im.w + x0, (x1 - x0) * 4); } }
+    return js_obj(o);
+}
+fn _put_pixels(vm: *Vm, this: Val, args: []Val) -> Val {
+    let c = _ctx(vm, this); var t: TypedInfo; var w: i32; var h: i32; var v: [6]i32;
+    if c == null || !jb_need(vm, args, 3) || !_pixels_of(vm, args[0], &t, &w, &h) { return exc(); }
+    let n = args.len >= 7 ? 6 : 2;
+    for i in 0..n { if !to_i32(vm, args[i + 1], &v[i]) { return exc(); } }
+    if !_pixels_of(vm, args[0], &t, &w, &h) { return exc(); }                // again: a script behind the numbers may have given the memory away
+    var sx = 0; var sy = 0; var sw = w; var sh = h;
+    if n == 6 {
+        sx = v[2]; sy = v[3]; sw = v[4]; sh = v[5];
+        if abs(sx as f64) > 1e8 || abs(sy as f64) > 1e8 || abs(sw as f64) > 1e8 || abs(sh as f64) > 1e8 { sx = max(-100000000, min(sx, 100000000)); sy = max(-100000000, min(sy, 100000000)); sw = max(-100000000, min(sw, 100000000)); sh = max(-100000000, min(sh, 100000000)); }
+        if sw < 0 { sx += sw; sw = -sw; } if sh < 0 { sy += sh; sh = -sh; }
+        if sx < 0 { sw += sx; sx = 0; } if sy < 0 { sh += sy; sy = 0; }
+        sw = min(sw, w - sx); sh = min(sh, h - sy);
+    }
+    let im = c.im; let dx = v[0]; let dy = v[1];
+    if abs(dx as f64) > 1e8 || abs(dy as f64) > 1e8 { return undef(); }
+    if dx + sx < 0 { sw += dx + sx; sx = -dx; } if dy + sy < 0 { sh += dy + sy; sy = -dy; }
+    sw = min(sw, im.w - dx - sx); sh = min(sh, im.h - dy - sy);
+    if sw <= 0 || sh <= 0 { return undef(); }
+    let src = t.p as *u32;
+    if sw == w && sw == im.w { memcopy(im.px + (dy + sy) * im.w, src + sy * w, sw * sh * 4); }
+    else { for j in sy..sy + sh { memcopy(im.px + (dy + j) * im.w + dx + sx, src + j * w + sx, sw * 4); } }
+    c.changed = true;
+    return undef();
+}
+fn _canvas_of(vm: *Vm, this: Val, args: []Val) -> Val { if !jb_is(this, Hc.Canvas) { return jb_illegal(vm); } return js_wrap(vm, (as_obj(this).data as *JbCanvas).node); }
+fn _ctx_attrs(vm: *Vm, this: Val, args: []Val) -> Val { let o = obj_new(vm); put(o, "alpha", js_bool(true)); put(o, "colorSpace", js_text("srgb")); put(o, "desynchronized", js_bool(false)); put(o, "willReadFrequently", js_bool(true)); return js_obj(o); }
+fn _const_text(vm: *Vm, this: Val, args: []Val) -> Val { return fn_data(vm); }
+fn _ignore(vm: *Vm, this: Val, args: []Val) -> Val { return undef(); }
+
+const _CTX: []Fd = [
+    Fd { name: "canvas", argc: -1, f: _canvas_of, set: null }, Fd { name: "font", argc: -1, f: _font_get, set: _font_set }, Fd { name: "letterSpacing", argc: -1, f: _letter_get, set: _letter_set },
+    Fd { name: "imageSmoothingEnabled", argc: -1, f: _smooth, set: _set_smooth }, Fd { name: "shadowColor", argc: -1, f: _shadow_color, set: _set_shadow_color },
+    Fd { name: "getTransform", argc: 0, f: _get_transform, set: null }, Fd { name: "setLineDash", argc: 1, f: _set_dash, set: null }, Fd { name: "getLineDash", argc: 0, f: _get_dash, set: null },
+    Fd { name: "measureText", argc: 1, f: _measure, set: null }, Fd { name: "drawImage", argc: 3, f: _draw_image, set: null }, Fd { name: "createPattern", argc: 2, f: _pattern, set: null },
+    Fd { name: "createImageData", argc: 1, f: _create_pixels, set: null }, Fd { name: "getImageData", argc: 4, f: _get_pixels, set: null }, Fd { name: "putImageData", argc: 3, f: _put_pixels, set: null },
+    Fd { name: "getContextAttributes", argc: 0, f: _ctx_attrs, set: null }
+];
+fn _list_of(vm: *Vm, o: *Obj, names: str, f: Native, argc: i32) { var i = 0; var k = 0; loop { let w = jb_word(names, &i); if w.len == 0 { return; } def(o, atom(w), closure(vm, w, argc, f, js_int(k)), Pa.All); k++; } }
+fn canvas_init(vm: *Vm) {
+    jb_canvas_size = _resized;
+    memfill(&_colors, 0, sizeof([64]_Color));
+    _all.clear();
+    gc_tracer(_mark_all_canvases);
+    _k_data = keep_key("data"); _k_width = keep_key("width"); _k_height = keep_key("height");
+    vm.classes[Hc.Canvas].name = "CanvasRenderingContext2D"; vm.classes[Hc.Paint].finish = _finish_paint; vm.classes[Hc.Path].finish = _finish_path;
+    let e = jb.tag_proto[Tag.Canvas];
+    jb_props(vm, e, "width height", _canvas_size, _set_canvas_size, 0);
+    method(vm, e, "getContext", 1, _get_context); method(vm, e, "toDataURL", 0, _to_data_url); method(vm, e, "toBlob", 1, _to_blob);
+    let c = jb_iface(vm, "CanvasRenderingContext2D", null, null, 0);
+    jb.proto[Jp.Canvas2D] = c;
+    jb_install(vm, c, _CTX);
+    jb_props(vm, c, "fillStyle strokeStyle", _style_get, _style_set, 0);
+    jb_props(vm, c, "lineWidth miterLimit lineDashOffset globalAlpha shadowBlur shadowOffsetX shadowOffsetY", _num_get, _num_set, 0);
+    jb_props(vm, c, "lineCap lineJoin textAlign textBaseline globalCompositeOperation", _word_get, _word_set, 0);
+    for i, w in ["filter", "direction", "fontKerning", "imageSmoothingQuality", "textRendering"] { jb_accessor(vm, c, w, _const_text, _ignore, js_text(["none", "ltr", "auto", "low", "auto"][i])); }
+    _list_of(vm, c, "save restore reset beginPath closePath resetTransform", _state, 0);
+    _list_of(vm, c, "translate scale rotate transform setTransform", _transform, 2);
+    _list_of(vm, c, "fill stroke clip", _draw_path, 0); _list_of(vm, c, "isPointInPath isPointInStroke", _in_path, 2);
+    _list_of(vm, c, "fillRect strokeRect clearRect", _rects, 4); _list_of(vm, c, "fillText strokeText", _fill_text, 3);
+    _list_of(vm, c, "createLinearGradient createRadialGradient createConicGradient", _gradient, 4);
+    let p = jb_iface(vm, "Path2D", null, _path_ctor, 0);
+    jb.proto[Jp.Path2D] = p;
+    for o in [c, p] { _list_of(vm, o, "moveTo lineTo quadraticCurveTo bezierCurveTo arc rect arcTo ellipse", _path_do, 2); method(vm, o, "roundRect", 4, _round_rect); }
+    method(vm, p, "addPath", 1, _add_path); method(vm, p, "closePath", 0, _path_close);
+    let g = jb_iface(vm, "CanvasGradient", null, null, 0); jb.proto[Jp.Gradient] = g; method(vm, g, "addColorStop", 2, _add_stop);
+    let q = jb_iface(vm, "CanvasPattern", null, null, 0); jb.proto[Jp.Pattern] = q; method(vm, q, "setTransform", 0, _pattern_transform);
+    jb.proto[Jp.ImageData] = jb_iface(vm, "ImageData", null, _pixels_ctor, 2);
+    put(jb.proto[Jp.ImageData], "colorSpace", js_text("srgb"));
+    jb.proto[Jp.TextMetrics] = jb_iface(vm, "TextMetrics", null, null, 0);
+}
+fn _path_close(vm: *Vm, this: Val, args: []Val) -> Val { if !jb_is(this, Hc.Path) { return jb_illegal(vm); } (as_obj(this).data as *CvPath).close(); return undef(); }
+fn canvas_end() {
+    for k in _all.items() { k.c.im = &_nothing_im; k.c.free(); free(k); }
+    _all.free();
+    for n in jb.canvases.items() { if n.image.px != null { rt_free(n.image.px as *u8); } free(n.image); n.image = null; }
+    jb.canvases.clear();
+}

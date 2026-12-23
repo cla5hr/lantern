@@ -1,0 +1,1359 @@
+// HTML: bytes to text, text to tokens, tokens to a tree (the algorithm of the HTML standard, chapter 13.2),
+// and back to text.
+//
+// The tokenizer works on whole slices instead of one character at a time. When it reaches the end
+// of what document.write gave so far in the middle of a token it goes back to the token's start and waits.
+// So nothing has to remember a state inside a token. Tag and attribute names are numbers (moth/dom.tlw).
+import "moth/dom.tlw";
+import "moth/url.tlw";
+import "moth/html_entities.tlw";
+import "moth/html_decode.tlw";
+
+enum _Tk { Eof = 0, Start, End, Comment, Doctype, Chars, More }              // More: a token isn't complete yet
+enum _Ts { Data = 0, Rcdata, Rawtext, Script, Plain }
+enum _M { Initial = 0, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text, InTable, InTableText, InCaption, InColgroup, InTbody, InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset }
+struct TokAttr { name: i32, value: str }
+struct _Src { s: str, i: i32, own: bool }
+struct HtmlParser {
+    doc: *Doc,
+    room: *u8, cap: i32,                         // the buffer s lies in when html_write made it, and its size
+    s: str, i: i32, own: bool,                   // what is being read; own: free it afterwards
+    below: Vec<_Src>,                            // input that continues when s is used up
+    fresh: bool,                                 // a script was just handed out: its first write starts a new source
+    state: i32, raw_tag: i32,                    // raw_tag: whose end tag ends the raw text
+    tag: i32, attrs: Vec<TokAttr>, closed: bool, text: str, ws: bool,       // the token. closed: <x/>; ws: text is all white space
+    pi: str, cdata: bool, chosen: bool,          // pi: this "comment" is a <?pi text>; cdata: inside <![CDATA[; chosen: there is a <selectedcontent>
+    has_name: bool, has_pub: bool, has_sys: bool, dt_name: str, dt_pub: str, dt_sys: str, force_quirks: bool,
+    tmp: StrBuf, low: StrBuf,                    // decoded text; lower-cased names
+    mode: i32, orig: i32, tmodes: Vec<i32>,
+    stack: Vec<*Node>, fmt: Vec<*Node>,          // open elements; active formatting elements (null = marker)
+    head: *Node, form: *Node, context: *Node, script: *Node,
+    frameset_ok: bool, foster: bool, skip_lf: bool, done: bool, fragment: bool, based: bool,
+    tokens: i32, full: bool,                     // full: no memory for more, the rest of the text is left out
+    tnode: *Node, tbuf: StrBuf, long_: str,      // the text node being filled; long_: room for one that comes in many pieces
+    table_text: StrBuf
+}
+const _MAX_DEPTH = 512;                          // deeper elements become siblings, as in other browsers
+
+// ---- what tags are ---------------------------------------------------------------------------------
+enum _F { Special = 1, Scope = 2, Format = 4, Void = 8, Implied = 16, Thorough = 32, Heading = 64, Block = 128, BlockEnd = 256, Breakout = 512, HeadTag = 1024, Cell = 2048, TableTag = 4096, Section = 8192 }
+var _flags: [256]u32;
+fn _mark(names: str, bit: u32) {
+    var i = 0;
+    while i < names.len { var j = i; while j < names.len && names[j] != ' ' { j++; } _flags[name_id(names[i..j])] |= bit; i = j + 1; }
+}
+fn _init() {
+    if _flags[Tag.Html] != 0 { return; }
+    _mark("address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp", _F.Special);
+    _mark("applet caption html table td th marquee object select template", _F.Scope);
+    _mark("a b big code em font i nobr s small strike strong tt u", _F.Format);
+    _mark("area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr", _F.Void);
+    _mark("dd dt li optgroup option p rb rp rt rtc", _F.Implied | _F.Thorough);
+    _mark("caption colgroup tbody td tfoot th thead tr", _F.Thorough);
+    _mark("h1 h2 h3 h4 h5 h6", _F.Heading);
+    _mark("address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header hgroup main menu nav ol p search section summary ul", _F.Block);
+    _mark("address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer header hgroup listing main menu nav ol pre search section select summary ul", _F.BlockEnd);
+    _mark("b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var", _F.Breakout);
+    _mark("base basefont bgsound link meta noframes script style template title", _F.HeadTag);
+    _mark("td th", _F.Cell);
+    _shown = name_id("selectedcontent");
+    _mark("table tbody tfoot thead tr", _F.TableTag);
+    _mark("tbody tfoot thead", _F.Section);
+}
+fn _is(tag: i32, bit: u32) -> bool { return tag < 256 && (_flags[tag] & bit) != 0; }
+fn _node_is(n: *Node, bit: u32) -> bool { return n.ns == Ns.Html && _is(n.tag, bit); }
+fn html_void(tag: i32) -> bool { _init(); return _is(tag, _F.Void); }
+fn _ws(c: i32) -> bool { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12; }
+
+// ---- tokens ------------------------------------------------------------------------------------------
+fn _lower_id(p: *HtmlParser, s: str) -> i32 {    // interned name of a tag or attribute as written
+    var ok = true;
+    for c in s { if (c >= 'A' && c <= 'Z') || c == 0 { ok = false; break; } }
+    if ok { return name_id(s); }
+    p.low.clear();
+    for c in s { if c == 0 { p.low.add_char(0xFFFD); } else { p.low.add_byte(to_lower(c)); } }
+    return name_id(p.low.str());
+}
+const _W1252: [32]u16 = [0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178];
+// Character reference at s[i] == '&': adds its text to sb and returns where it ends. attr: inside an attribute value.
+// Returns -1 if `partial` and it might go on.
+fn _charref(s: str, i: i32, attr: bool, partial: bool, sb: *StrBuf) -> i32 {
+    let n = s.len;
+    var j = i + 1;
+    if j >= n { if partial { return -1; } sb.add_byte('&'); return j; }
+    if s[j] == '#' {
+        j++;
+        var v = 0;
+        let hexa = j < n && (s[j] | 32) == 'x';
+        if hexa { j++; }
+        let at = j;
+        while j < n {
+            let d = hexa ? hex_digit(s[j]) : is_digit(s[j]) ? s[j] as i32 - '0' : -1;
+            if d < 0 { break; }
+            if v < 0x200000 { v = v * (hexa ? 16 : 10) + d; }
+            j++;
+        }
+        if j >= n && partial { return -1; }
+        if j == at { sb.add(s[i..j]); return j; }
+        if j < n && s[j] == ';' { j++; }
+        if v >= 0x80 && v < 0xA0 { v = _W1252[v - 0x80]; }
+        if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) { v = 0xFFFD; }
+        sb.add_char(v);
+        return j;
+    }
+    let at = j;
+    while j < n && is_alnum(s[j]) && j - at < 40 { j++; }
+    if j == at { sb.add_byte('&'); return j; }
+    if j >= n && partial { return -1; }
+    if j < n && s[j] == ';' {
+        let e = entity_find(s[at..j]);
+        if e != null { sb.add_char(e.a); if e.b != 0 { sb.add_char(e.b); } return j + 1; }
+    }
+    for var k = min(j, at + 6); k > at + 1; k-- {              // the old names work without the semicolon
+        let e = entity_find(s[at..k]);
+        if e == null || !e.old { continue; }
+        if attr && k < n && (s[k] == '=' || is_alnum(s[k])) { break; }
+        sb.add_char(e.a);
+        return k;
+    }
+    sb.add(s[i..j]);
+    return j;
+}
+// Text with line ends and zero bytes made regular, and character references if refs is set; into p.tmp if it differs.
+fn _clean(p: *HtmlParser, s: str, refs: bool, attr: bool) -> str {
+    var i = 0;
+    while i < s.len { let c = s.ptr[i]; if c == '\r' || c == 0 || (refs && c == '&') { break; } i++; }
+    if i == s.len { return s; }
+    p.tmp.clear();
+    p.tmp.add(s[..i]);
+    while i < s.len {
+        let c = s[i];
+        if c == '\r' { p.tmp.add_byte('\n'); i++; if i < s.len && s[i] == '\n' { i++; } }
+        else if c == 0 { p.tmp.add_char(0xFFFD); i++; }
+        else if refs && c == '&' { i = _charref(s, i, attr, false, &p.tmp); }
+        else { let at = i; while i < s.len { let d = s.ptr[i]; if d == '\r' || d == 0 || (refs && d == '&') { break; } i++; } p.tmp.add(s[at..i]); }
+    }
+    return p.tmp.str();
+}
+fn _more(p: *HtmlParser, end: i32) -> i32 { if p.partial() { return _Tk.More; } p.i = end; return _Tk.Eof; }
+impl HtmlParser { fn partial(self) -> bool { return self.below.len > 0; } }
+
+fn _next(p: *HtmlParser) -> i32 {
+    let s = p.s;
+    let n = s.len;
+    let i = p.i;
+    if i >= n { return p.partial() ? _Tk.More : _Tk.Eof; }
+    if p.cdata { return _cdata(p); }
+    if p.state != _Ts.Data { return _raw(p); }
+    var j = i;
+    while j < n { let c = s.ptr[j]; if c == '<' || c == '&' || c == '\r' || c == 0 { break; } j++; }
+    if j > i { p.text = s[i..j]; p.i = j; return _Tk.Chars; }
+    match s[i] {
+        '<' => return _markup(p, i),
+        '&' => {
+            p.tmp.clear();
+            j = _charref(s, i, false, p.partial(), &p.tmp);
+            if j < 0 { return _Tk.More; }
+            p.text = p.tmp.str();
+        }
+        '\r' => { if i + 1 >= n && p.partial() { return _Tk.More; } j = i + 1; if j < n && s[j] == '\n' { j++; } p.text = "\n"; }
+        else => { p.text = "\0"; j = i + 1; }    // what a zero byte becomes depends on where it stands
+    }
+    p.i = j;
+    return _Tk.Chars;
+}
+// Does "</name" with the raw text's own name stand at i, followed by the end of a name?
+fn _raw_end(s: str, i: i32, name: str) -> bool {
+    let e = i + 2 + name.len;
+    return name.len > 0 && e < s.len && s.ptr[i + 1] == '/' && str_eq_fold(s[i + 2..e], name) && (_ws(s[e]) || s[e] == '/' || s[e] == '>');
+}
+fn _word_at(s: str, i: i32, w: str) -> bool { return i + w.len <= s.len && str_eq_fold(s[i..i + w.len], w); }
+fn _raw(p: *HtmlParser) -> i32 {
+    let s = p.s;
+    let n = s.len;
+    var i = p.i;
+    if p.state == _Ts.Plain { if p.partial() { return _Tk.More; } p.i = n; p.text = _clean(p, s[i..], false, false); return _Tk.Chars; }
+    let name = name_of(p.raw_tag);
+    if s[i] == '<' && _raw_end(s, i, name) { let k = _tag(p, i + 2, true); if k != _Tk.More { p.state = _Ts.Data; } return k; }
+    var level = 0;                               // in scripts: 1 inside <!-- -->, 2 inside <script> in there
+    while i < n {
+        let c = s.ptr[i];
+        if c == '<' {
+            if level < 2 && _raw_end(s, i, name) { break; }
+            if p.state == _Ts.Script {
+                if level == 0 && _word_at(s, i, "<!--") { level = 1; i += 2; continue; }
+                if level > 0 {
+                    let end = i + 1 < n && s[i + 1] == '/';
+                    let e = i + (end ? 8 : 7);
+                    if _word_at(s, i, end ? "</script" : "<script") && e < n && (_ws(s[e]) || s[e] == '/' || s[e] == '>') { level = end ? 1 : 2; i = e; continue; }
+                }
+            }
+        } else if c == '-' && level > 0 && _word_at(s, i, "-->") { level = 0; i += 3; continue; }
+        i++;
+    }
+    if i >= n && p.partial() { return _Tk.More; }
+    p.text = _clean(p, s[p.i..i], p.state == _Ts.Rcdata, false);
+    p.i = i;
+    return _Tk.Chars;
+}
+fn _comment(p: *HtmlParser, text: str, end: i32) -> i32 { p.pi = ""; p.text = _clean(p, text, false, false); p.i = end; return _Tk.Comment; }
+fn _bogus(p: *HtmlParser, at: i32) -> i32 {
+    let e = str_find_char(p.s, '>', at);
+    if e < 0 { if p.partial() { return _Tk.More; } return _comment(p, p.s[at..], p.s.len); }
+    return _comment(p, p.s[at..e], e + 1);
+}
+// <?name text> or <?name text?>, i: behind the "?". What has no proper name is a comment, as everything of this kind was before.
+fn _instruction(p: *HtmlParser, i: i32) -> i32 {
+    let s = p.s;
+    var e = i;
+    if i < s.len && !is_digit(s[i]) && s[i] != '-' { while e < s.len && (is_alnum(s[e]) || s[e] == '-' || s[e] == '_') { e++; } }
+    if e >= s.len { return _more(p, s.len); }
+    let name = s[i..e];
+    if e == i || !(_ws(s[e]) || s[e] == '?' || s[e] == '>') || str_eq_fold(name, "xml") || str_eq_fold(name, "xml-stylesheet") { return _bogus(p, i - 1); }
+    let g = str_find_char(s, '>', e);
+    if g < 0 { return _more(p, s.len); }
+    while _ws(s[e]) { e++; }
+    _comment(p, s[e..g > e && s[g - 1] == '?' ? g - 1 : g], g + 1);
+    p.pi = name;
+    return _Tk.Comment;
+}
+fn _cdata(p: *HtmlParser) -> i32 {               // zero bytes come one by one, as outside of it
+    let s = p.s; let i = p.i;
+    if s[i] == 0 { p.text = "\0"; p.i = i + 1; return _Tk.Chars; }
+    if _word_at(s, i, "]]>") { p.cdata = false; p.i = i + 3; return _next(p); }
+    var j = i;
+    while j < s.len && s.ptr[j] != 0 && !(s.ptr[j] == ']' && _word_at(s, j, "]]>")) { j++; }
+    p.text = _clean(p, s[i..j], false, false); p.i = j;
+    return _Tk.Chars;
+}
+fn _lone(p: *HtmlParser, a: i32, b: i32) -> i32 { p.text = p.s[a..b]; p.i = b; return _Tk.Chars; }
+fn _markup(p: *HtmlParser, i: i32) -> i32 {
+    let s = p.s;
+    let n = s.len;
+    if i + 1 >= n { return p.partial() ? _Tk.More : _lone(p, i, n); }
+    let c = s[i + 1];
+    if is_alpha(c) { return _tag(p, i + 1, false); }
+    if c == '/' {
+        if i + 2 >= n { return p.partial() ? _Tk.More : _lone(p, i, n); }
+        if is_alpha(s[i + 2]) { return _tag(p, i + 2, true); }
+        if s[i + 2] == '>' { p.i = i + 3; return _next(p); }
+        return _bogus(p, i + 2);
+    }
+    if c == '?' { return _instruction(p, i + 2); }
+    if c != '!' { return _lone(p, i, i + 1); }
+    if p.partial() && n - i < 9 { return _Tk.More; }
+    if _word_at(s, i + 2, "--") {
+        let a = i + 4;
+        if a < n && s[a] == '>' { return _comment(p, "", a + 1); }
+        if a + 1 < n && s[a] == '-' && s[a + 1] == '>' { return _comment(p, "", a + 2); }
+        var j = a;
+        while j + 2 < n {
+            if s.ptr[j] == '-' && s.ptr[j + 1] == '-' {
+                if s[j + 2] == '>' { return _comment(p, s[a..j], j + 3); }
+                if s[j + 2] == '!' && j + 3 < n && s[j + 3] == '>' { return _comment(p, s[a..j], j + 4); }
+            }
+            j++;
+        }
+        if p.partial() { return _Tk.More; }
+        var e = n;                               // the end of the file: a closing that had begun doesn't count
+        if e - 3 >= a && _word_at(s, e - 3, "--!") { e -= 3; } else if e - 2 >= a && _word_at(s, e - 2, "--") { e -= 2; } else if e - 1 >= a && s[e - 1] == '-' { e--; }
+        return _comment(p, s[a..e], n);
+    }
+    if _word_at(s, i + 2, "doctype") { return _doctype(p, i + 9); }
+    if i + 9 <= n && s[i + 2..i + 9] == "[CDATA[" && p.stack.len > 0 && _adjusted(p).ns != Ns.Html {
+        if p.partial() && str_find(s, "]]>", i + 9) < 0 { return _Tk.More; }
+        p.cdata = true; p.i = i + 9;
+        return _next(p);
+    }
+    return _bogus(p, i + 2);
+}
+// A tag whose name begins at i.
+fn _tag(p: *HtmlParser, at: i32, end: bool) -> i32 {
+    let s = p.s;
+    let n = s.len;
+    var i = at;
+    while i < n && !_ws(s.ptr[i]) && s.ptr[i] != '/' && s.ptr[i] != '>' { i++; }
+    if i >= n { return _more(p, n); }
+    p.tag = _lower_id(p, s[at..i]);
+    p.attrs.clear();
+    p.closed = false;
+    loop {
+        while i < n && _ws(s.ptr[i]) { i++; }
+        if i >= n { return _more(p, n); }
+        if s[i] == '>' { break; }
+        if s[i] == '/' { i++; if i < n && s[i] == '>' { p.closed = true; break; } continue; }
+        let a = i;
+        i++;                                     // a '=' in front belongs to the name
+        while i < n { let c = s.ptr[i]; if _ws(c) || c == '/' || c == '>' || c == '=' { break; } i++; }
+        let b = i;
+        while i < n && _ws(s.ptr[i]) { i++; }
+        var v: str = "";
+        if i < n && s[i] == '=' {
+            i++;
+            while i < n && _ws(s.ptr[i]) { i++; }
+            if i >= n { return _more(p, n); }
+            let q = s[i];
+            if q == '"' || q == '\'' {
+                let e = str_find_char(s, q, i + 1);
+                if e < 0 { return _more(p, n); }
+                v = s[i + 1..e];
+                i = e + 1;
+            } else {
+                let e = i;
+                while i < n && !_ws(s.ptr[i]) && s.ptr[i] != '>' { i++; }
+                v = s[e..i];
+            }
+        }
+        if i >= n { return _more(p, n); }
+        if end || p.attrs.len > 500 { continue; }
+        let name = _lower_id(p, s[a..b]);
+        var seen = false;
+        for &x in p.attrs.items() { if x.name == name { seen = true; break; } }
+        if seen { continue; }
+        let w = _clean(p, v, true, true);
+        p.attrs.push(TokAttr { name: name, value: w.ptr == v.ptr ? v : p.doc.arena.dup(w) });
+    }
+    p.i = i + 1;
+    return end ? _Tk.End : _Tk.Start;
+}
+fn _doctype(p: *HtmlParser, at: i32) -> i32 {
+    let s = p.s;
+    var i = at;
+    let gt = str_find_char(s, '>', i);
+    if gt < 0 && p.partial() { return _Tk.More; }
+    p.has_name = false; p.has_pub = false; p.has_sys = false; p.dt_name = ""; p.dt_pub = ""; p.dt_sys = "";
+    p.force_quirks = gt < 0;
+    let n = gt < 0 ? s.len : gt;                 // '>' ends it even inside quotes
+    p.i = gt < 0 ? n : gt + 1;
+    while i < n && _ws(s[i]) { i++; }
+    if i >= n { p.force_quirks = true; return _Tk.Doctype; }
+    var a = i;
+    while i < n && !_ws(s[i]) { i++; }
+    p.low.clear();
+    for c in s[a..i] { if c == 0 { p.low.add_char(0xFFFD); } else { p.low.add_byte(to_lower(c)); } }
+    p.dt_name = p.doc.arena.dup(p.low.str()); p.has_name = true;
+    while i < n && _ws(s[i]) { i++; }
+    if i >= n { return _Tk.Doctype; }
+    let pub = _word_at(s[..n], i, "public");
+    if !pub && !_word_at(s[..n], i, "system") { p.force_quirks = true; return _Tk.Doctype; }
+    i += 6;
+    for k in (pub ? 0 : 1)..2 {
+        while i < n && _ws(s[i]) { i++; }
+        if i >= n { if k == 0 || !pub { p.force_quirks = true; } return _Tk.Doctype; }
+        let q = s[i];
+        if q != '"' && q != '\'' { p.force_quirks = true; return _Tk.Doctype; }
+        i++;
+        a = i;
+        while i < n && s[i] != q { i++; }
+        let id = p.doc.arena.dup(_clean(p, s[a..i], false, false));
+        if k == 0 { p.dt_pub = id; p.has_pub = true; } else { p.dt_sys = id; p.has_sys = true; }
+        if i >= n { p.force_quirks = true; return _Tk.Doctype; }
+        i++;
+    }
+    while i < n && _ws(s[i]) { i++; }
+    if i < n { p.force_quirks = false; }         // more text after both names is ignored, even up to the end of the page
+    return _Tk.Doctype;
+}
+
+// ---- building the tree --------------------------------------------------------------------------------
+fn _cur(p: *HtmlParser) -> *Node { return p.stack.data[p.stack.len - 1]; }
+fn _adjusted(p: *HtmlParser) -> *Node { return p.fragment && p.stack.len == 1 && p.context != null ? p.context : _cur(p); }
+fn _cur_is(p: *HtmlParser, tag: i32) -> bool { return is_tag(_cur(p), tag); }
+fn _flush(p: *HtmlParser) { if p.tnode != null { if p.tnode.text.len > 0 { text_grow(p.tnode, p.tbuf.str(), &p.long_); } else { p.tnode.text = p.doc.arena.dup(p.tbuf.str()); } p.tnode = null; } }     // text that grows may have been laid out already
+// Where a new node goes: its parent, and in *before the node it goes in front of (null = last).
+fn _place(p: *HtmlParser, target: *Node, before: **Node) -> *Node {
+    *before = null;
+    var t = target;
+    if p.foster && _node_is(t, _F.TableTag) {
+        var i = p.stack.len - 1;                 // text and elements a table can't hold go in front of it
+        while i >= 0 && !is_tag(p.stack.data[i], Tag.Template) && !is_tag(p.stack.data[i], Tag.Table) { i--; }
+        if i < 0 { t = p.stack.data[0]; }
+        else if p.stack.data[i].tag == Tag.Table {
+            let table = p.stack.data[i];
+            if table.parent != null { *before = table; return table.parent; }
+            t = p.stack.data[i - 1];
+        } else { t = p.stack.data[i]; }
+    }
+    if t.content != null { return t.content; }
+    return t;
+}
+fn _put(p: *HtmlParser, n: *Node, target: *Node) {
+    var before: *Node = null;
+    let parent = _place(p, target, &before);
+    if parent.type_ == NodeType.Document && n.type_ == NodeType.Text { return; }
+    dom_insert(parent, n, before);
+}
+fn _text(p: *HtmlParser, s: str) {
+    var before: *Node = null;
+    let parent = _place(p, _cur(p), &before);
+    if parent.type_ == NodeType.Document || s.len == 0 { return; }
+    let prev = before != null ? before.prev : parent.last;
+    if prev == null || prev.type_ != NodeType.Text {
+        _flush(p);
+        let t = text_new(p.doc, "");
+        dom_insert(parent, t, before);
+        p.tnode = t; p.tbuf.clear();
+    } else if prev != p.tnode { _flush(p); p.tnode = prev; p.tbuf.clear(); p.tbuf.add(prev.text); }
+    p.tbuf.add(s);
+}
+fn _comment_in(p: *HtmlParser, target: *Node) { let c = node_new(p.doc, p.pi.len > 0 ? NodeType.Instruct : NodeType.Comment); c.text = p.doc.arena.dup(p.text); if p.pi.len > 0 { attr_set(c, At.Target, p.pi); } if target == null { _put(p, c, _cur(p)); } else { dom_append(target, c); } }
+// An element made from the current start tag.
+fn _make(p: *HtmlParser, tag: i32, ns: i32) -> *Node {
+    let n = elem_new(p.doc, tag);
+    n.ns = ns; n.flags = NF.ParserMade;
+    var link = &n.attrs;
+    for &x in p.attrs.items() {
+        let a = arena_new(&p.doc.arena, null as *Attr);
+        a.name = x.name;
+        a.value = x.value.ptr >= p.s.ptr && x.value.ptr < p.s.ptr + p.s.len ? p.doc.arena.dup(x.value) : x.value;
+        *link = a; link = &a.next;
+        attr_names(n, a.name, a.value);
+    }
+    if tag == Tag.Template && ns == Ns.Html { n.content = node_new(p.doc, NodeType.Fragment); }
+    return n;
+}
+fn _push(p: *HtmlParser, n: *Node) { p.stack.push(n); }
+fn _open(p: *HtmlParser, n: *Node) -> *Node {
+    if p.stack.len >= _MAX_DEPTH { _pop(p); }
+    _put(p, n, _cur(p)); _push(p, n);
+    return n;
+}
+fn _insert(p: *HtmlParser) -> *Node { return _open(p, _make(p, p.tag, Ns.Html)); }
+fn _bare(p: *HtmlParser, tag: i32) -> *Node { let n = elem_new(p.doc, tag); n.flags = NF.ParserMade; return n; }
+fn _insert_tag(p: *HtmlParser, tag: i32) -> *Node { return _open(p, _bare(p, tag)); }        // an implied tag
+fn _pop(p: *HtmlParser) {
+    let n = p.stack.pop();
+    if p.chosen && is_tag(n, Tag.Option) { _chosen(p, n); }
+    if n.tag == Tag.Title && n.ns == Ns.Html && p.doc.title.len == 0 && (n.flags & NF.InDoc) != 0 {
+        _flush(p);
+        var sb: StrBuf; dom_text(n, &sb);
+        p.doc.title = p.doc.arena.dup(str_trim(sb.str()));
+        sb.free();
+    }
+}
+fn _pop_to(p: *HtmlParser, tag: i32) { loop { let n = _cur(p); if p.stack.len <= 1 { return; } _pop(p); if is_tag(n, tag) { return; } } }
+fn _pop_flag(p: *HtmlParser, bit: u32) { loop { let n = _cur(p); if p.stack.len <= 1 { return; } _pop(p); if _node_is(n, bit) { return; } } }
+fn _stack_find(p: *HtmlParser, n: *Node) -> i32 { for var i = p.stack.len - 1; i >= 0; i-- { if p.stack.data[i] == n { return i; } } return -1; }
+fn _in_template(p: *HtmlParser) -> bool { return _in_stack(p, Tag.Template) || (p.fragment && is_tag(p.context, Tag.Template)); }
+fn _in_stack(p: *HtmlParser, tag: i32) -> bool { for n in p.stack.items() { if is_tag(n, tag) { return true; } } return false; }
+fn _boundary(n: *Node) -> bool {                 // the elements every scope ends at
+    if n.ns == Ns.Html { return _is(n.tag, _F.Scope); }
+    if n.ns == Ns.Svg { return n.tag == Tag.Foreignobject || n.tag == Tag.Desc || n.tag == Tag.Title; }
+    return n.tag == Tag.Mi || n.tag == Tag.Mo || n.tag == Tag.Mn || n.tag == Tag.Ms || n.tag == Tag.Mtext || n.tag == Tag.AnnotationXml;
+}
+enum _Sc { Normal = 0, List, Button, Table }
+fn _stops(n: *Node, kind: i32) -> bool {
+    match kind {
+        _Sc.List => { if is_tag(n, Tag.Ol) || is_tag(n, Tag.Ul) { return true; } }
+        _Sc.Button => { if is_tag(n, Tag.Button) { return true; } }
+        _Sc.Table => return is_tag(n, Tag.Html) || is_tag(n, Tag.Table) || is_tag(n, Tag.Template),
+        else => {}
+    }
+    return _boundary(n);
+}
+fn _scope(p: *HtmlParser, tag: i32, kind: i32) -> bool {
+    for var i = p.stack.len - 1; i >= 0; i-- { let n = p.stack.data[i]; if is_tag(n, tag) { return true; } if _stops(n, kind) { return false; } }
+    return false;
+}
+fn _scope_flag(p: *HtmlParser, bit: u32, kind: i32) -> bool {
+    for var i = p.stack.len - 1; i >= 0; i-- { let n = p.stack.data[i]; if _node_is(n, bit) { return true; } if _stops(n, kind) { return false; } }
+    return false;
+}
+fn _scope_node(p: *HtmlParser, x: *Node) -> bool {
+    for var i = p.stack.len - 1; i >= 0; i-- { let n = p.stack.data[i]; if n == x { return true; } if _boundary(n) { return false; } }
+    return false;
+}
+fn _implied(p: *HtmlParser, except: i32) { while p.stack.len > 1 && _node_is(_cur(p), _F.Implied) && _cur(p).tag != except { _pop(p); } }
+fn _implied_all(p: *HtmlParser) { while p.stack.len > 1 && _node_is(_cur(p), _F.Thorough) { _pop(p); } }
+fn _close_p(p: *HtmlParser) { if _scope(p, Tag.P, _Sc.Button) { _implied(p, Tag.P); _pop_to(p, Tag.P); } }
+fn _clear_to(p: *HtmlParser, a: u32, tag: i32) { while p.stack.len > 1 { let n = _cur(p); if _node_is(n, a) || is_tag(n, tag) || is_tag(n, Tag.Template) || is_tag(n, Tag.Html) { return; } _pop(p); } }
+
+// ---- active formatting elements ----
+fn _same_attrs(a: *Node, b: *Node) -> bool {
+    var n = 0; var m = 0;
+    for var x = a.attrs; x != null; x = x.next { n++; let y = attr_find(b, x.name); if y == null || y.value != x.value { return false; } }
+    for var x = b.attrs; x != null; x = x.next { m++; }
+    return n == m;
+}
+fn _fmt_push(p: *HtmlParser, n: *Node) {         // at most three equal ones after the last marker
+    var same = 0; var first = -1;
+    for var i = p.fmt.len - 1; i >= 0; i-- {
+        let x = p.fmt.data[i];
+        if x == null { break; }
+        if x.tag == n.tag && x.ns == n.ns && _same_attrs(x, n) { same++; first = i; }
+    }
+    if same >= 3 { p.fmt.remove(first); }
+    p.fmt.push(n);
+}
+fn _fmt_find(p: *HtmlParser, n: *Node) -> i32 { for var i = p.fmt.len - 1; i >= 0; i-- { if p.fmt.data[i] == n { return i; } } return -1; }
+fn _fmt_last(p: *HtmlParser, tag: i32) -> *Node {              // the last one after the last marker
+    for var i = p.fmt.len - 1; i >= 0; i-- { let x = p.fmt.data[i]; if x == null { return null; } if x.tag == tag { return x; } }
+    return null;
+}
+fn _fmt_clear(p: *HtmlParser) { while p.fmt.len > 0 { if p.fmt.pop() == null { return; } } }
+fn _clone(p: *HtmlParser, n: *Node) -> *Node {
+    let c = elem_new(p.doc, n.tag);
+    c.ns = n.ns; c.flags = NF.ParserMade; c.id = n.id; c.classes = n.classes;
+    var link = &c.attrs;
+    for var a = n.attrs; a != null; a = a.next { let b = arena_new(&p.doc.arena, null as *Attr); b.name = a.name; b.value = a.value; *link = b; link = &b.next; }
+    return c;
+}
+fn _reconstruct(p: *HtmlParser) {
+    var i = p.fmt.len - 1;
+    if i < 0 || p.fmt.data[i] == null || _stack_find(p, p.fmt.data[i]) >= 0 { return; }
+    while i > 0 { let x = p.fmt.data[i - 1]; if x == null || _stack_find(p, x) >= 0 { break; } i--; }
+    while i < p.fmt.len { p.fmt.data[i] = _open(p, _clone(p, p.fmt.data[i])); i++; }
+}
+// The adoption agency: </b> and friends in the wrong order. False: treat it as any other end tag.
+fn _adopt(p: *HtmlParser, tag: i32) -> bool {
+    let c = _cur(p);
+    if is_tag(c, tag) && _fmt_find(p, c) < 0 { _pop(p); return true; }
+    for round in 0..8 {
+        let f = _fmt_last(p, tag);
+        if f == null { return false; }
+        let fi = _stack_find(p, f);
+        if fi < 0 { p.fmt.remove(_fmt_find(p, f)); return true; }
+        if !_scope_node(p, f) { return true; }
+        var bi = fi + 1;                         // the furthest block: the first special element inside
+        while bi < p.stack.len && !_special(p.stack.data[bi]) { bi++; }
+        if bi == p.stack.len { while p.stack.len > fi { _pop(p); } p.fmt.remove(_fmt_find(p, f)); return true; }
+        let block = p.stack.data[bi];
+        let above = p.stack.data[fi - 1];
+        var mark = _fmt_find(p, f);
+        var last = block;
+        var ni = bi;
+        var inner = 0;
+        loop {
+            inner++;
+            ni--;
+            var node = p.stack.data[ni];
+            if node == f { break; }
+            var at = _fmt_find(p, node);
+            if inner > 3 && at >= 0 { p.fmt.remove(at); if at < mark { mark--; } at = -1; }
+            if at < 0 { p.stack.remove(ni); bi--; continue; }
+            let c2 = _clone(p, node);
+            p.fmt.data[at] = c2; p.stack.data[ni] = c2; node = c2;
+            if last == block { mark = at + 1; }
+            dom_append(node, last);
+            last = node;
+        }
+        if last.parent != null { dom_remove(last); }
+        _put(p, last, above);
+        let f2 = _clone(p, f);
+        while block.first != null { let k = block.first; dom_append(f2, k); }
+        dom_append(block, f2);
+        let old = _fmt_find(p, f);
+        p.fmt.remove(old);
+        if old < mark { mark--; }
+        p.fmt.insert(mark, f2);
+        p.stack.remove(_stack_find(p, f));
+        p.stack.insert(_stack_find(p, block) + 1, f2);
+    }
+    return true;
+}
+fn _special(n: *Node) -> bool { return n.ns == Ns.Html ? _is(n.tag, _F.Special) : _boundary(n); }
+fn _any_end(p: *HtmlParser, tag: i32) {
+    for var i = p.stack.len - 1; i > 0; i-- {
+        let n = p.stack.data[i];
+        if is_tag(n, tag) { _implied(p, tag); while p.stack.len > i { _pop(p); } return; }
+        if _special(n) { return; }
+    }
+}
+
+// ---- insertion modes ----
+fn _reset_mode(p: *HtmlParser) {
+    for var i = p.stack.len - 1; i >= 0; i-- {
+        let last = i == 0;
+        let n = last && p.fragment ? p.context : p.stack.data[i];
+        if n != null && n.ns == Ns.Html {
+            match n.tag {
+                Tag.Td, Tag.Th => { if !last { p.mode = _M.InCell; return; } }
+                Tag.Tr => { p.mode = _M.InRow; return; }
+                Tag.Tbody, Tag.Thead, Tag.Tfoot => { p.mode = _M.InTbody; return; }
+                Tag.Caption => { p.mode = _M.InCaption; return; }
+                Tag.Colgroup => { p.mode = _M.InColgroup; return; }
+                Tag.Table => { p.mode = _M.InTable; return; }
+                Tag.Template => { p.mode = p.tmodes.len > 0 ? *p.tmodes.last() : _M.InTemplate; return; }
+                Tag.Head => { if !last { p.mode = _M.InHead; return; } }
+                Tag.Body => { p.mode = _M.InBody; return; }
+                Tag.Frameset => { p.mode = _M.InFrameset; return; }
+                Tag.Html => { p.mode = p.head == null ? _M.BeforeHead : _M.AfterHead; return; }
+                else => {}
+            }
+        }
+        if last { p.mode = _M.InBody; return; }
+    }
+}
+fn _raw_text(p: *HtmlParser, state: i32) -> bool {              // <title>, <style> …: everything up to its end tag is text
+    _insert(p);
+    if state != _Ts.Data { p.state = state; p.raw_tag = p.tag; }
+    p.orig = p.mode; p.mode = _M.Text;
+    return false;
+}
+const _QUIRKS: []str = ["+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//", "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0 level 1//", "-//ietf//dtd html 2.0 level 2//", "-//ietf//dtd html 2.0 strict level 1//", "-//ietf//dtd html 2.0 strict level 2//", "-//ietf//dtd html 2.0 strict//", "-//ietf//dtd html 2.0//", "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//", "-//ietf//dtd html 3.2 final//", "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//", "-//ietf//dtd html level 1//", "-//ietf//dtd html level 2//", "-//ietf//dtd html level 3//", "-//ietf//dtd html strict level 0//", "-//ietf//dtd html strict level 1//", "-//ietf//dtd html strict level 2//", "-//ietf//dtd html strict level 3//", "-//ietf//dtd html strict//", "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//", "-//microsoft//dtd internet explorer 2.0 html strict//", "-//microsoft//dtd internet explorer 2.0 html//", "-//microsoft//dtd internet explorer 2.0 tables//", "-//microsoft//dtd internet explorer 3.0 html strict//", "-//microsoft//dtd internet explorer 3.0 html//", "-//microsoft//dtd internet explorer 3.0 tables//", "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//", "-//o'reilly and associates//dtd html 2.0//", "-//o'reilly and associates//dtd html extended 1.0//", "-//o'reilly and associates//dtd html extended relaxed 1.0//", "-//sq//dtd html 2.0 hotmetal + extensions//", "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//", "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//", "-//spyglass//dtd html 2.0 extended//", "-//sun microsystems corp.//dtd hotjava html//", "-//sun microsystems corp.//dtd hotjava strict html//", "-//w3c//dtd html 3 1995-03-24//", "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//", "-//w3c//dtd html 3.2//", "-//w3c//dtd html 3.2s draft//", "-//w3c//dtd html 4.0 frameset//", "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental 19960712//", "-//w3c//dtd html experimental 970421//", "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//", "-//webtechs//dtd mozilla html 2.0//", "-//webtechs//dtd mozilla html//"];
+fn _begins(s: str, low: str) -> bool { return s.len >= low.len && str_eq_fold(s[..low.len], low); }
+fn _is_quirky(p: *HtmlParser) -> bool {
+    if p.force_quirks || p.dt_name != "html" || str_eq_fold(p.dt_sys, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") { return true; }
+    if !p.has_pub { return false; }
+    let s = p.dt_pub;
+    if str_eq_fold(s, "-//w3o//dtd w3 html strict 3.0//en//") || str_eq_fold(s, "-/w3c/dtd html 4.0 transitional/en") || str_eq_fold(s, "html") { return true; }
+    for q in _QUIRKS { if _begins(s, q) { return true; } }
+    return !p.has_sys && (_begins(s, "-//w3c//dtd html 4.01 frameset//") || _begins(s, "-//w3c//dtd html 4.01 transitional//"));
+}
+fn _merge_attrs(p: *HtmlParser, n: *Node) { for &x in p.attrs.items() { if !attr_has(n, x.name) { attr_set(n, x.name, x.value); } } }
+
+// One token in the current mode. True: look at the same token again (the mode changed).
+fn _mode(p: *HtmlParser, k: i32) -> bool {
+    match p.mode {
+        _M.Initial => {
+            if k == _Tk.Chars && p.ws { return false; }
+            if k == _Tk.Comment { _comment_in(p, p.doc.root); return false; }
+            if k == _Tk.Doctype {
+                let d = node_new(p.doc, NodeType.Doctype);
+                d.text = p.dt_name;
+                if p.has_pub { attr_set(d, name_id("public"), p.dt_pub); }
+                if p.has_sys { attr_set(d, name_id("system"), p.dt_sys); }
+                dom_append(p.doc.root, d);
+                p.doc.quirks = _is_quirky(p);
+                p.mode = _M.BeforeHtml;
+                return false;
+            }
+            p.doc.quirks = true;
+            p.mode = _M.BeforeHtml;
+            return true;
+        }
+        _M.BeforeHtml => {
+            if k == _Tk.Doctype || (k == _Tk.Chars && p.ws) { return false; }
+            if k == _Tk.Comment { _comment_in(p, p.doc.root); return false; }
+            if k == _Tk.End && !(p.tag == Tag.Head || p.tag == Tag.Body || p.tag == Tag.Html || p.tag == Tag.Br) { return false; }
+            let own = k == _Tk.Start && p.tag == Tag.Html;
+            let h = own ? _make(p, Tag.Html, Ns.Html) : _bare(p, Tag.Html);
+            dom_append(p.doc.root, h); _push(p, h);
+            p.mode = _M.BeforeHead;
+            return !own;
+        }
+        _M.BeforeHead => {
+            if k == _Tk.Doctype || (k == _Tk.Chars && p.ws) { return false; }
+            if k == _Tk.Comment { _comment_in(p, null); return false; }
+            if k == _Tk.Start && p.tag == Tag.Html { return _in_body(p, k); }
+            if k == _Tk.End && !(p.tag == Tag.Head || p.tag == Tag.Body || p.tag == Tag.Html || p.tag == Tag.Br) { return false; }
+            let own = k == _Tk.Start && p.tag == Tag.Head;
+            p.head = own ? _insert(p) : _insert_tag(p, Tag.Head);
+            p.mode = _M.InHead;
+            return !own;
+        }
+        _M.InHead => return _in_head(p, k),
+        _M.InHeadNoscript => {
+            if k == _Tk.Doctype { return false; }
+            if k == _Tk.Start && p.tag == Tag.Html { return _in_body(p, k); }
+            if k == _Tk.End && p.tag == Tag.Noscript { _pop(p); p.mode = _M.InHead; return false; }
+            if k == _Tk.Comment || (k == _Tk.Chars && p.ws) { return _in_head(p, k); }
+            if k == _Tk.Start { match p.tag { Tag.Basefont, Tag.Bgsound, Tag.Link, Tag.Meta, Tag.Noframes, Tag.Style => return _in_head(p, k), Tag.Head, Tag.Noscript => return false, else => {} } }
+            if k == _Tk.End && p.tag != Tag.Br { return false; }
+            _pop(p);
+            p.mode = _M.InHead;
+            return true;
+        }
+        _M.AfterHead => {
+            if k == _Tk.Doctype { return false; }
+            if k == _Tk.Chars && p.ws { _text(p, p.text); return false; }
+            if k == _Tk.Comment { _comment_in(p, null); return false; }
+            if k == _Tk.Start {
+                match p.tag {
+                    Tag.Html => return _in_body(p, k),
+                    Tag.Body => { _insert(p); p.frameset_ok = false; p.mode = _M.InBody; return false; }
+                    Tag.Frameset => { _insert(p); p.mode = _M.InFrameset; return false; }
+                    Tag.Head => return false,
+                    else => {}
+                }
+                if _is(p.tag, _F.HeadTag) && p.head != null {
+                    let h = p.head;
+                    _push(p, h);
+                    _in_head(p, k);
+                    let at = _stack_find(p, h);
+                    if at >= 0 { p.stack.remove(at); }
+                    return false;
+                }
+            }
+            if k == _Tk.End {
+                if p.tag == Tag.Template { return _in_head(p, k); }
+                if p.tag != Tag.Body && p.tag != Tag.Html && p.tag != Tag.Br { return false; }
+            }
+            _insert_tag(p, Tag.Body);
+            p.frameset_ok = true;                // whatever stood in the head
+            p.mode = _M.InBody;
+            return true;
+        }
+        _M.InBody => return _in_body(p, k),
+        _M.Text => {
+            if k == _Tk.Chars { _text(p, p.text); return false; }
+            let n = _cur(p);
+            if k == _Tk.Eof { if n.tag == Tag.Script { n.flags |= NF.ScriptRan; } _pop(p); p.mode = p.orig; return true; }
+            _pop(p);
+            p.mode = p.orig;
+            if n.tag == Tag.Script && n.ns == Ns.Html { if p.fragment { n.flags |= NF.ScriptRan; } else { p.script = n; } }
+            return false;
+        }
+        _M.InTable => return _in_table(p, k),
+        _M.InTableText => {
+            if k == _Tk.Chars { if p.text[0] != 0 { p.table_text.add(p.text); } return false; }
+            let s = p.table_text.str();
+            var blank = true;
+            for c in s { if !_ws(c) { blank = false; break; } }
+            if blank { _text(p, s); }
+            else { p.foster = true; _reconstruct(p); _text(p, s); p.frameset_ok = false; p.foster = false; }
+            p.mode = p.orig;
+            return true;
+        }
+        _M.InCaption => {
+            let ends = (k == _Tk.End && (p.tag == Tag.Caption || p.tag == Tag.Table)) || (k == _Tk.Start && (_is(p.tag, _F.Cell | _F.Section) || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Tr));
+            if ends {
+                if !_scope(p, Tag.Caption, _Sc.Table) { return false; }
+                _implied(p, 0);
+                _pop_to(p, Tag.Caption);
+                _fmt_clear(p);
+                p.mode = _M.InTable;
+                return !(k == _Tk.End && p.tag == Tag.Caption);
+            }
+            if k == _Tk.End && (_is(p.tag, _F.Cell | _F.Section) || p.tag == Tag.Body || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Html || p.tag == Tag.Tr) { return false; }
+            return _in_body(p, k);
+        }
+        _M.InColgroup => {
+            if k == _Tk.Chars && p.ws { _text(p, p.text); return false; }
+            if k == _Tk.Comment { _comment_in(p, null); return false; }
+            if k == _Tk.Doctype { return false; }
+            if k == _Tk.Eof { return _in_body(p, k); }
+            if p.tag == Tag.Template && k != _Tk.Chars { return _in_head(p, k); }
+            if k == _Tk.Start && p.tag == Tag.Html { return _in_body(p, k); }
+            if k == _Tk.Start && p.tag == Tag.Col { _insert(p); _pop(p); return false; }
+            if k == _Tk.End && p.tag == Tag.Col { return false; }
+            if !_cur_is(p, Tag.Colgroup) { return false; }
+            _pop(p);
+            p.mode = _M.InTable;
+            return !(k == _Tk.End && p.tag == Tag.Colgroup);
+        }
+        _M.InTbody => {
+            if k == _Tk.Start {
+                if p.tag == Tag.Tr { _clear_to(p, _F.Section, 0); _insert(p); p.mode = _M.InRow; return false; }
+                if _is(p.tag, _F.Cell) { _clear_to(p, _F.Section, 0); _insert_tag(p, Tag.Tr); p.mode = _M.InRow; return true; }
+            }
+            if k == _Tk.End && _is(p.tag, _F.Section) {
+                if !_scope(p, p.tag, _Sc.Table) { return false; }
+                _clear_to(p, _F.Section, 0); _pop(p); p.mode = _M.InTable;
+                return false;
+            }
+            if (k == _Tk.Start && (_is(p.tag, _F.Section) || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup)) || (k == _Tk.End && p.tag == Tag.Table) {
+                if !_scope_flag(p, _F.Section, _Sc.Table) { return false; }
+                _clear_to(p, _F.Section, 0); _pop(p); p.mode = _M.InTable;
+                return true;
+            }
+            if k == _Tk.End && (_is(p.tag, _F.Cell) || p.tag == Tag.Body || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Html || p.tag == Tag.Tr) { return false; }
+            return _in_table(p, k);
+        }
+        _M.InRow => {
+            if k == _Tk.Start && _is(p.tag, _F.Cell) { _clear_to(p, 0, Tag.Tr); _insert(p); p.mode = _M.InCell; p.fmt.push(null); return false; }
+            let own = k == _Tk.End && p.tag == Tag.Tr;
+            if own || (k == _Tk.End && p.tag == Tag.Table) || (k == _Tk.Start && (_is(p.tag, _F.Section) || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Tr)) || (k == _Tk.End && _is(p.tag, _F.Section) && _scope(p, p.tag, _Sc.Table)) {
+                if !_scope(p, Tag.Tr, _Sc.Table) { return false; }
+                _clear_to(p, 0, Tag.Tr); _pop(p); p.mode = _M.InTbody;
+                return !own;
+            }
+            if k == _Tk.End && (_is(p.tag, _F.Section | _F.Cell) || p.tag == Tag.Body || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Html) { return false; }
+            return _in_table(p, k);
+        }
+        _M.InCell => {
+            if k == _Tk.End && _is(p.tag, _F.Cell) {
+                if !_scope(p, p.tag, _Sc.Table) { return false; }
+                _implied(p, 0); _pop_to(p, p.tag); _fmt_clear(p); p.mode = _M.InRow;
+                return false;
+            }
+            let start = k == _Tk.Start && (_is(p.tag, _F.Cell | _F.Section) || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Tr);
+            let end = k == _Tk.End && (_is(p.tag, _F.Section) || p.tag == Tag.Table || p.tag == Tag.Tr);
+            if start || end {
+                if start ? !_scope_flag(p, _F.Cell, _Sc.Table) : !_scope(p, p.tag, _Sc.Table) { return false; }
+                _implied(p, 0); _pop_flag(p, _F.Cell); _fmt_clear(p); p.mode = _M.InRow;
+                return true;
+            }
+            if k == _Tk.End && (p.tag == Tag.Body || p.tag == Tag.Caption || p.tag == Tag.Col || p.tag == Tag.Colgroup || p.tag == Tag.Html) { return false; }
+            return _in_body(p, k);
+        }
+        _M.InTemplate => {
+            match k {
+                _Tk.Chars, _Tk.Comment, _Tk.Doctype => return _in_body(p, k),
+                _Tk.End => { if p.tag == Tag.Template { return _in_head(p, k); } return false; }
+                _Tk.Eof => {
+                    if !_in_stack(p, Tag.Template) { return false; }
+                    _pop_to(p, Tag.Template); _fmt_clear(p); p.tmodes.pop(); _reset_mode(p);
+                    return true;
+                }
+                else => {}
+            }
+            if _is(p.tag, _F.HeadTag) { return _in_head(p, k); }
+            var m = _M.InBody;
+            match p.tag { Tag.Caption, Tag.Colgroup, Tag.Tbody, Tag.Tfoot, Tag.Thead => { m = _M.InTable; } Tag.Col => { m = _M.InColgroup; } Tag.Tr => { m = _M.InTbody; } Tag.Td, Tag.Th => { m = _M.InRow; } else => {} }
+            p.tmodes.pop(); p.tmodes.push(m); p.mode = m;
+            return true;
+        }
+        _M.AfterBody => {
+            if k == _Tk.Chars && p.ws { return _in_body(p, k); }
+            if k == _Tk.Comment { _comment_in(p, p.stack.data[0]); return false; }
+            if k == _Tk.Doctype { return false; }
+            if k == _Tk.Start && p.tag == Tag.Html { return _in_body(p, k); }
+            if k == _Tk.End && p.tag == Tag.Html { if !p.fragment { p.mode = _M.AfterAfterBody; } return false; }
+            if k == _Tk.Eof { return false; }
+            p.mode = _M.InBody;
+            return true;
+        }
+        _M.InFrameset => {
+            if k == _Tk.Chars { if p.ws { _text(p, p.text); } return false; }
+            if k == _Tk.Comment { _comment_in(p, null); return false; }
+            if k == _Tk.Start {
+                match p.tag {
+                    Tag.Html => return _in_body(p, k),
+                    Tag.Frameset => { _insert(p); }
+                    Tag.Frame => { _insert(p); _pop(p); }
+                    Tag.Noframes => return _in_head(p, k),
+                    else => {}
+                }
+            }
+            if k == _Tk.End && p.tag == Tag.Frameset && p.stack.len > 1 { _pop(p); if !p.fragment && !_cur_is(p, Tag.Frameset) { p.mode = _M.AfterFrameset; } }
+            return false;
+        }
+        _M.AfterFrameset => {
+            if k == _Tk.Chars { if p.ws { _text(p, p.text); } return false; }
+            if k == _Tk.Comment { _comment_in(p, null); return false; }
+            if k == _Tk.Start && p.tag == Tag.Html { return _in_body(p, k); }
+            if k == _Tk.Start && p.tag == Tag.Noframes { return _in_head(p, k); }
+            if k == _Tk.End && p.tag == Tag.Html { p.mode = _M.AfterAfterFrameset; }
+            return false;
+        }
+        _M.AfterAfterBody => {
+            if k == _Tk.Comment { _comment_in(p, p.doc.root); return false; }
+            if k == _Tk.Doctype || (k == _Tk.Chars && p.ws) || (k == _Tk.Start && p.tag == Tag.Html) { return _in_body(p, k); }
+            if k == _Tk.Eof { return false; }
+            p.mode = _M.InBody;
+            return true;
+        }
+        _M.AfterAfterFrameset => {
+            if k == _Tk.Comment { _comment_in(p, p.doc.root); return false; }
+            if k == _Tk.Doctype || (k == _Tk.Chars && p.ws) || (k == _Tk.Start && p.tag == Tag.Html) { return _in_body(p, k); }
+            if k == _Tk.Start && p.tag == Tag.Noframes { return _in_head(p, k); }
+            return false;
+        }
+        else => {}
+    }
+    return false;
+}
+fn _is_hidden(p: *HtmlParser) -> bool { for &a in p.attrs.items() { if a.name == At.Type { return str_eq_fold(a.value, "hidden"); } } return false; }
+// <template shadowrootmode=open>: what it holds is the shadow tree of the element around it, and the template itself is nowhere.
+fn _shadow(p: *HtmlParser) -> bool {
+    var mode: str = ""; let host = _cur(p); let at = name_id("shadowrootmode");
+    for &a in p.attrs.items() { if a.name == at { mode = a.value; } }
+    if p.fragment || p.stack.len < 2 || !(str_eq_fold(mode, "open") || str_eq_fold(mode, "closed")) || host.shadow != null || !html_can_host(host) { return false; }
+    let t = _make(p, Tag.Template, Ns.Html);
+    t.content = shadow_attach(host);
+    attr_set(t.content, at, str_eq_fold(mode, "open") ? "open" : "closed");
+    _push(p, t);
+    return true;
+}
+fn html_can_host(n: *Node) -> bool {             // may it have a shadow tree?
+    if n.ns != Ns.Html || n.type_ != NodeType.Element { return false; }
+    match n.tag {
+        Tag.Article, Tag.Aside, Tag.Blockquote, Tag.Body, Tag.Div, Tag.Footer, Tag.H1, Tag.H2, Tag.H3, Tag.H4, Tag.H5, Tag.H6, Tag.Header, Tag.Main, Tag.Nav, Tag.P, Tag.Section, Tag.Span => return true,
+        else => return str_find_char(name_of(n.tag), '-', 1) > 0 && n.tag != Tag.AnnotationXml,
+    }
+    return false;
+}
+fn _in_head(p: *HtmlParser, k: i32) -> bool {
+    match k {
+        _Tk.Chars => { if p.ws { _text(p, p.text); return false; } }
+        _Tk.Comment => { _comment_in(p, null); return false; }
+        _Tk.Doctype => return false,
+        _Tk.Start => {
+            match p.tag {
+                Tag.Html => return _in_body(p, k),
+                Tag.Base, Tag.Basefont, Tag.Bgsound, Tag.Link, Tag.Meta => {
+                    let n = _insert(p);
+                    _pop(p);
+                    if n.tag == Tag.Base && !p.based && !p.fragment && attr_has(n, At.Href) {
+                        p.based = true;
+                        let u = url_join(p.doc.url, str_trim(attr_get(n, At.Href)));
+                        if u.len > 0 { p.doc.base = p.doc.arena.dup(u); }
+                        free(u);
+                    }
+                    return false;
+                }
+                Tag.Title => return _raw_text(p, _Ts.Rcdata),
+                Tag.Noscript => { if p.doc.scripting { return _raw_text(p, _Ts.Rawtext); } _insert(p); p.mode = _M.InHeadNoscript; return false; }
+                Tag.Noframes, Tag.Style => return _raw_text(p, _Ts.Rawtext),
+                Tag.Script => return _raw_text(p, _Ts.Script),
+                Tag.Template => { if !_shadow(p) { _insert(p); } p.fmt.push(null); p.frameset_ok = false; p.mode = _M.InTemplate; p.tmodes.push(_M.InTemplate); return false; }
+                Tag.Head => return false,
+                else => {}
+            }
+        }
+        _Tk.End => {
+            match p.tag {
+                Tag.Head => { _pop(p); p.mode = _M.AfterHead; return false; }
+                Tag.Template => {
+                    if !_in_stack(p, Tag.Template) { return false; }
+                    _implied_all(p); _pop_to(p, Tag.Template); _fmt_clear(p);
+                    if p.tmodes.len > 0 { p.tmodes.pop(); }
+                    _reset_mode(p);
+                    return false;
+                }
+                Tag.Body, Tag.Html, Tag.Br => {}
+                else => return false,
+            }
+        }
+        else => {}
+    }
+    _pop(p);
+    p.mode = _M.AfterHead;
+    return true;
+}
+fn _item(p: *HtmlParser, a: i32, b: i32) {       // a new <li>, <dd> or <dt> ends the one before
+    p.frameset_ok = false;
+    for var i = p.stack.len - 1; i > 0; i-- {
+        let n = p.stack.data[i];
+        if is_tag(n, a) || is_tag(n, b) { let t = n.tag; _implied(p, t); _pop_to(p, t); break; }
+        if _special(n) && !is_tag(n, Tag.Address) && !is_tag(n, Tag.Div) && !is_tag(n, Tag.P) { break; }
+    }
+    _close_p(p);
+    _insert(p);
+}
+fn _foreign_elem(p: *HtmlParser, ns: i32) -> bool { _open(p, _make(p, p.tag, ns)); if p.closed { _pop(p); } return false; }
+fn _in_body(p: *HtmlParser, k: i32) -> bool {
+    match k {
+        _Tk.Chars => {
+            if p.text[0] == 0 { return false; }
+            _reconstruct(p);
+            _text(p, p.text);
+            if p.frameset_ok { for c in p.text { if !_ws(c) { p.frameset_ok = false; break; } } }
+            return false;
+        }
+        _Tk.Comment => { _comment_in(p, null); return false; }
+        _Tk.Eof => { if p.tmodes.len > 0 && _in_stack(p, Tag.Template) { let m = p.mode; p.mode = _M.InTemplate; if _mode(p, k) { return true; } p.mode = m; } return false; }
+        _Tk.End => return _end_tag(p, k),
+        _Tk.Start => {}
+        else => return false,
+    }
+    let t = p.tag;
+    if _is(t, _F.HeadTag) { return _in_head(p, k); }
+    if _is(t, _F.Heading) { _close_p(p); if _node_is(_cur(p), _F.Heading) { _pop(p); } _insert(p); return false; }
+    if _is(t, _F.Block) { _close_p(p); _insert(p); return false; }
+    match t {
+        Tag.Html => { if !_in_stack(p, Tag.Template) { _merge_attrs(p, p.stack.data[0]); } }
+        Tag.Body => {
+            if p.stack.len < 2 || !is_tag(p.stack.data[1], Tag.Body) || _in_stack(p, Tag.Template) { return false; }
+            p.frameset_ok = false;
+            _merge_attrs(p, p.stack.data[1]);
+        }
+        Tag.Frameset => {
+            if p.stack.len < 2 || !is_tag(p.stack.data[1], Tag.Body) || !p.frameset_ok { return false; }
+            _flush(p);
+            dom_remove(p.stack.data[1]);
+            p.stack.len = 1;
+            _insert(p);
+            p.mode = _M.InFrameset;
+        }
+        Tag.Pre, Tag.Listing => { _close_p(p); _insert(p); p.skip_lf = true; p.frameset_ok = false; }
+        Tag.Form => {
+            let tm = _in_template(p);
+            if p.form != null && !tm { return false; }
+            _close_p(p);
+            let f = _insert(p);
+            if !tm { p.form = f; }
+        }
+        Tag.Li => _item(p, Tag.Li, Tag.Li),
+        Tag.Dd, Tag.Dt => _item(p, Tag.Dd, Tag.Dt),
+        Tag.Plaintext => { _close_p(p); _insert(p); p.state = _Ts.Plain; }
+        Tag.Button => {
+            if _scope(p, Tag.Button, _Sc.Normal) { _implied(p, 0); _pop_to(p, Tag.Button); }
+            _reconstruct(p); _insert(p); p.frameset_ok = false;
+        }
+        Tag.A => {
+            let old = _fmt_last(p, Tag.A);
+            if old != null {
+                if !_adopt(p, Tag.A) { _any_end(p, Tag.A); }
+                let i = _fmt_find(p, old); if i >= 0 { p.fmt.remove(i); }
+                let j = _stack_find(p, old); if j >= 0 { p.stack.remove(j); }
+            }
+            _reconstruct(p); _fmt_push(p, _insert(p));
+        }
+        Tag.Nobr => {
+            _reconstruct(p);
+            if _scope(p, Tag.Nobr, _Sc.Normal) { if !_adopt(p, Tag.Nobr) { _any_end(p, Tag.Nobr); } _reconstruct(p); }
+            _fmt_push(p, _insert(p));
+        }
+        Tag.Applet, Tag.Marquee, Tag.Object => { _reconstruct(p); _insert(p); p.fmt.push(null); p.frameset_ok = false; }
+        Tag.Table => { if !p.doc.quirks { _close_p(p); } _insert(p); p.frameset_ok = false; p.mode = _M.InTable; }
+        Tag.Area, Tag.Br, Tag.Embed, Tag.Img, Tag.Keygen, Tag.Wbr => { _reconstruct(p); _insert(p); _pop(p); p.frameset_ok = false; }
+        Tag.Input => {
+            if _of_select(p) { return false; }
+            if _scope(p, Tag.Select, _Sc.Normal) { _pop_to(p, Tag.Select); }
+            _reconstruct(p); _insert(p); _pop(p); if !_is_hidden(p) { p.frameset_ok = false; }
+        }
+        Tag.Param, Tag.Source, Tag.Track => { _insert(p); _pop(p); }
+        Tag.Hr => { _close_p(p); if _scope(p, Tag.Select, _Sc.Normal) { _implied(p, 0); } _insert(p); _pop(p); p.frameset_ok = false; }
+        Tag.Image => { p.tag = Tag.Img; return _in_body(p, k); }
+        Tag.Textarea => { p.skip_lf = true; p.frameset_ok = false; return _raw_text(p, _Ts.Rcdata); }
+        Tag.Xmp => { _close_p(p); _reconstruct(p); p.frameset_ok = false; return _raw_text(p, _Ts.Rawtext); }
+        Tag.Iframe => { p.frameset_ok = false; return _raw_text(p, _Ts.Rawtext); }
+        Tag.Noembed => return _raw_text(p, _Ts.Rawtext),
+        Tag.Noscript => { if p.doc.scripting { return _raw_text(p, _Ts.Rawtext); } _reconstruct(p); _insert(p); }
+        Tag.Select => {
+            if _of_select(p) { return false; }
+            if _scope(p, Tag.Select, _Sc.Normal) { _pop_to(p, Tag.Select); return false; }     // the second one only ends the first
+            _reconstruct(p); _insert(p); p.frameset_ok = false;
+        }
+        Tag.Optgroup, Tag.Option => {
+            if _scope(p, Tag.Select, _Sc.Normal) { _implied(p, t == Tag.Option ? Tag.Optgroup : 0); } else if _cur_is(p, Tag.Option) { _pop(p); }
+            _reconstruct(p); _insert(p);
+        }
+        Tag.Rb, Tag.Rtc => { if _scope(p, Tag.Ruby, _Sc.Normal) { _implied(p, 0); } _insert(p); }
+        Tag.Rp, Tag.Rt => { if _scope(p, Tag.Ruby, _Sc.Normal) { _implied(p, Tag.Rtc); } _insert(p); }
+        Tag.Math => { _reconstruct(p); return _foreign_elem(p, Ns.Math); }
+        Tag.Svg => { _reconstruct(p); return _foreign_elem(p, Ns.Svg); }
+        Tag.Caption, Tag.Col, Tag.Colgroup, Tag.Frame, Tag.Head, Tag.Tbody, Tag.Td, Tag.Tfoot, Tag.Th, Tag.Thead, Tag.Tr => {}
+        else => { _reconstruct(p); let n = _insert(p); if _is(t, _F.Format) { _fmt_push(p, n); } else if t == _shown && _in_stack(p, Tag.Select) { p.chosen = true; } }
+    }
+    return false;
+}
+fn _end_tag(p: *HtmlParser, k: i32) -> bool {
+    let t = p.tag;
+    if _is(t, _F.Format) { if !_adopt(p, t) { _any_end(p, t); } return false; }
+    if _is(t, _F.BlockEnd) && t != Tag.P { if _scope(p, t, _Sc.Normal) { _implied(p, 0); _pop_to(p, t); } return false; }
+    if _is(t, _F.Heading) { if _scope_flag(p, _F.Heading, _Sc.Normal) { _implied(p, 0); _pop_flag(p, _F.Heading); } return false; }
+    match t {
+        Tag.Template => return _in_head(p, k),
+        Tag.Body, Tag.Html => { if !_scope(p, Tag.Body, _Sc.Normal) { return false; } p.mode = _M.AfterBody; return t == Tag.Html; }
+        Tag.Form => {
+            if _in_template(p) { if _scope(p, Tag.Form, _Sc.Normal) { _implied(p, 0); _pop_to(p, Tag.Form); } return false; }
+            let f = p.form;
+            p.form = null;
+            if f == null || !_scope_node(p, f) { return false; }
+            _implied(p, 0);
+            p.stack.remove(_stack_find(p, f));
+        }
+        Tag.P => { if !_scope(p, Tag.P, _Sc.Button) { _insert_tag(p, Tag.P); } _close_p(p); }
+        Tag.Li => { if _scope(p, Tag.Li, _Sc.List) { _implied(p, Tag.Li); _pop_to(p, Tag.Li); } }
+        Tag.Dd, Tag.Dt => { if _scope(p, t, _Sc.Normal) { _implied(p, t); _pop_to(p, t); } }
+        Tag.Applet, Tag.Marquee, Tag.Object => { if _scope(p, t, _Sc.Normal) { _implied(p, 0); _pop_to(p, t); _fmt_clear(p); } }
+        Tag.Br => { _reconstruct(p); _insert_tag(p, Tag.Br); _pop(p); p.frameset_ok = false; }
+        else => _any_end(p, t),
+    }
+    return false;
+}
+fn _in_table(p: *HtmlParser, k: i32) -> bool {
+    let t = p.tag;
+    match k {
+        _Tk.Chars => { let c = _cur(p); if _node_is(c, _F.TableTag) || is_tag(c, Tag.Template) { p.table_text.clear(); p.orig = p.mode; p.mode = _M.InTableText; return true; } }
+        _Tk.Comment => { _comment_in(p, null); return false; }
+        _Tk.Doctype => return false,
+        _Tk.Eof => return _in_body(p, k),
+        _Tk.Start => {
+            if _is(t, _F.Section) { _clear_to(p, 0, Tag.Table); _insert(p); p.mode = _M.InTbody; return false; }
+            match t {
+                Tag.Caption => { _clear_to(p, 0, Tag.Table); p.fmt.push(null); _insert(p); p.mode = _M.InCaption; return false; }
+                Tag.Colgroup => { _clear_to(p, 0, Tag.Table); _insert(p); p.mode = _M.InColgroup; return false; }
+                Tag.Col => { _clear_to(p, 0, Tag.Table); _insert_tag(p, Tag.Colgroup); p.mode = _M.InColgroup; return true; }
+                Tag.Td, Tag.Th, Tag.Tr => { _clear_to(p, 0, Tag.Table); _insert_tag(p, Tag.Tbody); p.mode = _M.InTbody; return true; }
+                Tag.Table => { if !_scope(p, Tag.Table, _Sc.Table) { return false; } _pop_to(p, Tag.Table); _reset_mode(p); return true; }
+                Tag.Style, Tag.Script, Tag.Template => return _in_head(p, k),
+                Tag.Input => { if _is_hidden(p) { _insert(p); _pop(p); return false; } }
+                Tag.Form => { let tm = _in_template(p); if p.form == null || tm { let f = _insert(p); if !tm { p.form = f; } _pop(p); } return false; }
+                else => {}
+            }
+        }
+        _Tk.End => {
+            if _is(t, _F.Section | _F.Cell) { return false; }
+            match t {
+                Tag.Table => { if _scope(p, Tag.Table, _Sc.Table) { _pop_to(p, Tag.Table); _reset_mode(p); } return false; }
+                Tag.Body, Tag.Caption, Tag.Col, Tag.Colgroup, Tag.Html, Tag.Tr => return false,
+                Tag.Template => return _in_head(p, k),
+                else => {}
+            }
+        }
+        else => {}
+    }
+    p.foster = true;
+    let again = _in_body(p, k);
+    p.foster = false;
+    return again;
+}
+fn _of_select(p: *HtmlParser) -> bool { return p.fragment && is_tag(p.context, Tag.Select); }
+// <selectedcontent> in a <select> holds a copy of what the chosen option holds.
+var _shown: i32;                                 // its name
+fn _copy_in(d: *Doc, from: *Node, to: *Node) {
+    for var n = from.first; n != null; n = n.next {
+        var c = node_new(d, n.type_);
+        if n.type_ == NodeType.Element { c = elem_new(d, n.tag); c.ns = n.ns; } else { c.text = d.arena.dup(n.text); }
+        for var a = n.attrs; a != null; a = a.next { attr_set(c, a.name, a.value); }
+        if n.content != null { c.content = node_new(d, NodeType.Fragment); _copy_in(d, n.content, c.content); }
+        dom_append(to, c);
+        _copy_in(d, n, c);
+    }
+}
+fn html_show_option(select: *Node, o: *Node) {   // for whoever changes the choice
+    _init();
+    var to = dom_next(select, select, false);
+    while to != null && !(to.tag == _shown && is_elem(to)) { to = dom_next(to, select, false); }
+    if to == null || dom_contains(o, to) || attr_has(select, name_id("multiple")) { return; }
+    while to.first != null { dom_remove(to.first); }
+    _copy_in(select.doc, o, to);
+}
+fn _chosen(p: *HtmlParser, o: *Node) {           // an option is complete: is it the chosen one, as far as one can tell?
+    _flush(p);
+    var s = o.parent; while s != null && !is_tag(s, Tag.Select) { s = s.parent; }
+    if s == null { return; }
+    if !attr_has(o, At.Selected) {
+        for var x = dom_next(s, s, false); x != null && x != o; x = dom_next(x, s, false) { if is_tag(x, Tag.Option) && (attr_has(x, At.Selected) || !attr_has(x, At.Disabled)) { return; } }
+        if attr_has(o, At.Disabled) { return; }
+    }
+    html_show_option(s, o);
+}
+// ---- svg and math ----
+fn _math_text(n: *Node) -> bool { return n.ns == Ns.Math && (n.tag == Tag.Mi || n.tag == Tag.Mo || n.tag == Tag.Mn || n.tag == Tag.Ms || n.tag == Tag.Mtext); }
+fn _html_inside(n: *Node) -> bool {
+    if n.ns == Ns.Svg { return _boundary(n); }
+    if n.ns != Ns.Math || n.tag != Tag.AnnotationXml { return false; }
+    let e = attr_get(n, name_id("encoding"));
+    return str_eq_fold(e, "text/html") || str_eq_fold(e, "application/xhtml+xml");
+}
+fn _as_html(p: *HtmlParser, k: i32) -> bool {
+    if k == _Tk.Eof || p.stack.len == 0 { return true; }
+    let n = _adjusted(p);
+    if n.ns == Ns.Html { return true; }
+    if k != _Tk.Start && k != _Tk.Chars { return false; }
+    if _math_text(n) { if k == _Tk.Chars { return true; } let s = name_of(p.tag); return s != "mglyph" && s != "malignmark"; }
+    if k == _Tk.Start && p.tag == Tag.Svg && n.ns == Ns.Math && n.tag == Tag.AnnotationXml { return true; }
+    return _html_inside(n);
+}
+fn _foreign(p: *HtmlParser, k: i32) -> bool {
+    match k {
+        _Tk.Chars => {
+            if p.text[0] == 0 { _text(p, "\u{FFFD}"); return false; }
+            _text(p, p.text);
+            for c in p.text { if !_ws(c) { p.frameset_ok = false; break; } }
+        }
+        _Tk.Comment => _comment_in(p, null),
+        _Tk.Start => {
+            var out = _is(p.tag, _F.Breakout);
+            if p.tag == Tag.Font { for &a in p.attrs.items() { if a.name == At.Color || a.name == At.Face || a.name == At.Size { out = true; } } }
+            if out { return _leave(p, k); }
+            return _foreign_elem(p, _adjusted(p).ns);
+        }
+        _Tk.End => {
+            if p.tag == Tag.Br || p.tag == Tag.P { return _leave(p, k); }
+            for var i = p.stack.len - 1; i > 0; i-- {
+                let n = p.stack.data[i];
+                if n.ns == Ns.Html { return _mode(p, k); }
+                if n.tag == p.tag { while p.stack.len > i { _pop(p); } return false; }
+            }
+        }
+        else => {}
+    }
+    return false;
+}
+fn _leave(p: *HtmlParser, k: i32) -> bool {
+    while p.stack.len > 1 { let n = _cur(p); if n.ns == Ns.Html || _math_text(n) || _html_inside(n) { break; } _pop(p); }
+    return _mode(p, k);
+}
+
+// ---- running it ----------------------------------------------------------------------------------------
+fn _dispatch(p: *HtmlParser, k: i32) {
+    while (_as_html(p, k) ? _mode(p, k) : _foreign(p, k)) { }
+}
+// For very big documents: may they still grow? Running out of memory would end the browser with all its tabs.
+fn html_room(most: i32, ask: bool) -> bool {     // most: megabytes in use by everything together; ask: the system too, which takes some milliseconds
+    if heap_bytes >> 20 >= most { return false; }
+    if !ask { return true; }
+    let q = rt_pages(32 << 20); if q == null { return false; } rt_pages_free(q);
+    return true;
+}
+fn _token(p: *HtmlParser, k: i32) {
+    p.tokens++;
+    if (p.tokens & 8191) == 0 && p.doc.arena.total > 8 << 20 && !p.full { p.full = p.doc.arena.total > 64 << 20 || !html_room(160, true); }
+    if p.full && k != _Tk.Eof { return; }
+    if k != _Tk.Chars { p.skip_lf = false; _dispatch(p, k); return; }
+    var rest = p.text;
+    if p.skip_lf { p.skip_lf = false; if rest.len > 0 && rest[0] == '\n' { rest = rest[1..]; } }
+    while rest.len > 0 {
+        var n = rest.len;
+        p.ws = false;
+        match p.mode {                           // in these modes white space is treated differently from the rest
+            _M.InBody, _M.Text, _M.InTable, _M.InTableText, _M.InCaption, _M.InTbody, _M.InRow, _M.InCell, _M.InTemplate => {}
+            else => {
+                p.ws = _ws(rest[0]);
+                n = 1;
+                while n < rest.len && _ws(rest[n]) == p.ws { n++; }
+            }
+        }
+        p.text = rest[..n];
+        rest = rest[n..];
+        _dispatch(p, _Tk.Chars);
+    }
+}
+// Handles tokens until a script is complete (p.script), the input so far is used up (true) or the end is reached.
+fn _run(p: *HtmlParser) -> bool {
+    loop {
+        let k = _next(p);
+        if k == _Tk.More { return true; }
+        _token(p, k);
+        if k == _Tk.Eof { _flush(p); if p.chosen { for var i = p.stack.len - 1; i > 0; i-- { if is_tag(p.stack.data[i], Tag.Option) { _chosen(p, p.stack.data[i]); } } } p.done = true; return false; }
+        if p.script != null { _flush(p); return false; }
+    }
+}
+fn html_begin(doc: *Doc, text: str) -> *HtmlParser {              // text must live as long as the parser
+    _init();
+    return new HtmlParser { doc: doc, s: text, frameset_ok: true };
+}
+// Runs until a <script> element is complete and returns it (its text is in place; the caller runs it, then calls
+// again), or null at the end.
+fn html_step(p: *HtmlParser) -> *Node {
+    p.fresh = false;
+    loop {
+        if p.script != null { let n = p.script; p.script = null; p.fresh = true; return n; }
+        if p.done { return null; }
+        if !_run(p) { continue; }
+        // what a script wrote is used up: go on with the text below it, together with a token that was cut
+        let b = p.below.pop();
+        if p.i < p.s.len {
+            let t = str_cat(p.s[p.i..], b.s[b.i..]);
+            if b.own { free(b.s); }
+            if p.own { free(p.s); }
+            p.s = t; p.i = 0; p.own = true; p.room = null;
+        } else { if p.own { free(p.s); } p.s = b.s; p.i = b.i; p.own = b.own; p.room = null; }
+    }
+}
+// document.write from the script html_step returned: the text is parsed at once, as far as it goes. A script in it
+// comes out of the next html_step.
+fn html_write(p: *HtmlParser, text: str) {
+    if p.done { return; }
+    if p.fresh || p.below.len == 0 {
+        p.below.push(_Src { s: p.s, i: p.i, own: p.own });
+        p.s = str_dup(text); p.i = 0; p.own = true; p.fresh = false; p.room = null;
+    } else {
+        let rest = p.s.len - p.i; let n = rest + text.len;                       // appended in place, into a buffer that doubles
+        if p.room == null || n > p.cap {
+            let cap = max(n * 2, 65536); let b = rt_alloc(cap);
+            memcopy(b, p.s.ptr + p.i, rest); free(p.s);
+            p.room = b; p.cap = cap;
+        } else if p.i > 0 { memcopy(p.room, p.s.ptr + p.i, rest); }              // memcopy may overlap
+        memcopy(p.room + rest, text.ptr, text.len);
+        p.s = slice_of(p.room, n); p.i = 0;
+    }
+    if p.script == null { _run(p); _flush(p); }
+}
+fn html_end(p: *HtmlParser) {
+    if p.own { free(p.s); }
+    for &b in p.below.items() { if b.own { free(b.s); } }
+    p.below.free(); p.attrs.free(); p.tmp.free(); p.low.free(); p.tmodes.free(); p.stack.free(); p.fmt.free(); p.tbuf.free(); p.table_text.free();
+    free(p);
+}
+// innerHTML: parses text as the contents of `context` (null: like <body>). Scripts in it are marked as run.
+fn html_fragment(doc: *Doc, context: *Node, text: str) -> *Node {
+    let p = html_begin(doc, text);
+    var cx = context;
+    if !is_elem(cx) { cx = elem_new(doc, Tag.Body); }
+    let was = doc.html;
+    p.fragment = true; p.context = cx;
+    if cx.ns == Ns.Html {
+        match cx.tag {
+            Tag.Title, Tag.Textarea => { p.state = _Ts.Rcdata; }
+            Tag.Style, Tag.Xmp, Tag.Iframe, Tag.Noembed, Tag.Noframes => { p.state = _Ts.Rawtext; }
+            Tag.Script => { p.state = _Ts.Script; }
+            Tag.Noscript => { if doc.scripting { p.state = _Ts.Rawtext; } }
+            Tag.Plaintext => { p.state = _Ts.Plain; }
+            else => {}
+        }
+    }
+    let root = elem_new(doc, Tag.Html);
+    p.stack.push(root);
+    if is_tag(cx, Tag.Template) { p.tmodes.push(_M.InTemplate); }
+    _reset_mode(p);
+    var f = cx; while f != null && !is_tag(f, Tag.Form) { f = f.parent; }
+    p.form = f;
+    _run(p);
+    doc.html = was;
+    html_end(p);
+    let out = node_new(doc, NodeType.Fragment);
+    while root.first != null { let c = root.first; dom_append(out, c); }
+    return out;
+}
+
+// ---- back to text ------------------------------------------------------------------------------------------
+const _SVG_NAMES = "altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient radialGradient textPath attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant edgeMode filterUnits gradientTransform gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale systemLanguage tableValues targetX targetY textLength viewBox viewTarget xChannelSelector yChannelSelector zoomAndPan";
+var _svg: Map<i32, str>;
+// A name as it is written: names are kept in lower case, but some of SVG's have capitals.
+fn html_name(id: i32, ns: i32) -> str {
+    if ns == Ns.Html { return name_of(id); }
+    if _svg.len == 0 {
+        let s = _SVG_NAMES;
+        var i = 0;
+        while i < s.len { var j = i; while j < s.len && s[j] != ' ' { j++; } _svg.put(name_any(s[i..j], true), s[i..j]); i = j + 1; }
+    }
+    if ns == Ns.Math { return id == name_id("definitionurl") ? "definitionURL" : name_of(id); }
+    let p = _svg.get(id);
+    return p != null ? *p : name_of(id);
+}
+fn _escape(s: str, attr: bool, sb: *StrBuf) {
+    var at = 0;
+    for var i = 0; i < s.len; i++ {
+        var r: str = "";
+        match s[i] {
+            '&' => { r = "&amp;"; }
+            '<' => { if !attr { r = "&lt;"; } }
+            '>' => { if !attr { r = "&gt;"; } }
+            '"' => { if attr { r = "&quot;"; } }
+            0xC2 => { if i + 1 < s.len && s[i + 1] == 0xA0 { sb.add(s[at..i]); sb.add("&nbsp;"); i++; at = i + 1; } }
+            else => {}
+        }
+        if r.len > 0 { sb.add(s[at..i]); sb.add(r); at = i + 1; }
+    }
+    sb.add(s[at..]);
+}
+fn _write_open(n: *Node, sb: *StrBuf) {
+    match n.type_ {
+        NodeType.Text => {
+            let q = n.parent;
+            var raw = false;
+            if q != null && q.type_ == NodeType.Element && q.ns == Ns.Html {
+                match q.tag { Tag.Style, Tag.Script, Tag.Xmp, Tag.Iframe, Tag.Noembed, Tag.Noframes, Tag.Plaintext => { raw = true; } Tag.Noscript => { raw = n.doc.scripting; } else => {} }
+            }
+            if raw { sb.add(n.text); } else { _escape(n.text, false, sb); }
+        }
+        NodeType.Comment => { sb.add("<!--"); sb.add(n.text); sb.add("-->"); }
+        NodeType.Instruct => { sb.add("<?"); sb.add(attr_get(n, At.Target)); sb.add(" "); sb.add(n.text); sb.add(">"); }
+        NodeType.Doctype => { sb.add("<!DOCTYPE "); sb.add(n.text); sb.add(">"); }
+        NodeType.Element => {
+            sb.add_byte('<'); sb.add(html_name(n.tag, n.ns));
+            for var a = n.attrs; a != null; a = a.next { sb.add_byte(' '); sb.add(html_name(a.name, n.ns)); sb.add("=\""); _escape(a.value, true, sb); sb.add_byte('"'); }
+            sb.add_byte('>');
+        }
+        else => {}
+    }
+}
+fn _write_inner(top: *Node, sb: *StrBuf, depth: i32) {
+    if top.content != null && top.first == null { if depth < 60 { _write_inner(top.content, sb, depth + 1); } return; }
+    var n = top.first;
+    while n != null {
+        _write_open(n, sb);
+        if n.content != null && depth < 60 { _write_inner(n.content, sb, depth + 1); }
+        if n.first != null { n = n.first; continue; }
+        loop {                                   // close what ends here
+            if n.type_ == NodeType.Element && !(n.ns == Ns.Html && html_void(n.tag)) { sb.add("</"); sb.add(html_name(n.tag, n.ns)); sb.add_byte('>'); }
+            if n.next != null { n = n.next; break; }
+            n = n.parent;
+            if n == top || n == null { return; }
+        }
+    }
+}
+fn html_serialize(n: *Node, inner: bool, sb: *StrBuf) {           // innerHTML, or outerHTML
+    _init();
+    if !inner { _write_open(n, sb); }
+    if n.type_ == NodeType.Element && n.ns == Ns.Html && html_void(n.tag) { return; }
+    _write_inner(n, sb, 0);
+    if !inner && n.type_ == NodeType.Element { sb.add("</"); sb.add(html_name(n.tag, n.ns)); sb.add_byte('>'); }
+}

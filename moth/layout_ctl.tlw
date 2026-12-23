@@ -1,0 +1,187 @@
+// Layout, part 4: images, form controls and other elements whose content isn't made of boxes.
+import "moth/layout_box.tlw";
+import "moth/forms.tlw";
+
+enum Ctl { None = 0, Text, Password, Check, Radio, Button, Range, Color, File, Select, List, Area, Progress, Meter, Image, Canvas, Svg, Frame }
+fn ctl_kind(n: *Node) -> i32 {
+    if n == null || n.type_ != NodeType.Element { return Ctl.None; }
+    match n.tag {
+        Tag.Input => {
+            let t = attr_get(n, At.Type);
+            if t.len == 0 || str_eq_fold(t, "text") { return Ctl.Text; }
+            if str_eq_fold(t, "checkbox") { return Ctl.Check; }
+            if str_eq_fold(t, "radio") { return Ctl.Radio; }
+            if str_eq_fold(t, "submit") || str_eq_fold(t, "button") || str_eq_fold(t, "reset") { return Ctl.Button; }
+            if str_eq_fold(t, "password") { return Ctl.Password; }
+            if str_eq_fold(t, "range") { return Ctl.Range; }
+            if str_eq_fold(t, "color") { return Ctl.Color; }
+            if str_eq_fold(t, "file") { return Ctl.File; }
+            if str_eq_fold(t, "image") { return Ctl.Image; }
+            return Ctl.Text;
+        }
+        Tag.Select => return attr_has(n, At.Multiple) || parse_int(attr_get(n, At.Size), null) > 1 ? Ctl.List : Ctl.Select,
+        Tag.Textarea => return Ctl.Area,
+        Tag.Progress => return Ctl.Progress,
+        Tag.Meter => return Ctl.Meter,
+        Tag.Img => return Ctl.Image,
+        Tag.Object, Tag.Embed => return n.image != null ? Ctl.Image : Ctl.Frame,
+        Tag.Canvas => return Ctl.Canvas,
+        Tag.Svg => return Ctl.Svg,
+        Tag.Iframe, Tag.Video, Tag.Audio => return Ctl.Frame,
+        else => return Ctl.None
+    }
+}
+// The text on a push button.
+fn ctl_label(n: *Node, sb: *StrBuf) {
+    if attr_has(n, At.Value) { sb.add(attr_get(n, At.Value)); return; }
+    let t = attr_get(n, At.Type);
+    if str_eq_fold(t, "submit") { sb.add("Submit"); } else if str_eq_fold(t, "reset") { sb.add("Reset"); }
+}
+fn _count(n: *Node, name: i32, other: i32) -> i32 { let v = parse_int(str_trim(attr_get(n, name)), null); return v > 0 ? min(v, 1000) : other; }
+fn option_text(o: *Node, sb: *StrBuf) {          // white space collapsed
+    if attr_has(o, name_id("label")) { sb.add(attr_get(o, name_id("label"))); return; }
+    var t: StrBuf;
+    dom_text(o, &t);
+    var space = true;
+    for c in t.str() { if is_space(c) { space = true; } else { if space && sb.len > 0 { sb.add_byte(' '); } space = false; sb.add_byte(c); } }
+    t.free();
+}
+fn _widest_option(n: *Node, f: *Font) -> i32 {
+    var w = 0; var sb: StrBuf;
+    for var o = dom_next(n, n, false); o != null; o = dom_next(o, n, false) {
+        if is_tag(o, Tag.Option) { sb.clear(); option_text(o, &sb); w = max(w, f.width(sb.str()) + (is_tag(o.parent, Tag.Optgroup) ? 12 : 0)); }
+        else if is_tag(o, Tag.Optgroup) { w = max(w, f.width(attr_get(o, name_id("label")))); }
+    }
+    sb.free();
+    return w;
+}
+// "0 0 24 24": width and height of an SVG's viewBox.
+fn svg_box(n: *Node, out: *[4]f64) -> bool {
+    let id = name_find("viewbox");
+    let t = id >= 0 ? attr_get(n, id) : "";
+    var i = 0;
+    for k in 0..4 {
+        while i < t.len && (is_space(t[i]) || t[i] == ',') { i++; }
+        var neg = false; if i < t.len && t[i] == '-' { neg = true; i++; }
+        var used = 0;
+        let v = str_to_f64(t[i..], &used);
+        if used == 0 { return false; }
+        i += used; (*out)[k] = neg ? -v : v;
+    }
+    return (*out)[2] > 0 && (*out)[3] > 0;
+}
+fn _attr_px(n: *Node, name: i32) -> f64 {
+    let t = str_trim(attr_get(n, name)); var used = 0;
+    let v = str_to_f64(t, &used);
+    if used == 0 || (used < t.len && t[used] == '%') { return -1; }
+    return min(v, LAY_HUGE);
+}
+// Natural size of the content; ratio 0 if there is none.
+fn _natural(b: *Box, w: *f64, h: *f64, ratio: *f64) {
+    _inside(b, w, h, ratio);
+    if b.fr != 0 { let t = *w; *w = *h; *h = t; if *ratio > 0 { *ratio = 1 / *ratio; } }          // pictures don't turn with the text around them
+    if (b.style.contain & 3) == 0 { return; }
+    *w = lay_inner_w(b); *ratio = 0;             // contain: size: as if there were nothing
+    if (b.style.contain & 1) != 0 { *h = lay_inner_h(b); }
+}
+fn _by_text(b: *Box) -> bool { let k = b.style.width.kind; return k == LenKind.MaxContent || k == LenKind.FitContent; }          // a field as wide as what is in it
+fn _longest(n: *Node, f: *Font) -> f64 {
+    var sb: StrBuf; form_value(n, &sb);
+    let t = sb.str(); var a = 0; var w = 0;
+    for i in 0..t.len + 1 { if i == t.len || t[i] == 10 { w = max(w, f.width(t[a..i])); a = i + 1; } }
+    sb.free();
+    return w;
+}
+fn _inside(b: *Box, w: *f64, h: *f64, ratio: *f64) {
+    let n = b.node; let f = b.font; let lh = lay_line_h(b.style, f);
+    let zero = f.glyph('0').adv; let z = style_zoom;
+    *ratio = 0;
+    match ctl_kind(n) {
+        Ctl.Text, Ctl.Password => { *w = _by_text(b) ? _longest(n, f) : zero * _count(n, At.Size, 20) as f64; *h = lh; }
+        Ctl.Check, Ctl.Radio => { *w = rint(14 * z); *h = rint(14 * z); }
+        Ctl.Button => { var sb: StrBuf; ctl_label(n, &sb); *w = f.width(sb.str()); *h = lh; sb.free(); }
+        Ctl.Range => { *w = 130 * z; *h = 18 * z; }
+        Ctl.Color => { *w = 44 * z; *h = 23 * z; }
+        Ctl.File => { *w = f.width("Choose file") + 20 + f.width("No file chosen") + 10; *h = lh + 8; }
+        Ctl.Select => { *w = _widest_option(n, f) + 20; *h = lh; }
+        Ctl.List => { *w = max(_widest_option(n, f) + 18, 40); *h = ctl_row_h(b) * _count(n, At.Size, 4); }
+        Ctl.Area => { *w = (_by_text(b) ? _longest(n, f) : zero * _count(n, At.Cols, 20) as f64) + 8; *h = lh * _count(n, At.Rows, 2); if b.style.height.kind >= LenKind.MinContent { var sb: StrBuf; form_value(n, &sb); var k = 1; for c in sb.str() { if c == 10 { k++; } } *h = lh * k; sb.free(); } }
+        Ctl.Progress => { *w = b.style.font_size * 10; *h = max(rint(b.style.font_size), 8.0); }
+        Ctl.Meter => { *w = b.style.font_size * 5; *h = max(rint(b.style.font_size), 8.0); }
+        Ctl.Image => {
+            let im = n.image;
+            if im != null && im.state == 1 && im.w > 0 && im.h > 0 { *w = im.w * z; *h = im.h * z; *ratio = *w / *h; return; }
+            let alt = attr_get(n, At.Alt);
+            *w = 0; *h = 0;
+            if (im != null && im.state == 2) || attr_get(n, At.Src).len == 0 {
+                if alt.len > 0 { *w = min(f.width(alt) + 22, 600); *h = max(lh, 18.0); } else if !attr_has(n, At.Alt) && im != null { *w = 18; *h = 18; }
+            }
+        }
+        Ctl.Canvas => {
+            let im = n.image;
+            if im != null && im.w > 0 { *w = im.w * z; *h = im.h * z; } else { let aw = _attr_px(n, At.Width); let ah = _attr_px(n, At.Height); *w = (aw >= 0 ? aw : 300.0) * z; *h = (ah >= 0 ? ah : 150.0) * z; }
+            if *w > 0 && *h > 0 { *ratio = *w / *h; }
+        }
+        Ctl.Svg => {
+            var vb: [4]f64;
+            let aw = _attr_px(n, At.Width); let ah = _attr_px(n, At.Height);
+            if svg_box(n, &vb) { *ratio = vb[2] / vb[3]; } else if aw > 0 && ah > 0 { *ratio = aw / ah; }
+            *w = aw >= 0 ? aw : ah >= 0 && *ratio > 0 ? ah * *ratio : 300.0;
+            *h = ah >= 0 ? ah : *ratio > 0 ? *w / *ratio : 150.0;
+            *w *= z; *h *= z;
+        }
+        else => { *w = 300 * z; *h = (n.tag == Tag.Audio ? 36.0 : 150.0) * z; }
+    }
+}
+fn ctl_row_h(b: *Box) -> f64 { return max(lay_line_h(b.style, b.font), b.font.ascent + b.font.descent + 2.0); }
+// own: what min-content and the like come to.
+fn _limit_w(b: *Box, l: *Len, base: f64, none: f64, own: f64) -> f64 { if l.kind == LenKind.Stretch { return base >= 0 ? max(base - b.m[1] - b.m[3] - lay_hpb(b), 0.0) : none; } if l.kind != LenKind.Px { return l.kind == LenKind.None || l.kind == LenKind.Auto ? none : own; } let v = lay_len_w(b, l, base, 0.0); return v < 0 ? none : v - lay_hpb(b); }
+fn _limit_h(b: *Box, l: *Len, base: f64, none: f64) -> f64 { let v = lay_len_h(b, l, base); return v < 0 ? none : v - lay_vpb(b); }
+fn lay_has_ratio(b: *Box) -> bool { var w = 0.0; var h = 0.0; var r = 0.0; _natural(b, &w, &h, &r); return r > 0 || b.style.ratio > 0; }
+fn _natural_w(b: *Box) -> f64 { var w = 0.0; var h = 0.0; var r = 0.0; _natural(b, &w, &h, &r); return w; }
+// Size of a replaced box: sets b.w and b.h (border box). fw, fh: imposed by the parent, or -1.
+fn lay_replaced(b: *Box, cbw: f64, cbh: f64, fw: f64, fh: f64) {
+    let s = b.style; let hp = lay_hpb(b); let vp = lay_vpb(b);
+    var nw = 0.0; var nh = 0.0; var ratio = 0.0;
+    _natural(b, &nw, &nh, &ratio);
+    let kind = ctl_kind(b.node);
+    let given = s.ratio > 0 && (ratio <= 0 || !s.ratio_auto) && !(kind == Ctl.Frame && b.node.tag == Tag.Audio);
+    if given { ratio = s.ratio; if nw > 0 || nh == 0 { nh = nw / ratio; } else { nw = nh * ratio; } }
+    if kind == Ctl.Svg && ratio > 0 && s.width.kind != LenKind.Px && _attr_px(b.node, At.Width) < 0 && _attr_px(b.node, At.Height) < 0 { nw = max(cbw - b.m[1] - b.m[3] - hp, 0.0); nh = nw / ratio; }       // only a shape: as wide as there is room
+    let whole = given && s.border_box && !s.ratio_auto;     // the ratio is that of the border box
+    let wx = whole ? hp : 0.0; let hx = whole ? vp : 0.0;
+    let ch = fh >= 0 ? max(fh - vp, 0.0) : _limit_h(b, &s.height, cbh, -1.0);
+    let own = ch >= 0 && ratio > 0 ? max((ch + hx) * ratio - wx, 0.0) : nw;
+    let mxw = _limit_w(b, &s.max_width, cbw, 1e9, own);
+    let mnw = _limit_w(b, &s.min_width, cbw, given && ch >= 0 && s.min_width.kind == LenKind.Auto && kind >= Ctl.Text && kind <= Ctl.Area && kind != Ctl.Check && kind != Ctl.Radio ? _natural_w(b) : 0.0, s.width.kind == LenKind.Px && s.width.pct != 0 && s.min_width.kind == LenKind.MinContent ? 0.0 : own);
+    let mxh = _limit_h(b, &s.max_height, cbh, 1e9); let mnh = _limit_h(b, &s.min_height, cbh, 0.0);
+    var w = fw >= 0 ? max(fw - hp, 0.0) : _limit_w(b, &s.width, cbw, -1.0, -1.0);
+    var h = ch;
+    if w < 0 && h < 0 {
+        w = nw; h = nh;
+        if ratio > 0 {
+            if w > mxw { w = mxw; h = (w + wx) / ratio - hx; }
+            if h > mxh { h = mxh; w = (h + hx) * ratio - wx; }
+            if w < mnw { w = mnw; h = (w + wx) / ratio - hx; }
+            if h < mnh { h = mnh; w = (h + hx) * ratio - wx; }
+        }
+        w = max(min(w, mxw), mnw); h = max(min(h, mxh), mnh);
+    } else if h < 0 {
+        if fw < 0 { w = max(min(w, mxw), mnw); }
+        h = max(min(ratio > 0 ? max((w + wx) / ratio - hx, 0.0) : nh, mxh), mnh);
+    } else if w < 0 {
+        if fh < 0 { h = max(min(h, mxh), mnh); }
+        w = max(min(ratio > 0 ? max((h + hx) * ratio - wx, 0.0) : nw, mxw), mnw);
+    } else {
+        if fw < 0 { w = max(min(w, mxw), mnw); }
+        if fh < 0 { h = max(min(h, mxh), mnh); }
+    }
+    b.w = lay_sane(w) + hp; b.h = lay_sane(h) + vp;
+    b.base1 = -1;
+    match kind {
+        Ctl.Text, Ctl.Password, Ctl.Button, Ctl.Select, Ctl.File => b.base1 = b.b[0] + b.p[0] + rint((h - lay_line_h(s, b.font)) / 2) + lay_asc(s, b.font),
+        Ctl.Check, Ctl.Radio => b.base1 = b.h - min(rint(b.font.descent / 2.0), b.h / 4),          // a little below the line, so that it looks centred beside small letters
+        else => {}
+    }
+    b.base2 = b.base1;
+}

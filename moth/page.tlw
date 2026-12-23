@@ -1,0 +1,830 @@
+// The life of a page: asking for it, building it while it arrives, its scripts, style sheets and
+// pictures in the right order, and what happens to it later. Several pages at a time: see page_world.tlw.
+//
+//   page_open(p, url, "GET", "", "");       the old page stays until the first bytes of the new one are here
+//   loop { ms = page_poll(p); if page_dirty(p) { page_paint(p, g); } wait for an event, at most ms }
+//
+// Order of a load. The text is parsed in pieces as it comes. A plain <script> stops the parser until
+// it has arrived, all style sheets before it are there, and it has run. At the end: `defer` scripts,
+// DOMContentLoaded, then, when pictures and async scripts are done too, load.
+// Input (mouse, keys, focus, selection) is in page_input.tlw.
+import "moth/html.tlw";
+import "moth/layout.tlw";
+import "moth/paint.tlw"; import "moth/paint_view.tlw";
+import "moth/image.tlw"; import "moth/image_anim.tlw";
+import "moth/http.tlw";
+import "moth/bind.tlw";
+import "moth/page_input.tlw";
+import "moth/page_frame.tlw";
+import "moth/page_module.tlw";
+import "moth/anim.tlw";
+
+enum _Kind { Blocking, Defer, Async }
+struct PgScript { n: *Node, url: str, text: StrBuf, kind: i32, state: i32, module: bool, id: i32 }                  // state: 0 on its way, 1 here, 2 failed
+struct PgSheet { n: *Node, parent: *PgSheet, k: i32, url: str, sheet: *Sheet, state: i32, text: StrBuf, kids: Vec<*PgSheet>, r: *Resource, media: str }     // parent, k: it is parent.sheet.imports[k]
+struct PgImage { url: str, im: *Image, nodes: Vec<*Node>, r: *Resource }
+struct PgFire { n: *Node, what: str }
+struct PgMade { n: *Node, sheet: *Sheet }
+struct Loader {
+    nav: *Resource,                              // the request for the next document
+    nav_replace: bool, nav_alone: bool, nav_x: i32, nav_y: i32,
+    r: *Resource,                                // the document on show is still arriving through this one
+    parser: *HtmlParser, text: StrBuf, fed: i32, taken: i32, enc: str, all: bool, more: bool, last: bool,        // text: decoded; fed: how much the parser has; taken: bytes of r used
+    block: *PgScript, defers: Vec<*PgScript>, asyncs: Vec<*PgScript>, script: bool,                              // block: the parser waits for it; script: one of the parser's is running
+    sheets: Vec<*PgSheet>, sheets_v: i32, waiting: i32,                                                          // waiting: sheets on their way
+    images: Map<str, *PgImage>, fire: Vec<PgFire>,
+    seen: *Node, parsed: bool, ready_said: bool, done: bool, holds: i32,                                         // holds: things the load event waits for
+    refresh_at: i32, refresh_to: str,
+    paint: bool, moved: bool, over: bool, shown: bool, start: i32, bg: bool,                                     // moved: scrolled only, or places told to page_touch; over: something was drawn over the page
+    want_x: i32, want_y: i32, want: i32,                                                                         // 1: scroll to want_x/y, 2: to the #fragment, as soon as the page is long enough
+    scrolled: bool, to_y: f64, at_y: f64, gliding: bool, glide_t: i32,
+    autofocus: *Node, hand: bool, mute: bool,    // hand: document.open(): the text comes from scripts; mute: and its end is not news for the page around
+    frames: Vec<*PgFrame>, hosts: i32, made: Vec<PgMade>, quiet: *Sheet, pictures: i32,                                                        // hosts: how many of doc.hosts have been looked through; made: sheets by scripts
+    looked: i32, looked_size: i32,               // when _greedy last looked how much memory is left, and what the page had then
+    failed: bool                                 // what is shown is our own excuse, not a page
+}
+var pg: Loader;
+var page_scripts: bool = true;                   // run JavaScript in new pages?
+var page_new_doc: fn(*Page, bool);               // called when another document took over (true: it replaces the current history entry)
+var page_file: fn(*Page, *Resource) -> bool;     // gets answers that can't be shown as a page (may take r.body); true if it dealt with them
+var page_download: fn(*Page, *Resource);         // the same as soon as the headers are here: the request is his from now on
+var page_popup: fn(*Page, str);                  // a script wanted another window without anybody having touched the page
+var page_hidden: bool;                           // the page is behind another tab: nobody sees it
+var page_acted: i32;                             // time_ms() when somebody last pressed a key or button on it
+var page_opened: i32;                            // page_acted when a script last got another window: one for each press
+var page_alone: bool;                            // the document before this one led here by itself: nobody had ever touched it
+var page_trouble: fn(str, str, str, *StrBuf);    // writes the page that explains a failure: (address, short, long)
+
+fn page_new(w: i32, h: i32) -> *Page { return new Page { width: w, height: h }; }
+
+// ---- going somewhere -----------------------------------------------------------------------------------
+fn page_open(p: *Page, url: str, method: str, body: str, content_type: str) { page_go(p, url, method, body, content_type, false, Fetch.Normal, 0, 0); }
+// The long form. mode: enum Fetch; x, y: where to scroll to (back and forward).
+fn page_go(p: *Page, url: str, method: str, body: str, content_type: str, replace: bool, mode: i32, x: i32, y: i32) {
+    if pg.nav != null { request_cancel(pg.nav); pg.nav = null; }
+    var h: StrBuf; defer h.free();
+    if body.len > 0 || method == "POST" { format(&h, "Content-Type: ", content_type.len > 0 ? content_type : "application/x-www-form-urlencoded", "\r\n"); }
+    let full = url_join("", url); defer free(full);                                      // typed by hand, it may be anything
+    let r = page_request(p, full.len > 0 ? full : url, method.len > 0 ? method : "GET", h.str(), body, _doc_done, null);
+    let from = p.doc != null && str_starts(p.doc.url, "http") ? url_strip_hash(p.doc.url) : "";
+    request_top(r, from); request_priority(r, 20);
+    if mode != 0 { request_mode(r, mode); }
+    pg.nav = r; pg.nav_replace = replace; pg.nav_alone = false; pg.nav_x = x; pg.nav_y = y;
+    p.loading = true; pg.paint = true;
+}
+fn page_navigate(p: *Page, url: str, replace: bool) {      // from links and scripts: happens at the next page_poll
+    if !page_may(p, url) { if js_console != null { var sb: StrBuf; format(&sb, "Not allowed: a page from the net cannot open ", url); js_console(p, 2, sb.str()); sb.free(); } return; }
+    page_next_clear(p);
+    p.next_url = str_dup(url); p.next_method = str_dup(page_other_window ? "window" : "GET"); p.next_body = str_dup(""); p.next_type = str_dup(""); p.next_replace = replace;
+}
+// Is something the user did just now behind this? Else no pop-ups, no look at the clipboard.
+fn page_by_hand() -> bool { return page_acted != 0 && time_ms() - page_acted < 4000; }
+fn page_may_open(p: *Page, url: str) -> bool {   // may a script open another window now?
+    let w = world_of(p);
+    if w != null && (w.sand & Sand.Popups) != 0 { return false; }
+    if !page_by_hand() || page_opened == page_acted { if page_popup != null { page_popup(p, url); } return false; }
+    page_opened = page_acted;
+    return true;
+}
+fn page_hide(p: *Page, hidden: bool) { if page_hidden == hidden { return; } page_hidden = hidden; if p.vm != null { var i = EventInit { bubbles: true }; js_event(p, p.doc.root, "visibilitychange", &i); } if !hidden { pg.paint = true; } }
+// Where may a page lead? One from the net not to the files of this machine, nor to the browser's own pages.
+fn page_may(p: *Page, url: str) -> bool {
+    let w = world_of(p); let u = page_origin(p);
+    if u.len == 0 ? p.doc == null || w == null || w.up == null : str_starts(u, "about:") { return true; }
+    if str_starts(url, "file:") { return str_starts(u, "file:"); }
+    return !str_starts(url, "about:") || url == "about:blank" || str_starts(url, "about:blank#");
+}
+fn page_history(p: *Page, delta: i32) {          // a script wants a page before or after this one: the window's business
+    var sb: StrBuf; fmt_int(&sb, delta); page_next_clear(p); p.next_url = sb.str(); p.next_method = _HISTORY; p.next_body = str_dup(""); p.next_type = str_dup("");
+}
+const _HISTORY = "history";                      // never freed: the bindings may put the plain constant there as well
+var page_other_window: bool;                     // set while a click with Ctrl or on target=_blank is handled: navigation then asks for a new window
+// next_method: "GET", "POST", "window" and "window-post" (the same in a new tab), "window-back" (in one that stays behind), "history" (next_url: how many steps).
+fn page_post(p: *Page, url: str, body: str, content_type: str) { if !page_may(p, url) { return; } page_navigate(p, url, false); free(p.next_method); p.next_method = str_dup(page_other_window ? "window-post" : "POST"); free(p.next_body); p.next_body = str_dup(body); free(p.next_type); p.next_type = str_dup(content_type); }
+fn page_next_clear(p: *Page) { free(p.next_url); p.next_url = ""; if p.next_method != "history" { free(p.next_method); } p.next_method = ""; free(p.next_body); p.next_body = ""; free(p.next_type); p.next_type = ""; p.next_replace = false; }
+fn page_stop(p: *Page) {                         // the stop button: what is here stays
+    if pg.nav != null { request_cancel(pg.nav); pg.nav = null; }
+    if pg.r != null { let r = pg.r; pg.r = null; request_cancel(r); pg.all = true; }
+    for e in pg.images.entries() { if e.used && e.val.r != null { request_cancel(e.val.r); e.val.r = null; _image_end(p, e.val, false); } }
+    for s in pg.sheets.items() { _sheet_stop(s); }
+    if pg.block != null && pg.block.state == 0 { pg.block.state = 2; }
+    p.loading = false; pg.refresh_at = 0; pg.paint = true;
+}
+
+// ---- from the answer to a document -----------------------------------------------------------------------
+// 0 a page, 1 text, 2 a picture, 3 something to save
+fn _show_as(r: *Resource) -> i32 {
+    let t = r.type_;
+    if str_starts(http_header(r.headers, "content-disposition"), "attachment") { return 3; }
+    if t.len == 0 {                              // the server doesn't say: look
+        let b = str_trim(r.body.items()[..min(r.body.len, 512)]);
+        if b.len > 0 && b[0] == '<' { return 0; }
+        for c in b { if c < 9 || (c > 13 && c < 32 && c != 27) { return 3; } }
+        return 1;
+    }
+    if t == "text/html" || t == "application/xhtml+xml" { return 0; }
+    if t == "image/png" || t == "image/gif" || t == "image/jpeg" || t == "image/jpg" || t == "image/bmp" || t == "image/x-icon" || t == "image/vnd.microsoft.icon" || t == "image/webp" || t == "image/apng" || t == "image/svg+xml" { return 2; }
+    if str_starts(t, "text/") || t == "application/json" || t == "application/javascript" || t == "application/xml" || str_ends(t, "+json") || str_ends(t, "+xml") || t == "application/x-sh" { return 1; }
+    return 3;
+}
+fn _name_of_url(u: str) -> str { let s = url_strip_hash(u); let k = str_rfind_char(s, '/'); return s[k + 1..]; }
+fn _doc_done(p: *Page, r: *Resource) {
+    if pg.r == r {                               // the page is on show already: the rest of it
+        _take(r, true); pg.r = null; pg.all = true;
+        return;
+    }
+    if pg.nav != r { return; }
+    let sort = r.error != 0 ? 0 : _show_as(r);
+    if r.error == 0 && (r.status == 204 || r.status == 205) { pg.nav = null; p.loading = !pg.done && p.doc != null; pg.paint = true; return; }          // "nothing new": stay
+    if sort == 3 && r.status < 400 {
+        pg.nav = null; p.loading = !pg.done && p.doc != null; pg.paint = true;
+        if page_file != null && page_file(p, r) { return; }
+    }
+    _begin_doc(p, r.url, r);
+    pg.nav = null;
+    var sb: StrBuf;
+    pg.failed = r.error != 0 || r.status >= 400 || sort == 3;
+    if r.error != 0 { _failure(r.url, r.error == Err.NotFound ? "This page cannot be reached" : "This page did not arrive", request_reason(r), &pg.text); }
+    else if r.body.len == 0 && r.status >= 400 { format(&sb, "The server answered with number ", r.status, " and nothing else."); _failure(r.url, "This page is empty", sb.str(), &pg.text); }
+    else if sort == 0 { _take(r, true); }
+    else if sort == 2 { sb.add(_name_of_url(r.url)); pg.text.add("<!DOCTYPE html><title>"); html_escape(sb.str(), &pg.text); pg.text.add("</title><body style=\"margin:0;background:#26232e;text-align:center\"><img style=\"margin:24px auto;box-shadow:0 4px 24px #000;background:#fff\" src=\""); html_escape(r.url, &pg.text); pg.text.add("\">"); }
+    else if sort == 1 {
+        var t: StrBuf; html_decode(r.body.items(), http_header(r.headers, "content-type"), &t);
+        pg.text.add("<!DOCTYPE html><title>"); html_escape(_name_of_url(r.url), &pg.text); pg.text.add("</title><body><pre style=\"white-space:pre-wrap;word-wrap:break-word;font-size:13px\">\n"); html_escape(t.str(), &pg.text); pg.text.add("</pre>");
+        t.free();
+    } else { _failure(r.url, "Moth cannot show this", "It is a file of the kind the server calls ", &pg.text); }
+    sb.free();
+    pg.all = true;
+}
+// A page that goes on taking memory would end the program, with all its tabs. Looked at now and then, when no script
+// is running: if there is hardly any left and much of it is this page's, an explanation takes its place.
+const _LITTLE = 14 << 20; const _MUCH = 24 << 20;
+fn _greedy(p: *Page) -> bool {
+    let hungry = jb != null && jb.starved; if hungry { jb.starved = false; }
+    var mine = p.doc.arena.total + gc_live + gc_since; let now = time_ms();
+    if jb != null { for c in jb.canvases.items() { if c.image.px != null { mine += c.image.w * c.image.h * 4; } } }
+    if mine < _MUCH || (!hungry && now - pg.looked < 1000 && abs(mine - pg.looked_size) < 2 << 20) { return false; }
+    pg.looked = now; pg.looked_size = mine;
+    let need = _LITTLE + (p.doc.layout_dirty ? mine / 4 : 0);                          // the layout to come wants some, too
+    let q = rt_pages(need); if q != null { rt_pages_free(q); return false; }
+    if p.vm != null { gc_run(); }
+    let r = rt_pages(need); if r != null { rt_pages_free(r); return false; }
+    return true;
+}
+fn _give_up(p: *Page) {
+    let u = str_dup(p.url);
+    if pg.nav != null { request_cancel(pg.nav); pg.nav = null; }
+    page_next_clear(p); pg.nav_replace = true; pg.nav_alone = false; pg.nav_x = 0; pg.nav_y = 0;
+    _begin_doc(p, u, null);
+    pg.failed = true; _failure(u, "This page used up the memory", "It kept asking for more until there was hardly any left for the rest of the computer, so Moth has stopped it.", &pg.text); pg.all = true;
+    free(u);
+}
+fn _failure(url: str, short: str, long: str, sb: *StrBuf) {
+    let u = url[..min(url.len, 400)];          // enough to know it by
+    if page_trouble != null { page_trouble(u, short, long, sb); return; }
+    sb.add("<!DOCTYPE html><title>"); html_escape(short, sb); sb.add("</title><h1>"); html_escape(short, sb); sb.add("</h1><p>"); html_escape(long, sb); sb.add("<p>"); html_escape(url, sb);
+}
+// Decodes what has come since the last time. With `all`, everything that is left.
+fn _take(r: *Resource, all: bool) {
+    let b = r.body.items(); var to = b.len;
+    if !all {                                    // only whole characters
+        while to > pg.taken && (b[to - 1] & 0xC0) == 0x80 { to--; }
+        if to > pg.taken && b[to - 1] >= 0xC0 { to--; }
+    }
+    if to <= pg.taken && !all { return; }
+    html_decode(b[pg.taken..to], pg.enc.len > 0 ? pg.enc : http_header(r.headers, "content-type"), &pg.text);
+    pg.taken = to;
+}
+// The character set, if the header or the beginning of the page names one: only then the page is shown while
+// it arrives. The answer is something html_decode takes as a content type.
+fn _known_charset(r: *Resource) -> bool {
+    let t = http_header(r.headers, "content-type");
+    if _find_fold(t, "charset") >= 0 { free(pg.enc); pg.enc = str_dup(t); return _find_fold(t, "utf-16") < 0; }
+    let b = r.body.items()[..min(r.body.len, 2048)];
+    let k = _find_fold(b, "charset");
+    if k < 0 { return false; }
+    let e = str_find_char(b, '>', k);
+    if e < 0 || _find_fold(b[k..e], "utf-16") >= 0 { return false; }
+    free(pg.enc); pg.enc = str_dup(b[k..e]);
+    return true;
+}
+fn _find_fold(s: str, w: str) -> i32 { for i in 0..s.len - w.len + 1 { if str_eq_fold(s[i..i + w.len], w) { return i; } } return -1; }
+
+fn _begin_doc(p: *Page, url: str, r: *Resource) {
+    let replace = pg.nav_replace; let x = pg.nav_x; let y = pg.nav_y; page_alone = pg.nav_alone;
+    page_teardown(p, r);
+    let d = doc_new(url);
+    let w = world_of(p);
+    if w != null { mail_clear(w); }
+    d.page = p; d.scripting = page_scripts && (w == null || (w.sand & Sand.Scripts) == 0);
+    if w != null && w.up != null && str_starts(url, "about:") && w.up.p.doc != null { d.base = d.arena.dup(w.up.p.doc.base); }
+    p.doc = d; free(p.url); p.url = str_dup(url);
+    p.scroll_x = 0; p.scroll_y = 0; p.ready = 0; p.loading = true; p.now = 0; page_acted = 0; page_opened = 0;
+    pg.start = time_ms(); pg.paint = true;
+    pg.parser = html_begin(d, "");
+    if x != 0 || y != 0 { pg.want = 1; pg.want_x = x; pg.want_y = y; } else if str_find_char(url, '#', 0) >= 0 { pg.want = 2; }
+    if d.scripting || (page_scripts && (w.sand & Sand.Origin) == 0) { js_open(p); }          // without scripts of its own, but the page around it may look inside
+    if page_new_doc != null { page_new_doc(p, replace); }
+}
+// A page whose text is here already: about:blank and srcdoc in frames. Its document can be used at once.
+fn page_html(p: *Page, url: str, text: str) {
+    if pg.nav != null { request_cancel(pg.nav); pg.nav = null; }
+    let t = str_dup(text); pg.nav_replace = true; pg.nav_x = 0; pg.nav_y = 0;
+    _begin_doc(p, url, null);
+    pg.text.add(t); free(t); pg.all = true;
+    if text.len == 0 { _build(p); _finish(p); }
+}
+// Everything of the old page goes. keep: the request that brings the next one.
+fn page_teardown(p: *Page, keep: *Resource) {
+    let nav = pg.nav;
+    if p.doc != null {
+        frames_end();
+        if p.vm != null { js_event(p, null, "pagehide", null); js_event(p, null, "unload", null); js_close(p); p.vm = null; }
+        var r = p.resources;
+        while r != null { let next = r.next; if r != keep && r != nav { request_cancel(r); } r = next; }
+        if pg.parser != null { html_end(pg.parser); }
+        for e in pg.images.entries() { if e.used { let i = e.val; image_free(i.im); i.nodes.free(); free(i.url); free(i); } }
+        for s in pg.sheets.items() { _sheet_free(s); }
+        if pg.block != null { _script_free(pg.block); }
+        for s in pg.defers.items() { _script_free(s); } for s in pg.asyncs.items() { _script_free(s); }
+        input_reset(p);
+        layout_free(p.doc);
+        doc_free(p.doc); p.doc = null;
+    }
+    p.status = "";
+    pg.text.free(); pg.images.free(); pg.fire.free(); pg.made.free(); pg.sheets.free(); pg.defers.free(); pg.asyncs.free(); free(pg.enc); free(pg.refresh_to);
+    memfill(&pg, 0, sizeof(Loader));
+    pg.nav = nav;
+}
+fn page_close(p: *Page) { page_teardown(p, null); requests_cancel(p); pg.nav = null; page_next_clear(p); free(p.url); p.url = ""; if p.ui == null { http_close(); } }
+fn page_source() -> str { return pg.text.str(); }          // the page as it came, for "view source"
+
+// ---- parsing ------------------------------------------------------------------------------------------------
+// The next <script>, or null: at the end of what is here (or, once everything is, of the page).
+fn _step() -> *Node {
+    let ps = pg.parser;
+    loop {
+        if pg.last { return html_step(ps); }
+        if ps.script != null { let n = ps.script; ps.script = null; ps.fresh = true; pg.more = true; return n; }
+        ps.fresh = false;
+        if ps.below.len > 1 {                    // a script has written something: first that, then what was below it
+            html_write(ps, "");
+            if ps.script != null { continue; }
+            let b = ps.below.pop();
+            let t = str_cat(ps.s[ps.i..], b.s[b.i..]);
+            if b.own { free(b.s); } if ps.own { free(ps.s); }
+            ps.s = t; ps.i = 0; ps.own = true; ps.room = null; pg.more = true;
+            continue;
+        }
+        var to = min(pg.fed + 24576, pg.text.len);
+        if to == pg.fed && !pg.more { if pg.all { pg.last = true; continue; } return null; }
+        if to < pg.text.len || (!pg.all && !pg.hand) { var e = to; while e > pg.fed && pg.text.data[e - 1] != '>' && pg.text.data[e - 1] != 10 { e--; } if e > pg.fed { to = e; } else { while to > pg.fed && (pg.text.data[to - 1] >= 0x80 || pg.text.data[to - 1] == 13) { to--; } } }
+        if to == pg.fed && !pg.more { return null; }
+        let at = pg.fed; pg.fed = to; pg.more = false;
+        html_write(ps, pg.text.str()[at..to]);
+        if ps.script == null { return null; }    // a piece is done: let others have a turn
+    }
+}
+// Goes on with the page until it has to wait or the time is up. True if there is more to do at once.
+fn _build(p: *Page) -> bool {
+    let start = time_ms();
+    while pg.parser != null {
+        if pg.block != null {
+            let s = pg.block;
+            if s.state == 0 || pg.waiting > 0 { return false; }
+            pg.block = null; pg.script = true;
+            _run(p, s);
+            pg.script = false;
+            _script_free(s);
+            _scan(p);
+        } else {
+            let before = pg.fed; let more = pg.more;         // more: there is text left below a script that has run
+            let n = _step();
+            if pg.fed != before { p.doc.layout_dirty = true; }                         // a text node on the page may have grown; the parser does not say so
+            _scan(p);
+            if n != null { _script(p, n); }
+            else if pg.last { html_end(pg.parser); pg.parser = null; pg.seen = null; _scan(p); _parsed(p); }
+            else if pg.fed == before && !more { return false; }                        // nothing more has come yet
+        }
+        if time_ms() - start > 25 { return true; }
+    }
+    return false;
+}
+// document.open() on a finished page: the document is empty and gets its text from document.write, until document.close().
+fn page_reopen(p: *Page) {
+    let d = p.doc; let w = world_of(p);
+    if d == null || pg.parser != null { return; }
+    if p.vm != null { js_deaf(p); }
+    while d.root.first != null { dom_remove(d.root.first); }
+    pg.text.free(); pg.fed = 0; pg.all = false; pg.last = false; pg.more = false; pg.seen = null; pg.parsed = false; pg.ready_said = false; pg.done = false; free(pg.enc); pg.enc = str_dup("utf-8");
+    pg.hand = true; pg.mute = w != null && w.telling; p.ready = 0; d.title = "";
+    pg.parser = html_begin(d, "");
+}
+fn page_written(p: *Page) { if pg.hand && pg.parser != null && !pg.all { pg.all = true; if !pg.script { _build(p); } if world_of(p) != null { world_of(p).wake = 0; } } }          // document.close()
+fn page_write(p: *Page, text: str) {             // document.write
+    if pg.parser == null && pg.done { page_reopen(p); }
+    if pg.hand && pg.parser != null && !pg.script { pg.text.add(text); _build(p); return; }
+    if pg.parser != null { if pg.script || pg.block == null { html_write(pg.parser, text); pg.more = true; } return; }
+    let d = p.doc;
+    if d == null || d.body == null { return; }
+    let f = html_fragment(d, d.body, text);
+    while f.first != null { let c = f.first; dom_append(d.body, c); page_node_added(p, c); }
+}
+
+// Looks at the elements that are new since the last time.
+fn _scan(p: *Page) {
+    let d = p.doc;
+    if pg.seen != null && (pg.seen.flags & NF.InDoc) == 0 { pg.seen = null; }          // a script took it away: start over, nothing is done twice
+    let open = pg.parser != null && pg.parser.stack.len > 0 ? *pg.parser.stack.last() : null as *Node;
+    var n = pg.seen == null ? d.root : dom_next(pg.seen, d.root, false);
+    while n != null {
+        if n == open && (is_style(n) || n.tag == Tag.Title || n.tag == Tag.Script) { return; }                  // its text isn't complete yet
+        pg.seen = n;
+        if n.type_ == NodeType.Element { _meet(p, n); }
+        n = dom_next(n, d.root, false);
+    }
+    while pg.hosts < d.hosts.len {                // shadow trees that stand in the page's own markup
+        let h = d.hosts.get(pg.hosts);
+        for var x = h.shadow.first; x != null; x = dom_next(x, h.shadow, false) { if x == open && (is_style(x) || x.tag == Tag.Script) { return; } if x.type_ == NodeType.Element && (h.flags & NF.InDoc) != 0 { _meet(p, x); } }
+        if pg.parser != null { for x in pg.parser.stack.items() { if x.content == h.shadow { return; } } }
+        if attr_has(h.shadow, name_id("shadowrootmode")) && p.vm != null && h.shadow.wrapper == null { attr_set(h.shadow, name_id("declared"), ""); }
+        pg.hosts++;
+    }
+}
+fn page_node_added(p: *Page, n: *Node) {         // a script put n (with all below it) into the page, or changed its src, href, rel or media
+    if n.doc != p.doc { return; }
+    for var x = n; x != null; x = deep_next(x, n) {
+        if x.type_ != NodeType.Element { continue; }
+        if is_tag(x, Tag.Link) || is_style(x) { _sheet_forget(x); }
+        _meet(p, x);
+    }
+}
+fn _meet(p: *Page, n: *Node) {
+    let d = p.doc;
+    if n.ns != Ns.Html {                         // a style sheet in a drawing holds for the whole page; <image> and <use> may ask for files
+        if is_style(n) { if (n.flags & NF.InDoc) != 0 { _style(p, n); } }
+        else if n.ns == Ns.Svg && (_svg_href(n).len > 0 || n.image != null) { let t = name_of(n.tag); if t == "use" || t == "image" { _image_for(p, n); } }
+        return;
+    }
+    match n.tag {
+        Tag.Img => _image_for(p, n),
+        Tag.Input => { if input_kind(n) == In.Image { _image_for(p, n); } }
+        Tag.Iframe => { if (n.flags & NF.InDoc) != 0 { frame_meet(p, n); } }
+        Tag.Embed, Tag.Object => { if n.image == null && str_starts(attr_get(n, At.Type), "image/") { _image_for(p, n); } }
+        Tag.Link => { if (n.flags & NF.InDoc) != 0 { _link(p, n); } }
+        Tag.Style => { if (n.flags & NF.InDoc) != 0 { _style(p, n); } }
+        Tag.Base => { if attr_has(n, At.Href) && d.base.ptr == d.url.ptr { let u = url_join(d.url, str_trim(attr_get(n, At.Href))); if u.len > 0 { d.base = d.arena.dup(u); } free(u); } }
+        Tag.Meta => { if str_eq_fold(attr_get(n, At.HttpEquiv), "refresh") && pg.refresh_at == 0 { _refresh(p, attr_get(n, At.Content)); } }
+        // its text is no part of the page while there are scripts
+        Tag.Noscript => { if d.scripting && pg.quiet == null { pg.quiet = css_parse(d, "noscript { display: none !important }", ""); pg.quiet.roots.push(d.root); _relist(); } }
+        else => {}
+    }
+    if pg.autofocus == null && attr_has(n, name_id("autofocus")) { pg.autofocus = n; }
+}
+fn _svg_href(n: *Node) -> str {                  // the file a drawing asks for; "" if it means something on this page or brings its own data
+    let s = str_trim(attr_has(n, At.Href) ? attr_get(n, At.Href) : attr_get(n, name_id("xlink:href")));
+    return str_starts(s, "#") || str_starts(s, "data:") ? "" : s;
+}
+fn _refresh(p: *Page, s: str) {                  // "5; url=next.html"
+    var i = 0; while i < s.len && (is_digit(s[i]) || is_space(s[i])) { i++; }
+    let secs = parse_int(str_trim(s[..i]), null);
+    while i < s.len && s[i] != ';' && s[i] != ',' { i++; }
+    var t = i < s.len ? str_trim(s[i + 1..]) : "";
+    if t.len >= 3 && str_eq_fold(t[..3], "url") { t = str_trim(t[3..]); if t.len > 0 && t[0] == '=' { t = str_trim(t[1..]); } }
+    if t.len >= 2 && (t[0] == '"' || t[0] == '\'') { let q = str_find_char(t, t[0], 1); t = t[1..q < 0 ? t.len : q]; }
+    free(pg.refresh_to);
+    pg.refresh_to = t.len > 0 ? url_join(p.doc.base, t) : str_dup(p.doc.url);
+    if pg.refresh_to.len > 0 && !str_starts(pg.refresh_to, "javascript:") { pg.refresh_at = max(time_ms() + min(max(secs, 0), 100000) * 1000, 1); }
+}
+
+// ---- scripts --------------------------------------------------------------------------------------------------
+fn _script_free(s: *PgScript) { s.text.free(); free(s.url); free(s); }
+fn _script(p: *Page, n: *Node) {                 // the parser has come to a <script>
+    if p.vm == null || (n.flags & NF.ScriptRan) != 0 || !js_runnable(n) { return; }
+    n.flags |= NF.ScriptRan;
+    if str_eq_fold(str_trim(attr_get(n, At.Type)), "importmap") { var t: StrBuf; dom_text(n, &t); js_import_map(p, n, t.str()); t.free(); return; }
+    let kind = str_trim(attr_get(n, At.Type)); let module = str_eq_fold(kind, "module"); let ext = attr_has(n, At.Src);
+    let s = new PgScript { n: n, module: module, kind: (ext || module) && attr_has(n, At.Async) ? _Kind.Async : module || (ext && attr_has(n, At.Defer)) ? _Kind.Defer : _Kind.Blocking };
+    if ext {
+        let u = url_join(p.doc.base, str_trim(attr_get(n, At.Src)));
+        if u.len == 0 { free(u); _script_free(s); pg.fire.push(PgFire { n: n, what: "error" }); return; }
+        s.url = u;
+        if module { s.id = js_module(p, u, "", true); } else { request_priority(page_request(p, u, "GET", "", "", _script_done, s), s.kind == _Kind.Blocking ? 9 : 6); }
+    } else { dom_text(n, &s.text); s.url = str_dup(p.doc.url); if module { s.id = js_module(p, p.doc.base, s.text.str(), false); } else { s.state = 1; } }
+    if s.kind == _Kind.Blocking { pg.block = s; } else if s.kind == _Kind.Defer { pg.defers.push(s); } else { pg.asyncs.push(s); pg.holds++; }
+}
+fn _script_done(p: *Page, r: *Resource) {
+    let s = r.ctx as *PgScript;
+    if r.error == 0 && r.status >= 200 && r.status < 300 { html_decode(r.body.items(), http_header(r.headers, "content-type"), &s.text); s.state = 1; } else { s.state = 2; }
+}
+fn _run(p: *Page, s: *PgScript) {
+    let ext = attr_has(s.n, At.Src);
+    if s.module { js_module_run(p, s.id, s.state == 2); }
+    if s.state == 2 { js_event(p, s.n, "error", null); return; }
+    if s.text.len > 0 && p.vm != null && !s.module { js_run_script(p, s.n, s.text.str(), s.url, 1); }
+    if ext && p.vm != null { js_event(p, s.n, "load", null); }
+}
+// A module that a script has put into the page.
+fn page_module(p: *Page, n: *Node) { _script(p, n); if pg.defers.len > 0 && pg.defers.get(pg.defers.len - 1).n == n && !attr_has(n, At.Async) { let s = pg.defers.pop(); s.kind = _Kind.Async; pg.asyncs.push(s); pg.holds++; } }
+// Scripts that don't stop the parser: async ones whenever they are here, deferred ones in order at the end.
+fn _loose_scripts(p: *Page) -> bool {
+    for i in 0..pg.asyncs.len { let s = pg.asyncs.get(i); if s.state != 0 { pg.asyncs.remove(i); pg.holds--; _run(p, s); _script_free(s); return true; } }
+    if pg.parsed && pg.defers.len > 0 && pg.defers.get(0).state != 0 && pg.waiting == 0 { let s = pg.defers.get(0); pg.defers.remove(0); _run(p, s); _script_free(s); return true; }
+    return false;
+}
+
+// ---- style sheets -----------------------------------------------------------------------------------------------
+fn _has_word(s: str, w: str) -> bool { var i = 0; while i < s.len { while i < s.len && is_space(s[i]) { i++; } let a = i; while i < s.len && !is_space(s[i]) { i++; } if i > a && str_eq_fold(s[a..i], w) { return true; } } return false; }
+fn _sheet_of(n: *Node) -> *PgSheet { for s in pg.sheets.items() { if s.n == n { return s; } } return null; }
+fn _sheet_stop(s: *PgSheet) { if s.r != null { request_cancel(s.r); s.r = null; } if s.state == 0 { s.state = 2; pg.waiting--; pg.holds--; } for k in s.kids.items() { _sheet_stop(k); } }
+fn _sheet_free(s: *PgSheet) { for k in s.kids.items() { _sheet_free(k); } s.kids.free(); s.text.free(); free(s.url); free(s.media); free(s); }
+fn _sheet_forget(n: *Node) {
+    for i in 0..pg.sheets.len { let s = pg.sheets.get(i); if s.n == n { _sheet_stop(s); pg.sheets.remove(i); _sheet_free(s); _relist(); return; } }
+}
+fn _link(p: *Page, n: *Node) {
+    let rel = attr_get(n, At.Rel);
+    if _sheet_of(n) != null || !_has_word(rel, "stylesheet") || _has_word(rel, "alternate") || attr_has(n, At.Disabled) { return; }
+    let t = attr_get(n, At.Type);
+    if t.len > 0 && !str_eq_fold(t, "text/css") { return; }
+    let u = url_join(p.doc.base, str_trim(attr_get(n, At.Href)));
+    if u.len == 0 || str_trim(attr_get(n, At.Href)).len == 0 { free(u); return; }
+    let s = new PgSheet { n: n, url: u, media: str_dup(attr_get(n, At.Media)) };
+    pg.sheets.push(s);
+    _sheet_ask(p, s);
+}
+fn _sheet_ask(p: *Page, s: *PgSheet) {
+    s.state = 0; pg.waiting++; pg.holds++;
+    s.r = page_request(p, s.url, "GET", "", "", _sheet_done, s);
+    request_priority(s.r, css_media(s.media, p.width, p.height) ? 10 : 2);
+}
+fn _style(p: *Page, n: *Node) {
+    let t = attr_get(n, At.Type); let old = _sheet_of(n);
+    if old != null || (t.len > 0 && !str_eq_fold(t, "text/css")) { return; }
+    let s = new PgSheet { n: n, url: str_dup(p.doc.base), state: 1, media: str_dup(attr_get(n, At.Media)) };
+    dom_text(n, &s.text);
+    pg.sheets.push(s);
+    _sheet_parse(p, s, s.text.str());
+}
+fn _sheet_done(p: *Page, r: *Resource) {
+    let s = r.ctx as *PgSheet;
+    s.r = null; pg.waiting--; pg.holds--;
+    let ok = r.error == 0 && r.status >= 200 && r.status < 300 && (r.type_ == "text/css" || r.type_.len == 0 || p.doc.quirks || !str_starts(r.type_, "text/html"));
+    s.state = ok ? 1 : 2;
+    if ok { var t: StrBuf; html_decode(r.body.items(), http_header(r.headers, "content-type"), &t); free(s.url); s.url = str_dup(r.url); _sheet_parse(p, s, t.str()); t.free(); }
+    if s.parent == null { pg.fire.push(PgFire { n: s.n, what: ok ? "load" : "error" }); }
+}
+fn _sheet_parse(p: *Page, s: *PgSheet, text: str) {
+    let sh = css_parse(p.doc, text, s.url);
+    s.sheet = sh;
+    if s.parent != null { css_imported(s.parent.sheet, s.k, sh); } else { sh.owner = s.n; sh.media = p.doc.arena.dup(s.media); }
+    var depth = 0; for var q = s.parent; q != null; q = q.parent { depth++; if q.url == s.url { depth = 99; } }          // sheets that import each other
+    for k in 0..depth < 8 ? sh.imports.len : 0 {
+        let c = new PgSheet { n: s.n, parent: s, k: k, url: str_dup(sh.imports.get(k)), media: str_dup("") };
+        s.kids.push(c);
+        _sheet_ask(p, c);
+    }
+    _relist();
+}
+fn _add_sheets(d: *Doc, s: *PgSheet) { for k in s.kids.items() { _add_sheets(d, k); } if s.sheet != null { d.sheets.push(s.sheet as *void); } }
+fn page_made_of(n: *Node) -> *Sheet { for m in pg.made.items() { if m.n == n { return m.sheet; } } return null; }
+fn page_sheet_made(p: *Page, n: *Node, text: str) {          // new CSSStyleSheet(), replaceSync(text): n stands for the sheet, it is in no document
+    let sh = css_parse(p.doc, text, p.doc.base); let old = page_made_of(n);
+    if old == null { pg.made.push(PgMade { n: n, sheet: sh }); return; }
+    for r in old.roots.items() { sh.roots.push(r); }
+    sh.disabled = old.disabled; sh.media = old.media;
+    for &m in pg.made.items() { if m.n == n { m.sheet = sh; } }
+    if sh.roots.len > 0 { _relist(); }
+}
+fn page_sheets_adopt(p: *Page, root: *Node, list: []*Node) {
+    for m in pg.made.items() { let r = &m.sheet.roots; for var i = r.len - 1; i >= 0; i-- { if r.get(i) == root { r.remove(i); m.sheet.version++; } } }
+    for n in list { for i in 0..pg.made.len { let m = pg.made.get(i); if m.n != n { continue; } pg.made.remove(i); m.sheet.roots.push(root); m.sheet.version++; pg.made.push(m); break; } }       // in the order of the list
+    _relist();
+}
+// doc.sheets in the order of the elements, imported sheets before the ones that ask for them.
+fn _relist() {
+    if pg.sheets.len == 0 && pg.made.len == 0 && pg.seen == null && pg.quiet == null { return; }
+    let d = pg.quiet != null ? pg.quiet.doc : pg.sheets.len > 0 ? pg.sheets.get(0).n.doc : pg.seen != null ? pg.seen.doc : pg.made.get(0).sheet.doc;
+    d.sheets.clear(); if pg.quiet != null { d.sheets.push(pg.quiet as *void); }
+    var left = pg.sheets.len;
+    for var x = d.root; x != null && left > 0; x = dom_next(x, d.root, false) { if is_style(x) || is_tag(x, Tag.Link) { let s = _sheet_of(x); if s != null { _add_sheets(d, s); left--; } } }
+    if left > 0 { for h in d.hosts.items() { if (h.flags & NF.InDoc) == 0 { continue; } for var x = h.shadow.first; x != null; x = dom_next(x, h.shadow, false) { if is_style(x) || is_tag(x, Tag.Link) { let s = _sheet_of(x); if s != null { _add_sheets(d, s); } } } } }
+    for m in pg.made.items() { if m.sheet.roots.len > 0 { d.sheets.push(m.sheet as *void); } }
+    d.style_dirty = true; if d.html != null { style_mark(d.html, NF.TreeDirty); }
+}
+// Scripts may have taken style elements away or rewritten them.
+fn _check_sheets(p: *Page) {
+    if pg.sheets_v == p.doc.version { return; }
+    pg.sheets_v = p.doc.version;
+    var i = 0; var sb: StrBuf;
+    while i < pg.sheets.len {
+        let s = pg.sheets.get(i); let n = s.n;
+        if (n.flags & NF.InDoc) == 0 { _sheet_forget(n); if pg.sheets.len == 0 { _no_sheets(p.doc); } continue; }
+        if is_style(n) && pg.parser == null {
+            sb.clear(); dom_text(n, &sb);
+            if sb.str() != s.text.str() { _sheet_forget(n); _style(p, n); continue; }                   // the new one is last in the list
+        }
+        i++;
+    }
+    sb.free();
+}
+fn _no_sheets(d: *Doc) { d.sheets.clear(); if pg.quiet != null { d.sheets.push(pg.quiet as *void); } d.style_dirty = true; if d.html != null { style_mark(d.html, NF.TreeDirty); } }
+
+// ---- pictures ---------------------------------------------------------------------------------------------------------
+// The best address for an <img>: its <picture>'s first fitting <source>, src, or one from srcset.
+fn _pick(p: *Page, n: *Node) -> str {
+    let set = name_id("srcset");
+    if n.ns == Ns.Svg { let s = _svg_href(n); let k = str_find_char(s, '#', 0); return k < 0 ? s : s[..k]; }
+    if is_tag(n.parent, Tag.Picture) {
+        for var x = n.parent.first; x != null && x != n; x = x.next {
+            if !is_tag(x, Tag.Source) || !attr_has(x, set) { continue; }
+            let t = attr_get(x, At.Type); let m = attr_get(x, At.Media);
+            if t.len > 0 && !str_eq_fold(t, "image/png") && !str_eq_fold(t, "image/apng") && !str_eq_fold(t, "image/jpeg") && !str_eq_fold(t, "image/gif") && !str_eq_fold(t, "image/webp") && !str_eq_fold(t, "image/svg+xml") && !str_eq_fold(t, "image/bmp") { continue; }
+            if m.len > 0 && !css_media(m, p.width, p.height) { continue; }
+            let u = _from_set(attr_get(x, set), _sizes(p, x));
+            if u.len > 0 { return u; }
+        }
+    }
+    if attr_has(n, set) { let u = _from_set(attr_get(n, set), _sizes(p, n)); if u.len > 0 { return u; } }
+    return str_trim(attr_get(n, is_tag(n, Tag.Object) ? Tag.Data as i32 : At.Src));
+}
+// sizes="(max-width: 600px) 90vw, 300px": how wide the picture will be, in pixels of the screen.
+fn _sizes(p: *Page, n: *Node) -> f64 {
+    let s = attr_get(n, name_id("sizes")); var i = 0; let all = p.width as f64;
+    while i < s.len {
+        var deep = 0; let a = i;
+        while i < s.len && (s[i] != ',' || deep > 0) { if s[i] == '(' { deep++; } else if s[i] == ')' { deep--; } i++; }
+        let one = str_trim(s[a..i]); i++;
+        var k = one.len; deep = 0;                // the length is the last word (calc() counts as one)
+        while k > 0 && (deep > 0 || !is_space(one[k - 1])) { k--; if one[k] == ')' { deep++; } else if one[k] == '(' { deep--; } }
+        let cond = str_trim(one[..k]); let w = one[k..];
+        if cond.len > 0 && !css_media(cond, p.width, p.height) { continue; }
+        var ok = true; var m = w.len; while m > 0 && !is_digit(w[m - 1]) && w[m - 1] != '.' { m--; }
+        let v = num_of(w[..m], &ok); let unit = w[m..];
+        if !ok || m == 0 { continue; }
+        if unit == "vw" { return v * all / 100; } if unit == "px" { return v * style_zoom; } if unit == "em" || unit == "rem" { return v * 16 * style_zoom; } if unit == "vh" { return v * p.height / 100; }
+    }
+    return all;
+}
+// "a.png 1x, b.png 2x" or "a.png 300w, b.png 600w": the smallest that has enough points for a picture `room` wide, else the largest.
+fn _from_set(s: str, room: f64) -> str {
+    var i = 0; var best: str = ""; var best_x = 0.0;
+    while i < s.len {
+        while i < s.len && (is_space(s[i]) || s[i] == ',') { i++; }
+        let a = i; while i < s.len && !is_space(s[i]) { i++; }
+        var u = s[a..i]; var comma = false;
+        while u.len > 0 && u[u.len - 1] == ',' { u = u[..u.len - 1]; comma = true; }
+        let b = i; if !comma { while i < s.len && s[i] != ',' { i++; } }
+        let d = str_trim(s[b..i]); var ok = true;
+        var x = d.len > 1 ? num_of(d[..d.len - 1], &ok) : style_zoom;              // points for each point of the screen; no word: 1x
+        if d.len > 1 && d[d.len - 1] == 'w' { x = x / max(room, 1.0); } else { x = d.len > 1 ? x / style_zoom : 1 / style_zoom; }
+        if !ok || u.len == 0 { continue; }
+        if best.len == 0 || (best_x < 0.999 ? x > best_x : x >= 0.999 && x < best_x) { best = u; best_x = x; }
+    }
+    return best;
+}
+// The window has another size: another file of a srcset may fit better now.
+fn _repick(p: *Page) { let k = name_id("srcset"); for var x = p.doc.root; x != null; x = deep_next(x, p.doc.root) { if is_tag(x, Tag.Img) && (attr_has(x, k) || is_tag(x.parent, Tag.Picture)) { _image_for(p, x); } } }
+fn page_image_url(p: *Page, n: *Node) -> str { for e in pg.images.entries() { if e.used && e.val.im == n.image { return e.val.url; } } return ""; }      // img.currentSrc
+fn _image_for(p: *Page, n: *Node) {
+    let s = _pick(p, n);
+    let u = s.len > 0 ? url_join(p.doc.base, s) : str_dup("");
+    if u.len == 0 { if n.image != null || s.len > 0 { n.image = s.len > 0 ? _broken(p.doc) : null; p.doc.layout_dirty = true; if s.len > 0 { pg.fire.push(PgFire { n: n, what: "error" }); } } free(u); return; }
+    let i = _picture(p, u, 4);
+    free(u);
+    if n.image == i.im && _listed(&i.nodes, n) { return; }
+    for e in pg.images.entries() { if e.used && e.val != i { for k in 0..e.val.nodes.len { if e.val.nodes.get(k) == n { e.val.nodes.remove(k); break; } } } }
+    n.image = i.im; i.nodes.push(n);
+    if i.im.state != 0 { pg.fire.push(PgFire { n: n, what: i.im.state == 1 ? "load" : "error" }); }
+    if (n.flags & NF.InDoc) != 0 { p.doc.layout_dirty = true; }
+}
+fn _listed(v: *Vec<*Node>, n: *Node) -> bool { for x in v.items() { if x == n { return true; } } return false; }
+fn _broken(d: *Doc) -> *Image { let i = arena_new(&d.arena, null as *Image); i.state = 2; return i; }
+fn _picture(p: *Page, url: str, prio: i32) -> *PgImage {     // the one for this address; asks for it the first time
+    let old = pg.images.get(url);
+    if old != null { return *old; }
+    let i = new PgImage { url: str_dup(url), im: new Image {} };
+    pg.images.put(i.url, i);
+    http_passive = true; i.r = page_request(p, url, "GET", "", "", _image_done, i); http_passive = false;
+    request_priority(i.r, prio);
+    pg.holds++;
+    return i;
+}
+fn _image_done(p: *Page, r: *Resource) {
+    let i = r.ctx as *PgImage;
+    i.r = null;
+    var ok = r.error == 0 && r.body.len > 0;     // a picture that comes with a 404 is still a picture
+    if ok { let im = image_decode(r.body.items()); ok = im.state == 1; if ok { *i.im = *im; free(im); } else { image_free(im); } }
+    i.im.foreign = !cors_ok(page_origin(p), r);
+    _image_end(p, i, ok);
+}
+fn _image_end(p: *Page, i: *PgImage, ok: bool) {
+    if !ok { i.im.state = 2; }
+    pg.holds--; pg.paint = true;
+    for n in i.nodes.items() { if (n.flags & NF.InDoc) != 0 { p.doc.layout_dirty = true; } pg.fire.push(PgFire { n: n, what: ok ? "load" : "error" }); }
+}
+fn _bg(p: *Page, s: *Style) {
+    if s == null { return; }
+    if s.bg_url.len > 0 && s.bg_image == null { s.bg_image = _picture(p, s.bg_url, 3).im; }
+    for i in 0..s.nbg { let l = s.bg + i; if l.url.len > 0 && l.image == null { l.image = _picture(p, l.url, 3).im; } }
+    for i in 0..s.nmask { let l = s.mask + i; if l.url.len > 0 && l.image == null { l.image = _picture(p, l.url, 3).im; } }
+}
+fn _backgrounds(p: *Page) { let d = p.doc; for var x = d.html; x != null; x = deep_next(x, d.root) { if x.type_ == NodeType.Element { _bg(p, x.style); _bg(p, x.before); _bg(p, x.after); } } }
+
+// ---- the end of loading ----------------------------------------------------------------------------------------------------
+fn _parsed(p: *Page) { pg.parsed = true; p.ready = 1; if p.vm != null { js_event(p, p.doc.root, "readystatechange", null); } }
+fn _finish(p: *Page) {                           // DOMContentLoaded and load, once nothing stands in their way
+    if !pg.parsed { return; }
+    if !pg.ready_said {
+        if pg.defers.len > 0 { return; }
+        pg.ready_said = true;
+        if p.vm != null { js_event(p, p.doc.root, "DOMContentLoaded", null); }
+        _scan(p);
+    }
+    if pg.done || pg.holds > 0 || pg.fire.len > 0 { return; }
+    let w = world_of(p); if w != null && !pg.mute { w.loads++; }
+    pg.done = true; p.ready = 2; p.loading = pg.nav != null; pg.paint = true;
+    if p.vm != null { js_event(p, p.doc.root, "readystatechange", null); js_event(p, null, "load", null); js_event(p, null, "pageshow", null); }
+}
+fn page_done(p: *Page) -> bool { return pg.done && pg.nav == null; }
+fn page_progress(p: *Page) -> i32 {              // 0 … 100 for the progress line
+    if !p.loading { return 100; }
+    if pg.nav != null { var total = 0; let got = request_progress(pg.nav, &total); return request_connected(pg.nav) ? 12 + (total > 0 ? got / (total / 24 + 1) : 0) : 5; }
+    if pg.done { return 100; }
+    var n = 0; var open = 0;
+    for e in pg.images.entries() { if e.used { n++; if e.val.im.state == 0 { open++; } } }
+    let share = pg.text.len > 0 ? pg.fed / (pg.text.len / 30 + 1) : 0;
+    return min(35 + share + (pg.parsed ? 5 : 0) + (n > 0 ? 28 * (n - open) / n : 0), 99);
+}
+
+// ---- keeping it going ----------------------------------------------------------------------------------------------------------
+fn _sooner(a: i32, b: i32) -> i32 { return a < 0 ? b : b < 0 ? a : min(a, b); }
+// Does what is due. Returns the ms until it wants to be called again, -1 = when an event comes.
+// Is it on the screen, or nearly? What isn't moves only now and then.
+fn _on_screen(n: *Node) -> bool {
+    let p = n.doc.page as *Page; var r: RectF;
+    if p == null || p.doc != n.doc || !node_rect(n, &r) { return false; }
+    return r.y + r.h > p.scroll_y - 300 && r.y < p.scroll_y + p.height + 300 && r.x + r.w > p.scroll_x - 300 && r.x < p.scroll_x + p.width + 300;
+}
+var page_pictures = 0;                           // counts the moments when a moving picture changed
+fn page_poll(p: *Page) -> i32 {
+    if p.next_url.len > 0 && !str_starts(p.next_method, "window") && p.next_method != "history" {
+        let u = str_dup(p.next_url); let m = str_dup(p.next_method); let b = str_dup(p.next_body); let t = str_dup(p.next_type); let replace = p.next_replace;
+        page_next_clear(p);
+        if !_same_page(p, u, m, replace) { page_go(p, u, m, b, t, replace, Fetch.Normal, 0, 0); pg.nav_alone = p.doc != null && page_acted == 0; }
+        free(u); free(m); free(b); free(t);
+    }
+    http_poll(p);
+    if pg.nav != null && request_arriving(pg.nav) && _show_as(pg.nav) == 0 && pg.nav.body.len > 0 && _known_charset_early(pg.nav) {
+        let r = pg.nav; let enc = str_dup(pg.enc);
+        _begin_doc(p, r.url, r);
+        pg.nav = null; pg.r = r; free(pg.enc); pg.enc = enc;
+    }
+    if pg.nav != null && page_download != null && request_arriving(pg.nav) && pg.nav.status < 400 && http_header(pg.nav.headers, "content-type").len > 0 && _show_as(pg.nav) == 3 {
+        let r = pg.nav; pg.nav = null; p.loading = !pg.done && p.doc != null; pg.paint = true; page_download(p, r);
+    }
+    if pg.r != null { _take(pg.r, false); }
+    var ms = -1;
+    if p.doc != null && !pg.failed && _greedy(p) { _give_up(p); }
+    if p.doc != null {
+        let start = time_ms();
+        if _build(p) { ms = 0; }
+        if p.vm != null { for s in pg.asyncs.items() { if s.module && s.state == 0 { s.state = js_module_state(p, s.id); } } for s in pg.defers.items() { if s.module && s.state == 0 { s.state = js_module_state(p, s.id); } } }
+        while time_ms() - start < 30 && p.doc != null && _loose_scripts(p) {}
+        if pg.asyncs.len > 0 || pg.defers.len > 0 { for s in pg.asyncs.items() { if s.state != 0 { ms = 0; } } if pg.parsed && pg.waiting == 0 && pg.defers.len > 0 && pg.defers.get(0).state != 0 { ms = 0; } }
+        while pg.fire.len > 0 && time_ms() - start < 50 { let f = pg.fire.get(0); pg.fire.remove(0); if p.vm != null { let k = is_tag(f.n, Tag.Iframe) ? frame_of(f.n) : null; let w = k == null ? 0 : k.id; if k != null { k.w.telling = true; } js_event(p, f.n, f.what, null); if w != 0 && world_find(w) != null { world_find(w).telling = false; } } }
+        if pg.fire.len > 0 { ms = 0; }
+        _finish(p);
+        if pg.done && pg.autofocus != null { let n = pg.autofocus; pg.autofocus = null; if p.doc.focus == null && (n.flags & NF.InDoc) != 0 { page_update(p); if focusable(n) && pg.want == 0 { page_focus(p, n); } } }
+        if pg.scrolled { pg.scrolled = false; if p.vm != null { var i = EventInit { bubbles: true }; js_event(p, p.doc.root, "scroll", &i); } }
+        if !page_hidden { ms = _sooner(ms, anim_tick(p.doc, (time_ms() - pg.start) as f64)); if p.doc == null { return 0; } }
+        if !page_hidden {                        // moving pictures: one call for all pages of the program, told to every page
+            anim_seen = _on_screen; let w = world_of(p); if w == null || w.up == null { ms = _sooner(ms, image_tick(time_ms())); }
+            if image_changed { image_changed = false; page_pictures++; }
+            if pg.pictures != page_pictures { pg.pictures = page_pictures; pg.moved = true; }
+        }
+        if p.vm != null { ms = _sooner(ms, js_poll(p, (time_ms() - pg.start) as f64)); if js_painted(p) { pg.paint = true; } } else { p.now = (time_ms() - pg.start) as f64; }
+        if pg.frames.len > 0 { ms = _sooner(ms, frames_poll(p)); if p.doc == null { return 0; } }
+        ms = _sooner(ms, input_poll(p));
+        if pg.gliding { _glide(p); ms = _sooner(ms, 16); }
+        if pg.refresh_at != 0 { let left = pg.refresh_at - time_ms(); if left <= 0 { pg.refresh_at = 0; page_navigate(p, pg.refresh_to, time_ms() - pg.start < 8000); ms = 0; } else { ms = _sooner(ms, left); } }
+        if p.doc.layout_dirty && !pg.failed && _greedy(p) { _give_up(p); ms = 0; }          // before anybody lays out what the scripts have made
+    }
+    if p.next_url.len > 0 { ms = 0; }
+    return _sooner(ms, http_wait());
+}
+fn _known_charset_early(r: *Resource) -> bool { return _known_charset(r); }
+// Links to #somewhere on the page that is already here, for pages without a script engine (else js_fragment did it).
+fn _same_page(p: *Page, u: str, method: str, replace: bool) -> bool {
+    if p.doc == null || method != "GET" || str_find_char(u, '#', 0) < 0 || url_strip_hash(u) != url_strip_hash(p.doc.url) || pg.nav != null { return false; }
+    let same_base = p.doc.base.ptr == p.doc.url.ptr;
+    p.doc.url = p.doc.arena.dup(u); if same_base { p.doc.base = p.doc.url; }
+    free(p.url); p.url = str_dup(u);
+    pg.want = 2; pg.paint = true;
+    return true;
+}
+
+// ---- showing it ---------------------------------------------------------------------------------------------------------------
+// Brings styles and layout up to date.
+fn page_update(p: *Page) {
+    let d = p.doc;
+    if d == null { return; }
+    _check_sheets(p);
+    let styles = d.style_dirty;
+    if d.style_dirty || d.layout_dirty || pg.bg {
+        layout_update(d, p.width, p.height);
+        if pg.bg { _repick(p); }
+        if styles || pg.bg { pg.bg = false; _backgrounds(p); }
+        pg.paint = true;
+        if pg.frames.len > 0 { frames_place(p); }
+        _limit(p);
+    }
+    if pg.want != 0 { _go_wanted(p); }
+}
+fn page_dirty(p: *Page) -> bool { return p.doc != null && (p.doc.style_dirty || p.doc.layout_dirty || pg.paint || pg.moved || pg.want != 0); }
+// Is there something worth looking at? While the style sheets of the head are on their way the old picture stays, for a while.
+fn page_ready(p: *Page) -> bool {
+    if pg.shown { return true; }
+    if p.doc == null || p.doc.body == null { return false; }
+    if pg.waiting > 0 && time_ms() - pg.start < 1500 { return false; }
+    pg.shown = true;
+    return true;
+}
+fn page_paint(p: *Page, g: *Gfx) {               // the page with everything on it; (0, 0) of g is the corner of the view
+    page_update(p);
+    if pg.frames.len > 0 { frames_paint(p); }
+    let over = input_over(p); let w = world_of(p);
+    let same = pg.moved && !pg.paint && !pg.over && !over && pg.frames.len == 0 && (w == null || w.up == null);
+    pg.paint = false; pg.moved = false; pg.over = over;
+    if p.doc != null { page_painted = paint_view(p.doc, g, p.scroll_x, p.scroll_y, input_selection(), same); if over { input_paint(p, g); } }
+}
+var page_painted = 0;                            // how many pixels the last painting took
+fn page_touch(n: *Node) { paint_touch(n); pg.moved = true; }          // n looks different, but has kept its size and place
+// Has the last painting started something that moves? Then page_poll wants to be called at once.
+// Did the last painting start something? Then page_poll should be called at once.
+fn _picture_came() -> bool { for i in 0..image_extras() { let a = image_anim_at(i); if a != null && a.seen && !a.ended && (!a.started || a.due <= time_ms()) { return true; } } return false; }
+fn page_moves(p: *Page) -> bool { if p.doc == null || page_hidden { return false; } if anim_wants(p.doc) || _picture_came() { return true; } for f in pg.frames.items() { if f.w.wake == 0 { return true; } } return false; }
+fn page_repaint() { pg.paint = true; }
+fn page_zoom(p: *Page, percent: i32) { style_zoom = percent / 100.0; if p.doc != null { p.doc.style_dirty = true; p.doc.layout_dirty = true; pg.bg = true; } }
+fn page_resize(p: *Page, w: i32, h: i32) {
+    if w == p.width && h == p.height { return; }
+    p.width = max(w, 1); p.height = max(h, 1);
+    if p.doc != null { p.doc.layout_dirty = true; pg.bg = true; if p.vm != null { js_event(p, null, "resize", null); } }
+    pg.paint = true;
+}
+
+// ---- scrolling -------------------------------------------------------------------------------------------------------------------
+// overflow of the root element, or if that is visible of the body, is about the window: 0 no bar, and nothing scrolls by hand,
+// 1 a bar if needed, 2 always a bar.
+fn page_bar(p: *Page, side: bool) -> i32 {
+    let d = p.doc;
+    if d == null || d.html == null || d.html.style == null { return 1; }
+    var s = d.html.style;
+    if s.overflow_x == Overflow.Visible && s.overflow_y == Overflow.Visible && d.body != null && d.body.style != null { s = d.body.style; }
+    let o = side ? s.overflow_x : s.overflow_y;
+    return o == Overflow.Scroll ? 2 : o == Overflow.Visible || o == Overflow.Auto ? 1 : 0;
+}
+fn page_parsed(p: *Page) -> bool { return pg.parsed; }
+fn _limit(p: *Page) {
+    var w = 0; var h = 0; layout_size(p.doc, &w, &h);
+    let x = max(min(p.scroll_x, w - p.width), 0); let y = max(min(p.scroll_y, h - p.height), 0);
+    if x != p.scroll_x || y != p.scroll_y { p.scroll_x = x; p.scroll_y = y; pg.scrolled = true; pg.moved = true; }
+}
+fn _put(p: *Page, x: i32, y: i32) { let ox = p.scroll_x; let oy = p.scroll_y; p.scroll_x = x; p.scroll_y = y; _limit(p); if p.scroll_x != ox || p.scroll_y != oy { pg.scrolled = true; pg.moved = true; } }
+fn page_scroll_to(p: *Page, x: i32, y: i32) {    // at once
+    if p.doc == null { return; }
+    pg.gliding = false;
+    if pg.parser != null && y > p.scroll_y { pg.want = 1; pg.want_x = x; pg.want_y = y; } else { pg.want = 0; }                 // perhaps the page is still too short
+    if p.doc.style_dirty || p.doc.layout_dirty { layout_update(p.doc, p.width, p.height); pg.bg = true; pg.paint = true; }
+    _put(p, x, y);
+}
+fn page_scroll_by(p: *Page, dx: i32, dy: i32) {  // by hand: glides
+    pg.want = 0;
+    if dx != 0 && page_bar(p, true) != 0 { _put(p, p.scroll_x + dx, p.scroll_y); }
+    if dy == 0 || page_bar(p, false) == 0 { return; }
+    var w = 0; var h = 0; layout_size(p.doc, &w, &h);
+    let from = pg.gliding ? pg.to_y : p.scroll_y as f64;
+    if !pg.gliding { pg.at_y = p.scroll_y; pg.glide_t = time_ms(); }
+    pg.to_y = max(min(from + dy, (h - p.height) as f64), 0.0);
+    pg.gliding = pg.to_y != pg.at_y;
+}
+fn _glide(p: *Page) {                            // the way left shrinks by a fixed part per millisecond
+    var ms = time_ms() - pg.glide_t; pg.glide_t = time_ms();
+    while ms > 0 { pg.at_y += (pg.to_y - pg.at_y) * 0.018; ms--; if abs(pg.to_y - pg.at_y) < 0.6 { pg.at_y = pg.to_y; break; } }
+    _put(p, p.scroll_x, rint(pg.at_y) as i32);
+    if pg.at_y == pg.to_y || (p.scroll_y as f64 - pg.at_y) > 1 || (pg.at_y - p.scroll_y) > 1 { pg.gliding = false; }
+}
+fn page_target(p: *Page) -> *Node {              // the element the #fragment names
+    let d = p.doc; let k = str_find_char(d.url, '#', 0);
+    if k < 0 { return null; }
+    var sb: StrBuf; url_decode(d.url[k + 1..], &sb); defer sb.free();
+    if sb.len == 0 { return null; }
+    let id = name_find(sb.str());
+    for var x = d.root; x != null; x = dom_next(x, d.root, false) { if x.type_ == NodeType.Element && ((id > 0 && x.id == id) || attr_get(x, At.Id) == sb.str() || (is_tag(x, Tag.A) && attr_get(x, At.Name) == sb.str())) { return x; } }
+    return null;
+}
+fn _go_wanted(p: *Page) {
+    if pg.want == 1 { _put(p, pg.want_x, pg.want_y); if p.scroll_y == pg.want_y || pg.done { pg.want = 0; } return; }
+    let n = page_target(p); var r: RectF; let k = str_find_char(p.doc.url, '#', 0);
+    if n != null { if node_rect(n, &r) { let pad = p.doc.html != null && p.doc.html.style != null ? p.doc.html.style.scroll_pad[0] : 0.0; _put(p, p.scroll_x, max((r.y - (n.style != null ? n.style.scroll_margin[0] : 0.0) - pad) as i32, 0)); } } else if pg.done && (k == p.doc.url.len - 1 || str_eq_fold(p.doc.url[k + 1..], "top")) { _put(p, 0, 0); }
+    if pg.done { pg.want = 0; }
+}

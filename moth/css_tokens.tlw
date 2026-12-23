@@ -1,0 +1,790 @@
+// CSS tokens, and the kinds of value many properties share: numbers with units, calc() and colours.
+import "moth/dom.tlw";
+
+// ---- tokens ------------------------------------------------------------------------------------
+enum CssT { Eof = 0, Ident, Func, At, Hash, Str, Bad, Url, Delim, Num, Pct, Dim, Cdo, Cdc, Colon, Semi, Comma, LBrack, RBrack, LPar, RPar, LBrace, RBrace }
+enum CssU { None = 0, Px, Em, Rem, Ex, Ch, Lh, Rlh, Vw, Vh, Vmin, Vmax, Vi, Vb, Cqw, Cqh, Cqmin, Cqmax, Deg, Ms, Fr, Dppx, Bad }     // others are converted when read
+struct CssTok {
+    kind: i32, ch: i32,                          // ch: Delim: the character; Dim: CssU; Hash: 1 if it is a valid id
+    sp: bool, int: bool, sign: bool,             // white space in front; written without a fraction; with a sign
+    f: f64, s: str,                              // number; name (without @ # or parenthesis, unescaped), string
+    at: i32, end: i32                            // where it stands in the text
+}
+struct CssLex { s: str, i: i32, arena: *Arena }     // arena: for unescaped names
+
+fn _name_start(c: i32) -> bool { return is_alpha(c) || c == '_' || c >= 0x80; }
+fn css_name_char(c: i32) -> bool { return is_alnum(c) || c == '_' || c == '-' || c >= 0x80; }
+var _names: [256]bool;                           // css_name_char for every byte: most of a sheet are names
+fn _names_start() { for i in 0..256 { _names[i] = css_name_char(i); } }
+impl CssLex {
+    fn peek(self, k: i32) -> i32 { return self.i + k < self.s.len ? self.s[self.i + k] as i32 : -1; }
+    fn escape_at(self, k: i32) -> bool { return self.peek(k) == '\\' && self.peek(k + 1) != '\n' && self.peek(k + 1) != 12 && self.peek(k + 1) >= 0; }
+    fn ident_at(self, k: i32) -> bool {
+        let c = self.peek(k);
+        if c == '-' { let d = self.peek(k + 1); return _name_start(d) || d == '-' || self.escape_at(k + 1); }
+        return _name_start(c) || self.escape_at(k);
+    }
+    fn unescape(self, sb: *StrBuf) {             // at a backslash
+        self.i++;
+        var v = 0; var n = 0;
+        while n < 6 && hex_digit(self.peek(0)) >= 0 { v = v * 16 + hex_digit(self.peek(0)); self.i++; n++; }
+        if n == 0 { if self.i < self.s.len { sb.add_byte(self.s[self.i]); self.i++; } return; }
+        if self.peek(0) == '\r' && self.peek(1) == '\n' { self.i++; }
+        if is_space(self.peek(0)) { self.i++; }
+        sb.add_char(v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) ? 0xFFFD : v);
+    }
+    fn name(self) -> str {
+        if !_names['a'] { _names_start(); }
+        let at = self.i; let p = self.s.ptr; let n = self.s.len; var i = at;
+        while i < n && _names[p[i]] { i++; }
+        self.i = i;
+        if i >= n || p[i] != '\\' || !self.escape_at(0) { return self.s[at..i]; }
+        var sb: StrBuf;
+        sb.add(self.s[at..self.i]);
+        loop {
+            let c = self.peek(0);
+            if c >= 0 && css_name_char(c) { sb.add_byte(c); self.i++; }
+            else if self.escape_at(0) { self.unescape(&sb); }
+            else { break; }
+        }
+        let r = self.arena.dup(sb.str());
+        sb.free();
+        return r;
+    }
+    fn string(self, q: i32, t: *CssTok) {
+        self.i++;
+        let at = self.i;
+        t.kind = CssT.Str;
+        while self.i < self.s.len {              // the usual case: nothing to unescape
+            let c = self.s.ptr[self.i];
+            if c == q { t.s = self.s[at..self.i]; self.i++; return; }
+            if c == '\\' { break; }
+            if c == '\n' { t.kind = CssT.Bad; return; }
+            self.i++;
+        }
+        if self.i >= self.s.len { t.s = self.s[at..]; return; }
+        var sb: StrBuf;
+        sb.add(self.s[at..self.i]);
+        while self.i < self.s.len {
+            let c = self.s[self.i];
+            if c == q { self.i++; break; }
+            if c == '\n' { t.kind = CssT.Bad; break; }
+            if c == '\\' { let d = self.peek(1); if d == '\n' { self.i += 2; } else if d < 0 { self.i++; } else { self.unescape(&sb); } continue; }
+            sb.add_byte(c); self.i++;
+        }
+        t.s = self.arena.dup(sb.str());
+        sb.free();
+    }
+    fn url(self, t: *CssTok) {                      // after "url(" and white space, not a quote
+        t.kind = CssT.Url;
+        let at = self.i;
+        var plain = true;
+        while self.i < self.s.len {
+            let c = self.s[self.i];
+            if c == ')' { t.s = self.s[at..self.i]; self.i++; if !plain { t.s = _unescape_url(self, t.s); } return; }
+            if is_space(c) {
+                let e = self.i;
+                while is_space(self.peek(0)) { self.i++; }
+                if self.i >= self.s.len || self.s[self.i] == ')' { t.s = self.s[at..e]; self.i++; if !plain { t.s = _unescape_url(self, t.s); } self.i = min(self.i, self.s.len); return; }
+                t.kind = CssT.Bad; break;
+            }
+            if c == '"' || c == '\'' || c == '(' { t.kind = CssT.Bad; break; }
+            if c == '\\' { if !self.escape_at(0) { t.kind = CssT.Bad; break; } plain = false; self.i++; }
+            self.i++;
+        }
+        self.i = min(self.i, self.s.len);
+        if t.kind == CssT.Url { t.s = self.s[at..self.i]; return; }
+        while self.i < self.s.len { let c = self.s[self.i]; self.i++; if c == ')' { return; } if c == '\\' { self.i = min(self.i + 1, self.s.len); } }
+    }
+    fn next(self, t: *CssTok) {
+        let s = self.s;
+        t.sp = false; t.int = false; t.sign = false; t.ch = 0; t.s = "";
+        loop {                                   // white space and comments
+            let c = self.peek(0);
+            if c == ' ' || (c >= 9 && c <= 13) { t.sp = true; self.i++; }
+            else if c == '/' && self.peek(1) == '*' { let e = str_find(s, "*/", self.i + 2); self.i = e < 0 ? s.len : e + 2; }
+            else { break; }
+        }
+        t.at = self.i;
+        if self.i >= s.len { t.kind = CssT.Eof; t.end = self.i; return; }
+        let c = s[self.i] as i32;
+        if is_alpha(c) || c == '_' || c >= 0x80 || (c == '-' && self.ident_at(0) && !(self.peek(1) == '-' && self.peek(2) == '>')) || (c == '\\' && self.escape_at(0)) {
+            t.s = self.name(); t.kind = CssT.Ident;
+            if self.peek(0) == '(' {
+                self.i++; t.kind = CssT.Func;
+                if t.s.len == 3 && str_eq_fold(t.s, "url") {
+                    var k = self.i;
+                    while k < s.len && is_space(s[k]) { k++; }
+                    if k >= s.len || (s[k] != '"' && s[k] != '\'') { self.i = k; self.url(t); }
+                }
+            }
+        }
+        else if is_digit(c) || (c == '.' && is_digit(self.peek(1))) || ((c == '+' || c == '-') && (is_digit(self.peek(1)) || (self.peek(1) == '.' && is_digit(self.peek(2))))) { self.number(t); }
+        else {
+            self.i++;
+            t.kind = CssT.Delim; t.ch = c;
+            match c {
+                '"', '\'' => { self.i--; self.string(c, t); }
+                '#' => { if css_name_char(self.peek(0)) || self.escape_at(0) { t.ch = self.ident_at(0) ? 1 : 0; t.kind = CssT.Hash; t.s = self.name(); } }
+                '@' => { if self.ident_at(0) { t.kind = CssT.At; t.s = self.name(); } }
+                ':' => { t.kind = CssT.Colon; } ';' => { t.kind = CssT.Semi; } ',' => { t.kind = CssT.Comma; }
+                '[' => { t.kind = CssT.LBrack; } ']' => { t.kind = CssT.RBrack; } '(' => { t.kind = CssT.LPar; } ')' => { t.kind = CssT.RPar; } '{' => { t.kind = CssT.LBrace; } '}' => { t.kind = CssT.RBrace; }
+                '<' => { if str_starts(s[self.i..], "!--") { self.i += 3; t.kind = CssT.Cdo; } }
+                '-' => { if str_starts(s[self.i..], "->") { self.i += 2; t.kind = CssT.Cdc; } }
+                else => {}
+            }
+        }
+        t.end = self.i;
+    }
+    fn number(self, t: *CssTok) {
+        let s = self.s;
+        var neg = false;
+        if s[self.i] == '-' || s[self.i] == '+' { neg = s[self.i] == '-'; t.sign = true; self.i++; }
+        let at = self.i;
+        var v = 0.0; var n = 0; var scale = 1.0;
+        t.int = true;
+        while is_digit(self.peek(0)) { v = v * 10 + (s[self.i] - '0'); n++; self.i++; }
+        if self.peek(0) == '.' && is_digit(self.peek(1)) { t.int = false; self.i++; while is_digit(self.peek(0)) { if n < 16 { v = v * 10 + (s[self.i] - '0'); scale *= 10; } n++; self.i++; } }
+        let c = self.peek(0);
+        if (c == 'e' || c == 'E') && (is_digit(self.peek(1)) || ((self.peek(1) == '-' || self.peek(1) == '+') && is_digit(self.peek(2)))) {
+            self.i += 2; t.int = false;
+            while is_digit(self.peek(0)) { self.i++; }
+            var used = 0; v = str_to_f64(s[at..self.i], &used); scale = 1;
+        }
+        v /= scale;
+        if v > 1e15 { v = 1e15; }                // keeps everything that follows finite
+        t.f = neg ? -v : v;
+        t.kind = CssT.Num;
+        if self.peek(0) == '%' { self.i++; t.kind = CssT.Pct; return; }
+        if self.ident_at(0) { t.kind = CssT.Dim; t.s = self.name(); _unit(t); }
+    }
+}
+fn _unescape_url(l: *CssLex, s: str) -> str {
+    var sb: StrBuf;
+    var k = CssLex { s: s, arena: l.arena };
+    while k.i < s.len { if k.escape_at(0) { k.unescape(&sb); } else { sb.add_byte(s[k.i]); k.i++; } }
+    let r = l.arena.dup(sb.str());
+    sb.free();
+    return r;
+}
+fn _unit(t: *CssTok) {                              // absolute units become px, degrees, milliseconds, dppx at once
+    var low: [8]u8;
+    if t.s.len > 5 { t.ch = CssU.Bad; return; }
+    for i in 0..t.s.len { low[i] = to_lower(t.s[i]); }
+    var u = CssU.Px; var k = 1.0;
+    match low[..t.s.len] {
+        "px" => {} "em" => { u = CssU.Em; } "rem" => { u = CssU.Rem; } "ex" => { u = CssU.Ex; } "ch" => { u = CssU.Ch; } "ic" => { u = CssU.Em; } "cap" => { u = CssU.Em; k = 0.7; } "lh" => { u = CssU.Lh; } "rlh" => { u = CssU.Rlh; }
+        "vw", "svw", "lvw", "dvw" => { u = CssU.Vw; } "vi", "svi", "lvi", "dvi" => { u = CssU.Vi; } "vb", "svb", "lvb", "dvb" => { u = CssU.Vb; }
+        "vh", "svh", "lvh", "dvh" => { u = CssU.Vh; }
+        "vmin" => { u = CssU.Vmin; } "vmax" => { u = CssU.Vmax; }
+        "cqw", "cqi" => { u = CssU.Cqw; } "cqh", "cqb" => { u = CssU.Cqh; } "cqmin" => { u = CssU.Cqmin; } "cqmax" => { u = CssU.Cqmax; }
+        "in" => { k = 96; } "cm" => { k = 96 / 2.54; } "mm" => { k = 96 / 25.4; } "q" => { k = 96 / 101.6; } "pt" => { k = 4.0 / 3; } "pc" => { k = 16; }
+        "deg" => { u = CssU.Deg; } "grad" => { u = CssU.Deg; k = 0.9; } "rad" => { u = CssU.Deg; k = 57.29577951308232; } "turn" => { u = CssU.Deg; k = 360; }
+        "s" => { u = CssU.Ms; k = 1000; } "ms" => { u = CssU.Ms; } "fr" => { u = CssU.Fr; }
+        "x", "dppx" => { u = CssU.Dppx; } "dpi" => { u = CssU.Dppx; k = 1.0 / 96; } "dpcm" => { u = CssU.Dppx; k = 2.54 / 96; }
+        else => { u = CssU.Bad; }
+    }
+    if u >= CssU.Cqw && u <= CssU.Cqmax { css_cq_seen = true; }
+    if u == CssU.Ch { css_ch_seen = true; }
+    t.ch = u; t.f *= k;
+}
+// All tokens of a text, without the end; allocated in the arena.
+fn css_tokens(a: *Arena, s: str) -> []CssTok {
+    var v: Vec<CssTok>;
+    var l = CssLex { s: s, arena: a };
+    loop { let t = v.add(); l.next(t); if t.kind == CssT.Eof { v.len--; break; } }
+    let r = arena_array(a, null as *CssTok, v.len);
+    memcopy(r, v.items(), v.len * sizeof(CssTok));
+    v.free();
+    return r;
+}
+
+// ---- reading a list of tokens ----------------------------------------------------------------------
+struct CssCur { t: []CssTok, i: i32 }
+var _eof: CssTok;
+impl CssCur {
+    fn tok(self) -> *CssTok { return self.i < self.t.len ? self.t.ptr + self.i : &_eof; }
+    fn kind(self) -> i32 { return self.i < self.t.len ? self.t.ptr[self.i].kind : CssT.Eof; }
+    fn end(self) -> bool { return self.i >= self.t.len; }
+    fn is(self, word: str) -> bool { let t = self.tok(); return t.kind == CssT.Ident && str_eq_fold(t.s, word); }
+    fn eat(self, word: str) -> bool { if self.is(word) { self.i++; return true; } return false; }
+    fn delim(self, c: i32) -> bool { let t = self.tok(); if t.kind == CssT.Delim && t.ch == c { self.i++; return true; } return false; }
+    fn eat_kind(self, k: i32) -> bool { if self.kind() == k { self.i++; return true; } return false; }
+    fn is_func(self, name: str) -> bool { let t = self.tok(); return t.kind == CssT.Func && str_eq_fold(t.s, name); }
+    // The inside of the function or bracket at the cursor; moves behind its closing bracket.
+    fn inner(self) -> CssCur {
+        let a = self.i + 1;
+        self.skip();
+        var e = self.i;
+        if e > a && _closes(self.t[e - 1].kind) { e--; }
+        return CssCur { t: self.t[min(a, self.t.len)..max(min(a, self.t.len), e)] };
+    }
+    fn skip(self) {                              // one component value: a token, or a bracket with its contents
+        var depth = 0;
+        while self.i < self.t.len {
+            let k = self.t.ptr[self.i].kind;
+            self.i++;
+            if k == CssT.Func || k == CssT.LPar || k == CssT.LBrack || k == CssT.LBrace { depth++; }
+            else if _closes(k) && depth > 0 { depth--; }
+            if depth == 0 { return; }
+        }
+    }
+    fn until(self, kind: i32) -> CssCur {           // everything up to the next token of this kind outside brackets; moves behind it
+        let a = self.i;
+        while self.i < self.t.len && self.kind() != kind { self.skip(); }
+        let r = CssCur { t: self.t[a..self.i] };
+        if self.i < self.t.len { self.i++; }
+        return r;
+    }
+}
+fn _closes(k: i32) -> bool { return k == CssT.RPar || k == CssT.RBrack || k == CssT.RBrace; }
+
+// ---- numbers and lengths ------------------------------------------------------------------------------
+// What relative lengths refer to. Null where there is no element yet (while parsing).
+fn css_unit_name(u: i32) -> str { return ["", "px", "em", "rem", "ex", "ch", "lh", "rlh", "vw", "vh", "vmin", "vmax", "vi", "vb", "cqw", "cqh", "cqmin", "cqmax", "deg", "ms", "fr", "dppx", ""][u]; }
+struct CssLenCx { em: f64, rem: f64, vw: f64, vh: f64, lh: f64, rlh: f64, ch: f64, ex: f64, cqw: f64, cqh: f64, arena: *Arena, tall: bool }        // cqw, cqh: the size of the container, usually the window; tall: lines run from top to bottom
+enum CssN { Bad = 0, Num, Len, Pct, Calc, Angle, Time, Fr, Res }
+struct CssCalc { op: i32, unit: i32, f: f64, a: *CssCalc, b: *CssCalc }           // op: 0 f unit, 1 f %, 2 a + b, 3 a * f, 4 min, 5 max. Everything without lengths is computed when read
+struct CssNval { kind: i32, unit: i32, f: f64, calc: *CssCalc, int: bool }
+
+var css_ch_seen: bool;                           // some sheet measures in zeros
+var css_cq_seen: bool; var css_cq_used: bool;    // container units: some sheet has them; the style being worked out needed them
+var style_zoom: f64 = 1.0;                       // page zoom: how many real pixels a px is. Computed styles, layout and window sizes are in real pixels, style_text speaks of px
+
+fn css_px(f: f64, unit: i32, cx: *CssLenCx) -> f64 {
+    if cx == null { return f; }
+    match unit {
+        CssU.Em => return f * cx.em, CssU.Rem => return f * cx.rem, CssU.Ex => return f * cx.ex, CssU.Ch => return f * cx.ch, CssU.Lh => return f * cx.lh, CssU.Rlh => return f * cx.rlh,
+        CssU.Vw => return f * cx.vw / 100, CssU.Vh => return f * cx.vh / 100, CssU.Vmin => return f * min(cx.vw, cx.vh) / 100, CssU.Vmax => return f * max(cx.vw, cx.vh) / 100,
+        CssU.Vi => return f * (cx.tall ? cx.vh : cx.vw) / 100, CssU.Vb => return f * (cx.tall ? cx.vw : cx.vh) / 100,
+        CssU.Cqw => { css_cq_used = true; return f * cx.cqw / 100; } CssU.Cqh => { css_cq_used = true; return f * cx.cqh / 100; }
+        CssU.Cqmin => { css_cq_used = true; return f * min(cx.cqw, cx.cqh) / 100; } CssU.Cqmax => { css_cq_used = true; return f * max(cx.cqw, cx.cqh) / 100; }
+        else => return f * style_zoom,
+    }
+    return f;
+}
+fn _tok_num(t: *CssTok, v: *CssNval) -> bool {
+    v.f = t.f; v.unit = 0; v.calc = null; v.int = t.int;
+    if t.kind == CssT.Num { v.kind = CssN.Num; return true; }
+    if t.kind == CssT.Pct { v.kind = CssN.Pct; return true; }
+    if t.kind != CssT.Dim { return false; }
+    v.unit = t.ch;
+    match t.ch { CssU.Bad => return false, CssU.Deg => { v.kind = CssN.Angle; } CssU.Ms => { v.kind = CssN.Time; } CssU.Fr => { v.kind = CssN.Fr; } CssU.Dppx => { v.kind = CssN.Res; } else => { v.kind = CssN.Len; } }
+    return true;
+}
+fn _is_len(k: i32) -> bool { return k == CssN.Len || k == CssN.Pct || k == CssN.Calc; }
+fn _node(op: i32, f: f64, unit: i32, a: *CssCalc, b: *CssCalc, ar: *Arena) -> *CssCalc { let c = arena_new(ar, null as *CssCalc); c.op = op; c.f = f; c.unit = unit; c.a = a; c.b = b; return c; }
+fn _as_calc(v: *CssNval, ar: *Arena) -> *CssCalc { return v.kind == CssN.Calc ? v.calc : _node(v.kind == CssN.Pct ? 1 : 0, v.f, v.unit, null, null, ar); }
+fn _calc_scale(v: *CssNval, k: f64, ar: *Arena) { if v.kind == CssN.Calc { v.calc = _node(3, k, 0, v.calc, null, ar); } else { v.f *= k; } }
+// op: 0 add, 1 min, 2 max. The result replaces a.
+fn _calc_join(a: *CssNval, b: *CssNval, op: i32, ar: *Arena) -> bool {
+    if a.kind == b.kind && a.unit == b.unit && a.kind != CssN.Calc && (op == 0 || a.kind != CssN.Pct) {
+        a.f = op == 0 ? a.f + b.f : op == 1 ? min(a.f, b.f) : max(a.f, b.f);
+        a.int = a.int && b.int;
+        return true;
+    }
+    if !_is_len(a.kind) || !_is_len(b.kind) { return false; }
+    a.calc = _node(op == 0 ? 2 : op == 1 ? 4 : 5, 0, 0, _as_calc(a, ar), _as_calc(b, ar), ar);
+    a.kind = CssN.Calc;
+    return true;
+}
+fn _calc_prod(c: *CssCur, v: *CssNval, ar: *Arena, depth: i32) -> bool {
+    if !_calc_atom(c, v, ar, depth) { return false; }
+    loop {
+        let t = c.tok();
+        if t.kind != CssT.Delim || (t.ch != '*' && t.ch != '/') { return true; }
+        c.i++;
+        var w: CssNval;
+        if !_calc_atom(c, &w, ar, depth) { return false; }
+        if t.ch == '/' {
+            if w.kind != CssN.Num { if w.kind == v.kind && w.unit == v.unit && w.kind != CssN.Calc { v.f = v.f / w.f; v.kind = CssN.Num; v.unit = 0; continue; } return false; }
+            _calc_scale(v, w.f == 0 ? 1e9 : 1 / w.f, ar);
+        } else if w.kind == CssN.Num { _calc_scale(v, w.f, ar); }
+        else if v.kind == CssN.Num { let k = v.f; *v = w; _calc_scale(v, k, ar); }
+        else { return false; }
+    }
+}
+fn _calc_sum(c: *CssCur, v: *CssNval, ar: *Arena, depth: i32) -> bool {
+    if depth > 40 || !_calc_prod(c, v, ar, depth) { return false; }
+    loop {
+        let t = c.tok();
+        if t.kind != CssT.Delim || (t.ch != '+' && t.ch != '-') { return true; }
+        if !t.sp { return false; }               // "1px + 2px" needs its spaces
+        c.i++;
+        if !c.tok().sp { return false; }
+        var w: CssNval;
+        if !_calc_prod(c, &w, ar, depth) { return false; }
+        if t.ch == '-' { _calc_scale(&w, -1, ar); }
+        if !_calc_join(v, &w, 0, ar) { return false; }
+    }
+}
+var _chan: str; var _chan_v: [4]f64;             // inside a relative colour: the names of the components ("r g b alpha") and their values
+fn _calc_atom(c: *CssCur, v: *CssNval, ar: *Arena, depth: i32) -> bool {
+    let t = c.tok();
+    if t.kind == CssT.LPar { var q = c.inner(); return _calc_sum(&q, v, ar, depth + 1) && q.end(); }
+    if t.kind == CssT.Func { return _calc_func(c, v, ar, depth + 1); }
+    if t.kind == CssT.Ident {
+        v.kind = CssN.Num; v.unit = 0; v.calc = null;
+        if _chan.len > 0 { let k = _word_at(_chan, t.s); if k >= 0 { v.f = _chan_v[k]; c.i++; return true; } }
+        if c.eat("pi") { v.f = 3.141592653589793; return true; }
+        if c.eat("e") { v.f = 2.718281828459045; return true; }
+        if c.eat("infinity") { v.f = 1e9; return true; }
+        if c.eat("-infinity") { v.f = -1e9; return true; }
+        return false;
+    }
+    c.i++;
+    return _tok_num(t, v);
+}
+fn _calc_func(c: *CssCur, v: *CssNval, ar: *Arena, depth: i32) -> bool {
+    if depth > 40 { return false; }
+    let name = c.tok().s;
+    var low: [12]u8;
+    if name.len > 12 { return false; }
+    for i in 0..name.len { low[i] = to_lower(name[i]); }
+    var q = c.inner();
+    match low[..name.len] {
+        "calc", "-webkit-calc", "-moz-calc" => return _calc_sum(&q, v, ar, depth) && q.end(),
+        "min", "max" => {
+            let op = low[1] == 'i' ? 1 : 2;
+            if !_calc_sum(&q, v, ar, depth) { return false; }
+            while q.eat_kind(CssT.Comma) { var w: CssNval; if !_calc_sum(&q, &w, ar, depth) || !_calc_join(v, &w, op, ar) { return false; } }
+            return q.end();
+        }
+        "clamp" => {                             // max(low, min(value, high))
+            var lo: CssNval; var hi: CssNval;
+            let nolo = q.eat("none");
+            if !nolo && !_calc_sum(&q, &lo, ar, depth) { return false; }
+            if !q.eat_kind(CssT.Comma) || !_calc_sum(&q, v, ar, depth) || !q.eat_kind(CssT.Comma) { return false; }
+            if !q.eat("none") { if !_calc_sum(&q, &hi, ar, depth) || !_calc_join(v, &hi, 1, ar) { return false; } }
+            return q.end() && (nolo || _calc_join(v, &lo, 2, ar));
+        }
+        "abs", "sign" => {
+            if !_calc_sum(&q, v, ar, depth) || !q.end() { return false; }
+            if name.len == 4 { v.f = v.f > 0 ? 1.0 : v.f < 0 ? -1.0 : 0.0; let ok = v.kind != CssN.Calc; v.kind = CssN.Num; v.unit = 0; return ok; }
+            var w = *v; _calc_scale(&w, -1, ar);
+            return _calc_join(v, &w, 2, ar);
+        }
+        "round", "mod", "rem" => {
+            var how = 0;
+            if q.eat("up") { how = 1; } else if q.eat("down") { how = 2; } else if q.eat("to-zero") { how = 3; } else { q.eat("nearest"); }
+            if how > 0 { q.eat_kind(CssT.Comma); } else if q.kind() == CssT.Comma { q.i++; }
+            var w = CssNval { kind: CssN.Num, f: 1 };
+            if !_calc_sum(&q, v, ar, depth) || (q.eat_kind(CssT.Comma) && !_calc_sum(&q, &w, ar, depth)) || !q.end() { return false; }
+            if v.kind != w.kind || v.unit != w.unit || v.kind == CssN.Calc { return false; }
+            if w.f == 0 { return true; }
+            let k = v.f / w.f;
+            if name.len == 5 { v.f = (how == 1 ? ceil(k) : how == 2 ? floor(k) : how == 3 ? trunc(k) : floor(k + 0.5)) * w.f; }
+            else { v.f -= (low[0] == 'm' ? floor(k) : trunc(k)) * w.f; }
+            return true;
+        }
+        "sqrt", "pow", "hypot", "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan", "atan2" => {
+            var w: CssNval;
+            if !_calc_sum(&q, v, ar, depth) { return false; }
+            let two = q.eat_kind(CssT.Comma);
+            if two && !_calc_sum(&q, &w, ar, depth) || !q.end() || v.kind == CssN.Calc { return false; }
+            let ang = v.kind == CssN.Angle ? v.f / 57.29577951308232 : v.f;
+            match low[..name.len] {
+                "sqrt" => { v.f = sqrt(max(v.f, 0.0)); }
+                "pow" => { v.f = css_pow(v.f, w.f); }
+                "hypot" => { v.f = sqrt(v.f * v.f + w.f * w.f); return true; }
+                "exp" => { v.f = css_exp(v.f); }
+                "log" => { v.f = css_ln(v.f); if two { v.f /= css_ln(w.f); } }
+                "sin" => { v.f = css_sin(ang); }
+                "cos" => { v.f = css_sin(ang + 1.5707963267948966); }
+                "tan" => { v.f = css_sin(ang) / css_sin(ang + 1.5707963267948966); }
+                "asin", "acos", "atan", "atan2" => {       // these give angles
+                    let y = v.f; let x = low[1] == 's' ? sqrt(max(1 - y * y, 0.0)) : low[1] == 'c' ? y : name.len == 5 ? w.f : 1.0;
+                    if (name.len == 5) != two || (two && (w.kind != v.kind || w.unit != v.unit)) || (!two && v.kind != CssN.Num) || (low[1] != 't' && abs(y) > 1) { return false; }
+                    v.f = css_atan2(low[1] == 'c' ? sqrt(max(1 - y * y, 0.0)) : y, x) * 57.29577951308232;
+                    v.kind = CssN.Angle; v.unit = CssU.Deg;
+                    return true;
+                }
+                else => return false,
+            }
+            v.kind = CssN.Num; v.unit = 0;
+            return v.f == v.f;
+        }
+        else => return false,
+    }
+    return false;
+}
+// One number, dimension, percentage or calc() at the cursor.
+fn css_num(c: *CssCur, v: *CssNval, ar: *Arena) -> bool {
+    let t = c.tok();
+    if t.kind == CssT.Func { let at = c.i; if _calc_func(c, v, ar, 0) { return true; } c.i = at; return false; }
+    if !_tok_num(t, v) { return false; }
+    c.i++;
+    return true;
+}
+struct _Lin { px: f64, pct: f64, tree: *LenCalc }
+fn _tree(l: *_Lin, ar: *Arena) -> *LenCalc { if l.tree != null { return l.tree; } let t = arena_new(ar, null as *LenCalc); t.px = l.px; t.pct = l.pct; return t; }
+fn _resolve(c: *CssCalc, cx: *CssLenCx, r: *_Lin) {
+    r.px = 0; r.pct = 0; r.tree = null;
+    if c.op == 0 { r.px = css_px(c.f, c.unit, cx); return; }
+    if c.op == 1 { r.pct = c.f; return; }
+    _resolve(c.a, cx, r);
+    if c.op == 3 {
+        r.px *= c.f; r.pct *= c.f;
+        if r.tree != null { let t = arena_new(cx.arena, null as *LenCalc); t.op = 4; t.a = r.tree; t.px = c.f; r.tree = t; }
+        return;
+    }
+    var q: _Lin;
+    _resolve(c.b, cx, &q);
+    let same = r.tree == null && q.tree == null;
+    if c.op == 2 && same { r.px += q.px; r.pct += q.pct; return; }
+    if same && r.pct == q.pct { r.px = c.op == 4 ? min(r.px, q.px) : max(r.px, q.px); return; }
+    let t = arena_new(cx.arena, null as *LenCalc);
+    t.op = c.op == 2 ? 1 : c.op == 4 ? 2 : 3;
+    t.a = _tree(r, cx.arena); t.b = _tree(&q, cx.arena);
+    r.tree = t;
+    if r.pct == 0 { r.pct = q.pct; }             // only hints, see struct Len
+    if r.pct == 0 { r.pct = 0.001; }
+    r.px = c.op == 4 ? min(r.px, q.px) : max(r.px, q.px);
+}
+fn _some_pct(c: *CssCalc) -> bool { return c != null && (c.op == 1 || (c.op != 0 && (_some_pct(c.a) || _some_pct(c.b)))); }
+// A length or percentage as computed value. Plain numbers count as px (only 0 gets here outside quirks mode).
+fn css_len(v: *CssNval, cx: *CssLenCx, out: *Len) {
+    out.kind = LenKind.Px; out.px = 0; out.pct = 0; out.calc = null;
+    if v.kind == CssN.Pct { out.pct = v.f; return; }
+    if v.kind != CssN.Calc { out.px = css_px(v.f, v.unit, cx); return; }
+    if cx == null { return; }
+    var l: _Lin;
+    _resolve(v.calc, cx, &l);
+    out.px = l.px; out.pct = l.pct; out.calc = l.tree;
+    if l.pct == 0 && _some_pct(v.calc) { out.pct = 1e-20; }          // "10px + 0%" still depends on the size of the box around it
+}
+
+// ---- a little mathematics --------------------------------------------------------------------------------
+fn css_exp(x: f64) -> f64 {
+    if x > 700 { return 1e300; } if x < -700 { return 0; }
+    let k = rint(x / 0.6931471805599453);
+    let r = x - k * 0.6931471805599453;
+    var t = 1.0; var s = 1.0;
+    for i in 1..16 { t = t * r / i; s += t; }
+    return s * f64_make(0, ((k as i32 + 1023) << 20) as u32);
+}
+fn css_ln(x: f64) -> f64 {
+    if !(x > 0) { return -1e9; }
+    let e = (f64_hi(x) >> 20) as i32 - 1023;
+    var m = f64_make(f64_lo(x), (f64_hi(x) & 0xFFFFF) | 0x3FF00000);
+    var k = e as f64;
+    if m > 1.4142135623730951 { m /= 2; k += 1; }
+    let z = (m - 1) / (m + 1); let z2 = z * z;
+    var s = 0.0; var t = z;
+    for var i = 1; i < 24; i += 2 { s += t / i; t *= z2; }
+    return 2 * s + k * 0.6931471805599453;
+}
+fn css_pow(x: f64, y: f64) -> f64 {
+    if y == 0 || x == 1 { return 1; }
+    if y == floor(y) && abs(y) <= 64 { var r = 1.0; for i in 0..(abs(y) as i32) { r *= x; } return y < 0 ? 1 / r : r; }
+    return x > 0 ? css_exp(y * css_ln(x)) : 0.0;
+}
+fn css_atan2(y: f64, x: f64) -> f64 {
+    if x == 0 && y == 0 { return 0; }
+    let a = min(abs(x), abs(y)) / max(abs(x), abs(y));
+    let q = a / (1 + sqrt(1 + a * a));           // half the angle: the series converges fast
+    var t = q; var s = 0.0;
+    for var i = 1; i < 40; i += 2 { s += t / i; t = -t * q * q; }
+    var r = 2 * s;
+    if abs(y) > abs(x) { r = 1.5707963267948966 - r; }
+    if x < 0 { r = 3.141592653589793 - r; }
+    return y < 0 ? -r : r;
+}
+fn css_sin(a: f64) -> f64 {
+    var x = a - floor(a / 6.283185307179586) * 6.283185307179586;
+    var neg = false;
+    if x > 3.141592653589793 { x -= 3.141592653589793; neg = true; }
+    if x > 1.5707963267948966 { x = 3.141592653589793 - x; }
+    let q = x * x;
+    var t = x; var s = x;
+    for var i = 2; i < 18; i += 2 { t = -t * q / (i * (i + 1)); s += t; }
+    return neg ? -s : s;
+}
+
+// ---- colours ------------------------------------------------------------------------------------------------
+const _COLORS = "aliceblue F0F8FF antiquewhite FAEBD7 aqua 00FFFF aquamarine 7FFFD4 azure F0FFFF beige F5F5DC bisque FFE4C4 black 000000 blanchedalmond FFEBCD blue 0000FF blueviolet 8A2BE2 brown A52A2A burlywood DEB887 cadetblue 5F9EA0 chartreuse 7FFF00 chocolate D2691E coral FF7F50 cornflowerblue 6495ED cornsilk FFF8DC crimson DC143C cyan 00FFFF darkblue 00008B darkcyan 008B8B darkgoldenrod B8860B darkgray A9A9A9 darkgreen 006400 darkgrey A9A9A9 darkkhaki BDB76B darkmagenta 8B008B darkolivegreen 556B2F darkorange FF8C00 darkorchid 9932CC darkred 8B0000 darksalmon E9967A darkseagreen 8FBC8F darkslateblue 483D8B darkslategray 2F4F4F darkslategrey 2F4F4F darkturquoise 00CED1 darkviolet 9400D3 deeppink FF1493 deepskyblue 00BFFF dimgray 696969 dimgrey 696969 dodgerblue 1E90FF firebrick B22222 floralwhite FFFAF0 forestgreen 228B22 fuchsia FF00FF gainsboro DCDCDC ghostwhite F8F8FF gold FFD700 goldenrod DAA520 gray 808080 green 008000 greenyellow ADFF2F grey 808080 honeydew F0FFF0 hotpink FF69B4 indianred CD5C5C indigo 4B0082 ivory FFFFF0 khaki F0E68C lavender E6E6FA lavenderblush FFF0F5 lawngreen 7CFC00 lemonchiffon FFFACD lightblue ADD8E6 lightcoral F08080 lightcyan E0FFFF lightgoldenrodyellow FAFAD2 lightgray D3D3D3 lightgreen 90EE90 lightgrey D3D3D3 lightpink FFB6C1 lightsalmon FFA07A lightseagreen 20B2AA lightskyblue 87CEFA lightslategray 778899 lightslategrey 778899 lightsteelblue B0C4DE lightyellow FFFFE0 lime 00FF00 limegreen 32CD32 linen FAF0E6 magenta FF00FF maroon 800000 mediumaquamarine 66CDAA mediumblue 0000CD mediumorchid BA55D3 mediumpurple 9370DB mediumseagreen 3CB371 mediumslateblue 7B68EE mediumspringgreen 00FA9A mediumturquoise 48D1CC mediumvioletred C71585 midnightblue 191970 mintcream F5FFFA mistyrose FFE4E1 moccasin FFE4B5 navajowhite FFDEAD navy 000080 oldlace FDF5E6 olive 808000 olivedrab 6B8E23 orange FFA500 orangered FF4500 orchid DA70D6 palegoldenrod EEE8AA palegreen 98FB98 paleturquoise AFEEEE palevioletred DB7093 papayawhip FFEFD5 peachpuff FFDAB9 peru CD853F pink FFC0CB plum DDA0DD powderblue B0E0E6 purple 800080 rebeccapurple 663399 red FF0000 rosybrown BC8F8F royalblue 4169E1 saddlebrown 8B4513 salmon FA8072 sandybrown F4A460 seagreen 2E8B57 seashell FFF5EE sienna A0522D silver C0C0C0 skyblue 87CEEB slateblue 6A5ACD slategray 708090 slategrey 708090 snow FFFAFA springgreen 00FF7F steelblue 4682B4 tan D2B48C teal 008080 thistle D8BFD8 tomato FF6347 turquoise 40E0D0 violet EE82EE wheat F5DEB3 white FFFFFF whitesmoke F5F5F5 yellow FFFF00 yellowgreen 9ACD32 canvas FFFFFF canvastext 000000 linktext 2458C4 visitedtext 6B3FA0 activetext C03030 buttonface EFEFEF buttontext 000000 buttonborder 8A8A8A field FFFFFF fieldtext 000000 highlight B5D0F5 highlighttext 000000 selecteditem 3A6FD8 selecteditemtext FFFFFF mark FFF2A8 marktext 000000 graytext 808080 accentcolor 3A6FD8 accentcolortext FFFFFF window FFFFFF windowtext 000000";
+var _colors: Map<str, u32>;
+fn _byte(v: f64) -> u32 { return (v <= 0 ? 0 : v >= 255 ? 255 : floor(v + 0.5) as i32) as u32; }
+fn _rgba(r: f64, g: f64, b: f64, a: f64) -> u32 { return _byte(r) | _byte(g) << 8 | _byte(b) << 16 | _byte(a * 255) << 24; }
+fn css_named_color(name: str, out: *u32) -> bool {
+    if _colors.len == 0 {
+        let s = _COLORS;
+        var i = 0;
+        while i < s.len {
+            var j = i; while s[j] != ' ' { j++; }
+            var v: u32 = 0;
+            for k in 0..6 { v = v << 4 | hex_digit(s[j + 1 + k]); }
+            _colors.put(s[i..j], 0xFF000000 | (v & 255) << 16 | (v & 0xFF00) | v >> 16);
+            i = j + 8;
+        }
+        _colors.put("transparent", 0);
+    }
+    var low: [24]u8;
+    if name.len > 24 { return false; }
+    for i in 0..name.len { low[i] = to_lower(name[i]); }
+    let p = _colors.get(low[..name.len]);
+    if p == null { return false; }
+    *out = *p;
+    return true;
+}
+fn css_hex_color(s: str, out: *u32) -> bool {
+    var d: [8]u32;
+    if s.len != 3 && s.len != 4 && s.len != 6 && s.len != 8 { return false; }
+    for i in 0..s.len { let h = hex_digit(s[i]); if h < 0 { return false; } d[i] = h as u32; }
+    if s.len <= 4 { *out = d[0] * 17 | (d[1] * 17) << 8 | (d[2] * 17) << 16 | (s.len == 4 ? d[3] * 17 : 255) << 24; }
+    else { *out = (d[0] << 4 | d[1]) | (d[2] << 4 | d[3]) << 8 | (d[4] << 4 | d[5]) << 16 | (s.len == 8 ? d[6] << 4 | d[7] : 255) << 24; }
+    return true;
+}
+// Colour spaces. They meet in sRGB (0 … 1, but not limited to it); alpha is kept apart.
+enum CssCs { Srgb = 0, Linear, Hsl, Hwb, Lab, Lch, Oklab, Oklch, P3, A98, Prophoto, Rec2020, Xyz, Xyz50 }
+const _SPACES = "srgb srgb-linear hsl hwb lab lch oklab oklch display-p3 a98-rgb prophoto-rgb rec2020 xyz xyz-d50 xyz-d65=12";
+const _XYZ_LIN: [9]f64 = [3.2409699419, -1.5373831776, -0.4986107603, -0.9692436363, 1.8759675015, 0.0415550574, 0.0556300797, -0.2039769589, 1.0569715142];
+const _XYZ50_LIN: [9]f64 = [3.1341359569, -1.6173863321, -0.4906619460, -0.9787954765, 1.9162543774, 0.0334427308, 0.0719553930, -0.2289768264, 1.4053860351];
+const _P3_LIN: [9]f64 = [1.2249401763, -0.2249401763, 0.0, -0.0420569547, 1.0420569547, 0.0, -0.0196375546, -0.0786360456, 1.0982736001];
+const _A98_XYZ: [9]f64 = [0.5766690429, 0.1855582379, 0.1882286462, 0.2973449753, 0.6273635663, 0.0752914585, 0.0270313614, 0.0706888525, 0.9913375368];
+const _PRO_XYZ50: [9]f64 = [0.7977604897, 0.1351858372, 0.0313493496, 0.2880711282, 0.7118432178, 0.0000856540, 0.0, 0.0, 0.8251046025];
+const _2020_XYZ: [9]f64 = [0.6369580483, 0.1446169036, 0.1688809752, 0.2627002120, 0.6779980715, 0.0593017165, 0.0, 0.0280726930, 1.0609850577];
+const _LMS_LIN: [9]f64 = [4.0767416621, -3.3077115913, 0.2309699292, -1.2684380046, 2.6097574011, -0.3413193965, -0.0041960863, -0.7034186147, 1.7076147010];
+const _OK_LMS: [9]f64 = [1.0, 0.3963377774, 0.2158037573, 1.0, -0.1055613458, -0.0638541728, 1.0, -0.0894841775, -1.2914855480];
+fn _mat(v: *f64, m: *[9]f64, back: bool) {       // v = m v, or with the inverse of m
+    let x = v[0]; let y = v[1]; let z = v[2];
+    if !back { for i in 0..3 { v[i] = (*m)[i * 3] * x + (*m)[i * 3 + 1] * y + (*m)[i * 3 + 2] * z; } return; }
+    let a = (*m)[0]; let b = (*m)[1]; let c = (*m)[2]; let d = (*m)[3]; let e = (*m)[4]; let f = (*m)[5]; let g = (*m)[6]; let h = (*m)[7]; let k = (*m)[8];
+    let q = 1 / (a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g));
+    v[0] = q * ((e * k - f * h) * x + (c * h - b * k) * y + (b * f - c * e) * z);
+    v[1] = q * ((f * g - d * k) * x + (a * k - c * g) * y + (c * d - a * f) * z);
+    v[2] = q * ((d * h - e * g) * x + (b * g - a * h) * y + (a * e - b * d) * z);
+}
+fn _hue(h: f64, n: f64, s: f64, l: f64) -> f64 {
+    let k = n + h / 30 - floor((n + h / 30) / 12) * 12;
+    return l - s * min(l, 1 - l) * max(-1.0, min(min(k - 3, 9 - k), 1.0));
+}
+fn _pow_signed(v: f64, e: f64) -> f64 { return v < 0 ? -css_pow(-v, e) : v == 0 ? 0.0 : css_pow(v, e); }
+fn _gamma(v: f64) -> f64 { let a = abs(v); let r = a <= 0.0031308 ? a * 12.92 : 1.055 * css_pow(a, 1 / 2.4) - 0.055; return v < 0 ? -r : r; }
+fn _ungamma(v: f64) -> f64 { let a = abs(v); let r = a <= 0.04045 ? a / 12.92 : css_pow((a + 0.055) / 1.055, 2.4); return v < 0 ? -r : r; }
+fn _curve(v: f64, cs: i32, back: bool) -> f64 {  // the transfer curves of the rarer spaces; back: from linear
+    if cs == CssCs.P3 || cs == CssCs.Srgb { return back ? _gamma(v) : _ungamma(v); }
+    if cs == CssCs.A98 { return _pow_signed(v, back ? 256.0 / 563 : 563.0 / 256); }
+    let a = abs(v); var r = 0.0;
+    if cs == CssCs.Prophoto { r = back ? (a >= 1.0 / 512 ? css_pow(a, 1 / 1.8) : 16 * a) : a <= 16.0 / 512 ? a / 16 : css_pow(a, 1.8); }
+    else { r = back ? (a > 0.0180539685 ? 1.0992968268 * css_pow(a, 0.45) - 0.0992968268 : 4.5 * a) : a < 0.0812428583 ? a / 4.5 : css_pow((a + 0.0992968268) / 1.0992968268, 1 / 0.45); }
+    return v < 0 ? -r : r;
+}
+fn _polar(v: *f64, back: bool) {                 // l a b <-> l c h
+    if back { let c = sqrt(v[1] * v[1] + v[2] * v[2]); var h = css_atan2(v[2], v[1]) * 57.29577951308232; if h < 0 { h += 360; } v[1] = c; v[2] = h; }
+    else { let h = v[2] / 57.29577951308232; let c = max(v[1], 0.0); v[1] = c * css_sin(h + 1.5707963267948966); v[2] = c * css_sin(h); }
+}
+// Brings the components v of a colour in space cs (h in degrees, s l w b L in per cent as written) to sRGB, or back.
+fn _to_srgb(cs: i32, v: *f64) {
+    match cs {
+        CssCs.Srgb => return,
+        CssCs.Hsl, CssCs.Hwb => {
+            let h = v[0] - floor(v[0] / 360) * 360; let s = max(v[1] / 100, 0.0); let l = v[2] / 100;
+            if cs == CssCs.Hsl { v[0] = _hue(h, 0, s, l); v[1] = _hue(h, 8, s, l); v[2] = _hue(h, 4, s, l); return; }
+            if s + l >= 1 { v[0] = s / (s + l); v[1] = v[0]; v[2] = v[0]; return; }
+            v[0] = _hue(h, 0, 1, 0.5) * (1 - s - l) + s; v[1] = _hue(h, 8, 1, 0.5) * (1 - s - l) + s; v[2] = _hue(h, 4, 1, 0.5) * (1 - s - l) + s;
+            return;
+        }
+        CssCs.Lab, CssCs.Lch => {                // by way of XYZ with a D50 white
+            if cs == CssCs.Lch { _polar(v, false); }
+            let l = v[0]; let fy = (l + 16) / 116; let fx = fy + v[1] / 500; let fz = fy - v[2] / 200; let e = 216.0 / 24389; let k = 24389.0 / 27;
+            v[0] = (fx * fx * fx > e ? fx * fx * fx : (116 * fx - 16) / k) * 0.9642956764; v[1] = l > 8 ? fy * fy * fy : l / k; v[2] = (fz * fz * fz > e ? fz * fz * fz : (116 * fz - 16) / k) * 0.8251046025;
+            _mat(v, &_XYZ50_LIN, false);
+        }
+        CssCs.Oklab, CssCs.Oklch => {
+            if cs == CssCs.Oklch { _polar(v, false); }
+            _mat(v, &_OK_LMS, false);
+            for i in 0..3 { v[i] = v[i] * v[i] * v[i]; }
+            _mat(v, &_LMS_LIN, false);
+        }
+        CssCs.P3 => { for i in 0..3 { v[i] = _ungamma(v[i]); } _mat(v, &_P3_LIN, false); }
+        CssCs.A98, CssCs.Rec2020 => { for i in 0..3 { v[i] = _curve(v[i], cs, false); } _mat(v, cs == CssCs.A98 ? &_A98_XYZ : &_2020_XYZ, false); _mat(v, &_XYZ_LIN, false); }
+        CssCs.Prophoto => { for i in 0..3 { v[i] = _curve(v[i], cs, false); } _mat(v, &_PRO_XYZ50, false); _mat(v, &_XYZ50_LIN, false); }
+        CssCs.Xyz => _mat(v, &_XYZ_LIN, false), CssCs.Xyz50 => _mat(v, &_XYZ50_LIN, false),
+        else => {}
+    }
+    for i in 0..3 { v[i] = _gamma(v[i]); }
+}
+fn _from_srgb(cs: i32, v: *f64) {
+    if cs == CssCs.Srgb { return; }
+    if cs == CssCs.Hsl || cs == CssCs.Hwb {
+        let r = v[0]; let g = v[1]; let b = v[2]; let hi = max(max(r, g), b); let lo = min(min(r, g), b); let d = hi - lo; let l = (hi + lo) / 2;
+        var h = 0.0;
+        if d > 0.000001 { h = hi == r ? (g - b) / d + (g < b ? 6.0 : 0.0) : hi == g ? (b - r) / d + 2 : (r - g) / d + 4; }
+        v[0] = h * 60;
+        if cs == CssCs.Hsl { v[1] = d <= 0.000001 || l <= 0 || l >= 1 ? 0.0 : (hi - l) / min(l, 1 - l) * 100; v[2] = l * 100; } else { v[1] = lo * 100; v[2] = (1 - hi) * 100; }
+        return;
+    }
+    for i in 0..3 { v[i] = _ungamma(v[i]); }
+    match cs {
+        CssCs.Lab, CssCs.Lch => {
+            _mat(v, &_XYZ50_LIN, true);
+            v[0] /= 0.9642956764; v[2] /= 0.8251046025;
+            for i in 0..3 { v[i] = v[i] > 216.0 / 24389 ? css_pow(v[i], 1.0 / 3) : (24389.0 / 27 * v[i] + 16) / 116; }
+            let fx = v[0]; let fy = v[1]; let fz = v[2];
+            v[0] = 116 * fy - 16; v[1] = 500 * (fx - fy); v[2] = 200 * (fy - fz);
+            if cs == CssCs.Lch { _polar(v, true); }
+        }
+        CssCs.Oklab, CssCs.Oklch => { _mat(v, &_LMS_LIN, true); for i in 0..3 { v[i] = _pow_signed(v[i], 1.0 / 3); } _mat(v, &_OK_LMS, true); if cs == CssCs.Oklch { _polar(v, true); } }
+        CssCs.P3 => { _mat(v, &_P3_LIN, true); for i in 0..3 { v[i] = _gamma(v[i]); } }
+        CssCs.A98, CssCs.Rec2020 => { _mat(v, &_XYZ_LIN, true); _mat(v, cs == CssCs.A98 ? &_A98_XYZ : &_2020_XYZ, true); for i in 0..3 { v[i] = _curve(v[i], cs, true); } }
+        CssCs.Prophoto => { _mat(v, &_XYZ50_LIN, true); _mat(v, &_PRO_XYZ50, true); for i in 0..3 { v[i] = _curve(v[i], cs, true); } }
+        CssCs.Xyz => _mat(v, &_XYZ_LIN, true), CssCs.Xyz50 => _mat(v, &_XYZ50_LIN, true),
+        else => {}
+    }
+}
+fn _col_out(cs: i32, v: *f64, a: f64) -> u32 { _to_srgb(cs, v); return _rgba(v[0] * 255, v[1] * 255, v[2] * 255, a); }
+fn _col_in(c: u32, cs: i32, v: *f64) { v[0] = (c & 255) as f64 / 255; v[1] = (c >> 8 & 255) as f64 / 255; v[2] = (c >> 16 & 255) as f64 / 255; _from_srgb(cs, v); }
+fn _hue_at(cs: i32) -> i32 { return cs == CssCs.Hsl || cs == CssCs.Hwb ? 0 : cs == CssCs.Lch || cs == CssCs.Oklch ? 2 : -1; }          // which component is the hue
+fn _grey(cs: i32, v: *f64) -> bool { return cs == CssCs.Hwb ? v[1] + v[2] >= 99.9 : v[1] < (cs == CssCs.Oklch ? 0.0004 : cs == CssCs.Lch ? 0.15 : 0.1); }
+// Mixes two colours, wa parts of a and 1 - wa of b. way: 0 the shorter way round the hue circle, 1 longer, 2 increasing, 3 decreasing.
+fn css_mix(a: u32, b: u32, wa: f64, cs: i32, way: i32) -> u32 {
+    var x: [3]f64; var y: [3]f64;
+    let aa = (a >> 24) as f64 / 255; let ab = (b >> 24) as f64 / 255; let al = aa * wa + ab * (1 - wa);
+    if al <= 0 { return 0; }
+    _col_in(a, cs, &x[0]); _col_in(b, cs, &y[0]);
+    let h = _hue_at(cs);
+    if h >= 0 {
+        if aa == 0 || _grey(cs, &x[0]) { x[h] = y[h]; } else if ab == 0 || _grey(cs, &y[0]) { y[h] = x[h]; }          // a grey has no hue of its own
+        let d = y[h] - x[h];
+        match way { 1 => { if d > 0 && d < 180 { x[h] += 360; } else if d > -180 && d <= 0 { y[h] += 360; } } 2 => { if d < 0 { y[h] += 360; } } 3 => { if d > 0 { x[h] += 360; } } else => { if d > 180 { x[h] += 360; } else if d < -180 { y[h] += 360; } } }
+    }
+    for i in 0..3 { x[i] = i == h ? x[i] * wa + y[i] * (1 - wa) : (x[i] * aa * wa + y[i] * ab * (1 - wa)) / al; }
+    return _col_out(cs, &x[0], al);
+}
+fn css_space(c: *CssCur, way: *i32) -> i32 {     // "oklch longer hue" after "in"; -1: no such space
+    *way = 0;
+    let t = c.tok();
+    if t.kind != CssT.Ident { return -1; }
+    let cs = _word_at(_SPACES, t.s);
+    if cs < 0 { return -1; }
+    c.i++;
+    let k = c.kind() == CssT.Ident ? _word_at("shorter longer increasing decreasing", c.tok().s) : -1;
+    if k >= 0 { c.i++; if !c.eat("hue") || _hue_at(cs) < 0 { return -1; } *way = k; }
+    return cs;
+}
+fn _word_at(list: str, w: str) -> i32 {          // the number of w in a list of words, or what stands behind its '='; -1: not there
+    var i = 0; var n = 0;
+    while i < list.len {
+        var j = i; while j < list.len && list.ptr[j] != ' ' && list.ptr[j] != '=' { j++; }
+        let hit = j - i == w.len && str_eq_fold(list[i..j], w);
+        if j < list.len && list[j] == '=' { let v = parse_int(list[j + 1..j + 3], null); if hit { return v; } while j < list.len && list[j] != ' ' { j++; } }
+        if hit { return n; }
+        n++; i = j + 1;
+    }
+    return -1;
+}
+var css_current: u32;                            // what currentcolor stands for while values are computed
+var css_dark: bool;                              // the same for light-dark(): is the element's colour scheme the dark one?
+var css_used_current: bool;                      // set when one of the two was needed inside another value
+
+// One component: number, percentage (100% = full), `none`, or in a relative colour the name of a component of the other one.
+fn _part(c: *CssCur, full: f64, out: *f64, ar: *Arena) -> bool {
+    var v: CssNval;
+    if c.eat("none") { *out = 0; return true; }
+    if _chan.len > 0 && c.kind() == CssT.Ident { let k = _word_at(_chan, c.tok().s); if k < 0 { return false; } *out = _chan_v[k]; c.i++; return true; }
+    if !css_num(c, &v, ar) { return false; }
+    if v.kind == CssN.Pct { *out = v.f * full / 100; return true; }
+    *out = v.f;
+    return v.kind == CssN.Num || (v.kind == CssN.Angle && full == 360);
+}
+fn _alpha(c: *CssCur, legacy: bool, out: *f64, ar: *Arena) -> bool {
+    if c.end() { return true; }
+    if !(legacy ? c.eat_kind(CssT.Comma) : c.delim('/')) || !_part(c, 1, out, ar) || !c.end() { return false; }
+    *out = max(0.0, min(1.0, *out));
+    return true;
+}
+struct _Cf { name: str, cs: i32, chan: str, full: [3]f64 }
+const _FUNCS: []_Cf = [
+    _Cf { name: "rgb", cs: CssCs.Srgb, chan: "r g b alpha", full: [255.0, 255.0, 255.0] }, _Cf { name: "rgba", cs: CssCs.Srgb, chan: "r g b alpha", full: [255.0, 255.0, 255.0] },
+    _Cf { name: "hsl", cs: CssCs.Hsl, chan: "h s l alpha", full: [360.0, 100.0, 100.0] }, _Cf { name: "hsla", cs: CssCs.Hsl, chan: "h s l alpha", full: [360.0, 100.0, 100.0] },
+    _Cf { name: "hwb", cs: CssCs.Hwb, chan: "h w b alpha", full: [360.0, 100.0, 100.0] },
+    _Cf { name: "lab", cs: CssCs.Lab, chan: "l a b alpha", full: [100.0, 125.0, 125.0] }, _Cf { name: "lch", cs: CssCs.Lch, chan: "l c h alpha", full: [100.0, 150.0, 360.0] },
+    _Cf { name: "oklab", cs: CssCs.Oklab, chan: "l a b alpha", full: [1.0, 0.4, 0.4] }, _Cf { name: "oklch", cs: CssCs.Oklch, chan: "l c h alpha", full: [1.0, 0.4, 360.0] },
+    _Cf { name: "color", cs: -1, chan: "r g b alpha", full: [1.0, 1.0, 1.0] }
+];
+fn _color_func(c: *CssCur, k: *_Cf, out: *u32, ar: *Arena, depth: i32) -> bool {
+    var p = c.inner();
+    var v: [3]f64; var a = 1.0; var src: u32 = 0; var cs = k.cs;
+    let rel = p.eat("from");
+    if rel && !css_read_color(&p, &src, ar, depth + 1) { return false; }
+    if cs < 0 {
+        if p.kind() != CssT.Ident { return false; }
+        cs = _word_at(_SPACES, p.tok().s);
+        if cs < 0 || (cs > CssCs.Linear && cs < CssCs.P3) { return false; }
+        p.i++;
+    }
+    let was = _chan; let was_v = _chan_v;        // the source may be relative too
+    _chan = "";
+    if rel {
+        _col_in(src, cs, &v[0]);
+        for i in 0..3 { _chan_v[i] = k.full[0] == 255 ? v[i] * 255 : v[i]; }
+        _chan_v[3] = (src >> 24) as f64 / 255; a = _chan_v[3];
+        _chan = cs >= CssCs.Xyz ? "x y z alpha" : k.chan;
+    }
+    let pct = p.kind() == CssT.Pct;
+    var ok = _part(&p, k.full[0], &v[0], ar);
+    let legacy = ok && !rel && cs <= CssCs.Hsl && k.cs >= 0 && p.eat_kind(CssT.Comma);
+    ok = ok && !(legacy && cs == CssCs.Srgb && (p.kind() == CssT.Pct) != pct) && _part(&p, k.full[1], &v[1], ar) && (!legacy || p.eat_kind(CssT.Comma)) && _part(&p, k.full[2], &v[2], ar) && _alpha(&p, legacy, &a, ar) && p.end();
+    _chan = was; _chan_v = was_v;
+    if !ok { return false; }
+    match cs {
+        CssCs.Srgb => { if k.full[0] == 255 { *out = _rgba(v[0], v[1], v[2], a); return true; } }
+        CssCs.Hsl, CssCs.Hwb => { v[1] = max(0.0, min(100.0, v[1])); v[2] = max(0.0, min(100.0, v[2])); }
+        CssCs.Lab, CssCs.Lch => { v[0] = max(0.0, min(100.0, v[0])); } CssCs.Oklab, CssCs.Oklch => { v[0] = max(0.0, min(1.0, v[0])); }
+        else => {}
+    }
+    *out = _col_out(cs, &v[0], a);
+    return true;
+}
+fn css_read_color(c: *CssCur, out: *u32, ar: *Arena, depth: i32) -> bool {
+    let t = c.tok();
+    if t.kind == CssT.Hash { if !css_hex_color(t.s, out) { return false; } c.i++; return true; }
+    if t.kind == CssT.Ident {
+        if str_eq_fold(t.s, "currentcolor") { *out = css_current; css_used_current = true; c.i++; return true; }
+        if !css_named_color(t.s, out) { return false; }
+        c.i++;
+        return true;
+    }
+    if t.kind != CssT.Func || depth > 8 || t.s.len > 14 { return false; }
+    for &k in _FUNCS { if str_eq_fold(t.s, k.name) { return _color_func(c, k, out, ar, depth); } }
+    var p: CssCur; var x: u32 = 0;
+    if str_eq_fold(t.s, "light-dark") {
+        p = c.inner();
+        if !css_read_color(&p, out, ar, depth + 1) || !p.eat_kind(CssT.Comma) || !css_read_color(&p, &x, ar, depth + 1) || !p.end() { return false; }
+        if css_dark { *out = x; }
+        css_used_current = true;
+        return true;
+    }
+    if str_eq_fold(t.s, "contrast-color") {      // black or white, whichever is easier to read on it
+        p = c.inner();
+        if !css_read_color(&p, &x, ar, depth + 1) || !p.end() { return false; }
+        let y = 0.2126 * _ungamma((x & 255) as f64 / 255) + 0.7152 * _ungamma((x >> 8 & 255) as f64 / 255) + 0.0722 * _ungamma((x >> 16 & 255) as f64 / 255);
+        *out = (y + 0.05) / 0.05 > 1.05 / (y + 0.05) ? 0xFF000000 : 0xFFFFFFFF;
+        return true;
+    }
+    return str_eq_fold(t.s, "color-mix") && _color_mix(c, out, ar, depth);
+}
+fn _mix_part(p: *CssCur, out: *u32, pct: *f64, ar: *Arena, depth: i32) -> bool {
+    var n: CssNval;
+    *pct = -1;
+    for i in 0..2 {
+        let at = p.i;
+        if *pct < 0 && (p.kind() == CssT.Pct || p.kind() == CssT.Func) && css_num(p, &n, ar) && n.kind == CssN.Pct { *pct = max(n.f, 0.0); } else { p.i = at; }
+        if i == 0 && !css_read_color(p, out, ar, depth + 1) { return false; }
+    }
+    return *pct <= 100;
+}
+fn _color_mix(c: *CssCur, out: *u32, ar: *Arena, depth: i32) -> bool {
+    var p = c.inner();
+    var cs = CssCs.Oklab as i32; var way = 0;
+    if p.eat("in") { cs = css_space(&p, &way); if cs < 0 || !p.eat_kind(CssT.Comma) { return false; } }
+    var a: u32 = 0; var b: u32 = 0; var pa = 0.0; var pb = 0.0;
+    if !_mix_part(&p, &a, &pa, ar, depth) || !p.eat_kind(CssT.Comma) || !_mix_part(&p, &b, &pb, ar, depth) || !p.end() { return false; }
+    if pa < 0 && pb < 0 { pa = 50; pb = 50; } else if pa < 0 { pa = 100 - pb; } else if pb < 0 { pb = 100 - pa; }
+    let sum = pa + pb;
+    if sum <= 0 { return false; }
+    let r = css_mix(a, b, pa / sum, cs, way);
+    *out = sum < 100 ? (r & 0xFFFFFF) | _byte((r >> 24) as f64 * sum / 100) << 24 : r;
+    return true;
+}

@@ -1,0 +1,470 @@
+// Layout, part 7: grid. Items are placed first (explicit lines, then the automatic flow),
+// then the columns get their widths, the rows their heights, and the items their places.
+import "moth/layout_box.tlw";
+
+const GRID_MAX = 1000;           // tracks per axis
+struct _GItem { box: *Box, at: [2]i32, span: [2]i32, set: [2]bool, order: i32, more: f64, w: f64, shim: f64 }      // [0] columns, [1] rows; at: first track, from 0; more: edges of the subgrid it is in; w: width of its area there; shim: moved down for its baseline
+// One track. lo/hi: what its minimum and maximum are: 0 a length, 1 min-content, 2 max-content, 3 auto, 4 fr, 5 fit-content
+struct _GTrack { lo: i32, hi: i32, lov: f64, hiv: f64, fr: f64, base: f64, limit: f64, x: f64, empty: bool }
+struct _Grid { b: *Box, cw: f64, ch: f64, items: Vec<_GItem>, cols: Vec<_GTrack>, rows: Vec<_GTrack>, ncols: i32, nrows: i32, fita: [2]i32, fitn: [2]i32, pre: [2]i32, own: [2]i32, lent: Vec<_GItem>, subs: [2]bool }          // pre: tracks before the first line; own: how many the style names; subs: some items are subgrids; lent: then all items with those of subgrids in place of these, for the axis being sized; fita, fitn: tracks made by auto-fit
+
+fn _size_kind(l: *Len, base: f64, v: *f64, lo: bool) -> i32 {
+    match l.kind {
+        LenKind.Px => { if l.pct != 0 && base < 0 { return 3; } *v = max(lay_sane(len_of(l, base)), 0.0); return 0; }
+        LenKind.MinContent => return 1,
+        LenKind.MaxContent => return 2,
+        LenKind.FitContent => { *v = max(lay_sane(len_of(l, max(base, 0.0))), 0.0); return lo ? 3 : *v > 0 ? 5 : 3; }
+        else => return 3
+    }
+}
+fn _track(t: *Track, base: f64) -> _GTrack {
+    var g: _GTrack;
+    match t.kind {
+        0 => { g.lo = _size_kind(&t.size, base, &g.lov, true); g.hi = _size_kind(&t.size, base, &g.hiv, false); }
+        1 => { g.lo = 3; g.hi = 4; g.fr = max(t.fr as f64, 0.0); }
+        3 => {
+            g.lo = _size_kind(&t.min, base, &g.lov, true);
+            if t.fr > 0 { g.hi = 4; g.fr = t.fr; } else { g.hi = _size_kind(&t.size, base, &g.hiv, false); }
+        }
+        else => { g.lo = 3; g.hi = 3; }
+    }
+    return g;
+}
+fn _definite(t: *Track, base: f64) -> f64 {      // size of a repeated track for counting how many fit
+    let g = _track(t, base);
+    let hi = g.hi == 0 ? g.hiv : -1.0;
+    return hi >= 0 ? max(hi, g.lo == 0 ? g.lov : 0.0) : g.lo == 0 ? g.lov : 0.0;
+}
+// The explicit tracks of one axis, with auto-fill and auto-fit written out.
+fn _explicit(g: *_Grid, ts: *Track, n: i32, base: f64, gap: f64, out: *Vec<_GTrack>) {
+    var fixed = 0.0; var group = 0.0; var ng = 0; var others = 0; var fit = false;
+    for i in 0..n { let t = ts + i; if t.repeat < 0 { group += _definite(t, base); ng++; fit = t.repeat == -2; } else { fixed += _definite(t, base) + gap; others++; } }
+    var times = 1;
+    if ng > 0 && base >= 0 && group + gap * ng > 0 { times = max(floor((base + gap - fixed + 0.01) / (group + gap * ng)) as i32, 1); }
+    times = ng > 0 ? min(times, (GRID_MAX - others) / ng) : 1;
+    var done = false;
+    for i in 0..n {
+        let t = ts + i;
+        if out.len >= GRID_MAX { return; }
+        if t.repeat >= 0 { out.push(_track(t, base)); continue; }
+        if done { continue; }
+        done = true;
+        if fit { let ax = out == &g.cols ? 0 : 1; g.fita[ax] = out.len; g.fitn[ax] = times * ng; }
+        for k in 0..times { for j in i..n { if (ts + j).repeat < 0 { out.push(_track(ts + j, base)); } } }
+    }
+}
+fn _line(v: i32, n: i32) -> i32 { return v > 10000 ? n + 1 - (v - 10001) : v; }      // -> 1-based line; may be <= 0
+fn _place(it: *_GItem, ax: i32, start: i32, end: i32, n: i32) {
+    var a = start > 0 ? _line(start, n) : 0; var e = end > 0 ? _line(end, n) : 0;
+    let sp = min(start < 0 ? -start : end < 0 ? -end : 1, GRID_MAX);
+    it.span[ax] = sp;
+    if start > 0 && end > 0 { if a > e { let t = a; a = e; e = t; } if a == e { e = a + 1; } it.span[ax] = e - a; }
+    else if end > 0 { a = e - sp; }
+    if start > 0 || end > 0 {
+        it.set[ax] = true; it.at[ax] = max(min(a - 1, GRID_MAX - 1), -GRID_MAX / 2);
+        it.span[ax] = min(it.span[ax], GRID_MAX - it.at[ax]);
+    }
+}
+fn _by_order(a: *_GItem, b: *_GItem) -> bool { return a.order < b.order; }
+struct _Busy { map: Vec<u8>, w: i32 }            // occupied cells; w = tracks along the minor axis
+struct _Past { w: i32, h: i32, lock: i32, x: i32, y: i32 }           // dense: before x, y nothing of size w, h fits any more (lock: in this column; -1: any)
+fn _free(u: *_Busy, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if x + w > u.w { return false; }
+    for j in y..y + h { if j * u.w >= u.map.len { break; } for i in x..x + w { let k = j * u.w + i; if k < u.map.len && u.map.data[k] != 0 { return false; } } }
+    return true;
+}
+fn _take(u: *_Busy, x: i32, y: i32, w: i32, h: i32) {
+    if (y + h) * u.w > 4000000 { return; }       // absurd: don't keep track any more
+    if (y + h) * u.w > u.map.len { u.map.resize((y + h) * u.w); }
+    for j in y..y + h { for i in x..min(x + w, u.w) { u.map.data[j * u.w + i] = 1; } }
+}
+fn _is_sub(c: *Box, ax: i32) -> bool { return c.kind == Bk.Grid && (c.style.subgrid >> ax & 1) != 0 && c.sub != null; }
+fn _keep_in(g: *_Grid, ax: i32, n: i32) {        // a subgrid has no other tracks than those it was given
+    for &it in g.items.items() { let a = min(max(it.at[ax], 0), max(n - 1, 0)); it.span[ax] = max(min(it.span[ax] + min(it.at[ax], 0), n - a), 1); it.at[ax] = a; }
+}
+fn _arrange(g: *_Grid) {
+    let s = g.b.style;
+    g.own[0] = g.cols.len; g.own[1] = g.rows.len;
+    var sorted = true;
+    for var c = g.b.first; c != null; c = c.next {
+        if (c.flags & Bf.Abs) != 0 { c.sx = g.b.b[3] + g.b.p[3]; c.sy = g.b.b[0] + g.b.p[0]; c.sflags = 0; c.area = null; continue; }
+        let it = g.items.add(); it.box = c; it.span[0] = 1; it.span[1] = 1;
+        if (c.flags & Bf.Anon) != 0 { continue; }
+        it.order = c.style.order; if it.order != 0 { sorted = false; }
+        _place(it, 0, c.style.col_start, c.style.col_end, g.cols.len);
+        _place(it, 1, c.style.row_start, c.style.row_end, g.rows.len);
+    }
+    if !sorted { sort(g.items.items(), _by_order); }
+    for ax in 0..2 {
+        let ts = ax == 0 ? &g.cols : &g.rows;
+        if _is_sub(g.b, ax) { _keep_in(g, ax, ts.len); continue; }
+        var pre = 0;
+        for &it in g.items.items() { if it.set[ax] { pre = max(pre, -it.at[ax]); } }
+        if pre == 0 { continue; }
+        g.pre[ax] = pre;
+        let old = ts.len; ts.resize(old + pre);
+        for var i = old - 1; i >= 0; i-- { *ts.at(i + pre) = *ts.at(i); }
+        for i in 0..pre { *ts.at(i) = _track(ax == 0 ? &s.auto_cols : &s.auto_rows, ax == 0 ? g.cw : g.ch); }
+        for &it in g.items.items() { if it.set[ax] { it.at[ax] += pre; } }
+        g.fita[ax] += pre;
+    }
+    let mi = (s.grid_auto_flow & 1) != 0 ? 1 : 0;          // the minor axis: columns, unless the flow goes by columns
+    let ma = 1 - mi; let dense = (s.grid_auto_flow & 2) != 0;
+    var u: _Busy;
+    u.w = max(mi == 0 ? g.cols.len : g.rows.len, 1);
+    for &it in g.items.items() { u.w = max(u.w, it.set[mi] ? it.at[mi] + it.span[mi] : it.span[mi]); }
+    u.w = min(u.w, GRID_MAX);
+    for &it in g.items.items() { if it.set[0] && it.set[1] { _take(&u, it.at[mi], it.at[ma], it.span[mi], it.span[ma]); } }
+    for &it in g.items.items() {                 // locked to a row
+        if it.set[mi] || !it.set[ma] { continue; }
+        var x = 0;
+        while x + it.span[mi] < GRID_MAX && !_free(&u, x, it.at[ma], it.span[mi], it.span[ma]) { x++; if x + it.span[mi] > u.w { break; } }
+        if x + it.span[mi] > u.w { _widen(&u, x + it.span[mi]); }
+        it.at[mi] = x; _take(&u, x, it.at[ma], it.span[mi], it.span[ma]); it.set[mi] = true;
+    }
+    var x = 0; var y = 0; var past: [16]_Past;
+    for &it in g.items.items() {
+        if it.set[ma] { continue; }
+        let w = it.span[mi]; let h = it.span[ma]; let lock = it.set[mi] ? it.at[mi] : -1; let q = &past[(w * 5 + h * 3 + lock) & 15];
+        if dense { x = 0; y = 0; if q.w == w && q.h == h && q.lock == lock { x = q.x; y = q.y; } }
+        if it.set[mi] {
+            if !dense && it.at[mi] < x { y++; }
+            x = it.at[mi];
+            while y < 100000 && !_free(&u, x, y, w, h) { y++; }
+        } else { while y < 100000 && !_free(&u, x, y, w, h) { x++; if x + w > u.w { x = 0; y++; } } }
+        it.at[mi] = x; it.at[ma] = min(y, GRID_MAX * 10);
+        _take(&u, x, y, w, h); *q = _Past { w: w, h: h, lock: lock, x: x, y: y };
+    }
+    u.map.free();
+}
+fn _widen(u: *_Busy, w: i32) {
+    var m: Vec<u8>;
+    let rows = u.map.len / u.w;
+    m.resize(rows * w);
+    for j in 0..rows { memcopy(m.data + j * w, u.map.data + j * u.w, u.w); }
+    u.map.free(); u.map = m; u.w = w;
+}
+
+// ---- track sizes -----------------------------------------------------------------------------------------------
+// What an item asks for along an axis, with margins: least and most. auto_: the least an `auto` track must give it, which is
+// less when it scrolls, says min-width: 0 or lies on several tracks with an fr among them.
+fn _asks(g: *_Grid, it: *_GItem, ax: i32, frs: bool, lo: *f64, hi: *f64, auto_: *f64) {
+    let c = it.box; let s = c.style;
+    var m = 0.0; let size = ax == 0 ? &s.width : &s.height; let low = ax == 0 ? &s.min_width : &s.min_height; var e = 0.0;
+    if ax == 0 {
+        lay_minmax(c);
+        m = _pxl(&s.margin[1]) + _pxl(&s.margin[3]) + it.more; e = lay_hedge(c);
+        *lo = c.minw + m; *hi = c.maxw + m;
+    } else {
+        _measure_item(g, it);
+        m = c.m[0] + c.m[2] + it.more + it.shim; e = lay_vpb(c);
+        *lo = c.h + m; *hi = *lo;
+    }
+    *auto_ = *lo;
+    if (c.flags & Bf.Anon) != 0 || (c.kind == Bk.Replaced && _is_auto(low)) || c.kind == Bk.Table || (s.ratio > 0 && !_is_auto(ax == 0 ? &s.height : &s.width)) || (!_is_auto(size) && !(size.kind == LenKind.Px && size.pct != 0)) { return; }
+    if _is_auto(low) { if frs || lay_scrolls(c) { *auto_ = min(*lo, e + m); } }
+    else if low.kind == LenKind.Px { *auto_ = min(*lo, (s.border_box ? max(low.px as f64, e) : max(low.px as f64, 0.0) + e) + m); }
+}
+fn _measure_item(g: *_Grid, it: *_GItem) {        // its height in its column
+    let c = it.box; let w = it.w > 0 ? it.w : _area(&g.cols, it, 0);
+    lay_edges(c, w);
+    if c.kind == Bk.Replaced { lay_replaced(c, w, -1.0, _stretched(g, c, 0) ? max(w - c.m[1] - c.m[3], 0.0) : -1.0, -1.0); } else { lay_box(c, _item_w(g, c, w), -1.0, -1.0, false); }
+}
+// Baselines: how far the items of each row have to go down so that their first lines agree.
+fn _shims(g: *_Grid) {
+    var any = false;
+    for &it in g.items.items() { it.shim = 0; if lay_grid_self(g.b, it.box, 1, 0.0) == Al.Baseline { any = true; } }
+    if !any { return; }
+    var most: Vec<f64>;
+    most.resize(g.rows.len);
+    for pass in 0..2 {
+        for &it in g.items.items() {
+            let c = it.box;
+            if lay_grid_self(g.b, c, 1, 0.0) != Al.Baseline || _is_auto(&c.style.margin[0]) || _is_auto(&c.style.margin[2]) { continue; }
+            if pass == 0 { _measure_item(g, it); }
+            let a = c.m[0] + (c.base1 >= 0 ? c.base1 : c.h); let m = most.at(it.at[1]);
+            if pass == 0 { *m = max(*m, a); } else { it.shim = *m - a; }
+        }
+    }
+    most.free();
+}
+// ---- subgrids: their items size the tracks of the grid around, and they get those tracks
+fn _edges_at(c: *Box, ax: i32, end: bool) -> f64 { let i = ax == 0 ? (end == c.parent.style.rtl ? 3 : 1) : end ? 2 : 0; return c.m[i] + c.b[i] + c.p[i]; }
+fn _lend(g: *_Grid, c: *_GItem, ax: i32, more: f64) {       // the items of the subgrid c, as items of g
+    let b = c.box; var s: _Grid;
+    if lay_deep() { return; }
+    let w = ax == 0 ? -1.0 : c.w > 0 ? c.w : _area(&g.cols, c, 0);
+    lay_edges(b, max(w, 0.0));
+    b.sub.n[ax] = c.span[ax];
+    let bw = w >= 0 ? _item_w(g, b, w) : 0.0;
+    _open(&s, b, w >= 0 ? max(bw - lay_hpb(b), 0.0) : -1.0, -1.0);
+    if ax == 1 { _columns(&s); }
+    let e0 = _edges_at(b, ax, false); let e1 = _edges_at(b, ax, true);
+    for &it in s.items.items() {
+        var t = *it;
+        if ax == 1 { t.w = _area(&s.cols, it, 0); }
+        let m = more + (it.at[ax] == 0 ? e0 : 0.0) + (it.at[ax] + it.span[ax] >= c.span[ax] ? e1 : 0.0);
+        t.at[ax] += c.at[ax];
+        if _is_sub(it.box, ax) { _lend(g, &t, ax, m); } else { t.more = m; g.lent.push(t); }
+    }
+    _shut(&s);
+}
+fn _sized(g: *_Grid, ax: i32) -> []_GItem {      // the items that make up the size of the tracks
+    if !g.subs[ax] { return g.items.items(); }
+    g.lent.clear();
+    for &it in g.items.items() { if _is_sub(it.box, ax) { _lend(g, it, ax, 0.0); } else { g.lent.push(*it); } }
+    return g.lent.items();
+}
+fn _give(g: *_Grid, ax: i32, gap: f64) {         // tells the subgrids where the tracks are
+    if !g.subs[ax] { return; }
+    let ts = ax == 0 ? &g.cols : &g.rows;
+    for &it in g.items.items() {
+        let c = it.box;
+        if !_is_sub(c, ax) { continue; }
+        let n = it.span[ax]; let u = c.sub; let own = ax == 0 ? &c.style.col_gap : &c.style.row_gap;
+        lay_edges(c, _area(&g.cols, it, 0));
+        let e0 = _edges_at(c, ax, false); let e1 = _edges_at(c, ax, true); let d = own.kind == LenKind.Px ? (lay_gap(own, 0.0) - gap) / 2 : 0.0;
+        if u.x[ax].len < n { u.x[ax] = arena_array(&lay.arena, null as *f64, n); u.w[ax] = arena_array(&lay.arena, null as *f64, n); }
+        let x0 = ts.at(it.at[ax]).x + e0;
+        for k in 0..n {
+            let t = ts.at(it.at[ax] + k); var a = t.x; var z = t.x + t.base;
+            if k == 0 { a += e0; } else { a += d; }
+            if k == n - 1 { z -= e1; } else { z -= d; }
+            u.x[ax][k] = a - x0; u.w[ax][k] = max(z - a, 0.0);
+        }
+        u.on[ax] = true; c.kw = -1; c.mn = 0;
+    }
+}
+fn _taken(g: *_Grid, ax: i32) -> bool {          // of a subgrid: takes over the tracks if they are known
+    if !_is_sub(g.b, ax) || !g.b.sub.on[ax] { return false; }
+    let ts = ax == 0 ? &g.cols : &g.rows; let u = g.b.sub;
+    for k in 0..min(ts.len, u.x[ax].len) { let t = ts.at(k); t.x = u.x[ax][k]; t.base = u.w[ax][k]; }
+    return true;
+}
+fn _columns(g: *_Grid) {
+    let gap = lay_gap(&g.b.style.col_gap, g.cw);
+    if !_taken(g, 0) { _size(g, 0, g.cw, gap, false); _positions(g, 0, g.cw, gap); }
+    _give(g, 0, gap);
+}
+fn _pxl(l: *Len) -> f64 { return l.kind == LenKind.Px ? l.px as f64 : 0.0; }
+fn _is_auto(l: *Len) -> bool { return l.kind == LenKind.Auto; }
+fn _area(ts: *Vec<_GTrack>, it: *_GItem, ax: i32) -> f64 {
+    let a = ts.at(it.at[ax]); let z = ts.at(it.at[ax] + it.span[ax] - 1);
+    return z.x + z.base - a.x;
+}
+// justify-self / align-self of c in the grid p, resolved: Start is at the right when p is right-to-left. free: room left over.
+fn lay_grid_self(p: *Box, c: *Box, ax: i32, free: f64) -> i32 {
+    var a = (c.flags & Bf.Anon) != 0 ? Al.Auto : ax == 0 ? c.style.justify_self : c.style.align_self;
+    if (a & 31) == Al.Auto { a = ax == 0 ? p.style.justify_items : p.style.align_items; }
+    if (a & 31) == Al.Normal || (a & 31) == Al.Auto { return c.kind == Bk.Replaced ? Al.Start : Al.Stretch; }
+    if (a & Al.Safe) != 0 && free < 0 { return Al.Start; }
+    let back = ax == 0 && p.style.rtl; let own = (a & 31) == Al.SelfStart || (a & 31) == Al.SelfEnd;
+    return lay_toward(a, back, own ? ax == 0 && c.style.rtl : back, ax == 0);
+}
+fn _stretched(g: *_Grid, c: *Box, ax: i32) -> bool {
+    let s = c.style;
+    return lay_grid_self(c.parent, c, ax, 0.0) == Al.Stretch && (ax == 0 ? _is_auto(&s.width) && !_is_auto(&s.margin[1]) && !_is_auto(&s.margin[3]) && c.kind != Bk.Table : _is_auto(&s.height) && !_is_auto(&s.margin[0]) && !_is_auto(&s.margin[2])) && s.ratio * ax == 0;
+}
+fn _item_w(g: *_Grid, c: *Box, w: f64) -> f64 {
+    let room = w - c.m[1] - c.m[3];
+    var r = lay_len_w(c, &c.style.width, w, room);
+    if r < 0 { r = _stretched(g, c, 0) ? room : lay_fit(c, room); }
+    return lay_clamp_w(c, r, w);
+}
+fn _add_tracks(g: *_Grid, ax: i32, base: f64) {  // implicit tracks for items outside the explicit ones
+    let ts = ax == 0 ? &g.cols : &g.rows;
+    var n = ts.len;
+    for &it in g.items.items() { n = max(n, it.at[ax] + it.span[ax]); }
+    while ts.len < n { ts.push(_track(ax == 0 ? &g.b.style.auto_cols : &g.b.style.auto_rows, base)); }
+}
+fn _size(g: *_Grid, ax: i32, size: f64, gap: f64, least: bool) {      // size: of the container or -1; least: everything as small as possible
+    let ts = (ax == 0 ? &g.cols : &g.rows).items();
+    if ts.len == 0 { return; }
+    for &t in ts { t.base = t.lo == 0 ? t.lov : 0.0; t.limit = t.hi == 0 ? max(t.hiv, t.base) : 1e9; if t.empty { t.base = 0; t.limit = 0; } }
+    let its = _sized(g, ax);
+    var most = 1;
+    for &it in its { most = max(most, min(it.span[ax], ts.len)); }
+    var span = 1;
+    while span <= most {                         // items over one track first, then wider ones
+        var next = most + 1;
+        for &it in its {
+            let sp = it.span[ax];
+            if sp > span { next = min(next, sp); }
+            if sp != span { continue; }
+            var lo = 0.0; var hi = 0.0; var auto_ = 0.0;
+            let a = it.at[ax];
+            if span == 1 {
+                let t = &ts[a];
+                if t.lo == 0 && (t.hi == 0 || t.hi == 4) { continue; }
+                _asks(g, it, ax, false, &lo, &hi, &auto_);
+                if t.lo == 1 || t.lo == 3 { let v = t.lo == 3 && size >= 0 ? auto_ : lo; t.base = max(t.base, t.hi == 0 && t.lo == 3 ? min(v, max(t.hiv, 0.0)) : v); } else if t.lo == 2 { t.base = max(t.base, least ? lo : hi); }
+                if t.hi != 0 && t.hi != 4 { let v = t.hi == 1 || least ? lo : t.hi == 5 ? max(min(hi, t.hiv), lo) : hi; t.limit = t.limit > 1e8 ? v : max(t.limit, v); }
+                if t.hi == 4 && size < 0 && t.fr > 0 && !least { t.lov = max(t.lov, hi); }           // remembered for sizing fr without a known width
+                continue;
+            }
+            // several tracks: share what is missing among those that adapt
+            var have = gap * (span - 1); var n = 0; var nh = 0; var frs = 0; var full = size < 0;
+            for k in a..a + span { let t = &ts[k]; have += t.base; if t.hi == 4 { frs++; } if t.lo != 0 { n++; if t.lo != 3 { full = true; } } if t.hi != 0 && t.hi != 4 { nh++; } }
+            if n == 0 && nh == 0 { continue; }
+            _asks(g, it, ax, frs > 0, &lo, &hi, &auto_);
+            let content = lo;
+            if !full { lo = auto_; }
+            if n > 0 && lo > have {
+                var fr = 0;
+                for k in a..a + span { let t = &ts[k]; if t.lo != 0 && t.hi == 4 { fr++; } }
+                for k in a..a + span { let t = &ts[k]; if t.lo != 0 && (fr == 0 || t.hi == 4) { t.base += (lo - have) / (fr > 0 ? fr : n); if t.limit < t.base { t.limit = t.base; } } }
+            }
+            if nh > 0 && frs == 0 { let want = least ? content : hi; var top = gap * (span - 1); for k in a..a + span { let t = &ts[k]; top += t.limit > 1e8 ? t.base : t.limit; } if want > top { for k in a..a + span { let t = &ts[k]; if t.hi != 0 && t.hi != 4 { t.limit = (t.limit > 1e8 ? t.base : t.limit) + (want - top) / nh; } } } }
+        }
+        span = next;
+    }
+    for &t in ts { if t.limit > 1e8 && t.hi != 4 { t.limit = t.base; } if t.limit < t.base { t.limit = t.base; } }
+    var used = gap * max(_live(ts) - 1, 0); var frs = 0.0;
+    for &t in ts { used += t.base; if t.hi == 4 && !t.empty { frs += t.fr; } }
+    // grow up to the limits
+    if frs == 0 || size < 0 {
+        var free = size >= 0 ? size - used : 1e9;
+        var round = 0;
+        while free > 0.001 && round < 50 {
+            round++;
+            var n = 0; for &t in ts { if t.hi != 4 && t.limit > t.base + 0.001 { n++; } }
+            if n == 0 { break; }
+            let share = free / n; free = 0;
+            for &t in ts { if t.hi != 4 && t.limit > t.base + 0.001 { let k = min(share, t.limit - t.base); t.base += k; if size >= 0 { free += share - k; } else { free = 1e9; } } }
+        }
+    }
+    if frs > 0 {
+        var one = 0.0;                           // the size of 1fr
+        if size >= 0 {
+            // tracks that adapt but aren't fr take their full size first
+            var room = size - used;
+            for &t in ts { if t.hi != 4 && room > 0 { let k = min(room, t.limit - t.base); t.base += k; room -= k; } }
+            var skip = 0;                        // fr tracks whose minimum is more than their share stop taking part
+            var tries = 0;
+            loop {
+                var left = size - gap * max(_live(ts) - 1, 0); var sum = 0.0;
+                for &t in ts { if t.hi == 4 && !t.empty && !(t.limit < 0) { sum += t.fr; } else { left -= t.base; } }
+                one = sum > 0 ? max(left, 0.0) / max(sum, 1.0) : 0.0;
+                var again = false;
+                for &t in ts { if t.hi == 4 && !t.empty && !(t.limit < 0) && t.fr * one < t.base - 0.001 { t.limit = -1; again = true; } }
+                tries++;
+                if !again || tries > ts.len { break; }
+            }
+        } else { for &t in ts { if t.hi == 4 && !t.empty { one = max(one, max(t.base, least ? 0.0 : t.lov) / max(t.fr, 1.0)); } } }
+        for &t in ts { if t.hi == 4 && !t.empty { if !(t.limit < 0) { t.base = max(t.base, t.fr * one); } } }
+    }
+    let how = ax == 0 ? g.b.style.justify : g.b.style.align_content;
+    if size >= 0 && (how == Al.Normal || how == Al.Stretch) {      // auto tracks take up the rest
+        var sum = gap * max(_live(ts) - 1, 0); var n = 0;
+        for &t in ts { sum += t.base; if t.hi == 3 && !t.empty { n++; } }
+        if n > 0 && size > sum { for &t in ts { if t.hi == 3 && !t.empty { t.base += (size - sum) / n; } } }
+    }
+}
+fn _live(ts: []_GTrack) -> i32 { var n = 0; for &t in ts { if !t.empty { n++; } } return n; }
+fn _positions(g: *_Grid, ax: i32, size: f64, gap: f64) -> f64 {        // returns the sum
+    let ts = (ax == 0 ? &g.cols : &g.rows).items();
+    var sum = gap * max(_live(ts) - 1, 0);
+    for &t in ts { sum += t.base; }
+    var first = 0.0; var between = 0.0;
+    if size >= 0 && ts.len > 0 {
+        let how = ax == 0 ? g.b.style.justify : g.b.style.align_content; let rtl = ax == 0 && g.b.style.rtl;
+        lay_spread(size < sum && (how & Al.Safe) != 0 ? Al.Start : lay_toward(how, rtl, rtl, ax == 0), size - sum, _live(ts), &first, &between);
+    }
+    var x = first;
+    for &t in ts { t.x = x; if !t.empty { x += t.base + gap + between; } }
+    return sum;
+}
+fn _open(g: *_Grid, b: *Box, cw: f64, ch: f64) {
+    let s = b.style;
+    g.b = b; g.cw = cw; g.ch = ch;
+    var blank: Track; blank.kind = 2;
+    if _is_sub(b, 0) { for i in 0..b.sub.n[0] { g.cols.push(_track(&blank, cw)); } } else { _explicit(g, s.grid_cols, s.ngrid_cols, cw, lay_gap(&s.col_gap, cw), &g.cols); }
+    if _is_sub(b, 1) { for i in 0..b.sub.n[1] { g.rows.push(_track(&blank, ch)); } } else { _explicit(g, s.grid_rows, s.ngrid_rows, ch < 0 && lay_sealed_h(b) ? lay_inner_h(b) : ch, lay_gap(&s.row_gap, ch), &g.rows); }
+    _arrange(g);
+    for ax in 0..2 { if _is_sub(b, ax) { _keep_in(g, ax, b.sub.n[ax]); } }                // also those that found no free place
+    _add_tracks(g, 0, cw); _add_tracks(g, 1, ch);
+    for &it in g.items.items() {
+        let c = it.box;
+        if c.kind != Bk.Grid || c.style.subgrid == 0 || (c.flags & Bf.Anon) != 0 || c.fr != c.wm { continue; }          // one whose lines run another way has tracks of its own
+        if c.sub == null { c.sub = arena_new(&lay.arena, null as *SubGrid); }
+        for ax in 0..2 { c.sub.n[ax] = it.span[ax]; if _is_sub(c, ax) { g.subs[ax] = true; } }
+    }
+    for ax in 0..2 {                             // auto-fit: empty tracks vanish
+        if g.fitn[ax] == 0 { continue; }
+        let ts = ax == 0 ? &g.cols : &g.rows;
+        for k in g.fita[ax]..min(g.fita[ax] + g.fitn[ax], ts.len) { ts.at(k).empty = true; }
+        for &it in g.items.items() { for k in it.at[ax]..it.at[ax] + it.span[ax] { ts.at(k).empty = false; } }
+    }
+}
+// Absolute children with grid lines of their own: these are their containing block. Without a line: the padding edge.
+fn _areas(g: *_Grid) {
+    let b = g.b;
+    for var c = b.first; c != null; c = c.next {
+        let s = c.style;
+        if (c.flags & Bf.Abs) == 0 || (s.col_start == 0 && s.col_end == 0 && s.row_start == 0 && s.row_end == 0) { continue; }
+        let r = arena_new(&lay.arena, null as *RectF);
+        _between_lines(g, 0, s.col_start, s.col_end, b.p[b.style.rtl ? 1 : 3], b.w - b.b[1] - b.b[3], &r.x, &r.w);
+        _between_lines(g, 1, s.row_start, s.row_end, b.p[0], b.h - b.b[0] - b.b[2], &r.y, &r.h);
+        if b.style.rtl { r.x = b.w - b.b[1] - b.b[3] - r.x - r.w; }
+        c.area = r;
+    }
+}
+fn _between_lines(g: *_Grid, ax: i32, start: i32, end: i32, pad: f64, size: f64, at: *f64, w: *f64) {
+    let ts = ax == 0 ? &g.cols : &g.rows; let pre = g.pre[ax]; let n = g.own[ax];
+    var a = start > 0 ? _line(start, n) : -GRID_MAX * 20; var e = end > 0 ? _line(end, n) : -GRID_MAX * 20;
+    if start > 0 && end < 0 { e = a - end; } else if start < 0 && end > 0 { a = e + start; } else if start > 0 && end > 0 && a > e { let t = a; a = e; e = t; }
+    a += pre - 1; e += pre - 2;                  // the tracks after the first line and before the last one
+    let x0 = a >= 0 && a < ts.len ? pad + ts.at(a).x : a == ts.len && a > 0 ? pad + ts.at(a - 1).x + ts.at(a - 1).base : 0.0;
+    let x1 = e >= 0 && e < ts.len ? pad + ts.at(e).x + ts.at(e).base : e == -1 && ts.len > 0 ? pad + ts.at(0).x : size;
+    *at = x0; *w = max(x1 - x0, 0.0);
+}
+fn _shut(g: *_Grid) { g.lent.free(); g.items.free(); g.cols.free(); g.rows.free(); }
+fn lay_grid_minmax(b: *Box, mn: *f64, mx: *f64) {
+    var g: _Grid;
+    _open(&g, b, -1.0, -1.0);
+    let gap = lay_gap(&b.style.col_gap, 0.0);
+    _size(&g, 0, -1.0, gap, true);
+    *mn = _positions(&g, 0, -1.0, gap);
+    _size(&g, 0, -1.0, gap, false);
+    *mx = _positions(&g, 0, -1.0, gap);
+    _shut(&g);
+}
+fn lay_grid(b: *Box, fh: f64, cbh: f64, fin: bool) {
+    var g: _Grid;
+    let s = b.style;
+    let kh = lay_known_h(b, fh, cbh);
+    let cw = max(b.w - lay_hpb(b), 0.0); let ch = kh >= 0 ? max(kh - lay_vpb(b), 0.0) : -1.0;
+    _open(&g, b, cw, ch);
+    let gy = lay_gap(&s.row_gap, ch);
+    _columns(&g);
+    _shims(&g);
+    var sum = 0.0; let taken = fin && _taken(&g, 1);
+    if taken { if g.rows.len > 0 { sum = g.rows.last().x + g.rows.last().base; } } else { _size(&g, 1, ch, gy, false); sum = _positions(&g, 1, ch, gy); }
+    b.h = lay_final_h(b, sum + lay_vpb(b), fh, cbh);
+    if !taken && ch < 0 && b.h - lay_vpb(b) > sum + 0.01 { let h = b.h - lay_vpb(b); _size(&g, 1, h, gy, false); _positions(&g, 1, h, gy); }      // min-height made it higher
+    _give(&g, 1, gy);
+    if fin { _areas(&g); }
+    let ox = b.b[3] + b.p[3]; let oy = b.b[0] + b.p[0];
+    b.base1 = -1;
+    for &it in g.items.items() {
+        let c = it.box;
+        let aw = _area(&g.cols, it, 0); let ah = _area(&g.rows, it, 1);
+        lay_edges(c, aw);
+        let stretch = _stretched(&g, c, 1);
+        let ih = max(ah - c.m[0] - c.m[2], 0.0);
+        if c.kind == Bk.Replaced { lay_replaced(c, aw, ah, _stretched(&g, c, 0) ? max(aw - c.m[1] - c.m[3], 0.0) : -1.0, stretch ? lay_clamp_h(c, ih, ah) : -1.0); }
+        else if fin { lay_box(c, _item_w(&g, c, aw), stretch ? lay_clamp_h(c, ih, ah) : -1.0, ah, true); }
+        let fx = aw - c.w - c.m[1] - c.m[3]; let fy = ah - c.h - c.m[0] - c.m[2];
+        var x = c.m[3]; var y = c.m[0];
+        let ma = &c.style.margin;
+        let l = _is_auto(&(*ma)[3]); let r = _is_auto(&(*ma)[1]); let t = _is_auto(&(*ma)[0]); let e = _is_auto(&(*ma)[2]);
+        if l || r { if fx > 0 { x += l && r ? fx / 2 : l ? fx : 0.0; } } else { let how = lay_grid_self(b, c, 0, fx); if how == Al.Center { x += fx / 2; } else if (how == Al.End) != s.rtl { x += fx; } }
+        if t || e { if fy > 0 { y += t && e ? fy / 2 : t ? fy : 0.0; } } else { match lay_grid_self(b, c, 1, fy) { Al.Center => y += fy / 2, Al.End, Al.LastBaseline => y += fy, else => y += it.shim } }
+        let gl = g.cols.at(it.at[0]).x;
+        c.x = ox + (s.rtl ? b.w - lay_hpb(b) - gl - aw : gl) + x; c.y = oy + g.rows.at(it.at[1]).x + y;
+        if b.base1 < 0 && it.at[1] == 0 { b.base1 = c.y + (c.base1 >= 0 ? c.base1 : c.h); }
+        lay_rel(c, aw, ah);
+    }
+    b.base2 = b.base1;
+    _shut(&g);
+}

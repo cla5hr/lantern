@@ -1,0 +1,654 @@
+// Events: EventTarget, the event classes, on… handlers, and dispatching along the tree.
+import "moth/bind_core.tlw";
+
+struct EventInit { x: i32, y: i32, button: i32, buttons: i32, key: str, code: str, key_code: i32, mods: i32, dx: i32, dy: i32, detail: i32, bubbles: bool, cancelable: bool, node: *Node }     // node: the submitter, or the related element
+
+// ---- event objects ---------------------------------------------------------------------------------------
+enum Ef { Bubbles = 1, Cancelable = 2, Composed = 4, Stop = 8, StopNow = 16, Prevented = 32, InPassive = 64, Trusted = 128, Active = 256, Ready = 512 }
+// The fields of the subclasses are in `f`, in the order of the table below (a class starts after its parent's).
+struct JbEvent { type_: PKey, target: Val, current: Val, phase: i32, flags: i32, time: f64, kind: i32, nf: i32, f: [24]Val, path: *Obj }
+struct _Kind { name: str, parent: i32, fields: str }         // name:default; defaults 0 (number), n null, b false, s "", u undefined, a []
+const _KINDS: []_Kind = [
+    _Kind { name: "Event", parent: -1, fields: "" },
+    _Kind { name: "CustomEvent", parent: 0, fields: "detail:n" },
+    _Kind { name: "UIEvent", parent: 0, fields: "view:n detail:0" },
+    _Kind { name: "MouseEvent", parent: 2, fields: "screenX:0 screenY:0 clientX:0 clientY:0 ctrlKey:b shiftKey:b altKey:b metaKey:b button:0 buttons:0 relatedTarget:n movementX:0 movementY:0" },
+    _Kind { name: "WheelEvent", parent: 3, fields: "deltaX:0 deltaY:0 deltaZ:0 deltaMode:0" },
+    _Kind { name: "PointerEvent", parent: 3, fields: "pointerId:0 width:1 height:1 pressure:0 pointerType:s isPrimary:b" },
+    _Kind { name: "KeyboardEvent", parent: 2, fields: "key:s code:s location:0 ctrlKey:b shiftKey:b altKey:b metaKey:b repeat:b isComposing:b charCode:0 keyCode:0" },
+    _Kind { name: "InputEvent", parent: 2, fields: "data:n isComposing:b inputType:s dataTransfer:n" },
+    _Kind { name: "FocusEvent", parent: 2, fields: "relatedTarget:n" },
+    _Kind { name: "CompositionEvent", parent: 2, fields: "data:s" },
+    _Kind { name: "ProgressEvent", parent: 0, fields: "lengthComputable:b loaded:0 total:0" },
+    _Kind { name: "MessageEvent", parent: 0, fields: "data:n origin:s lastEventId:s source:n ports:a" },
+    _Kind { name: "PopStateEvent", parent: 0, fields: "state:n" },
+    _Kind { name: "HashChangeEvent", parent: 0, fields: "oldURL:s newURL:s" },
+    _Kind { name: "StorageEvent", parent: 0, fields: "key:n oldValue:n newValue:n url:s storageArea:n" },
+    _Kind { name: "SubmitEvent", parent: 0, fields: "submitter:n" },
+    _Kind { name: "ErrorEvent", parent: 0, fields: "message:s filename:s lineno:0 colno:0 error:n" },
+    _Kind { name: "PromiseRejectionEvent", parent: 0, fields: "promise:n reason:u" },
+    _Kind { name: "TransitionEvent", parent: 0, fields: "propertyName:s elapsedTime:0 pseudoElement:s" },
+    _Kind { name: "AnimationEvent", parent: 0, fields: "animationName:s elapsedTime:0 pseudoElement:s" },
+    _Kind { name: "ClipboardEvent", parent: 0, fields: "clipboardData:n" },
+    _Kind { name: "DragEvent", parent: 3, fields: "dataTransfer:n" },
+    _Kind { name: "PageTransitionEvent", parent: 0, fields: "persisted:b" },
+    _Kind { name: "BeforeUnloadEvent", parent: 0, fields: "" },
+    _Kind { name: "MediaQueryListEvent", parent: 0, fields: "media:s matches:b" },
+    _Kind { name: "ToggleEvent", parent: 0, fields: "oldState:s newState:s" },
+    _Kind { name: "FormDataEvent", parent: 0, fields: "formData:n" }
+];
+enum Ek { Event = 0, Custom, UI, Mouse, Wheel, Pointer, Key, Input, Focus, Composition, Progress, Message, PopState, HashChange, Storage, Submit, Error, Rejection, Transition, Animation, Clipboard, Drag, PageTransition, BeforeUnload, MediaQuery, Toggle, FormData, Last }
+struct _Field { name: PKey, dflt: i32 }
+struct _KindInfo { proto: *Obj, first: i32, n: i32, at: i32 }            // fields first..first+n are its own; at: where they start in _fields
+var _kinds: [Ek.Last]_KindInfo;
+var _fields: Vec<_Field>;
+var k_handle_event: PKey; var k_aborted: PKey; var k_bubbles: PKey; var k_cancelable: PKey; var k_composed: PKey; var k_capture: PKey; var k_once: PKey; var k_passive: PKey; var k_signal: PKey;
+
+fn _trace_event(o: *Obj) {
+    let e = o.data as *JbEvent;
+    if e == null { return; }
+    gc_mark(e.type_); gc_mark_val(e.target); gc_mark_val(e.current); gc_mark(e.path as *Cell);
+    for i in 0..e.nf { gc_mark_val(e.f[i]); }
+}
+fn _finish_event(o: *Obj) { if o.data != null { free(o.data as *JbEvent); o.data = null; } }
+fn _default(vm: *Vm, d: i32) -> Val {
+    match d { 'n' => return js_null(), 'b' => return js_bool(false), 's' => return js_str(str_empty), 'u' => return undef(), 'a' => return js_obj(arr_new(vm, 0)), else => {} }
+    return js_int(d - '0');
+}
+fn event_new(vm: *Vm, kind: i32, type_: PKey, flags: i32) -> *Obj {
+    let o = obj_with(vm, Hc.Event, _kinds[kind].proto);
+    return _event_setup(vm, o, kind, type_, flags);
+}
+fn _event_setup(vm: *Vm, o: *Obj, kind: i32, type_: PKey, flags: i32) -> *Obj {
+    let e = new JbEvent { type_: type_, target: js_null(), current: js_null(), flags: flags, kind: kind, time: jb_now() };
+    let k = &_kinds[kind];
+    o.data = e;
+    e.nf = k.first + k.n;
+    var q = kind;
+    while q >= 0 { let i = &_kinds[q]; for j in 0..i.n { e.f[i.first + j] = _default(vm, _fields.get(i.at + j).dflt); } q = _KINDS[q].parent; }
+    return o;
+}
+fn jb_event(o: *Obj) -> *JbEvent { return o.data as *JbEvent; }
+fn jb_event_set(vm: *Vm, o: *Obj, name: str, v: Val) {       // sets a field by name
+    let e = jb_event(o); let key = atom(name);
+    var q = e.kind;
+    while q >= 0 { let i = &_kinds[q]; for j in 0..i.n { if _fields.get(i.at + j).name == key { e.f[i.first + j] = v; return; } } q = _KINDS[q].parent; }
+}
+fn _this_event(vm: *Vm, v: Val) -> *JbEvent { if jb_is(v, Hc.Event) { return as_obj(v).data as *JbEvent; } jb_illegal(vm); return null; }
+fn _flag(vm: *Vm, o: Val, k: PKey, bit: i32, flags: *i32) -> bool { let v = get(vm, o, k); if is_exc(v) { return false; } if to_bool(v) { *flags |= bit; } return true; }
+
+fn _event_ctor(vm: *Vm, this: Val, args: []Val) -> Val {
+    let kind = as_int(fn_data(vm));
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    if !jb_need(vm, args, 1) { return exc(); }
+    let proto = proto_from_ctor(vm, _kinds[kind].proto);
+    if proto == null { return exc(); }
+    let t = to_str(vm, args[0]);
+    if t == null { return exc(); }
+    let o = _event_setup(vm, obj_with(vm, Hc.Event, proto), kind, str_atom(t) as PKey, Ef.Ready);
+    let e = jb_event(o);
+    let init = arg(args, 1);
+    if is_nullish(init) { return js_obj(o); }
+    if !is_obj(init) { return throw_type(vm, "The event options must be an object"); }
+    if !_flag(vm, init, k_bubbles, Ef.Bubbles, &e.flags) || !_flag(vm, init, k_cancelable, Ef.Cancelable, &e.flags) || !_flag(vm, init, k_composed, Ef.Composed, &e.flags) { return exc(); }
+    var q = kind;
+    while q >= 0 {
+        let i = &_kinds[q];
+        for j in 0..i.n {
+            let f = _fields.get(i.at + j);
+            let v = get(vm, init, f.name);
+            if is_exc(v) { return v; }
+            if is_undef(v) { continue; }
+            match f.dflt {
+                'n', 'u', 'a' => { e.f[i.first + j] = v; }
+                'b' => { e.f[i.first + j] = js_bool(to_bool(v)); }
+                's' => { let s = to_str(vm, v); if s == null { return exc(); } e.f[i.first + j] = js_str(s); }
+                else => { var d: f64; if !to_num(vm, v, &d) { return exc(); } e.f[i.first + j] = js_num(d == d ? d : 0.0); }
+            }
+        }
+        q = _KINDS[q].parent;
+    }
+    return js_obj(o);
+}
+fn _field_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let i = as_int(fn_data(vm)); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    return (i & 255) < e.nf ? e.f[i & 255] : undef();
+}
+fn _event_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    match what {
+        0 => return js_str(e.type_ as *Str),
+        1 => return e.target,
+        2 => return e.current,
+        3 => return js_int(e.phase),
+        4 => return js_bool((e.flags & Ef.Bubbles) != 0),
+        5 => return js_bool((e.flags & Ef.Cancelable) != 0),
+        6 => return js_bool((e.flags & Ef.Composed) != 0),
+        7 => return js_bool((e.flags & Ef.Prevented) != 0),
+        8 => return js_num(e.time),
+        9 => return js_bool((e.flags & Ef.Trusted) != 0),
+        10 => return js_bool((e.flags & Ef.Stop) != 0),
+        else => return js_bool((e.flags & Ef.Prevented) == 0),
+    }
+    return undef();
+}
+fn _prevent(e: *JbEvent) { if (e.flags & (Ef.Cancelable | Ef.InPassive)) == Ef.Cancelable { e.flags |= Ef.Prevented; } }
+fn _event_set(vm: *Vm, this: Val, args: []Val) -> Val {      // cancelBubble = true, returnValue = false
+    let what = as_int(fn_data(vm)); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    let on = to_bool(arg(args, 0));
+    if what == 10 { if on { e.flags |= Ef.Stop; } } else if !on { _prevent(e); }
+    return undef();
+}
+fn _event_do(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    match what { 0 => { _prevent(e); } 1 => { e.flags |= Ef.Stop; } else => { e.flags |= Ef.Stop | Ef.StopNow; } }
+    return undef();
+}
+fn _composed_path(vm: *Vm, this: Val, args: []Val) -> Val {
+    let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    if e.path == null || is_nullish(e.current) { return js_obj(arr_new(vm, 0)); }
+    let here = js_node(e.current); let r = arr_new(vm, 0);
+    for i in 0..e.path.elen {                    // what stands in closed shadow trees is only for those inside
+        let x = js_node(e.path.elems[i]); var show = true;
+        if x != null { for var q = _root_of(x); q.host != null; q = _root_of(q.host) { if attr_get(q, name_id("shadowrootmode")) == "closed" && (here == null || !deep_contains(q, here)) { show = false; } } }
+        if show { arr_push(r, e.path.elems[i]); }
+    }
+    return js_obj(r);
+}
+fn _init_event(vm: *Vm, this: Val, args: []Val) -> Val {     // initEvent and its relatives: type, bubbles, cancelable, then fields in order
+    let order = fn_data(vm); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    if (e.flags & Ef.Active) != 0 { return undef(); }
+    let t = to_str(vm, arg(args, 0));
+    if t == null { return exc(); }
+    e.type_ = str_atom(t) as PKey;
+    e.flags = (e.flags & Ef.Trusted) | Ef.Ready | (to_bool(arg(args, 1)) ? Ef.Bubbles : 0) | (to_bool(arg(args, 2)) ? Ef.Cancelable : 0);
+    if is_str(order) {
+        var sb: StrBuf; str_out(as_str(order), &sb);
+        var i = 0; var k = 3;
+        loop { let w = jb_word(sb.str(), &i); if w.len == 0 { break; } if k < args.len { jb_event_set(vm, as_obj(this), w, args[k]); } k++; }
+        sb.free();
+    }
+    return undef();
+}
+fn _mouse_pos(vm: *Vm, this: Val, args: []Val) -> Val {      // pageX pageY offsetX offsetY
+    let what = as_int(fn_data(vm)); let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    let first = _kinds[Ek.Mouse].first;
+    let c = e.f[first + 2 + (what & 1)];
+    if !is_num(c) { return c; }
+    var d = as_num(c) + jb_css((what & 1) == 0 ? jb.p.scroll_x : jb.p.scroll_y);
+    if what >= 2 {
+        let n = js_node(e.target);
+        if n != null && n.type_ == NodeType.Element && (n.flags & NF.InDoc) != 0 {
+            jb_layout();
+            var r: RectF; var b: RectF;
+            if node_rect(n, &r) { d -= jb_css((what & 1) == 0 ? r.x : r.y); if node_client(n, &b) { d -= jb_css((what & 1) == 0 ? b.x : b.y); } }
+        }
+    }
+    return js_num(d);
+}
+fn _modifier_state(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf; defer sb.free();
+    if _this_event(vm, this) == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    match sb.str() { "Shift" => return get_named(vm, this, "shiftKey"), "Control" => return get_named(vm, this, "ctrlKey"), "Alt" => return get_named(vm, this, "altKey"), "Meta" => return get_named(vm, this, "metaKey"), else => {} }
+    return js_bool(false);
+}
+fn jb_now() -> f64 { return jb.p.now + (time_us() - jb_clock_us) / 1000.0; }        // ms since the page started, with fractions
+var jb_clock_us: i32;                            // time_us() when page.now was last set
+fn jb_layout() { jb_restyle(); page_update(jb.p); }
+
+// ---- EventTarget -------------------------------------------------------------------------------------------
+fn _target_of(vm: *Vm, v: Val) -> *Obj {         // `this` of addEventListener and so on; undefined means window
+    if is_nullish(v) { return vm.global; }
+    if is_obj(v) { let c = as_obj(v).c.cls; if c == Hc.Node || c == Hc.Window || c == Hc.Target { return as_obj(v); } }
+    jb_illegal(vm);
+    return null;
+}
+fn _target_ctor(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    let proto = proto_from_ctor(vm, jb_proto(Jp.EventTarget));
+    if proto == null { return exc(); }
+    return js_obj(obj_with(vm, Hc.Target, proto));
+}
+fn _need_lis(o: *Obj) -> *JbTarget { if o.aux == 0 { o.aux = (new JbTarget) as i32; } return jb_lis(o); }
+fn _tidy(t: *JbTarget) {
+    if t.busy > 0 { return; }
+    var k = 0;
+    for i in 0..t.lis.len { if (t.lis.data[i].flags & Lf.Gone) == 0 { if k != i { t.lis.data[k] = t.lis.data[i]; } k++; } }
+    t.lis.len = k;
+}
+fn _lis_find(t: *JbTarget, type_: PKey, f: Val, capture: bool) -> *JbLis {
+    if t == null { return null; }
+    for &l in t.lis.items() { if l.type_ == type_ && same_bits(l.f, f) && (l.flags & (Lf.Handler | Lf.Gone)) == 0 && ((l.flags & Lf.Capture) != 0) == capture { return l; } }
+    return null;
+}
+fn _add_listener(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target_of(vm, this);
+    if o == null || !jb_need(vm, args, 2) { return exc(); }
+    let t = to_str(vm, args[0]);
+    if t == null { return exc(); }
+    let type_ = str_atom(t) as PKey; let f = args[1]; let opt = arg(args, 2);
+    var flags = 0; var signal = undef();
+    if is_obj(opt) {
+        var passive = 0;
+        if !_flag(vm, opt, k_capture, Lf.Capture, &flags) || !_flag(vm, opt, k_once, Lf.Once, &flags) || !_flag(vm, opt, k_passive, Lf.Passive, &flags) { return exc(); }
+        signal = get(vm, opt, k_signal);
+        if is_exc(signal) { return signal; }
+        if is_obj(signal) { let a = get(vm, signal, k_aborted); if is_exc(a) { return a; } if to_bool(a) { return undef(); } }
+        else if !is_undef(signal) { return throw_type(vm, "The 'signal' option is not an AbortSignal"); }
+    } else if to_bool(opt) { flags = Lf.Capture; }
+    if is_nullish(f) { return undef(); }
+    if !is_obj(f) { return throw_type(vm, "The listener is not an object"); }
+    if _lis_find(jb_lis(o), type_, f, (flags & Lf.Capture) != 0) != null { return undef(); }
+    _need_lis(o).lis.push(JbLis { type_: type_, f: f, flags: flags });
+    if is_obj(signal) {                          // forget the listener when the signal fires
+        let d = arr_from(vm, [js_obj(o), js_str(type_ as *Str), f, js_bool((flags & Lf.Capture) != 0)]);
+        let s = _target_of(vm, signal);
+        if s == null { return exc(); }
+        _need_lis(s).lis.push(JbLis { type_: atom("abort"), f: closure(vm, "", 0, _abort_listener, js_obj(d)), flags: Lf.Once });
+    }
+    return undef();
+}
+fn _abort_listener(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = as_obj(fn_data(vm)).elems;
+    let o = as_obj(d[0]);
+    let l = _lis_find(jb_lis(o), str_atom(as_str(d[1])) as PKey, d[2], to_bool(d[3]));
+    if l != null { l.flags |= Lf.Gone; _tidy(jb_lis(o)); }
+    return undef();
+}
+fn _remove_listener(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target_of(vm, this);
+    if o == null || !jb_need(vm, args, 2) { return exc(); }
+    let t = to_str(vm, args[0]);
+    if t == null { return exc(); }
+    let opt = arg(args, 2);
+    var flags = 0;
+    if is_obj(opt) { if !_flag(vm, opt, k_capture, Lf.Capture, &flags) { return exc(); } } else if to_bool(opt) { flags = Lf.Capture; }
+    let l = _lis_find(jb_lis(o), str_atom(t) as PKey, args[1], flags != 0);
+    if l != null { l.flags |= Lf.Gone; _tidy(jb_lis(o)); }
+    return undef();
+}
+// document.open(): the window and the document forget who listened, or a load event that writes a page would come again and again.
+fn js_deaf(p: *Page) {
+    let vm = p.vm as *Vm;
+    for o in [vm.global, p.doc.root.wrapper as *Obj] { let t = o == null ? null : jb_lis(o); if t != null { for &l in t.lis.items() { l.flags |= Lf.Gone; } _tidy(t); } }
+}
+fn _dispatch_event(vm: *Vm, this: Val, args: []Val) -> Val {
+    let o = _target_of(vm, this);
+    if o == null { return exc(); }
+    let v = arg(args, 0);
+    if !jb_is(v, Hc.Event) { return throw_type(vm, "The argument is not an Event"); }
+    let e = jb_event(as_obj(v));
+    if (e.flags & Ef.Active) != 0 || (e.flags & Ef.Ready) == 0 { return jb_throw(vm, "InvalidStateError", "The event is already being dispatched or was not initialised"); }
+    e.flags &= ~(Ef.Trusted | Ef.Prevented | Ef.Stop | Ef.StopNow);
+    // a synthetic click works on controls just as a real one does
+    let n = js_node(js_obj(o));
+    if n != null && e.type_ == k_click && e.kind >= Ek.Mouse && e.kind <= Ek.Pointer { return js_bool(jb_click(vm, n, as_obj(v))); }
+    return js_bool(jb_dispatch(vm, o, as_obj(v)));
+}
+var k_click: PKey;
+var jb_click: fn(*Vm, *Node, *Obj) -> bool;      // dispatch a click event with its default action; in bind_html.tlw
+
+// ---- on… handlers ---------------------------------------------------------------------------------------------
+// They take part in the order of listeners from the moment they were first set. Handlers in attributes are compiled
+// when an event of their type arrives for the first time.
+const JB_HANDLERS = "abort animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus focusin focusout formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend search securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitionend transitionstart volumechange waiting wheel";
+const JB_WINDOW_HANDLERS = "afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload";
+fn _handler_find(o: *Obj, type_: PKey) -> *JbLis {
+    let t = jb_lis(o);
+    if t == null { return null; }
+    for &l in t.lis.items() { if l.type_ == type_ && (l.flags & (Lf.Handler | Lf.Gone)) == Lf.Handler { return l; } }
+    return null;
+}
+fn _on_attr(n: *Node, type_: str) -> *Attr {     // the attribute onTYPE of an element
+    if n.attrs == null || (n.doc.page != null && !n.doc.scripting) { return null; }
+    var b: [40]u8;
+    if type_.len > 36 { return null; }
+    b[0] = 'o'; b[1] = 'n';
+    memcopy(&b[2], type_, type_.len);
+    let id = name_find(b[..type_.len + 2]);
+    return id < 0 ? null : attr_find(n, id);
+}
+// Brings the handler of an element in line with its attribute. `n` may be the body for handlers of the window.
+fn _sync_handler(vm: *Vm, o: *Obj, n: *Node, type_: PKey) {
+    let t = type_ as *Str;
+    if str_wide(t) { return; }
+    let name = slice_of(str_flat(t).p, t.len);
+    let a = _on_attr(n, name);
+    let h = _handler_find(o, type_);
+    if a == null { if h != null && (h.flags & Lf.FromAttr) != 0 { h.f = js_null(); h.src = null; h.flags &= ~Lf.FromAttr; } return; }
+    if h != null && h.src == a.value.ptr { return; }
+    let win = o == vm.global && name == "error";
+    var sb: StrBuf; defer sb.free();             // names mean properties of the element first, then of its form, then of the document
+    if n != null && o != vm.global { sb.add("with(document)with(this.form||{})with(this){"); sb.add(a.value); sb.add("\n}"); } else { sb.add(a.value); }
+    var f = compile_function(vm, win ? "event, source, lineno, colno, error" : "event", sb.str(), name, 0);
+    if is_exc(f) { jb_report(vm); f = js_null(); }
+    if h != null { h.f = f; h.src = a.value.ptr; h.flags |= Lf.FromAttr; }
+    else { _need_lis(o).lis.push(JbLis { type_: type_, f: f, flags: Lf.Handler | Lf.FromAttr, src: a.value.ptr }); }
+}
+fn _body_window(o: *Obj, type_: str) -> bool {   // does <body on…> mean the window for this type?
+    match type_ { "blur", "error", "focus", "load", "resize", "scroll" => return true, else => {} }
+    var i = 0;
+    loop { let w = jb_word(JB_WINDOW_HANDLERS, &i); if w.len == 0 { return false; } if w == type_ { return true; } }
+}
+fn _handler_owner(vm: *Vm, this: Val, type_: PKey, n: **Node) -> *Obj {        // where handler `type_` of this lives; *n: element with the attribute
+    let o = _target_of(vm, this);
+    if o == null { return null; }
+    *n = null;
+    let e = js_node(js_obj(o));
+    if e != null && e.type_ == NodeType.Element { *n = e; if is_tag(e, Tag.Body) && e.doc == jb.p.doc && _body_window(o, slice_of((type_ as *Str).p, (type_ as *Str).len)) { return vm.global; } }
+    else if o == vm.global && jb.p.doc != null { *n = jb.p.doc.body; }
+    return o;
+}
+fn _handler_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let type_ = str_atom(as_str(fn_data(vm))) as PKey;
+    var n: *Node;
+    let o = _handler_owner(vm, this, type_, &n);
+    if o == null { return exc(); }
+    if n != null && (o != vm.global || _body_window(o, slice_of((type_ as *Str).p, (type_ as *Str).len))) { _sync_handler(vm, o, n, type_); }
+    let h = _handler_find(o, type_);
+    return h == null ? js_null() : h.f;
+}
+fn _handler_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let type_ = str_atom(as_str(fn_data(vm))) as PKey;
+    var n: *Node;
+    let o = _handler_owner(vm, this, type_, &n);
+    if o == null { return exc(); }
+    let v = arg(args, 0);
+    let f = is_obj(v) ? v : js_null();
+    let a = n == null ? null : _on_attr(n, slice_of((type_ as *Str).p, (type_ as *Str).len));
+    let src = a == null ? null as *u8 : a.value.ptr;
+    let h = _handler_find(o, type_);
+    if h != null && !is_obj(h.f) && is_obj(f) { h.flags |= Lf.Gone; _tidy(jb_lis(o)); jb_lis(o).lis.push(JbLis { type_: type_, f: f, flags: Lf.Handler, src: src }); }     // set again: now it comes last
+    else if h != null { h.f = f; h.src = src; h.flags &= ~Lf.FromAttr; }
+    else if is_obj(f) || src != null { _need_lis(o).lis.push(JbLis { type_: type_, f: f, flags: Lf.Handler, src: src }); }
+    return undef();
+}
+fn jb_handlers(vm: *Vm, names: str, protos: []*Obj) {        // on… properties, the same functions on all the given objects
+    var i = 0;
+    loop {
+        let w = jb_word(names, &i);
+        if w.len == 0 { return; }
+        var nm: StrBuf; format(&nm, "on", w);
+        jb_accessor(vm, protos[0], nm.str(), _handler_get, _handler_set, js_str(atom(w) as *Str));
+        let a = protos[0].slots[own_find(protos[0], atom(nm.str()))].ptr as *Accessor;
+        for j in 1..protos.len { def_accessor(protos[j], atom(nm.str()), a.get, a.set, Pa.Enum | Pa.Config); }
+        nm.free();
+    }
+}
+
+// ---- dispatch ------------------------------------------------------------------------------------------------------
+fn _listens(vm: *Vm, o: *Obj, type_: PKey) -> bool { let t = jb_lis(o); if t == null { return false; } for &l in t.lis.items() { if l.type_ == type_ && (l.flags & Lf.Gone) == 0 { return true; } } return false; }
+fn _type_text(type_: PKey) -> str { let t = str_flat(type_ as *Str); return str_wide(t) ? "" : slice_of(t.p, t.len); }
+// Does anything on the way from n to the window care about this type? Saves making events nobody sees.
+fn jb_heard(vm: *Vm, n: *Node, type_: PKey) -> bool {
+    let name = _type_text(type_);
+    var x = n;
+    while x != null {
+        if x.wrapper != null && _listens(vm, x.wrapper as *Obj, type_) { return true; }
+        if x.type_ == NodeType.Element && _on_attr(x, name) != null { return true; }
+        x = _up(x);
+    }
+    return _listens(vm, vm.global, type_) || (jb.p.doc != null && jb.p.doc.body != null && _on_attr(jb.p.doc.body, name) != null);
+}
+fn _invoke(vm: *Vm, o: *Obj, ev: *Obj, phase: i32, capture: bool) {
+    let e = jb_event(ev);
+    if (e.flags & Ef.Stop) != 0 { return; }
+    let t = jb_lis(o);
+    if t == null { return; }
+    e.current = js_obj(o); e.phase = phase;
+    let n = t.lis.len;                           // listeners added meanwhile wait for the next event
+    t.busy++;
+    for i in 0..n {
+        let l = t.lis.data + i;
+        if l.type_ != e.type_ || (l.flags & Lf.Gone) != 0 || ((l.flags & Lf.Capture) != 0) != capture || !is_obj(l.f) { continue; }
+        let f = l.f; let flags = l.flags;
+        if (flags & Lf.Once) != 0 { l.flags |= Lf.Gone; }
+        if (flags & Lf.Passive) != 0 { e.flags |= Ef.InPassive; }
+        if (flags & Lf.Handler) != 0 {
+            if !callable(f) { continue; }
+            var r = undef();
+            if e.kind == Ek.Error && o == vm.global { r = jb_call(vm, f, js_obj(o), [e.f[0], e.f[1], e.f[2], e.f[3], e.f[4]]); if r.len == Vt.Bool && to_bool(r) { e.flags |= Ef.Prevented; } }
+            else { r = jb_call(vm, f, js_obj(o), [js_obj(ev)]); if (r.len == Vt.Bool && !to_bool(r)) || (e.kind == Ek.BeforeUnload && !is_nullish(r)) { _prevent(e); } }
+        } else if callable(f) { jb_call(vm, f, js_obj(o), [js_obj(ev)]); }
+        else {
+            jb_enter();
+            let h = get(vm, f, k_handle_event);
+            if is_exc(h) || (!callable(h) && is_exc(throw_type(vm, "handleEvent is not a function"))) { jb_report(vm); }
+            else { jb_call(vm, h, f, [js_obj(ev)]); }
+            jb_leave(vm);
+        }
+        e.flags &= ~Ef.InPassive;
+        if (e.flags & Ef.StopNow) != 0 { break; }
+    }
+    t.busy--;
+    if t.busy == 0 { _tidy(t); }
+}
+// Sends ev to o (a node, the window or any other target). False if its default action was prevented.
+// Shadow trees: an event that is "composed" leaves them, and whoever hears it outside sees the host as its target.
+fn _root_of(n: *Node) -> *Node { var x = n; while x.parent != null { x = x.parent; } return x; }
+fn _up(x: *Node) -> *Node { return x.slot_of != null ? x.slot_of : x.host != null ? x.host : x.parent; }
+fn deep_contains(root: *Node, n: *Node) -> bool { var r = _root_of(n); while r != root && r.host != null { r = _root_of(r.host); } return r == root; }       // root: of a tree
+fn jb_retarget(a: *Node, b: *Node) -> *Node {    // what somebody at b may know of a
+    var x = a;
+    while x != null { let r = _root_of(x); if r.host == null || deep_contains(r, b) { break; } x = r.host; }
+    return x;
+}
+fn _related(e: *JbEvent) -> *Val { return e.kind == Ek.Focus ? &e.f[_kinds[Ek.Focus].first] : e.kind >= Ek.Mouse && e.kind <= Ek.Pointer ? &e.f[_kinds[Ek.Mouse].first + 10] : null; }
+fn _dispatch_deep(vm: *Vm, n: *Node, ev: *Obj) -> bool {
+    let e = jb_event(ev); slots_update(n.doc);
+    let path = arr_new(vm, 0); var at: Vec<*Node>; defer at.free();        // at: the nodes of path, null for the window
+    let rel = _related(e); let other = rel == null ? null : js_node(*rel); let top = _root_of(n); var x = n;
+    e.target = js_wrap(vm, n);
+    if other != null && other != n && jb_retarget(other, n) == n { return true; }              // only moved about inside n
+    while x != null {
+        arr_push(path, js_wrap(vm, x)); at.push(x);
+        if x.type_ == NodeType.Element { _sync_handler(vm, x.wrapper as *Obj, x, e.type_); }
+        if x == jb.p.doc.root && e.type_ != k_load { arr_push(path, js_obj(vm.global)); at.push(null); if x.doc.body != null && _body_window(vm.global, _type_text(e.type_)) { _sync_handler(vm, vm.global, x.doc.body, e.type_); } }
+        if x == top && x.host != null && (e.flags & Ef.Composed) == 0 { break; }
+        let next = _up(x);
+        if next != null && other != null && !deep_contains(top, next) && jb_retarget(other, next) == next { break; }
+        x = next;
+    }
+    e.path = path; e.flags |= Ef.Active;
+    let outer = jb.event; jb.event = ev;
+    for turn in 0..2 {
+        for k in 0..at.len {
+            let i = turn == 0 ? at.len - 1 - k : k; let c = at.get(i) != null ? at.get(i) : jb.p.doc.root;
+            let t = jb_retarget(n, c); let here = t == at.get(i);
+            if turn == 1 && !here && (e.flags & Ef.Bubbles) == 0 { continue; }
+            e.target = js_wrap(vm, t); if other != null { *rel = js_wrap(vm, jb_retarget(other, c)); }
+            _invoke(vm, as_obj(path.elems[i]), ev, here ? 2 : turn == 0 ? 1 : 3, turn == 0);
+        }
+    }
+    jb.event = outer;
+    let last = jb_retarget(n, at.get(at.len - 1) != null ? at.get(at.len - 1) : jb.p.doc.root);
+    if shadow_root(last) != null { e.target = js_null(); if other != null { *rel = js_null(); } } else { e.target = js_wrap(vm, last); }
+    e.flags &= ~(Ef.Active | Ef.Stop | Ef.StopNow); e.phase = 0; e.current = js_null(); e.path = null;
+    return (e.flags & Ef.Prevented) == 0;
+}
+fn jb_dispatch(vm: *Vm, o: *Obj, ev: *Obj) -> bool {
+    let e = jb_event(ev);
+    let n = o.c.cls == Hc.Node ? o.data as *Node : null as *Node;
+    if n != null && n.doc.shadowed { return _dispatch_deep(vm, n, ev); }
+    let path = arr_new(vm, 0);                   // from the target outwards
+    if n == null { arr_push(path, js_obj(o)); if o == vm.global && jb.p.doc != null && jb.p.doc.body != null && _body_window(o, _type_text(e.type_)) { _sync_handler(vm, o, jb.p.doc.body, e.type_); } }
+    else {
+        var x = n;
+        while x != null {
+            arr_push(path, js_wrap(vm, x));
+            if x.type_ == NodeType.Element { _sync_handler(vm, x.wrapper as *Obj, x, e.type_); }
+            if x.parent == null && x.type_ == NodeType.Document && x == jb.p.doc.root && e.type_ != k_load { arr_push(path, js_obj(vm.global)); if x.doc.body != null && _body_window(vm.global, _type_text(e.type_)) { _sync_handler(vm, vm.global, x.doc.body, e.type_); } }
+            x = x.parent;
+        }
+    }
+    e.target = o == vm.global && e.type_ == k_load && (e.flags & Ef.Trusted) != 0 ? js_wrap(vm, jb.p.doc.root) : js_obj(o);     // by an old custom the window's load event is about the document
+    e.path = path; e.flags |= Ef.Active;
+    let outer = jb.event;
+    jb.event = ev;
+    for var i = path.elen - 1; i >= 0; i-- { _invoke(vm, as_obj(path.elems[i]), ev, i == 0 ? 2 : 1, true); }
+    for i in 0..path.elen { if i > 0 && (e.flags & Ef.Bubbles) == 0 { break; } _invoke(vm, as_obj(path.elems[i]), ev, i == 0 ? 2 : 3, false); }
+    jb.event = outer;
+    e.flags &= ~(Ef.Active | Ef.Stop | Ef.StopNow); e.phase = 0; e.current = js_null(); e.path = null;
+    return (e.flags & Ef.Prevented) == 0;
+}
+var k_load: PKey;
+
+fn _on_error(vm: *Vm, err: Val, msg: str, file: str, line: i32) -> bool {
+    let t = atom("error");
+    if !jb_heard(vm, null, t) { return false; }
+    let ev = event_new(vm, Ek.Error, t, Ef.Cancelable | Ef.Trusted | Ef.Ready);
+    let e = jb_event(ev);
+    e.f[0] = js_text(msg); e.f[1] = js_text(file); e.f[2] = js_int(line); e.f[4] = err;
+    return !jb_dispatch(vm, vm.global, ev);
+}
+
+// A rejected promise nobody listens to, after all jobs are done.
+fn jb_rejected(vm: *Vm, p: *Obj) {
+    let why = promise_result(p);
+    if jb_heard(vm, null, atom("unhandledrejection")) {
+        let ev = event_new(vm, Ek.Rejection, atom("unhandledrejection"), Ef.Cancelable | Ef.Trusted | Ef.Ready);
+        let e = jb_event(ev); let at = _kinds[Ek.Rejection].first;
+        e.f[at] = js_obj(p); e.f[at + 1] = why;
+        if !jb_dispatch(vm, vm.global, ev) { return; }
+    }
+    var sb: StrBuf; var t: StrBuf; error_text(vm, why, &sb);
+    format(&t, "Uncaught (in promise) ", str_starts(sb.str(), "Uncaught ") ? sb.str()[9..] : sb.str());
+    jb_log(2, t.str());
+    sb.free(); t.free();
+}
+
+// ---- events made by the browser --------------------------------------------------------------------------------------
+fn _kind_for(name: str) -> i32 {
+    match name {
+        "click", "dblclick", "mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave", "contextmenu", "auxclick" => return Ek.Mouse,
+        "pointerdown", "pointerup", "pointermove", "pointerover", "pointerout", "pointerenter", "pointerleave", "pointercancel" => return Ek.Pointer,
+        "wheel" => return Ek.Wheel,
+        "keydown", "keyup", "keypress" => return Ek.Key,
+        "input", "beforeinput" => return Ek.Input,
+        "focus", "blur", "focusin", "focusout" => return Ek.Focus,
+        "hashchange" => return Ek.HashChange, "popstate" => return Ek.PopState, "submit" => return Ek.Submit, "error" => return Ek.Event,
+        "pageshow", "pagehide" => return Ek.PageTransition, "beforeunload" => return Ek.BeforeUnload, "toggle", "beforetoggle" => return Ek.Toggle,
+        "resize", "scroll" => return name == "resize" ? Ek.UI : Ek.Event,
+        else => {}
+    }
+    return Ek.Event;
+}
+fn _bubbles(name: str) -> bool {                 // for events that come without an EventInit
+    match name { "focus", "blur", "load", "error", "mouseenter", "mouseleave", "pointerenter", "pointerleave", "scroll", "resize", "abort", "toggle", "invalid" => return false, else => {} }
+    return true;
+}
+var jb_submitter: *Node;                         // the button behind the submit event that comes next
+fn jb_make_event(vm: *Vm, name: str, i: *EventInit) -> *Obj {
+    let kind = _kind_for(name);
+    var flags = Ef.Trusted | Ef.Ready;
+    if i != null { flags |= (i.bubbles ? Ef.Bubbles : 0) | (i.cancelable ? Ef.Cancelable : 0); }
+    else { if _bubbles(name) { flags |= Ef.Bubbles; } if kind == Ek.Mouse || kind == Ek.Key || name == "submit" || name == "reset" || name == "beforeunload" || name == "invalid" { flags |= Ef.Cancelable; } }
+    if (kind >= Ek.Mouse && kind <= Ek.Input) || kind == Ek.Focus { if !str_ends(name, "enter") && !str_ends(name, "leave") { flags |= Ef.Composed; } }
+    let o = event_new(vm, kind, atom(name), flags);
+    let e = jb_event(o);
+    if kind >= Ek.UI && kind <= Ek.Focus { e.f[0] = js_obj(vm.global); }
+    if kind == Ek.Submit { e.f[_kinds[Ek.Submit].first] = i != null && i.node != null ? js_wrap(vm, i.node) : js_wrap(vm, jb_submitter); }
+    if i == null { return o; }
+    if i.node != null && kind == Ek.Focus { e.f[_kinds[Ek.Focus].first] = js_wrap(vm, i.node); }
+    if i.node != null && kind >= Ek.Mouse && kind <= Ek.Pointer { e.f[_kinds[Ek.Mouse].first + 10] = js_wrap(vm, i.node); }
+    if kind >= Ek.UI && kind <= Ek.Focus { e.f[1] = js_int(i.detail); }
+    let sh = js_bool((i.mods & Mod.Shift) != 0); let ct = js_bool((i.mods & Mod.Ctrl) != 0); let al = js_bool((i.mods & Mod.Alt) != 0); let me = js_bool((i.mods & Mod.Meta) != 0);
+    if kind == Ek.Mouse || kind == Ek.Wheel || kind == Ek.Pointer {
+        let m = &e.f[_kinds[Ek.Mouse].first];
+        let x = js_int(jb_css(i.x) as i32); let y = js_int(jb_css(i.y) as i32);
+        m[0] = x; m[1] = y; m[2] = x; m[3] = y;
+        m[4] = ct; m[5] = sh; m[6] = al; m[7] = me; m[8] = js_int(i.button); m[9] = js_int(i.buttons);
+        m[11] = js_int(kind == Ek.Wheel ? 0 : i.dx); m[12] = js_int(kind == Ek.Wheel ? 0 : i.dy);
+        if kind == Ek.Wheel { let w = &e.f[_kinds[Ek.Wheel].first]; w[0] = js_int(i.dx); w[1] = js_int(i.dy); }
+        if kind == Ek.Pointer { let w = &e.f[_kinds[Ek.Pointer].first]; w[0] = js_int(1); w[3] = js_num(i.buttons != 0 ? 0.5 : 0.0); w[4] = js_text("mouse"); w[5] = js_bool(true); }
+    } else if kind == Ek.Key {
+        let k = &e.f[_kinds[Ek.Key].first];
+        k[0] = js_text(i.key); k[1] = js_text(i.code); k[3] = ct; k[4] = sh; k[5] = al; k[6] = me; k[7] = js_bool((i.mods & Mod.Repeat) != 0);
+        k[9] = js_int(name == "keypress" ? i.key_code : 0); k[10] = js_int(i.key_code);
+    } else if kind == Ek.Input {
+        let k = &e.f[_kinds[Ek.Input].first];
+        k[0] = i.key.len > 0 ? js_text(i.key) : js_null(); k[2] = js_text(i.code.len > 0 ? i.code : i.key.len > 0 ? "insertText" : "");
+    }
+    return o;
+}
+fn _which(vm: *Vm, this: Val, args: []Val) -> Val {          // UIEvent.which
+    let e = _this_event(vm, this);
+    if e == null { return exc(); }
+    if e.kind == Ek.Key { let k = &e.f[_kinds[Ek.Key].first]; return k[10]; }
+    if e.kind >= Ek.Mouse && e.kind <= Ek.Pointer { let b = e.f[_kinds[Ek.Mouse].first + 8]; return is_int(b) ? js_int(as_int(b) + 1) : js_int(0); }
+    return js_int(0);
+}
+
+const _TARGET: []Fd = [
+    Fd { name: "addEventListener", argc: 2, f: _add_listener, set: null },
+    Fd { name: "removeEventListener", argc: 2, f: _remove_listener, set: null },
+    Fd { name: "dispatchEvent", argc: 1, f: _dispatch_event, set: null }
+];
+fn events_init(vm: *Vm) {
+    k_handle_event = keep_key("handleEvent"); k_aborted = keep_key("aborted"); k_bubbles = keep_key("bubbles"); k_cancelable = keep_key("cancelable"); k_composed = keep_key("composed");
+    k_capture = keep_key("capture"); k_once = keep_key("once"); k_passive = keep_key("passive"); k_signal = keep_key("signal"); k_click = keep_key("click"); k_load = keep_key("load");
+    jb_error_event = _on_error;
+    vm.classes[Hc.Event].trace = _trace_event; vm.classes[Hc.Event].finish = _finish_event;
+    let t = jb_iface(vm, "EventTarget", null, _target_ctor, 0);
+    jb.proto[Jp.EventTarget] = t;
+    jb_install(vm, t, _TARGET);
+    _fields.clear();
+    for i, &k in _KINDS {
+        let q = &_kinds[i];
+        q.first = k.parent < 0 ? 0 : _kinds[k.parent].first + _kinds[k.parent].n; q.at = _fields.len; q.n = 0;
+        q.proto = jb_iface(vm, k.name, k.parent < 0 ? null : _kinds[k.parent].proto, _event_ctor, i == 0 ? 1 : 1);
+        func_data(jb_ctor(q.proto)).data = js_int(i);
+        keep_cell(q.proto as *Cell);
+        var j = 0;
+        loop {
+            let w = jb_word(k.fields, &j);
+            if w.len == 0 { break; }
+            let c = str_find_char(w, ':', 0);
+            _fields.push(_Field { name: keep_key(w[..c]), dflt: w[c + 1] });
+            jb_accessor(vm, q.proto, w[..c], _field_get, null, js_int(q.first + q.n));
+            q.n++;
+        }
+    }
+    let e = _kinds[0].proto;
+    jb.proto[Jp.Event] = e;
+    var i = 0; var k = 0;
+    loop {
+        let w = jb_word("type target currentTarget eventPhase bubbles cancelable composed defaultPrevented timeStamp isTrusted cancelBubble returnValue", &i);
+        if w.len == 0 { break; }
+        jb_accessor(vm, e, w, _event_get, k >= 10 ? _event_set : null as Native, js_int(k));
+        k++;
+    }
+    jb_accessor(vm, e, "srcElement", _event_get, null, js_int(1));
+    def(e, atom("preventDefault"), closure(vm, "preventDefault", 0, _event_do, js_int(0)), Pa.All);
+    def(e, atom("stopPropagation"), closure(vm, "stopPropagation", 0, _event_do, js_int(1)), Pa.All);
+    def(e, atom("stopImmediatePropagation"), closure(vm, "stopImmediatePropagation", 0, _event_do, js_int(2)), Pa.All);
+    def(e, atom("composedPath"), js_obj(native_new(vm, "composedPath", 0, _composed_path)), Pa.All);
+    def(e, atom("initEvent"), js_obj(native_new(vm, "initEvent", 1, _init_event)), Pa.All);
+    jb_consts(e, "NONE CAPTURING_PHASE AT_TARGET BUBBLING_PHASE", 0);
+    def(_kinds[Ek.Custom].proto, atom("initCustomEvent"), closure(vm, "initCustomEvent", 1, _init_event, js_text("detail")), Pa.All);
+    def(_kinds[Ek.UI].proto, atom("initUIEvent"), closure(vm, "initUIEvent", 1, _init_event, js_text("view detail")), Pa.All);
+    jb_accessor(vm, _kinds[Ek.UI].proto, "which", _which, null, undef());
+    let m = _kinds[Ek.Mouse].proto;
+    def(m, atom("initMouseEvent"), closure(vm, "initMouseEvent", 1, _init_event, js_text("view detail screenX screenY clientX clientY ctrlKey altKey shiftKey metaKey button relatedTarget")), Pa.All);
+    i = 0; k = 0;
+    loop { let w = jb_word("pageX pageY offsetX offsetY layerX layerY", &i); if w.len == 0 { break; } jb_accessor(vm, m, w, _mouse_pos, null, js_int(k)); k++; }
+    jb_accessor(vm, m, "x", _field_get, null, js_int(_kinds[Ek.Mouse].first + 2)); jb_accessor(vm, m, "y", _field_get, null, js_int(_kinds[Ek.Mouse].first + 3));
+    let gm = js_obj(native_new(vm, "getModifierState", 1, _modifier_state));
+    def(m, atom("getModifierState"), gm, Pa.All); def(_kinds[Ek.Key].proto, atom("getModifierState"), gm, Pa.All);
+    def(_kinds[Ek.Key].proto, atom("initKeyboardEvent"), closure(vm, "initKeyboardEvent", 1, _init_event, js_text("view key location ctrlKey altKey shiftKey metaKey")), Pa.All);
+    jb_consts(_kinds[Ek.Wheel].proto, "DOM_DELTA_PIXEL DOM_DELTA_LINE DOM_DELTA_PAGE", 0);
+    jb_consts(_kinds[Ek.Key].proto, "DOM_KEY_LOCATION_STANDARD DOM_KEY_LOCATION_LEFT DOM_KEY_LOCATION_RIGHT DOM_KEY_LOCATION_NUMPAD", 0);
+}
+fn event_proto(kind: i32) -> *Obj { return _kinds[kind].proto; }
+fn event_kind(name: str) -> i32 {                // document.createEvent: class names in any case, with or without s
+    for i, &k in _KINDS { if str_eq_fold(k.name, name) || (name.len == k.name.len + 1 && to_lower(name[name.len - 1]) == 's' && str_eq_fold(k.name, name[..k.name.len])) { return i; } }
+    if str_eq_fold(name, "HTMLEvents") || str_eq_fold(name, "SVGEvents") { return 0; }
+    return -1;
+}

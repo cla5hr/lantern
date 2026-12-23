@@ -1,0 +1,448 @@
+// Drawing for web pages: rounded boxes, borders, shadows, gradients, layers. All on opaque
+// surfaces: instead of transparent layers, the pixels underneath are kept and mixed back in.
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "moth/layout.tlw";
+import "moth/canvas.tlw";
+
+struct Radii { x: [4]f64, y: [4]f64, any: bool }           // tl tr br bl
+fn radii_of(s: *Style, w: f64, h: f64, out: *Radii) {
+    out.any = false;
+    for i in 0..4 {
+        out.x[i] = max(len_of(&s.radius[i], w), 0.0); out.y[i] = max(len_of(s.radius_v != null ? s.radius_v + i : &s.radius[i], h), 0.0);
+        if s.radius[i].kind != LenKind.Px || out.x[i] < 0.5 || out.y[i] < 0.5 { out.x[i] = 0; out.y[i] = 0; } else { out.any = true; }
+    }
+    if !out.any { return; }
+    var k = 1.0;                                 // too large radii shrink together
+    let sums: [4]f64 = [out.x[0] + out.x[1], out.x[3] + out.x[2], out.y[0] + out.y[3], out.y[1] + out.y[2]];
+    for i in 0..4 { let room = i < 2 ? w : h; if sums[i] > room && sums[i] > 0 { k = min(k, room / sums[i]); } }
+    if k < 1 { for i in 0..4 { out.x[i] *= k; out.y[i] *= k; } }
+}
+fn radii_inset(r: *Radii, t: f64, e: f64, b: f64, l: f64) {           // radii of the edge inside a border (negative: outside)
+    let dx: [4]f64 = [l, e, e, l]; let dy: [4]f64 = [t, t, b, b];
+    for i in 0..4 { if r.x[i] > 0 && r.y[i] > 0 { r.x[i] = max(r.x[i] - dx[i], 0.0); r.y[i] = max(r.y[i] - dy[i], 0.0); if r.x[i] <= 0 || r.y[i] <= 0 { r.x[i] = 0; r.y[i] = 0; } } }
+}
+// How much of pixel (i, j), counted from the corner, lies inside the curve: 0..256.
+fn round_cover(rx: f64, ry: f64, i: i32, j: i32) -> i32 {
+    let dx = rx - i - 0.5; let dy = ry - j - 0.5;
+    if dx <= 0 || dy <= 0 { return 256; }
+    let u = dx / rx; let v = dy / ry;
+    let q = u * u + v * v;
+    if q < 0.0001 { return 256; }
+    let k = sqrt(dx * dx + dy * dy) * (1 / sqrt(q) - 1) + 0.5;
+    return k <= 0 ? 0 : k >= 1 ? 256 : (k * 256) as i32;
+}
+fn px_put(g: *Gfx, x: i32, y: i32, c: u32) {        // one pixel, by its alpha
+    let px = x + g.ox; let py = y + g.oy;
+    let a = c >> 24;
+    if a == 0 || !rect_has(&g.clip, px, py) { return; }
+    let p = g.s.px + (py * g.s.stride + px);
+    *p = a == 255 ? c : blend(*p, c, a + (a >> 7));
+}
+fn visible_in(g: *Gfx, x: i32, y: i32, w: i32, h: i32) -> bool { return x + g.ox < g.clip.x + g.clip.w && x + g.ox + w > g.clip.x && y + g.oy < g.clip.y + g.clip.h && y + g.oy + h > g.clip.y; }
+// The visible part of the box x, y, w, h, from its corner (sizes may be enormous).
+fn _shown(g: *Gfx, x: i32, y: i32, w: i32, h: i32) -> Rect { let r = rect_and(rect(g.clip.x - g.ox, g.clip.y - g.oy, g.clip.w, g.clip.h), rect(x, y, w, h)); return rect(r.x - x, r.y - y, r.w, r.h); }
+// Where a row at depth e meets the curve: everything before the result is outside it.
+fn _enter(rx: f64, ry: f64, e: i32) -> i32 { let v = (ry - e - 0.5) / ry; if v <= 0 { return 0; } if v >= 1 { return floor(rx) as i32; } return max(floor(rx * (1 - sqrt(1 - v * v))) as i32 - 2 - ceil(rx / ry) as i32, 0); }
+fn fill_round(g: *Gfx, x: i32, y: i32, w: i32, h: i32, r: *Radii, c: u32) {
+    if (c >> 24) == 0 || w <= 0 || h <= 0 { return; }
+    if !r.any { g.fill(x, y, w, h, c); return; }
+    let top = min(ceil(max(r.y[0], r.y[1])) as i32, h); let bot = min(ceil(max(r.y[2], r.y[3])) as i32, h - top);
+    g.fill(x, y + top, w, h - top - bot, c);
+    let q0 = _shown(g, x, y, w, h);
+    for j in q0.y..q0.y + q0.h {
+        if j >= top && j < h - bot { continue; }
+        let li = j < r.y[0] ? 0 : 3; let ri = j < r.y[1] ? 1 : 2; let le = li == 0 ? j : h - 1 - j; let re = ri == 1 ? j : h - 1 - j;
+        var a = q0.x; var b = q0.x + q0.w;
+        if r.x[li] > a && le < r.y[li] { a = max(a, _enter(r.x[li], r.y[li], le)); }
+        if r.x[ri] > w - b && re < r.y[ri] { b = min(b, w - _enter(r.x[ri], r.y[ri], re)); }
+        while a < b && r.x[li] > a { let q = round_cover(r.x[li], r.y[li], a, le); if q >= 256 { break; } px_put(g, x + a, y + j, shade(c, q)); a++; }
+        while b > a && r.x[ri] > w - b { let q = round_cover(r.x[ri], r.y[ri], w - b, re); if q >= 256 { break; } b--; px_put(g, x + b, y + j, shade(c, q)); }
+        g.fill(x + a, y + j, b - a, 1, c);
+    }
+}
+
+// ---- keeping what is underneath -------------------------------------------------------------------------
+// Cuts whatever is painted between begin and end to a rounded shape: the corners are saved
+// first and put back afterwards where they lie outside the curve.
+struct Corners { px: [4][]u32, r: [4]Rect, x: i32, y: i32, w: i32, h: i32, rad: Radii }
+fn corners_begin(g: *Gfx, x: i32, y: i32, w: i32, h: i32, r: *Radii) -> *Corners {
+    if !r.any || !visible_in(g, x, y, w, h) { return null; }
+    let c = new Corners { x: x, y: y, w: w, h: h, rad: *r };
+    for i in 0..4 {
+        let cw = min(ceil(r.x[i]) as i32, w); let ch = min(ceil(r.y[i]) as i32, h);
+        let q = rect_and(g.clip, rect((i == 0 || i == 3 ? x : x + w - cw) + g.ox, (i < 2 ? y : y + h - ch) + g.oy, cw, ch));
+        c.r[i] = q;
+        if q.w <= 0 || q.h <= 0 { continue; }
+        c.px[i] = new [q.w * q.h]u32;
+        for j in 0..q.h { memcopy(c.px[i].ptr + j * q.w, g.s.px + ((q.y + j) * g.s.stride + q.x), q.w * 4); }
+    }
+    return c;
+}
+fn corners_end(g: *Gfx, c: *Corners) {
+    if c == null { return; }
+    for i in 0..4 {
+        let q = c.r[i];
+        if c.px[i].len == 0 { continue; }
+        for j in 0..q.h { for k in 0..q.w {
+            let px = q.x + k - g.ox - c.x; let py = q.y + j - g.oy - c.y;
+            let a = round_cover(c.rad.x[i], c.rad.y[i], i == 0 || i == 3 ? px : c.w - 1 - px, i < 2 ? py : c.h - 1 - py);
+            if a >= 256 { continue; }
+            let p = g.s.px + ((q.y + j) * g.s.stride + q.x + k);
+            *p = blend(c.px[i][j * q.w + k], *p, a as u32);
+        } }
+        free(c.px[i]);
+    }
+    free(c);
+}
+// Group opacity: paints over a copy of the background, then mixes the two.
+struct Under { px: []u32, r: Rect }
+// What effects may still cost in this painting, in pixels touched: a page with endless layers, shadows and filters on top of
+// each other is painted without the last of them, but painted. paint_page fills it up. under_bytes: held by nested layers.
+var fx_left: f64;
+var _under_bytes: i32;
+fn fx_may(pixels: f64) -> bool { if fx_left < pixels { return false; } fx_left -= pixels; return true; }
+fn under_begin(g: *Gfx, x: i32, y: i32, w: i32, h: i32) -> Under {
+    var u: Under;
+    u.r = rect_and(g.clip, rect(x + g.ox, y + g.oy, w, h));
+    if u.r.w <= 0 || u.r.h <= 0 { u.r.w = 0; return u; }
+    let n = u.r.w * u.r.h;
+    if _under_bytes + n * 4 > 48 << 20 || !image_room(n * 4.0) || !fx_may(n * 3.0) { return u; }
+    u.px = new [n]u32; _under_bytes += n * 4;
+    for j in 0..u.r.h { memcopy(u.px.ptr + j * u.r.w, g.s.px + ((u.r.y + j) * g.s.stride + u.r.x), u.r.w * 4); }
+    return u;
+}
+fn under_end(g: *Gfx, u: *Under, opacity: f64) {
+    if u.px.len == 0 { return; }
+    let k = (max(min(opacity, 1.0), 0.0) * 256) as u32;
+    for j in 0..u.r.h {
+        let d = g.s.px + ((u.r.y + j) * g.s.stride + u.r.x); let s = u.px.ptr + j * u.r.w;
+        for i in 0..u.r.w { let a = s[i]; let b = d[i]; if a != b { d[i] = blend(a, b, k); } }
+    }
+    under_free(u);
+}
+fn under_free(u: *Under) { _under_bytes -= u.px.len * 4; free(u.px); }
+
+// ---- shadows ---------------------------------------------------------------------------------------------------
+// A blurred corner is worked out once and kept; the rest of a shadow follows from its four corners.
+struct _Mask { blur: f64, rx: f64, ry: f64, nx: i32, ny: i32, b: i32, px: []u8, f: []u8 }          // px: cover of the shape, from b pixels outside its corner; f: along a straight edge
+var _masks: Vec<*_Mask>;
+var _mask_bytes: i32;
+fn _soft(d: f64, blur: f64) -> f64 {             // d: distance outside a straight edge
+    if blur < 0.5 { return max(min(0.5 - d, 1.0), 0.0); }
+    let t = 0.5 - d / (2 * blur);
+    return t <= 0 ? 0.0 : t >= 1 ? 1.0 : t * t * (3 - 2 * t);
+}
+fn _mask_for(blur: f64, rx: f64, ry: f64) -> *_Mask {
+    for m in _masks.items() { if m.blur == blur && m.rx == rx && m.ry == ry { return m; } }
+    let b = blur < 0.5 ? 0 : ceil(blur) as i32;
+    let m = new _Mask { blur: blur, rx: rx, ry: ry, b: b, nx: max(b * 2 + ceil(rx) as i32, 1), ny: max(b * 2 + ceil(ry) as i32, 1) };
+    fx_left -= m.nx as f64 * m.ny * (rx > 0 && b > 0 ? 60 : 1);
+    m.px = new [m.nx * m.ny]u8; m.f = new [b * 2 + 1]u8;
+    _masks.push(m); _mask_bytes += m.nx * m.ny;
+    for i in 0..b * 2 { m.f[i] = rint(_soft(b - i - 0.5, blur) * 255) as i32; }
+    m.f[b * 2] = 255;
+    if rx <= 0 || ry <= 0 { for j in 0..m.ny { for i in 0..m.nx { m.px[j * m.nx + i] = m.f[min(i, b * 2)] * m.f[min(j, b * 2)] / 255; } } return m; }
+    if b == 0 { for j in 0..m.ny { for i in 0..m.nx { m.px[j * m.nx + i] = min(round_cover(rx, ry, i, j), 255); } } return m; }
+    // rows of the shape, each blurred sideways, are added up with the weights of the blur
+    let step = max(blur / 10, 1.0); let n = (blur / step) as i32 * 2 + 1;
+    let wt = new [n]f64; var sum = 0.0;
+    for k in 0..n { let t = 0.5 + (k - n / 2) * step / (2 * blur); wt[k] = max(t * (1 - t), 0.0); sum += wt[k]; }
+    let row = new [m.nx]f64;
+    for j in 0..m.ny {
+        memfill(row.ptr as *u8, 0, m.nx * 8);
+        for k in 0..n {
+            let y = j + 0.5 - b + (k - n / 2) * step;
+            if y < 0 || wt[k] <= 0 { continue; }
+            let q = y < ry ? (ry - y) / ry : 0.0; let edge = rx - rx * sqrt(max(1 - q * q, 0.0));
+            let w = wt[k] / sum;
+            for i in 0..m.nx { let t = 0.5 + (i + 0.5 - b - edge) / (2 * blur); if t > 0 { row[i] += t >= 1 ? w : w * t * t * (3 - 2 * t); } }
+        }
+        for i in 0..m.nx { m.px[j * m.nx + i] = min(rint(row[i] * 255), 255.0) as i32; }
+    }
+    free(wt); free(row);
+    return m;
+}
+struct _Blur { x: i32, y: i32, w: i32, h: i32, m: [4]*_Mask, b: i32, c: Rect, row: []u8, al: []u32, key: i32, sl: i32, sr: i32, st: i32, sb: i32 }     // a blurred rounded box; c: the part wanted; s…: where one corner's part ends and the next one's begins, along each side
+fn _split(n: i32, a: f64, b: f64) -> i32 { let k = (n + 1) / 2; let r = ceil(a) as i32; return r > k ? r : n - ceil(b) as i32 < k ? max(n - ceil(b) as i32, 0) : k; }
+fn _blur_box(q: *_Blur, r: *Radii, grow: f64, blur: f64) {
+    if _mask_bytes > 4 << 20 || _masks.len > 200 { for m in _masks.items() { free(m.px); free(m.f); free(m); } _masks.clear(); _mask_bytes = 0; }
+    for k in 0..4 {
+        var rx = r.x[k]; var ry = r.y[k];
+        if rx <= 0 || ry <= 0 { rx = 0; ry = 0; } else { rx = max(rx + grow, 0.0); ry = max(ry + grow, 0.0); }
+        q.m[k] = _mask_for(blur, min(min(rx, q.w as f64), 1000.0), min(min(ry, q.h as f64), 1000.0));
+    }
+    q.sl = _split(q.h, q.m[0].ry, q.m[3].ry); q.sr = _split(q.h, q.m[1].ry, q.m[2].ry); q.st = _split(q.w, q.m[0].rx, q.m[1].rx); q.sb = _split(q.w, q.m[3].rx, q.m[2].rx);
+    q.b = q.m[3].b; q.row = new [q.c.w]u8; q.al = new [q.c.w]u32; q.key = -1;
+}
+// q.row = cover 0..255 of row y, except for its columns no0..no1, which nobody will look at; a: the alpha of the shadow,
+// q.al = what that makes of the cover, for blend.
+fn _blur_row(q: *_Blur, y: i32, a: u32, no0: i32, no1: i32) {
+    let b = q.b; let top = y - q.y + b; let end = q.h - 1 + b * 2 - top;           // rows from where the blur begins, above and below
+    if top < 0 || end < 0 { if q.key != -2 { memfill(q.row.ptr, 0, q.row.len); memfill32(q.al.ptr, 0, q.al.len); q.key = -2; } return; }
+    let ll = y - q.y >= q.sl; let rl = y - q.y >= q.sr;
+    let l = q.m[ll ? 3 : 0]; let r = q.m[rl ? 2 : 1];
+    let vl = min(ll ? end : top, l.ny - 1); let vr = min(rl ? end : top, r.ny - 1);
+    let fl = min(ll ? top : end, b * 2); let fr = min(rl ? top : end, b * 2);
+    let key = vl == l.ny - 1 && vr == r.ny - 1 && fl == b * 2 && fr == b * 2 ? (ll ? 1 : 0) + (rl ? 2 : 0) : -1;
+    if key >= 0 && key == q.key { return; }
+    q.key = key;
+    let lr = l.px.ptr + vl * l.nx; let rr = r.px.ptr + vr * r.nx;
+    let half = ll ? q.sb : q.st; let small = q.w < b * 2; let fy = min(l.f[fl], l.f[fr]) as i32;
+    let n = q.row.len; let off = q.c.x - q.x; let mid = max(min(half - off, n), 0);           // from mid on the right corners count
+    if small {
+        for i in 0..n {
+            let d = off + i; var k = 0;
+            let u = d < half ? d + b : q.w - 1 - d + b;
+            if u >= 0 {
+                k = d < half ? lr[min(u, l.nx - 1)] as i32 : rr[min(u, r.nx - 1)] as i32;
+                let uf = q.w - 1 + b * 2 - u; if uf < b * 2 { k = k * l.f[max(uf, 0)] / 255; }
+                if fy < 255 { k = k * fy / 255; }
+            }
+            q.row[i] = k;
+        }
+    } else {
+        // the left corner, a part where nothing changes, the right corner
+        let e0 = max(min(l.nx - 1 - b - off, mid), 0); let e1 = min(max(q.w + b - r.nx - off, mid), n);
+        let row = q.row.ptr; let p = lr + (off + b); let z = rr + (q.w - 1 + b - off);
+        for i in max(-off - b, 0)..e0 { row[i] = p[i] as i32 * fy / 255; }
+        for i in 0..min(-off - b, e0) { row[i] = 0; }
+        if mid > e0 { memfill(row + e0, lr[l.nx - 1] as i32 * fy / 255, mid - e0); }
+        if e1 > mid { memfill(row + mid, rr[r.nx - 1] as i32 * fy / 255, e1 - mid); }
+        let over = q.w + b - off;                // the first column behind the end
+        for i in e1..min(over, n) { row[i] = *(z - i) as i32 * fy / 255; }
+        for i in max(over, e1)..n { row[i] = 0; }
+    }
+    let skip = key < 0; let al = q.al.ptr; let row = q.row.ptr;
+    for i in 0..(skip ? no0 : n) { let k = row[i] as u32 * a / 255; al[i] = k + (k >> 7); }
+    if skip { for i in no1..n { let k = row[i] as u32 * a / 255; al[i] = k + (k >> 7); } }
+}
+fn _lay(d: *u32, al: *u32, n: i32, c: u32) {     // colour c over n pixels, as blend does it
+    let c0 = c & 0xFF00FF; let c1 = c & 0xFF00;
+    for i in 0..n {
+        let k = al[i];
+        if k != 0 { let o = d[i]; let m = 256 - k; d[i] = 0xFF000000 | (c0 * k + (o & 0xFF00FF) * m >> 8 & 0xFF00FF) | (c1 * k + (o & 0xFF00) * m >> 8 & 0xFF00); }
+    }
+}
+// The shadow outside the box x, y, w, h.
+fn draw_shadow(g: *Gfx, x: i32, y: i32, w: i32, h: i32, r: *Radii, s: *Shadow) {
+    let a = s.color >> 24;
+    if a == 0 { return; }
+    let blur = min(s.blur as f64, 300.0); let sp = rint(s.spread as f64) as i32;
+    var q = _Blur { x: x + rint(s.x as f64) as i32 - sp, y: y + rint(s.y as f64) as i32 - sp, w: w + sp * 2, h: h + sp * 2 };
+    if q.w <= 0 || q.h <= 0 { return; }
+    let b = blur < 0.5 ? 0 : ceil(blur) as i32;
+    q.c = rect_and(rect(g.clip.x - g.ox, g.clip.y - g.oy, g.clip.w, g.clip.h), rect(q.x - b, q.y - b, q.w + b * 2, q.h + b * 2));
+    if q.c.w <= 0 || q.c.h <= 0 || (q.c.x >= x + ceil(max(r.x[0], r.x[3])) as i32 && q.c.x + q.c.w <= x + w - ceil(max(r.x[1], r.x[2])) as i32 && q.c.y >= y && q.c.y + q.c.h <= y + h) { return; }
+    if !fx_may(q.c.w as f64 * q.c.h) { return; }
+    _blur_box(&q, r, sp as f64, blur);
+    var ri = 0; for k in 0..4 { ri = max(ri, max(ceil(r.x[k]) as i32, ceil(r.y[k]) as i32)); }
+    let c = q.c; let col = s.color;
+    for j in 0..c.h {
+        let py = c.y + j;
+        let d = g.s.px + ((py + g.oy) * g.s.stride + c.x + g.ox);
+        let inside = py >= y && py < y + h;
+        var skip0 = c.w; var skip1 = c.w;        // the part under the box itself
+        if inside { let e = py < y + ri || py >= y + h - ri ? min(ri, w / 2) : 0; skip0 = min(max(x + e - c.x, 0), c.w); skip1 = max(min(x + w - e - c.x, c.w), skip0); }
+        if skip0 == 0 && skip1 == c.w { continue; }
+        _blur_row(&q, py, a, skip0, skip1);
+        if !inside || ri == 0 || (py >= y + ri && py < y + h - ri) || skip0 >= c.w { _lay(d, q.al.ptr, skip0, col); _lay(d + skip1, q.al.ptr + skip1, c.w - skip1, col); continue; }
+        for var i = 0; i < c.w; i++ {
+            if i == skip0 { if skip1 >= c.w { break; } if skip1 > skip0 { i = skip1; } }
+            var k = q.row[i] as u32 * a / 255;
+            if k == 0 { continue; }
+            let px = c.x + i;                    // not under the rounded corner
+            if px >= x && px < x + w {
+                var cover = 256;
+                for z in 0..4 {
+                    let u = z == 1 || z == 2 ? x + w - 1 - px : px - x; let v = z >= 2 ? y + h - 1 - py : py - y;
+                    if u < r.x[z] && v < r.y[z] { cover = round_cover(r.x[z], r.y[z], u, v); break; }
+                }
+                k = k * (256 - cover) >> 8;
+            }
+            if k > 0 { d[i] = blend(d[i], col, k + (k >> 7)); }
+        }
+    }
+    free(q.al);
+    free(q.row);
+}
+// Inside the padding box x, y, w, h.
+fn draw_inset_shadow(g: *Gfx, x: i32, y: i32, w: i32, h: i32, r: *Radii, s: *Shadow) {
+    let a = s.color >> 24;
+    let blur = min(s.blur as f64, 300.0); let sp = rint(s.spread as f64) as i32;
+    var q = _Blur { x: x + rint(s.x as f64) as i32 + sp, y: y + rint(s.y as f64) as i32 + sp, w: max(w - sp * 2, 0), h: max(h - sp * 2, 0) };
+    let c = rect_and(rect(g.clip.x - g.ox, g.clip.y - g.oy, g.clip.w, g.clip.h), rect(x, y, w, h));
+    if c.w <= 0 || c.h <= 0 || a == 0 || !fx_may(c.w as f64 * c.h) { return; }
+    q.c = c;
+    _blur_box(&q, r, -sp as f64, blur);
+    for j in 0..c.h {
+        let d = g.s.px + ((c.y + j + g.oy) * g.s.stride + c.x + g.ox);
+        _blur_row(&q, c.y + j, a, c.w, c.w);
+        for i in 0..c.w { let k = (255 - q.row[i]) as u32 * a / 255; if k > 0 { d[i] = blend(d[i], s.color, k + (k >> 7)); } }
+    }
+    free(q.row); free(q.al);
+}
+
+// ---- borders ----------------------------------------------------------------------------------------------------
+struct Border { w: [4]i32, s: [4]i32, c: [4]u32 }          // top right bottom left
+fn _dark(c: u32) -> u32 { return (c & 0xFF000000) | (((c & 0xFF) * 5 / 9)) | (((c >> 8 & 0xFF) * 5 / 9) << 8) | (((c >> 16 & 0xFF) * 5 / 9) << 16); }
+fn _light(c: u32) -> u32 { return (c & 0xFFFFFF) < 0x202020 ? (c & 0xFF000000) | 0x808080 : c; }
+// Colour of side i of a 3-D style; outer: the outer half of groove and ridge.
+fn _side(b: *Border, i: i32, outer: bool) -> u32 {
+    let c = b.c[i]; let first = i == 0 || i == 3;
+    match b.s[i] {
+        BorderStyle.Inset => return first ? _dark(c) : _light(c),
+        BorderStyle.Outset => return first ? _light(c) : _dark(c),
+        BorderStyle.Groove => return first == outer ? _dark(c) : _light(c),
+        BorderStyle.Ridge => return first == outer ? _light(c) : _dark(c),
+        else => return c
+    }
+}
+fn _dashes(g: *Gfx, x: i32, y: i32, n: i32, w: i32, down: bool, dot: bool, joined: bool, c: u32) {    // along n pixels, w thick; joined: there is a dot in the corners
+    if n <= 0 { return; }
+    let on = dot ? w : max(w * 2, 3); let off = dot ? w : max(w, 2);
+    if joined {
+        let m = max((n - off + (on + off) / 2) / (on + off), 0); let gap = (n - m * on) as f64 / (m + 1);
+        let see = _shown(g, x, y, down ? w : n, down ? n : w); let s0 = down ? see.y : see.x; let s1 = s0 + (down ? see.h : see.w);
+        for i in max(floor((s0 - on) / (gap + on)) as i32 - 1, 0)..min(ceil(s1 / (gap + on)) as i32 + 1, m) { let at = rint(gap + i * (gap + on)) as i32; if w > 2 { g.disc((down ? x : x + at) + w / 2.0, (down ? y + at : y) + w / 2.0, w / 2.0, c); } else if down { g.fill(x, y + at, w, on, c); } else { g.fill(x + at, y, on, w, c); } }
+        return;
+    }
+    let k = max((n + off) / (on + off), 1);      // whole number of dashes, gaps stretched
+    let see = _shown(g, x, y, down ? w : n, down ? n : w); let s0 = down ? see.y : see.x; let s1 = s0 + (down ? see.h : see.w); let step = k > 1 ? (n - on) as f64 / (k - 1) : 1.0;
+    for i in max(floor((s0 - on) / step) as i32 - 1, 0)..min(ceil(s1 / step) as i32 + 1, k) {
+        let at = k > 1 ? rint((n - on) * i as f64 / (k - 1)) as i32 : 0; let m = min(on, n - at);
+        if dot && w > 2 { g.disc((down ? x : x + at) + w / 2.0, (down ? y + at : y) + w / 2.0, w / 2.0, c); }
+        else if down { g.fill(x, y + at, w, m, c); } else { g.fill(x + at, y, m, w, c); }
+    }
+}
+fn border_line(g: *Gfx, b: *Border, i: i32, x: i32, y: i32, n: i32) { _line_of(g, b, i, x, y, n, false); }
+fn _line_of(g: *Gfx, b: *Border, i: i32, x: i32, y: i32, n: i32, joined: bool) {       // side i between the corners; x, y: its upper left
+    let w = b.w[i];
+    if w <= 0 || n <= 0 { return; }
+    let down = i == 1 || i == 3;
+    match b.s[i] {
+        BorderStyle.None, BorderStyle.Hidden => {}
+        BorderStyle.Dashed, BorderStyle.Dotted => _dashes(g, x, y, n, w, down, b.s[i] == BorderStyle.Dotted, joined && b.s[i] == BorderStyle.Dotted, b.c[i]),
+        BorderStyle.Double => {
+            let t = max((w + 1) / 3, 1);
+            if w < 3 { if down { g.fill(x, y, w, n, b.c[i]); } else { g.fill(x, y, n, w, b.c[i]); } return; }
+            if down { g.fill(x, y, t, n, b.c[i]); g.fill(x + w - t, y, t, n, b.c[i]); } else { g.fill(x, y, n, t, b.c[i]); g.fill(x, y + w - t, n, t, b.c[i]); }
+        }
+        BorderStyle.Groove, BorderStyle.Ridge => {
+            let t = w / 2; let first = i == 0 || i == 3;
+            let a = _side(b, i, first); let z = _side(b, i, !first);
+            if down { g.fill(x, y, t, n, a); g.fill(x + t, y, w - t, n, z); } else { g.fill(x, y, n, t, a); g.fill(x, y + t, n, w - t, z); }
+        }
+        else => { if down { g.fill(x, y, w, n, _side(b, i, true)); } else { g.fill(x, y, n, w, _side(b, i, true)); } }
+    }
+}
+// A round corner whose two sides look alike, in a style that isn't solid.
+fn _round_corner(g: *Gfx, b: *Border, k: i32, x: i32, y: i32, cw: i32, ch: i32, rx: f64, ry: f64, bw: f64, bh: f64, hs: i32, vs: i32, oval: bool) {            // oval: no straight parts between the corners
+    let style = b.s[hs]; let c = b.c[hs];
+    let left = k == 0 || k == 3; let top = k < 2;
+    let see = _shown(g, x, y, cw, ch);
+    let i0 = left ? see.x : cw - see.x - see.w; let i1 = i0 + see.w; let j0 = top ? see.y : ch - see.y - see.h; let j1 = j0 + see.h;
+    if style == BorderStyle.Double {
+        let t = floor((bw + 1) / 3) / bw;
+        for j in j0..j1 { for i in i0..i1 {
+            let a = round_cover(rx, ry, i, j) - _inner(rx, ry, bw * t, bh * t, i, j) + _inner(rx, ry, bw * (1 - t), bh * (1 - t), i, j) - _inner(rx, ry, bw, bh, i, j);
+            if a > 0 { px_put(g, left ? x + i : x + cw - 1 - i, top ? y + j : y + ch - 1 - j, shade(c, min(a, 256))); }
+        } }
+        return;
+    }
+    let mx = rx - bw / 2; let my = ry - bh / 2;  // the middle of the line
+    let len = 1.5708 * sqrt((mx * mx + my * my) / 2);
+    let dot = style == BorderStyle.Dotted; let wide = (bw + bh) / 2;
+    let on = dot ? wide : max(wide * 2, 3.0); let off = dot ? wide : max(wide, 2.0);
+    let n = oval ? max(rint(len / (on + off)) as i32, 1) - 1 : max(rint((len - off) / (on + off)) as i32, 0);
+    if dot && wide > 2 {
+        let ends = oval && (k == 0 || k == 2) ? 1 : 0;
+        for i in 1 - ends..n + 1 + ends {
+            let a = 1.5708 * i as f64 / (n + 1);
+            var sn = 0.0; var cs = 0.0; sin_cos(a, &sn, &cs);
+            let px = rx - mx * cs; let py = ry - my * sn;
+            g.disc(left ? x + px : x + cw - px, top ? y + py : y + ch - py, wide / 2, c);
+        }
+        return;
+    }
+    let step = oval ? len / (n + 1) : (len + on) / (n + 1);             // gap, dash, gap, dash … gap; an oval has half dashes at the ends
+    for j in j0..j1 { for i in i0..i1 {
+        let cover = round_cover(rx, ry, i, j) - _inner(rx, ry, bw, bh, i, j);
+        if cover <= 0 { continue; }
+        let s = cv_atan2((ry - j - 0.5) / my, (rx - i - 0.5) / mx) / 1.5708 * len + (oval ? on / 2 : on);
+        let q = s - floor(s / step) * step;      // 0..on: dash
+        let part = max(min(min(q + 0.5, on - q + 0.5), 1.0), step - q < 0.5 ? q - step + 0.5 : 0.0);
+        if part > 0 { px_put(g, left ? x + i : x + cw - 1 - i, top ? y + j : y + ch - 1 - j, shade(c, (cover * part) as i32)); }
+    } }
+}
+fn _inner(rx: f64, ry: f64, dx: f64, dy: f64, i: i32, j: i32) -> i32 {       // cover of the shape inset by dx, dy
+    if i + 1 <= dx || j + 1 <= dy { return 0; }
+    if dx == floor(dx) && dy == floor(dy) { return round_cover(rx - dx, ry - dy, i - dx as i32, j - dy as i32); }
+    var n = 0;
+    for v in 0..4 { for u in 0..4 {
+        let a = i + (u + 0.5) / 4; let c = j + (v + 0.5) / 4;
+        if a < dx || c < dy { continue; }
+        let p = max(rx - a, 0.0) / (rx - dx); let q = max(ry - c, 0.0) / (ry - dy);
+        if p * p + q * q <= 1 { n += 16; }
+    } }
+    return n;
+}
+// One corner: k = 0 tl, 1 tr, 2 br, 3 bl. cw, ch: size of its area; r: outer radii.
+fn _corner(g: *Gfx, b: *Border, k: i32, x: i32, y: i32, cw: i32, ch: i32, r: *Radii, oval: bool) {
+    if cw <= 0 || ch <= 0 || !visible_in(g, x, y, cw, ch) { return; }
+    let hs = k < 2 ? 0 : 2; let vs = k == 0 || k == 3 ? 3 : 1;           // the horizontal and the vertical side
+    let bw = b.w[vs]; let bh = b.w[hs];
+    let rx = r.x[k]; let ry = r.y[k];
+    let ix = max(rx - bw, 0.0); let iy = max(ry - bh, 0.0);
+    let see = _shown(g, x, y, cw, ch); let flip = k == 1 || k == 2; let flop = k >= 2;            // visible part, counted from the outer corner
+    let i0 = flip ? cw - see.x - see.w : see.x; let i1 = i0 + see.w; let j0 = flop ? ch - see.y - see.h : see.y; let j1 = j0 + see.h;
+    if rx <= 0 && bw == bh && bw > 2 && b.s[hs] == BorderStyle.Dotted && b.s[vs] == BorderStyle.Dotted && b.c[hs] == b.c[vs] { g.disc(x + bw / 2.0, y + bh / 2.0, bw / 2.0, b.c[hs]); return; }
+    if ix >= 1 && iy >= 1 && bw > 0 && bh > 0 && b.s[hs] == b.s[vs] && b.c[hs] == b.c[vs] && (b.s[hs] == BorderStyle.Dashed || b.s[hs] == BorderStyle.Dotted || (b.s[hs] == BorderStyle.Double && bw >= 3 && bh >= 3)) {
+        _round_corner(g, b, k, x, y, cw, ch, rx, ry, bw as f64, bh as f64, hs, vs, oval);
+        return;
+    }
+    for j in j0..j1 { for i in i0..i1 {
+        var cover = rx > 0 ? round_cover(rx, ry, i, j) : 256;
+        if i >= bw && j >= bh {
+            if ix <= 0 || iy <= 0 { continue; }
+            cover -= round_cover(ix, iy, i - bw, j - bh);
+        }
+        if cover <= 0 { continue; }
+        // which side? the diagonal runs from the outer to the inner corner
+        var t = 1.0;                             // 1: all horizontal side
+        if bw > 0 && bh > 0 { let d = ((i + 0.5) * bh - (j + 0.5) * bw) / sqrt(bw as f64 * bw + bh as f64 * bh); t = max(min(d + 0.5, 1.0), 0.0); } else if bh <= 0 { t = 0; }
+        let depth_h = rx > 0 ? i >= bw && j >= bh : false;
+        let outer = !depth_h && (t >= 0.5 ? j * 2 < bh : i * 2 < bw);
+        if b.s[hs] == BorderStyle.Double || b.s[vs] == BorderStyle.Double {          // skip the middle third
+            let q = bw >= 3 ? i >= (bw + 1) / 3 && (i < bw - (bw + 1) / 3) : false; let p = bh >= 3 ? j >= (bh + 1) / 3 && j < bh - (bh + 1) / 3 : false;
+            if rx <= 0 && ((q && j >= (bh + 1) / 3) || (p && i >= (bw + 1) / 3)) { continue; }
+        }
+        let ca = b.s[hs] > BorderStyle.Hidden ? _side(b, hs, outer) : 0; let cb = b.s[vs] > BorderStyle.Hidden ? _side(b, vs, outer) : 0;
+        let px = k == 0 || k == 3 ? x + i : x + cw - 1 - i; let py = k < 2 ? y + j : y + ch - 1 - j;
+        if ca == cb { px_put(g, px, py, shade(ca, cover)); continue; }
+        let th = (t * 256) as i32;
+        if (ca >> 24) == 255 && (cb >> 24) == 255 { px_put(g, px, py, shade(cb, cover)); px_put(g, px, py, shade(ca, cover * th >> 8)); }
+        else { px_put(g, px, py, shade(cb, cover * (256 - th) >> 8)); px_put(g, px, py, shade(ca, cover * th >> 8)); }
+    } }
+}
+fn draw_border(g: *Gfx, x: i32, y: i32, w: i32, h: i32, b: *Border, r: *Radii) {
+    if w <= 0 || h <= 0 || !visible_in(g, x, y, w, h) { return; }
+    var plain = !r.any;
+    for i in 0..4 { if b.w[i] > 0 && (b.s[i] != BorderStyle.Solid || b.c[i] != b.c[0]) || (b.w[i] > 0) != (b.w[0] > 0) { plain = false; } }
+    if plain {
+        if b.w[0] <= 0 { return; }
+        g.fill(x, y, w, b.w[0], b.c[0]); g.fill(x, y + h - b.w[2], w, b.w[2], b.c[0]);
+        g.fill(x, y + b.w[0], b.w[3], h - b.w[0] - b.w[2], b.c[0]); g.fill(x + w - b.w[1], y + b.w[0], b.w[1], h - b.w[0] - b.w[2], b.c[0]);
+        return;
+    }
+    var cw: [4]i32; var ch: [4]i32;
+    for k in 0..4 { cw[k] = max(ceil(r.x[k]) as i32, b.w[k == 0 || k == 3 ? 3 : 1]); ch[k] = max(ceil(r.y[k]) as i32, b.w[k < 2 ? 0 : 2]); }
+    let oval = b.s[0] != BorderStyle.Double && max(max(w - cw[0] - cw[1], w - cw[2] - cw[3]), max(h - ch[0] - ch[3], h - ch[1] - ch[2])) < b.w[0];
+    _corner(g, b, 0, x, y, cw[0], ch[0], r, oval); _corner(g, b, 1, x + w - cw[1], y, cw[1], ch[1], r, oval);
+    _corner(g, b, 2, x + w - cw[2], y + h - ch[2], cw[2], ch[2], r, oval); _corner(g, b, 3, x, y + h - ch[3], cw[3], ch[3], r, oval);
+    let joined = !r.any && b.s[0] == BorderStyle.Dotted && b.s[1] == BorderStyle.Dotted && b.s[2] == BorderStyle.Dotted && b.s[3] == BorderStyle.Dotted && min(min(b.w[0], b.w[1]), min(b.w[2], b.w[3])) > 0;
+    _line_of(g, b, 0, x + cw[0], y, w - cw[0] - cw[1], joined);
+    _line_of(g, b, 2, x + cw[3], y + h - b.w[2], w - cw[3] - cw[2], joined);
+    _line_of(g, b, 3, x, y + ch[0], h - ch[0] - ch[3], joined);
+    _line_of(g, b, 1, x + w - b.w[1], y + ch[1], h - ch[1] - ch[2], joined);
+}

@@ -1,0 +1,1383 @@
+// The 2D canvas: paths, anti-aliased filling, strokes, paints, text and compositing. There is no
+// JavaScript in here (that is moth/bind_canvas.tlw), so it can be used and tested by itself.
+// Pixels are 0xAABBGGRR with straight (not premultiplied) alpha, the layout of ImageData.
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "lib/glyph_join.tlw";
+import "moth/dom.tlw";
+
+// ---- trigonometry and matrices ---------------------------------------------------------------
+const CV_PI = 3.141592653589793;
+fn cv_sincos(x: f64, s: *f64, c: *f64) {
+    let n = rint(x * 0.6366197723675814);
+    let r = x - n * 1.5707963267341256 - n * 6.077100506506192e-11;
+    let z = r * r;
+    let sn = r + r * z * (-0.16666666666666666 + z * (0.008333333333333333 + z * (-0.0001984126984126984 + z * (2.7557319223985893e-6 + z * (-2.505210838544172e-8 + z * (1.6059043836821613e-10 - z * 7.647163731819816e-13))))));
+    let cs = 1 + z * (-0.5 + z * (0.041666666666666664 + z * (-0.001388888888888889 + z * (2.48015873015873e-5 + z * (-2.755731922398589e-7 + z * (2.08767569878681e-9 - z * 1.1470745597729725e-11))))));
+    match to_int32(n) & 3 {
+        0 => { *s = sn; *c = cs; }
+        1 => { *s = cs; *c = -sn; }
+        2 => { *s = -sn; *c = -cs; }
+        else => { *s = -cs; *c = sn; }
+    }
+}
+fn cv_atan2(y: f64, x: f64) -> f64 {
+    let ax = abs(x); let ay = abs(y);
+    if ax == 0 && ay == 0 { return 0; }
+    var t = min(ax, ay) / max(ax, ay);
+    var base = 0.0;
+    if t > 0.4142135623730950 { t = (t - 1) / (t + 1); base = CV_PI / 4; }
+    t = t / (1 + sqrt(1 + t * t));               // halves the angle; the series is short after that
+    let z = t * t;
+    var a = 0.0;
+    for var k = 23; k >= 1; k -= 2 { a = ((k & 2) != 0 ? -1.0 : 1.0) / k + a * z; }
+    a = base + 2 * t * a;
+    if ay > ax { a = CV_PI / 2 - a; }
+    if x < 0 { a = CV_PI - a; }
+    return y < 0 ? -a : a;
+}
+struct CvMat { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }         // x' = ax + cy + e, y' = bx + dy + f
+fn cvm_id() -> CvMat { return CvMat { a: 1, d: 1 }; }
+fn cvm_mul(m: *CvMat, n: *CvMat) -> CvMat {      // first n, then m
+    return CvMat { a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f };
+}
+fn cvm_inv(m: *CvMat, out: *CvMat) -> bool {     // false: can't be undone
+    let det = m.a * m.d - m.b * m.c;
+    if det == 0 || det - det != 0 { return false; }
+    *out = CvMat { a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det };
+    return true;
+}
+fn cvm_x(m: *CvMat, x: f64, y: f64) -> f64 { return m.a * x + m.c * y + m.e; }
+fn cvm_y(m: *CvMat, x: f64, y: f64) -> f64 { return m.b * x + m.d * y + m.f; }
+
+// ---- paths -------------------------------------------------------------------------------------
+enum CvCmd { Move = 0, Line, Quad, Cubic, Close }
+struct CvPath { cmds: Vec<u8>, pts: Vec<f64>, x: f64, y: f64, sx: f64, sy: f64 }   // x, y: current point; sx, sy: start of the subpath
+impl CvPath {
+    fn _p(self, x: f64, y: f64) { self.pts.push(x); self.pts.push(y); self.x = x; self.y = y; }
+    fn move_to(self, x: f64, y: f64) {
+        if self.cmds.len > 0 && *self.cmds.last() == CvCmd.Move { self.pts.len -= 2; self.cmds.len--; }
+        self.cmds.push(CvCmd.Move); self._p(x, y); self.sx = x; self.sy = y;
+    }
+    fn _start(self, x: f64, y: f64) {            // makes sure there is a subpath to add to
+        if self.cmds.len == 0 { self.move_to(x, y); }
+        else if *self.cmds.last() == CvCmd.Close { self.move_to(self.sx, self.sy); }
+    }
+    fn line_to(self, x: f64, y: f64) { let first = self.cmds.len == 0; self._start(x, y); if !first { self.cmds.push(CvCmd.Line); self._p(x, y); } }
+    fn quad_to(self, cx: f64, cy: f64, x: f64, y: f64) { self._start(cx, cy); self.cmds.push(CvCmd.Quad); self._p(cx, cy); self._p(x, y); }
+    fn cubic_to(self, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) { self._start(ax, ay); self.cmds.push(CvCmd.Cubic); self._p(ax, ay); self._p(bx, by); self._p(x, y); }
+    fn close(self) { if self.cmds.len == 0 || *self.cmds.last() == CvCmd.Close { return; } self.cmds.push(CvCmd.Close); self.x = self.sx; self.y = self.sy; }
+    fn clear(self) { self.cmds.clear(); self.pts.clear(); }
+    fn free(self) { self.cmds.free(); self.pts.free(); }
+    // Elliptical arc in the coordinates before m. Joined to the current point by a line.
+    fn arc(self, m: *CvMat, x: f64, y: f64, rx: f64, ry: f64, rot: f64, a0: f64, a1: f64, ccw: bool) {
+        var sweep = a1 - a0;
+        let full = 2 * CV_PI;
+        if !ccw { if sweep >= full { sweep = full; } else { sweep -= floor(sweep / full) * full; } }
+        else if -sweep >= full { sweep = -full; } else { sweep = -sweep; sweep -= floor(sweep / full) * full; sweep = -sweep; }
+        var sr: f64; var cr: f64; cv_sincos(rot, &sr, &cr);
+        let u = CvMat { a: cr * rx, b: sr * rx, c: -sr * ry, d: cr * ry, e: x, f: y };     // unit circle -> user space
+        let t = cvm_mul(m, &u);
+        var s: f64; var c: f64; cv_sincos(a0, &s, &c);
+        self.line_to(cvm_x(&t, c, s), cvm_y(&t, c, s));
+        if rx == 0 && ry == 0 { return; }
+        let n = ceil(abs(sweep) / (CV_PI / 4) - 1e-9) as i32;
+        if n == 0 { return; }
+        let step = sweep / n;
+        var hs: f64; var hc: f64; cv_sincos(step / 4, &hs, &hc);
+        let k = 4.0 / 3 * hs / hc;
+        for i in 1..n + 1 {
+            var s1: f64; var c1: f64; cv_sincos(i == n ? a0 + sweep : a0 + step * i, &s1, &c1);
+            let ax = c - k * s; let ay = s + k * c; let bx = c1 + k * s1; let by = s1 - k * c1;
+            self.cubic_to(cvm_x(&t, ax, ay), cvm_y(&t, ax, ay), cvm_x(&t, bx, by), cvm_y(&t, bx, by), cvm_x(&t, c1, s1), cvm_y(&t, c1, s1));
+            s = s1; c = c1;
+        }
+    }
+    fn arc_to(self, m: *CvMat, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) {
+        var inv: CvMat;
+        if !cvm_inv(m, &inv) { return; }
+        if self.cmds.len == 0 { self.move_to(cvm_x(m, x1, y1), cvm_y(m, x1, y1)); }
+        let x0 = cvm_x(&inv, self.x, self.y); let y0 = cvm_y(&inv, self.x, self.y);
+        var ux = x0 - x1; var uy = y0 - y1; var vx = x2 - x1; var vy = y2 - y1;
+        let ul = sqrt(ux * ux + uy * uy); let vl = sqrt(vx * vx + vy * vy);
+        let cross = ux * vy - uy * vx;
+        if r == 0 || ul == 0 || vl == 0 || abs(cross) < 1e-9 * ul * vl { self.line_to(cvm_x(m, x1, y1), cvm_y(m, x1, y1)); return; }
+        ux /= ul; uy /= ul; vx /= vl; vy /= vl;
+        let cs = ux * vx + uy * vy;
+        let t = r * sqrt((1 + cs) / (1 - cs));   // distance from the corner to the tangent points
+        let ax = x1 + ux * t; let ay = y1 + uy * t; let bx = x1 + vx * t; let by = y1 + vy * t;
+        let left = cross > 0;                    // which side the centre is on
+        let cx = left ? ax - uy * r : ax + uy * r; let cy = left ? ay + ux * r : ay - ux * r;
+        self.arc(m, cx, cy, r, r, 0, cv_atan2(ay - cy, ax - cx), cv_atan2(by - cy, bx - cx), left);
+    }
+    fn rect(self, m: *CvMat, x: f64, y: f64, w: f64, h: f64) {
+        self.move_to(cvm_x(m, x, y), cvm_y(m, x, y)); self.line_to(cvm_x(m, x + w, y), cvm_y(m, x + w, y));
+        self.line_to(cvm_x(m, x + w, y + h), cvm_y(m, x + w, y + h)); self.line_to(cvm_x(m, x, y + h), cvm_y(m, x, y + h));
+        self.close(); self.move_to(cvm_x(m, x, y), cvm_y(m, x, y));
+    }
+    // r: radii x,y of the corners tl tr br bl
+    fn round_rect(self, m: *CvMat, x: f64, y: f64, w: f64, h: f64, r: *f64) {
+        var x0 = x; var y0 = y; var ww = w; var hh = h;
+        var q: [8]f64; for i in 0..8 { q[i] = r[i]; }
+        if w < 0 { x0 = x + w; ww = -w; for k in 0..2 { for j in 0..2 { let t = q[k * 4 + j]; q[k * 4 + j] = q[k * 4 + 2 + j]; q[k * 4 + 2 + j] = t; } } }
+        if h < 0 { y0 = y + h; hh = -h; for j in 0..2 { var t = q[j]; q[j] = q[6 + j]; q[6 + j] = t; t = q[2 + j]; q[2 + j] = q[4 + j]; q[4 + j] = t; } }
+        var f = 1.0;                             // too big radii shrink together
+        if q[0] + q[2] > ww { f = min(f, ww / (q[0] + q[2])); } if q[4] + q[6] > ww { f = min(f, ww / (q[4] + q[6])); }
+        if q[1] + q[7] > hh { f = min(f, hh / (q[1] + q[7])); } if q[3] + q[5] > hh { f = min(f, hh / (q[3] + q[5])); }
+        for i in 0..8 { q[i] *= f; }
+        let xe = x0 + ww; let ye = y0 + hh;
+        self.move_to(cvm_x(m, x0 + q[0], y0), cvm_y(m, x0 + q[0], y0));
+        self.arc(m, xe - q[2], y0 + q[3], q[2], q[3], 0, -CV_PI / 2, 0, false);
+        self.arc(m, xe - q[4], ye - q[5], q[4], q[5], 0, 0, CV_PI / 2, false);
+        self.arc(m, x0 + q[6], ye - q[7], q[6], q[7], 0, CV_PI / 2, CV_PI, false);
+        self.arc(m, x0 + q[0], y0 + q[1], q[0], q[1], 0, CV_PI, CV_PI * 1.5, false);
+        self.close(); self.move_to(cvm_x(m, x, y), cvm_y(m, x, y));
+    }
+    fn append(self, o: *CvPath, m: *CvMat) {     // adds o's drawing, transformed
+        self.cmds.reserve(self.cmds.len + o.cmds.len); self.pts.reserve(self.pts.len + o.pts.len);     // also when o is self
+        let nc = o.cmds.len; let np = o.pts.len;
+        let x = o.x; let y = o.y; let sx = o.sx; let sy = o.sy;
+        for i in 0..nc { self.cmds.push(o.cmds.data[i]); }
+        for var i = 0; i < np; i += 2 { let px = o.pts.data[i]; let py = o.pts.data[i + 1]; self.pts.push(cvm_x(m, px, py)); self.pts.push(cvm_y(m, px, py)); }
+        if nc > 0 { self.x = cvm_x(m, x, y); self.y = cvm_y(m, x, y); self.sx = cvm_x(m, sx, sy); self.sy = cvm_y(m, sx, sy); }
+    }
+}
+
+// Numbers in SVG path data: separators, then an optional sign, digits, fraction, exponent.
+fn cv_number(s: str, i: *i32, out: *f64) -> bool { return _svg_num(s, i, out); }
+fn _svg_num(s: str, i: *i32, out: *f64) -> bool {
+    var p = *i;
+    while p < s.len && (is_space(s[p]) || s[p] == ',') { p++; }
+    let a = p;
+    if p < s.len && (s[p] == '-' || s[p] == '+') { p++; }
+    let d = p;
+    while p < s.len && is_digit(s[p]) { p++; }
+    if p < s.len && s[p] == '.' { p++; while p < s.len && is_digit(s[p]) { p++; } }
+    if p == d || (p == d + 1 && s[d] == '.') { return false; }
+    if p + 1 < s.len && (s[p] | 32) == 'e' { var q = p + 1; if s[q] == '-' || s[q] == '+' { q++; } if q < s.len && is_digit(s[q]) { p = q; while p < s.len && is_digit(s[p]) { p++; } } }
+    var v = 0.0;
+    if p - d <= 15 && (s[p - 1] == '.' || is_digit(s[p - 1])) && _plain_num(s, d, p, &v) {}
+    else { var used = 0; v = str_to_f64(s[d..p], &used); }
+    *out = s[a] == '-' ? -v : v;
+    *i = p;
+    return true;
+}
+const _TENTHS: [16]f64 = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+fn _plain_num(s: str, a: i32, b: i32, out: *f64) -> bool {       // digits and a point, no exponent: exact with up to 15 digits
+    var v = 0.0; var dot = -1;
+    for i in a..b { let c = s[i]; if c == '.' { dot = i; } else if is_digit(c) { v = v * 10 + (c - '0'); } else { return false; } }
+    *out = dot >= 0 ? v / _TENTHS[b - 1 - dot] : v;
+    return true;
+}
+fn _svg_flag(s: str, i: *i32, out: *f64) -> bool {       // arc flags may stand without separators
+    var p = *i;
+    while p < s.len && (is_space(s[p]) || s[p] == ',') { p++; }
+    if p >= s.len || (s[p] != '0' && s[p] != '1') { return false; }
+    *out = s[p] == '1' ? 1.0 : 0.0; *i = p + 1;
+    return true;
+}
+fn _svg_arc(p: *CvPath, rx0: f64, ry0: f64, deg: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    var rx = abs(rx0); var ry = abs(ry0);
+    if p.x == x && p.y == y { return; }
+    if rx == 0 || ry == 0 { p.line_to(x, y); return; }
+    var s: f64; var c: f64; cv_sincos(deg * CV_PI / 180, &s, &c);
+    let dx = (p.x - x) / 2; let dy = (p.y - y) / 2;
+    let px = c * dx + s * dy; let py = c * dy - s * dx;
+    let l = px * px / (rx * rx) + py * py / (ry * ry);
+    if l > 1 { rx *= sqrt(l); ry *= sqrt(l); }
+    let den = rx * rx * py * py + ry * ry * px * px;
+    var k = sqrt(max(0.0, (rx * rx * ry * ry - den) / den));
+    if large == sweep { k = -k; }
+    let qx = k * rx * py / ry; let qy = -k * ry * px / rx;
+    let id = cvm_id();
+    let a0 = cv_atan2((py - qy) / ry, (px - qx) / rx); let a1 = cv_atan2((-py - qy) / ry, (-px - qx) / rx);
+    p.arc(&id, c * qx - s * qy + (p.x + x) / 2, s * qx + c * qy + (p.y + y) / 2, rx, ry, deg * CV_PI / 180, a0, a1, !sweep);
+}
+// SVG path data. Stops at the first error, keeping what came before, as SVG asks.
+fn cv_path_svg(p: *CvPath, s: str) {
+    var i = 0; var cmd = 0; var last = 0; var n: [7]f64; var cx = 0.0; var cy = 0.0;       // cx, cy: last control point
+    loop {
+        while i < s.len && (is_space(s[i]) || s[i] == ',') { i++; }
+        if i >= s.len { return; }
+        if is_alpha(s[i]) { cmd = s[i]; i++; }
+        else if cmd == 0 || (cmd | 32) == 'z' { return; }
+        else if cmd == 'm' { cmd = 'l'; } else if cmd == 'M' { cmd = 'L'; }
+        let k = cmd | 32;
+        if p.cmds.len == 0 && k != 'm' { return; }
+        var want = 0;
+        match k { 'm', 'l', 't' => want = 2, 'h', 'v' => want = 1, 'c' => want = 6, 's', 'q' => want = 4, 'a' => want = 7, 'z' => want = 0, else => return, }
+        for j in 0..want {
+            let ok = k == 'a' && (j == 3 || j == 4) ? _svg_flag(s, &i, &n[j]) : _svg_num(s, &i, &n[j]);
+            if !ok { return; }
+        }
+        let ox = p.x; let oy = p.y;
+        if cmd >= 'a' {                          // relative
+            match k { 'h' => n[0] += ox, 'v' => n[0] += oy, 'a' => { n[5] += ox; n[6] += oy; } else => { for j in 0..want { n[j] += (j & 1) != 0 ? oy : ox; } } }
+        }
+        match k {
+            'm' => p.move_to(n[0], n[1]),
+            'l' => p.line_to(n[0], n[1]),
+            'h' => p.line_to(n[0], oy),
+            'v' => p.line_to(ox, n[0]),
+            'c' => { p.cubic_to(n[0], n[1], n[2], n[3], n[4], n[5]); cx = n[2]; cy = n[3]; }
+            's' => { let r = last == 'c' || last == 's'; p.cubic_to(r ? 2 * ox - cx : ox, r ? 2 * oy - cy : oy, n[0], n[1], n[2], n[3]); cx = n[0]; cy = n[1]; }
+            'q' => { p.quad_to(n[0], n[1], n[2], n[3]); cx = n[0]; cy = n[1]; }
+            't' => { let r = last == 'q' || last == 't'; cx = r ? 2 * ox - cx : ox; cy = r ? 2 * oy - cy : oy; p.quad_to(cx, cy, n[0], n[1]); }
+            'a' => _svg_arc(p, n[0], n[1], n[2], n[3] != 0, n[4] != 0, n[5], n[6]),
+            else => p.close(),
+        }
+        last = k;
+    }
+}
+
+// Polylines: what curves are turned into before drawing.
+struct CvPoly { pts: Vec<f64>, starts: Vec<i32>, closed: Vec<u8> }      // starts: index of the first point of each piece
+impl CvPoly {
+    fn begin(self) { self.starts.push(self.pts.len / 2); self.closed.push(0); }
+    fn add(self, x: f64, y: f64) { self.pts.push(x); self.pts.push(y); }
+    fn end_of(self, i: i32) -> i32 { return i + 1 < self.starts.len ? self.starts.get(i + 1) : self.pts.len / 2; }
+    fn clear(self) { self.pts.clear(); self.starts.clear(); self.closed.clear(); }
+    fn free(self) { self.pts.free(); self.starts.free(); self.closed.free(); }
+}
+fn _merge_right(a: *CvEdge, b: *CvEdge) -> *CvEdge {
+    var p = a; var q = b; var first: *CvEdge = null; var last: *CvEdge = null;
+    while p != null || q != null {
+        var e: *CvEdge; if q == null || (p != null && p.x >= q.x) { e = p; p = p.next; } else { e = q; q = q.next; }
+        if last == null { first = e; } else { last.next = e; } last = e;
+    }
+    return first;
+}
+fn _from_right(list: *CvEdge) -> *CvEdge {            // sorted by x, the largest first
+    var bins: [32]*CvEdge; var e = list;
+    while e != null {
+        var c = e; e = e.next; c.next = null; var k = 0;
+        while k < 31 && bins[k] != null { c = _merge_right(bins[k], c); bins[k] = null; k++; }
+        bins[k] = c;
+    }
+    var all: *CvEdge = null; for b in bins { if b != null { all = all == null ? b : _merge_right(b, all); } }
+    return all;
+}
+fn cv_flatten(p: *CvPath, m: *CvMat, out: *CvPoly) { _flatten(p, m, out); }
+const _MOST = 1200000;                           // numbers in a polyline; a drawing that needs more is not finished (memory!)
+fn _lim(v: f64) -> f64 { return max(-1e7, min(1e7, v)); }
+fn _flatten(p: *CvPath, m: *CvMat, out: *CvPoly) {       // m: path coordinates -> device
+    var k = 0; var x = 0.0; var y = 0.0;
+    let q = p.pts.items();
+    for c in p.cmds.items() {
+        if out.pts.len > _MOST { return; }
+        match c {
+            CvCmd.Move => { out.begin(); x = cvm_x(m, q[k], q[k + 1]); y = cvm_y(m, q[k], q[k + 1]); out.add(_lim(x), _lim(y)); k += 2; }
+            CvCmd.Line => { x = cvm_x(m, q[k], q[k + 1]); y = cvm_y(m, q[k], q[k + 1]); out.add(_lim(x), _lim(y)); k += 2; }
+            CvCmd.Quad => {
+                let bx = cvm_x(m, q[k], q[k + 1]); let by = cvm_y(m, q[k], q[k + 1]); let ex = cvm_x(m, q[k + 2], q[k + 3]); let ey = cvm_y(m, q[k + 2], q[k + 3]);
+                let ux = x - 2 * bx + ex; let uy = y - 2 * by + ey;
+                let n = min(ceil(sqrt(sqrt(ux * ux + uy * uy) * 5)) as i32, 256);
+                for i in 1..n { let t = i as f64 / n; let s = 1 - t; out.add(_lim(s * s * x + 2 * s * t * bx + t * t * ex), _lim(s * s * y + 2 * s * t * by + t * t * ey)); }
+                out.add(_lim(ex), _lim(ey)); x = ex; y = ey; k += 4;
+            }
+            CvCmd.Cubic => {
+                let ax = cvm_x(m, q[k], q[k + 1]); let ay = cvm_y(m, q[k], q[k + 1]); let bx = cvm_x(m, q[k + 2], q[k + 3]); let by = cvm_y(m, q[k + 2], q[k + 3]);
+                let ex = cvm_x(m, q[k + 4], q[k + 5]); let ey = cvm_y(m, q[k + 4], q[k + 5]);
+                let u = max(abs(x - 2 * ax + bx) + abs(y - 2 * ay + by), abs(ax - 2 * bx + ex) + abs(ay - 2 * by + ey));
+                let n = min(ceil(sqrt(u * 12)) as i32, 256);
+                for i in 1..n {
+                    let t = i as f64 / n; let s = 1 - t;
+                    let c0 = s * s * s; let c1 = 3 * s * s * t; let c2 = 3 * s * t * t; let c3 = t * t * t;
+                    out.add(_lim(c0 * x + c1 * ax + c2 * bx + c3 * ex), _lim(c0 * y + c1 * ay + c2 * by + c3 * ey));
+                }
+                out.add(_lim(ex), _lim(ey)); x = ex; y = ey; k += 6;
+            }
+            else => { if out.closed.len > 0 { *out.closed.last() = 1; } }
+        }
+    }
+}
+
+// ---- paints and drawing state ------------------------------------------------------------------------
+enum CvPk { Solid = 0, Linear, Radial, Conic, Image }
+struct CvStop { at: f64, color: u32 }
+struct CvPaint {
+    kind: i32, color: u32,
+    x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64,        // gradients; conic: x0, y0 centre, r0 start angle; image: source rectangle x0 y0 x1 y1
+    stops: Vec<CvStop>, lut: []u32, ready: bool,
+    spread: i32, own: bool,                      // gradients: 0 the last colour goes on, 1 mirrored, 2 repeated; own: m applies to them too
+    im: *Image, repeat: i32, smooth: bool,                       // repeat: 1 x, 2 y, 3 both, 0 none, 4 clamp to the source rectangle
+    m: CvMat                                                     // pattern: its own transform
+}
+impl CvPaint {
+    fn add_stop(self, at: f64, color: u32) {     // keeps the stops sorted; equal offsets stay in order of adding
+        var i = self.stops.len;
+        while i > 0 && self.stops.data[i - 1].at > at { i--; }
+        self.stops.insert(i, CvStop { at: at, color: color });
+        self.ready = false;
+    }
+    fn free(self) { self.stops.free(); if self.lut.len > 0 { free(self.lut); } self.lut = null; }
+}
+const _LUT = 1024;
+fn _lerp8(a: i32, b: i32, t: f64) -> i32 { return rint(a + (b - a) * t) as i32; }
+fn _make_lut(p: *CvPaint) {                      // colours of a gradient at _LUT + 1 places
+    if p.ready { return; }
+    p.ready = true;
+    if p.lut.len == 0 { p.lut = new [_LUT + 1]u32; }
+    let n = p.stops.len;
+    if n == 0 { memfill32(p.lut, 0, _LUT + 1); return; }
+    var k = 0;
+    for i in 0.._LUT + 1 {
+        let t = i as f64 / _LUT;
+        while k < n && p.stops.data[k].at <= t { k++; }
+        if k == 0 { p.lut[i] = p.stops.data[0].color; continue; }
+        let a = p.stops.data[k - 1];
+        if k == n { p.lut[i] = a.color; continue; }
+        let b = p.stops.data[k];
+        let f = (t - a.at) / (b.at - a.at);
+        let ca = a.color; let cb = b.color;
+        p.lut[i] = rgba(_lerp8(ca & 255, cb & 255, f), _lerp8(ca >> 8 & 255, cb >> 8 & 255, f), _lerp8(ca >> 16 & 255, cb >> 16 & 255, f), _lerp8(ca >> 24, cb >> 24, f));
+    }
+}
+fn _spread(t: f64, how: i32) -> i32 {            // place in the table
+    var v = t - floor(t);
+    if how == 1 && (floor(t) / 2) != floor(floor(t) / 2) { v = 1 - v; }
+    return (v * _LUT + 0.5) as i32;
+}
+enum CvOp {
+    Over = 0, In, Out, Atop, DestOver, DestIn, DestOut, DestAtop, Lighter, Copy, Xor,
+    Multiply, Screen, Overlay, Darken, Lighten, Dodge, Burn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity
+}
+const CV_OPS: []str = ["source-over", "source-in", "source-out", "source-atop", "destination-over", "destination-in", "destination-out", "destination-atop", "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"];
+enum CvCap { Butt = 0, Round, Square }
+enum CvJoin { Miter = 0, Round, Bevel }
+enum CvAlign { Start = 0, End, Left, Right, Center }
+enum CvBase { Alphabetic = 0, Top, Hanging, Middle, Ideographic, Bottom }
+struct CvMask { refs: i32, px: []u8 }            // a clip that isn't a plain rectangle: one byte per canvas pixel
+struct CvState {
+    m: CvMat,
+    fill: *CvPaint, stroke: *CvPaint, fill_cell: *void, stroke_cell: *void,     // null: solid fill_color. The cells are the JavaScript objects that own the paints
+    fill_color: u32, stroke_color: u32,
+    width: f64, cap: i32, join: i32, miter: f64, dash: Vec<f64>, dash_off: f64,                 // dash has an even number of entries
+    alpha: f64, op: i32, smooth: bool,
+    font_size: f64, font_style: i32, align: i32, baseline: i32, letter: f64,
+    sh_color: u32, sh_blur: f64, sh_x: f64, sh_y: f64,
+    clip: Rect, mask: *CvMask,
+    font_cell: *void, prev: *CvState             // font_cell: the JavaScript string last set as ctx.font
+}
+struct CvEdge { x: f64, dx: f64, y1: i32, dir: i32, next: *CvEdge }
+enum CvSink { Draw = 0, Shadow, Clip }
+struct Canvas2D {
+    im: *Image, st: *CvState, depth: i32, path: CvPath,
+    changed: bool,                               // pixels were touched; whoever shows them resets it
+    spent: f64,                                  // about how much work filling was, for those who must end some time
+    fat: f64,                                    // letter(): the pen is so much wider
+    // working storage of the rasteriser, kept between calls
+    poly: CvPoly, edges: Vec<CvEdge>, ys: Vec<i32>, heads: Vec<*CvEdge>, act: Vec<*CvEdge>, acc: Vec<i32>, cov: Vec<u8>, src: Vec<u32>,
+    b: Rect,                                     // where to rasterise
+    paint: *CvPaint, inv: CvMat, solid: u32,     // inv: device -> paint space
+    sink: i32, layer: []u8, lr: Rect             // sink: enum CvSink; layer: the mask being made, covering lr
+}
+
+fn canvas_new(im: *Image) -> *Canvas2D {
+    let c = new Canvas2D { im: im, st: new CvState };
+    _defaults(c);
+    return c;
+}
+fn _defaults(c: *Canvas2D) {
+    let s = c.st;
+    s.m = cvm_id(); s.fill_color = 0xFF000000; s.stroke_color = 0xFF000000;
+    s.width = 1; s.miter = 10; s.alpha = 1; s.smooth = true; s.font_size = 10;
+    s.clip = rect(0, 0, c.im.w, c.im.h);
+}
+fn _mask_drop(m: *CvMask) { if m == null { return; } m.refs--; if m.refs == 0 { free(m.px); free(m); } }
+const _SUB = 16;                                 // sample lines per pixel row
+impl Canvas2D {
+    fn save(self) {
+        let s = new CvState;
+        *s = *self.st;
+        s.dash.data = null; s.dash.len = 0; s.dash.cap = 0;
+        for d in self.st.dash.items() { s.dash.push(d); }
+        if s.mask != null { s.mask.refs++; }
+        s.prev = self.st;
+        self.st = s; self.depth++;
+    }
+    fn restore(self) {
+        let s = self.st;
+        if s.prev == null { return; }
+        self.st = s.prev; self.depth--;
+        _mask_drop(s.mask); s.dash.free(); free(s);
+    }
+    fn reset(self) {                             // after the size was set, and for ctx.reset()
+        while self.st.prev != null { self.restore(); }
+        _mask_drop(self.st.mask); self.st.dash.free();
+        *self.st = CvState { width: 1 };
+        _defaults(self);
+        self.path.clear();
+        self.changed = true;
+    }
+    fn free(self) {
+        self.reset();
+        free(self.st); self.path.free(); self.poly.free(); self.edges.free(); self.ys.free(); self.heads.free(); self.act.free(); self.acc.free(); self.cov.free(); self.src.free();
+        free(self);
+    }
+
+    // ---- rasteriser: _SUB sample lines per pixel row, exact horizontal coverage on each ----
+    fn _edge(self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        if y0 == y1 { return; }
+        let up = y0 > y1;
+        let ax = up ? x1 : x0; let ay = up ? y1 : y0; let bx = up ? x0 : x1; let by = up ? y0 : y1;
+        let top = self.b.y * _SUB; let bottom = (self.b.y + self.b.h) * _SUB;
+        let ka = max(ceil(max(ay, -1e6) * _SUB - 0.5) as i32, top); let kb = min(ceil(min(by, 1e6) * _SUB - 0.5) as i32, bottom);
+        if ka >= kb { return; }
+        let slope = (bx - ax) / (by - ay);
+        self.edges.push(CvEdge { x: ax + ((ka + 0.5) / _SUB - ay) * slope, dx: slope / _SUB, y1: kb, dir: up ? -1 : 1 });
+        self.ys.push(ka);
+    }
+    fn _poly_edges(self) {                       // the edges of self.poly that cross self.b's rows
+        self.edges.clear(); self.ys.clear();
+        let p = &self.poly;
+        for i in 0..p.starts.len {
+            let a = p.starts.data[i]; let b = p.end_of(i);
+            if b - a < 2 { continue; }
+            var x = p.pts.data[b * 2 - 2]; var y = p.pts.data[b * 2 - 1];
+            for k in a..b { let nx = p.pts.data[k * 2]; let ny = p.pts.data[k * 2 + 1]; self._edge(x, y, nx, ny); x = nx; y = ny; }
+        }
+    }
+    fn _raster(self, evenodd: bool) {
+        let b = self.b;
+        if b.w <= 0 || b.h <= 0 { return; }
+        self.spent += b.w as f64 * b.h * 3;
+        let all = self.sink == CvSink.Clip || (self.sink == CvSink.Draw && _unbounded(self.st.op));
+        let top = b.y * _SUB;
+        let lines = b.h * _SUB;
+        self.heads.clear(); self.heads.resize(lines);
+        self.acc.clear(); self.acc.resize(b.w + 2);
+        self.cov.resize(b.w); self.src.resize(b.w);
+        var first = lines; var last = 0;
+        let heads = self.heads.items();
+        for i in 0..self.edges.len {
+            let e = self.edges.data + i;
+            let k = self.ys.data[i] - top;
+            e.next = heads[k]; heads[k] = e;
+            first = min(first, k); last = max(last, e.y1 - top);
+        }
+        self.act.clear(); self.act.reserve(self.edges.len);
+        let act = self.act.data;
+        let acc = self.acc.items();
+        let left = b.x * 256; let right = b.w * 256;
+        var n = 0; var moves = 0;                // moves: a shape of very many edges that all cross each other is given up at some point
+        for y in 0..b.h {
+            if (y + 1) * _SUB <= first || y * _SUB >= last { if all { memfill(self.cov.data, 0, b.w); self._row(b.y + y, b.x, b.x + b.w); } continue; }
+            var lo = b.w; var hi = 0;            // touched part of the row
+            for k in y * _SUB..(y + 1) * _SUB {
+                let line = top + k;
+                var j = 0;
+                for i in 0..n {                  // drop finished edges and keep the rest sorted by x
+                    let a = act[i];
+                    if a.y1 <= line { continue; }
+                    let x = a.x;
+                    var q = j;
+                    while q > 0 && act[q - 1].x > x { act[q] = act[q - 1]; q--; }
+                    act[q] = a;
+                    moves += j - q + 1; if moves > 150000000 { self.spent += moves * 4.0; return; }
+                    j++;
+                }
+                n = j;
+                var e = heads[k];                // the new ones, sorted, are merged in from the right
+                if e != null {
+                    var m = 0; for var c = e; c != null; c = c.next { m++; }
+                    if m > 1 { e = _from_right(e); }
+                    var i = n - 1; var w = n + m - 1; n += m;
+                    while e != null { if i >= 0 && act[i].x > e.x { act[w] = act[i]; i--; } else { act[w] = e; e = e.next; } w--; }
+                }
+                var wind = 0;
+                var from = 0;
+                for i in 0..n {
+                    let a = act[i];
+                    let was = wind;
+                    wind = evenodd ? wind ^ 1 : wind + a.dir;
+                    if was == 0 { from = min(max(_fix(a.x) - left, 0), right); }
+                    else if wind == 0 {
+                        let to = min(max(_fix(a.x) - left, 0), right);
+                        if to > from {           // acc holds differences: a running sum gives the coverage
+                            let pa = from >> 8; let fa = from & 255; let pb = to >> 8; let fb = to & 255;
+                            acc[pa] += 256 - fa; acc[pa + 1] += fa; acc[pb] -= 256 - fb; acc[pb + 1] -= fb;
+                            if pa < lo { lo = pa; } if pb >= hi { hi = pb + 1; }
+                        }
+                    }
+                    a.x += a.dx;
+                }
+            }
+            let end = min(hi, b.w);
+            let cov = self.cov.data;
+            if all { memfill(cov, 0, b.w); }
+            var sum = 0;
+            for i in lo..end { let d = acc[i]; if d != 0 { sum += d; acc[i] = 0; } cov[i] = (sum * 255 + 2048) >> 12; }
+            acc[end] = 0; acc[b.w] = 0; acc[b.w + 1] = 0;
+            if all { self._row(b.y + y, b.x, b.x + b.w); } else if end > lo { self._row(b.y + y, b.x + lo, b.x + end); }
+        }
+        self.spent += moves * 4.0;
+    }
+
+    // ---- one row of coverage (self.cov, index 0 = b.x) goes to where it is wanted ----
+    fn _row(self, y: i32, x0: i32, x1: i32) {
+        let cov = self.cov.data - self.b.x;
+        let s = self.st;
+        match self.sink {
+            CvSink.Clip => {
+                let w = self.im.w;
+                let out = self.layer.ptr + y * w;
+                if s.mask != null { let old = s.mask.px.ptr + y * w; for x in x0..x1 { out[x] = (cov[x] * old[x] + 127) / 255; } } else { memcopy(out + x0, cov + x0, x1 - x0); }
+            }
+            CvSink.Shadow => {
+                let out = self.layer.ptr + ((y - self.lr.y) * self.lr.w - self.lr.x);
+                if self.paint == null { let a = (self.solid >> 24) as i32; for x in x0..x1 { out[x] = (cov[x] * a + 127) / 255; } return; }
+                self._sample(y, x0, x1);
+                let src = self.src.data - self.b.x;
+                for x in x0..x1 { out[x] = (cov[x] * (src[x] >> 24) as i32 + 127) / 255; }
+            }
+            else => {
+                let row = self.im.px + y * self.im.w;
+                var lerp: *u8 = null;            // the clip's coverage where it can't simply be multiplied in
+                if s.mask != null { let m = s.mask.px.ptr + y * self.im.w; if _unbounded(s.op) { lerp = m; } else { for x in x0..x1 { cov[x] = (cov[x] * m[x] + 127) / 255; } } }
+                let ga = rint(s.alpha * 255) as i32;
+                if self.paint == null {
+                    let c = self.solid;
+                    let a = ((c >> 24) as i32 * ga + 127) / 255;
+                    if s.op == CvOp.Over {
+                        if a == 255 { for x in x0..x1 { let k = cov[x] as i32; if k == 255 { row[x] = c; } else if k != 0 { row[x] = cv_over(row[x], c, k); } } }
+                        else { for x in x0..x1 { let k = cov[x] as i32; if k != 0 { row[x] = cv_over(row[x], c, (k * a + 127) / 255); } } }
+                        return;
+                    }
+                    for x in x0..x1 { let r = cv_comp(s.op, row[x], c, (cov[x] * a + 127) / 255); row[x] = lerp == null ? r : cv_mix(row[x], r, lerp[x]); }
+                    return;
+                }
+                self._sample(y, x0, x1);
+                let src = self.src.data - self.b.x;
+                if s.op == CvOp.Over {
+                    for x in x0..x1 {
+                        let k = cov[x] as i32; let c = src[x]; let ca = (c >> 24) as i32;
+                        if k == 0 || ca == 0 { continue; }
+                        let a = (ca * ga + 127) / 255;
+                        if a == 255 && k == 255 { row[x] = c; } else { row[x] = cv_over(row[x], c, (k * a + 127) / 255); }
+                    }
+                    return;
+                }
+                for x in x0..x1 {
+                    let a = ((src[x] >> 24) as i32 * ga + 127) / 255;
+                    let r = cv_comp(s.op, row[x], src[x], (cov[x] * a + 127) / 255);
+                    row[x] = lerp == null ? r : cv_mix(row[x], r, lerp[x]);
+                }
+            }
+        }
+    }
+
+    // ---- colours of the paint along a row, into self.src (index 0 = b.x) ----
+    fn _sample(self, y: i32, x0: i32, x1: i32) {
+        let p = self.paint;
+        let out = self.src.data - self.b.x;
+        let m = &self.inv;
+        var u = cvm_x(m, x0 + 0.5, y + 0.5); var v = cvm_y(m, x0 + 0.5, y + 0.5);
+        let du = m.a; let dv = m.b;
+        match p.kind {
+            CvPk.Linear => {
+                _make_lut(p);
+                let dx = p.x1 - p.x0; let dy = p.y1 - p.y0; let l2 = dx * dx + dy * dy;
+                if l2 == 0 { memfill32(out + x0, 0, x1 - x0); return; }
+                var t = ((u - p.x0) * dx + (v - p.y0) * dy) / l2 * _LUT + 0.5;
+                let dt = (du * dx + dv * dy) / l2 * _LUT;
+                let lut = p.lut;
+                if p.spread != 0 { for x in x0..x1 { out[x] = lut[_spread((t - 0.5) / _LUT, p.spread)]; t += dt; } return; }
+                if dt == 0 { memfill32(out + x0, lut[max(0, min(_LUT, t as i32))], x1 - x0); return; }
+                for x in x0..x1 { out[x] = lut[max(0, min(_LUT, t as i32))]; t += dt; }
+            }
+            CvPk.Radial => {                     // the biggest circle of the family through the point wins
+                _make_lut(p);
+                let dx = p.x1 - p.x0; let dy = p.y1 - p.y0; let dr = p.r1 - p.r0;
+                let a = dx * dx + dy * dy - dr * dr;
+                if dx == 0 && dy == 0 && dr == 0 { memfill32(out + x0, 0, x1 - x0); return; }
+                for x in x0..x1 {
+                    let px = u - p.x0; let py = v - p.y0;
+                    u += du; v += dv;
+                    out[x] = 0;
+                    let b = px * dx + py * dy + p.r0 * dr; let c = px * px + py * py - p.r0 * p.r0;
+                    var w = 0.0;
+                    if abs(a) < 1e-12 { if b == 0 { continue; } w = c / (2 * b); if p.r0 + w * dr < 0 { continue; } }
+                    else {
+                        let q = b * b - a * c;
+                        if q < 0 { continue; }
+                        let s = sqrt(q);
+                        let w1 = (b + s) / a; let w2 = (b - s) / a;
+                        w = max(w1, w2);
+                        if p.r0 + w * dr < 0 { w = min(w1, w2); if p.r0 + w * dr < 0 { continue; } }
+                    }
+                    out[x] = p.lut[p.spread != 0 ? _spread(w, p.spread) : max(0, min(_LUT, (w * _LUT + 0.5) as i32))];
+                }
+            }
+            CvPk.Conic => {
+                _make_lut(p);
+                for x in x0..x1 {
+                    var t = (cv_atan2(v - p.y0, u - p.x0) - p.r0) / (2 * CV_PI);
+                    t -= floor(t);
+                    out[x] = p.lut[min(_LUT, (t * _LUT + 0.5) as i32)];
+                    u += du; v += dv;
+                }
+            }
+            else => self._sample_image(out, x0, x1, u, v, du, dv),
+        }
+    }
+    fn _sample_image(self, out: *u32, x0: i32, x1: i32, u0: f64, v0: f64, du: f64, dv: f64) {
+        let p = self.paint; let im = p.im;
+        var u = u0; var v = v0;
+        if im == null || im.px == null || im.w <= 0 || im.h <= 0 { memfill32(out + x0, 0, x1 - x0); return; }
+        let scale = max(sqrt(du * du + dv * dv), sqrt(self.inv.c * self.inv.c + self.inv.d * self.inv.d));    // source pixels per device pixel
+        let rep = p.repeat;
+        let ax = rep == 4 ? floor(p.x0) as i32 : 0; let ay = rep == 4 ? floor(p.y0) as i32 : 0;
+        let bx = rep == 4 ? ceil(p.x1) as i32 - 1 : im.w - 1; let by = rep == 4 ? ceil(p.y1) as i32 - 1 : im.h - 1;
+        let whole = du == 1 && dv == 0 && self.inv.d == 1 && u - floor(u) == 0.5 && v - floor(v) == 0.5;
+        if !p.smooth || whole {
+            u += 1e-9; v += 1e-9;                // positions a hair below a pixel edge belong to the next pixel
+            if dv == 0 {
+                let py = _wrap(floor(v) as i32, ay, by, rep, 2);
+                if py < 0 { memfill32(out + x0, 0, x1 - x0); return; }
+                let row = im.px + py * im.w;
+                for x in x0..x1 { let i = floor(u) as i32; let k = i >= ax && i <= bx ? i : _wrap(i, ax, bx, rep, 1); out[x] = k < 0 ? 0 : row[k]; u += du; }
+                return;
+            }
+            for x in x0..x1 { out[x] = _texel(im, floor(u) as i32, floor(v) as i32, ax, ay, bx, by, rep); u += du; v += dv; }
+            return;
+        }
+        if scale > 1.5 {                         // shrinking: average several samples
+            let n = min(ceil(scale) as i32, 8);
+            let ix = self.inv.a / n; let iy = self.inv.b / n; let jx = self.inv.c / n; let jy = self.inv.d / n;
+            for x in x0..x1 {
+                var r = 0; var g = 0; var b = 0; var a = 0;
+                let su = u - (n - 1) * 0.5 * (ix + jx); let sv = v - (n - 1) * 0.5 * (iy + jy);
+                for j in 0..n { for i in 0..n {
+                    let c = _texel(im, floor(su + ix * i + jx * j) as i32, floor(sv + iy * i + jy * j) as i32, ax, ay, bx, by, rep);
+                    let k = (c >> 24) as i32;
+                    a += k; r += (c & 255) as i32 * k; g += (c >> 8 & 255) as i32 * k; b += (c >> 16 & 255) as i32 * k;
+                } }
+                out[x] = a == 0 ? 0 : rgba((r + a / 2) / a, (g + a / 2) / a, (b + a / 2) / a, (a + n * n / 2) / (n * n));
+                u += du; v += dv;
+            }
+            return;
+        }
+        u -= 0.5; v -= 0.5;
+        for x in x0..x1 {
+            let iu = floor(u) as i32; let iv = floor(v) as i32;
+            let fu = ((u - iu) * 256) as i32; let fv = ((v - iv) * 256) as i32;
+            var c00: u32 = 0; var c10: u32 = 0; var c01: u32 = 0; var c11: u32 = 0;
+            if iu >= ax && iv >= ay && iu < bx && iv < by { let q = im.px + (iv * im.w + iu); c00 = q[0]; c10 = q[1]; c01 = q[im.w]; c11 = q[im.w + 1]; }
+            else { c00 = _texel(im, iu, iv, ax, ay, bx, by, rep); c10 = _texel(im, iu + 1, iv, ax, ay, bx, by, rep); c01 = _texel(im, iu, iv + 1, ax, ay, bx, by, rep); c11 = _texel(im, iu + 1, iv + 1, ax, ay, bx, by, rep); }
+            out[x] = _bilinear(c00, c10, c01, c11, fu, fv);
+            u += du; v += dv;
+        }
+    }
+
+    // ---- filling ----
+    fn _use(self, paint: *CvPaint, color: u32) -> bool {     // false: nothing to draw
+        self.paint = paint; self.solid = color; self.sink = CvSink.Draw; self.b = self.st.clip;
+        if paint == null { return true; }
+        let m = paint.kind == CvPk.Image || paint.own ? cvm_mul(&self.st.m, &paint.m) : self.st.m;
+        return cvm_inv(&m, &self.inv);
+    }
+    fn _shadowed(self) -> bool { let s = self.st; return (s.sh_color >> 24) != 0 && (s.sh_blur > 0 || s.sh_x != 0 || s.sh_y != 0) && s.op != CvOp.Copy; }
+    fn _fill_poly(self, evenodd: bool) {         // fills self.poly with the paint chosen by _use
+        self.changed = true;
+        if self._shadowed() && self._shadow_begin() { self._poly_edges(); self._raster(evenodd); self._shadow_end(); }
+        let whole = self.b;
+        if !_unbounded(self.st.op) { self.b = rect_and(whole, _poly_box(&self.poly)); }
+        self.spent += 1000 + self.poly.pts.len * 20;
+        self._poly_edges(); self._raster(evenodd);
+        self.b = whole;
+    }
+    // Shadows: the shape is drawn into a mask that is as big as what can fall into the clip, blurred and composited.
+    fn _shadow_begin(self) -> bool {
+        let s = self.st; let c = s.clip;
+        if abs(s.sh_x) > 20000 || abs(s.sh_y) > 20000 || s.sh_blur > 2000 { return false; }
+        let pad = ceil(s.sh_blur) as i32 * 2 + 2;
+        self.lr = rect(c.x - pad - floor(s.sh_x) as i32, c.y - pad - floor(s.sh_y) as i32, c.w + 2 * pad, c.h + 2 * pad);
+        if c.w <= 0 || c.h <= 0 || self.lr.w * self.lr.h > 40000000 { return false; }
+        self.layer = new [self.lr.w * self.lr.h]u8;
+        self.sink = CvSink.Shadow; self.b = self.lr;
+        return true;
+    }
+    fn _shadow_end(self) {
+        let s = self.st; let lr = self.lr;
+        _blur(self.layer, lr.w, lr.h, s.sh_blur / 2);
+        let paint = self.paint; let solid = self.solid;
+        self.paint = null; self.solid = s.sh_color; self.sink = CvSink.Draw; self.b = s.clip;
+        self.cov.resize(self.b.w);
+        let ox = floor(s.sh_x) as i32; let oy = floor(s.sh_y) as i32;
+        let fx = ((s.sh_x - ox) * 256) as i32; let fy = ((s.sh_y - oy) * 256) as i32;
+        for y in self.b.y..self.b.y + self.b.h {
+            let p = self.layer.ptr + ((y - oy - lr.y) * lr.w + self.b.x - ox - lr.x);
+            var any = 0;
+            for x in 0..self.b.w {
+                var v = p[x] as i32;
+                if (fx | fy) != 0 { v = ((v * (256 - fx) + p[x - 1] * fx) * (256 - fy) + (p[x - lr.w] * (256 - fx) + p[x - lr.w - 1] * fx) * fy + 32768) >> 16; }
+                self.cov.data[x] = v; any |= v;
+            }
+            if any != 0 || _unbounded(s.op) { self._row(y, self.b.x, self.b.x + self.b.w); }
+        }
+        free(self.layer);
+        self.layer = null; self.paint = paint; self.solid = solid;
+    }
+    fn fill_path(self, p: *CvPath, user: bool, evenodd: bool) {    // user: p is in user space (Path2D), not yet transformed
+        if !self._use(self.st.fill, self.st.fill_color) { return; }
+        self.poly.clear();
+        let id = cvm_id();
+        _flatten(p, user ? &self.st.m : &id, &self.poly);
+        self._fill_poly(evenodd);
+    }
+    fn stroke_path(self, p: *CvPath, user: bool) {
+        if !self._use(self.st.stroke, self.st.stroke_color) { return; }
+        if !self.outline(p, user) { return; }
+        self._fill_poly(false);
+    }
+    fn fill_rect(self, x: f64, y: f64, w: f64, h: f64) {
+        if !self._use(self.st.fill, self.st.fill_color) { return; }
+        self._rect(x, y, w, h);
+    }
+    fn _rect(self, x: f64, y: f64, w: f64, h: f64) {
+        let m = &self.st.m;
+        if w == 0 || h == 0 { return; }
+        if m.b == 0 && m.c == 0 && !self._shadowed() && !_unbounded(self.st.op) { self._rect_rows(x, y, w, h, false); return; }
+        self.poly.clear(); self.poly.begin();
+        self.poly.add(_lim(cvm_x(m, x, y)), _lim(cvm_y(m, x, y))); self.poly.add(_lim(cvm_x(m, x + w, y)), _lim(cvm_y(m, x + w, y)));
+        self.poly.add(_lim(cvm_x(m, x + w, y + h)), _lim(cvm_y(m, x + w, y + h))); self.poly.add(_lim(cvm_x(m, x, y + h)), _lim(cvm_y(m, x, y + h)));
+        self._fill_poly(false);
+    }
+    // Upright rectangle. clear: remove instead of painting.
+    fn _rect_rows(self, x: f64, y: f64, w: f64, h: f64, clear: bool) {
+        let m = &self.st.m; let b = self.b; let s = self.st;
+        self.changed = true;
+        let ax = cvm_x(m, x, y); let ay = cvm_y(m, x, y); let bx = cvm_x(m, x + w, y + h); let by = cvm_y(m, x + w, y + h);
+        let x0 = max(min(ax, bx), b.x); let x1 = min(max(ax, bx), b.x + b.w); let y0 = max(min(ay, by), b.y); let y1 = min(max(ay, by), b.y + b.h);
+        if !(x1 > x0) || !(y1 > y0) { return; }
+        let ix0 = floor(x0) as i32; let ix1 = ceil(x1) as i32; let iy0 = floor(y0) as i32; let iy1 = ceil(y1) as i32;
+        let whole = ix0 == x0 && ix1 == x1 && iy0 == y0 && iy1 == y1;
+        if whole && s.mask == null && (clear || (self.paint == null && s.op == CvOp.Over && s.alpha == 1 && (self.solid >> 24) == 255)) {
+            let c: u32 = clear ? 0 : self.solid;
+            for j in iy0..iy1 { memfill32(self.im.px + (j * self.im.w + ix0), c, ix1 - ix0); }
+            return;
+        }
+        self.cov.resize(b.w); self.src.resize(b.w);
+        let cov = self.cov.data - b.x;
+        for j in iy0..iy1 {
+            let v = min(y1, j + 1.0) - max(y0, j);
+            memfill(cov + ix0, rint(v * 255) as i32, ix1 - ix0);
+            if ix0 < x0 || ix1 == ix0 + 1 { cov[ix0] = rint(v * (min(x1, ix0 + 1.0) - x0) * 255) as i32; }
+            if ix1 > x1 && ix1 > ix0 + 1 { cov[ix1 - 1] = rint(v * (x1 - (ix1 - 1)) * 255) as i32; }
+            if !clear { self._row(j, ix0, ix1); continue; }
+            let row = self.im.px + j * self.im.w; let mask = s.mask == null ? null as *u8 : s.mask.px.ptr + j * self.im.w;
+            for i in ix0..ix1 { let k = mask == null ? cov[i] as i32 : (cov[i] * mask[i] + 127) / 255; row[i] = k == 255 ? 0 : cv_comp(CvOp.DestOut, row[i], 0, k); }
+        }
+    }
+    fn clear_rect(self, x: f64, y: f64, w: f64, h: f64) {
+        let s = self.st; let m = &s.m;
+        self.b = s.clip;
+        if w == 0 || h == 0 { return; }
+        if m.b == 0 && m.c == 0 { self._rect_rows(x, y, w, h, true); return; }
+        let op = s.op; let al = s.alpha; let sh = s.sh_color;
+        s.op = CvOp.DestOut; s.alpha = 1; s.sh_color = 0;
+        self.paint = null; self.solid = 0xFF000000; self.sink = CvSink.Draw;
+        self._rect(x, y, w, h);
+        s.op = op; s.alpha = al; s.sh_color = sh;
+    }
+    fn stroke_rect(self, x: f64, y: f64, w: f64, h: f64) {
+        if w == 0 && h == 0 { return; }
+        var p: CvPath;
+        let id = cvm_id();
+        if w == 0 || h == 0 { p.move_to(x, y); p.line_to(x + w, y + h); } else { p.rect(&id, x, y, w, h); }
+        self.stroke_path(&p, true);
+        p.free();
+    }
+    fn clip_path(self, p: *CvPath, user: bool, evenodd: bool) {
+        let s = self.st;
+        self.poly.clear();
+        let id = cvm_id();
+        _flatten(p, user ? &s.m : &id, &self.poly);
+        var r: Rect;
+        if _pixel_rect(&self.poly, &r) { s.clip = rect_and(s.clip, r); return; }
+        let mask = new CvMask { refs: 1, px: new [max(self.im.w * self.im.h, 1)]u8 };
+        self.layer = mask.px; self.sink = CvSink.Clip; self.b = s.clip;
+        self._poly_edges(); self._raster(evenodd);
+        // nothing outside the shape's box can be drawn any more
+        var x0 = 1e9; var x1 = -1e9; var y0 = 1e9; var y1 = -1e9;
+        for var i = 0; i < self.poly.pts.len; i += 2 { let x = self.poly.pts.data[i]; let y = self.poly.pts.data[i + 1]; x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y); }
+        s.clip = x1 < x0 ? rect(0, 0, 0, 0) : rect_and(s.clip, rect(floor(x0) as i32, floor(y0) as i32, ceil(x1) as i32 - floor(x0) as i32, ceil(y1) as i32 - floor(y0) as i32));
+        _mask_drop(s.mask);
+        s.mask = mask; self.layer = null; self.sink = CvSink.Draw;
+    }
+    // Narrows the clip to a mask: cover holds r.w * r.h bytes for area r.
+    fn clip_cover(self, cover: []u8, r: Rect) {
+        let s = self.st; let w = self.im.w;
+        let mask = new CvMask { refs: 1, px: new [max(w * self.im.h, 1)]u8 };
+        let c = rect_and(s.clip, r);
+        for j in c.y..c.y + c.h {
+            let out = mask.px.ptr + j * w; let q = cover.ptr + ((j - r.y) * r.w - r.x);
+            if s.mask != null { let old = s.mask.px.ptr + j * w; for x in c.x..c.x + c.w { out[x] = (q[x] * old[x] + 127) / 255; } } else { memcopy(out + c.x, q + c.x, c.w); }
+        }
+        _mask_drop(s.mask);
+        s.mask = mask; s.clip = c;
+    }
+    // Source rectangle of im to destination rectangle. Negative sizes name the same rectangle from its other corner.
+    fn draw_image(self, im: *Image, sx: f64, sy: f64, sw: f64, sh: f64, dx: f64, dy: f64, dw: f64, dh: f64) {
+        if im == null || im.px == null || sw == 0 || sh == 0 || dw == 0 || dh == 0 { return; }
+        var x0 = min(sx, sx + sw); var x1 = max(sx, sx + sw); var y0 = min(sy, sy + sh); var y1 = max(sy, sy + sh);
+        var ax = min(dx, dx + dw); var bx = max(dx, dx + dw); var ay = min(dy, dy + dh); var by = max(dy, dy + dh);
+        let kx = (bx - ax) / (x1 - x0); let ky = (by - ay) / (y1 - y0);
+        if x0 < 0 { ax -= x0 * kx; x0 = 0; } if y0 < 0 { ay -= y0 * ky; y0 = 0; }           // only the part inside the image
+        if x1 > im.w { bx -= (x1 - im.w) * kx; x1 = im.w; } if y1 > im.h { by -= (y1 - im.h) * ky; y1 = im.h; }
+        if !(x1 > x0) || !(y1 > y0) { return; }
+        var p = CvPaint { kind: CvPk.Image, im: im, repeat: 4, smooth: self.st.smooth, x0: x0, y0: y0, x1: x1, y1: y1, m: CvMat { a: kx, d: ky, e: ax - x0 * kx, f: ay - y0 * ky } };
+        var copy: Image;
+        if im == self.im { copy.w = im.w; copy.h = im.h; copy.px = rt_alloc(im.w * im.h * 4) as *u32; memcopy(copy.px, im.px, im.w * im.h * 4); p.im = &copy; }   // onto itself
+        if self._use(&p, 0) { self._rect(ax, ay, bx - ax, by - ay); }
+        self.paint = null;
+        if copy.px != null { rt_free(copy.px as *u8); }
+    }
+    fn contains(self, p: *CvPath, user: bool, x: f64, y: f64, evenodd: bool, stroke: bool) -> bool {     // x, y in device space
+        self.poly.clear();
+        let id = cvm_id();
+        if stroke { if !self.outline(p, user) { return false; } } else { _flatten(p, user ? &self.st.m : &id, &self.poly); }
+        var wind = 0;
+        let q = &self.poly;
+        for i in 0..q.starts.len {
+            let a = q.starts.data[i]; let b = q.end_of(i);
+            if b - a < 2 { continue; }
+            var px = q.pts.data[b * 2 - 2]; var py = q.pts.data[b * 2 - 1];
+            for k in a..b {
+                let nx = q.pts.data[k * 2]; let ny = q.pts.data[k * 2 + 1];
+                let cr = (nx - px) * (y - py) - (x - px) * (ny - py);
+                if cr == 0 && x >= min(px, nx) && x <= max(px, nx) && y >= min(py, ny) && y <= max(py, ny) { return true; }     // on the edge
+                if py <= y { if ny > y && cr > 0 { wind++; } } else if ny <= y && cr < 0 { wind--; }
+                px = nx; py = ny;
+            }
+        }
+        return evenodd ? (wind & 1) != 0 : wind != 0;
+    }
+
+    // ---- strokes ----
+    // The outline of the stroke of p goes to self.poly in device space, as many small pieces that all
+    // turn the same way, so that filling them with the non-zero rule gives their union.
+    fn outline(self, p: *CvPath, user: bool) -> bool {
+        let s = self.st; let m = &s.m;
+        var inv: CvMat;
+        if !cvm_inv(m, &inv) || !(s.width > 0) { return false; }
+        var line: CvPoly;                        // the path as polylines in user space
+        let id = cvm_id();
+        _flatten(p, user ? m : &id, &line);
+        for var i = 0; i < line.pts.len; i += 2 { let x = line.pts.data[i]; let y = line.pts.data[i + 1]; line.pts.data[i] = cvm_x(&inv, x, y); line.pts.data[i + 1] = cvm_y(&inv, x, y); }
+        if s.dash.len > 0 { var cut: CvPoly; var box: [4]f64;                         // what can be seen, in user space, with room for the width
+            for i in 0..4 { let cx = (i & 1) == 0 ? s.clip.x as f64 : (s.clip.x + s.clip.w) as f64; let cy = i < 2 ? s.clip.y as f64 : (s.clip.y + s.clip.h) as f64; let x = cvm_x(&inv, cx, cy); let y = cvm_y(&inv, cx, cy); if i == 0 { box[0] = x; box[1] = y; box[2] = x; box[3] = y; } else { box[0] = min(box[0], x); box[1] = min(box[1], y); box[2] = max(box[2], x); box[3] = max(box[3], y); } }
+            let e = s.width * max(s.miter, 2.0); box[0] -= e; box[1] -= e; box[2] += e; box[3] += e;
+            _dash(&line, s.dash.items(), s.dash_off, &box, 0.2 / sqrt(max(m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d)), &cut); line.free(); line = cut; }
+        self.poly.clear();
+        var pen = CvPen { out: &self.poly, m: m, h: s.width / 2, join: s.join, cap: s.cap, miter: s.miter };
+        let r = pen.h * sqrt(max(m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d));                          // device radius: how finely to round
+        pen.step = r < 0.3 ? 1.6 : 2 * _acos1(0.04 / r);
+        for i in 0..line.starts.len { let a = line.starts.data[i]; let b = line.end_of(i); pen.piece(slice_of(line.pts.data + a * 2, (b - a) * 2), line.closed.data[i] != 0); }
+        line.free();
+        return true;
+    }
+
+    // ---- text ----
+    fn text_font(self) -> *Font { return font(rint(self.st.font_size) as i32, self.st.font_style); }
+    fn _unit(self) -> f64 { let k = self.st.font_size / self.text_font().size; return abs(k - 1) < 0.08 ? 1.0 : k; }      // sizes the font can't do are scaled
+    fn text_width(self, t: str) -> f64 { return self.text_font().width(t) * self._unit() + self.st.letter * utf8_len(t); }
+    fn text_offset(self, w: f64, dx: *f64, dy: *f64) {               // from the anchor to the start of the baseline
+        let s = self.st;
+        *dx = s.align == CvAlign.Center ? -w / 2 : s.align == CvAlign.Right || s.align == CvAlign.End ? -w : 0.0;
+        *dy = _base_line(s.baseline, s.font_size);
+    }
+    fn text(self, t: str, x: f64, y: f64, max_width: f64, stroke: bool) {
+        let s = self.st;
+        let ok = stroke ? self._use(s.stroke, s.stroke_color) : self._use(s.fill, s.fill_color);
+        if !ok || t.len == 0 { return; }
+        let w = self.text_width(t);
+        var dx: f64; var dy: f64;
+        let squeeze = max_width < w ? max_width / w : 1.0;
+        if !(squeeze > 0) { return; }
+        self.text_offset(w * squeeze, &dx, &dy);
+        let m = &s.m;
+        // glyph pictures are made at the size they will have on the canvas
+        let scale = sqrt(abs(m.a * m.d - m.b * m.c));
+        if !(scale > 0) { return; }
+        let base = self.text_font();
+        let f = font(rint(min(s.font_size * scale, 200.0)) as i32, s.font_style);
+        let k = f.size / (s.font_size * scale);  // picture pixels per wanted pixel
+        let exact = m.b == 0 && m.c == 0 && m.a == m.d && m.a > 0 && squeeze == 1 && abs(k - 1) < 0.08;
+        let unit = self._unit() * scale * k;     // base advance -> picture pixels
+        if !exact && !stroke && scale * s.font_size < 1000 { self._lines(t, x + dx, y + dy, squeeze, base, f, unit / (scale * k), scale); return; }
+        // one picture of the whole string
+        let grow = stroke ? s.width / 2 * scale * k : 0.0;
+        let pad = ceil(min(grow, 200.0)) as i32 + 2 + f.size / 4;
+        let pw = min(ceil(min(w * scale * k, 16384.0)) as i32 + pad * 2 + f.size / 2, 16384); let up = f.ascent + pad + f.size / 8; let ph = up + f.descent + pad + f.size / 8;
+        var pic = new [pw * ph]u8;
+        var pen = 0.0; var i = 0; var signs = false;
+        while i < t.len {
+            var c = glyph_next(t, &i);
+            if c == '\n' || c == '\t' || c == '\r' || c == 12 { c = ' '; }
+            let g = f.glyph(c);
+            if g.pix != null { signs = true; } else { _stamp(pic, pw, ph, pad + rint(pen) as i32 + g.x, up - g.y, g); }
+            pen += base.glyph(c).adv * unit + s.letter * scale * k;
+        }
+        if stroke { let q = _ring(pic, pw, ph, grow); free(pic); pic = q; }
+        let ax = x + dx; let ay = y + dy;
+        if exact { self._mask_at(pic, pw, ph, rint(_lim(cvm_x(m, ax, ay))) as i32 - pad, rint(_lim(cvm_y(m, ax, ay))) as i32 - up); }
+        else {                                   // picture -> user -> device
+            let z = 1 / (scale * k);
+            let u = CvMat { a: z * squeeze, d: z, e: ax - pad * z * squeeze, f: ay - up * z };
+            let t2 = cvm_mul(m, &u);
+            self._mask_through(pic, pw, ph, &t2);
+        }
+        free(pic);
+        if !signs { return; }
+        var up2 = CvMat { a: squeeze / scale, d: -1 / scale, e: ax, f: ay }; up2 = cvm_mul(m, &up2);           // as in _lines
+        if exact { up2.e = rint(_lim(up2.e)); up2.f = rint(_lim(up2.f)); }
+        pen = 0; i = 0;
+        while i < t.len {
+            let c = glyph_next(t, &i);
+            self._sign(&up2, exact ? f.size as f64 : s.font_size * scale, s.font_style, c, exact ? rint(pen) : pen / k);
+            pen += base.glyph(c).adv * unit + s.letter * scale * k;
+        }
+    }
+    // Signs with colours of their own (Glyph.pix) are pictures, whatever happens to the letters. m as in letter()
+    fn _sign(self, m: *CvMat, size: f64, style: i32, code: i32, at: f64) -> bool {
+        if code < 0x2000 || !(size > 0) { return false; }
+        let f = font(max(rint(min(size, 200.0)) as i32, 1), style); let g = f.glyph(code);
+        if g.pix == null { return false; }
+        let old = self.st.m; let poly = self.poly; var none: CvPoly; self.poly = none;       // the letters collected so far
+        var up = CvMat { a: 1, d: -1 }; self.st.m = cvm_mul(m, &up);
+        let z = size / f.size; var im = Image { w: g.w, h: g.h, px: g.pix, state: 1 };
+        self.draw_image(&im, 0, 0, g.w, g.h, at + g.x * z, -g.y * z, g.w * z, g.h * z);
+        self.poly.free(); self.poly = poly; self.st.m = old;
+        return true;
+    }
+    // Turned, stretched, tiny or huge text: the strokes of the letters go through the matrix as shapes. f: the font near
+    // the size on the canvas, unit: user space units per pixel of base's advance.
+    fn _lines(self, t: str, x: f64, y: f64, squeeze: f64, base: *Font, f: *Font, unit: f64, scale: f64) {
+        let s = self.st; let size = s.font_size * scale;
+        var m = CvMat { a: squeeze / scale, d: -1 / scale, e: x, f: y };         // strokes in canvas pixels, y upwards -> user space
+        m = cvm_mul(&s.m, &m);
+        var v: Vec<f64>; var i = 0; var at = 0.0;
+        self.poly.clear();
+        while i < t.len {
+            var c = glyph_next(t, &i);
+            if c == '\n' || c == '\t' || c == '\r' || c == 12 { c = ' '; }
+            if c > ' ' && c != 0xA0 { self.letter(&m, size, s.font_style, c, at * scale, &v); }
+            at += base.glyph(c).adv * unit + s.letter;
+        }
+        v.free();
+        self.fill_letters();
+    }
+    // Adds the strokes of a letter to self.poly: size in units before m, y upwards, its origin at `at`, 0. v: working storage
+    fn letter(self, m: *CvMat, size: f64, style: i32, code: i32, at: f64, v: *Vec<f64>) {
+        if code >= 0x2000 && self._sign(m, size, style, code, at) { return; }
+        v.clear();
+        let wide = glyph_lines(size, style, code, v) + self.fat;
+        if wide <= 0 { return; }
+        var pen = CvPen { out: &self.poly, m: m, h: wide / 2, cap: CvCap.Round, step: wide < 0.6 ? 1.6 : 2 * _acos1(0.08 / wide) };
+        for var k = 0; k < v.len; k += 4 {
+            v.data[k] += at; v.data[k + 2] += at;
+            if v.data[k] == v.data[k + 2] && v.data[k + 1] == v.data[k + 3] { pen.h = wide * 0.675; pen._pie(v.data[k], v.data[k + 1], 1, 0, 2 * CV_PI); pen.h = wide / 2; }
+            else { pen.piece(v.items()[k..k + 4], false); }
+        }
+    }
+    fn fill_letters(self) { if self.poly.pts.len > 0 && self._use(self.st.fill, self.st.fill_color) { self._fill_poly(false); } self.poly.clear(); }
+    fn _mask_at(self, pic: []u8, w: i32, h: i32, x: i32, y: i32) {
+        self.changed = true;
+        for pass in (self._shadowed() ? 0 : 1)..2 {
+            if pass == 0 && !self._shadow_begin() { continue; }
+            let b = self.b;
+            let all = pass == 1 && _unbounded(self.st.op);
+            let r = all ? b : rect_and(b, rect(x, y, w, h));
+            self.cov.resize(b.w); self.src.resize(b.w);
+            if r.w > 0 {
+                for j in r.y..r.y + r.h {
+                    let cov = self.cov.data + (r.x - b.x);
+                    if all { for i in 0..r.w { let px = r.x + i - x; cov[i] = px >= 0 && px < w && j >= y && j < y + h ? pic[(j - y) * w + px] as i32 : 0; } }
+                    else { memcopy(cov, pic.ptr + ((j - y) * w + r.x - x), r.w); }
+                    self._row(j, r.x, r.x + r.w);
+                }
+            }
+            if pass == 0 { self._shadow_end(); }
+        }
+    }
+    fn _mask_through(self, pic: []u8, w: i32, h: i32, m: *CvMat) {
+        var inv: CvMat;
+        if !cvm_inv(m, &inv) { return; }
+        self.changed = true;
+        for pass in (self._shadowed() ? 0 : 1)..2 {
+            if pass == 0 && !self._shadow_begin() { continue; }
+            let b = self.b;
+            var r = b;
+            if !(pass == 1 && _unbounded(self.st.op)) {
+                var x0 = 1e6; var x1 = -1e6; var y0 = 1e6; var y1 = -1e6;
+                for i in 0..4 {
+                    let cx = (i & 1) != 0 ? w : 0; let cy = (i & 2) != 0 ? h : 0;
+                    let px = cvm_x(m, cx, cy); let py = cvm_y(m, cx, cy);
+                    x0 = min(x0, px); x1 = max(x1, px); y0 = min(y0, py); y1 = max(y1, py);
+                }
+                x0 = max(x0, -1e6); y0 = max(y0, -1e6); x1 = min(x1, 1e6); y1 = min(y1, 1e6);
+                r = rect_and(b, rect(floor(x0) as i32, floor(y0) as i32, ceil(x1 - floor(x0)) as i32, ceil(y1 - floor(y0)) as i32));
+            }
+            self.cov.resize(b.w); self.src.resize(b.w);
+            if r.w > 0 {
+                for j in r.y..r.y + r.h {
+                    var u = cvm_x(&inv, r.x + 0.5, j + 0.5) - 0.5; var v = cvm_y(&inv, r.x + 0.5, j + 0.5) - 0.5;
+                    let cov = self.cov.data + (r.x - b.x);
+                    for i in 0..r.w {
+                        cov[i] = u > -1 && v > -1 && u < w && v < h ? _soft(pic, w, h, u, v) : 0;
+                        u += inv.a; v += inv.b;
+                    }
+                    self._row(j, r.x, r.x + r.w);
+                }
+            }
+            if pass == 0 { self._shadow_end(); }
+        }
+    }
+}
+fn _fix(x: f64) -> i32 { return (max(-4e6, min(4e6, x)) * 256 + 0.5) as i32; }
+fn _base_line(b: i32, z: f64) -> f64 {           // from the anchor down to the baseline, for font size z
+    match b { CvBase.Top => return z * 0.8, CvBase.Hanging => return z * 0.7, CvBase.Middle => return z * 0.3, CvBase.Ideographic, CvBase.Bottom => return -z * 0.21, else => {} }
+    return 0;
+}
+fn _acos1(d: f64) -> f64 { let c = max(1 - d, -1.0); return cv_atan2(sqrt(1 - c * c), c); }    // acos(1 - d)
+
+fn _poly_box(p: *CvPoly) -> Rect {
+    var x0 = 1e7; var x1 = -1e7; var y0 = 1e7; var y1 = -1e7;
+    for var i = 0; i < p.pts.len; i += 2 { let x = p.pts.data[i]; let y = p.pts.data[i + 1]; x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y); }
+    if x1 < x0 { return rect(0, 0, 0, 0); }
+    return rect(floor(x0) as i32 - 1, floor(y0) as i32 - 1, ceil(x1 - floor(x0)) as i32 + 3, ceil(y1 - floor(y0)) as i32 + 3);
+}
+
+// Is the flattened path one rectangle with its edges on pixel boundaries?
+fn _pixel_rect(p: *CvPoly, out: *Rect) -> bool {
+    var n = p.pts.len / 2;
+    if n < 4 || p.starts.len > 2 || (p.starts.len == 2 && p.starts.data[1] != n - 1) { return false; }
+    if p.starts.len == 2 { n--; }
+    let q = p.pts.data;
+    if n == 5 && q[8] == q[0] && q[9] == q[1] { n = 4; }
+    if n != 4 { return false; }
+    let flat = q[1] == q[3] && q[2] == q[4] && q[5] == q[7] && q[6] == q[0]; let up = q[0] == q[2] && q[3] == q[5] && q[4] == q[6] && q[7] == q[1];
+    if !flat && !up { return false; }
+    let x0 = min(q[0], q[4]); let x1 = max(q[0], q[4]); let y0 = min(q[1], q[5]); let y1 = max(q[1], q[5]);
+    if abs(x0) > 1e6 || abs(x1) > 1e6 || abs(y0) > 1e6 || abs(y1) > 1e6 { return false; }
+    if abs(x0 - rint(x0)) > 1e-6 || abs(x1 - rint(x1)) > 1e-6 || abs(y0 - rint(y0)) > 1e-6 || abs(y1 - rint(y1)) > 1e-6 { return false; }
+    *out = rect(rint(x0) as i32, rint(y0) as i32, rint(x1 - x0) as i32, rint(y1 - y0) as i32);
+    return true;
+}
+
+// Turns polylines into the pieces of their stroke.
+struct CvPen { out: *CvPoly, m: *CvMat, h: f64, step: f64, join: i32, cap: i32, miter: f64 }     // h: half the width; step: radians per piece of a round join
+impl CvPen {
+    fn _pt(self, x: f64, y: f64) { self.out.add(_lim(cvm_x(self.m, x, y)), _lim(cvm_y(self.m, x, y))); }
+    fn _tri(self, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+        self.out.begin(); self._pt(ax, ay);
+        if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0 { self._pt(bx, by); self._pt(cx, cy); } else { self._pt(cx, cy); self._pt(bx, by); }
+    }
+    fn _quad(self, ax: f64, ay: f64, bx: f64, by: f64, dx: f64, dy: f64) {
+        let nx = -dy * self.h; let ny = dx * self.h;
+        self.out.begin(); self._pt(ax - nx, ay - ny); self._pt(bx - nx, by - ny); self._pt(bx + nx, by + ny); self._pt(ax + nx, ay + ny);
+    }
+    // Pie slice around (x, y) from the unit vector (ux, uy), turning by `turn` radians
+    fn _pie(self, x: f64, y: f64, ux: f64, uy: f64, turn: f64) {
+        let n = max(ceil(abs(turn) / self.step) as i32, 1);
+        var s: f64; var c: f64; cv_sincos(abs(turn) / n, &s, &c);
+        var vx = ux * self.h; var vy = uy * self.h;
+        if turn < 0 { var s1: f64; var c1: f64; cv_sincos(turn, &s1, &c1); let t = vx * c1 - vy * s1; vy = vx * s1 + vy * c1; vx = t; }   // always go round the same way
+        self.out.begin(); self._pt(x, y); self._pt(x + vx, y + vy);
+        for i in 0..n { let t = vx * c - vy * s; vy = vx * s + vy * c; vx = t; self._pt(x + vx, y + vy); }
+    }
+    fn _corner(self, x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) {      // a, b: unit directions in and out
+        let cross = ax * by - ay * bx; let dot = ax * bx + ay * by;
+        if cross == 0 && dot > 0 { return; }
+        let h = self.h;
+        let k = cross >= 0 ? 1.0 : -1.0;         // the gap opens on the other side of the turn
+        let nx = ay * k; let ny = -ax * k; let mx = by * k; let my = -bx * k;     // outward normals
+        let soft = dot > 0.97;                   // inside a flattened curve: any join looks the same
+        if self.join == CvJoin.Round && !soft { self._pie(x, y, nx, ny, cross == 0 ? CV_PI : cv_atan2(cross, dot)); return; }
+        if soft || (self.join == CvJoin.Miter && dot > -0.999999 && 2 / (1 + dot) <= self.miter * self.miter) {
+            let q = h / (1 + dot);
+            let tx = x + (nx + mx) * q; let ty = y + (ny + my) * q;
+            self._tri(x, y, x + nx * h, y + ny * h, tx, ty);
+            self._tri(x, y, tx, ty, x + mx * h, y + my * h);
+            return;
+        }
+        self._tri(x, y, x + nx * h, y + ny * h, x + mx * h, y + my * h);
+    }
+    fn _end(self, x: f64, y: f64, dx: f64, dy: f64) {          // dx, dy: unit direction out of the line
+        if self.cap == CvCap.Round { self._pie(x, y, dy, -dx, CV_PI); }
+        else if self.cap == CvCap.Square { self._quad(x, y, x + dx * self.h, y + dy * self.h, dx, dy); }
+    }
+    fn piece(self, p: []f64, closed: bool) {     // overwrites p
+        var n = 0;                               // points that differ from the one before
+        for var i = 0; i < p.len; i += 2 { if n == 0 || abs(p[i] - p[n * 2 - 2]) + abs(p[i + 1] - p[n * 2 - 1]) > 1e-9 { p[n * 2] = p[i]; p[n * 2 + 1] = p[i + 1]; n++; } }
+        while closed && n > 1 && abs(p[0] - p[n * 2 - 2]) + abs(p[1] - p[n * 2 - 1]) <= 1e-9 { n--; }
+        if n < 2 { return; }
+        let segs = closed ? n : n - 1;
+        var px = 0.0; var py = 0.0; var fx = 0.0; var fy = 0.0;
+        for i in 0..segs {
+            if self.out.pts.len > _MOST * 3 { return; }
+            let j = i + 1 == n ? 0 : i + 1;
+            let ax = p[i * 2]; let ay = p[i * 2 + 1]; let bx = p[j * 2]; let by = p[j * 2 + 1];
+            let l = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+            let dx = (bx - ax) / l; let dy = (by - ay) / l;
+            self._quad(ax, ay, bx, by, dx, dy);
+            if i > 0 { self._corner(ax, ay, px, py, dx, dy); } else { fx = dx; fy = dy; }
+            px = dx; py = dy;
+        }
+        if closed { self._corner(p[0], p[1], px, py, fx, fy); }
+        else { self._end(p[0], p[1], -fx, -fy); self._end(p[n * 2 - 2], p[n * 2 - 1], px, py); }
+    }
+}
+// Which part of a line of length l from (x, y) towards (ux, uy) is inside of box: distances from..to.
+fn _inside(box: *[4]f64, x: f64, y: f64, ux: f64, uy: f64, l: f64, from: *f64, to: *f64) {
+    var a = 0.0; var b = l;
+    for i in 0..2 {
+        let p = i == 0 ? x : y; let u = i == 0 ? ux : uy; let lo = (*box)[i]; let hi = (*box)[i + 2];
+        if abs(u) < 1e-9 { if p < lo || p > hi { b = -1; } continue; }
+        let q = (lo - p) / u; let r = (hi - p) / u;
+        a = max(a, min(q, r)); b = min(b, max(q, r));
+    }
+    if b < a { a = l; b = l; }
+    *from = a; *to = b;
+}
+fn _dash(p: *CvPoly, dash: []f64, offset: f64, box: *[4]f64, tiny: f64, out: *CvPoly) {      // tiny: a pattern that is shorter can't be seen
+    var total = 0.0;
+    for d in dash { total += d; }
+    if !(total > tiny) {                         // all zero: a solid line
+        for i in 0..p.starts.len { out.begin(); *out.closed.last() = p.closed.data[i]; for k in p.starts.data[i]..p.end_of(i) { out.add(p.pts.data[k * 2], p.pts.data[k * 2 + 1]); } }
+        return;
+    }
+    var off = offset - floor(offset / total) * total;
+    var k0 = 0;
+    while off >= dash[k0] { off -= dash[k0]; k0 = (k0 + 1) % dash.len; }
+    for i in 0..p.starts.len {
+        let a = p.starts.data[i]; let n = p.end_of(i) - a;
+        let q = p.pts.data + a * 2;
+        var k = k0; var left = dash[k0] - off;
+        var on = (k0 & 1) == 0;
+        if on { out.begin(); out.add(q[0], q[1]); }
+        var pieces = 0;
+        for j in 0..(p.closed.data[i] != 0 ? n : n - 1) {
+            let t = j + 1 == n ? 0 : j + 1;
+            let ax = q[j * 2]; let ay = q[j * 2 + 1]; let bx = q[t * 2]; let by = q[t * 2 + 1];
+            let l = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+            if l == 0 { continue; }
+            let ux = (bx - ax) / l; let uy = (by - ay) / l;
+            var at = 0.0; var from = 0.0; var to = l; var jumps = 0;
+            if l > 4 * total { _inside(box, ax, ay, ux, uy, l, &from, &to); }
+            while at + left < l && pieces < 100000 {
+                if jumps < 2 {                   // whole rounds of the pattern that nobody can see
+                    let far = jumps == 0 ? from - at : at > to ? l - at : 0.0;
+                    if jumps == 0 || at > to { jumps++; }
+                    if far > 3 * total { at += (floor(far / total) - 1) * total; if on { out.begin(); out.add(ax + ux * at, ay + uy * at); } continue; }
+                }
+                at += left;
+                let x = ax + ux * at; let y = ay + uy * at;
+                if on { let e = dash[k] == 0 ? 1e-6 : 0.0; out.add(x + ux * e, y + uy * e); }      // a dash of length 0 still has caps
+                else { out.begin(); out.add(x, y); }
+                on = !on;
+                k = (k + 1) % dash.len;
+                left = dash[k];
+                pieces++;
+            }
+            left -= l - at;
+            if on { out.add(bx, by); }
+        }
+    }
+}
+
+// ---- pixels --------------------------------------------------------------------------------------------
+fn _unbounded(op: i32) -> bool { return op == CvOp.In || op == CvOp.Out || op == CvOp.DestIn || op == CvOp.DestAtop || op == CvOp.Copy; }     // changes pixels outside the shape too
+fn shade(c: u32, cover: i32) -> u32 { return (c & 0xFFFFFF) | (((c >> 24) * cover as u32 >> 8) << 24); }       // less alpha; cover 0..256
+fn cv_over(d: u32, c: u32, a: i32) -> u32 {      // c (its alpha ignored) with alpha a over d
+    if a >= 255 { return c | 0xFF000000; }
+    if a == 0 { return d; }
+    let da = (d >> 24) as i32;
+    if da == 255 {                               // two channels at a time, rounded exactly
+        let k = a as u32; let q = 255 - k;
+        var rb = (c & 0xFF00FF) * k + (d & 0xFF00FF) * q + 0x800080;
+        rb = (rb + (rb >> 8 & 0xFF00FF)) >> 8 & 0xFF00FF;
+        var g = (c >> 8 & 255) * k + (d >> 8 & 255) * q + 128;
+        g = (g + (g >> 8)) & 0xFF00;
+        return 0xFF000000 | rb | g;
+    }
+    if da == 0 { return (c & 0xFFFFFF) | ((a << 24) as u32); }
+    return _weigh(c, d, a * 255, da * (255 - a));
+}
+fn _weigh(c: u32, d: u32, wa: i32, wd: i32) -> u32 {     // two colours with weights out of 255 * 255; alpha is their sum
+    let w = wa + wd;
+    if w < 128 { return 0; }
+    let h = w / 2;
+    return rgba(((c & 255) as i32 * wa + (d & 255) as i32 * wd + h) / w, ((c >> 8 & 255) as i32 * wa + (d >> 8 & 255) as i32 * wd + h) / w, ((c >> 16 & 255) as i32 * wa + (d >> 16 & 255) as i32 * wd + h) / w, min((w + 127) / 255, 255));
+}
+fn cv_mix(d: u32, r: u32, k: i32) -> u32 {       // k of 255 parts r, the rest d
+    if k == 255 { return r; } if k == 0 { return d; }
+    return _weigh(r, d, (r >> 24) as i32 * k, (d >> 24) as i32 * (255 - k));
+}
+fn cv_comp(op: i32, d: u32, c: u32, sa: i32) -> u32 {        // every composite mode; c's own alpha ignored, sa instead
+    let da = (d >> 24) as i32;
+    var fa = 255; var fb = 255 - sa;
+    match op {
+        CvOp.Over => return cv_over(d, c, sa),
+        CvOp.In => { fa = da; fb = 0; }
+        CvOp.Out => { fa = 255 - da; fb = 0; }
+        CvOp.Atop => { fa = da; }
+        CvOp.DestOver => { fa = 255 - da; fb = 255; }
+        CvOp.DestIn => { fa = 0; fb = sa; }
+        CvOp.DestOut => { fa = 0; }
+        CvOp.DestAtop => { fa = 255 - da; fb = sa; }
+        CvOp.Copy => { fb = 0; }
+        CvOp.Xor => { fa = 255 - da; }
+        CvOp.Lighter => {
+            let a = min(sa + da, 255);
+            if a == 0 { return 0; }
+            var out = (a << 24) as u32;
+            for i in 0..3 { let sh = i * 8; let v = min(((c >> sh & 255) as i32 * sa + (d >> sh & 255) as i32 * da + 127) / 255, 255); out |= (min((v * 255 + a / 2) / a, 255) << sh) as u32; }
+            return out;
+        }
+        else => {                                // blend modes: mix the colours, then source-over
+            if sa == 0 { return d; }
+            if da == 0 { return cv_over(d, c, sa); }
+            let b = _blend_color(op, d, c);
+            return cv_over(d, da == 255 ? b : cv_mix(c | 0xFF000000, b, da), sa);
+        }
+    }
+    return _weigh(c, d, sa * fa, da * fb);
+}
+fn _blend1(op: i32, b: i32, s: i32) -> i32 {     // backdrop, source, 0..255
+    match op {
+        CvOp.Multiply => return (b * s + 127) / 255,
+        CvOp.Screen => return b + s - (b * s + 127) / 255,
+        CvOp.Overlay => return _blend1(CvOp.HardLight, s, b),
+        CvOp.Darken => return min(b, s),
+        CvOp.Lighten => return max(b, s),
+        CvOp.Dodge => return b == 0 ? 0 : s == 255 ? 255 : min(255, (b * 255 + (255 - s) / 2) / (255 - s)),
+        CvOp.Burn => return b == 255 ? 255 : s == 0 ? 0 : 255 - min(255, ((255 - b) * 255 + s / 2) / s),
+        CvOp.HardLight => return s < 128 ? (b * 2 * s + 127) / 255 : b + (2 * s - 255) - (b * (2 * s - 255) + 127) / 255,
+        CvOp.SoftLight => {
+            let x = b / 255.0; let y = s / 255.0;
+            if y <= 0.5 { return rint((x - (1 - 2 * y) * x * (1 - x)) * 255) as i32; }
+            let g = x <= 0.25 ? ((16 * x - 12) * x + 4) * x : sqrt(x);
+            return rint((x + (2 * y - 1) * (g - x)) * 255) as i32;
+        }
+        CvOp.Difference => return abs(b - s),
+        CvOp.Exclusion => return b + s - (2 * b * s + 127) / 255,
+        else => {}
+    }
+    return s;
+}
+fn _blend_color(op: i32, d: u32, c: u32) -> u32 {
+    if op < CvOp.Hue { return rgb(_blend1(op, d & 255, c & 255), _blend1(op, d >> 8 & 255, c >> 8 & 255), _blend1(op, d >> 16 & 255, c >> 16 & 255)); }
+    var s: [3]f64; var b: [3]f64;
+    for i in 0..3 { s[i] = (c >> (i * 8) & 255) as f64; b[i] = (d >> (i * 8) & 255) as f64; }
+    let lb = _lum(b);
+    match op {
+        CvOp.Hue => { _set_sat(s, _sat(b)); _set_lum(s, lb); }
+        CvOp.Saturation => { _set_sat(b, _sat(s)); _set_lum(b, lb); s = b; }
+        CvOp.Color => { _set_lum(s, lb); }
+        else => { _set_lum(b, _lum(s)); s = b; }
+    }
+    return rgb(rint(s[0]) as i32, rint(s[1]) as i32, rint(s[2]) as i32);
+}
+fn _lum(c: []f64) -> f64 { return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]; }
+fn _sat(c: []f64) -> f64 { return max(c[0], max(c[1], c[2])) - min(c[0], min(c[1], c[2])); }
+fn _set_sat(c: []f64, s: f64) {
+    let lo = min(c[0], min(c[1], c[2])); let hi = max(c[0], max(c[1], c[2]));
+    for i in 0..3 { c[i] = hi > lo ? (c[i] - lo) * s / (hi - lo) : 0.0; }
+}
+fn _set_lum(c: []f64, l: f64) {
+    let d = l - _lum(c);
+    for i in 0..3 { c[i] += d; }
+    let n = min(c[0], min(c[1], c[2])); let x = max(c[0], max(c[1], c[2]));
+    if n < 0 { for i in 0..3 { c[i] = l + (c[i] - l) * l / (l - n); } }
+    if x > 255 { for i in 0..3 { c[i] = l + (c[i] - l) * (255 - l) / (x - l); } }
+    for i in 0..3 { c[i] = max(0.0, min(255.0, c[i])); }
+}
+fn _wrap(i: i32, a: i32, b: i32, rep: i32, bit: i32) -> i32 {     // pixel index inside a..=b, or -1
+    if rep == 4 { return min(max(i, a), b); }
+    if i >= a && i <= b { return i; }
+    if (rep & bit) == 0 { return -1; }
+    let n = b - a + 1;
+    let r = (i - a) % n;
+    return a + (r < 0 ? r + n : r);
+}
+fn _texel(im: *Image, x: i32, y: i32, ax: i32, ay: i32, bx: i32, by: i32, rep: i32) -> u32 {
+    let px = _wrap(x, ax, bx, rep, 1); let py = _wrap(y, ay, by, rep, 2);
+    if px < 0 || py < 0 { return 0; }
+    return im.px[py * im.w + px];
+}
+fn _bilinear(a: u32, b: u32, c: u32, d: u32, fu: i32, fv: i32) -> u32 {
+    if a == b && a == c && a == d { return a; }
+    let wd = (fu * fv) >> 8; let wb = fu - wd; let wc = fv - wd; let wa = 256 - fu - fv + wd;
+    if (a & b & c & d) >= 0xFF000000 {
+        let rb = ((a & 0xFF00FF) * wa as u32 + (b & 0xFF00FF) * wb as u32 + (c & 0xFF00FF) * wc as u32 + (d & 0xFF00FF) * wd as u32 + 0x800080) >> 8 & 0xFF00FF;
+        let g = ((a & 0xFF00) * wa as u32 + (b & 0xFF00) * wb as u32 + (c & 0xFF00) * wc as u32 + (d & 0xFF00) * wd as u32 + 0x8000) >> 8 & 0xFF00;
+        return 0xFF000000 | rb | g;
+    }
+    // weighted by alpha, so that transparent pixels don't bleed their colour
+    let qa = (a >> 24) as i32 * wa; let qb = (b >> 24) as i32 * wb; let qc = (c >> 24) as i32 * wc; let qd = (d >> 24) as i32 * wd;
+    let q = qa + qb + qc + qd;                   // alpha * 256
+    if q < 128 { return 0; }
+    var out = (min((q + 128) >> 8, 255) << 24) as u32;
+    for i in 0..3 { let s = i * 8; out |= (((a >> s & 255) as i32 * qa + (b >> s & 255) as i32 * qb + (c >> s & 255) as i32 * qc + (d >> s & 255) as i32 * qd + q / 2) / q << s) as u32; }
+    return out;
+}
+fn _soft(p: []u8, w: i32, h: i32, u: f64, v: f64) -> i32 {   // bilinear sample of a mask, 0 outside
+    let x = floor(u) as i32; let y = floor(v) as i32;
+    let fu = ((u - x) * 256) as i32; let fv = ((v - y) * 256) as i32;
+    let a = x >= 0 && y >= 0 ? p[y * w + x] as i32 : 0; let b = x + 1 < w && y >= 0 ? p[y * w + x + 1] as i32 : 0;
+    let c = x >= 0 && y + 1 < h ? p[(y + 1) * w + x] as i32 : 0; let d = x + 1 < w && y + 1 < h ? p[(y + 1) * w + x + 1] as i32 : 0;
+    return ((a * (256 - fu) + b * fu) * (256 - fv) + (c * (256 - fu) + d * fu) * fv + 32768) >> 16;
+}
+fn _stamp(pic: []u8, w: i32, h: i32, x: i32, y: i32, g: *Glyph) {
+    if g.mask == null { return; }
+    for j in max(0, -y)..min(g.h, h - y) { for i in max(0, -x)..min(g.w, w - x) { let v = g.mask[j * g.w + i]; let p = pic.ptr + ((y + j) * w + x + i); if v > *p { *p = v; } } }
+}
+// The outline of a mask: everything within r of its edge.
+fn _ring(p: []u8, w: i32, h: i32, r: f64) -> []u8 {
+    let n = ceil(min(r, 100.0) + 0.5) as i32; let side = 2 * n + 1;
+    let disc = new [side * side]i32;             // coverage of a disc of radius r around the centre pixel
+    for j in 0..side { for i in 0..side { let dx = i - n; let dy = j - n; disc[j * side + i] = (max(0.0, min(1.0, r + 0.5 - sqrt(dx * dx + dy * dy))) * 256) as i32; } }
+    let out = new [w * h]u8;
+    for y in 0..h { for x in 0..w {
+        var hi = 0; var lo = 255;
+        for j in max(-n, -y)..min(n + 1, h - y) {
+            for i in max(-n, -x)..min(n + 1, w - x) {
+                let k = disc[(j + n) * side + i + n];
+                if k == 0 { continue; }
+                let v = p[(y + j) * w + x + i] as i32;
+                hi = max(hi, (v * k) >> 8); lo = min(lo, 255 - (((255 - v) * k) >> 8));
+            }
+        }
+        out[y * w + x] = max(hi - lo, 0);
+    } }
+    free(disc);
+    return out;
+}
+// Three box blurs are close to a Gaussian with the given deviation.
+fn _blur(p: []u8, w: i32, h: i32, sigma: f64) {
+    if sigma <= 0 { return; }
+    let d = max(floor(sigma * 3 * 2.5066282746310002 / 4 + 0.5) as i32, 1);
+    let line = new [max(w, h)]u8;
+    for pass in 0..3 {
+        let left = (d & 1) == 0 && pass == 1 ? d / 2 - 1 : d / 2;
+        let size = (d & 1) == 0 && pass == 2 ? d + 1 : d;
+        for y in 0..h { _box(p.ptr + y * w, 1, w, left, size, line); }
+        for x in 0..w { _box(p.ptr + x, w, h, left, size, line); }
+    }
+    free(line);
+}
+fn _box(p: *u8, step: i32, n: i32, left: i32, size: i32, line: []u8) {
+    var any = 0;
+    for i in 0..n { let v = p[i * step]; line.ptr[i] = v; any |= v; }
+    if any == 0 { return; }
+    var sum = 0;
+    for i in 0..min(size - left - 1, n) { sum += line.ptr[i]; }
+    for i in 0..n {
+        let inn = i + size - left - 1; if inn < n { sum += line.ptr[inn]; }
+        let gone = i - left - 1; if gone >= 0 { sum -= line.ptr[gone]; }
+        p[i * step] = (sum + size / 2) / size;
+    }
+}

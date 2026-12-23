@@ -1,0 +1,566 @@
+// Style sheets: rules, nesting, @media, @supports, @layer, @import, @keyframes. The values of the
+// properties are in css_props.tlw, selectors in css_select.tlw, the cascade in style.tlw.
+// A sheet is kept flat: every rule knows the conditions around it and its layer.
+import "moth/css_props.tlw";
+import "moth/url.tlw";
+
+struct CssCond { t: []CssTok, container: bool, parent: *CssCond, seen: i32, hit: bool }       // one @media around a rule
+struct CssRule { sel: *Sel, decls: []CssDecl, cond: *CssCond, layer: i32, has_imp: bool, from_parent: bool, attrs: bool, vars: bool, top: i32 }   // layer: name of its full path, 0 = none. from_parent: needs more of the parent than what is inherited. attrs: may use attr()
+struct CssFrame { at: f64, decls: []CssDecl, ease: *void }                                    // one state in @keyframes, at 0 to 1; ease: *CssEase from scripts, else null
+struct CssFrames { name: i32, list: []CssFrame, cond: *CssCond }                              // @keyframes, in the order of time
+struct CssTop { text: str, from: i32, n: i32 }   // a top-level rule for scripts: its text and its rules
+struct CssLayer { name: i32, cond: *CssCond }    // in order of appearance
+struct CssReg { name: i32, inherits: bool, value: str, typed: bool }                                       // @property
+struct Sheet {
+    owner: *Node, media: str, disabled: bool, imports: Vec<str>, url: str,                    // media: "" = all
+    import_media: Vec<str>, import_layer: Vec<i32>, layer: i32,                              // for the imported sheets: see css_imported
+    doc: *Doc, text: str, rules: Vec<*CssRule>, frames: Vec<CssFrames>, layers: Vec<CssLayer>, regs: Vec<CssReg>, tops: Vec<CssTop>,
+    parent: *Sheet,                              // the sheet that imports this one
+    roots: Vec<*Node>,                           // a sheet without owner that scripts gave to shadow roots or the document (adoptedStyleSheets): Doc.root or shadow roots, none = the document
+    version: i32, ua: bool                       // version: counts changes by scripts
+}
+struct _P { l: CssLex, sh: *Sheet, ar: *Arena, t: Vec<CssTok>, d: Vec<CssDecl>, base: str, imports_ok: bool, top: i32, anon: i32, scope: *SelScope }
+
+// Brackets that are open, by what closes them. A bracket that never closes takes everything up to the end with it.
+var _open: Vec<u8>;
+fn _nest(k: i32, from: i32) -> bool {            // k comes next; true if it lies inside a bracket opened after `from`, or closes one
+    let inside = _open.len > from;
+    if k == CssT.Func || k == CssT.LPar { _open.push(CssT.RPar); } else if k == CssT.LBrack { _open.push(CssT.RBrack); } else if k == CssT.LBrace { _open.push(CssT.RBrace); }
+    else if inside && _open.data[_open.len - 1] == k { _open.len--; }
+    return inside;
+}
+fn _skip_block(p: *_P) {                         // after '{'
+    var t: CssTok; let from = _open.len;
+    _open.push(CssT.RBrace);
+    while _open.len > from { p.l.next(&t); if t.kind == CssT.Eof { _open.len = from; return; } _nest(t.kind, from); }
+}
+// Collects tokens into p.t up to '{', ';' or an unmatched '}' outside brackets, and returns which it was; the end
+// mark is consumed except '}'. braces: '{' doesn't stop but belongs to the value (custom properties).
+fn _collect(p: *_P, braces: bool) -> i32 {
+    let from = _open.len;
+    loop {
+        let t = p.t.add();
+        p.l.next(t);
+        let k = t.kind;
+        if _open.len == from && ((k == CssT.LBrace && !braces) || k == CssT.RBrace || k == CssT.Semi) { if k == CssT.RBrace { p.l.i = t.at; } p.t.len--; return k; }
+        if k == CssT.Eof { p.t.len--; _open.len = from; return CssT.Eof; }
+        _nest(k, from);
+    }
+}
+fn _keep_toks(p: *_P, t: []CssTok) -> []CssTok { let r = arena_array(p.ar, null as *CssTok, t.len); memcopy(r, t, t.len * sizeof(CssTok)); return r; }
+fn _flush_rule(p: *_P, sel: *Sel, cond: *CssCond, layer: i32, from: i32) {       // the declarations since `from` become a rule
+    let n = p.d.len - from;
+    if n > 0 && sel != null && sel.first != null {
+        let r = arena_new(p.ar, null as *CssRule);
+        r.sel = sel; r.cond = cond; r.layer = layer; r.top = p.top;
+        r.decls = arena_array(p.ar, null as *CssDecl, n);
+        memcopy(r.decls, p.d.items()[from..], n * sizeof(CssDecl));
+        for &d in r.decls {
+            if d.imp { r.has_imp = true; } if d.prop == CssP.Custom { r.vars = true; }
+            if (d.prop == CssP.Content && d.kind == CssV.Raw) || ((d.kind == CssV.Var || d.prop == CssP.Custom) && d.p != null && css_has_attr((d.p as *CssRaw).t)) { r.attrs = true; }
+            if (d.kind == CssV.Inherit && d.prop < CssP.Last && !CSS_PROPS[d.prop].inherited) || (d.prop >= CssP.GridColumnStart && d.prop <= CssP.GridRowEnd) || (d.kind == CssV.Var && css_from_parent(d.p as *CssRaw)) { r.from_parent = true; }
+        }
+        p.sh.rules.push(r);
+    }
+    p.d.len = from;
+}
+// The declaration in p.t from index a on: name ':' value [!important]
+fn css_important(t: []CssTok) -> i32 {           // where "!important" at the end begins, or -1
+    let n = t.len;
+    return n >= 2 && t[n - 1].kind == CssT.Ident && str_eq_fold(t[n - 1].s, "important") && t[n - 2].kind == CssT.Delim && t[n - 2].ch == '!' ? n - 2 : -1;
+}
+fn _declaration(p: *_P, src: str) {
+    let t = p.t.items();
+    if t.len < 2 { return; }
+    var v = CssPv { ar: p.ar, src: src, quirks: p.sh.doc.quirks, out: &p.d };
+    var e = t.len;
+    let k = css_important(t);
+    if k >= 0 { e = k; v.imp = true; }
+    css_declare(&v, t[0].s, _whole_urls(&v, t[0].s, t[2..max(e, 2)], p.base));
+}
+// Addresses in url(…) count from the place of the style sheet, so they are made whole here. What is kept as text (custom
+// properties, values with var()) gets a text with the whole addresses in it.
+fn _whole_urls(v: *CssPv, name: str, t: []CssTok, base: str) -> []CssTok {
+    var any = false; var set = false;            // set: inside image-set("a.png" 1x, "b.png" 2x)
+    for i in 0..t.len {
+        let k = &t[i];
+        if k.kind == CssT.Func { set = str_eq_fold(k.s, "image-set") || str_eq_fold(k.s, "-webkit-image-set"); }
+        if k.kind != CssT.Url && !(k.kind == CssT.Str && i > 0 && ((t[i - 1].kind == CssT.Func && (set || str_eq_fold(t[i - 1].s, "url"))) || (set && t[i - 1].kind == CssT.Comma))) { continue; }
+        let s = str_trim(k.s);
+        if base.len == 0 || s.len == 0 || s[0] == '#' || str_starts(s, "data:") { continue; }
+        let u = url_join(base, s);
+        if u.len > 0 && u != k.s { k.s = v.ar.dup(u); any = true; }
+        free(u);
+    }
+    if !any || !(str_starts(name, "--") || css_has_var(t)) { return t; }
+    var sb: StrBuf; var at = t[0].at;
+    for &k in t {
+        if k.kind != CssT.Url && k.kind != CssT.Str { continue; }
+        sb.add(v.src[at..k.at]); at = k.end;
+        if k.kind == CssT.Url { sb.add("url("); }
+        sb.add_byte('"'); for c in k.s { if c == '"' || c == '\\' { sb.add_byte('\\'); } if c == '\n' { sb.add("\\a "); } else { sb.add_byte(c); } } sb.add_byte('"');
+        if k.kind == CssT.Url { sb.add(")"); }
+    }
+    sb.add(v.src[at..t[t.len - 1].end]);
+    v.src = v.ar.dup(sb.str()); sb.free();
+    return css_tokens(v.ar, v.src);
+}
+// The contents of a block (or the whole sheet). sel: the rule we are in, or null outside of rules.
+fn _block(p: *_P, sel: *Sel, cond: *CssCond, layer: i32, depth: i32) {
+    var t: CssTok;
+    var from = p.d.len;
+    loop {
+        let at = p.l.i;
+        p.l.next(&t);
+        if t.kind == CssT.Eof { break; }
+        if t.kind == CssT.RBrace {
+            if depth > 0 { break; }
+            while t.kind != CssT.LBrace && t.kind != CssT.Eof { p.l.next(&t); }            // one too many: spoils the next rule
+            _skip_block(p);
+            continue;
+        }
+        if (t.kind == CssT.Semi && depth > 0) || (depth == 0 && (t.kind == CssT.Cdo || t.kind == CssT.Cdc)) { continue; }
+        if depth == 0 { p.top = p.sh.tops.len; p.sh.tops.push(CssTop { from: p.sh.rules.len }); }
+        let start = t.at;
+        if t.kind == CssT.At {
+            _flush_rule(p, sel, cond, layer, from);
+            _at_rule(p, t.s, sel, cond, layer, depth);
+        } else {
+            p.t.clear();
+            var done = false;
+            if sel != null && t.kind == CssT.Ident {
+                var c: CssTok;
+                p.l.next(&c);
+                if c.kind == CssT.Colon {
+                    p.t.push(t); p.t.push(c);
+                    let custom = str_starts(t.s, "--");
+                    if _collect(p, custom) != CssT.LBrace { _declaration(p, p.l.s); done = true; }
+                    p.t.clear();
+                }
+            }
+            if !done {
+                p.imports_ok = false;
+                p.l.i = at;
+                var end = _collect(p, false);
+                while depth == 0 && (end == CssT.Semi || end == CssT.RBrace) { let k = p.t.add(); k.kind = CssT.Bad; if end == CssT.RBrace { p.l.next(k); } end = _collect(p, false); }       // no end up here
+                if end == CssT.LBrace {
+                    _flush_rule(p, sel, cond, layer, from);
+                    let s = depth > 40 ? null : css_selector(p.sh.doc, p.t.items(), sel);
+                    if s != null && p.scope != null { for var o = s.first; o != null; o = o.next { o.scope = p.scope; } }
+                    if s == null { _skip_block(p); }
+                    else {
+                        if depth == 0 { s.text = str_trim(p.l.s[start..p.t.len > 0 ? p.t.last().end : start]); }
+                        _block(p, s, cond, layer, depth + 1);
+                    }
+                }
+                // ended by ';' or '}': not a rule, left out
+            }
+        }
+        if depth == 0 { let top = p.sh.tops.last(); top.n = p.sh.rules.len - top.from; top.text = str_trim(p.l.s[start..min(p.l.i, p.l.s.len)]); }
+    }
+    _flush_rule(p, sel, cond, layer, from);
+}
+fn _layer_path(p: *_P, c: *CssCur, outer: i32) -> i32 {        // "a.b" inside the layer `outer`: the name of the whole path; 0 if malformed
+    var sb: StrBuf;
+    if outer != 0 { sb.add(name_of(outer)); }
+    loop {
+        if c.kind() != CssT.Ident { sb.free(); return 0; }
+        if sb.len > 0 { sb.add_byte('.'); }
+        sb.add(c.tok().s);
+        c.i++;
+        if !(c.kind() == CssT.Delim && c.tok().ch == '.') { break; }
+        c.i++;
+    }
+    let r = name_any(sb.str(), false);
+    sb.free();
+    return r;
+}
+fn _new_layer() -> i32 { var sb: StrBuf; _anon++; format(&sb, "\n", _anon); let r = name_any(sb.str(), false); sb.free(); return r; }
+fn _at_rule(p: *_P, name: str, sel: *Sel, cond: *CssCond, layer: i32, depth: i32) {
+    var low: [24]u8;
+    var w: str = "?";
+    if name.len <= 24 { for i in 0..name.len { low[i] = to_lower(name[i]); } w = low[..name.len]; }
+    p.t.clear();
+    let end = _collect(p, false);
+    let body = end == CssT.LBrace;
+    let t = p.t.items();
+    let imports_ok = p.imports_ok;
+    _src = p.l.s;
+    if w != "charset" && w != "import" && !(w == "layer" && !body) { p.imports_ok = false; }
+    if depth > 40 { if body { _skip_block(p); } return; }
+    match w {
+        "media", "container" => {
+            if !body { return; }
+            let c = arena_new(p.ar, null as *CssCond);
+            c.t = _keep_toks(p, t); c.parent = cond; c.container = w == "container";
+            _block(p, sel, c, layer, depth + 1);
+        }
+        "scope" => {
+            if !body { return; }
+            var c = CssCur { t: t }; let s = arena_new(p.ar, null as *SelScope); var ok = true;
+            if c.kind() == CssT.LPar { let q = c.inner(); s.root = css_selector(p.sh.doc, q.t, sel); ok = s.root != null; }
+            if ok && c.eat("to") { ok = c.kind() == CssT.LPar; if ok { let q = c.inner(); s.limit = css_selector(p.sh.doc, q.t, null); ok = s.limit != null; } }
+            if !ok || !c.end() { _skip_block(p); return; }
+            let was = p.scope;
+            s.outer = was; s.owner = &p.sh.owner; p.scope = s;
+            let self = css_selector(p.sh.doc, css_tokens(p.ar, ":where(:scope)"), null);       // declarations without a selector are for the root
+            self.first.scope = s; self.root = true;
+            _block(p, self, cond, layer, depth + 1);
+            p.scope = was;
+        }
+        "supports" => { if !body { return; } var c = CssCur { t: t }; let ok = _supports(&c, p.sh.doc, 0) && c.end(); if ok { _block(p, sel, cond, layer, depth + 1); } else { _skip_block(p); } }
+        "layer" => {
+            var c = CssCur { t: t };
+            if !body {
+                while !c.end() { let l = _layer_path(p, &c, layer); if l == 0 { break; } p.sh.layers.push(CssLayer { name: l, cond: cond }); if !c.eat_kind(CssT.Comma) { break; } }
+                return;
+            }
+            var l = 0;
+            if c.end() { l = css_layer_in(layer, _new_layer()); }
+            else { l = _layer_path(p, &c, layer); if l == 0 || !c.end() { _skip_block(p); return; } }
+            p.sh.layers.push(CssLayer { name: l, cond: cond });
+            _block(p, sel, cond, l, depth + 1);
+        }
+        "import" => {
+            if body { _skip_block(p); return; }
+            if !imports_ok || depth > 0 || t.len == 0 { return; }
+            var c = CssCur { t: t };
+            var url: str = "";
+            if c.kind() == CssT.Str || c.kind() == CssT.Url { url = c.tok().s; c.i++; } else if c.is_func("url") { let q = c.inner(); if q.t.len > 0 { url = q.t[0].s; } } else { return; }
+            var l = 0;
+            if c.eat("layer") { l = _new_layer(); }
+            else if c.is_func("layer") { var q = c.inner(); l = _layer_path(p, &q, 0); if l == 0 || !q.end() { return; } }
+            if l != 0 { p.sh.layers.push(CssLayer { name: l }); }
+            if c.is_func("supports") { var q = c.inner(); var k = q; if !(_supports(&q, p.sh.doc, 0) && q.end()) && !_supports_decl(&k, p.sh.doc) { return; } }
+            let u = url_join(p.base, url);
+            p.sh.imports.push(p.ar.dup(u));
+            free(u);
+            p.sh.import_media.push(c.end() ? "" : p.l.s[c.tok().at..t[t.len - 1].end]);
+            p.sh.import_layer.push(l);
+        }
+        "keyframes" => {
+            if !body { return; }
+            let id = t.len == 1 && (t[0].kind == CssT.Ident || t[0].kind == CssT.Str) ? name_any(t[0].s, false) : 0;
+            _keyframes(p, id, cond);
+        }
+        "-webkit-keyframes", "-moz-keyframes" => { if body { _keyframes(p, t.len == 1 ? name_any(t[0].s, false) : 0, cond); } }
+        "property" => {
+            if !body { return; }
+            let id = t.len == 1 && t[0].kind == CssT.Ident ? name_any(t[0].s, false) : 0;
+            var r = CssReg { name: id, inherits: true };
+            var c: CssTok;
+            loop {
+                p.t.clear();
+                let e = _collect(p, true);
+                let q = p.t.items();
+                if q.len > 2 && q[0].kind == CssT.Ident && q[1].kind == CssT.Colon {
+                    if str_eq_fold(q[0].s, "inherits") { r.inherits = !str_eq_fold(q[2].s, "false"); }
+                    if str_eq_fold(q[0].s, "syntax") { r.typed = q[2].kind == CssT.Str && q[2].s != "*"; }
+                    if str_eq_fold(q[0].s, "initial-value") { r.value = p.l.s[q[2].at..q[q.len - 1].end]; }
+                }
+                if e != CssT.Semi { if e == CssT.RBrace { p.l.next(&c); } break; }
+            }
+            if id != 0 { p.sh.regs.push(r); }
+        }
+        else => { if body { _skip_block(p); } }
+    }
+}
+fn _keyframes(p: *_P, name: i32, cond: *CssCond) {
+    var t: CssTok;
+    var v: Vec<CssFrame>; var at: Vec<f64>;
+    loop {
+        p.t.clear();
+        let e = _collect(p, false);
+        if e != CssT.LBrace { if e == CssT.RBrace { p.l.next(&t); } if e != CssT.Semi { break; } continue; }
+        at.clear();
+        var want = true; var ok = true;          // from, to, 20%, with commas
+        for &x in p.t.items() {
+            if !want { if x.kind != CssT.Comma { ok = false; } want = true; continue; }
+            want = false;
+            if x.kind == CssT.Pct && x.f >= 0 && x.f <= 100 { at.push(x.f / 100); } else if x.kind == CssT.Ident && str_eq_fold(x.s, "from") { at.push(0); } else if x.kind == CssT.Ident && str_eq_fold(x.s, "to") { at.push(1); } else { ok = false; }
+        }
+        let from = p.d.len;
+        loop {
+            p.t.clear();
+            let k = _collect(p, true);
+            if p.t.len > 2 && p.t.data[0].kind == CssT.Ident && p.t.data[1].kind == CssT.Colon { _declaration(p, p.l.s); }
+            if k != CssT.Semi { if k == CssT.RBrace { p.l.next(&t); } break; }
+        }
+        if ok && !want {
+            var n = 0; for i in from..p.d.len { if !p.d.data[i].imp { n++; } }
+            let d = arena_array(p.ar, null as *CssDecl, n);
+            n = 0; for i in from..p.d.len { if !p.d.data[i].imp { d[n] = p.d.data[i]; n++; } }
+            for a in at.items() { var i = v.len; v.push(CssFrame { at: a, decls: d }); while i > 0 && v.data[i - 1].at > a { v.data[i] = v.data[i - 1]; i--; } v.data[i] = CssFrame { at: a, decls: d }; }
+        }
+        p.d.len = from;
+    }
+    if name != 0 { let r = arena_array(p.ar, null as *CssFrame, v.len); memcopy(r, v.items(), v.len * sizeof(CssFrame)); p.sh.frames.push(CssFrames { name: name, list: r, cond: cond }); }
+    v.free(); at.free();
+}
+fn _parse_into(sh: *Sheet, text: str, base: str) {
+    var p = _P { l: CssLex { s: text, arena: &sh.doc.arena }, sh: sh, ar: &sh.doc.arena, base: base, imports_ok: true };
+    _block(&p, null, null, 0, 0);
+    p.t.free(); p.d.free();
+}
+// The result isn't in doc.sheets yet. Everything in it lives as long as the document.
+fn css_parse(doc: *Doc, text: str, base_url: str) -> *Sheet {
+    let sh = arena_new(&doc.arena, null as *Sheet);
+    sh.doc = doc; sh.text = doc.arena.dup(text); sh.url = doc.arena.dup(base_url); sh.media = "";
+    _parse_into(sh, sh.text, sh.url);
+    return sh;
+}
+fn css_free(sh: *Sheet) {                        // the lists of a sheet (the rest belongs to the document's arena)
+    sh.imports.free(); sh.import_media.free(); sh.import_layer.free(); sh.rules.free(); sh.frames.free(); sh.layers.free(); sh.regs.free(); sh.tops.free(); sh.roots.free();
+}
+// `child` is what came back for parent.imports[k]: takes over the conditions of the @import.
+fn css_imported(parent: *Sheet, k: i32, child: *Sheet) {
+    child.media = parent.import_media.get(k); child.owner = parent.owner; child.parent = parent;
+    child.layer = css_layer_in(parent.layer, parent.import_layer.get(k));
+}
+fn css_layer_in(outer: i32, l: i32) -> i32 {     // layer l of a sheet that is itself in the layer `outer`
+    if outer == 0 || l == 0 { return outer | l; }
+    var sb: StrBuf; format(&sb, name_of(outer), ".", name_of(l)); let r = name_any(sb.str(), false); sb.free();
+    return r;
+}
+var _anon: i32;                                  // layers without a name: "\n1", "\n2" …
+// insertRule / deleteRule of scripts. Rules are the entries of sheet.tops.
+fn css_insert_rule(sh: *Sheet, text: str, at: i32) -> bool {
+    if at < 0 || at > sh.tops.len { return false; }
+    let k = css_parse(sh.doc, text, sh.url);
+    let ok = k.tops.len == 1 && (k.rules.len > 0 || str_starts(k.tops.data[0].text, "@") || str_find_char(text, '{', 0) >= 0);
+    if ok {
+        let n = k.rules.len;
+        let from = at < sh.tops.len ? sh.tops.data[at].from : sh.rules.len;
+        for i in 0..n { sh.rules.insert(from + i, k.rules.data[i]); }
+        for i in at..sh.tops.len { sh.tops.data[i].from += n; }
+        sh.tops.insert(at, CssTop { text: k.tops.data[0].text, from: from, n: n });
+        for &f in k.frames.items() { sh.frames.push(*f); }
+        for &l in k.layers.items() { sh.layers.push(*l); }
+        sh.version++;
+        sh.doc.style_dirty = true;
+    }
+    css_free(k);
+    return ok;
+}
+fn css_delete_rule(sh: *Sheet, at: i32) -> bool {
+    if at < 0 || at >= sh.tops.len { return false; }
+    let t = sh.tops.remove(at);
+    for i in 0..t.n { sh.rules.remove(t.from); }
+    for i in at..sh.tops.len { sh.tops.data[i].from -= t.n; }
+    sh.version++;
+    sh.doc.style_dirty = true;
+    return true;
+}
+
+// ---- conditions ----------------------------------------------------------------------------------------------
+fn _cmp(a: f64, op: i32, b: f64) -> bool { match op { '<' => return a < b, 'l' => return a <= b, '>' => return a > b, 'g' => return a >= b, else => return abs(a - b) < 0.001, } return false; }
+fn _op(c: *CssCur) -> i32 { if c.delim('<') { return c.delim('=') ? 'l' : '<'; } if c.delim('>') { return c.delim('=') ? 'g' : '>'; } if c.delim('=') { return '='; } return 0; }
+fn _mvalue(c: *CssCur, out: *f64, ar: *Arena) -> bool {
+    var n: CssNval; var l: Len;
+    if !css_num(c, &n, ar) { return false; }
+    let z = style_zoom;                          // the window is measured in real pixels
+    var cx = CssLenCx { em: 16 * z, rem: 16 * z, vw: 1000, vh: 1000, cqw: 1000, cqh: 1000, lh: 20 * z, rlh: 20 * z, ch: 8 * z, ex: 8 * z, arena: ar };
+    if n.kind == CssN.Len || n.kind == CssN.Calc { css_len(&n, &cx, &l); *out = l.px; return true; }
+    *out = n.f;
+    if n.kind == CssN.Num && c.delim('/') { if !css_num(c, &n, ar) || n.kind != CssN.Num || n.f == 0 { return false; } *out /= n.f; }
+    return true;
+}
+fn _feature_size(w: str, vw: f64, vh: f64, out: *f64) -> bool {
+    match w {
+        "width", "device-width", "inline-size" => { *out = vw; } "height", "device-height", "block-size" => { *out = vh; }
+        "aspect-ratio", "device-aspect-ratio" => { *out = vh > 0 ? vw / vh : 1.0; }
+        "resolution", "-webkit-device-pixel-ratio" => { *out = 1; } "color" => { *out = 8; } "color-index", "monochrome", "grid" => { *out = 0; } "horizontal-viewport-segments", "vertical-viewport-segments" => { *out = 1; }
+        else => return false,
+    }
+    return true;
+}
+// 1 true, 0 false, -1 not understood
+fn _feature(c: *CssCur, vw: f64, vh: f64, ar: *Arena) -> i32 {
+    var size = 0.0; var v = 0.0; var low: [40]u8;
+    if c.kind() != CssT.Ident {                  // 400px <= width < 800px
+        if !_mvalue(c, &v, ar) { return -1; }
+        let op = _op(c);
+        if op == 0 || c.kind() != CssT.Ident || c.tok().s.len > 40 { return -1; }
+        let s = c.tok().s;
+        for i in 0..s.len { low[i] = to_lower(s[i]); }
+        if !_feature_size(low[..s.len], vw, vh, &size) { return -1; }
+        c.i++;
+        var ok = _cmp(v, op, size);
+        if !c.end() { let o2 = _op(c); if o2 == 0 || !_mvalue(c, &v, ar) { return -1; } ok = ok && _cmp(size, o2, v); }
+        return c.end() ? ok as i32 : -1;
+    }
+    let s = c.tok().s;
+    if s.len > 40 { return -1; }
+    for i in 0..s.len { low[i] = to_lower(s[i]); }
+    let w = low[..s.len];
+    c.i++;
+    if c.end() {
+        if _feature_size(w, vw, vh, &size) { return size > 0 ? 1 : 0; }
+        match w { "hover", "any-hover", "pointer", "any-pointer", "orientation", "update", "scripting" => return 1, "prefers-reduced-motion" => return style_calm as i32, else => return 0, }
+    }
+    if c.eat_kind(CssT.Colon) {
+        var op = '=' as i32; var f = w;
+        if str_starts(w, "min-") { op = 'g'; f = w[4..]; } else if str_starts(w, "max-") { op = 'l'; f = w[4..]; }
+        else if str_starts(w, "-webkit-min-") { op = 'g'; f = "-webkit-device-pixel-ratio"; } else if str_starts(w, "-webkit-max-") { op = 'l'; f = "-webkit-device-pixel-ratio"; }
+        if _feature_size(f, vw, vh, &size) { if !_mvalue(c, &v, ar) || !c.end() { return -1; } return _cmp(size, op, v) as i32; }
+        if c.kind() != CssT.Ident { return -1; }
+        let x = c.tok().s;
+        c.i++;
+        if !c.end() { return -1; }
+        match w {
+            "orientation" => return str_eq_fold(x, vw > vh ? "landscape" : "portrait") as i32,
+            "hover", "any-hover" => return str_eq_fold(x, "hover") as i32, "pointer", "any-pointer" => return str_eq_fold(x, "fine") as i32,
+            "prefers-color-scheme" => return str_eq_fold(x, "light") as i32,
+            "prefers-reduced-motion" => return str_eq_fold(x, style_calm ? "reduce" : "no-preference") as i32,
+            "prefers-contrast", "prefers-reduced-transparency", "prefers-reduced-data" => return str_eq_fold(x, "no-preference") as i32,
+            "scripting" => return str_eq_fold(x, "enabled") as i32, "display-mode" => return str_eq_fold(x, "browser") as i32, "update" => return str_eq_fold(x, "fast") as i32,
+            "overflow-block", "overflow-inline" => return str_eq_fold(x, "scroll") as i32, "forced-colors", "inverted-colors" => return str_eq_fold(x, "none") as i32,
+            "color-gamut" => return str_eq_fold(x, "srgb") as i32, "dynamic-range", "video-dynamic-range" => return str_eq_fold(x, "standard") as i32,
+            else => return -1,
+        }
+    }
+    if !_feature_size(w, vw, vh, &size) { return -1; }
+    let op = _op(c);
+    if op == 0 || !_mvalue(c, &v, ar) || !c.end() { return -1; }
+    return _cmp(size, op, v) as i32;
+}
+fn _in_parens(c: *CssCur, vw: f64, vh: f64, ar: *Arena, depth: i32) -> i32 {
+    if c.eat("not") { let r = _in_parens(c, vw, vh, ar, depth + 1); return r < 0 ? r : 1 - r; }
+    if depth > 20 { return -1; }
+    if c.is_func("style") && _in_box && css_style_query != null { return css_style_query(c.inner()); }
+    if c.kind() == CssT.Func { c.skip(); return -1; }
+    if c.kind() != CssT.LPar { return -2; }
+    var q = c.inner();
+    var probe = q;
+    let r = _feature(&probe, vw, vh, ar);
+    if r >= 0 { return r; }
+    if q.kind() == CssT.LPar || q.is("not") { let k = _condition(&q, vw, vh, ar, depth + 1); return q.end() ? k : -1; }
+    return -1;
+}
+fn _condition(c: *CssCur, vw: f64, vh: f64, ar: *Arena, depth: i32) -> i32 {
+    var r = _in_parens(c, vw, vh, ar, depth);
+    let any = c.is("or");
+    while r != -2 && c.eat(any ? "or" : "and") {
+        let k = _in_parens(c, vw, vh, ar, depth);
+        if k == -2 { return -2; }
+        if any { r = r == 1 || k == 1 ? 1 : r < 0 || k < 0 ? -1 : 0; } else { r = r == 0 || k == 0 ? 0 : r < 0 || k < 0 ? -1 : 1; }
+    }
+    return r;
+}
+fn css_media_match(t: []CssTok, vw: i32, vh: i32, ar: *Arena) -> bool {
+    var c = CssCur { t: t };
+    if c.end() { return true; }
+    loop {
+        var q = c.until(CssT.Comma);
+        let more = c.i > 0 && c.t[c.i - 1].kind == CssT.Comma;
+        var r = 1;
+        var neg = false;
+        if q.end() { r = 0; }
+        else if q.kind() == CssT.Ident && !(q.is("not") && q.i + 1 < q.t.len && q.t[q.i + 1].kind == CssT.LPar) {
+            neg = q.eat("not");
+            if !neg { q.eat("only"); }
+            if q.kind() != CssT.Ident { r = -2; }
+            else {
+                r = q.is("all") || q.is("screen") ? 1 : 0;
+                q.i++;
+                if q.eat("and") { let k = _condition(&q, vw, vh, ar, 0); r = k < 0 ? k : r & k; }
+            }
+        } else { r = _condition(&q, vw, vh, ar, 0); }
+        if !q.end() { r = -2; }
+        if r >= 0 && (r == 1) != neg { return true; }
+        if !more || c.end() { return false; }
+    }
+}
+var _scratch: Arena;
+var style_calm: bool;                            // the user wants things to keep still: transitions and animations jump to their end
+fn css_media(text: str, vw: i32, vh: i32) -> bool {
+    let r = css_media_match(css_tokens(&_scratch, text), vw, vh, &_scratch);
+    _scratch.free();
+    return r;
+}
+// Could a value with var() in it take something from the parent that is not inherited? Its variables are part of what is.
+fn css_from_parent(r: *CssRaw) -> bool { return r.prop == CssP.SGridArea || r.prop == CssP.SGridColumn || r.prop == CssP.SGridRow || (r.prop >= CssP.GridColumnStart && r.prop <= CssP.GridRowEnd) || str_find(r.text, "inherit", 0) >= 0; }
+fn css_cond_holds(k: *CssCond, vw: i32, vh: i32) -> bool {      // what the window decides; containers: css_container_holds
+    for var c = k; c != null; c = c.parent { if !c.container && !css_media_match(c.t, vw, vh, &_scratch) { return false; } }
+    return true;
+}
+fn css_cond_contained(k: *CssCond) -> bool { for var c = k; c != null; c = c.parent { if c.container { return true; } } return false; }
+// "@container name (width > 400px)": the name (0: none), and which axes are asked for: 1 inline, 2 both. The rest of the tokens is the condition.
+fn css_container_asks(c: *CssCond, name: *i32, rest: *CssCur) -> i32 {
+    *rest = CssCur { t: c.t }; *name = 0;
+    if rest.kind() == CssT.Ident && !rest.is("not") { *name = name_any(rest.tok().s, false); rest.i++; }
+    var axes = 0;
+    for &t in c.t[rest.i..] { if t.kind == CssT.Ident { let k = css_key_of("width=1 min-width=1 max-width=1 inline-size=1 min-inline-size=1 max-inline-size=1 height=2 min-height=2 max-height=2 block-size=2 min-block-size=2 max-block-size=2 aspect-ratio=2 min-aspect-ratio=2 max-aspect-ratio=2 orientation=2", t.s); axes = max(axes, k); } }
+    return axes;
+}
+fn css_container_holds(rest: CssCur, w: f64, h: f64) -> bool { var c = rest; if c.end() { return true; } _in_box = true; let r = _condition(&c, w, h, &_scratch, 0); _in_box = false; return r == 1 && c.end(); }
+var _in_box: bool;
+var css_style_query: fn(CssCur) -> i32;          // style(--name: value) in a container condition: 1 true, 0 false, -1 not understood; set by style.tlw
+var _src: str;                                   // the text the tokens of a @supports condition come from
+fn _supports_decl(q: *CssCur, doc: *Doc) -> bool {
+    if q.kind() != CssT.Ident || q.i + 1 >= q.t.len || q.t[q.i + 1].kind != CssT.Colon { return false; }
+    var out: Vec<CssDecl>;
+    var v = CssPv { ar: &doc.arena, src: _src, out: &out };
+    let t = q.t[q.i + 2..];
+    let k = css_important(t);
+    let ok = css_declare(&v, q.tok().s, k >= 0 ? t[..k] : t);
+    out.free();
+    q.i = q.t.len;
+    return ok;
+}
+fn _supports(c: *CssCur, doc: *Doc, depth: i32) -> bool {
+    var r = _supports_one(c, doc, depth);
+    let any = c.is("or");
+    while c.eat(any ? "or" : "and") { let k = _supports_one(c, doc, depth); r = any ? r || k : r && k; }
+    return r;
+}
+fn _supports_one(c: *CssCur, doc: *Doc, depth: i32) -> bool {
+    if depth > 20 { return false; }
+    if c.eat("not") { return !_supports_one(c, doc, depth + 1); }
+    if c.is_func("selector") { let q = c.inner(); let s = css_selector(doc, q.t, null); return s != null; }
+    if c.kind() != CssT.LPar { c.skip(); return false; }
+    var q = c.inner();
+    if q.kind() == CssT.Ident && q.t.len > 1 && q.t[1].kind == CssT.Colon { return _supports_decl(&q, doc); }
+    return _supports(&q, doc, depth + 1) && q.end();
+}
+fn css_supports(text: str) -> bool {             // "(display: grid) and (gap: 1px)" or just "display: grid"
+    let d = doc_new("");
+    _src = text;
+    var c = CssCur { t: css_tokens(&d.arena, text) };
+    var k = c;
+    let ok = (_supports(&c, d, 0) && c.end()) || _supports_decl(&k, d);
+    doc_free(d);
+    return ok;
+}
+fn css_color(text: str, out: *u32) -> bool {     // any colour; currentcolor is css_current
+    var c = CssCur { t: css_tokens(&_scratch, text) };
+    let ok = css_read_color(&c, out, &_scratch, 0) && c.end();
+    _scratch.free();
+    return ok;
+}
+// The contents of a style attribute. base: what addresses in it count from.
+fn css_parse_block(ar: *Arena, text: str, quirks: bool, out: *Vec<CssDecl>) { css_parse_block_at(ar, text, "", quirks, out); }
+fn css_parse_block_at(ar: *Arena, text: str, base: str, quirks: bool, out: *Vec<CssDecl>) {
+    var t: Vec<CssTok>;
+    var l = CssLex { s: text, arena: ar };
+    var v = CssPv { ar: ar, src: text, quirks: quirks, out: out };
+    var done = false;
+    while !done {
+        t.clear();
+        var depth = 0;
+        loop {
+            let k = t.add();
+            l.next(k);
+            if k.kind == CssT.Eof { t.len--; done = true; break; }
+            if k.kind == CssT.Func || k.kind == CssT.LPar || k.kind == CssT.LBrack || k.kind == CssT.LBrace { depth++; }
+            else if k.kind == CssT.RPar || k.kind == CssT.RBrack || k.kind == CssT.RBrace { depth = max(0, depth - 1); }
+            else if k.kind == CssT.Semi && depth == 0 { t.len--; break; }
+        }
+        let q = t.items();
+        if q.len < 2 || q[0].kind != CssT.Ident || q[1].kind != CssT.Colon { continue; }
+        let i = css_important(q);
+        v.imp = i >= 0; v.src = text;
+        css_declare(&v, q[0].s, _whole_urls(&v, q[0].s, q[2..max(2, i >= 0 ? i : q.len)], base));
+    }
+    t.free();
+}

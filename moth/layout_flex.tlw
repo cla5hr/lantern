@@ -1,0 +1,447 @@
+// Layout, part 6: flexbox. "main" and "cross" sizes are border-box sizes, as everywhere.
+import "moth/layout_box.tlw";
+
+struct _FItem {
+    box: *Box, base: f64, hyp: f64, main: f64, mn: f64, mx: f64, cross: f64,
+    ma: f64, mb: f64, ca: f64, cb: f64,          // margins on the left/top and right/bottom side of the main and cross axis
+    al: i32, safe: bool, frozen: bool, auto_: i32, order: i32, edge: f64,         // auto_: bits: the margin ma, mb, ca, cb is auto
+    cdef: f64, cst: bool,                        // cross size if it is known from the start (else -1); cst: because the item is stretched
+    gone: bool, strut: f64                       // visibility: collapse: only holds its line open
+}
+struct _FLine { a: i32, b: i32, n: i32, cross: f64, at: f64, asc: f64, desc: f64, asc2: f64, desc2: f64 }        // n: items that aren't gone; asc, desc: around the common first baseline; …2: the last one
+struct _Flex { b: *Box, col: bool, cw: f64, ch: f64, room: f64, wrap: bool, fin: bool, back: bool, flip: bool, items: Vec<_FItem>, lines: Vec<_FLine> }          // room: width there is for one line of a column container; back: the main axis runs to the left or up; flip: the lines do
+
+fn _is_auto(l: *Len) -> bool { return l.kind == LenKind.Auto; }
+fn lay_gap(l: *Len, base: f64) -> f64 { return l.kind == LenKind.Px ? max(lay_sane(l.pct != 0 ? len_of(l, max(base, 0.0)) : l.px), 0.0) : 0.0; }
+
+fn _flips(s: *Style) -> bool { return s.flex_wrap == FlexWrap.Reverse || s.flex_wrap == 4; }
+fn _balanced(s: *Style) -> bool { return s.flex_wrap >= 3; }
+
+// ---- alignment values ------------------------------------------------------------------------------------
+// The words for alignment in the terms of an axis as it is filled: Start is where filling begins. back: that is at the
+// right or bottom; flow: where text or blocks begin is at the right or bottom; side: the axis is horizontal.
+fn lay_toward(how: i32, back: bool, flow: bool, side: bool) -> i32 {
+    var h = how & 31;
+    if (h == Al.Left || h == Al.Right) && !side { h = Al.Start; }
+    match h {
+        Al.FlexStart => return Al.Start,
+        Al.FlexEnd => return Al.End,
+        Al.Left => return back ? Al.End : Al.Start,
+        Al.Right => return back ? Al.Start : Al.End,
+        Al.Start, Al.SelfStart => return back == flow ? Al.Start : Al.End,
+        Al.End, Al.SelfEnd => return back == flow ? Al.End : Al.Start,
+        else => return h
+    }
+}
+// Space before the first item and between items for justify-content / align-content; how: from lay_toward.
+fn lay_spread(how: i32, free: f64, n: i32, first: *f64, between: *f64) {
+    *first = 0; *between = 0;
+    match how {
+        Al.End => *first = free,
+        Al.Center => *first = free / 2,
+        Al.SpaceBetween => { if free > 0 && n > 1 { *between = free / (n - 1); } }
+        Al.SpaceAround => { if free > 0 { *between = free / n; *first = *between / 2; } }
+        Al.SpaceEvenly => { if free > 0 { *between = free / (n + 1); *first = *between; } }
+        else => {}
+    }
+}
+// Alignment of item c across the lines of the flexbox b: Start, End, Center, Stretch, Baseline or Al.LastBaseline.
+fn _align_of(b: *Box, c: *Box, flip: bool, safe: *bool) -> i32 {
+    var a = (c.flags & Bf.Anon) != 0 ? Al.Auto : c.style.align_self;
+    if (a & 31) == Al.Auto || a == Al.Normal { a = b.style.align_items; }
+    let col = b.style.flex_dir >= FlexDir.Column;
+    *safe = (a & Al.Safe) != 0;
+    let own = (a & 31) == Al.SelfStart || (a & 31) == Al.SelfEnd;
+    a = lay_toward(a, flip, col && (own ? c.style.rtl : b.style.rtl), false);
+    if col && (a == Al.Baseline || a == Al.LastBaseline) { return lay_toward(a == Al.LastBaseline ? Al.SelfEnd : Al.SelfStart, flip, c.style.rtl, false); }
+    return a == Al.Normal || a == Al.Auto ? Al.Stretch : a;
+}
+
+// ---- items ---------------------------------------------------------------------------------------------------
+fn _collect_items(fx: *_Flex) -> bool {          // true: there are collapsed ones
+    let b = fx.b; let col = fx.col;
+    var sorted = true; var some = false;
+    for var c = b.first; c != null; c = c.next {
+        if (c.flags & Bf.Abs) != 0 { c.sx = b.b[3] + b.p[3]; c.sy = b.b[0] + b.p[0]; c.sflags = 0; continue; }
+        lay_edges(c, fx.cw);
+        let it = fx.items.add(); let s = c.style; let m = &s.margin;
+        it.box = c; it.order = (c.flags & Bf.Anon) != 0 ? 0 : s.order;
+        if it.order != 0 { sorted = false; }
+        let i0 = col ? 0 : 3; let i1 = col ? 2 : 1; let j0 = col ? 3 : 0; let j1 = col ? 1 : 2;
+        it.ma = c.m[i0]; it.mb = c.m[i1]; it.ca = c.m[j0]; it.cb = c.m[j1];
+        it.auto_ = (_is_auto(&(*m)[i0]) ? 1 : 0) | (_is_auto(&(*m)[i1]) ? 2 : 0) | (_is_auto(&(*m)[j0]) ? 4 : 0) | (_is_auto(&(*m)[j1]) ? 8 : 0);
+        it.al = _align_of(b, c, fx.flip, &it.safe);
+        it.strut = lay_collapsed(c) ? 0.0 : -1.0;
+        if it.strut >= 0 { some = true; }
+        it.cdef = -1;
+        let stretch = _stretches(fx, it);
+        if col {
+            let room = fx.cw - it.ca - it.cb;
+            let w = lay_len_w(c, &s.width, fx.cw, room);
+            if w >= 0 { it.cdef = lay_clamp_w(c, w, fx.cw); } else if stretch && !fx.wrap { it.cdef = lay_clamp_w(c, max(room, lay_hpb(c)), fx.cw); it.cst = true; }
+        } else {
+            let h = lay_len_h(c, &s.height, fx.ch);
+            if h >= 0 { it.cdef = lay_clamp_h(c, h, fx.ch); } else if stretch && !fx.wrap && fx.ch >= 0 { it.cdef = lay_clamp_h(c, max(fx.ch - it.ca - it.cb, lay_vpb(c)), fx.ch); it.cst = true; }
+        }
+    }
+    if !sorted { sort(fx.items.items(), _by_order); }
+    return some;
+}
+fn _by_order(a: *_FItem, b: *_FItem) -> bool { return a.order < b.order; }
+fn _stretches(fx: *_Flex, it: *_FItem) -> bool {
+    let c = it.box;
+    return it.al == Al.Stretch && (it.auto_ & 12) == 0 && _is_auto(fx.col ? &c.style.width : &c.style.height) && !(c.kind == Bk.Table && fx.col);
+}
+// Width of an item of a column container before it is stretched.
+fn _cross_w(fx: *_Flex, it: *_FItem) -> f64 {
+    let c = it.box;
+    return it.cdef >= 0 ? it.cdef : lay_clamp_w(c, lay_fit(c, fx.room - it.ca - it.cb), fx.cw);
+}
+// Height of the contents at width w, whatever the style says about the height.
+fn _content_h(fx: *_Flex, it: *_FItem, w: f64) -> f64 {
+    let c = it.box;
+    if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, it.cst ? w : -1.0, -1.0); return c.h; }
+    if _is_auto(&c.style.height) && c.style.ratio <= 0 { lay_box(c, w, -1.0, fx.ch, false); return c.h; }
+    let own = c.style; let s = new Style;        // a copy: boxes inside may have the same style
+    *s = *own; s.height = len_auto(); s.ratio = 0; c.style = s; c.kw = -1;
+    lay_box(c, w, -2.0, fx.ch, false);
+    c.style = own; c.kw = -1; free(s);
+    return c.h;
+}
+// The main size that goes with a cross size by the item's own proportions.
+fn _transferred(fx: *_Flex, c: *Box, cross: f64) -> f64 {
+    if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, fx.col ? cross : -1.0, fx.col ? -1.0 : cross); return fx.col ? c.h : c.w; }
+    if !fx.col { return lay_ratio_w(c, cross); }
+    let w = c.w; c.w = cross; let h = lay_ratio_h(c); c.w = w;
+    return h;
+}
+fn _item_sizes(fx: *_Flex, it: *_FItem, size: f64) {       // base size, limits; size: inner main size or -1
+    let c = it.box; let s = c.style; let col = fx.col;
+    let edge = col ? lay_vpb(c) : lay_hpb(c);
+    it.edge = edge;
+    let own = col ? &s.height : &s.width;
+    let def = col ? lay_len_h(c, own, fx.ch) : lay_len_w(c, own, fx.cw, fx.cw - it.ma - it.mb);     // size given by the style
+    let shaped = c.kind == Bk.Replaced ? lay_has_ratio(c) : s.ratio > 0;
+    let mxl = col ? lay_len_h(c, &s.max_height, fx.ch) : lay_len_w(c, &s.max_width, fx.cw, fx.cw);
+    it.mx = mxl >= 0 ? mxl : 1e9;
+    let mnl = col ? &s.min_height : &s.min_width;
+    let auto_min = _is_auto(mnl) && !lay_scrolls(c);       // boxes that scroll may shrink to nothing
+    var base = -1.0;
+    if s.basis.kind == LenKind.Px && (c.flags & Bf.Anon) == 0 {
+        if s.basis.pct == 0 || size >= 0 { let v = lay_sane(len_of(&s.basis, size)); base = s.border_box ? max(v, edge) : max(v, 0.0) + edge; }
+    } else if s.basis.kind == LenKind.Auto { base = def; }
+    else if !col && s.basis.kind != LenKind.MaxContent { base = lay_len_w(c, &s.basis, fx.cw, fx.cw - it.ma - it.mb); }
+    var content = -1.0;                          // min-content width or height of the contents
+    let moved = shaped && it.cdef >= 0 ? _transferred(fx, c, it.cdef) : -1.0;
+    if col {
+        if (base < 0 && moved < 0) || auto_min {
+            let w = _cross_w(fx, it);
+            content = _content_h(fx, it, w);
+            if shaped && c.kind != Bk.Replaced && base < 0 && moved < 0 { content = max(content, _transferred(fx, c, w)); }
+        }
+        if base < 0 { base = moved >= 0 ? (c.kind == Bk.Replaced ? moved : max(moved, content)) : content; }
+    } else {
+        if base < 0 { if moved >= 0 { base = moved; } else if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, -1.0, -1.0); base = c.w; } else { lay_minmax(c); base = c.cmax; } }
+        if auto_min { lay_minmax(c); content = c.cmin; if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, -1.0, -1.0); content = _is_auto(own) ? c.w : c.cmin; } }
+    }
+    it.base = max(base, edge);
+    if auto_min {
+        var m = max(content, 0.0);
+        if shaped {                              // limits of the cross size count as well
+            let a = col ? lay_len_w(c, &s.min_width, fx.cw, fx.cw) : lay_len_h(c, &s.min_height, fx.ch); let z = col ? lay_len_w(c, &s.max_width, fx.cw, fx.cw) : lay_len_h(c, &s.max_height, fx.ch);
+            if z >= 0 { m = min(m, _transferred(fx, c, z)); }
+            if a >= 0 { m = max(m, _transferred(fx, c, a)); }
+        }
+        if def >= 0 { m = min(m, def); } else if moved >= 0 && c.kind == Bk.Replaced { m = min(m, moved); }
+        it.mn = min(m, it.mx);
+    } else { it.mn = max(col ? lay_len_h(c, mnl, fx.ch) : lay_len_w(c, mnl, fx.cw, fx.cw), 0.0); }
+    it.mn = max(it.mn, edge);
+    if c.kind == Bk.Table && !col { lay_minmax(c); it.mn = max(it.mn, c.cmin); }
+    it.hyp = max(min(it.base, it.mx), it.mn);
+}
+fn _flexible(its: []_FItem, size: f64, gap: f64, n: i32) {           // resolves the flexible lengths of one line
+    let gaps = gap * max(n - 1, 0);
+    var sum = gaps;
+    for &it in its { sum += it.hyp + it.ma + it.mb; }
+    let grow = sum < size;
+    var live = 0;
+    var used = gaps; var room0 = 0.0;
+    for &it in its {
+        let f = grow ? it.box.style.grow : it.box.style.shrink;
+        it.main = it.base;
+        it.frozen = f <= 0 || it.gone || (grow ? it.base > it.hyp : it.base < it.hyp);
+        if it.frozen { it.main = it.hyp; } else { live++; }
+        used += it.main + it.ma + it.mb;
+    }
+    room0 = size - used;
+    while live > 0 {
+        var free = size - gaps; var fs = 0.0; var scaled = 0.0;
+        for &it in its { free -= (it.frozen ? it.main : it.base) + it.ma + it.mb; if !it.frozen { fs += grow ? it.box.style.grow : it.box.style.shrink; scaled += it.box.style.shrink * (it.base - it.edge); } }
+        if fs < 1 { let part = room0 * fs; if abs(part) < abs(free) { free = part; } }
+        var total = 0.0;
+        for &it in its {
+            if it.frozen { continue; }
+            var v = it.base;
+            if grow { v += max(free, 0.0) * it.box.style.grow / fs; } else if scaled > 0 { v += min(free, 0.0) * it.box.style.shrink * (it.base - it.edge) / scaled; }
+            it.main = max(min(v, it.mx), it.mn);
+            total += it.main - v;
+        }
+        for &it in its {                         // freeze those that broke a limit, or all
+            if it.frozen { continue; }
+            if total == 0 || (total > 0 ? it.main == it.mn : it.main == it.mx) { it.frozen = true; live--; }
+        }
+        if abs(total) < 0.0001 { break; }
+    }
+}
+fn _lay_item(fx: *_Flex, it: *_FItem, fcross: f64, fin: bool) {      // main size is known; fcross: cross size imposed, or -1
+    let c = it.box;
+    let fc = fcross >= 0 ? fcross : it.cst ? it.cdef : -1.0;
+    if fx.col {
+        if fx.ch < 0 { c.flags |= Bf.Loose; } else { c.flags &= ~Bf.Loose; }
+        if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, fc, it.main); } else { lay_box(c, fc >= 0 ? fc : _cross_w(fx, it), it.main, fx.ch, fin); }
+        it.cross = c.w;
+    } else {
+        if c.kind == Bk.Replaced { lay_replaced(c, fx.cw, fx.ch, it.main, fc); } else { lay_box(c, it.main, fc, fx.ch, fin); }
+        it.cross = c.h;
+    }
+}
+// Breaks the items into lines. limit: the most that fits, or -1.
+fn _break(fx: *_Flex, limit: f64, gap: f64) {
+    let its = fx.items.items();
+    fx.lines.len = 0;
+    var i = 0;
+    while i < its.len {
+        var j = i; var sum = 0.0; var n = 0;
+        while j < its.len {
+            if its[j].gone { j++; continue; }
+            let w = its[j].hyp + its[j].ma + its[j].mb + (n > 0 ? gap : 0.0);
+            if fx.wrap && n > 0 && limit >= 0 && sum + w > limit + 0.01 { break; }
+            sum += w; j++; n++;
+        }
+        let l = fx.lines.add(); memfill(l, 0, sizeof(_FLine)); l.a = i; l.b = j; l.n = n;
+        i = j;
+    }
+    if _balanced(fx.b.style) && (fx.lines.len > 1 || fx.b.style.flex_lines > 1) { _balance(fx, limit, gap); }
+}
+// flex-wrap: balance: as many lines as before (or flex-line-count) with breaks that make the sum of the squares of
+// their lengths least; where several are equal, the first line gets most items.
+fn _balance(fx: *_Flex, limit: f64, gap: f64) {
+    let its = fx.items.items(); var n = 0;
+    for &it in its { if !it.gone { n++; } }
+    let k = min(max(fx.lines.len, min(fx.b.style.flex_lines, 1000)), n);
+    if k < 2 || n * k > 100000 { return; }
+    let at = new [n + 1]i32; let len = new [n]f64; let cost = new [(n + 1) * 2]f64; let to = new [(n + 1) * (k + 1)]i32;
+    var i = 0;
+    for q in 0..its.len { let it = &its[q]; if !it.gone { at[i] = q; len[i] = max(it.hyp + it.ma + it.mb, 0.0); i++; } }
+    at[0] = 0; at[n] = its.len;
+    // cost[i]: of the items from i on in `left` lines
+    for i in 0..n + 1 { cost[i] = i == n ? 0.0 : 1e30; }
+    for left in 1..k + 1 {
+        let old = cost[((left - 1) & 1) * (n + 1)..]; let now = cost[(left & 1) * (n + 1)..];
+        now[n] = 1e30;
+        for i in 0..n {
+            var best = 1e30; var sum = 0.0; var pick = i + 1;
+            for j in i + 1..n + 1 {
+                sum += len[j - 1] + (j > i + 1 ? gap : 0.0);
+                if j > i + 1 && limit >= 0 && sum > limit + 0.01 { break; }
+                let v = old[j] + sum * sum;
+                if v < 1e30 && v <= best + 0.001 { best = min(best, v); pick = j; }
+            }
+            now[i] = best; to[left * (n + 1) + i] = pick;
+        }
+    }
+    if cost[(k & 1) * (n + 1)] < 1e30 {
+        fx.lines.len = 0; i = 0;
+        for var left = k; left > 0; left-- {
+            let j = to[left * (n + 1) + i];
+            let l = fx.lines.add(); memfill(l, 0, sizeof(_FLine)); l.a = at[i]; l.b = at[j]; l.n = j - i;
+            i = j;
+        }
+    }
+    free(at); free(len); free(cost); free(to);
+}
+fn _line_main(its: []_FItem, l: *_FLine, gap: f64) -> f64 { var sum = gap * max(l.n - 1, 0); for &it in its[l.a..l.b] { if !it.gone { sum += it.hyp + it.ma + it.mb; } } return sum; }
+
+fn lay_flex(b: *Box, fh: f64, cbh: f64, fin: bool) {
+    var fx: _Flex;
+    let s = b.style;
+    let kh = lay_known_h(b, fh, cbh);
+    fx.b = b; fx.fin = fin; fx.col = s.flex_dir >= FlexDir.Column; fx.wrap = s.flex_wrap != FlexWrap.No;
+    fx.cw = max(b.w - lay_hpb(b), 0.0); fx.ch = kh >= 0 ? max(kh - lay_vpb(b), 0.0) : -1.0;
+    let col = fx.col;
+    fx.back = (s.flex_dir == FlexDir.RowReverse || s.flex_dir == FlexDir.ColumnReverse) != (s.rtl && !col);
+    fx.flip = _flips(s) != (s.rtl && col);
+    let back = fx.back; let flip = fx.flip;
+    let gm = col ? lay_gap(&s.row_gap, fx.ch) : lay_gap(&s.col_gap, fx.cw); let gc = col ? lay_gap(&s.col_gap, fx.cw) : lay_gap(&s.row_gap, fx.ch);
+    fx.room = fx.cw; if col && _balanced(s) && s.flex_lines > 1 { fx.room = max((fx.cw - gc * (s.flex_lines - 1)) / s.flex_lines, 0.0); }
+    var ghosts = _collect_items(&fx);
+    let its = fx.items.items();
+    let asked = col ? fx.ch : fx.cw;             // inner main size
+    for &it in its { _item_sizes(&fx, it, asked); }
+    var limit = asked;
+    if col && asked < 0 && fx.wrap { let m = lay_len_h(b, &s.max_height, cbh); if m >= 0 { limit = m - lay_vpb(b); } }
+    // sizes of the items. Nested flexboxes are only measured first, or the work would double at every level
+    let nested = fin && (b.flags & Bf.Nest) != 0;
+    var size = asked; var total = 0.0;
+    loop {
+        _break(&fx, limit, gm);
+        size = asked;
+        if size < 0 { for &l in fx.lines.items() { size = max(size, _line_main(its, l, gm)); } size = max(lay_final_h(b, max(size, 0.0) + lay_vpb(b), fh, cbh) - lay_vpb(b), 0.0); }
+        total = gc * max(fx.lines.len - 1, 0);
+        for &l in fx.lines.items() {
+            let li = its[l.a..l.b];
+            _flexible(li, size, gm, l.n);
+            var asc = -1e9; var desc = -1e9; var asc2 = -1e9; var desc2 = -1e9; var most = 0.0;
+            for &it in li {
+                if it.gone { most = max(most, it.strut); it.main = 0; continue; }
+                let again = nested && (it.box.flags & Bf.Nest) != 0;
+                _lay_item(&fx, it, -1.0, fin && !again && !ghosts);
+                let outer = it.cross + it.ca + it.cb;
+                if it.al == Al.Baseline && (it.auto_ & 12) == 0 { let a = it.ca + _base_of(it.box); asc = max(asc, a); desc = max(desc, outer - a); }
+                else if it.al == Al.LastBaseline && (it.auto_ & 12) == 0 { let a = it.ca + _base2_of(it.box); asc2 = max(asc2, a); desc2 = max(desc2, outer - a); }
+                else { most = max(most, outer); }
+            }
+            l.asc = asc; l.desc = desc; l.asc2 = asc2; l.desc2 = desc2;
+            l.cross = max(max(most, asc + desc), asc2 + desc2);
+            total += l.cross;
+        }
+        if !ghosts { break; }
+        // collapsed items only leave the height of their line behind: once more without them
+        ghosts = false;
+        let full = col ? fx.cw : max(lay_final_h(b, total + lay_vpb(b), fh, cbh) - lay_vpb(b), 0.0);
+        if !fx.wrap { if fx.lines.len > 0 { fx.lines.at(0).cross = full; } }
+        else if full > total && (s.align_content == Al.Normal || s.align_content == Al.Stretch) { for &l in fx.lines.items() { l.cross += (full - total) / fx.lines.len; } }
+        for &l in fx.lines.items() { for &it in its[l.a..l.b] { if it.strut >= 0 { it.strut = l.cross; it.gone = true; it.base = 0; it.hyp = 0; it.mn = 0; it.ma = 0; it.mb = 0; it.ca = 0; it.cb = 0; it.edge = 0; it.auto_ = 0; } } }
+    }
+    // cross size of the container and of the lines
+    var inner = fx.cw;
+    if !col { inner = max(lay_final_h(b, total + lay_vpb(b), fh, cbh) - lay_vpb(b), 0.0); }
+    var at = 0.0; var between = 0.0;
+    if !fx.wrap { if fx.lines.len > 0 { fx.lines.at(0).cross = inner; } }
+    else if fx.lines.len > 0 {
+        let free = inner - total;
+        var how = lay_toward(s.align_content, flip, col && s.rtl, false);
+        if how == Al.Normal { how = Al.Stretch; }
+        if free < 0 && (s.align_content & Al.Safe) != 0 { how = lay_toward(Al.Start, flip, col && s.rtl, false); }
+        if how == Al.Stretch { if free > 0 { for &l in fx.lines.items() { l.cross += free / fx.lines.len; } } }
+        else { lay_spread(how, free, fx.lines.len, &at, &between); }
+    }
+    let ox = b.b[3] + b.p[3]; let oy = b.b[0] + b.p[0];
+    let turn = lay_toward(Al.Start, back, !col && s.rtl, !col);          // where "start" is on the main axis
+    for &l in fx.lines.items() {
+        let li = its[l.a..l.b];
+        l.at = at; at += l.cross + gc + between;
+        let ly = flip ? inner - l.at - l.cross : l.at;
+        var free = size - gm * max(l.n - 1, 0); var autos = 0;
+        for &it in li {
+            free -= it.main + it.ma + it.mb;
+            autos += (it.auto_ & 1) + ((it.auto_ >> 1) & 1);
+        }
+        var pos = 0.0; var gap = 0.0;
+        if autos == 0 { lay_spread(free < 0 && (s.justify & Al.Safe) != 0 ? turn : lay_toward(s.justify, back, !col && s.rtl, !col), free, l.n, &pos, &gap); }
+        let share = autos > 0 && free > 0 ? free / autos : 0.0;
+        for &it in li {
+            let c = it.box;
+            if it.gone { _lay_ghost(&fx, it, ox, oy); continue; }
+            if (it.auto_ & 1) != 0 { it.ma += share; } if (it.auto_ & 2) != 0 { it.mb += share; }
+            // cross axis
+            let room = l.cross - it.ca - it.cb;
+            let again = nested && (c.flags & Bf.Nest) != 0;
+            if !it.cst && _stretches(&fx, it) {
+                let want = col ? lay_clamp_w(c, max(room, lay_hpb(c)), fx.cw) : lay_clamp_h(c, max(room, lay_vpb(c)), fx.ch);
+                if fin || col { if !col && abs(want - it.cross) < 0.001 && !again && !lay_pct_inside(c) { it.cross = want; c.h = want; } else { _lay_item(&fx, it, want, fin); } }
+            } else if again { _lay_item(&fx, it, -1.0, true); }
+            var y = it.ca;
+            let left = l.cross - it.ca - it.cb - it.cross;
+            if (it.auto_ & 12) != 0 { if left > 0 { y += (it.auto_ & 12) == 12 ? left / 2 : (it.auto_ & 4) != 0 ? left : 0.0; } }
+            else {
+                match left < 0 && it.safe ? lay_toward(Al.Start, flip, col && s.rtl, false) : it.al {
+                    Al.End => y += flip ? 0.0 : left,
+                    Al.Center => y += left / 2,
+                    Al.Baseline => y = (flip ? l.cross - l.desc : l.asc) - _base_of(c),
+                    Al.LastBaseline => y = (flip ? l.asc2 : l.cross - l.desc2) - _base2_of(c),
+                    else => { if flip { y += left; } }
+                }
+            }
+            pos += back ? it.mb : it.ma;
+            let mp = back ? size - pos - it.main : pos;
+            if col { c.x = ox + ly + y; c.y = oy + mp; c.m[0] = it.ma; c.m[2] = it.mb; } else { c.x = ox + mp; c.y = oy + ly + y; c.m[3] = it.ma; c.m[1] = it.mb; }
+            pos += it.main + (back ? it.ma : it.mb) + gm + gap;
+            lay_rel(c, fx.cw, fx.ch);
+        }
+    }
+    b.h = col ? lay_final_h(b, size + lay_vpb(b), fh, cbh) : inner + lay_vpb(b);
+    b.base1 = -1; b.base2 = -1;
+    if its.len > 0 {                             // baselines: from the line that stands first and the one that stands last
+        let l = fx.lines.at(flip ? fx.lines.len - 1 : 0); let z = fx.lines.at(flip ? 0 : fx.lines.len - 1); let up = col && back;
+        var pick = &its[up ? l.b - 1 : l.a]; var last = &its[up ? z.a : z.b - 1];
+        for &it in its[l.a..l.b] { if it.al == Al.Baseline { pick = it; break; } }
+        for &it in its[z.a..z.b] { if it.al == Al.LastBaseline { last = it; break; } }
+        b.base1 = pick.box.y + _base_of(pick.box); b.base2 = last.box.y + _base2_of(last.box);
+    }
+    fx.items.free(); fx.lines.free();
+}
+fn _lay_ghost(fx: *_Flex, it: *_FItem, ox: f64, oy: f64) {          // a collapsed item: takes no room, shows nothing
+    let c = it.box;
+    c.w = 0; c.h = 0; c.x = ox; c.y = oy; c.base1 = -1; c.base2 = -1; c.kw = -1; c.flags |= Bf.Clip;
+}
+fn _base_of(c: *Box) -> f64 { return c.base1 >= 0 ? c.base1 : c.h; }
+fn _base2_of(c: *Box) -> f64 { return c.base2 >= 0 ? c.base2 : c.h; }
+fn lay_flex_minmax(b: *Box, mn: *f64, mx: *f64) {
+    let s = b.style; let col = s.flex_dir >= FlexDir.Column;
+    let gap = lay_gap(&s.col_gap, 0.0);
+    // columns that break: as wide as all of them together
+    let room = col && s.flex_wrap != FlexWrap.No ? lay_styled_h(b, true) : -1.0; let gc = lay_gap(&s.row_gap, max(room, 0.0));
+    var y = 0.0; var wide = 0.0;
+    var n = 0;
+    for var c = b.first; c != null; c = c.next {
+        if (c.flags & Bf.Abs) != 0 || lay_collapsed(c) { continue; }
+        lay_minmax(c);
+        let e = lay_hmargin(c);
+        var hi = c.maxw; var lo = c.minw;
+        let q = &c.style.basis;
+        if !col && q.kind == LenKind.Px && q.pct == 0 && (c.flags & Bf.Anon) == 0 && (q.px > 0 || c.style.grow == 0) {
+            let v = c.style.border_box ? max(q.px as f64, lay_hedge(c)) : q.px + lay_hedge(c);
+            hi = c.style.grow > 0 ? max(hi, v) : max(v, lo); if c.style.shrink == 0 { lo = max(lo, v); }
+        } else if !col && c.style.shrink == 0 && (c.flags & Bf.Anon) == 0 && !(c.style.width.kind == LenKind.Px && c.style.width.pct != 0) { lo = hi; }
+        if col {
+            *mn = max(*mn, lo + e);
+            if room >= 0 {
+                lay_edges(c, 0.0);
+                if c.kind == Bk.Replaced { lay_replaced(c, -1.0, -1.0, -1.0, -1.0); } else { lay_box(c, hi, -1.0, -1.0, false); }
+                let h = c.h + c.m[0] + c.m[2];
+                if y > 0 && y + gc + h > room + 0.01 { *mx += wide + gap; wide = 0; y = 0; }
+                y += h + (y > 0 ? gc : 0.0); wide = max(wide, hi + e);
+            } else { *mx = max(*mx, hi + e); }
+        }
+        else {
+            let g = n > 0 ? gap : 0.0;
+            *mx += hi + e + g;
+            if s.flex_wrap != FlexWrap.No { *mn = max(*mn, lo + e); } else { *mn += lo + e + g; }
+        }
+        n++;
+    }
+    *mx += wide;
+}
+// Where an absolute child without left/right (top/bottom) would stand, inside the content box.
+fn lay_item_static(p: *Box, c: *Box, x: *f64, y: *f64) {
+    let cw = p.w - lay_hpb(p); let ch = p.h - lay_vpb(p);
+    let s = p.style; let rtl = s.rtl;
+    let fx = cw - c.w - c.m[1] - c.m[3]; let fy = ch - c.h - c.m[0] - c.m[2];
+    var h = Al.Start; var v = Al.Start; var hb = false; var vb = false;            // hb, vb: that axis runs to the left, or up
+    if p.kind == Bk.Flex {
+        let col = s.flex_dir >= FlexDir.Column; let turned = s.flex_dir == FlexDir.RowReverse || s.flex_dir == FlexDir.ColumnReverse;
+        let back = turned != (rtl && !col); let flip = _flips(s) != (rtl && col);
+        var safe = false;
+        var a = _align_of(p, c, flip, &safe); if safe && (col ? fx : fy) < 0 { a = lay_toward(Al.Start, flip, col && rtl, false); }
+        var j = lay_toward(s.justify, back, !col && rtl, !col);
+        let spread = j == Al.SpaceAround || j == Al.SpaceEvenly;
+        if spread { j = Al.Center; }
+        if (s.justify & Al.Safe) != 0 && (col ? fy : fx) < 0 { j = lay_toward(Al.Start, back, !col && rtl, !col); }
+        h = col ? a : j; v = col ? j : a; hb = col ? flip : back; vb = col ? back : flip;
+    } else {
+        h = lay_grid_self(p, c, 0, fx); v = lay_grid_self(p, c, 1, fy); hb = rtl;
+    }
+    *x = h == Al.Center ? fx / 2 : (h == Al.End) != hb ? fx : 0.0;
+    *y = v == Al.Center ? fy / 2 : (v == Al.End) != vb ? fy : 0.0;
+}

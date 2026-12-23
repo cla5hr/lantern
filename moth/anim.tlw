@@ -1,0 +1,805 @@
+// Transitions and @keyframes animations, and those that scripts start. The clock is anim_tick, called by whoever shows the
+// page. It only works out what is running and marks elements; the styles in between are made by style_update, which asks
+// _motion (through the hook style_motion) for every element that moves. When nothing moves, nobody is called and nobody waits.
+import "moth/style.tlw";
+
+enum _K { Move = 0, Keys, Script }               // a transition, a CSS animation, element.animate()
+struct _KeyAt { at: f64, st: *Style, ease: *CssEase, decls: []CssDecl }
+struct _Run {
+    kind: i32, prop: i32, name: i32,             // prop: of a transition: a longhand, or -name of a custom property; name: of the animation, or the number a script got
+    how: CssAnim,
+    start: f64,                                  // -1: from the next tick on
+    hold: f64, held: bool,                       // paused at this time after its start
+    phase: i32, turn: i32,                       // 0 waiting, 1 running, 2 over; which repetition
+    from: *Style, back: *Style, factor: f64,     // transitions: where it began; where a reversed one leads; how much of the way that is
+    was: str, to: str,                           // the same for a custom property
+    frames: Vec<_KeyAt>, props: Vec<i32>, keys: []CssFrame
+}
+struct _Mover {                                  // something that moves: an element (which 0), its ::before (1) or ::after (2)
+    n: *Node, which: i32, next: *_Mover,         // next: of the same element
+    base: *Style, parent: *Style,                // its style as the sheets have it, and the parent's
+    runs: Vec<*_Run>, keep: Arena,               // keep: starting points of transitions
+    st: [3]*Style, ar: [3]Arena, now: i32,       // the styles shown last, used in turn: boxes may still point to the one before
+    hidden: bool, heirs: bool, custom: bool, dead: bool       // heirs: children inherit something that moves
+}
+struct _Event { n: *Node, type_: str, name: str, at: f64, which: i32 }
+struct _Anims { doc: *Doc, now: f64, list: Vec<*_Mover>, events: Vec<_Event>, look: bool, scripts: i32, busy: bool }
+
+var anim_event: fn(*Node, str, str, f64, str);   // (element, "transitionend" …, property or animation name, seconds, "" or "::before"): called by anim_tick only
+var anim_seen: fn(*Node) -> bool;                // is it on the screen? If not, it is looked at four times a second. May be null
+var _loose = 0;                                  // numbers for sets of inherited values that exist for one moment only: negative
+
+// ---- values in between ----------------------------------------------------------------------------------------
+var _ar: *Arena;                                 // where new values go
+var _bw: f64; var _bh: f64;                      // the box, for percentages in transforms that must become a matrix
+fn _mix(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t; }
+fn _calc(op: i32, a: *LenCalc, b: *LenCalc, px: f64) -> *LenCalc { let c = arena_new(_ar, null as *LenCalc); c.op = op; c.a = a; c.b = b; c.px = px; return c; }
+fn _tree(l: *Len) -> *LenCalc { if l.calc != null { return l.calc; } let c = _calc(0, null, null, l.px); c.pct = l.pct; return c; }
+fn _len(o: *Len, a: *Len, b: *Len, t: f64) -> bool {
+    if a.kind != LenKind.Px || b.kind != LenKind.Px { return false; }
+    if a.calc == null && b.calc == null { *o = Len { px: _mix(a.px, b.px, t), pct: _mix(a.pct, b.pct, t) }; return true; }
+    *o = Len { calc: _calc(1, _calc(4, _tree(a), null, 1 - t), _calc(4, _tree(b), null, t), 0) };
+    return true;
+}
+fn _pos(l: *Len) { if l.calc == null && l.pct == 0 && l.px < 0 { l.px = 0; } }
+fn _color(a: u32, b: u32, t: f64) -> u32 { return css_mix(a, b, 1 - max(0.0, min(1.0, t)), CssCs.Srgb, 0); }
+fn _shadows(a: *Shadow, na: i32, b: *Shadow, nb: i32, t: f64, out: **Shadow, n: *i32) -> bool {
+    let m = max(na, nb);
+    let r = arena_array(_ar, null as *Shadow, m);
+    for i in 0..m {
+        var x: Shadow; var y: Shadow;            // the shorter list goes on with invisible ones
+        if i < na { x = a[i]; } if i < nb { y = b[i]; }
+        if i >= na { x.inset = y.inset; } if i >= nb { y.inset = x.inset; }
+        if x.inset != y.inset { return false; }
+        r[i] = Shadow { x: _mix(x.x, y.x, t), y: _mix(x.y, y.y, t), blur: max(0.0, _mix(x.blur, y.blur, t)), spread: _mix(x.spread, y.spread, t), color: _color(x.color, y.color, t), inset: x.inset };
+    }
+    *out = r.ptr; *n = m;
+    return true;
+}
+fn _filters(a: *Filter, na: i32, b: *Filter, nb: i32, t: f64, out: **Filter, n: *i32) -> bool {
+    let none = [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+    let m = max(na, nb);
+    let r = arena_array(_ar, null as *Filter, m);
+    for i in 0..m {
+        var x = i < na ? a[i] : b[i]; var y = i < nb ? b[i] : a[i];
+        if x.op != y.op { return false; }
+        if i >= na { x.v = none[x.op]; x.shadow = Shadow { }; } if i >= nb { y.v = none[y.op]; y.shadow = Shadow { }; }
+        r[i] = Filter { op: x.op, v: _mix(x.v, y.v, t) };
+        if x.op != 6 && r[i].v < 0 { r[i].v = 0; }
+        if x.op == 9 { var s: *Shadow = null; var k = 0; if !_shadows(&x.shadow, 1, &y.shadow, 1, t, &s, &k) { return false; } r[i].shadow = *s; }
+    }
+    *out = r.ptr; *n = m;
+    return true;
+}
+fn _clip(a: *ClipShape, b: *ClipShape, t: f64) -> *ClipShape {
+    if a == null || b == null || a.kind != b.kind || a.extent != b.extent || a.n != b.n || a.evenodd != b.evenodd || a.kind == 5 { return null; }
+    let c = arena_new(_ar, null as *ClipShape);
+    *c = *a;
+    for i in 0..4 { _len(&c.v[i], &a.v[i], &b.v[i], t); _len(&c.radius[i], &a.radius[i], &b.radius[i], t); }
+    _len(&c.cx, &a.cx, &b.cx, t); _len(&c.cy, &a.cy, &b.cy, t);
+    if a.n > 0 { c.pts = arena_array(_ar, null as *Len, a.n * 2).ptr; for i in 0..a.n * 2 { _len(c.pts + i, a.pts + i, b.pts + i, t); } }
+    return c;
+}
+fn _tracks(a: *Track, na: i32, b: *Track, nb: i32, t: f64, out: **Track) -> bool {
+    if na != nb || na == 0 { return false; }
+    let r = arena_array(_ar, null as *Track, na);
+    for i in 0..na {
+        let x = a + i; let y = b + i;
+        if x.kind != y.kind || x.repeat != y.repeat { return false; }
+        r[i] = *x;
+        match x.kind {
+            0 => { if !_len(&r[i].size, &x.size, &y.size, t) { return false; } }
+            1 => { r[i].fr = max(0.0, _mix(x.fr, y.fr, t)); }
+            else => { var u = *y; if !rt_same(x as *u8, &u as *u8, sizeof(Track)) { return false; } }
+        }
+    }
+    *out = r.ptr;
+    return true;
+}
+// Two dimensions: how far, how large, how turned and how skewed, each mixed for itself. Three: number by number.
+struct _Parts { x: f64, y: f64, sx: f64, sy: f64, turn: f64, a: f64, b: f64, c: f64, d: f64 }
+fn _apart(m: *f64, p: *_Parts) -> bool {
+    var a = m[0]; var b = m[1]; var c = m[4]; var d = m[5];
+    p.x = m[12]; p.y = m[13]; p.sx = sqrt(a * a + b * b); p.sy = sqrt(c * c + d * d);
+    if p.sx == 0 || p.sy == 0 { return false; }
+    if a * d - b * c < 0 { if a < d { p.sx = -p.sx; } else { p.sy = -p.sy; } }
+    a /= p.sx; b /= p.sx; c /= p.sy; d /= p.sy;
+    p.turn = css_atan2(b, a);
+    let s = css_sin(-p.turn); let k = css_sin(-p.turn + 1.5707963267948966);
+    p.a = a * k + b * -s; p.b = a * s + b * k; p.c = c * k + d * -s; p.d = c * s + d * k;
+    return true;
+}
+fn _matrix(o: *f64, a: *f64, b: *f64, t: f64) {
+    var flat = true;
+    for i in [2, 3, 6, 7, 8, 9, 11, 14] { if a[i] != 0 || b[i] != 0 { flat = false; } }
+    var p: _Parts; var q: _Parts;
+    if !flat || a[10] != 1 || b[10] != 1 || !_apart(a, &p) || !_apart(b, &q) { for i in 0..16 { o[i] = _mix(a[i], b[i], t); } return; }
+    if (p.sx < 0 && q.sy < 0) || (p.sy < 0 && q.sx < 0) { p.sx = -p.sx; p.sy = -p.sy; p.turn += p.turn < 0 ? 3.141592653589793 : -3.141592653589793; }
+    if p.turn - q.turn > 3.141592653589793 { p.turn -= 6.283185307179586; } else if q.turn - p.turn > 3.141592653589793 { q.turn -= 6.283185307179586; }
+    let w = _mix(p.turn, q.turn, t); let s = css_sin(w); let k = css_sin(w + 1.5707963267948966);
+    let e = _mix(p.a, q.a, t); let f = _mix(p.b, q.b, t); let g = _mix(p.c, q.c, t); let h = _mix(p.d, q.d, t);
+    let x = _mix(p.sx, q.sx, t); let y = _mix(p.sy, q.sy, t);
+    css_unit4(o);
+    o[0] = (e * k - f * s) * x; o[1] = (e * s + f * k) * x; o[4] = (g * k - h * s) * y; o[5] = (g * s + h * k) * y;
+    o[12] = _mix(p.x, q.x, t); o[13] = _mix(p.y, q.y, t);
+}
+fn _still(like: *Tf) -> Tf {                     // the function of the same kind that does nothing
+    match like.op { TfK.Move => return Tf { }, TfK.Scale => return Tf { op: TfK.Scale, x: 1, y: 1, z: 1 }, TfK.Turn => return Tf { op: TfK.Turn, x: like.x, y: like.y, z: like.z }, TfK.Skew => return Tf { op: TfK.Skew }, else => return Tf { op: TfK.Persp }, }
+    return Tf { };
+}
+fn _tf_like(a: *Tf, b: *Tf) -> bool {
+    if a.op != b.op || a.op == TfK.Matrix { return false; }
+    if a.op != TfK.Turn || a.w == 0 || b.w == 0 { return true; }
+    let n = sqrt(a.x * a.x + a.y * a.y + a.z * a.z) * sqrt(b.x * b.x + b.y * b.y + b.z * b.z);
+    return n > 0 && (a.x * b.x + a.y * b.y + a.z * b.z) / n > 0.999999;
+}
+fn _tf_one(o: *Tf, a: *Tf, b: *Tf, t: f64) {
+    *o = *b;
+    match a.op {
+        TfK.Move => { _len(&o.a, &a.a, &b.a, t); _len(&o.b, &a.b, &b.b, t); o.x = _mix(a.x, b.x, t); }
+        TfK.Scale => { o.x = _mix(a.x, b.x, t); o.y = _mix(a.y, b.y, t); o.z = _mix(a.z, b.z, t); }
+        TfK.Turn => { if b.w == 0 { o.x = a.x; o.y = a.y; o.z = a.z; } o.w = _mix(a.w, b.w, t); }
+        TfK.Skew => { o.x = _mix(a.x, b.x, t); o.y = _mix(a.y, b.y, t); }
+        else => { let q = _mix(a.x > 0 ? 1 / a.x : 0.0, b.x > 0 ? 1 / b.x : 0.0, t); o.x = q > 0 ? 1 / q : 0.0; }
+    }
+}
+fn _product(m: *f64, l: *Tf, from: i32, n: i32) { var k: [16]f64; css_unit4(m); for i in from..n { css_tf_matrix(l + i, _bw, _bh, &k[0]); css_mul4(m, &k[0]); } }
+fn _transforms(a: *Tf, na: i32, b: *Tf, nb: i32, t: f64, n: *i32) -> *Tf {
+    let m = max(na, nb);
+    let r = arena_array(_ar, null as *Tf, m + 1);
+    var i = 0;
+    while i < m && (i >= na || i >= nb || _tf_like(a + i, b + i)) {
+        let k = i < na ? a + i : b + i;
+        if (i >= na || i >= nb) && k.op == TfK.Matrix { break; }
+        var x = i < na ? a[i] : _still(k); var y = i < nb ? b[i] : _still(k);
+        _tf_one(&r[i], &x, &y, t);
+        i++;
+    }
+    if i < m {                                   // from here on they have nothing in common
+        var p: [16]f64; var q: [16]f64;
+        _product(&p[0], a, i, na); _product(&q[0], b, i, nb);
+        r[i] = Tf { op: TfK.Matrix, m: arena_array(_ar, null as *f64, 16).ptr };
+        _matrix(r[i].m, &p[0], &q[0], t);
+        i++;
+    }
+    *n = i;
+    return r.ptr;
+}
+var _none: TfSet;
+fn _layers(o: *Style, a: *Style, b: *Style, p: i32, t: f64) -> bool {        // position and size of pictures
+    let k = css_layer_part(p); let mask = k >= 10;
+    let x = mask ? a.mask : a.bg; let y = mask ? b.mask : b.bg; let n = mask ? a.nmask : a.nbg;
+    if k % 10 < 2 || k % 10 > 4 || n == 0 || n != (mask ? b.nmask : b.nbg) || n != (mask ? o.nmask : o.nbg) { return false; }
+    let was = mask ? o.mask : o.bg;
+    let r = arena_array(_ar, null as *BgLayer, n);
+    for i in 0..n {
+        r[i] = was[i];
+        match k % 10 {
+            2 => { if !_len(&r[i].x, &x[i].x, &y[i].x, t) { return false; } }
+            3 => { if !_len(&r[i].y, &x[i].y, &y[i].y, t) { return false; } }
+            else => { if x[i].size != 0 || y[i].size != 0 { return false; } let w = _len(&r[i].w, &x[i].w, &y[i].w, t); let h = _len(&r[i].h, &x[i].h, &y[i].h, t); if (!w && x[i].w.kind != y[i].w.kind) || (!h && x[i].h.kind != y[i].h.kind) { return false; } _pos(&r[i].w); _pos(&r[i].h); }
+        }
+    }
+    if mask { o.mask = r.ptr; } else { o.bg = r.ptr; o.bg_x = r[0].x; o.bg_y = r[0].y; o.bg_w = r[0].w; o.bg_h = r[0].h; }
+    return true;
+}
+// Puts property p, on its way from a to b, into o. False: there is nothing in between, it can only jump.
+fn _between(o: *Style, a: *Style, b: *Style, p: i32, t: f64) -> bool {
+    if css_layer_part(p) >= 0 { return _layers(o, a, b, p, t); }
+    let x = css_field(a, p); let y = css_field(b, p); let z = css_field(o, p); let k = CSS_PROPS[p].type_;
+    match k {
+        CssPt.Len, CssPt.LenPos, CssPt.LenAuto, CssPt.Size, CssPt.Radius => {
+            if !_len(z as *Len, x as *Len, y as *Len, t) { return false; }
+            if k == CssPt.LenPos || k == CssPt.Size || k == CssPt.Radius { _pos(z as *Len); }
+            if k == CssPt.Radius && (a.radius_v != null || b.radius_v != null) {
+                let i = p - CssP.RadiusTL; let v = arena_array(_ar, null as *Len, 4);
+                for j in 0..4 { v[j] = o.radius_v != null ? o.radius_v[j] : o.radius[j]; }
+                _len(&v[i], a.radius_v != null ? a.radius_v + i : &a.radius[i], b.radius_v != null ? b.radius_v + i : &b.radius[i], t); _pos(&v[i]);
+                o.radius_v = v.ptr;
+            }
+            return true;
+        }
+        CssPt.Px, CssPt.Num => { let v = _mix(*(x as *f32), *(y as *f32), t); *(z as *f32) = k == CssPt.Num ? max(v, 0.0) : v; return true; }
+        CssPt.Width => { let v = _mix(*(x as *f32), *(y as *f32), t); *(z as *f32) = v <= 0 ? 0.0 : v < 1 ? 1.0 : floor(v); return true; }
+        CssPt.Int => { *(z as *i32) = rint(_mix(*(x as *i32), *(y as *i32), t)) as i32; return true; }
+        CssPt.Color => { *(z as *u32) = _color(*(x as *u32), *(y as *u32), t); return true; }
+        else => {}
+    }
+    match p {
+        CssP.FontSize => { o.font_size = max(0.0, _mix(a.font_size, b.font_size, t)); return true; }
+        CssP.FontWeight => { o.font_weight = max(1, rint(_mix(a.font_weight, b.font_weight, t)) as i32); return true; }
+        CssP.LineHeight => { if (a.line_height > 0) != (b.line_height > 0) || a.line_height == 0 || b.line_height == 0 { return false; } o.line_height = _mix(a.line_height, b.line_height, t); return true; }
+        CssP.Visibility => { if a.visible == b.visible { return false; } let s = t <= 0 ? a : t >= 1 ? b : a.visible ? a : b; o.visible = s.visible; o.collapse = s.collapse; return true; }
+        CssP.BorderSpacing => { o.border_spacing = max(0.0, _mix(a.border_spacing, b.border_spacing, t)); o.border_spacing_v = max(0.0, _mix(a.border_spacing_v, b.border_spacing_v, t)); return true; }
+        CssP.ZIndex => { if a.z_auto || b.z_auto { return false; } o.z_index = rint(_mix(a.z_index, b.z_index, t)) as i32; o.z_auto = false; return true; }
+        CssP.Opacity => { o.opacity = max(0.0, min(1.0, _mix(a.opacity, b.opacity, t))); return true; }
+        CssP.AspectRatio => { if a.ratio <= 0 || b.ratio <= 0 || a.ratio_auto != b.ratio_auto { return false; } o.ratio = _mix(a.ratio, b.ratio, t); o.ratio_auto = a.ratio_auto; return true; }
+        CssP.VerticalAlign => { if a.valign != VAlign.Length || b.valign != VAlign.Length { return false; } o.valign = a.valign; return _len(&o.valign_len, &a.valign_len, &b.valign_len, t); }
+        CssP.DecoThick => return _len(&o.deco_thick, &a.deco_thick, &b.deco_thick, t), CssP.UnderlineOffset => return _len(&o.deco_offset, &a.deco_offset, &b.deco_offset, t),
+        CssP.TextFill => { o.text_fill = _color(a.has_text_fill ? a.text_fill : a.color, b.has_text_fill ? b.text_fill : b.color, t); o.has_text_fill = true; return a.has_text_fill || b.has_text_fill; }
+        CssP.TextStrokeC => { o.text_stroke_color = max(_color(a.text_stroke_color == 0 ? a.color : a.text_stroke_color, b.text_stroke_color == 0 ? b.color : b.text_stroke_color, t), 1); return true; }
+        CssP.MiterLimit, CssP.DashOffset, CssP.FillOpacity, CssP.StrokeOpacity, CssP.StopOpacity => {       // numbers kept as text
+            let i = p - CssP.LineCap; let x = css_look(a, i); let y = css_look(b, i); var sb: StrBuf;
+            if x[x.len - 1] == '%' || y[y.len - 1] == '%' { return false; }
+            fmt_f64(&sb, _mix(_number(x), _number(y), t)); css_look_set(o, i, _ar.dup(sb.str()), _ar); sb.free();
+            return true;
+        }
+        CssP.Fill => { if (a.fill == 0) != (b.fill == 0) { return false; } o.fill = _color(a.fill, b.fill, t); return true; }
+        CssP.Stroke => { if (a.stroke == 0) != (b.stroke == 0) { return false; } o.stroke = _color(a.stroke, b.stroke, t); return true; }
+        CssP.BoxShadow => return _shadows(a.shadow, a.nshadow, b.shadow, b.nshadow, t, &o.shadow, &o.nshadow),
+        CssP.TextShadow => return _shadows(a.text_shadow, a.ntext_shadow, b.text_shadow, b.ntext_shadow, t, &o.text_shadow, &o.ntext_shadow),
+        CssP.Filter => return _filters(a.filter, a.nfilter, b.filter, b.nfilter, t, &o.filter, &o.nfilter),
+        CssP.Backdrop => return _filters(a.backdrop, a.nbackdrop, b.backdrop, b.nbackdrop, t, &o.backdrop, &o.nbackdrop),
+        CssP.ClipPath => { let c = _clip(a.clip_path, b.clip_path, t); if c == null { return false; } o.clip_path = c; return true; }
+        CssP.GridColumns => return _tracks(a.grid_cols, a.ngrid_cols, b.grid_cols, b.ngrid_cols, t, &o.grid_cols) && _set(&o.ngrid_cols, a.ngrid_cols),
+        CssP.GridRows => return _tracks(a.grid_rows, a.ngrid_rows, b.grid_rows, b.ngrid_rows, t, &o.grid_rows) && _set(&o.ngrid_rows, a.ngrid_rows),
+        CssP.ObjectPosition => return _len(&o.obj_x, &a.obj_x, &b.obj_x, t) && _len(&o.obj_y, &a.obj_y, &b.obj_y, t),
+        CssP.TransformOrigin => return _len(&o.origin_x, &a.origin_x, &b.origin_x, t) && _len(&o.origin_y, &a.origin_y, &b.origin_y, t),
+        CssP.Transform, CssP.Translate, CssP.Rotate, CssP.Scale => {
+            let f = a.tf != null ? a.tf as *TfSet : &_none; let g = b.tf != null ? b.tf as *TfSet : &_none; let h = _own_tf(o);
+            if p == CssP.Transform { h.list = _transforms(f.list, f.n, g.list, g.n, t, &h.n); return true; }
+            let i = p - CssP.Translate; let bit = 1 << i;
+            h.have &= ~bit;
+            if ((f.have | g.have) & bit) == 0 { return true; }
+            h.have |= bit;
+            var u = (f.have & bit) != 0 ? f.own[i] : _still(&g.own[i]); var v = (g.have & bit) != 0 ? g.own[i] : _still(&f.own[i]);
+            _tf_one(&h.own[i], &u, &v, t);
+            return true;
+        }
+        else => {}
+    }
+    return false;
+}
+fn _set(at: *i32, v: i32) -> bool { *at = v; return true; }
+fn _own_tf(o: *Style) -> *TfSet {                // o's transforms, to be written to
+    let t = arena_new(_ar, null as *TfSet);
+    if o.tf != null { *t = *(o.tf as *TfSet); }
+    o.tf = t;
+    return t;
+}
+fn _number(t: str) -> f64 { var used = 0; let neg = t.len > 0 && t[0] == '-'; let v = str_to_f64(neg ? t[1..] : t, &used); return neg ? -v : v; }
+fn _jump(o: *Style, s: *Style, p: i32) {         // takes the value of p from s as it is
+    match p {
+        CssP.Transform => { let t = _own_tf(o); let q = s.tf as *TfSet; t.list = q != null ? q.list : null; t.n = q != null ? q.n : 0; }
+        CssP.Translate, CssP.Rotate, CssP.Scale => { let t = _own_tf(o); let q = s.tf as *TfSet; let i = p - CssP.Translate; t.have &= ~(1 << i); if q != null { t.own[i] = q.own[i]; t.have |= q.have & 1 << i; } }
+        CssP.Display => { o.display = s.display; o.item = s.item; o.was_inline = s.was_inline; }
+        else => {
+            let k = css_layer_part(p);
+            if k >= 10 { o.mask = s.mask; o.nmask = s.nmask; }
+            else if k >= 0 { o.bg = s.bg; o.nbg = s.nbg; o.bg_url = s.bg_url; o.bg_image = s.bg_image; o.bg_gradient = s.bg_gradient; o.bg_repeat = s.bg_repeat; o.bg_x = s.bg_x; o.bg_y = s.bg_y; o.bg_size = s.bg_size; o.bg_w = s.bg_w; o.bg_h = s.bg_h; o.bg_clip = s.bg_clip; }
+            else if css_time_part(p) < 0 { css_copy(o, s, p, _ar, false); }
+        }
+    }
+}
+// Custom properties that @property declared: numbers in them move, everything else must be the same.
+fn _between_text(a: str, b: str, t: f64) -> str {
+    let x = css_tokens(_ar, a); let y = css_tokens(_ar, b);
+    var sb: StrBuf;
+    var c = CssCur { t: x }; var d = CssCur { t: y }; var u: u32 = 0; var v: u32 = 0;
+    if x.len > 0 && y.len > 0 && css_read_color(&c, &u, _ar, 0) && css_read_color(&d, &v, _ar, 0) && c.end() && d.end() { css_color_text(_color(u, v, t), &sb); }
+    else {
+        var ok = x.len == y.len;
+        for i in 0..ok ? x.len : 0 {
+            let p = &x[i]; let q = &y[i];
+            if i > 0 && q.sp { sb.add(" "); }
+            let num = p.kind == CssT.Num || p.kind == CssT.Pct || p.kind == CssT.Dim;
+            if num && (q.kind == CssT.Num || q.kind == CssT.Pct || q.kind == CssT.Dim) && (p.kind == q.kind ? p.kind != CssT.Dim || p.ch == q.ch : (p.kind == CssT.Num && p.f == 0) || (q.kind == CssT.Num && q.f == 0)) {
+                let one = p.kind == CssT.Num ? q : p;
+                fmt_f64(&sb, _mix(p.f, q.f, t));
+                if one.kind == CssT.Pct { sb.add("%"); } else if one.kind == CssT.Dim { sb.add(css_unit_name(one.ch)); }
+            } else if p.kind == q.kind && a[p.at..p.end] == b[q.at..q.end] { sb.add(b[q.at..q.end]); }
+            else { ok = false; break; }
+        }
+        if !ok { sb.clear(); sb.add(t < 0.5 ? a : b); }
+    }
+    let r = _ar.dup(sb.str());
+    sb.free();
+    return r;
+}
+
+// ---- time ----------------------------------------------------------------------------------------------------------
+fn _bez(a: f64, b: f64, s: f64) -> f64 { return ((1 - 3 * b + 3 * a) * s + (3 * b - 6 * a)) * s * s + 3 * a * s; }
+fn anim_ease(e: *CssEase, t: f64) -> f64 {
+    match e.kind {
+        1 => {
+            if t <= 0 { return e.x1 > 0 ? t * e.y1 / e.x1 : 0.0; }
+            if t >= 1 { return e.x2 < 1 ? 1 + (t - 1) * (e.y2 - 1) / (e.x2 - 1) : 1.0; }
+            var a = 0.0; var b = 1.0; var s = t;
+            for i in 0..30 {                     // the curve is given by its x and y; find where x is t
+                let x = _bez(e.x1, e.x2, s) - t;
+                if abs(x) < 1e-7 { break; }
+                if x < 0 { a = s; } else { b = s; }
+                let d = (3 * (1 - 3 * e.x2 + 3 * e.x1) * s + 2 * (3 * e.x2 - 6 * e.x1)) * s + 3 * e.x1;
+                let k = abs(d) > 1e-6 ? s - x / d : -1.0;
+                s = k > a && k < b ? k : (a + b) / 2;
+            }
+            return _bez(e.y1, e.y2, s);
+        }
+        2 => {
+            let n = e.n as f64;
+            var k = floor(t * n + 1e-9);
+            if e.mode == 1 || e.mode == 3 { k += 1; }
+            let most = e.mode == 2 ? n - 1 : e.mode == 3 ? n + 1 : n;
+            if t >= 0 && k < 0 { k = 0; } if t <= 1 && k > most { k = most; }
+            return most > 0 ? k / most : 1.0;
+        }
+        3 => {
+            let q = e.pts; let n = q.len / 2;
+            if n == 0 { return t; }
+            if n == 1 { return q[1]; }
+            var i = 0;
+            while i < n - 2 && t >= q[i * 2 + 2] { i++; }
+            let w = q[i * 2 + 2] - q[i * 2];
+            return w <= 0 ? (t < q[i * 2] ? q[i * 2 + 1] : q[i * 2 + 3]) : _mix(q[i * 2 + 1], q[i * 2 + 3], (t - q[i * 2]) / w);
+        }
+        else => return t,
+    }
+    return t;
+}
+fn _local(r: *_Run, now: f64) -> f64 { return r.held ? r.hold : r.start < 0 ? 0.0 : now - r.start; }
+fn _length(r: *_Run) -> f64 { return r.how.count >= 1e9 ? (r.how.dur > 0 ? 1e300 : 0.0) : r.how.dur * r.how.count; }
+fn _phase(r: *_Run, local: f64) -> i32 { let t = local - r.how.delay; return t < 0 ? 0 : t >= _length(r) ? 2 : 1; }
+// How far it is within its frames, 0 to 1; -1: it shows nothing now. *turn: which repetition.
+fn _progress(r: *_Run, local: f64, turn: *i32) -> f64 {
+    let ph = _phase(r, local); let h = &r.how;
+    *turn = 0;
+    if ph == 0 && (h.fill & 2) == 0 || ph == 2 && (h.fill & 1) == 0 { return -1; }
+    var x = ph == 0 ? 0.0 : ph == 2 ? min(h.count, 1e9) : (local - h.delay) / h.dur;
+    var k = floor(x);
+    if ph == 2 && k == x && k > 0 { k -= 1; }
+    *turn = min(k, 1e9) as i32;
+    x -= k;
+    if h.dir == 1 || (h.dir == 2 && (*turn & 1) == 1) || (h.dir == 3 && (*turn & 1) == 0) { x = 1 - x; }
+    return x;
+}
+fn _wait(r: *_Run, local: f64) -> f64 {          // ms until it looks different
+    if r.kind != _K.Move && r.how.dur > 0 && r.how.ease.kind == 2 {          // steps: sleep until the next one
+        for f in r.frames.items() { if f.ease != null { return 16; } }
+        var turn = 0; let up = _progress(r, local, &turn);
+        if up < 0 { return 16; }
+        var done = (local - r.how.delay) / r.how.dur; done -= floor(done);
+        let back = abs(done - up) > 1e-9;
+        var best = 1 - done;
+        for i in 0..r.frames.len + 1 {           // the steps lie between two frames each
+            let a = i == 0 ? 0.0 : r.frames.data[i - 1].at; let b = i == r.frames.len ? 1.0 : r.frames.data[i].at;
+            if b <= a { continue; }
+            for k in 0..=min(r.how.ease.n, 200) { let q = a + (b - a) * k / r.how.ease.n; let at = back ? 1 - q : q; if at > done + 1e-9 { best = min(best, at - done); } }
+        }
+        return max(best * r.how.dur, 1.0) + 0.5;
+    }
+    return 16;
+}
+
+// ---- what moves ---------------------------------------------------------------------------------------------------------
+fn _find(n: *Node, which: i32) -> *_Mover { for var m = n.motion as *_Mover; m != null; m = m.next { if m.which == which { return m; } } return null; }
+fn _mover(a: *_Anims, n: *Node, which: i32) -> *_Mover {
+    var m = _find(n, which);
+    if m == null { m = new _Mover { n: n, which: which, next: n.motion as *_Mover }; n.motion = m; a.list.push(m); }
+    m.dead = false;
+    return m;
+}
+fn _say(a: *_Anims, m: *_Mover, r: *_Run, type_: str, at: f64) {
+    if anim_event == null { return; }
+    let name = r.kind == _K.Script ? "" : r.kind == _K.Keys ? name_of(r.name) : r.prop < 0 ? name_of(-r.prop) : CSS_PROPS[r.prop].name;
+    a.events.push(_Event { n: m.n, type_: type_, name: name, at: at / 1000, which: r.kind == _K.Script ? 16 + r.name : m.which });
+    a.look = true;
+}
+fn _run_free(r: *_Run) { r.frames.free(); r.props.free(); free(r); }
+fn _end(a: *_Anims, m: *_Mover, i: i32, cancel: bool) {
+    let r = m.runs.get(i);
+    if cancel && r.phase < 2 && (r.kind == _K.Move || r.start >= 0) { _say(a, m, r, r.kind == _K.Move ? "transitioncancel" : r.kind == _K.Keys ? "animationcancel" : "cancel", max(0.0, _local(r, a.now) - r.how.delay)); }
+    _run_free(r);
+    m.runs.remove(i);
+    var any = false;
+    for q in m.runs.items() { if q.kind == _K.Move { any = true; } }
+    if !any { m.keep.free(); }
+}
+fn _free(m: *_Mover) {
+    var at = m.n.motion as *_Mover;
+    if at == m { m.n.motion = m.next; } else { while at != null && at.next != m { at = at.next; } if at != null { at.next = m.next; } }
+    for r in m.runs.items() { _run_free(r); }
+    m.runs.free(); m.keep.free();
+    for i in 0..3 { m.ar[i].free(); if m.st[i] != null { free(m.st[i]); } }
+    free(m);
+}
+fn _deep(l: *LenCalc) -> *LenCalc { if l == null { return null; } let c = arena_new(_ar, null as *LenCalc); *c = *l; c.a = _deep(l.a); c.b = _deep(l.b); return c; }
+fn _dup<T>(p: *T, n: i32) -> *T { if p == null || n == 0 { return null; } let r = arena_array(_ar, null as *T, n); memcopy(r.ptr as *u8, p as *u8, n * sizeof(T)); return r.ptr; }
+fn _snap(s: *Style) -> *Style {                  // a copy with everything that can move; the rest of what it points to must not be used
+    let c = _dup(s, 1);
+    for p in 1..CssP.MarginBS as i32 { match CSS_PROPS[p].type_ { CssPt.Len, CssPt.LenPos, CssPt.LenAuto, CssPt.Size, CssPt.Radius => { let l = css_field(c, p) as *Len; if l.calc != null { l.calc = _deep(l.calc); } } else => {} } }
+    for l in [&c.valign_len, &c.deco_thick, &c.deco_offset, &c.obj_x, &c.obj_y, &c.origin_x, &c.origin_y] { l.calc = _deep(l.calc); }
+    c.shadow = _dup(s.shadow, s.nshadow); c.text_shadow = _dup(s.text_shadow, s.ntext_shadow); c.filter = _dup(s.filter, s.nfilter); c.backdrop = _dup(s.backdrop, s.nbackdrop);
+    c.radius_v = _dup(s.radius_v, 4); if c.radius_v != null { for i in 0..4 { c.radius_v[i].calc = _deep(c.radius_v[i].calc); } }
+    c.grid_cols = _dup(s.grid_cols, s.ngrid_cols); c.grid_rows = _dup(s.grid_rows, s.ngrid_rows);
+    for i in 0..c.ngrid_cols { c.grid_cols[i].size.calc = _deep(c.grid_cols[i].size.calc); c.grid_cols[i].min.calc = _deep(c.grid_cols[i].min.calc); }
+    for i in 0..c.ngrid_rows { c.grid_rows[i].size.calc = _deep(c.grid_rows[i].size.calc); c.grid_rows[i].min.calc = _deep(c.grid_rows[i].min.calc); }
+    if s.clip_path != null {
+        let k = _dup(s.clip_path, 1);
+        k.path = _ar.dup(k.path); k.pts = _dup(k.pts, k.n * 2);
+        for i in 0..k.n * 2 { k.pts[i].calc = _deep(k.pts[i].calc); }
+        for i in 0..4 { k.v[i].calc = _deep(k.v[i].calc); k.radius[i].calc = _deep(k.radius[i].calc); }
+        k.cx.calc = _deep(k.cx.calc); k.cy.calc = _deep(k.cy.calc);
+        c.clip_path = k;
+    }
+    if s.tf != null {
+        let k = _dup(s.tf as *TfSet, 1);
+        k.list = _dup(k.list, k.n);
+        for i in 0..3 + k.n { let t = i < 3 ? &k.own[i] : k.list + (i - 3); t.a.calc = _deep(t.a.calc); t.b.calc = _deep(t.b.calc); t.m = _dup(t.m, 16); }
+        c.tf = k;
+    }
+    for q in [_ly(&c.bg, s.nbg), _ly(&c.mask, s.nmask)] { for &l in q { l.x.calc = _deep(l.x.calc); l.y.calc = _deep(l.y.calc); l.w.calc = _deep(l.w.calc); l.h.calc = _deep(l.h.calc); l.url = ""; l.grad = null; l.image = null; } }
+    return c;
+}
+fn _ly(at: **BgLayer, n: i32) -> []BgLayer { *at = _dup(*at, n); return slice_of(*at, *at == null ? 0 : n); }
+
+// ---- transitions -------------------------------------------------------------------------------------------------------------
+fn _running(m: *_Mover, p: i32) -> i32 { for i in 0..m.runs.len { let r = m.runs.get(i); if r.kind == _K.Move && r.prop == p { return i; } } return -1; }
+var _first: *Style; var _second: *Style;         // copies made for the change at hand
+fn _change(a: *_Anims, m: *_Mover, old: *Style, shown: *Style, s: *Style, p: i32, how: *CssTrans) {
+    var was: str = ""; var to: str = "";
+    if p < 0 { if !style_var(m.n.doc, old, -p, &was) || !style_var(m.n.doc, s, -p, &to) || was == to { return; } }
+    else if style_same(old, s, p) { return; }    // what is running goes on
+    _ar = &m.keep;
+    let i = _running(m, p);
+    let total = max(how.dur, 0.0) + how.delay;
+    var tmp: Style;
+    var factor = 1.0;
+    var go = total > 0 && (p < 0 || how.discrete);
+    if p > 0 && total > 0 { tmp = *s; _bw = 0; _bh = 0; go = _between(&tmp, shown, s, p, 0.5) || how.discrete; }
+    var dur = how.dur; var delay = how.delay; var from = was; var back: *Style = null;
+    if i >= 0 {
+        let r = m.runs.get(i);
+        if p > 0 && style_same(shown, s, p) { go = false; }
+        if go && (p < 0 ? r.was == to : style_same(r.back, s, p)) {                      // on the way back: as long as it has been going
+            var turn = 0; var x = r.phase == 1 ? anim_ease(&r.how.ease, max(0.0, min(1.0, (_local(r, a.now) - r.how.delay) / r.how.dur))) : 0.0;
+            factor = min(1.0, max(0.0, abs(x) * r.factor + 1 - r.factor));
+            dur *= factor; if delay < 0 { delay *= factor; }
+            if factor <= 0 { go = false; }
+        }
+        if p < 0 { var v: str = ""; if style_var(m.n.doc, shown, -p, &v) { from = v; } }
+        if go { _ar = &m.keep; if _second == null { _second = _snap(old); } back = _second; }
+        let kept = m.runs.len > 1 || !go;
+        if go { from = m.keep.dup(from); was = m.keep.dup(was); }
+        _say(a, m, r, "transitioncancel", max(0.0, _local(r, a.now) - r.how.delay));
+        _run_free(r); m.runs.remove(i);          // not _end: `keep` is needed again at once
+    }
+    if !go { return; }
+    if style_calm { dur = 0.01; delay = 0; }
+    _ar = &m.keep;
+    if _first == null { _first = _snap(shown); }
+    let r = new _Run { kind: _K.Move, prop: p, start: -1, from: _first, back: back != null ? back : _first, factor: factor };
+    r.how = CssAnim { dur: dur, delay: delay, count: 1, fill: 3 };
+    r.how.ease = how.ease; if how.ease.pts.len > 0 { let k = arena_array(&m.keep, null as *f64, how.ease.pts.len); memcopy(k, how.ease.pts, k.len * 8); r.how.ease.pts = k; }
+    if p < 0 { r.was = m.keep.dup(from); r.to = m.keep.dup(to); }
+    m.runs.push(r);
+    a.look = true;
+    _say(a, m, r, "transitionrun", max(0.0, -delay));
+}
+var _moves: [CssP.MarginBS]u8;                   // 1: there is something between two values
+fn _start_moves() {
+    for p in 1..CssP.MarginBS as i32 {
+        match CSS_PROPS[p].type_ { CssPt.Len, CssPt.LenPos, CssPt.LenAuto, CssPt.Size, CssPt.Radius, CssPt.Px, CssPt.Num, CssPt.Width, CssPt.Int, CssPt.Color => { _moves[p] = 1; } else => {} }
+    }
+    for p in [CssP.FontSize, CssP.FontWeight, CssP.LineHeight, CssP.Visibility, CssP.BorderSpacing, CssP.ZIndex, CssP.Opacity, CssP.AspectRatio, CssP.VerticalAlign, CssP.DecoThick, CssP.UnderlineOffset, CssP.TextFill, CssP.Fill, CssP.Stroke, CssP.MiterLimit, CssP.DashOffset, CssP.FillOpacity, CssP.StrokeOpacity, CssP.StopOpacity, CssP.BoxShadow, CssP.TextShadow,
+        CssP.Filter, CssP.Backdrop, CssP.ClipPath, CssP.GridColumns, CssP.GridRows, CssP.ObjectPosition, CssP.TransformOrigin, CssP.Transform, CssP.Translate, CssP.Rotate, CssP.Scale, CssP.BackgroundX, CssP.BackgroundY, CssP.BackgroundSize, CssP.MaskX, CssP.MaskY, CssP.MaskSize] { _moves[p] = 1; }
+}
+fn _which_trans(s: *CssTransSet, p: i32) -> *CssTrans {        // the last one that names p
+    for var i = s.v.len - 1; i >= 0; i-- { let t = &s.v[i]; if t.prop == p || (t.prop == 0 && p > 0) { return t; } }
+    return null;
+}
+fn _transitions(a: *_Anims, n: *Node, which: i32, m: *_Mover, old: *Style, shown: *Style, s: *Style) -> *_Mover {
+    var q = m;
+    let set = s.trans as *CssTransSet;
+    if m != null { for var i = m.runs.len - 1; i >= 0; i-- { let r = m.runs.get(i); if r.kind == _K.Move && (set == null || _which_trans(set, r.prop) == null) { _end(a, m, i, true); } } }
+    if set == null || old == s { return q; }
+    if !style_differ(old, s) { return q; }
+    var any = false;
+    for &t in set.v { if t.dur + t.delay > 0 { any = true; } }
+    if !any && m == null { return q; }
+    if q == null { q = _mover(a, n, which); }
+    _first = null; _second = null;
+    for &t in set.v {
+        if t.prop != 0 { if _which_trans(set, t.prop) == t { _change(a, q, old, shown, s, t.prop, t); } continue; }
+        for p in 1..CssP.MarginBS as i32 { if (_moves[p] != 0 || t.discrete) && css_time_part(p) < 0 && _which_trans(set, p) == t { _change(a, q, old, shown, s, p, t); } }
+    }
+    return q;
+}
+
+// ---- animations -----------------------------------------------------------------------------------------------------------------
+fn _make_frames(r: *_Run) {                      // the styles at the key frames of the element that is being styled; they live as long as its own style
+    r.frames.clear(); r.props.clear();
+    for &k in r.keys {
+        let st = style_frame(k.decls);
+        var e: *CssEase = null;
+        for &d in k.decls { if d.prop == CssP.AnimTiming && st.anims != null && (st.anims as *CssAnimSet).v.len > 0 { e = &(st.anims as *CssAnimSet).v[0].ease; } }
+        if k.ease != null { e = k.ease as *CssEase; }
+        r.frames.push(_KeyAt { at: k.at, st: st, ease: e, decls: k.decls });
+        for &d in k.decls {
+            let p = d.prop == CssP.Custom ? -d.unit : css_phys(d.prop);
+            if p == 0 || (p > 0 && css_time_part(p) >= 0) { continue; }
+            var had = false;
+            for q in r.props.items() { if q == p { had = true; } }
+            if !had { r.props.push(p); }
+        }
+    }
+}
+fn _has_prop(f: *_KeyAt, p: i32) -> bool { for &d in f.decls { if (d.prop == CssP.Custom ? -d.unit : css_phys(d.prop)) == p { return true; } } return false; }
+fn _animations(a: *_Anims, n: *Node, which: i32, m: *_Mover, s: *Style) -> *_Mover {
+    var q = m;
+    let set = s.anims as *CssAnimSet;
+    if m != null {
+        for var i = m.runs.len - 1; i >= 0; i-- {
+            let r = m.runs.get(i);
+            if r.kind != _K.Keys { continue; }
+            var want = false;
+            for j in 0..set != null ? set.v.len : 0 { if set.v[j].name == r.name && !(style_calm && set.v[j].count >= 1e9) { want = true; } }
+            if !want { _end(a, m, i, true); }
+        }
+    }
+    if set == null { return q; }
+    for j in 0..set.v.len {
+        let w = &set.v[j];
+        let f = w.name != 0 ? style_keyframes(n.doc, w.name) : null;
+        if f == null { continue; }
+        if style_calm && w.count >= 1e9 { continue; }
+        if q == null { q = _mover(a, n, which); }
+        var r: *_Run = null;
+        for k in q.runs.items() { if k.kind == _K.Keys && k.name == w.name { r = k; } }
+        if r == null { r = new _Run { kind: _K.Keys, name: w.name, start: -1 }; q.runs.push(r); a.look = true; }
+        if w.paused != r.held {                  // stands still, or goes on from there
+            if w.paused { r.hold = _local(r, a.now); r.held = true; } else { r.start = r.start < 0 ? -1.0 : a.now - r.hold; r.held = false; a.look = true; }
+        }
+        r.how = *w;
+        if style_calm { r.how.dur = 0.01; r.how.delay = 0; }
+        r.keys = f.list;
+    }
+    return q;
+}
+// One animation's part in o. b: the style without it.
+fn _animate(r: *_Run, o: *Style, b: *Style, local: f64) -> bool {
+    var turn = 0;
+    let x = _progress(r, local, &turn);
+    if x < 0 || r.frames.len == 0 { return false; }
+    for p in r.props.items() {
+        if p < 0 { continue; }
+        var lo = -1; var hi = -1;
+        for i in 0..r.frames.len { let f = &r.frames.data[i]; if !_has_prop(f, p) { continue; } if f.at <= x { lo = i; } else if hi < 0 { hi = i; } }
+        if hi < 0 && lo >= 0 && r.frames.data[lo].at >= 1 {        // at the very end: the last pair, for easings that end elsewhere than at 1
+            _jump(o, r.frames.data[lo].st, p); continue;
+        }
+        let u = lo >= 0 ? &r.frames.data[lo] : null; let v = hi >= 0 ? &r.frames.data[hi] : null;
+        let ua = u != null ? u.at : 0.0; let va = v != null ? v.at : 1.0;
+        let e = u != null && u.ease != null ? u.ease : &r.how.ease;
+        let t = anim_ease(e, va > ua ? (x - ua) / (va - ua) : 1.0);
+        let us = u != null ? u.st : b; let vs = v != null ? v.st : b;
+        if t == 0 { _jump(o, us, p); } else if t == 1 { _jump(o, vs, p); }
+        else if !_between(o, us, vs, p, t) { if p == CssP.Display { _jump(o, us.display == Display.None ? vs : us, p); } else { _jump(o, t < 0.5 ? us : vs, p); } }
+    }
+    return true;
+}
+fn _raw(name: i32, v: str) -> CssDecl { let r = arena_new(_ar, null as *CssRaw); r.text = v; r.t = css_tokens(_ar, v); r.prop = CssP.Custom; return CssDecl { prop: CssP.Custom, kind: CssV.Raw, unit: name, p: r }; }
+// The custom properties that move, as declarations.
+fn _customs(a: *_Anims, m: *_Mover, out: *Vec<CssDecl>) {
+    for r in m.runs.items() {
+        let local = _local(r, a.now); var turn = 0;
+        let x = _progress(r, local, &turn);
+        if x < 0 { continue; }
+        if r.kind == _K.Move { if r.prop < 0 { out.push(_raw(-r.prop, _between_text(r.was, r.to, anim_ease(&r.how.ease, x)))); } continue; }
+        for p in r.props.items() {
+            if p >= 0 { continue; }
+            var lo: *_KeyAt = null; var hi: *_KeyAt = null;
+            for &f in r.frames.items() { if !_has_prop(f, p) { continue; } if f.at <= x { lo = f; } else if hi == null { hi = f; } }
+            var u: str = ""; var v: str = "";
+            if !style_var(m.n.doc, lo != null ? lo.st : m.base, -p, &u) { u = ""; }
+            if hi == null && lo != null && lo.at >= 1 { v = u; } else if !style_var(m.n.doc, hi != null ? hi.st : m.base, -p, &v) { v = ""; }
+            let ua = lo != null ? lo.at : 0.0; let va = hi != null ? hi.at : 1.0;
+            let e = lo != null && lo.ease != null ? lo.ease : &r.how.ease;
+            let t = anim_ease(e, va > ua ? (x - ua) / (va - ua) : 1.0);
+            out.push(_raw(-p, style_registered(m.n.doc, -p) ? _between_text(u, v, t) : t < 0.5 ? u : v));
+        }
+    }
+}
+fn _layered(p: i32) -> bool { return p == CssP.Opacity || p == CssP.Filter || p == CssP.Backdrop || p == CssP.ClipPath || (p >= CssP.Transform && p <= CssP.Scale) || p == CssP.Transform || p == CssP.Translate || p == CssP.Rotate; }
+fn _compose(a: *_Anims, m: *_Mover, shown: *Style) -> *Style {
+    var b = m.base;
+    var k = (m.now + 1) % 3;
+    if m.st[k] != null && m.st[k] == shown { k = (k + 1) % 3; }
+    _ar = &m.ar[k];
+    _ar.free();
+    if m.st[k] == null { m.st[k] = new Style; }
+    let o = m.st[k];
+    _bw = 0; _bh = 0;
+    if style_box != null && b.tf != null { style_box(m.n, &_bw, &_bh); }
+    var any = false; var front = false;
+    m.heirs = false;
+    if m.custom { var v: Vec<CssDecl>; _customs(a, m, &v); if v.len > 0 { b = style_frame(v.items()); any = true; m.heirs = true; } v.free(); }
+    *o = *b;
+    for pass in 0..2 {                           // transitions win
+        for r in m.runs.items() {
+            if (r.kind == _K.Move) != (pass == 1) || (m.hidden && r.kind == _K.Keys) { continue; }
+            let local = _local(r, a.now);
+            if pass == 0 {
+                if !_animate(r, o, b, local) { continue; }
+                any = true;
+                for p in r.props.items() { if p > 0 { if _layered(p) { front = true; } if CSS_PROPS[p].inherited { m.heirs = true; } } }
+                continue;
+            }
+            var turn = 0;
+            let t = anim_ease(&r.how.ease, _progress(r, local, &turn));
+            any = true;
+            if r.prop < 0 { continue; }
+            if _layered(r.prop) { front = true; }
+            if CSS_PROPS[r.prop].inherited { m.heirs = true; }
+            if !_between(o, r.from, b, r.prop, t) { _jump(o, r.prop == CssP.Display && r.from.display != Display.None ? r.from : t < 0.5 ? r.from : b, r.prop); }
+        }
+    }
+    if !any { return m.base; }
+    if o.color != b.color {                      // what was drawn in the text's colour still is
+        for i in 0..4 { if o.border_color[i] == b.color { o.border_color[i] = o.color; } }
+        if o.outline_color == b.color { o.outline_color = o.color; } if o.deco_color == b.color { o.deco_color = o.color; } if o.rule_color == b.color { o.rule_color = o.color; }
+    }
+    css_tf_done(o, m.parent);
+    if front { o.isolate = true; }               // so that nothing jumps in front or back at the last moment
+    if m.heirs { _loose--; o.inh = _loose; }
+    o.tmpl = m.base;
+    m.now = k;
+    return o;
+}
+// The hook of style_update. s: the new style of n (or of its ::before, ::after) as the sheets have it; null: only time went on.
+// Returns what is to be shown.
+fn _motion(n: *Node, which: i32, shown: *Style, s: *Style, parent: *Style) -> *Style {
+    let a = n.doc.anims as *_Anims;
+    var m = _find(n, which);
+    if s != null {
+        let old = shown == null ? null : m != null && m.base != null ? m.base : shown;
+        let off = s.display == Display.None;
+        if off && m != null && !_leaving(m, s) { for var i = m.runs.len - 1; i >= 0; i-- { if m.runs.get(i).kind != _K.Script { _end(a, m, i, true); } } }
+        if old != null && old.display != Display.None && (!off || _discrete(s)) && (n.doc.page == null || n.doc.page.ready > 0) && !_hidden(n) { m = _transitions(a, n, which, m, old, shown, s); }
+        if !off { m = _animations(a, n, which, m, s); }
+        if m == null { return s; }
+        m.dead = m.runs.len == 0;
+        let inside = _hidden(n); if inside != m.hidden { m.hidden = inside; a.look = true; }
+        m.base = s; m.parent = parent; m.custom = false;
+        for r in m.runs.items() { if r.kind != _K.Move { _make_frames(r); } if r.prop < 0 { m.custom = true; } for p in r.props.items() { if p < 0 { m.custom = true; } } }
+    }
+    if m == null || m.base == null { return shown; }
+    if s == null && shown == null { m.dead = true; return null; }
+    if m.runs.len == 0 { m.dead = true; return m.base; }
+    return _compose(a, m, shown);
+}
+fn _discrete(s: *Style) -> bool { if s.trans != null { for &t in (s.trans as *CssTransSet).v { if t.discrete { return true; } } } return false; }
+fn _leaving(m: *_Mover, s: *Style) -> bool { return _discrete(s); }              // display: none itself is delayed by a transition
+fn _hidden(n: *Node) -> bool { for var x = flat_parent(n); x != null; x = flat_parent(x) { if x.type_ == NodeType.Element && (x.style == null || x.style.display == Display.None) { return true; } } return false; }
+
+// ---- the clock ----------------------------------------------------------------------------------------------------------------------
+fn _anims(doc: *Doc) -> *_Anims {
+    if doc.anims == null {
+        if _moves[CssP.Opacity] == 0 { _start_moves(); }
+        doc.anims = new _Anims { doc: doc };
+        style_motion = _motion; style_motion_free = _forget_all; style_motion_done = _after;
+        style_refresh(doc);                      // what was there before now begins
+    }
+    return doc.anims as *_Anims;
+}
+fn _forget_all(doc: *Doc) {
+    let a = doc.anims as *_Anims;
+    for m in a.list.items() { _free(m); }
+    a.list.free(); a.events.free(); free(a);
+    doc.anims = null;
+}
+fn _after(doc: *Doc) {                           // styles changed: something hidden may be there again
+    let a = doc.anims as *_Anims;
+    for m in a.list.items() { if m.hidden != _hidden(m.n) { a.look = true; } }
+}
+// now: ms of a clock that only goes forward. Returns when it wants to be called again, in ms, or -1: nothing moves.
+fn anim_tick(doc: *Doc, now: f64) -> i32 {
+    let a = _anims(doc);
+    if a.busy { return 16; }                     // an event handler got here
+    a.now = now; a.look = false;
+    if a.list.len == 0 && a.events.len == 0 { return -1; }
+    var wait = 1e9;
+    for var i = 0; i < a.list.len; i++ {
+        let m = a.list.get(i); let n = m.n;
+        let gone = (n.flags & NF.InDoc) == 0 || n.doc != doc;
+        if gone || m.dead {                      // boxes may still show one of its styles until the next layout
+            for var k = m.runs.len - 1; k >= 0; k-- { _end(a, m, k, true); }
+            if !doc.layout_dirty && !doc.style_dirty { a.list.remove(i); _free(m); i--; }
+            continue;
+        }
+        let off = _hidden(n);                    // nothing runs where nothing is, except for scripts; animations begin again when it comes back
+        if off {
+            var other = !m.hidden; var scripts = false;
+            for var k = m.runs.len - 1; k >= 0; k-- {
+                let r = m.runs.get(k);
+                if r.kind == _K.Move { _end(a, m, k, true); other = true; }
+                else if r.kind == _K.Script { scripts = true; }
+                else if r.start >= 0 { if r.phase == 1 { _say(a, m, r, "animationcancel", max(0.0, _local(r, now) - r.how.delay)); } r.start = -1; r.phase = 0; r.turn = 0; other = true; }
+            }
+            m.hidden = true;
+            if other { style_mark(n, NF.StyleDirty); }
+            if !scripts { continue; }
+        }
+        m.hidden = off;
+        var changed = false; var next = 1e9;
+        for var k = 0; k < m.runs.len; k++ {
+            let r = m.runs.get(k);
+            if off && r.kind == _K.Keys { continue; }
+            if r.start < 0 { r.start = r.held ? now - r.hold : now; changed = true; }
+            let local = _local(r, now); let ph = _phase(r, local); var turn = 0;
+            _progress(r, local, &turn);
+            let long = _length(r); let first = min(max(-r.how.delay, 0.0), long);
+            if ph != r.phase || (ph == 1 && turn != r.turn) {
+                changed = true;
+                let move = r.kind == _K.Move;
+                if r.phase == 0 && ph > 0 { _say(a, m, r, move ? "transitionstart" : r.kind == _K.Keys ? "animationstart" : "start", first); }
+                if ph == 1 && r.phase == 1 && r.kind == _K.Keys { _say(a, m, r, "animationiteration", turn as f64 * r.how.dur); }
+                if ph == 2 { _say(a, m, r, move ? "transitionend" : r.kind == _K.Keys ? "animationend" : "finish", long); }
+                r.phase = ph; r.turn = turn;
+                if ph == 2 && (move || (r.kind == _K.Script && (r.how.fill & 1) == 0)) { _end(a, m, k, false); k--; continue; }
+            }
+            if r.held { continue; }
+            if ph == 0 { next = min(next, max(1.0, r.how.delay - local)); }
+            else if ph == 1 { changed = true; next = min(next, min(_wait(r, local), max(1.0, long - (local - r.how.delay)))); }
+        }
+        if changed {
+            if next <= 20 && anim_seen != null && m.runs.len > 0 && !anim_seen(n) { next = 250; }
+            style_mark(n, m.heirs || m.custom || m.runs.len == 0 ? NF.StyleDirty : NF.Ticked);
+        }
+        wait = min(wait, next);
+    }
+    if a.events.len > 0 {
+        a.busy = true; a.look = false;
+        var v: Vec<_Event>;
+        for pass in 0..2 { for &e in a.events.items() { if str_starts(e.type_, "transition") == (pass == 0) { v.push(*e); } } }
+        a.events.clear();
+        for var i = 0; i < v.len; i++ { let e = &v.data[i]; if anim_event != null { if e.which >= 16 { var id: StrBuf; id.add_int(e.which - 16); anim_event(e.n, e.type_, id.str(), e.at, "script"); id.free(); } else { anim_event(e.n, e.type_, e.name, e.at, e.which == 0 ? "" : e.which == 1 ? "::before" : "::after"); } } if doc.anims != a { v.free(); return -1; } }
+        v.free();
+        a.busy = false;
+        if a.events.len > 0 { wait = min(wait, 4.0); }
+    }
+    if a.look { wait = min(wait, 4.0); }
+    return wait >= 1e9 ? -1 : max(1, ceil(wait) as i32);
+}
+// True if styles worked out since the last tick started something: then call anim_tick again soon.
+fn anim_wants(doc: *Doc) -> bool { return doc.anims != null && (doc.anims as *_Anims).look; }
+fn anim_count(doc: *Doc) -> i32 { return doc.anims != null ? (doc.anims as *_Anims).list.len : 0; }
+
+// ---- element.animate() -------------------------------------------------------------------------------------------------------------------
+// A frame for a script's animation: declarations as in a style attribute, and an easing ("" = none of its own).
+fn anim_frame(doc: *Doc, at: f64, text: str, easing: str) -> CssFrame {
+    let ar = &doc.arena; var v: Vec<CssDecl>;
+    css_parse_block(ar, ar.dup(text), doc.quirks, &v);
+    let d = arena_array(ar, null as *CssDecl, v.len); memcopy(d, v.items(), v.len * sizeof(CssDecl)); v.free();
+    return CssFrame { at: at, decls: d, ease: easing.len > 0 ? css_easing(ar, easing) : null };
+}
+// keys: frames made with anim_frame, in the order of time. how: ms; count 1e9 = for ever; fill 1 forwards 2 backwards 3 both. Returns a number, which
+// comes back as the name in the events "start", "finish" and "cancel" (pseudo is "script" then).
+fn anim_play(n: *Node, keys: []CssFrame, how: *CssAnim) -> i32 {
+    let a = _anims(n.doc);
+    let m = _mover(a, n, 0);
+    a.scripts++;
+    let r = new _Run { kind: _K.Script, name: a.scripts, start: -1, how: *how };
+    if style_calm { r.how.dur = 0.01; r.how.delay = 0; }
+    r.keys = arena_array(&n.doc.arena, null as *CssFrame, keys.len); memcopy(r.keys, keys, keys.len * sizeof(CssFrame));
+    m.runs.push(r);
+    a.look = true;
+    style_mark(n, NF.StyleDirty);
+    return a.scripts;
+}
+fn _script(n: *Node, id: i32, at: *i32) -> *_Mover { for var m = n.motion as *_Mover; m != null; m = m.next { for i in 0..m.runs.len { let r = m.runs.get(i); if r.kind == _K.Script && r.name == id { *at = i; return m; } } } return null; }
+// what: 0 cancel, 1 finish, 2 pause, 3 go on, 4 the time is set to ms. False: it is over and forgotten.
+fn anim_control(n: *Node, id: i32, what: i32, ms: f64) -> bool {
+    var i = 0; let m = _script(n, id, &i);
+    if m == null { return false; }
+    let a = _anims(n.doc); let r = m.runs.get(i);
+    match what {
+        0 => _end(a, m, i, true), 1 => { r.start = a.now - r.how.delay - min(_length(r), 1e15); r.held = false; }
+        2 => { if !r.held { r.hold = _local(r, a.now); r.held = true; } } 3 => { if r.held { r.start = a.now - r.hold; r.held = false; } }
+        else => { if r.held { r.hold = ms; } else { r.start = a.now - ms; } r.phase = min(r.phase, 1); }
+    }
+    a.look = true;
+    style_mark(n, NF.StyleDirty);
+    return true;
+}
+// Where it is: ms since its start (without the delay taken off); -1: over and forgotten. *phase: 0 waiting 1 running 2 over; + 4 paused
+fn anim_time(n: *Node, id: i32, phase: *i32) -> f64 { var i = 0; let m = _script(n, id, &i); if m == null { return -1; } let r = m.runs.get(i); *phase = r.phase | (r.held ? 4 : 0); return _local(r, (n.doc.anims as *_Anims).now); }

@@ -1,0 +1,319 @@
+// What a box is filled with: gradients of all kinds, the layers of background-image and mask-image, and the coverage
+// (0..255 for each pixel) that masks and clip-path make of them.
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "moth/layout.tlw";
+import "moth/image.tlw";
+import "moth/paint_prim.tlw";
+import "moth/canvas.tlw";
+
+// ---- gradients ----------------------------------------------------------------------------------------------
+// Positions are measured in lengths of the gradient line. Smooth ones come from a table, those with sudden changes are
+// worked out for each pixel, so that a change at 50 % is exactly in the middle.
+const _STEPS = 1024;
+struct _Grad { n: i32, at: [18]f64, c: [18]u32, tab: []u32, hard: bool, solid: bool, k: f64, first: f64, range: f64, repeat: bool }
+fn _lerp(a: u32, b: u32, t: f64) -> u32 {        // colours with alpha, mixed premultiplied
+    let aa = (a >> 24) as f64; let ba = (b >> 24) as f64;
+    let al = aa + (ba - aa) * t;
+    if al < 0.5 { return 0; }
+    var r: u32 = 0;
+    for i in 0..3 { let k = i * 8; let u = ((a >> k) & 255) as f64 * aa; let v = ((b >> k) & 255) as f64 * ba; r |= (min((u + (v - u) * t) / al + 0.5, 255.0) as i32 as u32) << k; }
+    return r | ((al + 0.5) as i32 as u32) << 24;
+}
+fn _stops(q: *Gradient, len: f64, o: *_Grad) {
+    let n = min(q.n, q.stops.len);
+    o.n = n; o.repeat = q.repeat;
+    for i in 0..n { let l = &q.stops[i].at; o.at[i] = l.kind == LenKind.Px ? (l.px == 0 && l.pct == 0 && l.calc == null ? 0.0 : len_of(l, len) / max(len, 1e-6)) : -1e18; o.c[i] = q.stops[i].color; }
+    if o.at[0] < -1e17 { o.at[0] = 0; } if n > 1 && o.at[n - 1] < -1e17 { o.at[n - 1] = 1; }
+    var most = o.at[0];                          // none before the one in front of it
+    for i in 0..n { if o.at[i] > -1e17 { most = max(most, o.at[i]); o.at[i] = most; } }
+    var i = 0;                                   // those without a place: evenly between their neighbours
+    while i < n { if o.at[i] < -1e17 { var j = i; while j < n && o.at[j] < -1e17 { j++; } for k in i..j { o.at[k] = o.at[i - 1] + (o.at[j] - o.at[i - 1]) * (k - i + 1) / (j - i + 1); } i = j; } i++; }
+    o.first = o.at[0]; o.range = o.at[n - 1] - o.at[0];
+    o.solid = true;
+    for i in 0..n { if (o.c[i] >> 24) != 255 { o.solid = false; } if i > 0 && o.at[i] - o.at[i - 1] < o.range * 0.002 { o.hard = true; } }
+    if q.repeat && n > 1 && o.c[0] != o.c[n - 1] { o.hard = true; }
+    if n < 2 || o.range <= 0 { o.hard = true; }
+    if o.hard { return; }
+    o.tab = new [_STEPS]u32; o.k = (_STEPS - 1) / o.range;
+    var s = 0;
+    for k in 0.._STEPS {
+        let t = o.first + k * o.range / (_STEPS - 1);
+        while s + 2 < n && o.at[s + 1] <= t { s++; }
+        let d = o.at[s + 1] - o.at[s];
+        o.tab[k] = _lerp(o.c[s], o.c[s + 1], d > 0 ? min((t - o.at[s]) / d, 1.0) : 1.0);
+    }
+}
+fn _color(o: *_Grad, at: f64) -> u32 {
+    var t = at;
+    if o.repeat && o.range > 0 { let q = (t - o.first) / o.range; t = o.first + (q - floor(q)) * o.range; }
+    if !o.hard { return o.tab.ptr[max(min((t - o.first) * o.k + 0.5, _STEPS - 1.0), 0.0) as i32]; }
+    let n = o.n;
+    if n == 1 || (o.repeat && o.range <= 0) { return o.c[n - 1]; }
+    if t < o.at[0] { return o.c[0]; }
+    var s = 0; while s + 1 < n && o.at[s + 1] <= t { s++; }
+    if s + 1 >= n || o.c[s] == o.c[s + 1] { return o.c[s]; }
+    return _lerp(o.c[s], o.c[s + 1], (t - o.at[s]) / (o.at[s + 1] - o.at[s]));
+}
+// The two radii of a radial gradient in a box w x h with its middle at cx, cy.
+fn _radii(q: *Gradient, cx: f64, cy: f64, w: f64, h: f64, rx: *f64, ry: *f64) {
+    let l = abs(cx); let r = abs(w - cx); let t = abs(cy); let b = abs(h - cy);
+    if q.extent == 4 { *rx = max(len_of(&q.rx, w), 0.0); *ry = q.circle ? *rx : max(len_of(&q.ry, h), 0.0); return; }
+    if q.extent == 1 || q.extent == 2 {
+        let sx = q.extent == 1 ? min(l, r) : max(l, r); let sy = q.extent == 1 ? min(t, b) : max(t, b);
+        if q.circle { *rx = q.extent == 1 ? min(sx, sy) : max(sx, sy); *ry = *rx; } else { *rx = sx; *ry = sy; }
+        return;
+    }
+    let near = q.extent == 3; let kx = near ? min(l, r) : max(l, r); let ky = near ? min(t, b) : max(t, b);        // the corner
+    if q.circle { *rx = sqrt(kx * kx + ky * ky); *ry = *rx; } else { *rx = kx * 1.4142135623730951; *ry = ky * 1.4142135623730951; }
+}
+fn _turn(x: f64, y: f64) -> f64 {                // where x, y (upwards) lies: 0 above, 0.25 on the right … to 2 millionths of a turn
+    let a = abs(x); let b = abs(y); if a == 0 && b == 0 { return 0; }
+    let z = min(a, b) / max(a, b); let q = z * z;
+    var t = z * (0.99986600 + q * (-0.33029950 + q * (0.18014100 + q * (-0.08513300 + q * 0.02083510)))) * 0.15915494309189535;
+    if a > b { t = 0.25 - t; } if y < 0 { t = 0.5 - t; } return x < 0 ? 1 - t : t;
+}
+// One tile of a gradient: w x h, repeated every pw, ph pixels from ox, oy on, over the area r.
+fn _fill(g: *Gfx, r: Rect, ox: f64, oy: f64, w: f64, h: f64, across: bool, down: bool, q: *Gradient, op: i32) {
+    if q.n < 1 || w <= 0 || h <= 0 { return; }
+    var a = r;
+    if !across { a = rect_and(a, rect(_px(ox), a.y, max(_px(ox + w) - _px(ox), 1), a.h)); }
+    if !down { a = rect_and(a, rect(a.x, _px(oy), a.w, max(_px(oy + h) - _px(oy), 1))); }
+    let c = rect_and(g.clip, rect(a.x + g.ox, a.y + g.oy, a.w, a.h));
+    if c.w <= 0 || c.h <= 0 { return; }
+    var o: _Grad; var sn = 0.0; var cs = 0.0; var kx = 0.0; var ky = 0.0; var cx = 0.0; var cy = 0.0; var rx = 1.0; var ry = 1.0;
+    if q.radial {
+        cx = len_of(&q.cx, w); cy = len_of(&q.cy, h); _radii(q, cx, cy, w, h, &rx, &ry);
+        if rx < 1e-3 || ry < 1e-3 { if q.circle || q.extent != 4 { rx = max(rx, 1e-3); ry = max(ry, 1e-3); } else { rx = max(rx, 1e-3); ry = max(ry, 1e-3); } }
+        _stops(q, rx, &o);
+    } else if q.conic { cx = len_of(&q.cx, w); cy = len_of(&q.cy, h); _stops(q, 1.0, &o); }
+    else {
+        if q.corner != 0 { let k = sqrt(w * w + h * h); sn = (q.corner == 1 || q.corner == 2 ? h : -h) / k; cs = (q.corner == 1 || q.corner == 4 ? w : -w) / k; }
+        else { sin_cos(q.angle * 0.017453292519943295, &sn, &cs); }
+        if abs(sn) < 1e-9 { sn = 0; } if abs(cs) < 1e-9 { cs = 0; }
+        let len = max(abs(w * sn) + abs(h * cs), 1e-6);
+        _stops(q, len, &o);
+        kx = sn / len; ky = -cs / len;
+    }
+    let line = new [c.w]u32; let turn = q.angle / 360.0;
+    let tab = o.tab.ptr; let top = _STEPS - 1.0; let quick = !o.hard && !o.repeat; var old = 1e300;
+    for j in 0..c.h {
+        var y = c.y + j - g.oy + 0.5 - oy;
+        if down { y -= floor(y / h) * h; }
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x);
+        let x0 = c.x - g.ox + 0.5 - ox;
+        var same = false;                        // one colour in the whole row
+        if y != old {
+            old = y;
+            if !q.radial && !q.conic {
+                let base = 0.5 + (y - h / 2) * ky - w / 2 * kx;
+                if kx == 0 { memfill32(line.ptr, _color(&o, base), c.w); same = true; }
+                else if j > 0 && ky == 0 { }
+                else if quick && (!across || (x0 >= 0 && x0 + c.w <= w)) {
+                    let b = (base - o.first) * o.k + 0.5; let s = kx * o.k;         // counted from the box, not from the clip: the same in every strip
+                    for i in 0..c.w { line.ptr[i] = tab[max(min(b + (x0 + i) * s, top), 0.0) as i32]; }
+                } else { for i in 0..c.w { var x = x0 + i; if across { x -= floor(x / w) * w; } line.ptr[i] = _color(&o, base + x * kx); } }
+            } else {
+                let v = (y - cy) / ry; let v2 = v * v;
+                for i in 0..c.w {
+                    var x = x0 + i; if across { x -= floor(x / w) * w; }
+                    var t = 0.0;
+                    if q.radial { let u = (x - cx) / rx; t = sqrt(u * u + v2); }
+                    else { t = _turn(x - cx, cy - y) - turn; t -= floor(t); }
+                    line.ptr[i] = quick ? tab[max(min((t - o.first) * o.k + 0.5, top), 0.0) as i32] : _color(&o, t);
+                }
+            }
+        }
+        if op != 0 { for i in 0..c.w { let v = line.ptr[i]; let al = v >> 24; if al != 0 { d[i] = cv_comp(op, d[i], v, al as i32); } } }
+        else if o.solid { memcopy(d, line.ptr, c.w * 4); }
+        else if same { let v = line[0]; let al = v >> 24; if al != 0 { let k = al + (al >> 7); for i in 0..c.w { d[i] = blend(d[i], v, k); } } }
+        else { for i in 0..c.w { let v = line.ptr[i]; let al = v >> 24; if al == 255 { d[i] = v; } else if al != 0 { d[i] = blend(d[i], v, al + (al >> 7)); } } }
+    }
+    free(line); free(o.tab);
+}
+
+// ---- layers --------------------------------------------------------------------------------------------------------
+struct Boxes { x: [3]f64, y: [3]f64, w: [3]f64, h: [3]f64, vw: f64, vh: f64, fx: f64, fy: f64 }       // border, padding, content box; the window, for `fixed`
+fn _px(v: f64) -> i32 { return floor(max(min(v, 2e8), -2e8) + 0.5) as i32; }
+// The layers of a background as a list; tmp serves for the old fields.
+fn bg_layers(s: *Style, tmp: *[2]BgLayer, n: *i32) -> *BgLayer {
+    if s.nbg > 0 { *n = s.nbg; return s.bg; }
+    var k = 0;
+    if s.bg_url.len > 0 || s.bg_image != null { (*tmp)[k] = BgLayer { url: s.bg_url, image: s.bg_image, repeat: s.bg_repeat, x: s.bg_x, y: s.bg_y, size: s.bg_size, w: s.bg_w, h: s.bg_h, origin: 1 }; k++; }
+    if s.bg_gradient != null { (*tmp)[k] = BgLayer { grad: s.bg_gradient, repeat: s.bg_repeat, x: s.bg_x, y: s.bg_y, size: s.bg_size, w: s.bg_w, h: s.bg_h, origin: 1 }; k++; }
+    *n = k;
+    return &(*tmp)[0];
+}
+fn layer_ready(l: *BgLayer) -> bool { return l.grad != null || (l.image != null && l.image.state == 1 && l.image.w > 0 && l.image.h > 0); }
+// The size of one tile in the area w x h.
+fn _tile_size(l: *BgLayer, w: f64, h: f64, tw: *f64, th: *f64) {
+    var nw = 0.0; var nh = 0.0; var ratio = 0.0; var has = 0;
+    if l.grad == null { has = image_natural(l.image, &nw, &nh, &ratio); nw *= style_zoom; nh *= style_zoom; }
+    if (has & 3) == 3 && ratio <= 0 { ratio = nh > 0 ? nw / nh : 0.0; has |= 4; }
+    let fit = (has & 4) != 0 && ratio > 0; let sw = l.w.kind == LenKind.Px; let sh = l.h.kind == LenKind.Px;
+    if l.size != 0 {                             // cover, contain
+        *tw = w; *th = h;
+        if fit { if (w / ratio > h) == (l.size == 1) { *th = w / ratio; } else { *tw = h * ratio; } }
+        return;
+    }
+    if sw && sh { *tw = max(len_of(&l.w, w), 0.0); *th = max(len_of(&l.h, h), 0.0); return; }
+    if sw { *tw = max(len_of(&l.w, w), 0.0); *th = fit ? *tw / ratio : (has & 2) != 0 ? nh : h; return; }
+    if sh { *th = max(len_of(&l.h, h), 0.0); *tw = fit ? *th * ratio : (has & 1) != 0 ? nw : w; return; }
+    if (has & 3) == 3 { *tw = nw; *th = nh; }
+    else if (has & 1) != 0 { *tw = nw; *th = fit ? nw / ratio : h; }
+    else if (has & 2) != 0 { *th = nh; *tw = fit ? nh * ratio : w; }
+    else { *tw = w; *th = h; if fit { if w / ratio > h { *tw = h * ratio; } else { *th = w / ratio; } } }
+}
+// Paints layer l into area r (the caller has cut it to the box's shape).
+var paint_by_window = false;                     // something was painted that stays with the window while the page moves
+fn paint_layer(g: *Gfx, l: *BgLayer, r: Rect, b: *Boxes, smooth: bool) {
+    if !layer_ready(l) || r.w <= 0 || r.h <= 0 || !fx_may(min(r.w as f64, g.clip.w as f64) * min(r.h, g.clip.h)) { return; }
+    let k = l.attach == 2 ? 1 : min(max(l.origin, 0), 2);
+    var x = b.x[k]; var y = b.y[k]; var w = b.w[k]; var h = b.h[k];
+    if l.attach == 1 && b.vw > 0 { paint_by_window = true; x = b.fx; y = b.fy; w = b.vw; h = b.vh; }
+    if w <= 0 || h <= 0 { return; }
+    var tw = 0.0; var th = 0.0;
+    _tile_size(l, w, h, &tw, &th);
+    if tw < 0.01 || th < 0.01 { return; }
+    let ox = x + len_of(&l.x, w - tw); let oy = y + len_of(&l.y, h - th);
+    let across = (l.repeat & 1) != 0; let down = (l.repeat & 2) != 0;
+    if l.grad != null {
+        if tw * 1.0 == w && th == h && !(across && ox != x) && !(down && oy != y) && r.x >= _px(x) && r.y >= _px(y) && r.x + r.w <= _px(x + w) && r.y + r.h <= _px(y + h) { _fill(g, r, ox, oy, tw, th, false, false, l.grad, l.blend == 0 ? 0 : CvOp.Multiply as i32 + l.blend - 1); return; }        // the usual case: just once
+        // whole pixels, so that all tiles look alike
+        let iw = l.size == 0 && l.w.kind == LenKind.Px || across ? max(rint(tw), 1.0) : tw; let ih = l.size == 0 && l.h.kind == LenKind.Px || down ? max(rint(th), 1.0) : th;
+        _fill(g, r, floor(ox + 0.5), floor(oy + 0.5), iw, ih, across, down, l.grad, l.blend == 0 ? 0 : CvOp.Multiply as i32 + l.blend - 1);
+        return;
+    }
+    let iw = max(_px(tw), 1); let ih = max(_px(th), 1);
+    if l.blend == 0 { image_tile(g, l.image, r, _px(ox), _px(oy), iw, ih, across, down, smooth); return; }
+    // blended with the layers below: drawn on black and white to know what it covers
+    let c = rect_and(g.clip, rect(r.x + g.ox, r.y + g.oy, r.w, r.h));
+    if c.w <= 0 || c.h <= 0 || !image_room(c.w as f64 * c.h * 8) { return; }
+    let t = Two { r: c }; var two = t;
+    two_begin(&two, g);
+    for pass in 0..2 { var q = two_gfx(&two, g, pass); image_tile(&q, l.image, r, _px(ox), _px(oy), iw, ih, across, down, smooth); }
+    let px = two_end(&two);
+    fx_unmul(px.ptr, px.len);
+    two_blend(g, c, px, CvOp.Multiply as i32 + l.blend - 1, 256);
+    free(px);
+}
+
+// ---- drawing on black and white -------------------------------------------------------------------------------------------
+// The painter knows only opaque surfaces. What is drawn once on black and once on white shows how transparent it is.
+struct Two { r: Rect, a: []u32, b: []u32, sa: Surface, sb: Surface }        // r: on the surface of the caller
+fn two_begin(t: *Two, g: *Gfx) { let n = t.r.w * t.r.h; t.a = new [n]u32; t.b = new [n]u32; memfill32(t.a.ptr, 0xFF000000, n); memfill32(t.b.ptr, 0xFFFFFFFF, n); t.sa = Surface { px: t.a.ptr, w: t.r.w, h: t.r.h, stride: t.r.w }; t.sb = Surface { px: t.b.ptr, w: t.r.w, h: t.r.h, stride: t.r.w }; }
+fn two_gfx(t: *Two, g: *Gfx, pass: i32) -> Gfx { var q = gfx_on(pass == 0 ? &t.sa : &t.sb); q.ox = g.ox - t.r.x; q.oy = g.oy - t.r.y; return q; }       // with the coordinates of g
+fn two_end(t: *Two) -> []u32 {                   // premultiplied pixels; the caller frees them
+    let n = t.a.len; let a = t.a.ptr; let b = t.b.ptr;
+    for i in 0..n {
+        let u = a[i]; let v = b[i];
+        if u == v { continue; }                  // opaque
+        let al = 255 - max((v & 255) as i32 - (u & 255) as i32, max((v >> 8 & 255) as i32 - (u >> 8 & 255) as i32, (v >> 16 & 255) as i32 - (u >> 16 & 255) as i32));
+        a[i] = (u & 0xFFFFFF) | ((max(min(al, 255), 0) as u32) << 24);
+    }
+    free(t.b);
+    return t.a;
+}
+fn two_over(g: *Gfx, c: Rect, px: []u32) {       // premultiplied, onto the opaque surface; c: there
+    for j in 0..c.h {
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x); let s = px.ptr + j * c.w;
+        for i in 0..c.w { let q = s[i]; let a = q >> 24; if a == 0 { continue; } d[i] = a == 255 ? q : over_premul(d[i], q); }
+    }
+}
+fn over_premul(o: u32, q: u32) -> u32 {
+    let a = q >> 24; let inv = 256 - (a + (a >> 7));
+    let rb = (q & 0xFF00FF) + ((o & 0xFF00FF) * inv >> 8 & 0xFF00FF); let gg = (q >> 8 & 0xFF) + ((o >> 8 & 0xFF) * inv >> 8);
+    return 0xFF000000 | min(rb & 0xFFFF, 255 as u32) | (min(gg, 255 as u32) << 8) | (min(rb >> 16, 255 as u32) << 16);
+}
+fn two_blend(g: *Gfx, c: Rect, px: []u32, op: i32, k: i32) {         // straight alpha, with a blend mode; k 0..256
+    var was_d: u32 = 0; var was_q: u32 = 0; var was: u32 = 0;            // pages have large areas of one colour
+    for j in 0..c.h {
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x); let s = px.ptr + j * c.w;
+        for i in 0..c.w {
+            let q = s[i]; if q < 0x1000000 { continue; }
+            let o = d[i]; if q != was_q || o != was_d { was_q = q; was_d = o; let a = (q >> 24) as i32 * k >> 8; was = a != 0 ? cv_comp(op, o, q, a) | 0xFF000000 : o; }
+            d[i] = was;
+        }
+    }
+}
+
+// ---- masks and shapes: coverage ------------------------------------------------------------------------------------------------
+// Both return a byte for each pixel of c (on the surface); the caller frees it.
+fn mask_cover(g: *Gfx, s: *Style, b: *Boxes, c: Rect) -> []u8 {
+    let n = c.w * c.h; let out = new [n]u8;
+    let one = new [n]u8;
+    for var i = s.nmask - 1; i >= 0; i-- {
+        let l = s.mask + i;
+        memfill(one.ptr, 0, n);
+        if layer_ready(l) {
+            let k = l.clip == 1 || l.clip == 2 ? l.clip : 0;
+            let x0 = _px(b.x[k]); let y0 = _px(b.y[k]);
+            let r = rect_and(rect(c.x - g.ox, c.y - g.oy, c.w, c.h), l.clip == 4 ? rect(c.x - g.ox, c.y - g.oy, c.w, c.h) : rect(x0, y0, _px(b.x[k] + b.w[k]) - x0, _px(b.y[k] + b.h[k]) - y0));
+            if r.w > 0 && r.h > 0 {
+                var two = Two { r: c };
+                two_begin(&two, g);
+                var q0 = two_gfx(&two, g, 0); paint_layer(&q0, l, r, b, true);
+                if l.lum { for j in 0..n { let v = two.a.ptr[j]; one.ptr[j] = (v & 255) * 54 + (v >> 8 & 255) * 183 + (v >> 16 & 255) * 19 + 128 >> 8; } }
+                else { var q1 = two_gfx(&two, g, 1); paint_layer(&q1, l, r, b, true); for j in 0..n { one.ptr[j] = 255 - max((two.b.ptr[j] >> 8 & 255) as i32 - (two.a.ptr[j] >> 8 & 255) as i32, 0); } }
+                free(two.a); free(two.b);
+            }
+        }
+        if i == s.nmask - 1 { memcopy(out.ptr, one.ptr, n); continue; }
+        for j in 0..n {
+            let u = one.ptr[j] as i32; let v = out.ptr[j] as i32;
+            let r = l.composite == 1 ? u * (255 - v) : l.composite == 2 ? u * v : l.composite == 3 ? u * (255 - v) + v * (255 - u) : (u + v) * 255 - u * v;
+            out.ptr[j] = (r + 127) / 255;
+        }
+    }
+    free(one);
+    return out;
+}
+// clip-path for the box x, y, w, h (in the coordinates of g).
+fn shape_cover(g: *Gfx, k: *ClipShape, x: f64, y: f64, w: f64, h: f64, c: Rect) -> []u8 {
+    var p: CvPath; var id = cvm_id();
+    match k.kind {
+        1 => {
+            let t = len_of(&k.v[0], h); let r = len_of(&k.v[1], w); let b = len_of(&k.v[2], h); let l = len_of(&k.v[3], w);
+            var iw = w - l - r; var ih = h - t - b;
+            if iw > 0 && ih > 0 {
+                var rad: [8]f64; var any = false; var f = 1.0;
+                for i in 0..4 { rad[i * 2] = max(len_of(&k.radius[i], w), 0.0); rad[i * 2 + 1] = max(len_of(&k.radius[i], h), 0.0); if rad[i * 2] > 0 && rad[i * 2 + 1] > 0 { any = true; } }
+                for i in 0..4 { let j = (i + 1) & 3; let sum = i & 1 == 0 ? rad[i * 2] + rad[j * 2] : rad[i * 2 + 1] + rad[j * 2 + 1]; let room = i & 1 == 0 ? iw : ih; if sum > room { f = min(f, room / sum); } }
+                for i in 0..8 { rad[i] *= f; }
+                if any { p.round_rect(&id, l, t, iw, ih, &rad[0]); } else { p.rect(&id, l, t, iw, ih); }
+            }
+        }
+        2, 3 => {
+            let cx = len_of(&k.cx, w); let cy = len_of(&k.cy, h);
+            var rx = min(abs(cx), abs(w - cx)); var ry = min(abs(cy), abs(h - cy));
+            if k.extent == 2 { rx = max(abs(cx), abs(w - cx)); ry = max(abs(cy), abs(h - cy)); }
+            if k.kind == 2 { rx = k.extent == 0 ? len_of(&k.v[0], sqrt((w * w + h * h) / 2)) : k.extent == 2 ? max(rx, ry) : min(rx, ry); ry = rx; }
+            else if k.extent == 0 { rx = len_of(&k.v[0], w); ry = len_of(&k.v[1], h); }
+            if rx > 0 && ry > 0 { p.arc(&id, cx, cy, rx, ry, 0, 0, 2 * CV_PI, false); p.close(); }
+        }
+        4 => { for i in 0..k.n { let px = len_of(k.pts + i * 2, w); let py = len_of(k.pts + (i * 2 + 1), h); if i == 0 { p.move_to(px, py); } else { p.line_to(px, py); } } p.close(); }
+        5 => { cv_path_svg(&p, k.path); id.a = style_zoom; id.d = style_zoom; }
+        else => p.rect(&id, 0, 0, w, h)
+    }
+    let out = new [c.w * c.h]u8;
+    if p.cmds.len > 0 {
+        let im = image_make(c.w, c.h); let q = canvas_new(im);
+        q.st.m = id; q.st.m.e = x + g.ox - c.x; q.st.m.f = y + g.oy - c.y;
+        q.st.fill_color = 0xFF000000;
+        q.fill_path(&p, true, k.evenodd);
+        for i in 0..out.len { out.ptr[i] = im.px[i] >> 24; }
+        q.free(); image_free(im);
+    }
+    p.free();
+    return out;
+}
+// Mixes what was there before (u) back in where the coverage is less than full.
+fn under_cover(g: *Gfx, u: *Under, cover: []u8, opacity: f64) {
+    if u.px.len == 0 { return; }
+    let k = (max(min(opacity, 1.0), 0.0) * 256) as u32;
+    for j in 0..u.r.h {
+        let d = g.s.px + ((u.r.y + j) * g.s.stride + u.r.x); let s = u.px.ptr + j * u.r.w; let m = cover.ptr + j * u.r.w;
+        for i in 0..u.r.w { let v = m[i] as u32; if v == 255 && k == 256 { continue; } let a = s[i]; let b = d[i]; if a != b { d[i] = blend(a, b, (v + (v >> 7)) * k >> 8); } }
+    }
+    under_free(u);
+}

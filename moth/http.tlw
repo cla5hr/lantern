@@ -1,0 +1,871 @@
+// Requests for pages and everything in them: HTTP/1.1 over the network card, data:, file: and
+// about: addresses, redirects, cookies, compression and a memory cache.
+//   let r = page_request(p, "http://…", "GET", "", "", done, ctx);
+// `done` is called later, from http_poll, never from inside page_request. The Resource belongs to
+// this file and is freed when done returns; done may keep the body by taking it over:
+//   let v = r.body; memfill(&r.body, 0, sizeof(Vec<u8>));      // now v.free() is the caller's job
+// r.error is 0 when any answer came back (look at r.status too), else an Err code with
+// request_reason(r) in words. r.url is the final address after redirects.
+// Nothing here checks who may read an answer: scripts must ask cors_ok() first.
+import "moth/dom.tlw";
+import "moth/url.tlw";
+import "lib/inflate.tlw";
+
+const AGENT = "Mozilla/5.0 (Lantern; Wick) Flit/1.0 Moth/1.0";       // for scripts and the built-in internet
+const AGENT_OUTSIDE = "Mozilla/5.0 (compatible)";                    // real sites learn nothing more
+const MAX_LINKS = 8;                             // connections of this program; the machine has 16
+const MAX_PER_HOST = 6;
+const MAX_HOPS = 20;
+const MAX_BODY = 67108864;                       // for files on their way to the disk
+const MAX_PART = 16777216;                       // for what is shown or run: that takes several times its size
+const CONNECT_MS = 20000;
+const SILENCE_MS = 45000;
+const IDLE_MS = 4000;                            // how long an unused connection stays open
+
+enum _S { Waiting, Running, Done, Delivered }
+enum _B { Head, Length, Close, Size, Data, DataEnd, Trailer }                      // what the next bytes of a reply are
+struct _Link { h: i32, host: str, port: i32, tls: bool, r: *Resource, buf: Vec<u8>, at: i32, sent: i32, open: bool, used: i32, heard: i32, dead: bool }
+struct _Req {
+    state: i32, u: Url, url: str, link: *_Link, out: StrBuf, hops: i32, part: i32, left: i32, total: i32, got: i32,
+    keep: bool, tries: i32, prio: i32, mode: i32, top: bool, passed: bool, passive: bool, stamp: *_Entry, reason: str, head: StrBuf, from_cache: bool, silent: bool, referrer: str, cut: bool, script: i32, bare: bool, typed: bool      // cut: not all of it came; bare: without cookies, there and back
+}
+struct _Entry { url: str, status: i32, headers: str, type_: str, body: []u8, until: i32, used: i32, busy: i32 }
+var _links: Vec<*_Link>;
+var _reqs: Vec<*Resource>;                       // everything not yet delivered, oldest first
+var _cache: Map<str, *_Entry>;
+var _cache_size: i32;
+var _tick: i32;
+var net_received: i32;                           // bytes since the program started, for curiosity
+// Pages the program makes itself (about:…). Returns false for an unknown name.
+var about_page: fn(str, *StrBuf) -> bool;
+var net_private: bool;                           // a private window: nothing goes to the disk
+var http_visit: fn(*Page);                       // called with a page before something is delivered to it, and with null afterwards (moth/page_world.tlw)
+enum Fetch { Normal = 0, Reload = 1, Prefer = 2 }                                 // Prefer: a cached copy will do however old (back, forward)
+
+fn _q(r: *Resource) -> *_Req { return r.conn as *_Req; }
+fn _now_s() -> i32 { var t: [2]i32; clock(&t); return t[0]; }
+
+// ---- header lines ------------------------------------------------------------------------------------
+// Value of the first line with this name, "" if there is none.
+fn http_header(headers: str, name: str) -> str { var at = 0; return header_next(headers, name, &at); }
+// The next one from *at on (several Set-Cookie lines); *at = -1 at the end.
+fn header_next(headers: str, name: str, at: *i32) -> str {
+    var i = *at;
+    while i >= 0 && i < headers.len {
+        var j = str_find_char(headers, 10, i);
+        if j < 0 { j = headers.len; }
+        let line = headers[i..j];
+        i = j + 1;
+        if line.len > name.len && line[name.len] == ':' && str_eq_fold(line[..name.len], name) { *at = i; return str_trim(line[name.len + 1..]); }
+    }
+    *at = -1;
+    return "";
+}
+// Is `word` in a comma-separated list, as in "no-cache, max-age=0"? A value after = goes to *val (may be null).
+fn header_word(value: str, word: str, val: *str) -> bool {
+    var i = 0;
+    while i < value.len {
+        var j = i;
+        while j < value.len && value[j] != ',' { j++; }
+        let item = str_trim(value[i..j]);
+        let e = str_find_char(item, '=', 0);
+        if str_eq_fold(e < 0 ? item : str_trim(item[..e]), word) {
+            if val != null { var v = e < 0 ? "" : str_trim(item[e + 1..]); if v.len >= 2 && v[0] == '"' { v = v[1..v.len - 1]; } *val = v; }
+            return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+// "Text/HTML; charset=x" → "text/html" (new string)
+fn media_type(s: str) -> str {
+    let k = str_find_char(s, ';', 0);
+    let t = str_dup(str_trim(k < 0 ? s : s[..k]));
+    for &c in t { *c = to_lower(*c); }
+    return t;
+}
+
+// ---- dates -------------------------------------------------------------------------------------------
+fn days_from_civil(y0: i32, m: i32, d: i32) -> i32 {                               // days since 1970-01-01
+    let y = m <= 2 ? y0 - 1 : y0;
+    let era = (y >= 0 ? y : y - 399) / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+// "Sun, 06 Nov 1994 08:49:37 GMT" and its older relatives → unix seconds, 0 if unreadable.
+// Before 1970 gives 1, from 2038 on the last second there is.
+fn http_date(s: str) -> i32 {
+    var day = -1; var mon = -1; var year = -1; var secs = -1; var i = 0;
+    while i < s.len {
+        while i < s.len && !is_alnum(s[i]) { i++; }
+        let a = i;
+        while i < s.len && (is_alnum(s[i]) || s[i] == ':') { i++; }
+        let w = s[a..i];
+        if w.len == 0 { break; }
+        if str_find_char(w, ':', 0) > 0 {
+            var p: [3]i32; var n = 0;
+            for c in w { if c == ':' { n++; if n > 2 { return 0; } } else if is_digit(c) && p[n] < 100 { p[n] = p[n] * 10 + c - '0'; } else { return 0; } }
+            if p[0] > 23 || p[1] > 59 || p[2] > 60 { return 0; }
+            secs = p[0] * 3600 + p[1] * 60 + p[2];
+        } else if is_digit(w[0]) {
+            let v = parse_int(w, null);
+            if day < 0 && w.len <= 2 { day = v; } else if year < 0 { year = w.len <= 2 ? v + (v < 70 ? 2000 : 1900) : v; }
+        } else if mon < 0 && w.len >= 3 { let m = "janfebmaraprmayjunjulaugsepoctnovdec"; for k in 0..12 { if str_eq_fold(w[..3], m[k * 3..k * 3 + 3]) { mon = k + 1; } } }
+    }
+    if day < 1 || day > 31 || mon < 0 || year < 1601 || secs < 0 { return 0; }
+    if year >= 2038 { return 0x7FFFFFFF; }
+    if year < 1970 { return 1; }
+    return max(days_from_civil(year, mon, day) * 86400 + secs, 1);                // 1 January 1970, the usual way to delete a cookie, must not look like "no date"
+}
+fn http_date_text(t: i32, sb: *StrBuf) {
+    let days = t / 86400; let s = t % 86400;
+    let z = days + 719468; let era = z / 146097; let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1; let m = mp < 10 ? mp + 3 : mp - 9; let y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+    let wd = "ThuFriSatSunMonTueWed"; let mn = "JanFebMarAprMayJunJulAugSepOctNovDec"; let w = days % 7;
+    sb.add(wd[w * 3..w * 3 + 3]); sb.add(", "); fmt_pad(sb, d, 2, '0'); sb.add(" "); sb.add(mn[m * 3 - 3..m * 3]); format(sb, " ", y, " ");
+    fmt_pad(sb, s / 3600, 2, '0'); sb.add(":"); fmt_pad(sb, s / 60 % 60, 2, '0'); sb.add(":"); fmt_pad(sb, s % 60, 2, '0'); sb.add(" GMT");
+}
+
+// ---- cookies -------------------------------------------------------------------------------------------
+// Kept in two files so that all windows share them: lasting ones on the user's disk, the
+// others in /tmp, which is gone when the machine is switched off.
+struct Cookie { name: str, value: str, domain: str, path: str, expires: i32, host_only: bool, secure: bool, http_only: bool, same_site: i32, seq: i32 }   // expires 0: session; same_site 0 lax, 1 strict, 2 none
+var cookies: Vec<Cookie>;
+var _cookie_seq: i32;
+var _cookies_seen: i32;                          // what the files looked like when last read
+const _JAR = "/home/.moth/cookies";
+const _JAR_SESSION = "/tmp/moth-cookies";
+fn _cookie_free(c: *Cookie) { free(c.name); free(c.value); free(c.domain); free(c.path); }
+fn _jar_stamp() -> i32 { var a: Stat; var b: Stat; file_stat(_JAR, &a); file_stat(_JAR_SESSION, &b); return a.size * 31 + a.mtime + (b.size * 31 + b.mtime) * 7 + 1; }
+fn cookies_load() {                              // reads the files again if another window changed them
+    if net_private { return; }
+    let now = _jar_stamp();
+    if now == _cookies_seen { return; }
+    _cookies_seen = now;
+    for &c in cookies.items() { _cookie_free(c); }
+    cookies.clear();
+    let time = _now_s();
+    for file in 0..2 {
+        var err = 0;
+        let t = file_read(file == 0 ? _JAR : _JAR_SESSION, &err);
+        var i = 0;
+        while i < t.len {                        // domain path flags same_site expires name value, tab-separated
+            var j = str_find_char(t, 10, i);
+            if j < 0 { j = t.len; }
+            var f: [7]str; var n = 0; var a = i;
+            for k in i..=j { if (k == j || (t[k] == 9 && n < 6)) && n < 7 { f[n] = t[a..k]; n++; a = k + 1; } }
+            i = j + 1;
+            if n < 7 || f[0].len == 0 || f[1].len == 0 { continue; }
+            let fl = parse_int(f[2], null); let ex = parse_int(f[4], null);
+            if ex != 0 && ex <= time { continue; }
+            cookies.push(Cookie { domain: str_dup(f[0]), path: str_dup(f[1]), host_only: (fl & 1) != 0, secure: (fl & 2) != 0, http_only: (fl & 4) != 0, same_site: parse_int(f[3], null), expires: ex, name: str_dup(f[5]), value: str_dup(f[6]), seq: cookies.len });
+        }
+        free(t);
+    }
+    _cookie_seq = cookies.len;
+}
+fn cookies_save() { _jar_write(3); }
+fn _jar_write(which: i32) {                      // 1: the lasting ones have changed, 2: the others
+    if net_private || which == 0 { return; }
+    for file in 0..2 {
+        if (which >> file & 1) == 0 { continue; }
+        var sb: StrBuf;
+        for &c in cookies.items() {
+            if (c.expires != 0) != (file == 0) { continue; }
+            format(&sb, c.domain, "\t", c.path, "\t", (c.host_only ? 1 : 0) | (c.secure ? 2 : 0) | (c.http_only ? 4 : 0), "\t", c.same_site, "\t", c.expires, "\t", c.name, "\t", c.value, "\n");
+        }
+        if file == 0 { file_mkdir("/home/.moth"); }
+        file_write(file == 0 ? _JAR : _JAR_SESSION, sb.str());
+        sb.free();
+    }
+    _cookies_seen = _jar_stamp();
+}
+fn cookies_clear() { for &c in cookies.items() { _cookie_free(c); } cookies.clear(); cookies_save(); }
+fn _is_ip(h: str) -> bool { return h.len > 0 && (h[0] == '[' || is_digit(h[h.len - 1])); }
+// Names under which anyone can register: no cookies for these. Without the big public list,
+// single labels and the usual two-level country forms have to do.
+fn public_suffix(d: str) -> bool {
+    let k = str_find_char(d, '.', 0);
+    if k < 0 { return true; }
+    if str_find_char(d, '.', k + 1) >= 0 || d.len - k - 1 != 2 { return false; }
+    match d[..k] { "co", "com", "org", "net", "gov", "edu", "ac", "gob", "or", "ne", "go", "gv", "nom", "mil", "sch", "ltd", "plc", "me" => return true, else => {} }
+    return false;
+}
+fn site_of(host: str) -> str {                   // the registrable part: "a.b.example" → "b.example"
+    if _is_ip(host) { return host; }
+    var i = host.len;
+    loop {
+        let k = str_rfind_char(host[..i], '.');
+        if k < 0 || !public_suffix(host[k + 1..]) { return host[k + 1..]; }
+        i = k;
+    }
+}
+fn _domain_match(host: str, d: str) -> bool { return host == d || (str_ends(host, d) && host[host.len - d.len - 1] == '.' && !_is_ip(host)); }
+fn _path_match(path: str, p: str) -> bool { return path == p || (str_starts(path, p) && (p[p.len - 1] == '/' || path[p.len] == '/')); }
+// One Set-Cookie line, or document.cookie = line.
+fn cookie_set(url: str, line: str, from_script: bool) {
+    var u: Url; defer url_free(&u);
+    if url_parse(url, "", &u) && (u.scheme == "http" || u.scheme == "https") { cookies_load(); let w = _cookie_take(&u, line, from_script); if w != 0 { _jar_write(w | _jar_trim(site_of(u.host))); } }
+}
+fn _cookie_take(u: *Url, line: str, from_script: bool) -> i32 {                     // after cookies_load → which file has to be written, see _jar_write
+    if line.len > 4096 { return 0; }
+    for ch in line { if ch < 32 || ch == 127 { return 0; } }
+    var c = Cookie { host_only: true };
+    var i = 0; var first = true; var gone = false; var path = ""; var domain = "";
+    while i <= line.len {
+        var j = str_find_char(line, ';', i);
+        if j < 0 { j = line.len; }
+        let part = line[i..j]; let e = str_find_char(part, '=', 0);
+        let k = str_trim(e < 0 ? (first ? "" : part) : part[..e]); let v = str_trim(e < 0 ? (first ? part : "") : part[e + 1..]);
+        i = j + 1;
+        if first { c.name = k; c.value = v; first = false; if k.len == 0 && v.len == 0 { return 0; } continue; }
+        if str_eq_fold(k, "expires") { if c.expires == 0 { let t = http_date(v); if t != 0 { c.expires = t; gone = t <= _now_s(); } } }
+        else if str_eq_fold(k, "max-age") {
+            var ok = false; let n = parse_int(v, &ok);
+            if ok { gone = v[0] == '-' || (v.len < 10 && n == 0); c.expires = gone ? 1 : v.len > 9 ? 0x7FFFFFFF : _now_s() + min(n, 0x7FFFFFFF - _now_s()); }
+        }
+        else if str_eq_fold(k, "domain") { domain = v.len > 0 && v[0] == '.' ? v[1..] : v; }
+        else if str_eq_fold(k, "path") { path = v; }
+        else if str_eq_fold(k, "secure") { c.secure = true; }
+        else if str_eq_fold(k, "httponly") { c.http_only = true; }
+        else if str_eq_fold(k, "samesite") { c.same_site = str_eq_fold(v, "strict") ? 1 : str_eq_fold(v, "none") ? 2 : 0; }
+    }
+    if (c.http_only && from_script) || (c.secure && u.scheme != "https") { return 0; }
+    let dom = str_dup(domain.len > 0 ? domain : u.host); defer free(dom);
+    for &b in dom { *b = to_lower(*b); }
+    if domain.len > 0 && !(dom == u.host && public_suffix(dom)) {
+        if public_suffix(dom) || !_domain_match(u.host, dom) { return 0; }
+        c.host_only = false;
+    }
+    if path.len == 0 || path[0] != '/' { let k = str_rfind_char(u.path, '/'); path = k <= 0 ? "/" : u.path[..k]; }
+    let shown = c.name.len > 0 ? c.name : c.value;                                // without a name the value stands alone when it is sent: "=__Host-a=b" must not pass for the real one
+    let host_name = _prefixed(shown, "__Host-");
+    if (host_name || _prefixed(shown, "__Secure-")) && (c.name.len == 0 || !c.secure || (host_name && (!c.host_only || path != "/"))) { return 0; }
+    var which = gone ? 0 : c.expires != 0 ? 1 : 2; var at = -1;
+    for i, &o in cookies.items() {
+        if o.name != c.name { continue; }
+        if o.secure && u.scheme != "https" && (_domain_match(o.domain, dom) || _domain_match(dom, o.domain)) && _path_match(path, o.path) { return 0; }      // whoever listens in on an open line may not replace it
+        if o.domain == dom && o.path == path { at = i; }
+    }
+    if at >= 0 {
+        let o = cookies.at(at);
+        if o.http_only && from_script { return 0; }
+        if !gone && o.value == c.value && o.expires == c.expires && o.host_only == c.host_only && o.secure == c.secure && o.http_only == c.http_only && o.same_site == c.same_site { return 0; }
+        which |= o.expires != 0 ? 1 : 2; _cookie_free(o); cookies.remove(at);
+    }
+    if !gone {
+        _cookie_seq++;
+        cookies.push(Cookie { name: str_dup(c.name), value: str_dup(c.value), domain: str_dup(dom), path: str_dup(path), expires: c.expires, host_only: c.host_only, secure: c.secure, http_only: c.http_only, same_site: c.same_site, seq: _cookie_seq });
+    }
+    return which;
+}
+fn _prefixed(s: str, p: str) -> bool { return s.len >= p.len && str_eq_fold(s[..p.len], p); }
+// Cookies need a limit, or a server could fill the disk with them: 150 and 100 KB for one site, 2000 and 2 MB for all. The oldest have to go.
+fn _jar_trim(site: str) -> i32 {
+    var n = 0; var size = 0; var all = 0; var which = 0; var i = 0;
+    for &c in cookies.items() { let w = _weight(c); all += w; if site_of(c.domain) == site { n++; size += w; } }
+    while i < cookies.len && (n > 150 || size > 100000 || cookies.len > 2000 || all > 2000000) {
+        let c = cookies.at(i); let w = _weight(c); let own = site_of(c.domain) == site;
+        if !(own && (n > 150 || size > 100000)) && cookies.len <= 2000 && all <= 2000000 { i++; continue; }
+        all -= w; if own { n--; size -= w; }
+        which |= c.expires != 0 ? 1 : 2; _cookie_free(c); cookies.remove(i);
+    }
+    return which;
+}
+fn _weight(c: *Cookie) -> i32 { return c.name.len + c.value.len + c.domain.len + c.path.len + 24; }
+fn _cookie_order(a: *Cookie, b: *Cookie) -> bool { return a.path.len != b.path.len ? a.path.len > b.path.len : a.seq < b.seq; }
+// level: 0 same site, 1 top-level navigation from another site, 2 part of another site's page
+fn _cookie_line(u: *Url, script: bool, level: i32, sb: *StrBuf) {
+    cookies_load();
+    let now = _now_s();
+    var hit: Vec<Cookie>; defer hit.free();
+    for &c in cookies.items() {
+        if (c.expires != 0 && c.expires <= now) || (c.secure && u.scheme != "https") || (c.http_only && script) { continue; }
+        if (c.host_only ? u.host != c.domain : !_domain_match(u.host, c.domain)) || !_path_match(u.path, c.path) { continue; }
+        if (level == 2 && c.same_site != 2) || (level == 1 && c.same_site == 1) { continue; }
+        hit.push(*c);
+    }
+    sort(hit.items(), _cookie_order);
+    let at = sb.len;
+    for &c in hit.items() { if sb.len > at { sb.add("; "); } if c.name.len > 0 { sb.add(c.name); sb.add_byte('='); } sb.add(c.value); }
+}
+fn cookie_text(url: str, sb: *StrBuf) {          // document.cookie
+    var u: Url; defer url_free(&u);
+    if url_parse(url, "", &u) && (u.scheme == "http" || u.scheme == "https") { _cookie_line(&u, true, 0, sb); }
+}
+
+// ---- cache ---------------------------------------------------------------------------------------------
+fn _entry_free(e: *_Entry) { _cache_size -= e.body.len; free(e.url); free(e.headers); free(e.type_); free(e.body); free(e); }
+fn _cache_drop(url: str) {
+    let p = _cache.get(url);
+    if p == null { return; }
+    let e = *p;
+    if e.busy > 0 { e.until = 0; return; }       // a request is asking about it
+    _cache.remove(url); _entry_free(e);
+}
+fn _fresh_until(headers: str) -> i32 {
+    let now = _now_s(); let cc = http_header(headers, "cache-control");
+    var v: str;
+    if header_word(cc, "no-cache", null) { return 0; }
+    if header_word(cc, "max-age", &v) { return now + max(0, min(parse_int(v, null), 31536000)) - parse_int(http_header(headers, "age"), null); }
+    let e = http_header(headers, "expires");
+    if e.len > 0 { return http_date(e); }
+    let m = http_date(http_header(headers, "last-modified"));                     // a tenth of its age is a fair guess
+    return m > 0 && m < now ? now + min((now - m) / 10, 86400) : 0;
+}
+fn _cache_store(r: *Resource, url: str) {
+    if r.method != "GET" || r.status != 200 || _q(r).cut || r.body.len > 4194304 || http_header(r.req_headers, "range").len > 0 { return; }
+    if header_word(http_header(r.headers, "cache-control"), "no-store", null) || http_header(r.headers, "vary") == "*" { return; }
+    _cache_drop(url);
+    if _cache.has(url) { return; }
+    let e = new _Entry { url: str_dup(url), status: 200, headers: str_dup(r.headers), type_: str_dup(r.type_), body: str_dup(r.body.items()), until: _fresh_until(r.headers) };
+    _tick++; e.used = _tick;
+    _cache.put(e.url, e); _cache_size += e.body.len;
+    while _cache_size > 33554432 {               // forget what was used longest ago
+        var old: *_Entry = null;
+        for &x in _cache.entries() { if x.used && x.val.busy == 0 && x.val != e && (old == null || x.val.used < old.used) { old = x.val; } }
+        if old == null { break; }
+        _cache.remove(old.url); _entry_free(old);
+    }
+}
+fn _from_cache(r: *Resource, e: *_Entry) {
+    _tick++; e.used = _tick;
+    r.status = e.status; free(r.headers); r.headers = str_dup(e.headers); free(r.type_); r.type_ = str_dup(e.type_);
+    _body_is(r, e.body);
+    _q(r).from_cache = true;
+}
+
+// ---- starting and ending requests ------------------------------------------------------------------------
+// url: absolute. headers: "Name: value\r\n" lines added to ours. All arguments are copied. p may be null.
+fn page_request(p: *Page, url: str, method: str, headers: str, body: []u8, done: fn(*Page, *Resource), ctx: *void) -> *Resource {
+    let r = new Resource { url: str_dup(url), method: str_dup(method), req_headers: str_dup(headers), req_body: str_dup(body), done: done, ctx: ctx, page: p };
+    let q = new _Req { prio: 5, passive: http_passive };
+    r.conn = q;
+    _reqs.push(r);
+    if p != null { r.next = p.resources; p.resources = r; p.pending++; q.referrer = str_dup(p.url); }
+    _begin(r);
+    return r;
+}
+fn request_priority(r: *Resource, n: i32) { _q(r).prio = n; }                      // 5 is normal, higher goes first
+// How to use the cache. Call it right after page_request.
+fn request_mode(r: *Resource, mode: i32) {
+    let q = _q(r);
+    q.mode = mode;
+    if mode == Fetch.Reload && q.from_cache { q.from_cache = false; q.state = _S.Waiting; r.finished = false; r.body.clear(); r.status = 0; }
+    else if mode == Fetch.Prefer { _try_cache(r); }
+}
+// This is the document itself, not a part of one. referrer: the page with the link, "" for none.
+fn request_top(r: *Resource, referrer: str) {
+    let q = _q(r);
+    q.top = true; free(q.referrer); q.referrer = str_dup(referrer);
+    if r.error == Err.Denied && (str_starts(r.url, "file:") || str_starts(r.url, "about:") || str_starts(r.url, "http:")) { r.error = 0; r.finished = false; _begin(r); }
+}
+// A script asks (fetch, XMLHttpRequest). with: 1 never with cookies, 2 only to its own server, 3 to others too (credentials, withCredentials).
+fn request_script(r: *Resource, with: i32) { _q(r).script = with; }
+// Asked for by the user, not by the page that happens to be there: an address typed, a bookmark, the start page.
+fn request_typed(r: *Resource) { request_top(r, ""); _q(r).typed = true; }
+// The document of a new tab which the page `by` asked for: a link or form with a target, window.open. Without this it counts as typed by the user.
+fn request_by(r: *Resource, by: *Page) { let n = str_dup(_name(by)); request_top(r, n); free(n); }
+fn request_reason(r: *Resource) -> str { return _q(r).reason; }
+fn request_progress(r: *Resource, total: *i32) -> i32 { *total = _q(r).total; return _q(r).got; }         // bytes; total 0 = not known
+// Is this the final answer, still on its way? Then r.headers are complete and r.body has what came so far, ready for use.
+fn request_arriving(r: *Resource) -> bool {
+    let q = _q(r);
+    return q.state == _S.Running && q.part != _B.Head && r.status >= 200 && (r.status < 300 || r.status >= 400) && http_header(r.headers, "content-encoding").len == 0;
+}
+fn request_connected(r: *Resource) -> bool { let q = _q(r); return q.link != null && q.link.open; }
+fn _fail(r: *Resource, code: i32, why: str) { let q = _q(r); r.error = code; let w = str_dup(why); free(q.reason); q.reason = w; _finish(r); }
+fn _finish(r: *Resource) { r.finished = true; _q(r).state = _S.Done; }
+fn _unlink(r: *Resource) {
+    for i in 0.._reqs.len { if _reqs.data[i] == r { _reqs.remove(i); break; } }
+    if r.page == null { return; }
+    var l = &r.page.resources;
+    while *l != null { if *l == r { *l = r.next; r.page.pending--; break; } l = &(*l).next; }
+}
+fn _res_free(r: *Resource) {
+    let q = _q(r);
+    _leave(r, true);
+    if q.stamp != null { q.stamp.busy--; }
+    url_free(&q.u); q.out.free(); q.head.free(); free(q.reason); free(q.referrer); free(q);
+    free(r.url); free(r.method); free(r.req_headers); free(r.req_body); free(r.headers); free(r.type_); r.body.free(); free(r);
+}
+fn _leave(r: *Resource, dead: bool) { let q = _q(r); let l = q.link; if l == null { return; } l.r = null; l.heard = time_ms(); if dead { l.dead = true; } q.link = null; }
+// Forgets a request: done is not called and r is gone. Does nothing to r inside its own done.
+fn request_cancel(r: *Resource) { if _q(r).state == _S.Delivered { return; } _unlink(r); _res_free(r); }
+// The request leaves its page and goes on alone: done gets null for the page.
+fn request_detach(r: *Resource, done: fn(*Page, *Resource), ctx: *void) { _unlink(r); _reqs.push(r); r.page = null; r.next = null; r.done = done; r.ctx = ctx; }
+fn requests_cancel(p: *Page) { while p.resources != null { request_cancel(p.resources); } }                // all of a page
+// Runs one request to its end without delivering anything (synchronous XMLHttpRequest). The
+// caller reads r and then calls request_cancel(r). False: not finished after ms.
+fn request_wait(r: *Resource, ms: i32) -> bool {
+    let end = time_ms() + ms;
+    _q(r).silent = true;
+    while !r.finished { _pump(); if r.finished { break; } if time_ms() - end > 0 { return false; } sleep(3); }
+    return true;
+}
+fn _try_cache(r: *Resource) {
+    let q = _q(r);
+    if q.state != _S.Waiting || r.method != "GET" || q.mode == Fetch.Reload || http_header(r.req_headers, "range").len > 0 { return; }
+    let p = _cache.get(q.url);
+    if p == null { return; }
+    if q.mode == Fetch.Prefer || (*p).until > _now_s() { _from_cache(r, *p); _finish(r); }
+}
+fn _begin(r: *Resource) {                        // looks at r.url: again after a redirect
+    let q = _q(r);
+    q.state = _S.Waiting; q.part = _B.Head; q.left = 0; q.total = 0; q.got = 0; q.tries = 0; q.cut = false; q.head.clear(); r.status = 0;
+    url_free(&q.u);
+    if r.url.len > 100000 && str_starts(r.url, "http") { _fail(r, Err.BadArg, "This address is too long."); return; }          // before anybody looks at every letter of it
+    if !url_parse(r.url, "", &q.u) { _fail(r, Err.BadArg, "This is not a valid address."); return; }
+    q.url = url_strip_hash(r.url);
+    match q.u.scheme {
+        "http", "https" => {
+            if q.u.scheme == "http" && !q.top && !q.passive && str_starts(_from(r), "https:") { _fail(r, Err.Denied, "This page came over a safe line and may not load this over an open one."); return; }
+            _try_cache(r);
+        }
+        "data" => _data(r),
+        "file" => _file(r),
+        "about" => _about(r),
+        else => _fail(r, Err.BadArg, "Moth does not know this kind of address."),
+    }
+}
+fn _type_is(r: *Resource, t: str) { var sb: StrBuf; format(&sb, "Content-Type: ", t, "\r\n"); free(r.headers); r.headers = sb.str(); free(r.type_); r.type_ = media_type(t); }
+fn _body_is(r: *Resource, s: str) { r.body.clear(); r.body.reserve(s.len); memcopy(r.body.data, s, s.len); r.body.len = s.len; }
+fn _about(r: *Resource) {
+    var sb: StrBuf; defer sb.free();
+    let name = _q(r).url[6..];
+    if name != "blank" && !_ours(r) { _fail(r, Err.Denied, "Pages from the network may not ask for this."); return; }
+    if name != "blank" && (about_page == null || !about_page(name, &sb)) { _fail(r, Err.NotFound, "There is no built-in page with this name."); return; }
+    _type_is(r, "text/html; charset=utf-8");
+    _body_is(r, sb.str());
+    r.status = 200; _finish(r);
+}
+fn base64_decode(s: str, out: *Vec<u8>) -> bool {
+    var v = 0; var n = 0; var pad = 0; var k = 0;
+    for c in s {
+        if is_space(c) { continue; }
+        if c == '=' { pad++; continue; }
+        let d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : is_digit(c) ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+        if d < 0 || pad > 0 { return false; }
+        v = v << 6 | d; n += 6; k++;
+        if n >= 8 { n -= 8; out.push(v >> n); v &= (1 << n) - 1; }
+    }
+    return k % 4 != 1 && pad <= 2;
+}
+fn _data(r: *Resource) {
+    let t = _q(r).url[5..];                      // data:TYPE;base64,TEXT (the fragment is not part of it)
+    let k = str_find_char(t, ',', 0);
+    if k < 0 { _fail(r, Err.BadArg, "This data: address has no comma."); return; }
+    var type_ = str_trim(t[..k]); var b64 = false;
+    let z = str_rfind_char(type_, ';');
+    if z >= 0 && str_eq_fold(str_trim(type_[z + 1..]), "base64") { b64 = true; type_ = str_trim(type_[..z]); }
+    var full: StrBuf; defer full.free();
+    if type_.len > 0 && type_[0] == ';' { full.add("text/plain"); full.add(type_); } else if str_find_char(type_, '/', 0) < 0 { full.add("text/plain;charset=US-ASCII"); } else { url_decode(type_, &full); }
+    _type_is(r, full.str());
+    var sb: StrBuf; defer sb.free();
+    url_decode(t[k + 1..], &sb);
+    if b64 { r.body.clear(); if !base64_decode(sb.str(), &r.body) { _fail(r, Err.BadArg, "The base64 text in this address is damaged."); return; } } else { _body_is(r, sb.str()); }
+    r.status = 200; _finish(r);
+}
+fn type_of_name(name: str) -> str {              // "" if the name says nothing
+    let k = str_rfind_char(name, '.');
+    match name[(k < 0 ? name.len - 1 : k) + 1..] {
+        "html", "htm" => return "text/html", "css" => return "text/css", "js" => return "text/javascript", "json" => return "application/json",
+        "png" => return "image/png", "gif" => return "image/gif", "jpg", "jpeg" => return "image/jpeg", "bmp" => return "image/bmp", "ico" => return "image/x-icon", "svg" => return "image/svg+xml",
+        "txt", "md", "tlw", "csv", "log" => return "text/plain; charset=utf-8", "lx", "bin", "zip" => return "application/octet-stream", else => {}
+    }
+    return "";
+}
+fn html_escape(s: str, sb: *StrBuf) { for c in s { match c { '<' => sb.add("&lt;"), '>' => sb.add("&gt;"), '&' => sb.add("&amp;"), '"' => sb.add("&quot;"), else => sb.add_byte(c) } } }
+// Files and our own pages (whose addresses can do things: about:history?forget=…) are not for pages from the net, not even as a picture.
+// Whose rights does a request have? Those of the page it is for; about:srcdoc in a frame has only those of the page around it.
+var http_origin: fn(*Page) -> str;               // the address that counts for a page ("" = none). null: its own
+var http_around: fn(*Page) -> str;               // the address of the outermost page if this one is in a frame, else "": in a frame of a stranger a site doesn't know its visitor
+var http_passive: bool;                          // set around page_request for pictures: a page from a safe line may show those from an open one
+fn _from(r: *Resource) -> str { return r.page == null ? "" : http_origin != null ? http_origin(r.page) : r.page.url; }
+// In whose name does a page ask? "" nobody's: one of our own pages. "null": somebody without a name and a stranger to all (a data: address, a file, a sandboxed frame).
+fn _name(p: *Page) -> str {
+    let from = p == null ? "" : http_origin != null ? http_origin(p) : p.url;
+    if p != null && p.url.len > 0 && (from.len == 0 || str_starts(from, "data:") || str_starts(from, "blob:") || str_starts(from, "file:")) { return "null"; }
+    return str_starts(from, "http") ? from : "";
+}
+fn _asker(r: *Resource) -> str { if _q(r).typed { return ""; } let n = _name(r.page); let given = _q(r).referrer; return n == "null" ? n : given == "null" || str_starts(given, "http") ? given : n; }
+// A request other sites may send too, because a form could: anything else needs their consent first, so it goes without cookies.
+fn _plain_request(r: *Resource) -> bool {
+    if r.method != "GET" && r.method != "HEAD" && r.method != "POST" { return false; }
+    var i = 0; let h = r.req_headers;
+    while i < h.len {
+        var j = str_find_char(h, 10, i); if j < 0 { j = h.len; }
+        let line = h[i..j]; let k = str_find_char(line, ':', 0); let name = str_trim(line[..k < 0 ? line.len : k]); i = j + 1;
+        if str_eq_fold(name, "content-type") { let t = media_type(line[k + 1..]); let ok = t == "text/plain" || t == "multipart/form-data" || t == "application/x-www-form-urlencoded"; free(t); if !ok { return false; } }
+        else if name.len > 0 && !str_eq_fold(name, "accept") && !str_eq_fold(name, "accept-language") && !str_eq_fold(name, "content-language") { return false; }
+    }
+    return true;
+}
+fn _ours(r: *Resource) -> bool { return _q(r).top || r.page == null || r.page.url.len == 0 || str_starts(_from(r), "about:"); }
+fn _file(r: *Resource) {
+    let q = _q(r);
+    var path: StrBuf; defer path.free();
+    url_decode(q.u.path, &path);
+    if !_ours(r) && !str_starts(_from(r), "file:") { _fail(r, Err.Denied, "Pages from the network may not read your files."); return; }
+    { let t = path.str(); for i in 0..t.len { if t[i] == 0 || (t[i] == '/' && i + 2 < t.len && t[i + 1] == '.' && t[i + 2] == '.' && (i + 3 == t.len || t[i + 3] == '/')) { _fail(r, Err.NotFound, "There is no file with this name."); return; } } }          // written as %2F..%2F: a way around cors_ok
+    if q.u.host.len > 0 { _fail(r, Err.NotFound, "Files on other computers cannot be opened."); return; }
+    var st: Stat;
+    if file_stat(path.str(), &st) < 0 { _fail(r, Err.NotFound, "There is no file with this name."); return; }
+    if st.kind == 2 { _listing(r, path.str()); return; }
+    if st.size > (r.page == null ? MAX_BODY : MAX_PART) { _fail(r, Err.NoSpace, "This file is too big to show."); return; }
+    var err = 0;
+    let b = file_read(path.str(), &err);
+    if err < 0 { _fail(r, err, "This file cannot be read."); return; }
+    r.body.free(); r.body.data = b.ptr; r.body.len = b.len; r.body.cap = b.len;
+    var t = type_of_name(path.str());
+    if t.len == 0 { t = "text/plain; charset=utf-8"; for c in b[..min(b.len, 512)] { if c == 0 { t = "application/octet-stream"; } } }
+    _type_is(r, t);
+    r.status = 200; _finish(r);
+}
+fn _listing(r: *Resource, path: str) {
+    var v: Vec<DirEntry>; defer dir_free(&v);
+    dir_list(path, &v);
+    let slash = path[path.len - 1] == '/';
+    var sb: StrBuf; defer sb.free();
+    sb.add("<!DOCTYPE html><meta charset=utf-8><title>"); html_escape(path, &sb);
+    sb.add("</title><style>body{font:15px sans-serif;margin:28px 36px;color:#2b2420;background:#fbf7ef}h1{font-size:22px}td{padding:3px 18px 3px 0}a{color:#1a5f8a;text-decoration:none}a:hover{text-decoration:underline}.d{font-weight:bold}.n{text-align:right;color:#786b5e}</style><h1>");
+    html_escape(path, &sb); sb.add("</h1><table>");
+    if path.len > 1 { sb.add("<tr><td><a class=d href=\"..\">.. (up)</a><td>"); }
+    for &e in v.items() {
+        sb.add(e.dir ? "<tr><td><a class=d href=\"" : "<tr><td><a href=\""); url_encode(e.name, &sb); if e.dir { sb.add_byte('/'); }
+        sb.add("\">"); html_escape(e.name, &sb); sb.add(e.dir ? "/</a><td>" : "</a><td class=n>");
+        if !e.dir {
+            var full: StrBuf; var st: Stat;
+            format(&full, path, slash ? "" : "/", e.name);
+            if file_stat(full.str(), &st) >= 0 { if st.size < 10000 { format(&sb, st.size, " bytes"); } else { format(&sb, st.size / 1024, " KB"); } }
+            full.free();
+        }
+    }
+    sb.add("</table>"); if v.len == 0 { sb.add("<p>This folder is empty."); }
+    _type_is(r, "text/html; charset=utf-8");
+    _body_is(r, sb.str());
+    if !slash { let n = str_cat(r.url, "/"); free(r.url); r.url = n; _q(r).url = r.url; }                 // so that the links work
+    r.status = 200; _finish(r);
+}
+
+// ---- connections --------------------------------------------------------------------------------------------
+fn _link_close(l: *_Link) {
+    for i in 0.._links.len { if _links.data[i] == l { _links.remove(i); break; } }
+    if l.r != null { _q(l.r).link = null; }
+    sys(64, l.h); free(l.host); l.buf.free(); free(l);
+}
+fn _attach(r: *Resource) -> bool {               // gives r a connection if one can be had
+    let q = _q(r); let tls = q.u.scheme == "https"; let port = url_port(&q.u);
+    var l: *_Link = null; var same = 0; var idle: *_Link = null;
+    for x in _links.items() {
+        if x.dead { continue; }
+        let here = x.host == q.u.host;
+        if here { same++; }
+        if x.r != null { continue; }
+        if here && x.tls == tls && x.port == port && l == null { l = x; }
+        if idle == null || x.heard - idle.heard < 0 { idle = x; }
+    }
+    if l != null && q.tries > 0 { l.dead = true; l = null; same--; }               // the kept one before failed: take a new one
+    if l == null {
+        if same >= MAX_PER_HOST { return false; }
+        if _links.len >= MAX_LINKS { if idle == null { return false; } _link_close(idle); }
+        var host = q.u.host;
+        if host[0] == '[' { host = host[1..host.len - 1]; }
+        let h = sys(60, host, port, tls ? 1 : 0);
+        if h == Err.TooMany { return false; }
+        if h < 0 { _fail(r, h, "This computer is not connected to a network."); return true; }
+        l = new _Link { h: h, host: str_dup(q.u.host), port: port, tls: tls };
+        _links.push(l);
+    }
+    l.r = r; l.sent = 0; l.heard = time_ms(); l.used++;
+    q.link = l; q.state = _S.Running; q.part = _B.Head; q.head.clear();
+    _compose(r);
+    return true;
+}
+fn http_agent(host: str) -> str { return host.len == 0 || str_ends(host, ".example") ? AGENT : AGENT_OUTSIDE; }                 // what a site and its scripts are told
+fn _add_header(r: *Resource, name: str, value: str) { if http_header(r.req_headers, name).len == 0 { format(&_q(r).out, name, ": ", value, "\r\n"); } }
+fn _compose(r: *Resource) {
+    let q = _q(r); let o = &q.out; let u = &q.u;
+    o.clear();
+    format(o, r.method, " ", u.path); if u.has_query { format(o, "?", u.query); }
+    o.add(" HTTP/1.1\r\nHost: "); url_host_text(u, o); o.add("\r\n");
+    _add_header(r, "User-Agent", http_agent(u.host));
+    _add_header(r, "Accept", q.top ? "text/html,image/png,image/*;q=0.8,*/*;q=0.5" : "*/*");
+    _add_header(r, "Accept-Language", "en");
+    _add_header(r, "Accept-Encoding", "gzip, deflate");
+    var level = 0; var cross = false; var from: Url; defer url_free(&from); let who = _asker(r);
+    if who == "null" {
+        level = q.top && r.method == "GET" ? 1 : 2; cross = true;
+        if level == 2 { o.add("Origin: null\r\n"); }
+    } else if who.len > 0 && url_parse(who, "", &from) {
+        cross = from.scheme != u.scheme || from.host != u.host || from.port != u.port;
+        if site_of(from.host) != site_of(u.host) { level = q.top && r.method == "GET" ? 1 : 2; }
+        if !(from.scheme == "https" && u.scheme == "http") && !(str_ends(from.host, ".example") && !str_ends(u.host, ".example")) {       // the full address goes only to its own server, and the built-in internet is nobody's business outside
+            o.add("Referer: ");
+            if cross { url_origin(&from, o); o.add_byte('/'); } else { from.user = ""; from.pass = ""; url_print(&from, false, o); }
+            o.add("\r\n");
+        }
+        if (r.method != "GET" && r.method != "HEAD") || (cross && !q.top) { o.add("Origin: "); url_origin(&from, o); o.add("\r\n"); }
+    }
+    if http_around != null && r.page != null { let a = http_around(r.page); var t: Url; if a.len > 0 && (!url_parse(a, "", &t) || site_of(t.host) != site_of(u.host)) { level = 2; } url_free(&t); }
+    q.bare = q.script == 1 || (q.script != 0 && cross && (q.script == 2 || !_plain_request(r)));
+    let at = o.len;
+    o.add("Cookie: "); let mark = o.len;
+    if !q.bare { _cookie_line(u, false, level, o); }
+    if o.len == mark { o.len = at; } else { o.add("\r\n"); }
+    if q.stamp != null { q.stamp.busy--; q.stamp = null; }
+    if q.mode == Fetch.Reload { _add_header(r, "Cache-Control", "no-cache"); }
+    else if r.method == "GET" {                  // have an old copy? ask whether it is still right
+        let e = _cache.get(q.url);
+        if e != null {
+            let tag = http_header((*e).headers, "etag"); let mod = http_header((*e).headers, "last-modified");
+            if tag.len > 0 { _add_header(r, "If-None-Match", tag); } else if mod.len > 0 { _add_header(r, "If-Modified-Since", mod); }
+            if tag.len > 0 || mod.len > 0 { q.stamp = *e; q.stamp.busy++; }
+        }
+    }
+    if r.req_body.len > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" { format(o, "Content-Length: ", r.req_body.len, "\r\n"); }
+    o.add(r.req_headers);
+    o.add("Connection: keep-alive\r\n\r\n");
+    o.add(r.req_body);
+}
+fn _drop_header(r: *Resource, name: str) {
+    var sb: StrBuf; var i = 0; let h = r.req_headers;
+    while i < h.len { var j = str_find_char(h, 10, i); if j < 0 { j = h.len - 1; } let line = h[i..j + 1]; if http_header(line, name).len == 0 { sb.add(line); } i = j + 1; }
+    free(r.req_headers); r.req_headers = sb.str();
+}
+// The reply is complete: decide what it means.
+fn _complete(r: *Resource) {
+    let q = _q(r);
+    _leave(r, !q.keep);
+    if r.status == 304 && q.stamp != null {
+        q.stamp.until = _fresh_until(http_header(r.headers, "cache-control").len > 0 ? r.headers : q.stamp.headers);
+        _from_cache(r, q.stamp); _finish(r);
+        return;
+    }
+    let to = http_header(r.headers, "location");
+    if to.len > 0 && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
+        q.hops++;
+        if q.hops > MAX_HOPS { _fail(r, Err.TooMany, "The server keeps sending the browser from one address to the next."); return; }
+        var url = url_join(r.url, to);
+        if url.len == 0 { _fail(r, Err.BadArg, "The page has moved to an address that makes no sense."); return; }
+        let k = str_find_char(r.url, '#', 0);
+        if k >= 0 && str_find_char(url, '#', 0) < 0 { let w = str_cat(url, r.url[k..]); free(url); url = w; }
+        let ok = str_starts(url, "http://") || str_starts(url, "https://");
+        if ok && !url_same_origin(r.url, url) { _drop_header(r, "authorization"); }                          // meant for that server only
+        free(r.url); r.url = url; q.url = url;
+        if !ok { _fail(r, Err.Denied, "The server sent the browser to a kind of address that servers may not choose."); return; }
+        if (r.status == 303 && r.method != "HEAD") || (r.status <= 302 && r.method == "POST") { free(r.method); r.method = str_dup("GET"); free(r.req_body); r.req_body = str_dup(""); _drop_header(r, "content-type"); }
+        free(r.headers); r.headers = str_dup(""); r.body.clear();
+        _begin(r);
+        return;
+    }
+    let enc = http_header(r.headers, "content-encoding");
+    if enc.len > 0 && r.body.len > 0 && !str_eq_fold(enc, "identity") {
+        var out: Vec<u8>; var ok = false; var most = 4 << 20;
+        loop {                                   // a few bytes can unpack to more than there is memory for: more room only if it is needed and there
+            if str_eq_fold(enc, "gzip") || str_eq_fold(enc, "x-gzip") { ok = inflate_limit(r.body.items(), Zf.Gzip, &out, most - 2048); }
+            else if str_eq_fold(enc, "deflate") { ok = inflate_limit(r.body.items(), Zf.Zlib, &out, most - 2048); if !ok && out.len < most - 70000 { out.clear(); ok = inflate_limit(r.body.items(), Zf.Raw, &out, most - 2048); } }
+            if ok || out.len < most - 70000 { break; }
+            out.free(); most *= 4;
+            if most > _limit(r) || !_room(most, most / 2) { _fail(r, Err.NoSpace, _TOO_BIG); return; }
+        }
+        if !ok && out.len == 0 { out.free(); _fail(r, Err.BadArg, "The page arrived damaged: it could not be unpacked."); return; }
+        r.body.free(); r.body = out;
+    }
+    _cache_store(r, q.url);
+    if r.method != "GET" && r.method != "HEAD" && r.status < 400 { _cache_drop(q.url); }                    // something changed there
+    _finish(r);
+}
+fn _bad(r: *Resource, why: str) { _leave(r, true); _fail(r, Err.Closed, why); }
+// A connection ended or failed under a request.
+fn _lost(r: *Resource, reason: str) {
+    let q = _q(r); let again = q.part == _B.Head && q.head.len == 0 && q.link.used > 1 && q.tries < 2;
+    if again { _leave(r, true); q.tries++; q.state = _S.Waiting; return; }         // the server had closed a kept connection: try afresh
+    if q.part == _B.Close { q.keep = false; _complete(r); return; }
+    // Half a text or picture is better than none, but half a file on its way to the disk would look like a whole one.
+    let show = r.page != null && (r.type_.len == 0 || str_starts(r.type_, "text/") || str_starts(r.type_, "image/")) && !_saved(r);
+    if show && q.part != _B.Head && r.body.len > 0 && r.status == 200 && http_header(r.headers, "content-encoding").len == 0 { q.keep = false; q.cut = true; _complete(r); return; }
+    let why = str_dup(reason.len > 0 ? reason : q.part == _B.Head ? "The connection was closed before the page answered." : "The connection was lost while the page was arriving.");
+    _leave(r, true);
+    _fail(r, q.part == _B.Head ? Err.NotFound : Err.Closed, why);
+    free(why);
+}
+fn _saved(r: *Resource) -> bool { return str_starts(http_header(r.headers, "content-disposition"), "attachment"); }
+fn _limit(r: *Resource) -> i32 {
+    let text = r.type_.len == 0 || str_starts(r.type_, "text/") || str_ends(r.type_, "xml") || str_ends(r.type_, "json");
+    return r.page == null || (_q(r).top && (!text || _saved(r))) ? MAX_BODY : MAX_PART;
+}
+const _UNREACHED = "This address could not be reached."; const _NONSENSE = "The answer of this server makes no sense."; const _TOO_BIG = "This page is too big.";
+fn _parse_head(r: *Resource) -> str {            // status line and header lines are in q.head. "": fine, else what is wrong
+    let q = _q(r); let h = q.head.str();
+    let eol = str_find_char(h, 10, 0); let sp = str_find_char(h[..eol], ' ', 0);
+    if !str_starts(h, "HTTP/1.") || sp < 0 || sp + 4 > eol { return _NONSENSE; }
+    r.status = parse_int(h[sp + 1..sp + 4], null);
+    if r.status < 100 { return _NONSENSE; }
+    if r.status < 200 { q.head.clear(); return ""; }                               // "100 Continue": the real one follows
+    free(r.headers); r.headers = str_dup(h[eol + 1..]);
+    free(r.type_); r.type_ = media_type(http_header(r.headers, "content-type"));
+    let con = http_header(r.headers, "connection");
+    q.keep = h[7] == '0' ? header_word(con, "keep-alive", null) : !header_word(con, "close", null);
+    var at = 0;
+    var which = 0; var read = false;             // all of them first, then to the disk once
+    loop { let c = header_next(r.headers, "set-cookie", &at); if at < 0 || q.bare { break; } if !read { cookies_load(); read = true; } which |= _cookie_take(&q.u, c, false); }
+    if which != 0 { _jar_write(which | _jar_trim(site_of(q.u.host))); }
+    let len = http_header(r.headers, "content-length");
+    r.body.clear();
+    if r.method == "HEAD" || r.status == 204 || r.status == 304 { q.part = _B.Length; q.left = 0; }
+    else if header_word(http_header(r.headers, "transfer-encoding"), "chunked", null) { q.part = _B.Size; }
+    else if len.len > 0 { var ok = false; q.left = parse_int(len, &ok); if !ok || q.left < 0 || len.len > 9 { return _NONSENSE; } if q.left > _limit(r) { return _TOO_BIG; } q.part = _B.Length; q.total = q.left; r.body.reserve(min(q.left, 1 << 20)); }
+    else { q.part = _B.Close; q.keep = false; }
+    return "";
+}
+// Is there memory for n bytes in one piece, for more, and some left for the page? A server may promise or send more than there is, and running out would end the program.
+fn _room(n: i32, more: i32) -> bool {
+    if n < 2 << 20 { return true; }
+    let p = rt_pages(n + 8); let rest = p == null ? null : rt_pages(more + (16 << 20));                   // n + 8: just what rt_alloc will ask for
+    if rest != null { rt_pages_free(rest); } if p != null { rt_pages_free(p); }
+    return rest != null;
+}
+fn _body_add(r: *Resource, s: []u8) -> bool {
+    let b = &r.body; let n = b.len;
+    if n + s.len > b.cap && !_room(max(n + s.len, b.cap * 2), 0) { _bad(r, "This page is too big for the memory that is left."); return false; }
+    b.reserve(n + s.len); memcopy(b.data + n, s, s.len); b.len = n + s.len; _q(r).got += s.len;
+    return true;
+}
+// Takes what it can from l.buf. Returns false when the request has left this connection.
+fn _feed(l: *_Link) -> bool {
+    let r = l.r; let q = _q(r);
+    loop {
+        let s = l.buf.items()[l.at..];
+        match q.part {
+            _B.Head => {
+                var k = 0; var end = false;      // lines up to an empty one
+                while k < s.len {
+                    let c = s[k]; k++;
+                    if c == 13 { continue; }
+                    if c == 10 { if q.head.len == 0 { continue; } if q.head.data[q.head.len - 1] == 10 { end = true; break; } }
+                    q.head.add_byte(c);
+                }
+                l.at += k;
+                if q.head.len > 262144 { _bad(r, _NONSENSE); return false; }
+                if !end { return true; }
+                let wrong = _parse_head(r); if wrong.len > 0 { _bad(r, wrong); return false; }
+            }
+            _B.Length, _B.Data => {
+                let n = min(q.left, s.len);
+                if !_body_add(r, s[..n]) { return false; }
+                l.at += n; q.left -= n;
+                if q.left > 0 { return true; }
+                if q.part == _B.Length { _complete(r); return false; }
+                q.part = _B.DataEnd;
+            }
+            _B.Close => { if !_body_add(r, s) { return false; } l.at += s.len; if r.body.len > _limit(r) { _bad(r, _TOO_BIG); return false; } return true; }
+            else => {                            // chunked: one line at a time
+                let k = str_find_char(s, 10, 0);
+                if k < 0 { if s.len > 8192 { _bad(r, "The page arrived damaged."); return false; } return true; }
+                let line = str_trim(s[..k]);
+                l.at += k + 1;
+                if q.part == _B.Trailer { if line.len == 0 { _complete(r); return false; } }
+                else if q.part == _B.DataEnd { if line.len > 0 { _bad(r, "The page arrived damaged."); return false; } q.part = _B.Size; }
+                else {
+                    var v = 0; var i = 0;
+                    while i < line.len && i < 7 && hex_digit(line[i]) >= 0 { v = v * 16 + hex_digit(line[i]); i++; }
+                    if i == 0 || (i < line.len && line[i] != ';' && !is_space(line[i])) { _bad(r, "The page arrived damaged."); return false; }
+                    if r.body.len + v > _limit(r) { _bad(r, _TOO_BIG); return false; }
+                    q.left = v; q.part = v == 0 ? _B.Trailer : _B.Data;
+                }
+            }
+        }
+    }
+}
+// Moves bytes on one connection. True if something happened.
+fn _run_link(l: *_Link) -> bool {
+    var did = false;
+    var st = sys(63, l.h);
+    if l.r == null { if st != 2 || time_ms() - l.heard > IDLE_MS { l.dead = true; } return false; }
+    if st == 2 && !l.open { l.open = true; l.heard = time_ms(); did = true; }
+    let q = _q(l.r);
+    while st == 2 && l.sent < q.out.len {
+        let n = sys(61, l.h, q.out.str()[l.sent..min(q.out.len, l.sent + 65536)]);
+        if n <= 0 { break; }
+        l.sent += n; l.heard = time_ms(); did = true;
+    }
+    if st >= 2 {
+        for round in 0..8 {                      // at most half a megabyte at a time, so the window stays alive
+            if l.at > 0 { let left = l.buf.len - l.at; memcopy(l.buf.data, l.buf.data + l.at, left); l.buf.len = left; l.at = 0; }
+            l.buf.reserve(l.buf.len + 65536);
+            let n = sys(62, l.h, slice_of(l.buf.data + l.buf.len, 65536));
+            if n == Err.Again { break; }
+            did = true; l.heard = time_ms();
+            if n <= 0 { _lost(l.r, l.open || sys(63, l.h) != 4 ? "" : _UNREACHED); return true; }
+            l.buf.len += n; net_received += n;
+            if st == 4 && !l.open { _lost(l.r, _q(l.r).script != 0 ? _UNREACHED : l.buf.items()); return true; }      // a failed connection says why, but not to scripts: "is at a private address" would tell a stranger what there is in this home
+            if !_feed(l) { l.at = 0; l.buf.len = 0; return true; }
+        }
+    }
+    if time_ms() - l.heard > (l.open ? SILENCE_MS : CONNECT_MS) { l.used = 1; _lost(l.r, l.open ? "The server stopped answering." : "The server does not answer."); return true; }
+    return did;
+}
+fn _pump() -> bool {
+    var did = false; var i = 0;
+    while i < _links.len {
+        let l = _links.get(i);
+        if !l.dead && _run_link(l) { did = true; }
+        if l.dead { _link_close(l); } else { i++; }
+    }
+    loop {                                       // hand out connections, most important request first
+        var best: *Resource = null;
+        for r in _reqs.items() { let q = _q(r); if q.state == _S.Waiting && !q.passed && (best == null || q.prio > _q(best).prio) { best = r; } }
+        if best == null { break; }
+        if _attach(best) { did = true; if _q(best).link != null { _run_link(_q(best).link); } } else { _q(best).passed = true; }
+    }
+    for r in _reqs.items() { _q(r).passed = false; }
+    return did;
+}
+// Moves everything along and delivers what is finished. True if anything happened.
+fn http_poll(p: *Page) -> bool {
+    var did = _pump();
+    let start = time_ms();
+    loop {
+        var r: *Resource = null;
+        for x in _reqs.items() { if _q(x).state == _S.Done && !_q(x).silent { r = x; break; } }
+        if r == null { break; }
+        _unlink(r); _q(r).state = _S.Delivered; did = true;
+        if r.done != null { let v = r.page != null ? http_visit : null; if v != null { v(r.page); } r.done(r.page, r); if v != null { v(null); } }
+        _res_free(r);
+        if time_ms() - start > 12 { break; }     // the rest next time
+    }
+    return did;
+}
+// How long http_poll can wait if no Ev.Net arrives: ms, -1 = for ever.
+fn http_wait() -> i32 {
+    var ms = -1; let now = time_ms();
+    for r in _reqs.items() { let s = _q(r).state; if s == _S.Done { return 0; } if s == _S.Waiting { ms = 50; } }
+    for l in _links.items() {
+        if l.dead { return 0; }
+        if l.r != null && l.open && l.sent < _q(l.r).out.len { return 10; }       // the line is full: nobody says when it has room again
+        let t = max(1, (l.r == null ? IDLE_MS : l.open ? SILENCE_MS : CONNECT_MS) - (now - l.heard) + 1);
+        if ms < 0 || t < ms { ms = t; }
+    }
+    return ms;
+}
+fn http_close() { while _links.len > 0 { _link_close(_links.get(0)); } }
+
+// May a script on page_url read this answer? Same origin, or the server allows it.
+fn cors_ok(page_url: str, r: *Resource) -> bool {
+    if str_starts(r.url, "file:") {              // a page that was saved to the disk must not read everything here and send it away: only what lies beside it
+        let k = str_rfind_char(url_strip_query(page_url), '/');
+        return str_starts(page_url, "file:") && k >= 0 && str_starts(r.url, page_url[..k + 1]);
+    }
+    if str_starts(r.url, "data:") || url_same_origin(page_url, r.url) { return true; }
+    let a = http_header(r.headers, "access-control-allow-origin"); let with = _q(r).script == 3;
+    if with && http_header(r.headers, "access-control-allow-credentials") != "true" { return false; }
+    if a == "*" { return !with; }
+    var u: Url; var sb: StrBuf; defer url_free(&u); defer sb.free();
+    if a.len == 0 || !url_parse(page_url, "", &u) { return false; }
+    url_origin(&u, &sb);
+    return a == sb.str();
+}

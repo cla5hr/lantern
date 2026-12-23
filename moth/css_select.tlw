@@ -1,0 +1,613 @@
+// Selectors: parsing and matching. A selector list is a Sel; each entry (SelComplex) is stored from its right end:
+// the last compound first, each with a link to the one on its left.
+import "moth/css_tokens.tlw";
+
+enum SelK { Never = 0, Any, Tag, Id, Class, Attr, Nth, Is, Not, Has, Anchor, Root, Empty, Only, Link, Hover, Active, Focus, FocusIn, Target, Checked, Disabled, Enabled, Required, Optional, ReadOnly, ReadWrite, Blank, Indeterminate, Invalid, Valid, Lang, Dir, Open, Defined, Scope, FocusShow, Shown, Modal, Default, Host }
+enum SelPseudo { None = 0, Before, After, FirstLetter, FirstLine, Marker, Placeholder, Selection, Bar, Other }     // pseudo-elements; Bar: ::-webkit-scrollbar; Other: valid, but never drawn
+enum SelComb { None = 0, Descendant, Child, Next, Later, Slot }                  // Slot: a::slotted(b), b is shown in the slot a
+struct SelSimple { kind: i32, op: i32, a: i32, b: i32, name: i32, fold: bool, value: str, sub: *Sel, next: *SelSimple }
+struct SelCompound { first: *SelSimple, comb: i32, left: *SelCompound }           // comb: how `left` relates to this one
+struct SelScope { root: *Sel, limit: *Sel, owner: **Node, outer: *SelScope }        // @scope (root) to (limit); root null: what the <style> stands in
+struct SelComplex { last: *SelCompound, spec: i32, pseudo: i32, need: [4]i32, scope: *SelScope, next: *SelComplex }   // need: names that ancestors must have (0 = none), see css_key
+struct Sel { text: str, first: *SelComplex, n: i32, root: bool }        // root: stands for the root of an @scope
+
+// ---- parsing ---------------------------------------------------------------------------------------
+struct _Sp { doc: *Doc, ar: *Arena, nest: *Sel, depth: i32, forgive: bool, slotted: *Sel }      // nest: what & stands for; slotted: what ::slotted() at the end asks for
+fn _simple(p: *_Sp, kind: i32) -> *SelSimple { let s = arena_new(p.ar, null as *SelSimple); s.kind = kind; return s; }
+fn _nth(c: *CssCur, s: *SelSimple, p: *_Sp) -> bool {  // an+b, even, odd, with "of S"
+    var sb: StrBuf;
+    let from = c.i;
+    while !c.end() && !c.is("of") {
+        let t = c.tok();
+        if t.sp && c.i > from && (t.kind == CssT.Ident || (c.i == from + 1 && t.kind == CssT.Num && !t.sign && c.t[from].kind == CssT.Delim)) { sb.free(); return false; }       // "2 n", "+ 3"
+        if t.kind == CssT.Ident || t.kind == CssT.Dim || t.kind == CssT.Num || (t.kind == CssT.Delim && (t.ch == '+' || t.ch == '-')) {
+            if t.kind == CssT.Num || t.kind == CssT.Dim { if !t.int { sb.free(); return false; } if t.sign && t.f >= 0 { sb.add_byte('+'); } sb.add_int(t.f as i32); if t.kind == CssT.Dim { sb.add(t.s); } }
+            else if t.kind == CssT.Ident { sb.add(t.s); } else { sb.add_byte(t.ch); }
+        } else { sb.free(); return false; }
+        c.i++;
+    }
+    let x = sb.str();
+    for &q in x { *q = to_lower(*q); }
+    var ok = c.i > from;
+    if x == "even" { s.a = 2; s.b = 0; } else if x == "odd" { s.a = 2; s.b = 1; }
+    else {
+        let n = str_find_char(x, 'n', 0);
+        var good = true;
+        if n < 0 { s.a = 0; s.b = parse_int(x, &good); }
+        else {
+            let l = x[..n]; var r = x[n + 1..];
+            if l == "" || l == "+" { s.a = 1; } else if l == "-" { s.a = -1; } else { s.a = parse_int(l, &good); }
+            if r.len > 1 && (r[1] == '+' || r[1] == '-') { if r[0] == '+' || r[0] == '-' { good = false; } }
+            if r.len > 0 { var g = true; s.b = parse_int(r, &g); good = good && g && (r[0] == '+' || r[0] == '-'); }
+        }
+        ok = ok && good;
+    }
+    sb.free();
+    if ok && c.eat("of") { s.sub = _list(c, p, false); ok = s.sub != null; }
+    return ok && c.end();
+}
+fn _pseudo_class(c: *CssCur, p: *_Sp, o: *SelComplex) -> *SelSimple {       // after the colon
+    let t = c.tok();
+    let s = _simple(p, SelK.Never);
+    var low: [24]u8;
+    if t.s.len > 24 { return null; }
+    for i in 0..t.s.len { low[i] = to_lower(t.s[i]); }
+    let name = low[..t.s.len];
+    if t.kind == CssT.Ident {
+        c.i++;
+        match name {
+            "before" => { o.pseudo = SelPseudo.Before; return s; } "after" => { o.pseudo = SelPseudo.After; return s; }
+            "-ms-input-placeholder" => { o.pseudo = SelPseudo.Placeholder; return s; }
+            "first-line" => { o.pseudo = SelPseudo.FirstLine; return s; } "first-letter" => { o.pseudo = SelPseudo.FirstLetter; return s; }
+            "first-child" => { s.kind = SelK.Nth; s.op = 0; s.b = 1; } "last-child" => { s.kind = SelK.Nth; s.op = 1; s.b = 1; }
+            "first-of-type" => { s.kind = SelK.Nth; s.op = 2; s.b = 1; } "last-of-type" => { s.kind = SelK.Nth; s.op = 3; s.b = 1; }
+            "only-child" => { s.kind = SelK.Only; } "only-of-type" => { s.kind = SelK.Only; s.op = 2; }
+            "root" => { s.kind = SelK.Root; } "scope" => { s.kind = SelK.Scope; } "empty" => { s.kind = SelK.Empty; }
+            "link", "any-link", "-webkit-any-link" => { s.kind = SelK.Link; }
+            "hover" => { s.kind = SelK.Hover; } "active" => { s.kind = SelK.Active; } "focus" => { s.kind = SelK.Focus; } "focus-visible", "-moz-focusring" => { s.kind = SelK.FocusShow; } "focus-within" => { s.kind = SelK.FocusIn; }
+            "target" => { s.kind = SelK.Target; } "checked" => { s.kind = SelK.Checked; } "disabled" => { s.kind = SelK.Disabled; } "enabled" => { s.kind = SelK.Enabled; }
+            "required" => { s.kind = SelK.Required; } "optional" => { s.kind = SelK.Optional; } "read-only" => { s.kind = SelK.ReadOnly; } "read-write" => { s.kind = SelK.ReadWrite; }
+            "placeholder-shown", "-moz-placeholder-shown" => { s.kind = SelK.Blank; } "indeterminate" => { s.kind = SelK.Indeterminate; } "invalid", "user-invalid", "out-of-range" => { s.kind = SelK.Invalid; } "valid", "user-valid", "in-range" => { s.kind = SelK.Valid; }
+            "open" => { s.kind = SelK.Open; } "popover-open" => { s.kind = SelK.Shown; } "modal" => { s.kind = SelK.Modal; } "default" => { s.kind = SelK.Default; } "defined" => { s.kind = SelK.Defined; } "host" => { s.kind = SelK.Host; }
+            "visited", "fullscreen", "autofill", "-webkit-autofill", "playing", "paused", "future", "past", "current", "target-within", "picture-in-picture", "-moz-ui-invalid", "-moz-submit-invalid", "buffering", "muted", "seeking", "stalled" => {}
+            else => return null,
+        }
+        return s;
+    }
+    if t.kind != CssT.Func || p.depth > 12 { return null; }
+    var q = c.inner();
+    match name {
+        "is", "where", "matches", "-webkit-any", "-moz-any" => { s.kind = SelK.Is; s.op = low[0] == 'w' ? 1 : 0; let was = p.forgive; p.forgive = true; s.sub = _list(&q, p, false); p.forgive = was; }
+        "not" => { s.kind = SelK.Not; s.sub = _list(&q, p, false); }
+        "has" => { s.kind = SelK.Has; s.sub = _list(&q, p, true); }
+        "nth-child" => { s.kind = SelK.Nth; s.op = 0; return _nth(&q, s, p) ? s : null; } "nth-last-child" => { s.kind = SelK.Nth; s.op = 1; return _nth(&q, s, p) ? s : null; }
+        "nth-of-type" => { s.kind = SelK.Nth; s.op = 2; return _nth(&q, s, p) && s.sub == null ? s : null; } "nth-last-of-type" => { s.kind = SelK.Nth; s.op = 3; return _nth(&q, s, p) && s.sub == null ? s : null; }
+        "lang" => {                             // the ranges, joined by commas
+            s.kind = SelK.Lang;
+            var sb: StrBuf;
+            loop { let k = q.tok(); if q.end() || (k.kind != CssT.Ident && k.kind != CssT.Str) { sb.free(); return null; } if s.a > 0 { sb.add(","); } sb.add(k.s); s.a++; q.i++; if !q.eat_kind(CssT.Comma) { break; } }
+            s.value = p.ar.dup(sb.str()); sb.free();
+            return q.end() ? s : null;
+        }
+        "dir" => { s.kind = SelK.Dir; s.a = q.is("rtl") ? 1 : 0; return q.is("rtl") || q.is("ltr") ? s : null; }
+        "host" => { s.kind = SelK.Host; s.sub = _list(&q, p, false); } "host-context" => { s.kind = SelK.Host; s.op = 1; s.sub = _list(&q, p, false); }
+        "state", "active-view-transition-type" => return s,
+        else => return null,
+    }
+    return s.sub == null ? null : s;
+}
+fn if_star(q: *CssCur) -> i32 { if q.delim('*') { return q.delim('|') ? 1 : -1; } return q.delim('|') ? 1 : 0; }           // a namespace: "*|" or "|"
+fn _attr(c: *CssCur, p: *_Sp) -> *SelSimple {          // at '['
+    var q = c.inner();
+    let s = _simple(p, SelK.Attr);
+    let spaced = if_star(&q);
+    if spaced < 0 { return null; }
+    var t = q.tok();
+    if t.kind != CssT.Ident || (spaced > 0 && t.sp) { return null; }
+    s.name = name_any(t.s, true);
+    q.i++;
+    if q.tok().kind == CssT.Delim && q.tok().ch == '|' && q.i + 1 < q.t.len && q.t[q.i + 1].kind == CssT.Ident { s.name = name_any(q.t[q.i + 1].s, true); q.i += 2; }
+    if q.end() { return s; }
+    t = q.tok();
+    if t.kind != CssT.Delim { return null; }
+    s.op = t.ch;
+    q.i++;
+    if s.op != '=' { if !(s.op == '~' || s.op == '|' || s.op == '^' || s.op == '$' || s.op == '*') || !q.delim('=') { return null; } }
+    t = q.tok();
+    if t.kind != CssT.Ident && t.kind != CssT.Str { return null; }
+    s.value = t.s;
+    q.i++;
+    match s.name { At.Type, At.Method, At.Align, At.Valign, At.Dir, At.Lang, At.Media, At.Rel, At.Checked, At.Disabled, At.Readonly, At.Selected, At.Multiple, At.Charset, At.Color, At.Bgcolor, At.Face, At.HttpEquiv, At.Defer => { s.fold = true; } else => {} }
+    if q.eat("i") { s.fold = true; } else if q.eat("s") { s.fold = false; }
+    return q.end() ? s : null;
+}
+fn _spec_of(l: *Sel) -> i32 { var m = 0; for var x = l.first; x != null; x = x.next { m = max(m, x.spec); } return m; }
+fn _add_spec(o: *SelComplex, s: *SelSimple) {
+    match s.kind {
+        SelK.Any, SelK.Anchor => {}
+        SelK.Tag => { o.spec++; }
+        SelK.Id => { o.spec += 0x10000; }
+        SelK.Is => { if s.op == 0 { o.spec += _spec_of(s.sub); } }
+        SelK.Not, SelK.Has => { o.spec += _spec_of(s.sub); }
+        SelK.Nth, SelK.Host => { o.spec += 0x100; if s.sub != null { o.spec += _spec_of(s.sub); } }
+        else => { o.spec += 0x100; }
+    }
+}
+fn _compound(c: *CssCur, p: *_Sp, o: *SelComplex) -> *SelCompound {
+    let k = arena_new(p.ar, null as *SelCompound);
+    var link = &k.first;
+    let from = c.i;
+    while !c.end() {
+        let t = c.tok();
+        if t.sp && c.i > from { break; }
+        var s: *SelSimple = null;
+        match t.kind {
+            CssT.Ident => {
+                if c.i > from { return null; }
+                c.i++;
+                if c.kind() == CssT.Delim && c.tok().ch == '|' && !c.tok().sp { return null; }              // namespace prefixes: none are declared
+                s = _simple(p, SelK.Tag); s.name = name_any(t.s, true);
+            }
+            CssT.Hash => { if t.ch == 0 { return null; } c.i++; s = _simple(p, SelK.Id); s.name = name_any(t.s, p.doc.quirks); }
+            CssT.Delim => {
+                if c.i > from && (t.ch == '>' || t.ch == '+' || t.ch == '~') { break; }
+                c.i++;
+                if t.ch == '*' && c.i - 1 == from {
+                    s = _simple(p, SelK.Any);
+                    if c.i + 1 <= c.t.len && c.kind() == CssT.Delim && c.tok().ch == '|' && !c.tok().sp { c.i++; if c.kind() == CssT.Ident { s.kind = SelK.Tag; s.name = name_any(c.tok().s, true); c.i++; } else if !c.delim('*') { return null; } }
+                }
+                else if t.ch == '|' && c.i - 1 == from { if !c.delim('*') && !c.eat_kind(CssT.Ident) { return null; } s = _simple(p, SelK.Never); }     // in no namespace: nothing is
+                else if t.ch == '&' { s = _simple(p, p.nest != null ? SelK.Is : SelK.Scope); s.sub = p.nest; }
+                else if t.ch == '.' { let n = c.tok(); if n.kind != CssT.Ident || n.sp { return null; } c.i++; s = _simple(p, SelK.Class); s.name = name_any(n.s, p.doc.quirks); }
+                else { return null; }
+            }
+            CssT.LBrack => { s = _attr(c, p); }
+            CssT.Colon => {
+                c.i++;
+                if c.tok().sp { return null; }
+                if c.eat_kind(CssT.Colon) {
+                    let n = c.tok();
+                    if n.sp || (n.kind != CssT.Ident && n.kind != CssT.Func) { return null; }
+                    var low: [40]u8;
+                    if n.s.len > 40 || p.slotted != null && o.pseudo != 0 { return null; }
+                    for i in 0..n.s.len { low[i] = to_lower(n.s[i]); }
+                    let w = low[..n.s.len];
+                    if w == "slotted" && n.kind == CssT.Func && p.slotted == null && p.depth < 12 {
+                        var q = c.inner(); let l = _list(&q, p, false);
+                        if l == null { return null; }
+                        p.slotted = l; o.spec += 1 + _spec_of(l);
+                        continue;
+                    }
+                    var known = str_starts(w, "-webkit-");
+                    match w { "before" => { o.pseudo = SelPseudo.Before; known = true; } "after" => { o.pseudo = SelPseudo.After; known = true; } "first-letter" => { o.pseudo = SelPseudo.FirstLetter; known = true; } "first-line" => { o.pseudo = SelPseudo.FirstLine; known = true; } "marker" => { o.pseudo = SelPseudo.Marker; known = true; } "selection", "-moz-selection" => { o.pseudo = SelPseudo.Selection; known = true; }
+                        "placeholder", "-webkit-input-placeholder", "-moz-placeholder", "-ms-input-placeholder" => { o.pseudo = SelPseudo.Placeholder; known = true; } "-webkit-scrollbar" => { o.pseudo = SelPseudo.Bar; }
+                        "backdrop", "file-selector-button", "cue", "part", "details-content", "view-transition", "highlight", "spelling-error", "grammar-error", "target-text", "-moz-focus-inner", "-moz-range-thumb", "-moz-range-track", "-moz-progress-bar", "-ms-clear", "-ms-expand", "-ms-reveal" => { known = true; } else => {} }
+                    if !known { return null; }
+                    if o.pseudo == 0 { o.pseudo = SelPseudo.Other; }
+                    c.skip();
+                    o.spec++;
+                    continue;
+                }
+                let was = o.pseudo;
+                s = _pseudo_class(c, p, o);
+                if s != null && o.pseudo != was { o.spec++; continue; }
+                if s != null && o.pseudo != 0 { s.kind = SelK.Never; }     // ::before:hover and the like
+            }
+            else => return null,
+        }
+        if s == null || p.slotted != null || (o.pseudo != 0 && s.kind != SelK.Never) { return null; }
+        _add_spec(o, s);
+        *link = s; link = &s.next;
+    }
+    return c.i > from ? k : null;
+}
+// Which name a compound can be looked up by: id before class before tag; the kind is in the top bits. 0: none.
+fn css_key(k: *SelCompound) -> i32 {
+    var r = 0;
+    for var s = k.first; s != null; s = s.next {
+        match s.kind {
+            SelK.Id => return s.name | 0x30000000,
+            SelK.Class => { if r >> 28 != 2 { r = s.name | 0x20000000; } }
+            SelK.Tag => { if r == 0 { r = s.name | 0x10000000; } }
+            else => {}
+        }
+    }
+    return r;
+}
+fn _complex(c: *CssCur, p: *_Sp, relative: bool) -> *SelComplex {
+    let o = arena_new(p.ar, null as *SelComplex);
+    var left: *SelCompound = null;
+    var comb = SelComb.None;
+    if relative { left = arena_new(p.ar, null as *SelCompound); left.first = _simple(p, SelK.Anchor); comb = SelComb.Descendant; }
+    else if p.nest != null && p.depth == 0 {     // inside another rule: without & it means "somewhere inside"
+        var amp = false;
+        for &t in c.t { if t.kind == CssT.Delim && t.ch == '&' { amp = true; } }
+        let t = c.tok();
+        let starts = t.kind == CssT.Delim && (t.ch == '>' || t.ch == '+' || t.ch == '~');
+        if (!amp && !p.nest.root) || starts { left = arena_new(p.ar, null as *SelCompound); let s = _simple(p, SelK.Is); s.sub = p.nest; left.first = s; _add_spec(o, s); comb = SelComb.Descendant; }
+    }
+    loop {
+        var cb = SelComb.Descendant;
+        if c.delim('>') { cb = SelComb.Child; } else if c.delim('+') { cb = SelComb.Next; } else if c.delim('~') { cb = SelComb.Later; }
+        if cb != SelComb.Descendant && left == null { return null; }
+        if left != null && (cb != SelComb.Descendant || o.last != null) { comb = cb; }
+        if o.pseudo != 0 { return null; }        // nothing may follow ::before
+        var k = _compound(c, p, o);
+        let inside = p.slotted; p.slotted = null;
+        if k == null { return null; }
+        k.left = left; k.comb = left != null ? comb : SelComb.None;
+        if inside != null { let z = arena_new(p.ar, null as *SelCompound); let s = _simple(p, SelK.Is); s.sub = inside; z.first = s; z.comb = SelComb.Slot; z.left = k; k = z; }
+        left = k; o.last = k;
+        if c.end() { break; }
+        if inside != null { return null; }
+    }
+    var n = 0;                                   // names among the ancestors, for quick refusal
+    for var k = o.last; k != null && k.left != null && n < 4; k = k.left {
+        if k.comb == SelComb.Next || k.comb == SelComb.Later { var x = k; while x.left != null && (x.comb == SelComb.Next || x.comb == SelComb.Later) { x = x.left; } if x.left == null { break; } k = x; }
+        let key = css_key(k.left);
+        if key != 0 { o.need[n] = key; n++; }
+    }
+    return o;
+}
+// A selector list up to the end of c. Null if invalid; in a forgiving list bad entries are left out.
+fn _list(c: *CssCur, p: *_Sp, relative: bool) -> *Sel {
+    let l = arena_new(p.ar, null as *Sel);
+    var link = &l.first;
+    p.depth++;
+    let forgive = p.forgive;
+    p.forgive = false;
+    loop {
+        var part = c.until(CssT.Comma);
+        let more = c.i > 0 && c.i <= c.t.len && c.t[c.i - 1].kind == CssT.Comma;
+        let o = part.end() || p.depth > 12 ? null : _complex(&part, p, relative);
+        if o != null { *link = o; link = &o.next; l.n++; }
+        else if !forgive { p.depth--; return null; }
+        if !more { break; }
+    }
+    p.depth--;
+    return l;
+}
+// nest: the selector of the rule around this one, or null.
+fn css_selector(doc: *Doc, t: []CssTok, nest: *Sel) -> *Sel {
+    var c = CssCur { t: t };
+    var p = _Sp { doc: doc, ar: &doc.arena, nest: nest, depth: -1 };
+    return _list(&c, &p, false);
+}
+fn sel_parse(doc: *Doc, text: str) -> *Sel {     // null: invalid
+    let s = doc.arena.dup(text);
+    let r = css_selector(doc, css_tokens(&doc.arena, s), null);
+    if r != null { r.text = s; }
+    return r;
+}
+
+// ---- matching ------------------------------------------------------------------------------------------
+var css_valid: fn(*Node) -> bool;                // does a field (or form, fieldset) hold what it should? Set by whoever knows the forms
+var css_budget: i32;                             // steps left for :has() and counting; without it a page could make us work for minutes
+var _host: *Node;                                // what :host is
+var css_slot: *Node;                             // for ::slotted(): the slot that shows the element now being matched
+var _anchor: *Node;                              // what :has() starts from
+var _scope: *Node;                               // :scope in querySelector
+struct _Count { node: *Node, version: i32, index: i32 }
+var _counts: [4]_Count;                          // the last :nth- count, so that a run of siblings is counted once
+
+fn _elem_parent(n: *Node) -> *Node { let p = n.parent; return p != null && p.type_ == NodeType.Element ? p : null; }
+fn _prev(n: *Node) -> *Node { var x = n.prev; while x != null && x.type_ != NodeType.Element { x = x.prev; } return x; }
+fn _next(n: *Node) -> *Node { var x = n.next; while x != null && x.type_ != NodeType.Element { x = x.next; } return x; }
+fn _index(n: *Node, op: i32) -> i32 {            // position among siblings, from 1. op: 1 from the end, 2 same type only
+    let k = &_counts[op];
+    let ver = n.doc.version;
+    let back = (op & 1) != 0; let typed = op >= 2;
+    if k.version == ver && k.node != null && k.node.doc == n.doc {
+        if k.node == n { return k.index; }
+        var p = _prev(n);
+        var steps = 0;
+        while p != null && p != k.node && typed && steps < 8 && !(p.tag == n.tag && p.ns == n.ns) { p = _prev(p); steps++; }
+        if p == k.node && p != null && (!typed || (p.tag == n.tag && p.ns == n.ns)) { k.node = n; k.index += back ? -1 : 1; return k.index; }
+    }
+    var i = 1;
+    var x = back ? _next(n) : _prev(n);
+    while x != null { if !typed || (x.tag == n.tag && x.ns == n.ns) { i++; } css_budget--; x = back ? _next(x) : _prev(x); }
+    k.node = n; k.version = ver; k.index = i;
+    return i;
+}
+fn _nth_match(s: *SelSimple, n: *Node) -> bool {
+    var i = 0;
+    if s.sub != null {
+        if !css_match(s.sub, n) { return false; }
+        i = 1;
+        var x = s.op == 1 ? _next(n) : _prev(n);
+        while x != null && css_budget > 0 { css_budget--; if css_match(s.sub, x) { i++; } x = s.op == 1 ? _next(x) : _prev(x); }
+    } else { i = _index(n, s.op); }
+    if s.a == 0 { return i == s.b; }
+    let d = i - s.b;
+    return d % s.a == 0 && d / s.a >= 0;
+}
+fn _find_fold(s: str, p: str) -> bool { for i in 0..s.len - p.len + 1 { if str_eq_fold(s[i..i + p.len], p) { return true; } } return false; }
+fn _attr_match(s: *SelSimple, n: *Node) -> bool {
+    let a = attr_find(n, s.name);
+    if a == null { return false; }
+    let v = a.value; let w = s.value;
+    let fold = s.fold && n.ns == Ns.Html;
+    match s.op {
+        0 => return true,
+        '=' => return fold ? str_eq_fold(v, w) : v == w,
+        '^' => return w.len > 0 && v.len >= w.len && (fold ? str_eq_fold(v[..w.len], w) : str_starts(v, w)),
+        '$' => return w.len > 0 && v.len >= w.len && (fold ? str_eq_fold(v[v.len - w.len..], w) : str_ends(v, w)),
+        '*' => return w.len > 0 && (fold ? _find_fold(v, w) : str_find(v, w, 0) >= 0),
+        '|' => return v.len >= w.len && (fold ? str_eq_fold(v[..w.len], w) : str_starts(v, w)) && (v.len == w.len || v[w.len] == '-'),
+        '~' => {
+            var i = 0;
+            while i < v.len {
+                while i < v.len && is_space(v[i]) { i++; }
+                let at = i;
+                while i < v.len && !is_space(v[i]) { i++; }
+                if i > at && (fold ? str_eq_fold(v[at..i], w) : v[at..i] == w) { return true; }
+            }
+        }
+        else => {}
+    }
+    return false;
+}
+fn _is_control(n: *Node) -> bool { if n.ns != Ns.Html { return false; } match n.tag { Tag.Input, Tag.Button, Tag.Select, Tag.Textarea, Tag.Option, Tag.Optgroup, Tag.Fieldset => return true, else => return false, } return false; }
+fn css_disabled(n: *Node) -> bool {              // :disabled
+    if !_is_control(n) { return false; }
+    if attr_has(n, At.Disabled) { return true; }
+    if n.tag == Tag.Option { return is_tag(n.parent, Tag.Optgroup) && attr_has(n.parent, At.Disabled); }
+    if n.tag == Tag.Optgroup { return false; }
+    var x = n;
+    while x.parent != null {                     // inside a disabled fieldset, except its first legend
+        if is_tag(x.parent, Tag.Fieldset) && attr_has(x.parent, At.Disabled) {
+            var f = x.parent.first;
+            while f != null && !is_tag(f, Tag.Legend) { f = f.next; }
+            if f != x { return true; }
+        }
+        x = x.parent;
+    }
+    return false;
+}
+fn css_checked(n: *Node) -> bool {
+    if n.tag == Tag.Input {
+        let t = attr_get(n, At.Type);
+        if !str_eq_fold(t, "checkbox") && !str_eq_fold(t, "radio") { return false; }
+        return n.form != null ? n.form.checked : attr_has(n, At.Checked);
+    }
+    if n.tag != Tag.Option { return false; }
+    var s = n.parent;
+    while s != null && !is_tag(s, Tag.Select) { s = s.parent; }
+    if s == null || s.form == null || attr_has(s, At.Multiple) { return attr_has(n, At.Selected); }
+    var i = 0;
+    for var x = dom_next(s, s, false); x != null; x = dom_next(x, s, false) { if x == n { return i == s.form.selected; } if is_tag(x, Tag.Option) { i++; } }
+    return false;
+}
+fn css_takes_text(n: *Node) -> bool { return n.ns == Ns.Html && _editable(n); }
+fn _editable(n: *Node) -> bool {
+    if n.tag == Tag.Textarea { return !attr_has(n, At.Readonly) && !css_disabled(n); }
+    if n.tag == Tag.Input {
+        match attr_get(n, At.Type) { "hidden", "checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color" => return false, else => return !attr_has(n, At.Readonly) && !css_disabled(n), }
+    }
+    let e = attr_find(n, name_id("contenteditable"));
+    return e != null && !str_eq_fold(e.value, "false");
+}
+fn _value_empty(n: *Node) -> bool {
+    if n.form != null { return n.form.value.len == 0; }
+    if n.tag == Tag.Textarea { return n.first == null; }
+    return attr_get(n, At.Value).len == 0;
+}
+fn _attr_up(n: *Node, name: i32) -> str { for var x = n; x != null; x = x.parent != null && x.parent.host != null ? x.parent.host : x.parent { if x.type_ == NodeType.Element { let a = attr_find(x, name); if a != null { return a.value; } } } return ""; }
+// dir=auto: does the first letter with a direction go from right to left?
+fn css_auto_rtl(n: *Node) -> bool {
+    if n.tag == Tag.Input { return _first_strong(n.form != null ? n.form.value.str() : attr_get(n, At.Value)) == 1; }
+    if n.tag == Tag.Textarea && n.form != null { return _first_strong(n.form.value.str()) == 1; }
+    var x = dom_next(n, n, false);
+    while x != null {
+        if x.type_ == NodeType.Text { let k = _first_strong(x.text); if k >= 0 { return k == 1; } }
+        x = dom_next(x, n, x.type_ == NodeType.Element && (x.tag == Tag.Bdi || x.tag == Tag.Script || x.tag == Tag.Style || x.tag == Tag.Textarea || attr_has(x, At.Dir)));
+    }
+    return false;
+}
+fn _first_strong(s: str) -> i32 {                // 1 right to left, 0 left to right, -1 no letter at all
+    var i = 0;
+    while i < s.len {
+        let c = utf8_next(s, &i);
+        if c < 128 { if is_alpha(c) { return 0; } continue; }
+        if (c >= 0x590 && c < 0x900) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFF00) || (c >= 0x10800 && c < 0x11000) || (c >= 0x1E800 && c < 0x1F000) { return 1; }
+        if c >= 0xC0 && !(c >= 0x2000 && c < 0x2C00) && !(c >= 0x3000 && c < 0x3005) && !(c >= 0x1F000 && c < 0x20000) && c != 0xD7 && c != 0xF7 { return 0; }
+    }
+    return -1;
+}
+fn css_rtl(n: *Node) -> bool {                   // what the dir attributes say
+    for var x = n; x != null && x.type_ == NodeType.Element; x = x.parent != null && x.parent.host != null ? x.parent.host : x.parent {
+        let d = attr_get(x, At.Dir);
+        if str_eq_fold(d, "rtl") { return true; } if str_eq_fold(d, "ltr") { return false; }
+        if str_eq_fold(d, "auto") || (x.tag == Tag.Bdi && x.ns == Ns.Html) { return css_auto_rtl(x); }
+    }
+    return false;
+}
+// Does the language tag v, like "de-Latn-CH", fall under w, like "de", "de-CH" or "*-CH"?
+fn _in_range(v: str, w: str) -> bool {
+    if w.len == 0 || v.len == 0 { return v.len == w.len; }
+    var i = 0; var j = 0; var first = true;
+    while j <= w.len && j >= 0 {
+        var e = str_find_char(w, '-', j); if e < 0 { e = w.len; }
+        let part = w[j..e];
+        loop {
+            if i > v.len { return part == "*" && !first; }
+            var k = str_find_char(v, '-', i); if k < 0 { k = v.len; }
+            let have = v[i..k];
+            if part == "*" { if first { i = k + 1; } break; }
+            i = k + 1;
+            if str_eq_fold(have, part) { break; }
+            if first || have.len == 1 { return false; }        // what follows a single letter is private
+        }
+        first = false;
+        j = e + 1;
+    }
+    return true;
+}
+fn _has(l: *Sel, n: *Node) -> bool {
+    let was = _anchor;
+    var found = false;
+    for var o = l.first; o != null && !found; o = o.next {
+        var k = o.last;                          // the combinator next to :has( says where to look
+        while k.left != null && k.left.left != null { k = k.left; }
+        let beside = k.comb == SelComb.Next || k.comb == SelComb.Later;
+        let shallow = k == o.last && k.comb == SelComb.Child;
+        var top = beside ? n.next : n;
+        while top != null && !found {
+            var x = beside ? top : top.first;
+            while x != null {
+                css_budget--;
+                if css_budget < 0 { _anchor = was; return false; }
+                if x.type_ == NodeType.Element { _anchor = n; if _from(o.last, x) == 0 { found = true; break; } }
+                x = dom_next(x, top, shallow);
+            }
+            if !beside { break; }
+            top = top.next;
+        }
+    }
+    _anchor = was;
+    return found;
+}
+fn _is_host(k: *SelCompound) -> bool { for var s = k.first; s != null; s = s.next { if s.kind == SelK.Host { return true; } } return false; }
+// The tree of `top` ends: at a shadow root only :host fits further out.
+fn _at_host(k: *SelCompound, top: *Node) -> i32 { let p = top.parent; return p != null && p.host != null && k.left == null && _is_host(k) && css_as_host(k, p.host) ? 0 : 3; }
+fn css_as_host(k: *SelCompound, n: *Node) -> bool { let was = _host; _host = n; let r = _from(k, n) == 0; _host = was; return r; }       // for rules of n's own shadow tree only
+fn css_simple(s: *SelSimple, n: *Node) -> bool {
+    match s.kind {
+        SelK.Any => return true,
+        SelK.Tag => return n.tag == s.name,
+        SelK.Class => { for c in n.classes { if c == s.name { return true; } } return false; }
+        SelK.Id => return n.id == s.name,
+        SelK.Attr => return _attr_match(s, n),
+        SelK.Nth => return n.parent != null && _nth_match(s, n),
+        SelK.Is => { css_budget--; return css_budget > 0 && css_match(s.sub, n); }         // nested rules can make these grow without end
+        SelK.Not => { css_budget--; return css_budget > 0 && !css_match(s.sub, n); }
+        SelK.Has => return _has(s.sub, n),
+        SelK.Anchor => return n == _anchor,
+        SelK.Host => {
+            if n != _host { return false; }
+            if s.sub == null { return true; }
+            for var x = n; x != null; x = s.op == 1 ? flat_parent(x) : null { if x.type_ == NodeType.Element && css_match(s.sub, x) { return true; } }
+            return false;
+        }
+        SelK.Scope => return _scope != null ? n == _scope : n == n.doc.html,
+        SelK.Root => return n == n.doc.html,
+        SelK.Empty => { for var c = n.first; c != null; c = c.next { if c.type_ == NodeType.Element || (c.type_ == NodeType.Text && c.text.len > 0) { return false; } } return true; }
+        SelK.Only => {
+            if s.op == 0 { return _prev(n) == null && _next(n) == null; }
+            return _index(n, 2) == 1 && _index(n, 3) == 1;
+        }
+        SelK.Link => return (n.tag == Tag.A || n.tag == Tag.Area) && attr_has(n, At.Href),
+        SelK.Hover => return (n.flags & NF.Hover) != 0,
+        SelK.Active => return (n.flags & NF.Active) != 0,
+        SelK.Focus => return n.doc.focus == n, SelK.FocusShow => return n.doc.focus == n && (n.doc.focus_show || css_takes_text(n)),
+        SelK.Shown => return (n.flags & NF.Shown) != 0, SelK.Modal => return (n.flags & NF.Shown) != 0 && n.tag == Tag.Dialog,
+        SelK.Default => return attr_has(n, At.Checked) || (n.tag == Tag.Option && attr_has(n, At.Selected)),
+        SelK.FocusIn => return n.doc.focus != null && flat_contains(n, n.doc.focus),
+        SelK.Target => { let h = str_find_char(n.doc.url, '#', 0); return h >= 0 && n.id != 0 && name_of(n.id) == n.doc.url[h + 1..]; }
+        SelK.Checked => return n.ns == Ns.Html && css_checked(n),
+        SelK.Disabled => return css_disabled(n),
+        SelK.Enabled => return _is_control(n) && !css_disabled(n),
+        SelK.Required => return (n.tag == Tag.Input || n.tag == Tag.Select || n.tag == Tag.Textarea) && attr_has(n, name_id("required")),
+        SelK.Optional => return (n.tag == Tag.Input || n.tag == Tag.Select || n.tag == Tag.Textarea) && !attr_has(n, name_id("required")),
+        SelK.ReadWrite => return _editable(n),
+        SelK.ReadOnly => return !_editable(n),
+        SelK.Blank => return (n.tag == Tag.Input || n.tag == Tag.Textarea) && attr_has(n, At.Placeholder) && _value_empty(n),
+        SelK.Indeterminate => return n.tag == Tag.Progress && !attr_has(n, At.Value),
+        SelK.Invalid, SelK.Valid => {
+            if css_valid != null { return css_valid(n) == (s.kind == SelK.Valid); }
+            if n.tag != Tag.Input && n.tag != Tag.Select && n.tag != Tag.Textarea { return false; }
+            let t = attr_get(n, At.Type);
+            let missing = attr_has(n, name_id("required")) && (str_eq_fold(t, "checkbox") || str_eq_fold(t, "radio") ? !css_checked(n) : n.tag != Tag.Select && _value_empty(n));
+            return missing == (s.kind == SelK.Invalid);
+        }
+        SelK.Lang => {
+            let v = _attr_up(n, At.Lang); var i = 0;
+            loop { var e = str_find_char(s.value, ',', i); if e < 0 { e = s.value.len; } if _in_range(v, s.value[i..e]) { return true; } if e >= s.value.len { return false; } i = e + 1; }
+        }
+        SelK.Dir => return css_rtl(n) == (s.a != 0),
+        SelK.Open => return attr_has(n, At.Open),
+        SelK.Defined => return true,
+        else => return false,
+    }
+    return false;
+}
+// Does n fit this compound and everything to its left? 0 yes. Otherwise how hopeless it is: 1 another ancestor or
+// sibling could still fit, 2 another ancestor could, 3 none can. This keeps long selectors from trying everything.
+fn _from(k: *SelCompound, n: *Node) -> i32 {
+    for var s = k.first; s != null; s = s.next { if !css_simple(s, n) { return 1; } }
+    return k.left == null ? 0 : css_left(k, n);
+}
+fn css_left(k: *SelCompound, n: *Node) -> i32 { // the same for a compound that is known to fit
+    match k.comb {
+        SelComb.Descendant => {
+            var x = _elem_parent(n); var top = n;
+            while x != null { let r = _from(k.left, x); if r == 0 || r == 3 { return r; } top = x; x = _elem_parent(x); }
+            return _at_host(k.left, top);
+        }
+        SelComb.Child => {
+            let x = _elem_parent(n);
+            if x == null { return _at_host(k.left, n); }
+            let r = _from(k.left, x);
+            return r == 0 || r == 3 ? r : 2;
+        }
+        SelComb.Slot => return css_slot == null ? 3 : _from(k.left, css_slot),
+        SelComb.Next => { let x = _prev(n); return x == null ? 2 : _from(k.left, x); }
+        SelComb.Later => {
+            var x = _prev(n);
+            while x != null { let r = _from(k.left, x); if r != 1 { return r; } x = _prev(x); }
+            return 2;
+        }
+        else => return 0,
+    }
+    return 0;
+}
+fn css_complex(o: *SelComplex, n: *Node) -> bool { return o.scope != null ? _scoped(o, n) : _from(o.last, n) == 0; }
+// Inside @scope: n must lie in the part of the tree that begins at a root and ends above the limits; :scope is that root.
+fn _is_root(s: *SelScope, n: *Node) -> bool {
+    if s.root != null { return css_match(s.root, n); }
+    let o = *s.owner; let p = o != null ? o.parent : null;
+    return n == (p != null && p.host != null ? p.host : p == null || p.type_ != NodeType.Element ? n.doc.html : p);
+}
+fn _scoped(o: *SelComplex, n: *Node) -> bool {
+    let was = _scope; let s = o.scope; var ok = false;
+    for var x = n; x != null && !ok && css_budget > 0; x = _elem_parent(x) {
+        css_budget--;
+        if s.outer != null { var out = false; for var y = x; y != null && !out; y = _elem_parent(y) { if _is_root(s.outer, y) { out = true; } } if !out { break; } }
+        _scope = null;
+        if !_is_root(s, x) { continue; }
+        _scope = x;
+        var cut = false;
+        if s.limit != null { for var y = n; y != null && !cut; y = _elem_parent(y) { if css_match(s.limit, y) { cut = true; } if y == x { break; } } }
+        ok = !cut && _from(o.last, n) == 0;
+    }
+    _scope = was;
+    return ok;
+}
+fn css_match(s: *Sel, n: *Node) -> bool {
+    for var o = s.first; o != null; o = o.next { if o.pseudo == 0 && (o.scope == null ? _from(o.last, n) == 0 : _scoped(o, n)) { return true; } }
+    return false;
+}
+// For scripts: matches(), closest(), querySelector() with their own budget. scope: what :scope means, or null.
+fn sel_match(s: *Sel, n: *Node) -> bool { css_budget = 5000000; return css_match(s, n); }
+fn sel_test(s: *Sel, n: *Node, scope: *Node) -> bool {
+    css_budget = 5000000;
+    _scope = scope;
+    let r = css_match(s, n);
+    _scope = null;
+    return r;
+}
+fn sel_first(s: *Sel, root: *Node) -> *Node {    // first descendant of root that matches
+    css_budget = 5000000;
+    _scope = root.type_ == NodeType.Element ? root : null;
+    var x = dom_next(root, root, false);
+    while x != null && !(x.type_ == NodeType.Element && css_match(s, x)) { x = dom_next(x, root, false); }
+    _scope = null;
+    return x;
+}
+fn sel_all(s: *Sel, root: *Node, out: *Vec<*Node>) {
+    css_budget = 5000000;
+    _scope = root.type_ == NodeType.Element ? root : null;
+    for var x = dom_next(root, root, false); x != null; x = dom_next(x, root, false) { if x.type_ == NodeType.Element && css_match(s, x) { out.push(x); } }
+    _scope = null;
+}

@@ -1,0 +1,1258 @@
+// Node, Element, CharacterData, Document and friends: reading and changing the tree from scripts.
+import "moth/bind_lists.tlw";
+import "moth/bind_range.tlw";
+import "moth/style.tlw";
+import "moth/layout.tlw";
+import "moth/http.tlw";
+
+// ---- changing the tree -----------------------------------------------------------------------------------
+// Tells the MutationObservers (they live in the JavaScript part of the library).
+fn _mutated(vm: *Vm, kind: str, n: *Node, added: Val, removed: Val, prev: *Node, next: *Node, name: Val, old: Val) {
+    if jb.observers == 0 { return; }
+    if is_exc(jb_hook(vm, "mutate", [js_text(kind), js_wrap(vm, n), added, removed, js_wrap(vm, prev), js_wrap(vm, next), name, old])) { jb_report(vm); }
+}
+fn _one(vm: *Vm, n: *Node) -> Val { return js_obj(arr_from(vm, [js_wrap(vm, n)])); }
+fn _none(vm: *Vm) -> Val { return js_obj(arr_new(vm, 0)); }
+fn _adopt(n: *Node, d: *Doc) {                   // n and everything below now belong to d
+    if n.doc == d { return; }
+    for var x = n; x != null; x = dom_next(x, n, false) { if x.shadow != null { d.hosts.push(x); d.shadowed = true; d.slots_dirty = true; x.shadow.doc = d; for var c = x.shadow.first; c != null; c = c.next { _adopt(c, d); } } x.doc = d; x.box = null; x.style = null; x.before = null; x.after = null; x.inline_ = null; if x.content != null { _adopt(x.content, d); } }
+}
+// May n go into parent before ref? `gone`: a child of parent that is about to be replaced.
+fn _may_insert(vm: *Vm, parent: *Node, n: *Node, ref: *Node, gone: *Node) -> bool {
+    let t = parent.type_;
+    if t != NodeType.Element && t != NodeType.Document && t != NodeType.Fragment { jb_throw(vm, "HierarchyRequestError", "This node can't have children"); return false; }
+    var into = parent; while into != null && into != n { into = into.parent != null ? into.parent : into.host; }
+    if into != null { jb_throw(vm, "HierarchyRequestError", "The new child contains the parent"); return false; }
+    if ref != null && ref.parent != parent { jb_throw(vm, "NotFoundError", "The reference node is not a child of this node"); return false; }
+    if n.type_ == NodeType.Document || (n.type_ == NodeType.Doctype && t != NodeType.Document) || (n.type_ == NodeType.Text && t == NodeType.Document) { jb_throw(vm, "HierarchyRequestError", "A node of this type can't be inserted here"); return false; }
+    if t != NodeType.Document { return true; }
+    var elems = 0; var texts = 0;
+    if n.type_ == NodeType.Fragment { for var c = n.first; c != null; c = c.next { if c.type_ == NodeType.Element { elems++; } if c.type_ == NodeType.Text { texts++; } } } else if n.type_ == NodeType.Element { elems = 1; }
+    if elems > 0 || n.type_ == NodeType.Doctype { for var c = parent.first; c != null; c = c.next { if c != n && c != gone && c.type_ == (elems > 0 ? NodeType.Element : NodeType.Doctype) { elems = 2; } } }
+    if elems > 1 || texts > 0 { jb_throw(vm, "HierarchyRequestError", "A document can only have one element"); return false; }
+    return true;
+}
+fn _take(vm: *Vm, n: *Node) {                    // out of its parent
+    let p = n.parent;
+    if p == null { return; }
+    let prev = n.prev; let next = n.next; let was = (n.flags & NF.InDoc) != 0;
+    if was { _focus_leaves(n); }
+    if jb_ranges() { jb_range_removed(n); }
+    dom_remove(n); jb_style_text(p); _slots_soon(vm, p.doc);
+    if jb.observers > 0 { _mutated(vm, "childList", p, _none(vm), _one(vm, n), prev, next, js_null(), js_null()); }
+    if was && jb.customs.len > 0 { _customs(vm, n, 1); }
+}
+fn _slots_soon(vm: *Vm, d: *Doc) { if d.slots_dirty && d == jb.p.doc && !jb.slotted { jb.slotted = true; enqueue(vm, _slots_now, undef(), undef(), undef(), undef()); } }
+fn _slots_now(vm: *Vm, a: *Val) { jb.slotted = false; slots_update(jb.p.doc); }
+fn _focus_leaves(n: *Node) {                     // focus, hover and pressed state don't stay on removed nodes
+    let d = n.doc;
+    if d.focus != null && flat_contains(n, d.focus) { d.focus.flags &= ~NF.Focus; d.focus = null; }
+    if d.hover != null && flat_contains(n, d.hover) { d.hover = n.parent; }
+    if d.active != null && flat_contains(n, d.active) { d.active = null; }
+}
+// Inserts without asking; fragments give their children. Then runs what follows from it: observers, custom elements, scripts, loading.
+fn _option_came(o: *Node) {                      // a chosen option joins a list with one choice: the others give way
+    var s = o.parent;
+    while s != null && !is_tag(s, Tag.Select) { s = s.parent; }
+    if s != null && !attr_has(s, At.Multiple) { form_select(s, jb_option_index(s, o)); }
+}
+fn _place(vm: *Vm, parent: *Node, n: *Node, ref: *Node) {
+    var list: Vec<*Node>; defer list.free();
+    if n.type_ == NodeType.Fragment {
+        for var c = n.first; c != null; c = c.next { list.push(c); }
+        if list.len > 0 && jb.observers > 0 { let a = arr_new(vm, 0); for c in list.items() { arr_push(a, js_wrap(vm, c)); } _mutated(vm, "childList", n, _none(vm), js_obj(a), null, null, js_null(), js_null()); }
+    } else { _take(vm, n); list.push(n); }
+    if list.len == 0 { return; }
+    let prev = ref != null ? ref.prev : parent.last;
+    for c in list.items() { if c.parent != null { if jb_ranges() { jb_range_removed(c); } dom_remove(c); } _adopt(c, parent.doc); dom_insert(parent, c, ref); }
+    if jb_ranges() { jb_range_inserted(parent, list.get(0), list.len); }
+    _slots_soon(vm, parent.doc);
+    if jb.observers > 0 { let a = arr_new(vm, 0); for c in list.items() { arr_push(a, js_wrap(vm, c)); } _mutated(vm, "childList", parent, js_obj(a), _none(vm), prev, ref, js_null(), js_null()); }
+    if parent.tag == Tag.Select || parent.tag == Tag.Optgroup { for c in list.items() { if is_tag(c, Tag.Option) && form_chosen(c) { _option_came(c); } } }
+    if (parent.flags & NF.InDoc) == 0 || parent.doc != jb.p.doc { return; }
+    jb_style_text(parent);
+    for c in list.items() {
+        if c.type_ != NodeType.Element { if c.type_ == NodeType.Text && is_tag(parent, Tag.Script) { jb_script_ready(vm, parent); } continue; }
+        page_node_added(jb.p, c);
+        if jb.customs.len > 0 { _customs(vm, c, 0); }
+        if c.first == null && c.shadow == null && !is_tag(c, Tag.Script) { continue; }
+        var found: Vec<*Node>;
+        for var x = c; x != null; x = deep_next(x, c) { if is_tag(x, Tag.Script) && (x.flags & NF.ScriptRan) == 0 { found.push(x); } }
+        for x in found.items() { jb_script_ready(vm, x); }
+        found.free();
+    }
+}
+fn _insert(vm: *Vm, parent: *Node, n: *Node, ref: *Node) -> bool {
+    if !_may_insert(vm, parent, n, ref, null) { return false; }
+    _place(vm, parent, n, ref == n ? n.next : ref);
+    return true;
+}
+fn _replace_all(vm: *Vm, parent: *Node, n: *Node) {          // all children by n (may be null)
+    if jb.observers > 0 || jb.customs.len > 0 || jb_ranges() { while parent.first != null { _take(vm, parent.first); } }
+    else { if parent.first != null && (parent.flags & NF.InDoc) != 0 { for var c = parent.first; c != null; c = c.next { _focus_leaves(c); } } while parent.last != null { dom_remove(parent.last); } jb_style_text(parent); }
+    if n != null { _place(vm, parent, n, null); }
+}
+
+// ---- scripts added by scripts ------------------------------------------------------------------------------------
+fn js_runnable(n: *Node) -> bool {               // is the type of this <script> one we run?
+    if n.doc.page != null && !n.doc.scripting { return false; }          // a frame with sandbox and without allow-scripts
+    let a = attr_find(n, At.Type);
+    if attr_has(n, name_id("nomodule")) && (a == null || !str_eq_fold(str_trim(a.value), "module")) { return false; }        // it is for engines without modules
+    var t: str = a == null ? "" : str_trim(a.value);
+    if a == null { let l = attr_find(n, name_id("language")); if l == null || l.value.len == 0 { return true; } return str_eq_fold(l.value, "javascript") || str_starts(l.value, "JavaScript") || str_starts(l.value, "javascript"); }
+    if t.len == 0 { return a.value.len == 0; }
+    let k = str_find_char(t, ';', 0);
+    if k >= 0 { t = str_trim(t[..k]); }
+    for w in ["text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript", "text/jscript", "text/x-javascript", "module", "importmap"] { if str_eq_fold(t, w) { return true; } }
+    return false;
+}
+fn jb_script_ready(vm: *Vm, n: *Node) {          // a <script> in the document that did not come from the parser
+    if (n.flags & (NF.ScriptRan | NF.InDoc)) != NF.InDoc || !js_runnable(n) { return; }
+    let src = attr_find(n, At.Src); let kind = str_trim(attr_get(n, At.Type));
+    if (str_eq_fold(kind, "module") && (src != null || n.first != null)) || str_eq_fold(kind, "importmap") { page_module(jb.p, n); return; }
+    if src == null {
+        var sb: StrBuf; dom_text(n, &sb);
+        if sb.len > 0 { n.flags |= NF.ScriptRan; js_run_script(jb.p, n, sb.str(), n.doc.url, 1); }
+        sb.free();
+        return;
+    }
+    n.flags |= NF.ScriptRan;
+    let u = url_join(n.doc.base, src.value); defer free(u);
+    if u.len == 0 { js_event(jb.p, n, "error", null); return; }
+    if !attr_has(n, At.Async) && jb_in_order(n) { jb.queue.push(JbScript { n: n }); }
+    page_request(jb.p, u, "GET", "", "", _script_loaded, n);
+}
+// Scripts made by scripts run as soon as they arrive, unless async = false was set on them: then in the order of insertion.
+fn jb_in_order(n: *Node) -> bool { return (n.flags & NF.ParserMade) != 0 || (n.wrapper != null && !is_undef(jb_cached(n.wrapper as *Obj, Jk.Sync))); }
+fn _script_loaded(p: *Page, r: *Resource) {
+    let n = r.ctx as *Node;
+    if p.vm == null || jb == null || n.doc != p.doc { return; }
+    let ok = r.error == 0 && r.status >= 200 && r.status < 300; var sb: StrBuf; defer sb.free();
+    if ok { html_decode(r.body.items(), r.type_, &sb); }
+    for &q in jb.queue.items() { if q.n == n && q.state == 0 { q.state = ok ? 1 : 2; q.text = str_dup(sb.str()); q.url = str_dup(r.url); _run_queue(p); return; } }
+    _run_loaded(p, n, ok, sb.str(), r.url);
+}
+fn _run_loaded(p: *Page, n: *Node, ok: bool, text: str, url: str) {
+    if ok { js_run_script(p, n, text, url, 1); }
+    if p.vm != null { js_event(p, n, ok ? "load" : "error", null); }
+}
+fn _run_queue(p: *Page) {
+    while jb != null && jb.queue.len > 0 && jb.queue.get(0).state != 0 {
+        let q = jb.queue.get(0);
+        jb.queue.remove(0);
+        _run_loaded(p, q.n, q.state == 1, q.text, q.url);
+        free(q.text); free(q.url);
+    }
+}
+// Runs a classic script with document.currentScript set (n may be null). text is copied by the engine.
+fn js_run_script(p: *Page, n: *Node, text: str, url: str, line: i32) {
+    let vm = p.vm as *Vm;
+    if vm == null || !p.doc.scripting { return; }
+    let old = jb.script;
+    jb.script = n;
+    jb_enter();
+    if jb.customs.len > 0 { jb_upgrade(vm); }
+    let v = eval_script(vm, text, url, line);
+    if is_exc(v) { jb_report(vm); }
+    jb.script = old;
+    jb_leave(vm);
+}
+// ---- modules, for the page: see page_module.tlw
+fn js_module(p: *Page, url: str, text: str, fetch: bool) -> i32 {
+    let vm = p.vm as *Vm;
+    if vm == null || jb == null { return 0; }
+    jb_enter(); let id = fetch ? module_open(vm, url) : module_inline(vm, text, url, 1); jb_leave(vm);
+    return id;
+}
+fn js_module_state(p: *Page, id: i32) -> i32 { return p.vm == null || id == 0 ? 2 : module_state(p.vm as *Vm, id); }
+fn js_module_run(p: *Page, id: i32, bad: bool) {
+    let vm = p.vm as *Vm;
+    if vm == null || jb == null || id == 0 { return; }
+    let old = jb.script; jb.script = null;
+    jb_enter();
+    if jb.customs.len > 0 { jb_upgrade(vm); }
+    if bad { vm.exc = module_error(vm, id); jb_report(vm); } else if is_exc(module_run(vm, id)) { jb_report(vm); }
+    jb.script = old;
+    jb_leave(vm);
+}
+fn js_import_map(p: *Page, n: *Node, text: str) { let vm = p.vm as *Vm; if vm == null || jb == null { return; } jb_enter(); let ok = module_map(vm, text); jb_leave(vm); if !ok { js_event(p, n, "error", null); } }
+var more_at: i32;                                // where bind_more.js is among the parts of the library
+fn js_event(p: *Page, target: *Node, name: str, init: *EventInit) -> bool {      // see bind.tlw
+    let vm = p.vm as *Vm;
+    if vm == null || jb == null { return true; }
+    let k = atom(name);
+    if jb_submitter != null && name == "close" && is_tag(target, Tag.Dialog) && attr_has(jb_submitter, At.Value) {     // closed by a button: its value is the answer
+        if jb_lib_load(vm, more_at) && !is_exc(jb_hook(vm, "closing", [js_wrap(vm, target), js_text(attr_get(jb_submitter, At.Value))])) {} else { jb_report(vm); }
+    }
+    if !jb_heard(vm, target, k) { return true; }
+    let ev = jb_make_event(vm, name, init);
+    jb_enter();
+    let r = jb_dispatch(vm, target == null ? vm.global : as_obj(js_wrap(vm, target)), ev);
+    jb_leave(vm);
+    return r;
+}
+
+// ---- custom elements --------------------------------------------------------------------------------------------------
+fn _custom_of(tag: i32) -> *JbCustom { for &c in jb.customs.items() { if c.tag == tag { return c; } } return null; }
+fn _customs(vm: *Vm, top: *Node, what: i32) {    // 0 connected, 1 disconnected: for top and all below
+    var list: Vec<*Node>; defer list.free();
+    for var x = top; x != null; x = deep_next(x, top) { if x.type_ == NodeType.Element && x.ns == Ns.Html && x.tag > At.Last && _custom_of(x.tag) != null { list.push(x); } }
+    for x in list.items() {
+        let c = _custom_of(x.tag);
+        if c == null { continue; }
+        if (x.flags & NF.Defined) == 0 { if what == 0 { _upgrade(vm, x, c); } continue; }
+        if callable(c.on[what]) { jb_call(vm, c.on[what], js_wrap(vm, x), null); }
+    }
+}
+fn _upgrade(vm: *Vm, n: *Node, c: *JbCustom) {   // turns a plain element into an instance of its class
+    n.flags |= NF.Defined;
+    let old = jb.upgrading;
+    jb.upgrading = n;
+    jb_enter();
+    let ctor = c.ctor;
+    let r = construct(vm, ctor, null, ctor);
+    jb.upgrading = old;
+    if is_exc(r) { jb_report(vm); jb_leave(vm); return; }
+    dom_changed(n);                              // :defined
+    for var a = n.attrs; a != null; a = a.next { _custom_attr(vm, n, a.name, null, false, a.value, true); }
+    let c2 = _custom_of(n.tag);
+    if (n.flags & NF.InDoc) != 0 && c2 != null && callable(c2.on[0]) { jb_call(vm, c2.on[0], js_wrap(vm, n), null); }
+    jb_leave(vm);
+}
+fn _custom_attr(vm: *Vm, n: *Node, name: i32, old: str, had: bool, value: str, has: bool) {
+    let c = _custom_of(n.tag);
+    if c == null || (n.flags & NF.Defined) == 0 || !callable(c.on[2]) { return; }
+    var wanted = false;
+    for x in c.attrs.items() { if x == name { wanted = true; } }
+    if wanted { jb_call(vm, c.on[2], js_wrap(vm, n), [js_text(name_of(name)), had ? js_text(old) : js_null(), has ? js_text(value) : js_null(), js_null()]); }
+}
+fn jb_upgrade(vm: *Vm) {                         // elements the parser made since the last time
+    let d = jb.p.doc;
+    if d == null || jb.customs.len == 0 || jb.custom_seen == d.version { return; }
+    jb.custom_seen = d.version;
+    var list: Vec<*Node>; defer list.free();
+    for var x = d.root; x != null; x = deep_next(x, d.root) { if x.type_ == NodeType.Element && x.tag > At.Last && (x.flags & NF.Defined) == 0 && x.ns == Ns.Html && _custom_of(x.tag) != null { list.push(x); } }
+    for x in list.items() { if (x.flags & NF.Defined) == 0 { _upgrade(vm, x, _custom_of(x.tag)); } }
+}
+// N.define(name, class, [connected, disconnected, attributeChanged, adopted], observed attributes)
+fn _define(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, args[0], &sb) { return exc(); }
+    var c = JbCustom { tag: name_id(sb.str()), ctor: args[1] };
+    c.proto = get(vm, args[1], k_prototype);
+    let on = as_obj(args[2]).elems; let names = as_obj(args[3]);
+    for i in 0..4 { c.on[i] = on[i]; }
+    for i in 0..names.elen { let id = jb_attr_name(vm, null, names.elems[i]); if id < 0 { return exc(); } c.attrs.push(id); }
+    jb.customs.push(c);
+    jb.custom_seen = -1;
+    jb_upgrade(vm);
+    return undef();
+}
+fn jb_element_ctor(vm: *Vm, this: Val, args: []Val) -> Val {   // HTMLElement(): only for classes of custom elements
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    let nt = vm.new_target;
+    for &c in jb.customs.items() {
+        if !same_bits(c.ctor, nt) { continue; }
+        var n = jb.upgrading;
+        jb.upgrading = null;
+        if n == null { n = elem_new(jb.p.doc, c.tag); }
+        let tag = c.tag;
+        let proto = get(vm, nt, k_prototype);
+        if is_exc(proto) { return proto; }
+        let w = js_wrap(vm, n);
+        n.flags |= NF.Defined;
+        if is_obj(proto) { set_proto(as_obj(w), as_obj(proto)); }
+        return w;
+    }
+    return throw_type(vm, "Illegal constructor");
+}
+
+// ---- after an attribute changed ----------------------------------------------------------------------------------------------
+fn _attr_changed(vm: *Vm, n: *Node, name: i32, old: str, had: bool, value: str) {
+    if jb.observers > 0 { _mutated(vm, "attributes", n, _none(vm), _none(vm), null, null, js_text(name_of(name)), had ? js_text(old) : js_null()); }
+    if n.tag > At.Last && jb.customs.len > 0 { let a = attr_find(n, name); _custom_attr(vm, n, name, old, had, value, a != null); }
+    if n.ns == Ns.Svg && n.doc == jb.p.doc && (name == At.Href || name == name_id("xlink:href")) { page_node_added(jb.p, n); return; }
+    if n.ns != Ns.Html || n.doc != jb.p.doc { return; }
+    if n.doc.slots_dirty { _slots_soon(vm, n.doc); }
+    if n.tag == Tag.Iframe && (n.flags & NF.InDoc) != 0 && name == name_id("srcdoc") { page_node_added(jb.p, n); return; }
+    match name {
+        At.Src, At.Href, At.Rel, At.Media => {
+            match n.tag {
+                Tag.Img => { if name == At.Src { page_node_added(jb.p, n); } }
+                Tag.Script => { if name == At.Src { jb_script_ready(vm, n); } }
+                Tag.Audio => { if name == At.Src { jb_sound_ready(vm, n); } }
+                Tag.Link, Tag.Iframe, Tag.Video, Tag.Input => { if (n.flags & NF.InDoc) != 0 { page_node_added(jb.p, n); } }
+                else => {}
+            }
+        }
+        At.Width, At.Height => { if n.tag == Tag.Canvas { jb_canvas_size(vm, n); } }
+        At.Open => { if n.tag == Tag.Details && jb_heard(vm, n, atom("toggle")) { jb_later(vm, closure(vm, "toggle", 0, _event_task, js_wrap(vm, n))); } }
+        else => {}
+    }
+}
+var jb_canvas_size: fn(*Vm, *Node);              // <canvas width height> were set: a new, empty picture
+fn _event_task(vm: *Vm, this: Val, args: []Val) -> Val {     // sends the event named like the function to the element in its data
+    let f = vm.callee; let n = js_node(func_data(f).data); let i = own_find(f, k_name); var sb: StrBuf;
+    str_out(as_str(f.slots[i]), &sb); js_event(jb.p, n, sb.str(), null); sb.free();
+    return undef();
+}
+// Sound is never fetched or heard. Pages that wait for it are told that it is there.
+fn jb_sound_ready(vm: *Vm, n: *Node) { for s in ["loadstart", "durationchange", "loadedmetadata", "loadeddata", "canplay", "canplaythrough"] { jb_later(vm, closure(vm, s, 0, _event_task, js_wrap(vm, n))); } }
+
+// ---- copying ---------------------------------------------------------------------------------------------------------------------
+fn _copy_one(n: *Node, d: *Doc) -> *Node {
+    let c = node_new(d, n.type_);
+    c.tag = n.tag; c.ns = n.ns; c.text = d.arena.dup(n.text);
+    c.flags = n.flags & (NF.ScriptRan | NF.ParserMade);
+    var link = &c.attrs;
+    for var a = n.attrs; a != null; a = a.next {
+        let b = arena_new(&d.arena, null as *Attr);
+        b.name = a.name; b.value = d.arena.dup(a.value);
+        *link = b; link = &b.next;
+        attr_names(c, b.name, b.value);
+    }
+    if n.form != null && n.form.dirty && is_tag(n, Tag.Input) { let f = form_state(c); f.dirty = true; f.checked = n.form.checked; f.value.add(n.form.value.str()); }
+    return c;
+}
+fn jb_clone(n: *Node, d: *Doc, deep: bool) -> *Node {
+    let out = _copy_one(n, d);
+    if !deep { return out; }
+    if n.content != null { out.content = jb_clone(n.content, d, true); }
+    var from = n; var to = out;                  // walks both trees side by side
+    loop {
+        if from.first != null { from = from.first; }
+        else {
+            while from != n && from.next == null { from = from.parent; to = to.parent; }
+            if from == n { return out; }
+            from = from.next; to = to.parent;
+        }
+        let c = _copy_one(from, d);
+        if from.content != null { c.content = jb_clone(from.content, d, true); }
+        dom_append(to, c);
+        to = c;
+    }
+}
+
+// ---- Node -------------------------------------------------------------------------------------------------------------------------------
+fn _near(vm: *Vm, this: Val, args: []Val) -> Val {           // links to other nodes
+    let what = as_int(fn_data(vm)); let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    var r: *Node = null;
+    match what {
+        0 => { r = n.parent; }
+        1 => { r = is_elem(n.parent) ? n.parent : null; }
+        2 => { r = n.first; }
+        3 => { r = n.last; }
+        4 => { r = n.prev; }
+        5 => { r = n.next; }
+        6 => { r = n.type_ == NodeType.Document ? null : _owner(vm, n).root; }
+        7 => { r = n.first; while r != null && r.type_ != NodeType.Element { r = r.next; } }
+        8 => { r = n.last; while r != null && r.type_ != NodeType.Element { r = r.prev; } }
+        9 => { r = n.prev; while r != null && r.type_ != NodeType.Element { r = r.prev; } }
+        else => { r = n.next; while r != null && r.type_ != NodeType.Element { r = r.next; } }
+    }
+    return js_wrap(vm, r);
+}
+// What a <template> holds belongs to a document of its own, where nothing is loaded and nothing runs.
+fn _owner(vm: *Vm, n: *Node) -> *Doc {
+    if (n.flags & NF.InDoc) != 0 { return n.doc; }
+    var x = n; while x.parent != null { x = x.parent; }
+    if x.type_ != NodeType.Fragment || x.scroll_x != JB_CONTENT { return n.doc; }
+    if jb.inert == null { jb.inert = jb_parse_doc(vm, ""); }
+    return jb.inert;
+}
+const JB_CONTENT = 0x7E3;                        // in scroll_x of a template's fragment, which has no other use for it
+fn _node_type(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return js_int(n.type_); }
+var _tag_text: [Tag.Last]*Str;                   // "DIV" and so on, made once
+fn _tag_name(vm: *Vm, n: *Node) -> Val {
+    if n.ns != Ns.Html { return js_text(html_name(n.tag, n.ns)); }
+    if n.tag < Tag.Last && _tag_text[n.tag] != null { return js_str(_tag_text[n.tag]); }
+    var sb: StrBuf; defer sb.free();
+    for c in name_of(n.tag) { sb.add_byte(to_upper(c)); }
+    if n.tag >= Tag.Last { return js_text(sb.str()); }
+    _tag_text[n.tag] = keep_key(sb.str()) as *Str;
+    return js_str(_tag_text[n.tag]);
+}
+fn _node_name(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    match n.type_ { NodeType.Element => return _tag_name(vm, n), NodeType.Text => return js_text("#text"), NodeType.Comment => return js_text("#comment"), NodeType.Document => return js_text("#document"), NodeType.Doctype => return js_text(n.text), else => {} }
+    return js_text("#document-fragment");
+}
+fn _is_data(n: *Node) -> bool { return n.type_ == NodeType.Text || n.type_ == NodeType.Comment; }
+fn _node_value(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return _is_data(n) ? js_text(n.text) : js_null(); }
+fn _set_data(vm: *Vm, n: *Node, s: str) {
+    if jb_ranges() { jb_range_text(n, 0, jb_units(n.text), jb_units(s)); }
+    _put_data(vm, n, s);
+}
+fn _put_data(vm: *Vm, n: *Node, s: str) {
+    let old = n.text;
+    text_set(n, s); jb_style_text(n.parent);
+    if jb.observers > 0 { _mutated(vm, "characterData", n, _none(vm), _none(vm), null, null, js_null(), js_text(old)); }
+}
+fn _set_node_value(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || (!is_nullish(arg(args, 0)) && !to_utf8(vm, args[0], &sb)) { return exc(); }
+    if _is_data(n) { _set_data(vm, n, sb.str()); }
+    return undef();
+}
+fn _text_content(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    if n.type_ == NodeType.Document || n.type_ == NodeType.Doctype { return js_null(); }
+    if _is_data(n) { return js_text(n.text); }
+    if n.first == null { return js_str(str_empty); }
+    if n.first == n.last && n.first.type_ == NodeType.Text { return js_text(n.first.text); }
+    var sb: StrBuf; dom_text(n, &sb);
+    return js_buf(&sb);
+}
+fn _set_text_content(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || (!is_nullish(arg(args, 0)) && !to_utf8(vm, args[0], &sb)) { return exc(); }
+    if _is_data(n) { _set_data(vm, n, sb.str()); }
+    else if n.type_ == NodeType.Element || n.type_ == NodeType.Fragment {
+        // the usual case, a counter or label being updated: reuse the text node when nobody can tell
+        if jb.observers == 0 && !jb_ranges() && n.first != null && n.first == n.last && n.first.type_ == NodeType.Text && n.first.wrapper == null && sb.len > 0 { if n.first.text != sb.str() { text_set(n.first, sb.str()); } jb_style_text(n); return undef(); }
+        _replace_all(vm, n, sb.len > 0 ? text_new(n.doc, sb.str()) : null);
+    }
+    return undef();
+}
+fn _child_nodes(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return jb_list(vm, Lk.ChildNodes, n, 0, 0, null); }
+fn _is_connected(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return js_bool((n.flags & NF.InDoc) != 0); }
+fn _base_uri(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return js_text(n.doc.base); }
+fn _append_child(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = jb_node(vm, this);
+    if p == null { return exc(); }
+    let n = jb_node_arg(vm, args, 0);
+    if n == null || !_insert(vm, p, n, null) { return exc(); }
+    return args[0];
+}
+fn _insert_before(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = jb_node(vm, this);
+    if p == null || !jb_need(vm, args, 2) { return exc(); }
+    let n = jb_node_arg(vm, args, 0);
+    if n == null { return exc(); }
+    let ref = is_nullish(args[1]) ? null : jb_node_arg(vm, args, 1);
+    if (ref == null && !is_nullish(args[1])) || !_insert(vm, p, n, ref) { return exc(); }
+    return args[0];
+}
+fn _remove_child(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = jb_node(vm, this);
+    if p == null { return exc(); }
+    let n = jb_node_arg(vm, args, 0);
+    if n == null { return exc(); }
+    if n.parent != p { return jb_throw(vm, "NotFoundError", "The node to be removed is not a child of this node"); }
+    _take(vm, n);
+    return args[0];
+}
+fn _replace_child(vm: *Vm, this: Val, args: []Val) -> Val {
+    let p = jb_node(vm, this);
+    if p == null { return exc(); }
+    let n = jb_node_arg(vm, args, 0); if n == null { return exc(); }
+    let old = jb_node_arg(vm, args, 1); if old == null { return exc(); }
+    if !_may_insert(vm, p, n, null, old) { return exc(); }
+    if old.parent != p { return jb_throw(vm, "NotFoundError", "The node to be replaced is not a child of this node"); }
+    if n == old { return args[1]; }
+    var ref = old.next;
+    if ref == n { ref = n.next; }
+    _take(vm, old);
+    _place(vm, p, n, ref);
+    return args[1];
+}
+fn _clone_node(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    if n.type_ == NodeType.Document { let d = _new_doc(vm, n.doc.url); if to_bool(arg(args, 0)) { for var c = n.first; c != null; c = c.next { dom_append(d.root, jb_clone(c, d, true)); } } return js_wrap(vm, d.root); }
+    let c = jb_clone(n, n.doc, to_bool(arg(args, 0)));
+    if jb.customs.len > 0 { _customs_made(vm, c); }
+    return js_wrap(vm, c);
+}
+fn _customs_made(vm: *Vm, top: *Node) {          // copies of custom elements get their class at once
+    for var x = top; x != null; x = dom_next(x, top, false) { if x.type_ == NodeType.Element && x.tag > At.Last && x.ns == Ns.Html && (x.flags & NF.Defined) == 0 { let c = _custom_of(x.tag); if c != null { _upgrade(vm, x, c); } } }
+}
+fn _contains(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } let o = js_node(arg(args, 0)); return js_bool(o != null && dom_contains(n, o)); }
+fn _has_children(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return js_bool(n.first != null); }
+fn _is_same(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(is_obj(this) && same_bits(this, arg(args, 0))); }
+fn _root_node(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } var r = jb_top(n); if is_obj(arg(args, 0)) { let v = get(vm, args[0], keep_key("composed")); if is_exc(v) { return v; } if to_bool(v) { while r.host != null { r = jb_top(r.host); } } } return js_wrap(vm, r); }
+fn _equal_one(a: *Node, b: *Node) -> bool {
+    if a.type_ != b.type_ || a.tag != b.tag || a.ns != b.ns || a.text != b.text { return false; }
+    var k = 0;
+    for var x = a.attrs; x != null; x = x.next { let y = attr_find(b, x.name); if y == null || y.value != x.value { return false; } k++; }
+    for var y = b.attrs; y != null; y = y.next { k--; }
+    return k == 0;
+}
+fn _is_equal(vm: *Vm, this: Val, args: []Val) -> Val {
+    let a = jb_node(vm, this);
+    if a == null { return exc(); }
+    let b = js_node(arg(args, 0));
+    if b == null { return js_bool(false); }
+    var x = a; var y = b;
+    loop {
+        if !_equal_one(x, y) || (x.first == null) != (y.first == null) { return js_bool(false); }
+        if x.first != null { x = x.first; y = y.first; continue; }
+        while x != a && x.next == null { if y.next != null { return js_bool(false); } x = x.parent; y = y.parent; }
+        if x == a { return js_bool(true); }
+        if y.next == null { return js_bool(false); }
+        x = x.next; y = y.next;
+    }
+}
+fn _compare(vm: *Vm, this: Val, args: []Val) -> Val {        // compareDocumentPosition
+    let a = jb_node(vm, this);
+    if a == null { return exc(); }
+    let b = jb_node_arg(vm, args, 0);
+    if b == null { return exc(); }
+    if a == b { return js_int(0); }
+    if jb_top(a) != jb_top(b) { return js_int(1 + 32 + ((a as i32) < b as i32 ? 4 : 2)); }
+    if dom_contains(b, a) { return js_int(8 + 2); }
+    if dom_contains(a, b) { return js_int(16 + 4); }
+    return js_int(jb_before(a, b) ? 4 : 2);
+}
+fn jb_before(a: *Node, b: *Node) -> bool {       // is a before b in document order? Neither contains the other
+    var da = 0; var db = 0;
+    for var x = a; x != null; x = x.parent { da++; } for var x = b; x != null; x = x.parent { db++; }
+    var x = a; var y = b;
+    while da > db { x = x.parent; da--; } while db > da { y = y.parent; db--; }
+    if x == y { return x == a; }
+    while x.parent != y.parent { x = x.parent; y = y.parent; }
+    while x != null { if x == y { return true; } x = x.next; }
+    return false;
+}
+fn _normalize(vm: *Vm, this: Val, args: []Val) -> Val {
+    let top = jb_node(vm, this);
+    if top == null { return exc(); }
+    var x = dom_next(top, top, false);
+    while x != null {
+        let next = dom_next(x, top, false);
+        if x.type_ != NodeType.Text { x = next; continue; }
+        if x.text.len == 0 { _take(vm, x); x = next; continue; }
+        if x.next == null || x.next.type_ != NodeType.Text { x = next; continue; }
+        var sb: StrBuf; sb.add(x.text);
+        while x.next != null && x.next.type_ == NodeType.Text { if jb_ranges() { jb_range_joined(x, jb_units(sb.str()), x.next); } sb.add(x.next.text); _take(vm, x.next); }
+        _put_data(vm, x, sb.str());
+        sb.free();
+        x = dom_next(x, top, false);
+    }
+    return undef();
+}
+fn _ns_text(ns: i32) -> str { return ns == Ns.Svg ? "http://www.w3.org/2000/svg" : ns == Ns.Math ? "http://www.w3.org/1998/Math/MathML" : "http://www.w3.org/1999/xhtml"; }
+fn _lookup_ns(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    if !is_nullish(arg(args, 0)) { return js_null(); }
+    let e = n.type_ == NodeType.Element ? n : n.type_ == NodeType.Document ? n.doc.html : n.parent;
+    return is_elem(e) ? js_text(_ns_text(e.ns)) : js_null();
+}
+const _NODE: []Fd = [
+    Fd { name: "nodeType", argc: -1, f: _node_type, set: null }, Fd { name: "nodeName", argc: -1, f: _node_name, set: null }, Fd { name: "nodeValue", argc: -1, f: _node_value, set: _set_node_value },
+    Fd { name: "textContent", argc: -1, f: _text_content, set: _set_text_content }, Fd { name: "childNodes", argc: -1, f: _child_nodes, set: null }, Fd { name: "isConnected", argc: -1, f: _is_connected, set: null },
+    Fd { name: "baseURI", argc: -1, f: _base_uri, set: null },
+    Fd { name: "appendChild", argc: 1, f: _append_child, set: null }, Fd { name: "insertBefore", argc: 2, f: _insert_before, set: null }, Fd { name: "removeChild", argc: 1, f: _remove_child, set: null },
+    Fd { name: "replaceChild", argc: 2, f: _replace_child, set: null }, Fd { name: "cloneNode", argc: 0, f: _clone_node, set: null }, Fd { name: "contains", argc: 1, f: _contains, set: null },
+    Fd { name: "hasChildNodes", argc: 0, f: _has_children, set: null }, Fd { name: "isSameNode", argc: 1, f: _is_same, set: null }, Fd { name: "isEqualNode", argc: 1, f: _is_equal, set: null },
+    Fd { name: "getRootNode", argc: 0, f: _root_node, set: null }, Fd { name: "compareDocumentPosition", argc: 1, f: _compare, set: null }, Fd { name: "normalize", argc: 0, f: _normalize, set: null },
+    Fd { name: "lookupNamespaceURI", argc: 1, f: _lookup_ns, set: null }
+];
+
+// ---- CharacterData ---------------------------------------------------------------------------------------------------------------------------
+fn _this_data(vm: *Vm, v: Val) -> *Node { if jb_is(v, Hc.Node) { let n = as_obj(v).data as *Node; if _is_data(n) { return n; } } jb_illegal(vm); return null; }
+fn _data_length(vm: *Vm, this: Val, args: []Val) -> Val { let n = _this_data(vm, this); if n == null { return exc(); } return js_int(jb_units(n.text)); }
+// appendData, insertData, deleteData, replaceData, substringData (fn data 0-4)
+fn _edit_data(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let n = _this_data(vm, this);
+    if n == null { return exc(); }
+    let len = jb_units(n.text);
+    var at = len; var count = 0;
+    if what > 0 {
+        var a: f64; var c = 0.0;
+        if !jb_need(vm, args, what == 3 ? 3 : 2) || !to_int(vm, args[0], &a) { return exc(); }
+        if what != 1 && !to_int(vm, args[1], &c) { return exc(); }
+        if a < 0 { a += 4294967296.0; } if c < 0 { c += 4294967296.0; }
+        if a > len { return jb_throw(vm, "IndexSizeError", "The offset is larger than the length of the text"); }
+        at = a as i32; count = min(c, len - at) as i32;
+    }
+    let x = jb_byte_at(n.text, at); let y = jb_byte_at(n.text, at + count);
+    if what == 4 { return js_text(n.text[x..y]); }
+    var sb: StrBuf; defer sb.free();
+    sb.add(n.text[..x]);
+    if what != 2 && !to_utf8(vm, arg(args, what == 3 ? 2 : what), &sb) { return exc(); }
+    if jb_ranges() { jb_range_text(n, at, count, jb_units(sb.str()[x..])); }
+    sb.add(n.text[y..]);
+    _put_data(vm, n, sb.str());
+    return undef();
+}
+fn _split_text(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = _this_data(vm, this); var a: i32;
+    if n == null || !to_i32(vm, arg(args, 0), &a) { return exc(); }
+    if a < 0 || a > jb_units(n.text) { return jb_throw(vm, "IndexSizeError", "The offset is larger than the length of the text"); }
+    let k = jb_byte_at(n.text, a);
+    let t = text_new(n.doc, n.text[k..]);
+    if n.parent != null { _place(vm, n.parent, t, n.next); }
+    if jb_ranges() { jb_range_split(n, a, t); }
+    _put_data(vm, n, n.text[..k]);
+    return js_wrap(vm, t);
+}
+fn _whole_text(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = _this_data(vm, this);
+    if n == null { return exc(); }
+    var x = n; while x.prev != null && x.prev.type_ == NodeType.Text { x = x.prev; }
+    var sb: StrBuf;
+    while x != null && x.type_ == NodeType.Text { sb.add(x.text); x = x.next; }
+    return js_buf(&sb);
+}
+fn _text_ctor(vm: *Vm, this: Val, args: []Val) -> Val {      // new Text(s), new Comment(s), new DocumentFragment() (fn data: node type)
+    let t = as_int(fn_data(vm)); var sb: StrBuf; defer sb.free();
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    if args.len > 0 && !is_undef(args[0]) && !to_utf8(vm, args[0], &sb) { return exc(); }
+    let n = node_new(jb.p.doc, t);
+    if t != NodeType.Fragment { n.text = n.doc.arena.dup(sb.str()); }
+    return js_wrap(vm, n);
+}
+
+// ---- inserting several things: append, prepend, before, after, replaceWith, replaceChildren ----------------------------------------
+fn _gather(vm: *Vm, d: *Doc, args: []Val) -> *Node {         // nodes and texts → one node or a fragment; null: exception
+    if args.len == 1 && js_node(args[0]) != null { return js_node(args[0]); }
+    let f = node_new(d, NodeType.Fragment);
+    for a in args {
+        var n = js_node(a);
+        if n == null { var sb: StrBuf; if !to_utf8(vm, a, &sb) { sb.free(); return null; } n = text_new(d, sb.str()); sb.free(); }
+        if !_insert(vm, f, n, null) { return null; }
+    }
+    return f;
+}
+fn _in_args(args: []Val, n: *Node) -> bool { for a in args { if js_node(a) == n { return true; } } return false; }
+fn _put_many(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let n = jb_node(vm, this);
+    if n == null { return exc(); }
+    if what >= 3 {                               // around n
+        let p = n.parent;
+        if p == null { return undef(); }
+        var prev = n.prev; while prev != null && _in_args(args, prev) { prev = prev.prev; }
+        var next = n.next; while next != null && _in_args(args, next) { next = next.next; }
+        if args.len == 0 { if what == 5 { _take(vm, n); } return undef(); }
+        let x = _gather(vm, n.doc, args);
+        if x == null { return exc(); }
+        if what == 3 { let ref = prev == null ? p.first : prev.next; if !_insert(vm, p, x, ref) { return exc(); } }
+        else if what == 4 { if !_insert(vm, p, x, next) { return exc(); } }
+        else {
+            if !_may_insert(vm, p, x, null, n) { return exc(); }
+            if n.parent == p { let ref = n.next == x ? x.next : n.next; if x != n { _take(vm, n); _place(vm, p, x, ref); } }
+            else { _place(vm, p, x, next); }
+        }
+        return undef();
+    }
+    if args.len == 0 && what < 2 { return undef(); }
+    var x: *Node = null;
+    if args.len > 0 { x = _gather(vm, n.doc, args); if x == null { return exc(); } }
+    if what == 0 { if !_insert(vm, n, x, null) { return exc(); } }
+    else if what == 1 { if !_insert(vm, n, x, n.first) { return exc(); } }
+    else { if x != null && !_may_insert(vm, n, x, null, null) { return exc(); } if x != null && x.parent != null { _take(vm, x); } _replace_all(vm, n, x); }
+    return undef();
+}
+fn _remove(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } _take(vm, n); return undef(); }
+
+// ---- finding ------------------------------------------------------------------------------------------------------------------------------
+var _sels: Map<str, *Sel>;                       // parsed selectors of this page
+fn jb_selector(vm: *Vm, d: *Doc, v: Val) -> *Sel {           // null: exception
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, v, &sb) { return null; }
+    let p = _sels.get(sb.str());
+    if p != null { return *p; }
+    let main = jb.p.doc;
+    let text = main.arena.dup(sb.str());
+    let s = sel_parse(main, text);
+    if s == null { var m: StrBuf; format(&m, "'", sb.str(), "' is not a valid selector"); jb_throw(vm, "SyntaxError", m.str()); m.free(); return null; }
+    if _sels.len > 4000 { _sels.clear(); }
+    _sels.put(text, s);
+    return s;
+}
+fn _query(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    let s = jb_selector(vm, n.doc, args[0]);
+    if s == null { return exc(); }
+    return js_wrap(vm, sel_first(s, n));
+}
+fn _query_all(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this);
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    let s = jb_selector(vm, n.doc, args[0]);
+    if s == null { return exc(); }
+    let o = jb_static(vm);
+    sel_all(s, n, jb_items(o));
+    return js_obj(o);
+}
+fn _matches(vm: *Vm, this: Val, args: []Val) -> Val {        // matches, closest (fn data 0, 1)
+    let closest = as_int(fn_data(vm)) == 1; let n = jb_elem(vm, this);
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    let s = jb_selector(vm, n.doc, args[0]);
+    if s == null { return exc(); }
+    if !closest { return js_bool(sel_match(s, n)); }
+    var x = n;
+    while is_elem(x) { if sel_match(s, x) { return js_wrap(vm, x); } x = x.parent; }
+    return js_null();
+}
+fn _by_tag(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || !jb_need(vm, args, 1) || !to_utf8(vm, args[args.len > 1 ? 1 : 0], &sb) { return exc(); }
+    jb_lower(&sb);
+    return jb_list(vm, Lk.Tag, n, sb.str() == "*" ? 0 : name_id(sb.str()), -1, null);
+}
+fn _by_tag_ns(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || !jb_need(vm, args, 2) || !to_utf8(vm, args[1], &sb) { return exc(); }
+    jb_lower(&sb);
+    var ns = -1;
+    if !is_nullish(args[0]) { var u: StrBuf; if !to_utf8(vm, args[0], &u) { return exc(); } ns = u.str() == "*" ? -1 : _ns_id(u.str()); u.free(); }
+    return jb_list(vm, Lk.Tag, n, sb.str() == "*" ? 0 : name_id(sb.str()), ns, null);
+}
+fn _by_class(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || !jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    var v: Vec<i32>; var i = 0;
+    loop { let w = jb_word(sb.str(), &i); if w.len == 0 { break; } v.push(name_any(w, n.doc.quirks)); }
+    let ids = new [v.len]i32; for k, x in v.items() { ids[k] = x; }
+    v.free();
+    return jb_list(vm, Lk.Class, n, 0, 0, ids);
+}
+fn _by_id(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_node(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || !jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    return js_wrap(vm, jb_by_id(n, sb.str()));
+}
+fn _children(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } return jb_list(vm, Lk.Children, n, 0, 0, null); }
+fn _child_count(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node(vm, this); if n == null { return exc(); } var k = 0; for var c = n.first; c != null; c = c.next { if c.type_ == NodeType.Element { k++; } } return js_int(k); }
+const _PARENT: []Fd = [                          // Document, DocumentFragment, Element
+    Fd { name: "children", argc: -1, f: _children, set: null }, Fd { name: "childElementCount", argc: -1, f: _child_count, set: null },
+    Fd { name: "querySelector", argc: 1, f: _query, set: null }, Fd { name: "querySelectorAll", argc: 1, f: _query_all, set: null }
+];
+const _FINDERS: []Fd = [Fd { name: "getElementsByTagName", argc: 1, f: _by_tag, set: null }, Fd { name: "getElementsByTagNameNS", argc: 2, f: _by_tag_ns, set: null }, Fd { name: "getElementsByClassName", argc: 1, f: _by_class, set: null }];
+
+// ---- Element -----------------------------------------------------------------------------------------------------------------------------------
+fn _get_tag(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } return _tag_name(vm, n); }
+fn _local_name(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } return js_text(html_name(n.tag, n.ns)); }
+fn _ns_uri(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } return js_text(_ns_text(n.ns)); }
+fn _null(vm: *Vm, this: Val, args: []Val) -> Val { return js_null(); }
+fn _class_list(vm: *Vm, this: Val, args: []Val) -> Val { return jb_token_list(vm, this, Jk.Classes, At.Class); }
+fn _set_class_list(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); var sb: StrBuf; defer sb.free(); if n == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); } jb_attr_set(vm, n, At.Class, sb.str()); return undef(); }
+fn _attributes(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    let old = jb_cached(as_obj(this), Jk.Attrs);
+    if is_obj(old) { return old; }
+    let o = jb_host(vm, Hc.Attrs, Jp.Attrs, n); o.c.flags |= OF.HostProps;
+    return jb_cache(as_obj(this), Jk.Attrs, js_obj(o));
+}
+fn _get_attribute(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    let id = jb_attr_name(vm, n, args[0]);
+    if id < 0 { return exc(); }
+    let a = attr_find(n, id);
+    return a == null ? js_null() : js_text(a.value);
+}
+fn _good_name(s: str) -> bool {
+    if s.len == 0 { return false; }
+    for c in s { if is_space(c) || c == '/' || c == '>' || c == '=' || c == 0 || c == '<' || c == '"' || c == 39 || c == ',' || c == '}' || c == '{' { return false; } }
+    return s[0] >= 0x80 || is_alpha(s[0]) || s[0] == '_' || s[0] == ':';
+}
+fn _set_attribute(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this); var k: StrBuf; var v: StrBuf; defer k.free(); defer v.free();
+    if n == null || !jb_need(vm, args, 2) || !to_utf8(vm, args[0], &k) { return exc(); }
+    let s = k.str();
+    var bad = s.len == 0;                        // names from templates (@click, 0, data-…) are fine as long as they could be written in HTML
+    for c in s { if is_space(c) || c == '/' || c == '>' || c == '=' || c == 0 { bad = true; } }
+    if bad { return jb_throw(vm, "InvalidCharacterError", "This is not a valid attribute name"); }
+    if !to_utf8(vm, args[1], &v) { return exc(); }
+    jb_lower(&k);
+    jb_attr_set(vm, n, name_id(k.str()), v.str());
+    return undef();
+}
+fn _plain_name(s: str) -> str { let k = str_find_char(s, ':', 0); return k > 0 && k + 1 < s.len && !str_starts(s, "xml") ? s[k + 1..] : s; }
+fn _attribute_ns(vm: *Vm, this: Val, args: []Val) -> Val {   // get, has, remove, set …NS (fn data 0-3): namespaces of attributes aren't kept
+    let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); var k: StrBuf; var v: StrBuf; defer k.free(); defer v.free();
+    if n == null || !jb_need(vm, args, 2) || !to_utf8(vm, args[1], &k) { return exc(); }
+    jb_lower(&k);
+    if k.len == 0 { return what == 3 ? jb_throw(vm, "InvalidCharacterError", "This is not a valid attribute name") : js_null(); }
+    var id = name_id(k.str());
+    if what == 3 { if !_good_name(k.str()) { return jb_throw(vm, "InvalidCharacterError", "This is not a valid attribute name"); } if !to_utf8(vm, arg(args, 2), &v) { return exc(); } jb_attr_set(vm, n, id, v.str()); return undef(); }
+    if !attr_has(n, id) { var q: StrBuf; format(&q, "xlink:", k.str()); if attr_has(n, name_id(q.str())) { id = name_id(q.str()); } q.free(); }
+    if what == 1 { return js_bool(attr_has(n, id)); }
+    if what == 2 { jb_attr_remove(vm, n, id); return undef(); }
+    let a = attr_find(n, id);
+    return a == null ? js_null() : js_text(a.value);
+}
+fn _remove_attribute(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null || !jb_need(vm, args, 1) { return exc(); } let id = jb_attr_name(vm, n, args[0]); if id < 0 { return exc(); } jb_attr_remove(vm, n, id); return undef(); }
+fn _has_attribute(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null || !jb_need(vm, args, 1) { return exc(); } let id = jb_attr_name(vm, n, args[0]); if id < 0 { return exc(); } return js_bool(attr_has(n, id)); }
+fn _has_attributes(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } return js_bool(n.attrs != null); }
+fn _toggle_attribute(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null || !jb_need(vm, args, 1) { return exc(); }
+    let id = jb_attr_name(vm, n, args[0]);
+    if id < 0 { return exc(); }
+    if id == 0 { return jb_throw(vm, "InvalidCharacterError", "This is not a valid attribute name"); }
+    let has = attr_has(n, id); let force = arg(args, 1);
+    let want = is_undef(force) ? !has : to_bool(force);
+    if want && !has { jb_attr_set(vm, n, id, ""); } else if !want && has { jb_attr_remove(vm, n, id); }
+    return js_bool(want);
+}
+fn _attribute_names(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } let r = arr_new(vm, 0); for var a = n.attrs; a != null; a = a.next { arr_push(r, js_text(html_name(a.name, n.ns))); } return js_obj(r); }
+fn _get_attribute_node(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } let id = jb_attr_name(vm, n, arg(args, 0)); if id < 0 { return exc(); } return attr_has(n, id) ? js_obj(jb_attr_new(vm, n, id)) : js_null(); }
+fn _set_attribute_node(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } return jb_attach_attr(vm, n, arg(args, 0)); }
+fn _remove_attribute_node(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } let v = arg(args, 0); if !jb_is(v, Hc.Attr) || as_obj(v).data != n { return jb_throw(vm, "NotFoundError", "This is not an attribute of the element"); } let o = as_obj(v); let x = attr_find(n, o.aux); if x != null { elem_put(o, 0, js_text(x.value), Pa.All); } o.data = null; jb_attr_remove(vm, n, o.aux); return v; }
+
+fn _inner_html(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } var sb: StrBuf; html_serialize(n, true, &sb); return js_buf(&sb); }
+fn _outer_html(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_elem(vm, this); if n == null { return exc(); } var sb: StrBuf; html_serialize(n, false, &sb); return js_buf(&sb); }
+// The markup becomes the children of a shadow root.
+fn jb_fill_root(vm: *Vm, root: *Node, markup: str) { _replace_all(vm, root, markup.len > 0 ? html_fragment(root.doc, root.host, markup) : null); }
+fn jb_content(n: *Node) -> *Node { if n.content == null { n.content = node_new(n.doc, NodeType.Fragment); } return n.content; }      // of a <template>
+fn _set_inner_html(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || (arg(args, 0).len != Vt.Null && !to_utf8(vm, arg(args, 0), &sb)) { return exc(); }
+    if is_tag(n, Tag.Template) { _replace_all(vm, jb_content(n), sb.len > 0 ? html_fragment(n.doc, n, sb.str()) : null); return undef(); }
+    _replace_all(vm, n, sb.len > 0 ? html_fragment(n.doc, n, sb.str()) : null);
+    return undef();
+}
+fn _set_outer_html(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this); var sb: StrBuf; defer sb.free();
+    if n == null || (arg(args, 0).len != Vt.Null && !to_utf8(vm, arg(args, 0), &sb)) { return exc(); }
+    let p = n.parent;
+    if p == null { return undef(); }
+    if p.type_ == NodeType.Document { return jb_throw(vm, "NoModificationAllowedError", "The root element can't be replaced this way"); }
+    let f = html_fragment(n.doc, is_elem(p) ? p : null, sb.str());
+    let ref = n.next;
+    _take(vm, n);
+    _place(vm, p, f, ref);
+    return undef();
+}
+fn _adjacent(vm: *Vm, this: Val, args: []Val) -> Val {       // insertAdjacentHTML, …Element, …Text (fn data 0, 1, 2)
+    let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); var w: StrBuf; var t: StrBuf; defer w.free(); defer t.free();
+    if n == null || !jb_need(vm, args, 2) || !to_utf8(vm, args[0], &w) { return exc(); }
+    jb_lower(&w);
+    var p = n; var ref: *Node = null;
+    match w.str() { "beforebegin" => { p = n.parent; ref = n; } "afterbegin" => { ref = n.first; } "beforeend" => {} "afterend" => { p = n.parent; ref = n.next; } else => return jb_throw(vm, "SyntaxError", "The position must be beforebegin, afterbegin, beforeend or afterend"), }
+    if p == null || (p.type_ == NodeType.Document && what == 0) { return what == 1 && p == null ? js_null() : what == 0 ? jb_throw(vm, "NoModificationAllowedError", "The element has no parent element") : undef(); }
+    if what == 1 { let x = jb_node_arg(vm, args, 1); if x == null || !_insert(vm, p, x, ref) { return exc(); } return args[1]; }
+    if !to_utf8(vm, args[1], &t) { return exc(); }
+    let x = what == 0 ? html_fragment(n.doc, is_elem(p) ? p : null, t.str()) : text_new(n.doc, t.str());
+    _place(vm, p, x, ref);
+    return undef();
+}
+
+// sizes and positions
+fn jb_rect(vm: *Vm, x: f64, y: f64, w: f64, h: f64) -> Val {
+    let o = obj_with(vm, Cls.Object, _rect_proto);
+    let v = [x, y, w, h, y, x + w, y + h, x];
+    for i in 0..8 { def(o, _rect_keys[i], js_num(v[i]), Pa.All); }
+    return js_obj(o);
+}
+var _rect_proto: *Obj; var _rect_keys: [8]PKey;
+fn _rect_ctor(vm: *Vm, this: Val, args: []Val) -> Val {
+    var v: [4]f64;
+    for i in 0..4 { if i < args.len && !to_num(vm, args[i], &v[i]) { return exc(); } }
+    return jb_rect(vm, v[0], v[1], v[2], v[3]);
+}
+fn _rect_json(vm: *Vm, this: Val, args: []Val) -> Val { let o = obj_new(vm); for k in _rect_keys { def(o, k, get(vm, this, k), Pa.All); } return js_obj(o); }
+fn _bounding(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    var r: RectF;
+    if (n.flags & NF.InDoc) == 0 || n.doc != jb.p.doc { return jb_rect(vm, 0, 0, 0, 0); }
+    jb_layout();
+    if !node_rect(n, &r) { return jb_rect(vm, 0, 0, 0, 0); }
+    return jb_screen_rect(vm, &r);
+}
+fn jb_css(px: f64) -> f64 { return style_zoom == 1.0 ? px : px / style_zoom; }       // a zoomed page: scripts count in CSS pixels, layout in real ones
+fn jb_px(css: f64) -> f64 { return style_zoom == 1.0 ? css : css * style_zoom; }
+fn jb_screen_rect(vm: *Vm, r: *RectF) -> Val { return jb_rect(vm, jb_css(r.x - jb.p.scroll_x), jb_css(r.y - jb.p.scroll_y), jb_css(r.w), jb_css(r.h)); }
+fn _client_rects(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    let a = arr_new(vm, 0);
+    if (n.flags & NF.InDoc) != 0 && n.doc == jb.p.doc { jb_layout(); var v: Vec<RectF>; node_rects(n, &v); for &r in v.items() { arr_push(a, jb_screen_rect(vm, r)); } v.free(); }
+    return js_obj(a);
+}
+fn _is_root(n: *Node) -> bool { return n == n.doc.html || (n.doc.quirks && n == n.doc.body); }
+fn _metric(n: *Node, what: i32) -> f64 { let v = _metric_px(n, what); return style_zoom == 1.0 ? v : rint(v / style_zoom); }
+fn _metric_px(n: *Node, what: i32) -> f64 {         // 0-3 clientLeft Top Width Height, 4 5 scrollLeft Top, 6 7 scrollWidth Height, 8-11 offsetLeft Top Width Height
+    if (n.flags & NF.InDoc) == 0 || n.doc != jb.p.doc { return 0; }
+    let p = jb.p;
+    if what == 4 && !_is_root(n) { return n.scroll_x; } if what == 5 && !_is_root(n) { return n.scroll_y; }
+    jb_layout();
+    if _is_root(n) {                             // the root element speaks for the viewport
+        var w: i32; var h: i32;
+        match what { 2 => return p.width, 3 => return p.height, 4 => return p.scroll_x, 5 => return p.scroll_y, 6 => { layout_size(n.doc, &w, &h); return max(w, p.width); } 7 => { layout_size(n.doc, &w, &h); return max(h, p.height); } else => {} }
+    }
+    var r: RectF;
+    if what >= 8 {
+        if !node_rect(n, &r) { return 0; }
+        if what == 10 { return rint(r.w); } if what == 11 { return rint(r.h); }
+        let q = node_offset_parent(n);
+        var b: RectF; var c: RectF; var x = 0.0; var y = 0.0;
+        if q != null && node_rect(q, &b) && !is_tag(q, Tag.Body) { x = b.x; y = b.y; if node_client(q, &c) { x += c.x; y += c.y; } x -= q.scroll_x; y -= q.scroll_y; }
+        return rint(what == 8 ? r.x - x : r.y - y);
+    }
+    if what >= 6 { var w: i32; var h: i32; node_scroll_size(n, &w, &h); return what == 6 ? w : h; }
+    if !node_client(n, &r) { return 0; }
+    match what { 0 => return rint(r.x), 1 => return rint(r.y), 2 => return rint(r.w), else => {} }
+    return rint(r.h);
+}
+fn jb_metric(vm: *Vm, this: Val, args: []Val) -> Val { let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); if n == null { return exc(); } return js_num(_metric(n, what)); }
+fn jb_scroll(vm: *Vm, n: *Node, cx: f64, cy: f64) {         // scrolls an element, or the page for the root
+    let p = jb.p; let x = jb_px(cx); let y = jb_px(cy);
+    if (n.flags & NF.InDoc) == 0 || n.doc != p.doc || x - x != 0 || y - y != 0 { return; }
+    if _is_root(n) { page_scroll_to(p, max(-1e9, min(1e9, x)) as i32, max(-1e9, min(1e9, y)) as i32); return; }
+    jb_layout();
+    if n.style == null || (n.style.overflow_x == Overflow.Visible && n.style.overflow_y == Overflow.Visible) { return; }
+    let mx = max(0.0, _metric_px(n, 6) - _metric_px(n, 2)); let my = max(0.0, _metric_px(n, 7) - _metric_px(n, 3));
+    let nx = max(0.0, min(x, mx)) as i32; let ny = max(0.0, min(y, my)) as i32;
+    if nx == n.scroll_x && ny == n.scroll_y { return; }
+    n.scroll_x = nx; n.scroll_y = ny;
+    page_touch(n);
+    if jb_heard(vm, n, atom("scroll")) { jb_later(vm, closure(vm, "", 0, _scroll_event, js_wrap(vm, n))); }
+}
+var jb_later: fn(*Vm, Val);                      // calls a function as a task of its own, soon
+fn _scroll_event(vm: *Vm, this: Val, args: []Val) -> Val { js_event(jb.p, js_node(fn_data(vm)), "scroll", null); return undef(); }
+fn _set_scroll(vm: *Vm, this: Val, args: []Val) -> Val {     // scrollLeft = , scrollTop =
+    let what = as_int(fn_data(vm)); let n = jb_elem(vm, this); var d: f64;
+    if n == null || !to_num(vm, arg(args, 0), &d) { return exc(); }
+    let v = d - d == 0 ? d : 0.0;
+    jb_scroll(vm, n, what == 4 ? v : _metric(n, 4), what == 4 ? _metric(n, 5) : v);
+    return undef();
+}
+// Arguments of scrollTo and scrollBy: (x, y) or ({left, top}). NaN means unchanged.
+fn jb_scroll_args(vm: *Vm, args: []Val, x: *f64, y: *f64) -> bool {
+    *x = nan(); *y = nan();
+    if args.len >= 2 { return to_num(vm, args[0], x) && to_num(vm, args[1], y); }
+    if args.len == 0 || !is_obj(args[0]) { return true; }
+    let a = get_named(vm, args[0], "left"); if is_exc(a) || (!is_undef(a) && !to_num(vm, a, x)) { return false; }
+    let b = get_named(vm, args[0], "top"); return !is_exc(b) && (is_undef(b) || to_num(vm, b, y));
+}
+fn _scroll_to(vm: *Vm, this: Val, args: []Val) -> Val {      // scroll, scrollTo; scrollBy (fn data 1)
+    let by = as_int(fn_data(vm)) == 1; let n = jb_elem(vm, this); var x: f64; var y: f64;
+    if n == null || !jb_scroll_args(vm, args, &x, &y) { return exc(); }
+    let ox = _metric(n, 4); let oy = _metric(n, 5);
+    jb_scroll(vm, n, x != x ? ox : by ? ox + x : x, y != y ? oy : by ? oy + y : y);
+    return undef();
+}
+fn _rect_wide(n: *Node, r: *RectF) -> bool { if !node_rect(n, r) { return false; } if n.style != null { r.y -= n.style.scroll_margin[0]; r.h += n.style.scroll_margin[0] + n.style.scroll_margin[2]; } return true; }       // with its scroll-margin
+fn _into_view(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    if (n.flags & NF.InDoc) == 0 || n.doc != jb.p.doc { return undef(); }
+    var block = 0;                               // 0 start, 1 end, 2 center, 3 nearest
+    let a = arg(args, 0);
+    if a.len == Vt.Bool && !to_bool(a) { block = 1; }
+    else if is_obj(a) { let b = get_named(vm, a, "block"); if is_exc(b) { return b; } if is_str(b) { let s = as_str(b); block = str_is(s, "end") ? 1 : str_is(s, "center") ? 2 : str_is(s, "nearest") ? 3 : 0; } }
+    jb_layout();
+    var r: RectF; var b: RectF;
+    // first the scrolling boxes around it, then the page
+    for var x = n.parent; is_elem(x); x = x.parent {
+        if _is_root(x) || x.style == null || (x.style.overflow_y != Overflow.Auto && x.style.overflow_y != Overflow.Scroll && x.style.overflow_y != Overflow.Hidden) { continue; }
+        if !_rect_wide(n, &r) || !node_rect(x, &b) { continue; }
+        let h = _metric_px(x, 3); let top = r.y - b.y - _metric_px(x, 1);
+        let dy = block == 0 ? top : block == 1 ? top + r.h - h : block == 2 ? top + (r.h - h) / 2 : top < 0 ? top : top + r.h > h ? min(top, top + r.h - h) : 0.0;
+        jb_scroll(vm, x, jb_css(x.scroll_x), jb_css(x.scroll_y + dy));
+    }
+    if !_rect_wide(n, &r) { return undef(); }
+    let h = jb.p.height; let sy = jb.p.scroll_y; let top = r.y - sy;
+    let y = block == 0 ? r.y : block == 1 ? r.y + r.h - h : block == 2 ? r.y + (r.h - h) / 2 : top < 0 ? r.y : top + r.h > h ? r.y + r.h - h : sy as f64;
+    page_scroll_to(jb.p, jb.p.scroll_x, max(0.0, y) as i32);
+    return undef();
+}
+const _ELEMENT: []Fd = [
+    Fd { name: "tagName", argc: -1, f: _get_tag, set: null }, Fd { name: "localName", argc: -1, f: _local_name, set: null }, Fd { name: "namespaceURI", argc: -1, f: _ns_uri, set: null }, Fd { name: "prefix", argc: -1, f: _null, set: null },
+    Fd { name: "classList", argc: -1, f: _class_list, set: _set_class_list }, Fd { name: "attributes", argc: -1, f: _attributes, set: null },
+    Fd { name: "innerHTML", argc: -1, f: _inner_html, set: _set_inner_html }, Fd { name: "outerHTML", argc: -1, f: _outer_html, set: _set_outer_html }, 
+    Fd { name: "getAttribute", argc: 1, f: _get_attribute, set: null }, Fd { name: "setAttribute", argc: 2, f: _set_attribute, set: null }, Fd { name: "removeAttribute", argc: 1, f: _remove_attribute, set: null },
+    Fd { name: "hasAttribute", argc: 1, f: _has_attribute, set: null }, Fd { name: "hasAttributes", argc: 0, f: _has_attributes, set: null }, Fd { name: "toggleAttribute", argc: 1, f: _toggle_attribute, set: null },
+    Fd { name: "getAttributeNames", argc: 0, f: _attribute_names, set: null }, Fd { name: "getAttributeNode", argc: 1, f: _get_attribute_node, set: null }, Fd { name: "setAttributeNode", argc: 1, f: _set_attribute_node, set: null },
+    Fd { name: "removeAttributeNode", argc: 1, f: _remove_attribute_node, set: null },
+    Fd { name: "getBoundingClientRect", argc: 0, f: _bounding, set: null }, Fd { name: "getClientRects", argc: 0, f: _client_rects, set: null }, Fd { name: "scrollIntoView", argc: 0, f: _into_view, set: null }
+];
+
+// ---- Document --------------------------------------------------------------------------------------------------------------------------------------
+fn _this_doc(vm: *Vm, v: Val) -> *Doc { if jb_is(v, Hc.Node) { let n = as_obj(v).data as *Node; if n.type_ == NodeType.Document { return n.doc; } } jb_illegal(vm); return null; }
+fn _new_doc(vm: *Vm, url: str) -> *Doc { let d = doc_new(url); d.scripting = false; jb.docs.push(d); return d; }
+fn jb_parse_doc(vm: *Vm, text: str) -> *Doc {
+    let d = _new_doc(vm, jb.p.doc.url);
+    let copy = d.arena.dup(text);
+    let q = html_begin(d, copy);
+    loop { let s = html_step(q); if s == null { break; } s.flags |= NF.ScriptRan; }
+    html_end(q);
+    return d;
+}
+fn _doc_nodes(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    match what {
+        0, 5 => return js_wrap(vm, d.html),
+        1 => return js_wrap(vm, d.head),
+        2 => return js_wrap(vm, d.body),
+        3 => { for var c = d.root.first; c != null; c = c.next { if c.type_ == NodeType.Doctype { return js_wrap(vm, c); } } return js_null(); }
+        4 => return js_wrap(vm, d.focus != null ? jb_retarget(d.focus, d.root) : d.body),
+        6 => return js_wrap(vm, jb.script),
+        else => return d == jb.p.doc ? js_obj(vm.global) : js_null(),
+    }
+    return undef();
+}
+fn _doc_list(vm: *Vm, this: Val, args: []Val) -> Val { let what = as_int(fn_data(vm)); let d = _this_doc(vm, this); if d == null { return exc(); } return jb_list(vm, what, d.root, 0, 0, null); }
+fn _doc_text(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm)); let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    let main = d == jb.p.doc;
+    match what {
+        0, 1 => return js_text(d.url),
+        2 => { var u: Url; if !url_parse(d.url, "", &u) { return js_str(str_empty); } let r = js_text(u.host); url_free(&u); return r; }
+        3 => return js_text(!main || jb.p.ready >= 2 ? "complete" : jb.p.ready == 1 ? "interactive" : "loading"),
+        4, 5, 6 => return js_text("UTF-8"),
+        7 => return js_text("text/html"),
+        8 => return js_text(d.quirks ? "BackCompat" : "CSS1Compat"),
+        9 => return js_text(page_hidden ? "hidden" : "visible"),
+        10 => return js_text("off"),
+        11 => { var t: [2]i32; clock(&t); var sb: StrBuf; _mdy(t[0] + t[1] * 60, &sb); return js_buf(&sb); }
+        12 => return js_text(""),
+        else => return js_text("ltr"),
+    }
+    return undef();
+}
+fn _mdy(t: i32, sb: *StrBuf) {                   // MM/DD/YYYY hh:mm:ss, for lastModified
+    var h: StrBuf; defer h.free();
+    http_date_text(t, &h);                       // "Sun, 06 Nov 1994 08:49:37 GMT"
+    let s = h.str();
+    if s.len < 25 { return; }
+    let m = str_find("JanFebMarAprMayJunJulAugSepOctNovDec", s[8..11], 0) / 3 + 1;
+    fmt_pad(sb, m, 2, '0'); format(sb, "/", s[5..7], "/", s[12..16], " ", s[17..25]);
+}
+fn _title_node(d: *Doc) -> *Node { for var x = d.root.first; x != null; x = dom_next(x, d.root, false) { if is_tag(x, Tag.Title) { return x; } } return null; }
+fn _doc_title(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    let t = _title_node(d);
+    if t == null { return js_str(str_empty); }
+    var sb: StrBuf; var out: StrBuf; dom_text(t, &sb);
+    var i = 0;
+    loop { let w = jb_word(sb.str(), &i); if w.len == 0 { break; } if out.len > 0 { out.add_byte(' '); } out.add(w); }
+    sb.free();
+    return js_buf(&out);
+}
+fn _set_doc_title(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free();
+    if d == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    var t = _title_node(d);
+    if t == null { if d.head == null { return undef(); } t = elem_new(d, Tag.Title); _place(vm, d.head, t, null); }
+    _replace_all(vm, t, sb.len > 0 ? text_new(d, sb.str()) : null);
+    d.title = d.arena.dup(str_trim(sb.str()));
+    return undef();
+}
+fn _set_body(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    let n = js_node(arg(args, 0));
+    if n == null || !is_tag(n, Tag.Body) || d.html == null { return jb_throw(vm, "HierarchyRequestError", "The new body must be a body element"); }
+    if n == d.body { return undef(); }
+    let old = d.body; let ref = old == null ? null : old.next;
+    if old != null { _take(vm, old); }
+    _place(vm, d.html, n, ref);
+    return undef();
+}
+fn _cookie(vm: *Vm, this: Val, args: []Val) -> Val { let d = _this_doc(vm, this); if d == null { return exc(); } var sb: StrBuf; if d == jb.p.doc { cookie_text(page_origin(jb.p), &sb); } return js_buf(&sb); }
+fn _set_cookie(vm: *Vm, this: Val, args: []Val) -> Val { let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free(); if d == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); } if d == jb.p.doc { cookie_set(page_origin(jb.p), sb.str(), true); } return undef(); }
+fn _hidden(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(page_hidden); }
+fn _false(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(false); }
+fn _true(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(true); }
+fn _nothing_at_all(vm: *Vm, this: Val, args: []Val) -> Val { return undef(); }
+fn jb_make_element(vm: *Vm, d: *Doc, tag: i32) -> Val {
+    if jb.customs.len > 0 && tag > At.Last {
+        let c = _custom_of(tag);
+        if c != null { let ctor = c.ctor; let r = construct(vm, ctor, null, ctor); return r; }
+    }
+    return js_wrap(vm, elem_new(d, tag));
+}
+fn _create_element(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free();
+    if d == null || !jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    if !_good_name(sb.str()) { return jb_throw(vm, "InvalidCharacterError", "This is not a valid element name"); }
+    jb_lower(&sb);
+    return jb_make_element(vm, d, name_id(sb.str()));
+}
+fn _ns_id(s: str) -> i32 { return s == _ns_text(Ns.Svg) ? Ns.Svg : s == _ns_text(Ns.Math) ? Ns.Math : s == _ns_text(Ns.Html) || s.len == 0 ? Ns.Html : 9; }
+fn _create_element_ns(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this); var sb: StrBuf; var u: StrBuf; defer sb.free(); defer u.free();
+    if d == null || !jb_need(vm, args, 2) || !to_utf8(vm, args[1], &sb) || (!is_nullish(args[0]) && !to_utf8(vm, args[0], &u)) { return exc(); }
+    if !_good_name(sb.str()) { return jb_throw(vm, "InvalidCharacterError", "This is not a valid element name"); }
+    jb_lower(&sb);
+    let k = str_find_char(sb.str(), ':', 0);
+    let n = elem_new(d, name_id(k > 0 && k + 1 < sb.len ? sb.str()[k + 1..] : sb.str()));
+    n.ns = _ns_id(u.str());
+    if n.ns == 9 { n.ns = Ns.Html; }
+    return js_wrap(vm, n);
+}
+fn _create_node(vm: *Vm, this: Val, args: []Val) -> Val {    // createTextNode, createComment, createDocumentFragment (fn data: type)
+    let t = as_int(fn_data(vm)); let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free();
+    if d == null || (t != NodeType.Fragment && (!jb_need(vm, args, 1) || !to_utf8(vm, args[0], &sb))) { return exc(); }
+    let n = node_new(d, t);
+    if t != NodeType.Fragment { n.text = d.arena.dup(sb.str()); }
+    return js_wrap(vm, n);
+}
+fn _create_attribute(vm: *Vm, this: Val, args: []Val) -> Val { let id = jb_attr_name(vm, null, arg(args, args.len > 1 ? 1 : 0)); if id < 0 { return exc(); } if id == 0 { return jb_throw(vm, "InvalidCharacterError", "This is not a valid attribute name"); } return js_obj(jb_attr_new(vm, null, id)); }
+fn _create_event(vm: *Vm, this: Val, args: []Val) -> Val {
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let k = event_kind(sb.str());
+    if k < 0 { return jb_throw(vm, "NotSupportedError", "There is no event class of this name"); }
+    return js_obj(event_new(vm, k, str_empty as *Cell, 0));
+}
+fn _import_node(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    let n = jb_node_arg(vm, args, 0);
+    if n == null { return exc(); }
+    if n.type_ == NodeType.Document { return jb_throw(vm, "NotSupportedError", "A document can't be imported"); }
+    let c = jb_clone(n, d, to_bool(arg(args, 1)));
+    if jb.customs.len > 0 && d == jb.p.doc { _customs_made(vm, c); }
+    return js_wrap(vm, c);
+}
+fn _adopt_node(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = _this_doc(vm, this);
+    if d == null { return exc(); }
+    let n = jb_node_arg(vm, args, 0);
+    if n == null { return exc(); }
+    if n.type_ == NodeType.Document { return jb_throw(vm, "NotSupportedError", "A document can't be adopted"); }
+    _take(vm, n); _adopt(n, d);
+    return args[0];
+}
+fn _by_name(vm: *Vm, this: Val, args: []Val) -> Val { let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free(); if d == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); } return jb_list(vm, Lk.Name, d.root, sb.len == 0 ? 0 : name_id(sb.str()), 0, null); }
+fn _from_point(vm: *Vm, this: Val, args: []Val) -> Val {     // elementFromPoint, elementsFromPoint (fn data 1)
+    let all = as_int(fn_data(vm)) == 1; let d = _this_doc(vm, this); var x: f64; var y: f64;
+    if d == null || !to_num(vm, arg(args, 0), &x) || !to_num(vm, arg(args, 1), &y) { return exc(); }
+    x = jb_px(x); y = jb_px(y);
+    var n: *Node = null;
+    if d == jb.p.doc && x >= 0 && y >= 0 && x < jb.p.width && y < jb.p.height { jb_layout(); n = hit_test(d, x as i32 + jb.p.scroll_x, y as i32 + jb.p.scroll_y); while n != null && n.type_ != NodeType.Element { n = n.parent; } if n != null { n = jb_retarget(n, d.root); } if n == null { n = d.html; } }
+    if !all { return js_wrap(vm, n); }
+    let a = arr_new(vm, 0);
+    while is_elem(n) { arr_push(a, js_wrap(vm, n)); n = n.parent; }
+    return js_obj(a);
+}
+fn _write(vm: *Vm, this: Val, args: []Val) -> Val {          // write, writeln (fn data 1)
+    let ln = as_int(fn_data(vm)) == 1; let d = _this_doc(vm, this); var sb: StrBuf; defer sb.free();
+    if d == null { return exc(); }
+    for a in args { if !to_utf8(vm, a, &sb) { return exc(); } }
+    if ln { sb.add_byte('\n'); }
+    if d == jb.p.doc { page_write(jb.p, sb.str()); }
+    else if d.body != null { _place(vm, d.body, html_fragment(d, d.body, sb.str()), null); }
+    return undef();
+}
+fn _open(vm: *Vm, this: Val, args: []Val) -> Val { let d = _this_doc(vm, this); if d == null { return exc(); } if d == jb.p.doc { page_reopen(jb.p); } else if d.body != null { _replace_all(vm, d.body, null); } return this; }
+fn _close(vm: *Vm, this: Val, args: []Val) -> Val { let d = _this_doc(vm, this); if d == null { return exc(); } if d == jb.p.doc { page_written(jb.p); } return undef(); }
+fn _make_html_doc(vm: *Vm, this: Val, args: []Val) -> Val {  // implementation.createHTMLDocument
+    var sb: StrBuf; var t: StrBuf; defer sb.free(); defer t.free();
+    if args.len > 0 && !is_undef(args[0]) && !to_utf8(vm, args[0], &t) { return exc(); }
+    sb.add("<!DOCTYPE html><html><head>");
+    if t.len > 0 { sb.add("<title>"); html_escape(t.str(), &sb); sb.add("</title>"); }
+    sb.add("</head><body></body></html>");
+    let d = jb_parse_doc(vm, sb.str());
+    d.url = d.arena.dup("about:blank");
+    return js_wrap(vm, d.root);
+}
+fn _make_doctype(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = node_new(jb.p.doc, NodeType.Doctype); var ids: [3]StrBuf;
+    for i in 0..3 { if i < args.len && !to_utf8(vm, args[i], &ids[i]) { return exc(); } }
+    n.text = n.doc.arena.dup(ids[0].str());
+    if ids[1].len > 0 { attr_set(n, name_id("public"), ids[1].str()); } if ids[2].len > 0 { attr_set(n, name_id("system"), ids[2].str()); }
+    for &b in ids { b.free(); }
+    return js_wrap(vm, n);
+}
+fn _make_doc(vm: *Vm, this: Val, args: []Val) -> Val {       // implementation.createDocument(ns, name, doctype)
+    let d = _new_doc(vm, "about:blank"); var sb: StrBuf; var u: StrBuf; defer sb.free(); defer u.free();
+    if (!is_nullish(arg(args, 0)) && !to_utf8(vm, args[0], &u)) || (!is_nullish(arg(args, 1)) && !to_utf8(vm, args[1], &sb)) { return exc(); }
+    let t = js_node(arg(args, 2));
+    if t != null { _take(vm, t); _adopt(t, d); dom_append(d.root, t); }
+    if sb.len > 0 { jb_lower(&sb); let e = elem_new(d, name_id(sb.str())); e.ns = _ns_id(u.str()) % 9; dom_append(d.root, e); }
+    return js_wrap(vm, d.root);
+}
+fn _parse_string(vm: *Vm, this: Val, args: []Val) -> Val {   // DOMParser.parseFromString
+    var sb: StrBuf; defer sb.free();
+    if !jb_need(vm, args, 2) || !to_utf8(vm, args[0], &sb) { return exc(); }
+    return js_wrap(vm, jb_parse_doc(vm, sb.str()).root);
+}
+fn _serialize(vm: *Vm, this: Val, args: []Val) -> Val { let n = jb_node_arg(vm, args, 0); if n == null { return exc(); } var sb: StrBuf; html_serialize(n, false, &sb); return js_buf(&sb); }
+fn jb_plain_ctor(vm: *Vm, this: Val, args: []Val) -> Val {   // new X() for classes without state (fn data: the prototype)
+    let d = fn_data(vm);
+    if !newing(vm) { return throw_type(vm, "Please use the 'new' operator"); }
+    let proto = proto_from_ctor(vm, as_obj(d));
+    return proto == null ? exc() : js_obj(obj_with(vm, Cls.Object, proto));
+}
+fn _implementation(vm: *Vm, this: Val, args: []Val) -> Val { return fn_data(vm); }
+const _DOCUMENT: []Fd = [
+    Fd { name: "title", argc: -1, f: _doc_title, set: _set_doc_title }, Fd { name: "cookie", argc: -1, f: _cookie, set: _set_cookie }, Fd { name: "hidden", argc: -1, f: _hidden, set: null },
+    Fd { name: "createElement", argc: 1, f: _create_element, set: null }, Fd { name: "createElementNS", argc: 2, f: _create_element_ns, set: null }, Fd { name: "createAttribute", argc: 1, f: _create_attribute, set: null },
+    Fd { name: "createAttributeNS", argc: 2, f: _create_attribute, set: null }, Fd { name: "createEvent", argc: 1, f: _create_event, set: null }, Fd { name: "importNode", argc: 1, f: _import_node, set: null }, Fd { name: "adoptNode", argc: 1, f: _adopt_node, set: null },
+    Fd { name: "getElementsByName", argc: 1, f: _by_name, set: null }, Fd { name: "open", argc: 0, f: _open, set: null }, Fd { name: "close", argc: 0, f: _close, set: null }, Fd { name: "hasFocus", argc: 0, f: _true, set: null },
+    Fd { name: "execCommand", argc: 1, f: _false, set: null }, Fd { name: "queryCommandSupported", argc: 1, f: _false, set: null }
+];
+fn _doctype_get(vm: *Vm, this: Val, args: []Val) -> Val { let what = as_int(fn_data(vm)); let n = jb_node(vm, this); if n == null { return exc(); } return js_text(what == 0 ? n.text : attr_get(n, name_id(what == 1 ? "public" : "system"))); }
+
+fn _with(vm: *Vm, o: *Obj, name: str, argc: i32, f: Native, data: i32) { def(o, atom(name), closure(vm, name, argc, f, js_int(data)), Pa.All); }
+fn _getters(vm: *Vm, o: *Obj, names: str, f: Native, first: i32) { var i = 0; var k = first; loop { let w = jb_word(names, &i); if w.len == 0 { return; } jb_accessor(vm, o, w, f, null, js_int(k)); k++; } }
+fn _around(vm: *Vm, o: *Obj) { _with(vm, o, "before", 0, _put_many, 3); _with(vm, o, "after", 0, _put_many, 4); _with(vm, o, "replaceWith", 0, _put_many, 5); def(o, atom("remove"), js_obj(native_new(vm, "remove", 0, _remove)), Pa.All); }
+fn _inside(vm: *Vm, o: *Obj) {
+    jb_install(vm, o, _PARENT);
+    _with(vm, o, "append", 0, _put_many, 0); _with(vm, o, "prepend", 0, _put_many, 1); _with(vm, o, "replaceChildren", 0, _put_many, 2);
+    _getters(vm, o, "firstElementChild lastElementChild", _near, 7);
+}
+fn nodes_init(vm: *Vm) {
+    jb_insert_node = _insert; jb_remove_node = _take; jb_attr_event = _attr_changed;
+    memfill(&_tag_text, 0, sizeof([Tag.Last]*Str));
+    _sels.clear();
+    let node = jb_iface(vm, "Node", jb.proto[Jp.EventTarget], null, 0);
+    jb.proto[Jp.Node] = node;
+    jb_install(vm, node, _NODE);
+    _getters(vm, node, "parentNode parentElement firstChild lastChild previousSibling nextSibling ownerDocument", _near, 0);
+    jb_consts(node, "ELEMENT_NODE ATTRIBUTE_NODE TEXT_NODE CDATA_SECTION_NODE ENTITY_REFERENCE_NODE ENTITY_NODE PROCESSING_INSTRUCTION_NODE COMMENT_NODE DOCUMENT_NODE DOCUMENT_TYPE_NODE DOCUMENT_FRAGMENT_NODE NOTATION_NODE", 1);
+    for i, w in ["DOCUMENT_POSITION_DISCONNECTED", "DOCUMENT_POSITION_PRECEDING", "DOCUMENT_POSITION_FOLLOWING", "DOCUMENT_POSITION_CONTAINS", "DOCUMENT_POSITION_CONTAINED_BY", "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC"] { jb_consts(node, w, 1 << i); }
+    let cd = jb_iface(vm, "CharacterData", node, null, 0);
+    jb.proto[Jp.CharacterData] = cd;
+    jb_accessor(vm, cd, "data", _node_value, _set_node_value, undef()); jb_accessor(vm, cd, "length", _data_length, null, undef());
+    _with(vm, cd, "appendData", 1, _edit_data, 0); _with(vm, cd, "insertData", 2, _edit_data, 1); _with(vm, cd, "deleteData", 2, _edit_data, 2); _with(vm, cd, "replaceData", 3, _edit_data, 3); _with(vm, cd, "substringData", 2, _edit_data, 4);
+    _around(vm, cd); _getters(vm, cd, "previousElementSibling nextElementSibling", _near, 9);
+    let text = jb_iface(vm, "Text", cd, _text_ctor, 0); jb.proto[Jp.Text] = text; func_data(jb_ctor(text)).data = js_int(NodeType.Text);
+    def(text, atom("splitText"), js_obj(native_new(vm, "splitText", 1, _split_text)), Pa.All); jb_accessor(vm, text, "wholeText", _whole_text, null, undef());
+    let com = jb_iface(vm, "Comment", cd, _text_ctor, 0); jb.proto[Jp.Comment] = com; func_data(jb_ctor(com)).data = js_int(NodeType.Comment);
+    let fr = jb_iface(vm, "DocumentFragment", node, _text_ctor, 0); jb.proto[Jp.Fragment] = fr; func_data(jb_ctor(fr)).data = js_int(NodeType.Fragment);
+    _inside(vm, fr); def(fr, atom("getElementById"), js_obj(native_new(vm, "getElementById", 1, _by_id)), Pa.All);
+    let dt = jb_iface(vm, "DocumentType", node, null, 0); jb.proto[Jp.Doctype] = dt;
+    _getters(vm, dt, "name publicId systemId", _doctype_get, 0); _around(vm, dt);
+    jb_attr_init(vm);
+
+    let el = jb_iface(vm, "Element", node, null, 0);
+    jb.proto[Jp.Element] = el;
+    jb_install(vm, el, _ELEMENT); jb_install(vm, el, _FINDERS); _inside(vm, el); _around(vm, el);
+    _getters(vm, el, "previousElementSibling nextElementSibling", _near, 9);
+    _with(vm, el, "matches", 1, _matches, 0); _with(vm, el, "webkitMatchesSelector", 1, _matches, 0); _with(vm, el, "closest", 1, _matches, 1);
+    _with(vm, el, "getAttributeNS", 2, _attribute_ns, 0); _with(vm, el, "hasAttributeNS", 2, _attribute_ns, 1); _with(vm, el, "removeAttributeNS", 2, _attribute_ns, 2); _with(vm, el, "setAttributeNS", 3, _attribute_ns, 3);
+    _with(vm, el, "insertAdjacentHTML", 2, _adjacent, 0); _with(vm, el, "insertAdjacentElement", 2, _adjacent, 1); _with(vm, el, "insertAdjacentText", 2, _adjacent, 2);
+    _getters(vm, el, "clientLeft clientTop clientWidth clientHeight", jb_metric, 0); _getters(vm, el, "scrollWidth scrollHeight", jb_metric, 6);
+    jb_accessor(vm, el, "scrollLeft", jb_metric, _set_scroll, js_int(4)); jb_accessor(vm, el, "scrollTop", jb_metric, _set_scroll, js_int(5));
+    _with(vm, el, "scroll", 0, _scroll_to, 0); _with(vm, el, "scrollTo", 0, _scroll_to, 0); _with(vm, el, "scrollBy", 0, _scroll_to, 1);
+    _rect_proto = jb_iface(vm, "DOMRect", jb_iface(vm, "DOMRectReadOnly", null, _rect_ctor, 0), _rect_ctor, 0);
+    keep_cell(_rect_proto as *Cell);
+    for i, w in ["x", "y", "width", "height", "top", "right", "bottom", "left"] { _rect_keys[i] = keep_key(w); }
+    def(_rect_proto, atom("toJSON"), js_obj(native_new(vm, "toJSON", 0, _rect_json)), Pa.All);
+
+    let d = jb_iface(vm, "Document", node, null, 0);
+    jb.proto[Jp.Document] = jb_iface(vm, "HTMLDocument", d, null, 0);
+    jb_install(vm, d, _DOCUMENT); jb_install(vm, d, _FINDERS); _inside(vm, d);
+    def(d, atom("getElementById"), js_obj(native_new(vm, "getElementById", 1, _by_id)), Pa.All);
+    _getters(vm, d, "documentElement head body doctype activeElement scrollingElement currentScript defaultView", _doc_nodes, 0);
+    jb_accessor(vm, d, "body", _doc_nodes, _set_body, js_int(2));
+    _getters(vm, d, "URL documentURI domain readyState characterSet charset inputEncoding contentType compatMode visibilityState designMode lastModified referrer dir", _doc_text, 0);
+    _getters(vm, d, "forms images links scripts anchors embeds all", _doc_list, Lk.Forms); jb_accessor(vm, d, "plugins", _doc_list, null, js_int(Lk.Embeds));
+    _with(vm, d, "createTextNode", 1, _create_node, NodeType.Text); _with(vm, d, "createComment", 1, _create_node, NodeType.Comment); _with(vm, d, "createDocumentFragment", 0, _create_node, NodeType.Fragment);
+    _with(vm, d, "elementFromPoint", 2, _from_point, 0); _with(vm, d, "elementsFromPoint", 2, _from_point, 1); _with(vm, d, "write", 1, _write, 0); _with(vm, d, "writeln", 1, _write, 1);
+    let imp = jb_iface(vm, "DOMImplementation", null, null, 0);
+    method(vm, imp, "createHTMLDocument", 0, _make_html_doc); method(vm, imp, "createDocument", 2, _make_doc); method(vm, imp, "createDocumentType", 3, _make_doctype); method(vm, imp, "hasFeature", 0, _true);
+    jb_accessor(vm, d, "implementation", _implementation, null, js_obj(obj_with(vm, Cls.Object, imp)));
+    let dp = jb_iface(vm, "DOMParser", null, jb_plain_ctor, 0); func_data(jb_ctor(dp)).data = js_obj(dp); method(vm, dp, "parseFromString", 2, _parse_string);
+    let xs = jb_iface(vm, "XMLSerializer", null, jb_plain_ctor, 0); func_data(jb_ctor(xs)).data = js_obj(xs); method(vm, xs, "serializeToString", 1, _serialize);
+    method(vm, jb.natives, "define", 4, _define);
+}

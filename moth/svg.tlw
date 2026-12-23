@@ -1,0 +1,1108 @@
+// SVG pictures. svg_parse makes a tree of a file (moth/paint_svg.tlw makes the same tree of an inline <svg>), svg_draw
+// draws it at any size with the canvas' rasteriser. Styles come from attributes, style="…" and <style> with simple
+// selectors. Nothing outside the file is loaded, scripts and animations are ignored.
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "lib/glyph_join.tlw";
+import "moth/dom.tlw";
+import "moth/css.tlw";
+import "moth/canvas.tlw";
+import "moth/image.tlw";
+import "moth/svg_fx.tlw";
+
+// Names in lower case (as the HTML parser delivers them); the order of _TAGS and _ATTRS is that of the enums.
+enum SvgK { None = 0, Svg, G, A, Symbol, Use, Defs, Switch, Path, Rect, Circle, Ellipse, Line, Polyline, Polygon, Text, Tspan, TextPath, Image, Linear, Radial, Stop, Pattern, ClipPath, Mask, Marker, Filter, Style,
+    FeBlur, FeOffset, FeFlood, FeComposite, FeMerge, FeNode, FeBlend, FeMatrix, FeDrop, FeTransfer, FeR, FeG, FeB, FeA, FeMorph, FeImage, FeTile, FeNoise, FeShift, FeLight, FeSpec, Chars }
+const _TAGS: []str = ["", "svg", "g", "a", "symbol", "use", "defs", "switch", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textpath", "image", "lineargradient", "radialgradient", "stop", "pattern", "clippath", "mask", "marker", "filter", "style",
+    "fegaussianblur", "feoffset", "feflood", "fecomposite", "femerge", "femergenode", "feblend", "fecolormatrix", "fedropshadow", "fecomponenttransfer", "fefuncr", "fefuncg", "fefuncb", "fefunca", "femorphology", "feimage", "fetile", "feturbulence", "fedisplacementmap", "fediffuselighting", "fespecularlighting"];
+enum SvgA { None = 0, D, X, Y, X1, Y1, X2, Y2, Cx, Cy, R, Rx, Ry, Fx, Fy, Fr, Width, Height, Points, ViewBox, Ratio, Href, Offset, Units, GradTransform, Spread, ClipUnits, MaskUnits, MaskContent, PatUnits, PatContent, PatTransform, Dx, Dy, Rotate, MarkUnits, MarkW, MarkH, RefX, RefY, Orient, Overflow_, FiltUnits, PrimUnits, Dev, In, In2, Result, Operator, Mode, Values, Type, K1, K2, K3, K4, Table, Slope, Intercept, Amplitude, Exponent, Lang, TextLength, LengthAdjust, StartOffset, Space, Radius, BaseFreq, Octaves, Seed,
+    First,                                       // from here on: properties that styles may set
+    Fill, FillOp, FillRule, Stroke, StrokeW, StrokeOp, Cap, Join, Miter, Dash, DashOff, Opacity, Color, Display_, Visible, Clip, ClipRule, Mask, Filter, Size, Family_, Weight, Slant, Anchor, Baseline, Align, Shift, Letter, Word, StopColor, StopOp, FloodColor, FloodOp, Marker, MarkStart, MarkMid, MarkEnd, Order, Blend, Vector, Deco_, Font_, Transform, Origin, MaskType, Isolation, Lights }
+const _ATTRS: []str = ["", "d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy", "fr", "width", "height", "points", "viewbox", "preserveaspectratio", "href", "offset", "gradientunits", "gradienttransform", "spreadmethod", "clippathunits", "maskunits", "maskcontentunits", "patternunits", "patterncontentunits", "patterntransform", "dx", "dy", "rotate", "markerunits", "markerwidth", "markerheight", "refx", "refy", "orient", "overflow", "filterunits", "primitiveunits", "stddeviation", "in", "in2", "result", "operator", "mode", "values", "type", "k1", "k2", "k3", "k4", "tablevalues", "slope", "intercept", "amplitude", "exponent", "systemlanguage", "textlength", "lengthadjust", "startoffset", "space", "radius", "basefrequency", "numoctaves", "seed",
+    "",
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "mask", "filter", "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "alignment-baseline", "baseline-shift", "letter-spacing", "word-spacing", "stop-color", "stop-opacity", "flood-color", "flood-opacity", "marker", "marker-start", "marker-mid", "marker-end", "paint-order", "mix-blend-mode", "vector-effect", "text-decoration", "font", "transform", "transform-origin", "mask-type", "isolation", "color-interpolation-filters"];
+var _tags: Map<str, i32>; var _attrs: Map<str, i32>;
+fn _names() { if _tags.len > 0 { return; } for i, s in _TAGS { if s.len > 0 { _tags.put(s, i); } } for i, s in _ATTRS { if s.len > 0 { _attrs.put(s, i); } } }
+
+struct SvgAttr { name: i32, value: str, next: *SvgAttr, rule: bool }        // rule: from a <style> of the drawing
+struct SvgNode {
+    kind: i32, tag: str, id: str, cls: str, text: str,           // text: of Chars and Style
+    from: *void,                                 // the element of the page it was made of
+    parent: *SvgNode, first: *SvgNode, last: *SvgNode, next: *SvgNode,
+    attrs: *SvgAttr,                             // geometry
+    props: *SvgAttr, props_end: *SvgAttr,        // style, in the order in which it applies: attributes, rules, style="…"
+    inline_: str, busy: bool,                    // busy: being drawn (against <use> that contains itself)
+    link: *SvgDoc, to: str,                      // of a <use> with a file of its own: the file and the id in it
+    pic: *Image,                                 // of an <image> with a file of its own, which the page has loaded and keeps
+}
+struct _Sel { tag: str, id: str, cls: [4]str, ncls: i32, root: bool, child: bool, left: *_Sel }      // child: `left` must be the parent
+struct _Rule { sel: *_Sel, spec: i32, props: *SvgAttr }
+struct SvgDoc {
+    arena: Arena, root: *SvgNode, ids: Map<str, *SvgNode>, rules: Vec<_Rule>, nodes: i32,
+    w: f64, h: f64,                              // natural size in CSS pixels
+    has: i32, ratio: f64,                        // bit 0: a width is given, 1: a height, 2: a ratio
+    settled: fn(*SvgDoc) -> void,                 // called when the styles are known
+    stretch: bool                                // without a viewBox the drawing is scaled with the picture (files), or not (inline)
+}
+
+// ---- lookups ---------------------------------------------------------------------------------------------------
+fn svg_get(n: *SvgNode, name: i32) -> str { var a = n.attrs; while a != null { if a.name == name { return a.value; } a = a.next; } return ""; }
+fn _has(n: *SvgNode, name: i32) -> bool { var a = n.attrs; while a != null { if a.name == name { return true; } a = a.next; } return false; }
+fn svg_by_rule(n: *SvgNode, name: i32) -> bool { var r = false; var a = n.props; while a != null { if a.name == name { r = a.rule; } a = a.next; } return r; }
+fn svg_own(n: *SvgNode, name: i32) -> str { var r: str = ""; var a = n.props; while a != null { if a.name == name { r = a.value; } a = a.next; } return r; }        // the last one counts
+fn svg_ref(d: *SvgDoc, spec: str) -> *SvgNode {  // "#id" or "url(#id)"
+    var a = str_find_char(spec, '#', 0);
+    if a < 0 { return null; }
+    var e = a + 1; while e < spec.len && spec[e] != ')' && spec[e] != '"' && spec[e] != '\'' && !is_space(spec[e]) { e++; }
+    return d.ids.find(spec[a + 1..e], null);
+}
+fn _skip_sep(s: str, i: *i32) { while *i < s.len && (is_space(s[*i]) || s[*i] == ',') { (*i)++; } }
+fn svg_number(s: str, i: *i32, out: *f64) -> bool { _skip_sep(s, i); if !cv_number(s, i, out) { return false; } *out = max(min(*out, 1e7), -1e7); return true; }
+// A length with its unit, from place *i on. base: what 100 % are; em: the font size.
+fn _length_at(s: str, i: *i32, base: f64, em: f64, out: *f64) -> bool {
+    var v = 0.0;
+    if !svg_number(s, i, &v) { return false; }
+    let a = *i; var e = a; while e < s.len && (is_alpha(s[e]) || s[e] == '%') { e++; }
+    *i = e;
+    if e > a {
+        match s[a..e] { "%" => v *= base / 100, "em", "EM" => v *= em, "rem" => v *= 16, "ex", "ch" => v *= em / 2, "pt" => v *= 4 / 3.0, "pc" => v *= 16, "in" => v *= 96, "cm" => v *= 96 / 2.54, "mm" => v *= 96 / 25.4, "q", "Q" => v *= 96 / 101.6, "px" => {} else => { *i = a; } }
+    }
+    *out = v;
+    return true;
+}
+fn _length(t: str, base: f64, em: f64, other: f64) -> f64 { var i = 0; var v = 0.0; return t.len > 0 && _length_at(t, &i, base, em, &v) ? v : other; }
+fn svg_len(n: *SvgNode, name: i32, base: f64, em: f64, other: f64) -> f64 { return _length(svg_get(n, name), base, em, other); }
+fn svg_viewbox(t: str, out: *[4]f64) -> bool { var i = 0; for k in 0..4 { if !svg_number(t, &i, &(*out)[k]) { return false; } } return (*out)[2] > 0 && (*out)[3] > 0; }
+fn _fraction(t: str) -> f64 { var i = 0; var v = 1.0; if !svg_number(t, &i, &v) { return 1; } if i < t.len && t[i] == '%' { v /= 100; } return max(min(v, 1.0), 0.0); }
+fn svg_color(t: str, current: u32) -> u32 {
+    if t.len == 0 { return 0xFF000000; }
+    if t[0] == '#' && (t.len == 7 || t.len == 4 || t.len == 9) {       // the usual kind
+        var v: u32 = 0; var ok = true;
+        for i in 1..t.len { let h = hex_digit(t[i]); if h < 0 { ok = false; break; } v = v << 4 | h as u32; }
+        if ok && t.len == 9 { return v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24; }
+        if ok && t.len == 7 { return 0xFF000000 | (v & 255) << 16 | (v & 0xFF00) | v >> 16; }
+        if ok { return 0xFF000000 | (v & 15) * 0x110000 | (v >> 4 & 15) * 0x1100 | (v >> 8) * 0x11; }
+    }
+    if str_eq_fold(t, "currentcolor") { return current; }
+    var c: u32 = 0;
+    return css_color(t, &c) ? c : 0xFF000000;
+}
+fn svg_transform(s: str, m: *CvMat, w: f64, h: f64) {      // appends a transform list, as in the attribute or in a style
+    var i = 0;
+    loop {
+        _skip_sep(s, &i);
+        let a = i; while i < s.len && is_alnum(s[i]) { i++; }
+        let name = s[a..i];
+        while i < s.len && s[i] != '(' { i++; }
+        if i >= s.len || name.len == 0 { return; }
+        i++;
+        var v: [6]f64; var k = 0;
+        while k < 6 && _length_at(s, &i, (k & 1) == 0 ? w : h, 16, &v[k]) {
+            if i + 2 < s.len && s[i..i + 3] == "deg" { i += 3; } else if i + 3 < s.len && s[i..i + 4] == "turn" { v[k] *= 360; i += 4; } else if i + 2 < s.len && s[i..i + 3] == "rad" { v[k] *= 180 / CV_PI; i += 3; }
+            k++;
+        }
+        while i < s.len && s[i] != ')' { i++; }
+        i++;
+        if k == 0 { continue; }
+        var t = cvm_id(); var sn = 0.0; var cs = 1.0;
+        if str_starts(name, "rotate") || str_starts(name, "skew") { cv_sincos(v[0] * CV_PI / 180, &sn, &cs); }
+        match name {
+            "matrix" => { if k == 6 { t = CvMat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }; } }
+            "translate" => { t.e = v[0]; t.f = v[1]; }
+            "translateX" => { t.e = v[0]; }
+            "translateY" => { t.f = v[0]; }
+            "scale" => { t.a = v[0]; t.d = k > 1 ? v[1] : v[0]; }
+            "scaleX" => { t.a = v[0]; }
+            "scaleY" => { t.d = v[0]; }
+            "rotate" => { t.a = cs; t.b = sn; t.c = -sn; t.d = cs; if k > 2 { t.e = v[1] - cs * v[1] + sn * v[2]; t.f = v[2] - sn * v[1] - cs * v[2]; } }
+            "skewX" => { if abs(cs) > 1e-9 { t.c = sn / cs; } }
+            "skewY" => { if abs(cs) > 1e-9 { t.b = sn / cs; } }
+            else => {}
+        }
+        *m = cvm_mul(m, &t);
+    }
+}
+
+// ---- reading files -----------------------------------------------------------------------------------------------
+// Does it look like an SVG file? Prolog, comments and a document type may come first.
+fn svg_is(b: []u8) -> bool {
+    var i = 0;
+    if b.len > 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { i = 3; }
+    let end = min(b.len, 65536);
+    loop {
+        while i < end && is_space(b[i]) { i++; }
+        if i + 4 >= end || b[i] != '<' { return false; }
+        if b[i + 1] == '?' { i = str_find(b, "?>", i); if i < 0 { return false; } i += 2; continue; }
+        if b[i + 1] == '!' {
+            if b[i + 2] == '-' { i = str_find(b, "-->", i); if i < 0 { return false; } i += 3; continue; }
+            var deep = 0; while i < end && (b[i] != '>' || deep > 0) { if b[i] == '[' { deep++; } else if b[i] == ']' { deep--; } i++; } i++; continue;
+        }
+        var e = i + 1; while e < end && (is_alnum(b[e]) || b[e] == ':' || b[e] == '-' || b[e] == '_') { if b[e] == ':' { i = e; } e++; }
+        return b[i + 1..e] == "svg";
+    }
+}
+struct _Xml { s: str, i: i32, d: *SvgDoc, names: Vec<str>, texts: Vec<str> }      // names, texts: <!ENTITY …>
+fn _find_from(s: str, what: str, from: i32) -> i32 { let k = str_find(s, what, min(from, s.len)); return k < 0 ? s.len : k; }
+fn _entity(x: *_Xml, name: str, sb: *StrBuf) {
+    if name.len > 1 && name[0] == '#' {
+        var v = 0; var ok = false;
+        if (name[1] | 32) == 'x' { for i in 2..name.len { let h = hex_digit(name[i]); if h < 0 { break; } v = min(v * 16 + h, 0x110000); ok = true; } } else { for i in 1..name.len { if !is_digit(name[i]) { break; } v = min(v * 10 + name[i] - '0', 0x110000); ok = true; } }
+        if ok { sb.add_char(v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) ? 0xFFFD : v); }
+        return;
+    }
+    match name { "lt" => sb.add("<"), "gt" => sb.add(">"), "amp" => sb.add("&"), "quot" => sb.add("\""), "apos" => sb.add("'"), "nbsp" => sb.add_char(0xA0),
+        else => { for k, n in x.names.items() { if n == name { sb.add(x.texts.get(k)); return; } } } }
+}
+fn _decoded(x: *_Xml, t: str) -> str {           // without entities; text that has none isn't copied
+    if str_find_char(t, '&', 0) < 0 { return t; }
+    var sb: StrBuf; var i = 0;
+    while i < t.len {
+        if t[i] != '&' { sb.add_byte(t[i]); i++; continue; }
+        var e = i + 1; while e < t.len && e < i + 40 && t[e] != ';' && t[e] != '&' && !is_space(t[e]) { e++; }
+        if e < t.len && t[e] == ';' && sb.len < 4000000 { _entity(x, t[i + 1..e], &sb); i = e + 1; } else { sb.add_byte('&'); i++; }
+    }
+    let r = x.d.arena.dup(sb.str()); sb.free();
+    return r;
+}
+fn svg_name(d: *SvgDoc, s: str) -> str {           // the local name in lower case
+    let k = str_rfind_char(s, ':'); let t = s[k + 1..];
+    for c in t { if c >= 'A' && c <= 'Z' { let r = d.arena.dup(t); for &q in r { *q = to_lower(*q); } return r; } }
+    return t;
+}
+fn svg_node(d: *SvgDoc, parent: *SvgNode, kind: i32) -> *SvgNode {
+    let n = arena_new(&d.arena, null as *SvgNode);
+    n.kind = kind; n.parent = parent; d.nodes++;
+    if parent != null { if parent.last != null { parent.last.next = n; } else { parent.first = n; } parent.last = n; }
+    return n;
+}
+fn svg_prop(d: *SvgDoc, n: *SvgNode, name: i32, value: str) {
+    let a = arena_new(&d.arena, null as *SvgAttr); a.name = name; a.value = value;
+    if n.props_end != null { n.props_end.next = a; } else { n.props = a; }
+    n.props_end = a;
+}
+// An attribute with its name in lower case and without prefix.
+fn svg_attr(d: *SvgDoc, n: *SvgNode, name: str, value: str) {
+    match name { "id" => { n.id = value; if value.len > 0 && !d.ids.has(value) { d.ids.put(value, n); } return; } "class" => { n.cls = value; return; } "style" => { n.inline_ = value; return; } else => {} }
+    let k = _attrs.find(name, 0);
+    if k == 0 { return; }
+    if k > SvgA.First { svg_prop(d, n, k, str_trim(value)); return; }
+    if k == SvgA.Href && _has(n, k) { return; }
+    let a = arena_new(&d.arena, null as *SvgAttr); a.name = k; a.value = str_trim(value); a.next = n.attrs; n.attrs = a;
+}
+fn svg_kind(tag: str) -> i32 { _names(); return _tags.find(tag, 0); }
+fn svg_doc() -> *SvgDoc { _names(); return new SvgDoc; }
+fn svg_free(d: *SvgDoc) { if d == null { return; } d.arena.free(); d.ids.free(); d.rules.free(); free(d); }
+const _MOST = 300000;                            // elements
+fn svg_parse(b: []u8) -> *SvgDoc {               // null: no SVG. Copies what it keeps
+    if !svg_is(b) { return null; }
+    let d = svg_doc();
+    d.stretch = true;
+    var x = _Xml { s: d.arena.dup(b), d: d };
+    var at: *SvgNode = null; var skip = 0;       // skip: levels too deep to keep
+    while x.i < x.s.len && d.nodes < _MOST {
+        let s = x.s; let lt = _find_from(s, "<", x.i);
+        if lt > x.i && at != null && skip == 0 { svg_chars(d, at, _decoded(&x, s[x.i..lt])); }
+        x.i = lt + 1;
+        if x.i >= s.len { break; }
+        let c = s[x.i];
+        if c == '?' { x.i = _find_from(s, "?>", x.i) + 2; continue; }
+        if c == '!' {
+            if x.i + 2 < s.len && s[x.i + 1] == '-' && s[x.i + 2] == '-' { x.i = _find_from(s, "-->", x.i + 3) + 3; continue; }
+            if x.i + 8 <= s.len && s[x.i..x.i + 8] == "![CDATA[" { let e = _find_from(s, "]]>", x.i + 8); if at != null && skip == 0 { svg_chars(d, at, s[x.i + 8..e]); } x.i = e + 3; continue; }
+            _doctype(&x); continue;
+        }
+        if c == '/' {
+            x.i = _find_from(s, ">", x.i) + 1;
+            if skip > 0 { skip--; } else if at != null { at = at.parent; if at == null { break; } }
+            continue;
+        }
+        let a = x.i; while x.i < s.len && !is_space(s[x.i]) && s[x.i] != '>' && s[x.i] != '/' { x.i++; }
+        let tag = svg_name(d, s[a..x.i]);
+        var deep = 0; var q = at; while q != null { deep++; q = q.parent; }
+        var n: *SvgNode = null;
+        if skip == 0 && deep < 200 {
+            n = svg_node(d, at, _tags.find(tag, 0)); n.tag = tag;
+            if at == null { if n.kind != SvgK.Svg { break; } d.root = n; }
+        }
+        let closed = _tag_rest(&x, n);
+        if !closed { if n != null { at = n; } else { skip++; } } else if at == null { break; }
+    }
+    for t in x.names.items() { free(t); } for t in x.texts.items() { free(t); }
+    x.names.free(); x.texts.free();
+    if d.root == null { svg_free(d); return null; }
+    svg_ready(d);
+    return d;
+}
+fn _tag_rest(x: *_Xml, n: *SvgNode) -> bool {    // attributes up to the end of the tag; true: it closes itself
+    let s = x.s;
+    loop {
+        while x.i < s.len && is_space(s[x.i]) { x.i++; }
+        if x.i >= s.len { return true; }
+        if s[x.i] == '>' { x.i++; return false; }
+        if s[x.i] == '/' { x.i++; if x.i < s.len && s[x.i] == '>' { x.i++; return true; } continue; }
+        let a = x.i; while x.i < s.len && s[x.i] != '=' && s[x.i] != '>' && s[x.i] != '/' && !is_space(s[x.i]) { x.i++; }
+        let name = s[a..x.i];
+        while x.i < s.len && is_space(s[x.i]) { x.i++; }
+        if x.i >= s.len || s[x.i] != '=' { if x.i == a { x.i++; } continue; }
+        x.i++;
+        while x.i < s.len && is_space(s[x.i]) { x.i++; }
+        if x.i >= s.len { return true; }
+        let q = s[x.i]; var v: str = "";
+        if q == '"' || q == '\'' { let e = str_find_char(s, q, x.i + 1); let to = e < 0 ? s.len : e; v = s[x.i + 1..to]; x.i = min(to + 1, s.len); }
+        else { let b = x.i; while x.i < s.len && !is_space(s[x.i]) && s[x.i] != '>' { x.i++; } v = s[b..x.i]; }
+        if n != null && !str_starts(name, "xmlns") { svg_attr(x.d, n, svg_name(x.d, name), _decoded(x, v)); }
+    }
+}
+fn svg_chars(d: *SvgDoc, at: *SvgNode, t: str) {     // text inside of `at`; t stays valid
+    if at.kind == SvgK.Style { var sb: StrBuf; sb.add(at.text); sb.add(t); at.text = d.arena.dup(sb.str()); sb.free(); return; }
+    if at.kind != SvgK.Text && at.kind != SvgK.Tspan && at.kind != SvgK.TextPath && at.kind != SvgK.A { return; }
+    svg_node(d, at, SvgK.Chars).text = t;
+}
+fn _doctype(x: *_Xml) {                          // <!DOCTYPE svg … [ <!ENTITY name "text"> … ]>
+    let s = x.s; var deep = 0;
+    while x.i < s.len {
+        let c = s[x.i];
+        if c == '[' { deep++; } else if c == ']' { deep--; } else if c == '>' && deep <= 0 { x.i++; return; }
+        else if c == '<' && x.i + 9 < s.len && s[x.i..x.i + 9] == "<!ENTITY " && x.names.len < 200 {
+            x.i += 9; let a = x.i; while x.i < s.len && !is_space(s[x.i]) { x.i++; }
+            let name = s[a..x.i]; while x.i < s.len && s[x.i] != '"' && s[x.i] != '\'' && s[x.i] != '>' { x.i++; }
+            if x.i < s.len && s[x.i] != '>' { let e = str_find_char(s, s[x.i], x.i + 1); if e > 0 { x.names.push(str_dup(name)); x.texts.push(str_dup(s[x.i + 1..e])); x.i = e; } }
+        }
+        x.i++;
+    }
+}
+
+// ---- styles ----------------------------------------------------------------------------------------------------------
+// After the tree is complete: rules of <style>, then style="…", then the natural size.
+fn svg_ready(d: *SvgDoc) {
+    var any = false;
+    for var n = d.root; n != null; n = svg_after(n, d.root) { if n.kind == SvgK.Style { _sheet(d, n.text); any = true; } }
+    if any && d.rules.len > 0 {
+        sort(d.rules.items(), _rule_less);
+        for var n = d.root; n != null; n = svg_after(n, d.root) { if n.kind != SvgK.Chars { for &r in d.rules.items() { if _fits(r.sel, n) { for var a = r.props; a != null; a = a.next { svg_prop(d, n, a.name, a.value); n.props_end.rule = true; } } } } }
+    }
+    for var n = d.root; n != null; n = svg_after(n, d.root) { if n.inline_.len > 0 { _declarations(d, n.inline_, n, null); } }
+    if d.settled != null { d.settled(d); }
+    let r = d.root; let w = svg_get(r, SvgA.Width); let h = svg_get(r, SvgA.Height); var vb: [4]f64;
+    let pw = _absolute(w); let ph = _absolute(h);
+    if pw > 0 { d.has |= 1; } if ph > 0 { d.has |= 2; }
+    if pw > 0 && ph > 0 { d.ratio = pw / ph; d.has |= 4; } else if svg_viewbox(svg_get(r, SvgA.ViewBox), &vb) { d.ratio = vb[2] / vb[3]; d.has |= 4; }
+    d.w = pw > 0 ? pw : ph > 0 && d.ratio > 0 ? ph * d.ratio : 0.0;
+    d.h = ph > 0 ? ph : pw > 0 && d.ratio > 0 ? pw / d.ratio : 0.0;
+    if d.w <= 0 { d.w = 300; if d.ratio > 0 { d.w = min(300.0, (d.h > 0 ? d.h : 150.0) * d.ratio); } }
+    if d.h <= 0 { d.h = d.ratio > 0 ? d.w / d.ratio : 150.0; }
+    d.w = min(max(d.w, 1.0), 30000.0); d.h = min(max(d.h, 1.0), 30000.0);
+}
+fn _absolute(t: str) -> f64 { return t.len == 0 || t[t.len - 1] == '%' ? 0.0 : _length(t, 0, 16, 0); }
+fn svg_after(n: *SvgNode, top: *SvgNode) -> *SvgNode { if n.first != null { return n.first; } var x = n; while x != top { if x.next != null { return x.next; } x = x.parent; } return null; }
+fn _rule_less(a: *_Rule, b: *_Rule) -> bool { return a.spec < b.spec; }
+fn _declarations(d: *SvgDoc, t: str, n: *SvgNode, r: *_Rule) {        // to a node or a rule
+    var i = 0; var tail: *SvgAttr = null;
+    while i < t.len {
+        var e = i; var deep = 0; var quote = 0;
+        while e < t.len { let c = t[e]; if quote != 0 { if c == quote { quote = 0; } } else if c == '"' || c == '\'' { quote = c; } else if c == '(' { deep++; } else if c == ')' { deep--; } else if c == ';' && deep <= 0 { break; } e++; }
+        let one = t[i..e]; let k = str_find_char(one, ':', 0); i = e + 1;
+        if k <= 0 { continue; }
+        let name = str_trim(one[..k]); var v = str_trim(one[k + 1..]);
+        let bang = str_find_char(v, '!', 0); if bang >= 0 { v = str_trim(v[..bang]); }
+        let id = _attrs.find(svg_name(d, name), 0);
+        if id < SvgA.First { continue; }
+        if n != null { svg_prop(d, n, id, v); continue; }
+        let a = arena_new(&d.arena, null as *SvgAttr); a.name = id; a.value = v;
+        if tail != null { tail.next = a; } else { r.props = a; } tail = a;
+    }
+}
+fn _sheet(d: *SvgDoc, text: str) {
+    var sb: StrBuf; var i = 0;                   // without comments
+    while i < text.len { if i + 1 < text.len && text[i] == '/' && text[i + 1] == '*' { i = _find_from(text, "*/", i + 2) + 2; continue; } sb.add_byte(text[i]); i++; }
+    let t = d.arena.dup(sb.str()); sb.free();
+    i = 0;
+    while i < t.len && d.rules.len < 5000 {
+        while i < t.len && (is_space(t[i]) || t[i] == '}') { i++; }
+        let a = i; while i < t.len && t[i] != '{' && t[i] != ';' { i++; }
+        if i >= t.len { return; }
+        let head = str_trim(t[a..i]);
+        if t[i] == ';' { i++; continue; }        // @import and the like
+        let from = i + 1; var deep = 1; i++;
+        while i < t.len && deep > 0 { if t[i] == '{' { deep++; } else if t[i] == '}' { deep--; } i++; }
+        if head.len == 0 || head[0] == '@' { continue; }
+        var r: _Rule;
+        _declarations(d, t[from..max(i - 1, from)], null, &r);
+        var k = 0;
+        while k <= head.len { var e = k; while e < head.len && head[e] != ',' { e++; } r.sel = _selector(d, str_trim(head[k..e]), &r.spec); if r.sel != null { d.rules.push(r); } k = e + 1; }
+    }
+}
+fn _selector(d: *SvgDoc, t: str, spec: *i32) -> *_Sel {   // type, #id, .class, *, :root, descendant and child; null: something else
+    var i = 0; var last: *_Sel = null; var child = false; *spec = 0;
+    if t.len == 0 { return null; }
+    while i < t.len {
+        let q = arena_new(&d.arena, null as *_Sel); q.left = last; q.child = child; child = false;
+        let from = i;
+        while i < t.len && !is_space(t[i]) && t[i] != '>' {
+            if t[i] == '*' { i++; continue; }
+            let mark = t[i]; if mark == '.' || mark == '#' || mark == ':' { i++; }
+            let a = i; while i < t.len && (css_name_char(t[i]) || t[i] == '\\') { i++; }
+            if i == a { return null; }
+            let name = t[a..i];
+            if mark == '.' { if q.ncls == 4 { return null; } q.cls[q.ncls] = name; q.ncls++; *spec += 100; } else if mark == '#' { q.id = name; *spec += 10000; } else if mark == ':' { if name != "root" { return null; } q.root = true; *spec += 100; } else { q.tag = svg_name(d, name); *spec += 1; }
+        }
+        if i == from { return null; }
+        last = q;
+        while i < t.len && (is_space(t[i]) || t[i] == '>') { if t[i] == '>' { if child { return null; } child = true; } i++; }
+    }
+    return child ? null : last;
+}
+fn _word_in(list: str, w: str) -> bool { var i = 0; while i < list.len { while i < list.len && is_space(list[i]) { i++; } let a = i; while i < list.len && !is_space(list[i]) { i++; } if list[a..i] == w && w.len > 0 { return true; } } return false; }
+fn _fits(q: *_Sel, n: *SvgNode) -> bool {
+    if q.tag.len > 0 && q.tag != n.tag { return false; }
+    if q.id.len > 0 && q.id != n.id { return false; }
+    if q.root && n.parent != null { return false; }
+    for i in 0..q.ncls { if !_word_in(n.cls, q.cls[i]) { return false; } }
+    if q.left == null { return true; }
+    var p = n.parent;
+    if q.child { return p != null && _fits(q.left, p); }
+    while p != null { if _fits(q.left, p) { return true; } p = p.parent; }
+    return false;
+}
+
+struct SvgStyle {
+    // inherited
+    fill: str, fill_c: u32, stroke: str, stroke_c: u32,  // fill, stroke: "url(#…" of a gradient or pattern, else empty; the colour otherwise (alpha 0 = none)
+    fill_op: f64, stroke_op: f64, odd: bool, clip_odd: bool,
+    width: f64, width_pct: bool, cap: i32, join: i32, miter: f64, dash: str, dash_off: f64,
+    color: u32, visible: bool, size: f64, face: i32, anchor: i32, base: i32, letter: f64, word: f64,
+    m_start: str, m_mid: str, m_end: str, stroke_first: bool, deco: i32,
+    // not inherited
+    shown: bool, opacity: f64, clip: str, mask: str, filter: str, stop_c: u32, stop_op: f64, flood_c: u32, flood_op: f64, blend: i32, transform: str, origin: str, fixed_width: bool, shift: f64, lum_off: bool, deco_c: u32
+}
+fn _paint_of(u: *SvgCx, t: str, url: *str, c: *u32, current: u32) {
+    *url = "";
+    if t == "none" || t == "transparent" { *c = 0; }
+    else if str_starts(t, "url(") { *url = t; let e = str_find_char(t, ')', 0); let rest = e > 0 ? str_trim(t[e + 1..]) : ""; *c = rest.len > 0 && rest != "none" ? svg_color(rest, current) : 0; }
+    else if t == "context-fill" { *c = u.near_fill; } else if t == "context-stroke" { *c = u.near_stroke; }        // of the line a marker belongs to
+    else { *c = svg_color(t, current); }
+}
+fn _faces(s: *SvgStyle, t: str) {                // font-family: only monospaced ones make a difference
+    var low: [200]u8; let n = min(t.len, 200); for i in 0..n { low[i] = to_lower(t[i]); }
+    let q = low[..n]; let mono = str_find(q, "mono", 0) >= 0 || str_find(q, "courier", 0) >= 0 || str_find(q, "consol", 0) >= 0 || str_find(q, "menlo", 0) >= 0;
+    s.face = mono ? s.face | Face.Mono : s.face & ~Face.Mono;
+}
+fn _weight(s: *SvgStyle, t: str) { let w = parse_int(t, null); s.face = t == "bold" || t == "bolder" || w >= 600 ? s.face | Face.Bold : t == "inherit" ? s.face : s.face & ~Face.Bold; }
+fn svg_style(u: *SvgCx, n: *SvgNode, up: *SvgStyle, s: *SvgStyle) {
+    *s = *up;
+    s.shown = true; s.opacity = 1; s.clip = ""; s.mask = ""; s.filter = ""; s.stop_c = 0xFF000000; s.stop_op = 1; s.flood_c = 0xFF000000; s.flood_op = 1; s.blend = 0; s.transform = ""; s.origin = ""; s.fixed_width = false; s.shift = 0; s.lum_off = false;
+    for var a = n.props; a != null; a = a.next { if a.name == SvgA.Color && !str_eq_fold(a.value, "currentcolor") && a.value != "inherit" { s.color = svg_color(a.value, up.color); } else if a.name == SvgA.Size { _font_size(s, a.value, up.size); } }       // others depend on these two
+    for var a = n.props; a != null; a = a.next {
+        let t = a.value;
+        if t == "inherit" { continue; }
+        match a.name {
+            SvgA.Fill => _paint_of(u, t, &s.fill, &s.fill_c, s.color),
+            SvgA.Stroke => _paint_of(u, t, &s.stroke, &s.stroke_c, s.color),
+            SvgA.FillOp => s.fill_op = _fraction(t),
+            SvgA.StrokeOp => s.stroke_op = _fraction(t),
+            SvgA.FillRule => s.odd = t == "evenodd",
+            SvgA.ClipRule => s.clip_odd = t == "evenodd",
+            SvgA.StrokeW => s.width = max(_length(t, sqrt((u.vw * u.vw + u.vh * u.vh) / 2), s.size, 1.0), 0.0),
+            SvgA.Cap => s.cap = t == "round" ? CvCap.Round : t == "square" ? CvCap.Square : CvCap.Butt,
+            SvgA.Join => s.join = t == "round" ? CvJoin.Round : t == "bevel" ? CvJoin.Bevel : CvJoin.Miter,
+            SvgA.Miter => s.miter = max(_length(t, 1, 1, 4), 1.0),
+            SvgA.Dash => s.dash = t,
+            SvgA.DashOff => s.dash_off = _length(t, sqrt((u.vw * u.vw + u.vh * u.vh) / 2), s.size, 0),
+            SvgA.Opacity => s.opacity = _fraction(t),
+            SvgA.Display_ => s.shown = t != "none",
+            SvgA.Visible => s.visible = t == "visible",
+            SvgA.Clip => s.clip = t == "none" ? "" : t,
+            SvgA.Mask => s.mask = t == "none" ? "" : t,
+            SvgA.Filter => s.filter = t == "none" ? "" : t,
+            SvgA.Family_ => _faces(s, t),
+            SvgA.Weight => _weight(s, t),
+            SvgA.Slant => s.face = t == "italic" || str_starts(t, "oblique") ? s.face | Face.Italic : s.face & ~Face.Italic,
+            SvgA.Font_ => _font_short(s, t, up.size),
+            SvgA.Anchor => s.anchor = t == "middle" ? 1 : t == "end" ? 2 : 0,
+            SvgA.Baseline, SvgA.Align => s.base = t == "middle" || t == "central" ? CvBase.Middle : t == "hanging" || t == "text-before-edge" || t == "before-edge" || t == "text-top" ? CvBase.Top : t == "ideographic" || t == "text-after-edge" || t == "after-edge" || t == "text-bottom" ? CvBase.Bottom : CvBase.Alphabetic,
+            SvgA.Shift => s.shift = t == "sub" ? -s.size * 0.25 : t == "super" ? s.size * 0.4 : _length(t, s.size, s.size, 0),
+            SvgA.Letter => s.letter = _length(t, s.size, s.size, 0),
+            SvgA.Word => s.word = _length(t, s.size, s.size, 0),
+            SvgA.StopColor => s.stop_c = svg_color(t, s.color),
+            SvgA.StopOp => s.stop_op = _fraction(t),
+            SvgA.FloodColor => s.flood_c = svg_color(t, s.color),
+            SvgA.FloodOp => s.flood_op = _fraction(t),
+            SvgA.Marker => { s.m_start = t; s.m_mid = t; s.m_end = t; }
+            SvgA.MarkStart => s.m_start = t,
+            SvgA.MarkMid => s.m_mid = t,
+            SvgA.MarkEnd => s.m_end = t,
+            SvgA.Order => { let q = str_find(t, "stroke", 0); let f = str_find(t, "fill", 0); s.stroke_first = q >= 0 && (f < 0 || q < f); }
+            SvgA.Blend => { s.blend = 0; for i in CvOp.Multiply..CV_OPS.len { if CV_OPS[i] == t { s.blend = i; } } }
+            SvgA.Vector => s.fixed_width = t == "non-scaling-stroke",
+            SvgA.Deco_ => { s.deco = (str_find(t, "underline", 0) >= 0 ? Deco.Underline : 0) | (str_find(t, "line-through", 0) >= 0 ? Deco.LineThrough : 0) | (str_find(t, "overline", 0) >= 0 ? Deco.Overline : 0); s.deco_c = 0; }
+            SvgA.Transform => s.transform = t == "none" ? "" : t,
+            SvgA.Origin => s.origin = t,
+            SvgA.MaskType => s.lum_off = t == "alpha",
+            else => {}
+        }
+    }
+}
+fn _font_size(s: *SvgStyle, t: str, up: f64) { s.size = min(max(_length(t, up, up, t == "small" ? 13.0 : t == "large" ? 18.0 : t == "x-large" ? 24.0 : t == "medium" ? 16.0 : up), 0.0), 100000.0); }
+fn _font_short(s: *SvgStyle, t: str, up: f64) {  // font: italic bold 12px/1.2 family
+    var i = 0;
+    s.face = 0;
+    while i < t.len {
+        while i < t.len && is_space(t[i]) { i++; }
+        let a = i; while i < t.len && !is_space(t[i]) && t[i] != '/' { i++; }
+        let w = t[a..i];
+        if w.len > 0 && (is_digit(w[0]) || w[0] == '.') && !(w.len == 3 && w[1] == '0' && w[2] == '0') { _font_size(s, w, up); while i < t.len && !is_space(t[i]) { i++; } _faces(s, t[i..]); return; }
+        if w == "italic" || w == "oblique" { s.face |= Face.Italic; } else if w == "bold" || (w.len == 3 && is_digit(w[0])) { _weight(s, w); }
+        if i < t.len && t[i] == '/' { return; }
+    }
+}
+
+// ---- drawing ------------------------------------------------------------------------------------------------------------
+struct SvgCx { d: *SvgDoc, c: *Canvas2D, vw: f64, vh: f64, depth: i32, uses: i32, clip: bool, near_fill: u32, near_stroke: u32 }       // vw, vh: the viewport, for percentages; clip: only shapes count, filled in one colour
+var svg_inner = 0;                               // depth of SVG pictures in SVG pictures
+var _work: f64 = 0;                              // about how many nanoseconds the outermost picture may still take: some files never end
+fn svg_spend(ns: f64) -> bool { _work -= ns; return _work > 0; }
+fn svg_draw(d: *SvgDoc, im: *Image, x: f64, y: f64, w: f64, h: f64, color: u32) {         // the picture with size w x h, its corner at x, y of im
+    if im.px == null || w <= 0 || h <= 0 || svg_inner > 3 { return; }
+    if svg_inner == 0 { _work = 1.0e9; }
+    svg_inner++;
+    let c = canvas_new(im);
+    var u = SvgCx { d: d, c: c, vw: w, vh: h };
+    var s = SvgStyle { fill_c: 0xFF000000, fill_op: 1, stroke_op: 1, width: 1, miter: 4, color: color, visible: true, size: 16 };
+    c.save();
+    c.st.m.e = x; c.st.m.f = y; c.st.miter = 4;
+    var vb: [4]f64;
+    if svg_viewbox(svg_get(d.root, SvgA.ViewBox), &vb) { _view(&u, d.root, w, h); }
+    else if d.stretch { let t = CvMat { a: w / d.w, d: h / d.h }; c.st.m = cvm_mul(&c.st.m, &t); u.vw = d.w; u.vh = d.h; }
+    var own: SvgStyle;
+    svg_style(&u, d.root, &s, &own);
+    if own.shown && own.opacity > 0 { _contents(&u, d.root, &own, d.root); }
+    c.free();
+    svg_inner--;
+}
+// Fits the viewBox of n into w x h.
+fn _view(u: *SvgCx, n: *SvgNode, w: f64, h: f64) {
+    var vb: [4]f64;
+    if !svg_viewbox(svg_get(n, SvgA.ViewBox), &vb) { u.vw = w; u.vh = h; return; }
+    var kx = w / vb[2]; var ky = h / vb[3]; var ax = 0.5; var ay = 0.5;
+    let par = svg_get(n, SvgA.Ratio);
+    if !str_starts(par, "none") {
+        let k = str_find(par, "slice", 0) >= 0 ? max(kx, ky) : min(kx, ky); kx = k; ky = k;
+        if str_find(par, "xMin", 0) >= 0 { ax = 0; } else if str_find(par, "xMax", 0) >= 0 { ax = 1; }
+        if str_find(par, "YMin", 0) >= 0 { ay = 0; } else if str_find(par, "YMax", 0) >= 0 { ay = 1; }
+    }
+    let t = CvMat { a: kx, d: ky, e: (w - vb[2] * kx) * ax - vb[0] * kx, f: (h - vb[3] * ky) * ay - vb[1] * ky };
+    u.c.st.m = cvm_mul(&u.c.st.m, &t);
+    u.vw = vb[2]; u.vh = vb[3];
+}
+fn _group(k: i32) -> bool { return k == SvgK.G || k == SvgK.A || k == SvgK.Svg || k == SvgK.Switch || k == SvgK.Use; }
+fn _drawn(k: i32) -> bool { return _group(k) || (k >= SvgK.Path && k <= SvgK.Text) || k == SvgK.Image; }
+fn _shift(u: *SvgCx, x: f64, y: f64) { if x != 0 || y != 0 { let t = CvMat { a: 1, d: 1, e: x, f: y }; u.c.st.m = cvm_mul(&u.c.st.m, &t); } }
+fn _node(u: *SvgCx, n: *SvgNode, up: *SvgStyle) {
+    if !_drawn(n.kind) || u.depth > 60 || _work < 0 || n.busy { return; }
+    if u.clip && (n.kind == SvgK.G || n.kind == SvgK.Svg || n.kind == SvgK.Image) { return; }
+    _work -= 2500;
+    var s: SvgStyle;
+    svg_style(u, n, up, &s);
+    if !s.shown || s.opacity <= 0 { return; }
+    if n.kind == SvgK.Text && s.fill.len == 0 && s.stroke.len == 0 && (s.fill_c >> 24) == 0 && (s.stroke_c >> 24) == 0 && n.first == null { return; }
+    let c = u.c;
+    c.save(); u.depth++;
+    _own_place(u, n, &s, &c.st.m);
+    var m: CvMat;
+    if cvm_inv(&c.st.m, &m) {                    // else it is squeezed flat: nothing to see
+        let group = _group(n.kind) || n.kind == SvgK.Text;
+        let two = (s.stroke.len > 0 || (s.stroke_c >> 24) != 0) && (s.fill.len > 0 || (s.fill_c >> 24) != 0);
+        var open = true;
+        if s.clip.len > 0 { open = _clip(u, n, &s); }
+        if open {
+            if !u.clip && (s.mask.len > 0 || s.filter.len > 0 || s.blend != 0 || (s.opacity < 1 && (group || two))) { _layer(u, n, &s); }
+            else { c.st.alpha *= s.opacity; _contents(u, n, &s, n); }
+        }
+    }
+    c.restore(); u.depth--;
+}
+fn _own_place(u: *SvgCx, n: *SvgNode, s: *SvgStyle, m: *CvMat) {      // the transform of an element
+    if s.transform.len == 0 { return; }
+    var x = 0.0; var y = 0.0;
+    if s.origin.len > 0 {                        // of the picture's viewport, as is usual without transform-box
+        var i = 0;
+        for k in 0..2 { _skip_sep(s.origin, &i); let base = k == 0 ? u.vw : u.vh; var v = base / 2; let a = i; while i < s.origin.len && is_alpha(s.origin[i]) { i++; }
+            match s.origin[a..i] { "" => { if !_length_at(s.origin, &i, base, s.size, &v) { v = k == 0 ? 0.0 : base / 2; } } "left", "top" => { v = 0; } "right", "bottom" => { v = base; } else => {} }
+            if k == 0 { x = v; } else { y = v; } }
+    }
+    if x != 0 || y != 0 { let t = CvMat { a: 1, d: 1, e: x, f: y }; *m = cvm_mul(m, &t); }
+    svg_transform(s.transform, m, u.vw, u.vh);
+    if x != 0 || y != 0 { let t = CvMat { a: 1, d: 1, e: -x, f: -y }; *m = cvm_mul(m, &t); }
+}
+fn _contents(u: *SvgCx, n: *SvgNode, s: *SvgStyle, top: *SvgNode) {
+    if n.busy { return; }
+    n.busy = true;
+    let c = u.c; let vw = u.vw; let vh = u.vh;
+    match n.kind {
+        SvgK.Svg => {
+            if n != u.d.root {
+                let w = svg_len(n, SvgA.Width, vw, s.size, vw); let h = svg_len(n, SvgA.Height, vh, s.size, vh);
+                _shift(u, svg_len(n, SvgA.X, vw, s.size, 0), svg_len(n, SvgA.Y, vh, s.size, 0));
+                if w > 0 && h > 0 { _window(u, n, w, h); _kids(u, n, s); }
+            } else { _kids(u, n, s); }
+        }
+        SvgK.G, SvgK.A => _kids(u, n, s),
+        SvgK.Switch => { for var k = n.first; k != null; k = k.next { if _drawn(k.kind) && (!_has(k, SvgA.Lang) || str_starts(svg_get(k, SvgA.Lang), "en")) { _node(u, k, s); break; } } }
+        SvgK.Use => {
+            let q = n.link == null ? svg_ref(u.d, svg_get(n, SvgA.Href)) : n.to.len > 0 ? n.link.ids.find(n.to, null) : n.link.root;
+            let home = u.d; if n.link != null { u.d = n.link; }
+            _shift(u, svg_len(n, SvgA.X, vw, s.size, 0), svg_len(n, SvgA.Y, vh, s.size, 0));
+            if q != null && !q.busy && u.uses < 20000 {
+                u.uses++;
+                if q.kind == SvgK.Symbol || (q.kind == SvgK.Svg && !u.clip) {
+                    var own: SvgStyle; svg_style(u, q, s, &own);
+                    let dw = q.kind == SvgK.Svg ? svg_len(q, SvgA.Width, vw, s.size, vw) : vw; let dh = q.kind == SvgK.Svg ? svg_len(q, SvgA.Height, vh, s.size, vh) : vh;
+                    let w = svg_len(n, SvgA.Width, vw, s.size, dw); let h = svg_len(n, SvgA.Height, vh, s.size, dh);
+                    if w > 0 && h > 0 { c.save(); q.busy = true; _window(u, q, w, h); _kids(u, q, &own); q.busy = false; c.restore(); }
+                } else if !(u.clip && _group(q.kind)) { _node(u, q, s); }
+            }
+            u.d = home;
+        }
+        SvgK.Text => _text_node(u, n, s),
+        SvgK.Image => _picture(u, n, s),
+        else => _shape(u, n, s)
+    }
+    u.vw = vw; u.vh = vh;
+    n.busy = false;
+}
+fn _window(u: *SvgCx, n: *SvgNode, w: f64, h: f64) {      // a viewport of its own
+    let o = svg_get(n, SvgA.Overflow_);
+    if o != "visible" && o != "auto" { var p: CvPath; let id = cvm_id(); p.rect(&id, 0, 0, w, h); u.c.clip_path(&p, true, false); p.free(); }
+    _view(u, n, w, h);
+}
+fn _kids(u: *SvgCx, n: *SvgNode, s: *SvgStyle) { for var k = n.first; k != null; k = k.next { _node(u, k, s); } }
+
+// ---- shapes ----
+fn _shape_path(u: *SvgCx, n: *SvgNode, s: *SvgStyle, p: *CvPath) {
+    let id = cvm_id(); let w = u.vw; let h = u.vh; let e = s.size;
+    match n.kind {
+        SvgK.Path => cv_path_svg(p, svg_get(n, SvgA.D)),
+        SvgK.Rect => {
+            var rx = svg_len(n, SvgA.Rx, w, e, -1); var ry = svg_len(n, SvgA.Ry, h, e, -1); if rx < 0 { rx = max(ry, 0.0); } if ry < 0 { ry = rx; }
+            let rw = svg_len(n, SvgA.Width, w, e, 0); let rh = svg_len(n, SvgA.Height, h, e, 0); let x = svg_len(n, SvgA.X, w, e, 0); let y = svg_len(n, SvgA.Y, h, e, 0);
+            if !(rw > 0 && rh > 0) { return; }
+            if rx > 0 && ry > 0 { var r: [8]f64; for q in 0..4 { r[q * 2] = min(rx, rw / 2); r[q * 2 + 1] = min(ry, rh / 2); } p.round_rect(&id, x, y, rw, rh, &r[0]); } else { p.rect(&id, x, y, rw, rh); }
+            p.cmds.len--; p.pts.len -= 2;        // the start of a next piece, wanted by the canvas only
+        }
+        SvgK.Circle => { let r = svg_len(n, SvgA.R, sqrt((w * w + h * h) / 2), e, 0); if r > 0 { p.arc(&id, svg_len(n, SvgA.Cx, w, e, 0), svg_len(n, SvgA.Cy, h, e, 0), r, r, 0, 0, 2 * CV_PI, false); p.close(); } }
+        SvgK.Ellipse => { var rx = svg_len(n, SvgA.Rx, w, e, -1); var ry = svg_len(n, SvgA.Ry, h, e, -1); if rx < 0 { rx = ry; } if ry < 0 { ry = rx; } if rx > 0 && ry > 0 { p.arc(&id, svg_len(n, SvgA.Cx, w, e, 0), svg_len(n, SvgA.Cy, h, e, 0), rx, ry, 0, 0, 2 * CV_PI, false); p.close(); } }
+        SvgK.Line => { p.move_to(svg_len(n, SvgA.X1, w, e, 0), svg_len(n, SvgA.Y1, h, e, 0)); p.line_to(svg_len(n, SvgA.X2, w, e, 0), svg_len(n, SvgA.Y2, h, e, 0)); }
+        SvgK.Polyline, SvgK.Polygon => {
+            let t = svg_get(n, SvgA.Points); var i = 0; var x = 0.0; var y = 0.0; var k = 0;
+            while svg_number(t, &i, &x) && svg_number(t, &i, &y) { if k == 0 { p.move_to(x, y); } else { p.line_to(x, y); } k++; }
+            if n.kind == SvgK.Polygon { p.close(); }
+        }
+        else => {}
+    }
+}
+fn _path_box(p: *CvPath, out: *[4]f64) {         // of the curves themselves
+    var q: CvPoly; let id = cvm_id();
+    *out = [1e9, 1e9, -1e9, -1e9];
+    if p.pts.len > 2000 { _grow(out, p.pts.items()); return; }           // of the control points, for big ones
+    cv_flatten(p, &id, &q); _grow(out, q.pts.items()); q.free();
+}
+fn _grow(b: *[4]f64, v: []f64) { for var i = 0; i + 1 < v.len; i += 2 { let x = v[i]; let y = v[i + 1]; (*b)[0] = min((*b)[0], x); (*b)[1] = min((*b)[1], y); (*b)[2] = max((*b)[2], x); (*b)[3] = max((*b)[3], y); } }
+fn _shape(u: *SvgCx, n: *SvgNode, s: *SvgStyle) {
+    var p: CvPath; let c = u.c;
+    _shape_path(u, n, s, &p);
+    if p.cmds.len > 0 && s.visible {
+        if u.clip { u.c.st.fill_color = 0xFF000000; u.c.fill_path(&p, true, s.clip_odd); }
+        else {
+            if s.stroke_first { _stroke(u, n, s, &p); }
+            if n.kind != SvgK.Line { _fill(u, n, s, &p); }
+            if !s.stroke_first { _stroke(u, n, s, &p); }
+            if (s.m_start.len > 4 || s.m_mid.len > 4 || s.m_end.len > 4) && (n.kind == SvgK.Path || n.kind >= SvgK.Line && n.kind <= SvgK.Polygon) { _markers(u, s, &p); }
+        }
+    }
+    _work -= p.pts.len * 40 + c.spent; c.spent = 0;
+    p.free();
+}
+fn _drop(p: **CvPaint) { if *p != null { if (*p).kind == CvPk.Image && (*p).im != null { image_free((*p).im); } (*p).free(); free(*p); *p = null; } }
+// Chooses the paint for fill or stroke; false: nothing to do.
+fn _use_paint(u: *SvgCx, spec: str, c: u32, op: f64, box: *[4]f64, s: *SvgStyle, paint: **CvPaint, color: *u32) -> bool {
+    *color = shade(c, (op * 256) as i32);
+    if spec.len == 0 { return (c >> 24) != 0; }
+    var known = false;
+    *paint = _server(u, spec, box, s, op, &known, color);
+    return *paint != null || (*color >> 24) != 0;
+}
+fn _fill(u: *SvgCx, n: *SvgNode, s: *SvgStyle, p: *CvPath) {
+    let st = u.c.st; var b: [4]f64;
+    if s.fill.len > 0 { _path_box(p, &b); }
+    if _use_paint(u, s.fill, s.fill_c, s.fill_op, &b, s, &st.fill, &st.fill_color) { u.c.fill_path(p, true, s.odd); }
+    _drop(&st.fill);
+}
+fn _pen(u: *SvgCx, s: *SvgStyle) {
+    let st = u.c.st;
+    st.width = s.width; st.cap = s.cap; st.join = s.join; st.miter = s.miter;
+    st.dash.clear();
+    if s.dash.len > 0 && s.dash != "none" {
+        var i = 0; var v = 0.0; var sum = 0.0;
+        while st.dash.len < 64 && _length_at(s.dash, &i, sqrt((u.vw * u.vw + u.vh * u.vh) / 2), s.size, &v) { st.dash.push(max(v, 0.0)); sum += max(v, 0.0); }
+        if (st.dash.len & 1) != 0 { let m = st.dash.len; for j in 0..m { let q = st.dash.data[j]; st.dash.push(q); } }
+        if sum < 1e-4 { st.dash.clear(); }
+    }
+    st.dash_off = s.dash_off;
+}
+fn _stroke(u: *SvgCx, n: *SvgNode, s: *SvgStyle, p: *CvPath) {
+    if s.width <= 0 || (s.stroke.len == 0 && (s.stroke_c >> 24) == 0) { return; }
+    let st = u.c.st; var b: [4]f64;
+    if s.stroke.len > 0 { _path_box(p, &b); }
+    if _use_paint(u, s.stroke, s.stroke_c, s.stroke_op, &b, s, &st.stroke, &st.stroke_color) {
+        _pen(u, s);
+        if s.fixed_width { var q: CvPath; q.append(p, &st.m); let m = st.m; st.m = cvm_id(); u.c.stroke_path(&q, true); st.m = m; q.free(); }
+        else { u.c.stroke_path(p, true); }
+    }
+    _drop(&st.stroke);
+}
+
+// ---- gradients and patterns ----
+// What url(#id) names, for a shape with bounding box b. known: it exists. A gradient of one colour comes back in *color.
+fn _server(u: *SvgCx, spec: str, b: *[4]f64, s: *SvgStyle, op: f64, known: *bool, color: *u32) -> *CvPaint {
+    let q = svg_ref(u.d, spec);
+    if q == null { return null; }
+    if q.kind == SvgK.Pattern { *known = true; *color = 0; return _pattern(u, q, b, s, op); }
+    if q.kind != SvgK.Linear && q.kind != SvgK.Radial { return null; }
+    *known = true; *color = 0;
+    let lin = q.kind == SvgK.Linear;
+    let user = _far(u, q, SvgA.Units) == "userSpaceOnUse";
+    let bw = (*b)[2] - (*b)[0]; let bh = (*b)[3] - (*b)[1];
+    let from = _with_stops(u, q);
+    var stops: Vec<CvStop>;
+    var last = 0.0;
+    for var k = from.first; k != null; k = k.next {
+        if k.kind != SvgK.Stop { continue; }
+        var t: SvgStyle; svg_style(u, k, s, &t);
+        last = max(last, _fraction(svg_get(k, SvgA.Offset).len == 0 ? "0" : svg_get(k, SvgA.Offset)));
+        stops.push(CvStop { at: last, color: shade(t.stop_c, (t.stop_op * op * 256) as i32) });
+    }
+    if stops.len == 0 { return null; }
+    if stops.len == 1 || (!user && (!(bw > 0) || !(bh > 0))) { *color = stops.last().color; stops.free(); return null; }
+    let p = new CvPaint { kind: lin ? CvPk.Linear : CvPk.Radial, m: cvm_id(), own: true, stops: stops };
+    let w = user ? u.vw : 1.0; let h = user ? u.vh : 1.0; let e = s.size;
+    if lin { p.x0 = _far_len(u, q, SvgA.X1, w, e, 0); p.y0 = _far_len(u, q, SvgA.Y1, h, e, 0); p.x1 = _far_len(u, q, SvgA.X2, w, e, w); p.y1 = _far_len(u, q, SvgA.Y2, h, e, 0); }
+    else {
+        p.x1 = _far_len(u, q, SvgA.Cx, w, e, w / 2); p.y1 = _far_len(u, q, SvgA.Cy, h, e, h / 2); p.r1 = _far_len(u, q, SvgA.R, user ? sqrt((w * w + h * h) / 2) : 1.0, e, (user ? sqrt((w * w + h * h) / 2) : 1.0) / 2);
+        p.x0 = _far_len(u, q, SvgA.Fx, w, e, p.x1); p.y0 = _far_len(u, q, SvgA.Fy, h, e, p.y1); p.r0 = max(_far_len(u, q, SvgA.Fr, w, e, 0), 0.0);
+        let dx = p.x0 - p.x1; let dy = p.y0 - p.y1; let far = sqrt(dx * dx + dy * dy);
+        if far > p.r1 * 0.999 && far > 0 { p.x0 = p.x1 + dx * p.r1 * 0.999 / far; p.y0 = p.y1 + dy * p.r1 * 0.999 / far; }       // the focus stays inside
+    }
+    if !user { p.m = CvMat { a: bw, d: bh, e: (*b)[0], f: (*b)[1] }; }
+    svg_transform(_far(u, q, SvgA.GradTransform), &p.m, u.vw, u.vh);
+    let sp = _far(u, q, SvgA.Spread); p.spread = sp == "reflect" ? 1 : sp == "repeat" ? 2 : 0;
+    var inv: CvMat;
+    if (lin ? p.x0 == p.x1 && p.y0 == p.y1 : !(p.r1 > 0)) || !cvm_inv(&p.m, &inv) { *color = p.stops.last().color; p.free(); free(p); return null; }
+    return p;
+}
+fn _next_ref(u: *SvgCx, q: *SvgNode) -> *SvgNode { let h = svg_get(q, SvgA.Href); return h.len > 0 ? svg_ref(u.d, h) : null; }
+fn _far(u: *SvgCx, q: *SvgNode, name: i32) -> str { var x = q; for i in 0..8 { if x == null { break; } if _has(x, name) { return svg_get(x, name); } x = _next_ref(u, x); } return ""; }        // also from the gradients it refers to
+fn _far_len(u: *SvgCx, q: *SvgNode, name: i32, base: f64, em: f64, other: f64) -> f64 { return _length(_far(u, q, name), base, em, other); }
+fn _with_stops(u: *SvgCx, q: *SvgNode) -> *SvgNode { var x = q; for i in 0..8 { for var k = x.first; k != null; k = k.next { if k.kind == SvgK.Stop { return x; } } let y = _next_ref(u, x); if y == null { break; } x = y; } return q; }
+fn _pattern(u: *SvgCx, q: *SvgNode, b: *[4]f64, s: *SvgStyle, op: f64) -> *CvPaint {
+    if q.busy || u.depth > 20 || _work < 0 { return null; }
+    let user = _far(u, q, SvgA.PatUnits) == "userSpaceOnUse"; let bw = (*b)[2] - (*b)[0]; let bh = (*b)[3] - (*b)[1];
+    let w0 = user ? u.vw : 1.0; let h0 = user ? u.vh : 1.0; let e = s.size;
+    var x = _far_len(u, q, SvgA.X, w0, e, 0); var y = _far_len(u, q, SvgA.Y, h0, e, 0); var w = _far_len(u, q, SvgA.Width, w0, e, 0); var h = _far_len(u, q, SvgA.Height, h0, e, 0);
+    if !user { x = (*b)[0] + x * bw; y = (*b)[1] + y * bh; w *= bw; h *= bh; }
+    if !(w > 0) || !(h > 0) { return null; }
+    var m = cvm_id();
+    svg_transform(_far(u, q, SvgA.PatTransform), &m, u.vw, u.vh);
+    let full = cvm_mul(&u.c.st.m, &m);
+    let kx = sqrt(full.a * full.a + full.b * full.b); let ky = sqrt(full.c * full.c + full.d * full.d);
+    let pw = max(min(rint(w * kx), 2000.0), 1.0) as i32; let ph = max(min(rint(h * ky), 2000.0), 1.0) as i32;            // the tile, about as large as it is drawn
+    _work -= 40000 + pw as f64 * ph * 6;
+    let im = image_make(pw, ph);
+    let c = canvas_new(im); let keep = u.c; let vw = u.vw; let vh = u.vh;
+    var from = q; for i in 0..8 { if from.first != null { break; } let y2 = _next_ref(u, from); if y2 == null { break; } from = y2; }
+    c.save();
+    c.st.m = CvMat { a: pw / w, d: ph / h }; c.st.alpha = op;
+    var vb: [4]f64;
+    u.c = c;
+    if svg_viewbox(_far(u, q, SvgA.ViewBox), &vb) { let t = CvMat { a: w / vb[2], d: h / vb[3], e: -vb[0] * w / vb[2], f: -vb[1] * h / vb[3] }; c.st.m = cvm_mul(&c.st.m, &t); }
+    else if _far(u, q, SvgA.PatContent) == "objectBoundingBox" { _shift(u, (*b)[0] - x, (*b)[1] - y); let t = CvMat { a: bw, d: bh }; c.st.m = cvm_mul(&c.st.m, &t); }
+    else { _shift(u, -x, -y); }
+    var base = SvgStyle { fill_c: 0xFF000000, fill_op: 1, stroke_op: 1, width: 1, miter: 4, color: s.color, visible: true, size: 16 };
+    var own: SvgStyle; svg_style(u, from, &base, &own);
+    from.busy = true; u.depth++;
+    _kids(u, from, &own);
+    from.busy = false; u.depth--;
+    u.c = keep; u.vw = vw; u.vh = vh;
+    c.free();
+    let t = CvMat { a: w / pw, d: h / ph, e: x, f: y };
+    return new CvPaint { kind: CvPk.Image, im: im, repeat: 3, smooth: true, m: cvm_mul(&m, &t) };
+}
+
+// ---- where something is ----
+// Adds the box of n's geometry to out, seen through m (n's own transform is not in m). wide: with the width of strokes.
+fn _box(u: *SvgCx, n: *SvgNode, s: *SvgStyle, m: *CvMat, wide: bool, out: *[4]f64) {
+    if n.busy || u.depth > 60 { return; }
+    let vw = u.vw; let vh = u.vh;
+    u.depth++; n.busy = true;
+    match n.kind {
+        SvgK.G, SvgK.A, SvgK.Switch, SvgK.Svg => {
+            var t = *m;
+            if n.kind == SvgK.Svg && n != u.d.root {
+                let w = svg_len(n, SvgA.Width, vw, s.size, vw); let h = svg_len(n, SvgA.Height, vh, s.size, vh); let x = svg_len(n, SvgA.X, vw, s.size, 0); let y = svg_len(n, SvgA.Y, vh, s.size, 0);
+                _corners_of(m, x, y, x + w, y + h, out);
+            } else { for var k = n.first; k != null; k = k.next { _box_of(u, k, s, &t, wide, out); } }
+        }
+        SvgK.Use => {
+            let q = svg_ref(u.d, svg_get(n, SvgA.Href)); let x = svg_len(n, SvgA.X, vw, s.size, 0); let y = svg_len(n, SvgA.Y, vh, s.size, 0);
+            if q != null && (q.kind == SvgK.Symbol || q.kind == SvgK.Svg) { _corners_of(m, x, y, x + svg_len(n, SvgA.Width, vw, s.size, vw), y + svg_len(n, SvgA.Height, vh, s.size, vh), out); }
+            else if q != null && u.uses < 20000 { u.uses++; var t = CvMat { a: 1, d: 1, e: x, f: y }; t = cvm_mul(m, &t); _box_of(u, q, s, &t, wide, out); }
+        }
+        SvgK.Text => {
+            let c = u.c; let f = font(16, s.face); var sb: StrBuf; _all_text(n, &sb);
+            let w = f.width(sb.str()) * s.size / 16 + abs(s.letter) * sb.len; sb.free();
+            var x0 = _length(svg_get(n, SvgA.X), vw, s.size, 0); let y = _length(svg_get(n, SvgA.Y), vh, s.size, 0); var lo = x0; var hi = x0; var up = y; var low = y;
+            for var k = svg_after(n, n); k != null; k = svg_after(k, n) { if k.kind == SvgK.Tspan { lo = min(lo, svg_len(k, SvgA.X, vw, s.size, lo)); hi = max(hi, svg_len(k, SvgA.X, vw, s.size, hi)); up = min(up, svg_len(k, SvgA.Y, vh, s.size, up)); low = max(low, svg_len(k, SvgA.Y, vh, s.size, low)); } }
+            let e = wide ? s.size : 0.0;
+            _corners_of(m, lo - (s.anchor == 0 ? 0.0 : s.anchor == 1 ? w / 2 : w) - e, up - s.size - e, hi + (s.anchor == 2 ? 0.0 : s.anchor == 1 ? w / 2 : w) + e, low + s.size * 0.3 + e, out);
+        }
+        SvgK.Image => { let x = svg_len(n, SvgA.X, vw, s.size, 0); let y = svg_len(n, SvgA.Y, vh, s.size, 0); _corners_of(m, x, y, x + svg_len(n, SvgA.Width, vw, s.size, vw), y + svg_len(n, SvgA.Height, vh, s.size, vh), out); }
+        else => {
+            var p: CvPath; var b: [4]f64;
+            _shape_path(u, n, s, &p);
+            if p.cmds.len > 0 {
+                _path_box(&p, &b);
+                var e = 0.0;
+                if wide && (s.stroke.len > 0 || (s.stroke_c >> 24) != 0) { e = s.width / 2 * (s.join == CvJoin.Miter && n.kind != SvgK.Rect && n.kind != SvgK.Circle && n.kind != SvgK.Ellipse ? max(s.miter, 1.5) : 1.5); }
+                if wide && (s.m_start.len > 4 || s.m_mid.len > 4 || s.m_end.len > 4) { e = max(e, max(s.width, 1.0) * 14); }
+                _corners_of(m, b[0] - e, b[1] - e, b[2] + e, b[3] + e, out);
+            }
+            p.free();
+        }
+    }
+    u.depth--; n.busy = false;
+}
+fn _box_of(u: *SvgCx, n: *SvgNode, up: *SvgStyle, m: *CvMat, wide: bool, out: *[4]f64) {
+    if !_drawn(n.kind) { return; }
+    var s: SvgStyle; svg_style(u, n, up, &s);
+    if !s.shown { return; }
+    var t = *m; _own_place(u, n, &s, &t);
+    _box(u, n, &s, &t, wide, out);
+}
+fn _corners_of(m: *CvMat, x0: f64, y0: f64, x1: f64, y1: f64, out: *[4]f64) { for i in 0..4 { let x = (i & 1) != 0 ? x1 : x0; let y = (i & 2) != 0 ? y1 : y0; var v: [2]f64 = [cvm_x(m, x, y), cvm_y(m, x, y)]; _grow(out, v[..]); } }
+fn _all_text(n: *SvgNode, sb: *StrBuf) { for var k = svg_after(n, n); k != null; k = svg_after(k, n) { if k.kind == SvgK.Chars { sb.add(str_trim(k.text)); sb.add(" "); } } }
+
+// ---- clipping, masks, layers ----
+fn _own_box(u: *SvgCx, n: *SvgNode, s: *SvgStyle, b: *[4]f64) -> bool { *b = [1e9, 1e9, -1e9, -1e9]; let id = cvm_id(); _box(u, n, s, &id, false, b); return (*b)[2] >= (*b)[0]; }
+fn _to_box(u: *SvgCx, b: *[4]f64) { let t = CvMat { a: (*b)[2] - (*b)[0], d: (*b)[3] - (*b)[1], e: (*b)[0], f: (*b)[1] }; u.c.st.m = cvm_mul(&u.c.st.m, &t); }
+fn _clip(u: *SvgCx, n: *SvgNode, s: *SvgStyle) -> bool {   // false: nothing is left
+    let q = svg_ref(u.d, s.clip);
+    if q == null || q.kind != SvgK.ClipPath { return true; }
+    if q.busy { return false; }
+    let c = u.c; let m = c.st.m;
+    var b: [4]f64;
+    if svg_get(q, SvgA.ClipUnits) == "objectBoundingBox" { if !_own_box(u, n, s, &b) { return false; } _to_box(u, &b); }
+    var own: SvgStyle; var base = SvgStyle { fill_c: 0xFF000000, fill_op: 1, stroke_op: 1, width: 1, miter: 4, visible: true, size: s.size };
+    svg_style(u, q, &base, &own);
+    _own_place(u, q, &own, &c.st.m);
+    var one: *SvgNode = null; var many = false;
+    for var k = q.first; k != null; k = k.next { if _drawn(k.kind) { if one != null { many = true; } one = k; } }
+    var ok = one != null; var done = false;
+    if ok && !many && own.clip.len == 0 && one.kind != SvgK.Text && one.kind != SvgK.Use {        // one shape: clip with its path
+        var t: SvgStyle; svg_style(u, one, &own, &t);
+        if t.clip.len == 0 {
+            done = true;
+            var p: CvPath;
+            if t.shown && t.visible { _shape_path(u, one, &t, &p); }
+            _own_place(u, one, &t, &c.st.m);
+            if p.cmds.len > 0 { c.clip_path(&p, true, t.clip_odd); } else { ok = false; }
+            p.free();
+        }
+    }
+    if ok && !done {
+        let r = c.st.clip;
+        if own.clip.len > 0 { q.busy = true; ok = _clip(u, n, &own); q.busy = false; }
+        if ok && r.w > 0 && r.h > 0 {
+            _work -= r.w as f64 * r.h * 4;
+            let im = image_make(r.w, r.h); let c2 = canvas_new(im);
+            let t = CvMat { a: 1, d: 1, e: -r.x, f: -r.y };
+            c2.st.m = cvm_mul(&t, &c.st.m);
+            let was = u.clip; u.c = c2; u.clip = true; q.busy = true;
+            _kids(u, q, &own);
+            u.c = c; u.clip = was; q.busy = false;
+            let cover = new [r.w * r.h]u8;
+            for i in 0..cover.len { cover[i] = im.px[i] >> 24; }
+            c.clip_cover(cover, r);
+            c2.free(); image_free(im); free(cover);
+        }
+    }
+    c.st.m = m;
+    return ok && c.st.clip.w > 0 && c.st.clip.h > 0;
+}
+// The area of the canvas a layer for n needs.
+fn _layer_area(u: *SvgCx, n: *SvgNode, s: *SvgStyle, room: f64) -> Rect {
+    var b: [4]f64 = [1e9, 1e9, -1e9, -1e9];
+    let vw = u.vw; let vh = u.vh;
+    _box(u, n, s, &u.c.st.m, true, &b);
+    u.vw = vw; u.vh = vh;
+    if b[2] < b[0] { return rect(0, 0, 0, 0); }
+    let x0 = max(b[0] - room, -1e6); let y0 = max(b[1] - room, -1e6); let x1 = min(b[2] + room, 1e6); let y1 = min(b[3] + room, 1e6);
+    return rect(floor(x0) as i32 - 1, floor(y0) as i32 - 1, ceil(x1 - floor(x0)) as i32 + 2, ceil(y1 - floor(y0)) as i32 + 2);
+}
+fn _layer(u: *SvgCx, n: *SvgNode, s: *SvgStyle) {
+    let c = u.c; let st = c.st; let m = st.m;
+    var room = 0.0; var f = s.filter.len > 0 ? svg_ref(u.d, s.filter) : null;
+    if f != null && f.kind == SvgK.Filter { room = svg_filter_room(u, f, s) * sqrt(abs(m.a * m.d - m.b * m.c)); }
+    let around = rect(st.clip.x - ceil(room) as i32, st.clip.y - ceil(room) as i32, st.clip.w + 2 * ceil(room) as i32, st.clip.h + 2 * ceil(room) as i32);
+    var r = rect_and(around, _layer_area(u, n, s, room));
+    if room > 0 && r.w > 0 && r.h > 0 && !image_room(r.w as f64 * r.h * 20) { f = null; r = rect_and(st.clip, _layer_area(u, n, s, 0.0)); }         // no memory for the filter: without it
+    if r.w <= 0 || r.h <= 0 || !image_room(r.w as f64 * r.h * 4) { return; }
+    _work -= 20000 + r.w as f64 * r.h * 10;
+    let im = image_make(r.w, r.h); let c2 = canvas_new(im);
+    let t = CvMat { a: 1, d: 1, e: -r.x, f: -r.y };
+    c2.st.m = cvm_mul(&t, &m); c2.st.miter = 4;
+    let vw = u.vw; let vh = u.vh;
+    u.c = c2;
+    _contents(u, n, s, n);
+    if f != null && f.kind == SvgK.Filter { var b: [4]f64; if _own_box(u, n, s, &b) { svg_filter(u, f, s, im, &c2.st.m, &b); } }
+    if s.mask.len > 0 { _mask(u, n, s, im, c2); }
+    u.c = c; u.vw = vw; u.vh = vh;
+    c2.free();
+    st.m = cvm_id(); st.alpha *= s.opacity; if s.blend != 0 { st.op = s.blend; }
+    c.draw_image(im, 0, 0, im.w, im.h, r.x, r.y, r.w, r.h);
+    st.op = 0; st.m = m;
+    image_free(im);
+}
+fn _mask(u: *SvgCx, n: *SvgNode, s: *SvgStyle, im: *Image, at: *Canvas2D) {       // multiplies im with the mask; at: gives the matrix
+    let q = svg_ref(u.d, s.mask);
+    if q == null || q.kind != SvgK.Mask { return; }
+    if q.busy || _work < 0 { memfill32(im.px, 0, im.w * im.h); return; }
+    _work -= 40000 + im.w as f64 * im.h * 12;
+    let k = image_make(im.w, im.h); let c2 = canvas_new(k);
+    c2.st.m = at.st.m; c2.st.miter = 4;
+    var b: [4]f64; let any = _own_box(u, n, s, &b);
+    let keep = u.c; u.c = c2;
+    c2.save();
+    let user = svg_get(q, SvgA.MaskUnits) == "userSpaceOnUse"; let w = user ? u.vw : 1.0; let h = user ? u.vh : 1.0;
+    if any || user {                             // the region of the mask
+        var x = svg_len(q, SvgA.X, w, s.size, -0.1 * w); var y = svg_len(q, SvgA.Y, h, s.size, -0.1 * h); var rw = svg_len(q, SvgA.Width, w, s.size, 1.2 * w); var rh = svg_len(q, SvgA.Height, h, s.size, 1.2 * h);
+        if !user { x = b[0] + x * (b[2] - b[0]); y = b[1] + y * (b[3] - b[1]); rw *= b[2] - b[0]; rh *= b[3] - b[1]; }
+        var p: CvPath; let id = cvm_id(); p.rect(&id, x, y, rw, rh); c2.clip_path(&p, true, false); p.free();
+    }
+    if svg_get(q, SvgA.MaskContent) == "objectBoundingBox" { _to_box(u, &b); }
+    var base = SvgStyle { fill_c: 0xFF000000, fill_op: 1, stroke_op: 1, width: 1, miter: 4, color: s.color, visible: true, size: 16 }; var own: SvgStyle;
+    svg_style(u, q, &base, &own);
+    q.busy = true; u.depth++;
+    _kids(u, q, &own);
+    q.busy = false; u.depth--;
+    c2.restore();
+    u.c = keep;
+    for i in 0..im.w * im.h {
+        let c = im.px[i]; let a = c >> 24;
+        if a == 0 { continue; }
+        let v = k.px[i]; let va = v >> 24;
+        let l = own.lum_off ? va : va == 0 ? 0 : ((v & 255) * 54 + (v >> 8 & 255) * 183 + (v >> 16 & 255) * 19 + 128 >> 8) * va / 255;
+        im.px[i] = (c & 0xFFFFFF) | (a * l + 127) / 255 << 24;
+    }
+    c2.free(); image_free(k);
+}
+
+// ---- markers, pictures ----
+struct _Vertex { x: f64, y: f64, ix: f64, iy: f64, ox: f64, oy: f64 }        // a corner of a path, direction in and out
+fn _markers(u: *SvgCx, s: *SvgStyle, p: *CvPath) {
+    var v: Vec<_Vertex>; var k = 0; var x = 0.0; var y = 0.0; var sx = 0.0; var sy = 0.0; let q = p.pts.items();
+    for c in p.cmds.items() {
+        var nx = 0.0; var ny = 0.0; var ax = 0.0; var ay = 0.0; var bx = 0.0; var by = 0.0;
+        match c {
+            CvCmd.Move => { x = q[k]; y = q[k + 1]; k += 2; sx = x; sy = y; v.push(_Vertex { x: x, y: y }); continue; }
+            CvCmd.Line => { nx = q[k]; ny = q[k + 1]; k += 2; ax = nx - x; ay = ny - y; bx = ax; by = ay; }
+            CvCmd.Quad => { nx = q[k + 2]; ny = q[k + 3]; ax = q[k] - x; ay = q[k + 1] - y; bx = nx - q[k]; by = ny - q[k + 1]; k += 4; }
+            CvCmd.Cubic => {
+                nx = q[k + 4]; ny = q[k + 5]; ax = q[k] - x; ay = q[k + 1] - y; bx = nx - q[k + 2]; by = ny - q[k + 3];
+                if ax == 0 && ay == 0 { ax = q[k + 2] - x; ay = q[k + 3] - y; } if bx == 0 && by == 0 { bx = nx - q[k]; by = ny - q[k + 1]; }
+                k += 6;
+            }
+            else => { nx = sx; ny = sy; ax = nx - x; ay = ny - y; bx = ax; by = ay; }
+        }
+        if v.len > 0 { let l = v.last(); l.ox = ax; l.oy = ay; }
+        v.push(_Vertex { x: nx, y: ny, ix: bx, iy: by });
+        x = nx; y = ny;
+        if v.len > 5000 { break; }
+    }
+    for i in 0..v.len {
+        let e = v.at(i); let which = i == 0 ? s.m_start : i == v.len - 1 ? s.m_end : s.m_mid;
+        if i == 0 { e.ix = e.ox; e.iy = e.oy; } else if i == v.len - 1 { e.ox = e.ix; e.oy = e.iy; }
+        if which.len > 4 { _marker(u, s, which, e, i == 0); }
+        if v.len == 1 && s.m_end.len > 4 { _marker(u, s, s.m_end, e, false); }
+    }
+    v.free();
+}
+fn _marker(u: *SvgCx, s: *SvgStyle, spec: str, e: *_Vertex, start: bool) {
+    let q = svg_ref(u.d, spec);
+    if q == null || q.kind != SvgK.Marker || q.busy || !svg_spend(3000 + u.c.spent) { return; }
+    u.c.spent = 0;
+    let w = svg_len(q, SvgA.MarkW, u.vw, s.size, 3); let h = svg_len(q, SvgA.MarkH, u.vh, s.size, 3);
+    if !(w > 0) || !(h > 0) { return; }
+    let c = u.c; let vw = u.vw; let vh = u.vh;
+    c.save();
+    c.st.dash.clear();
+    var turn = 0.0; let o = svg_get(q, SvgA.Orient);
+    if str_starts(o, "auto") {
+        let li = sqrt(e.ix * e.ix + e.iy * e.iy); let lo = sqrt(e.ox * e.ox + e.oy * e.oy);
+        var dx = (li > 0 ? e.ix / li : 0.0) + (lo > 0 ? e.ox / lo : 0.0); var dy = (li > 0 ? e.iy / li : 0.0) + (lo > 0 ? e.oy / lo : 0.0);
+        if abs(dx) + abs(dy) < 1e-9 { dx = -e.iy; dy = e.ix; }
+        turn = cv_atan2(dy, dx);
+        if start && o == "auto-start-reverse" { turn += CV_PI; }
+    } else { turn = _length(o, 0, 0, 0) * CV_PI / 180; }
+    var sn: f64; var cs: f64; cv_sincos(turn, &sn, &cs);
+    let k = svg_get(q, SvgA.MarkUnits) == "userSpaceOnUse" ? 1.0 : s.width;
+    let t = CvMat { a: cs * k, b: sn * k, c: -sn * k, d: cs * k, e: e.x, f: e.y };
+    c.st.m = cvm_mul(&c.st.m, &t);
+    var vb: [4]f64; var bx = 0.0; var by = 0.0; var z = 1.0; var zy = 1.0;
+    if svg_viewbox(svg_get(q, SvgA.ViewBox), &vb) { bx = vb[0]; by = vb[1]; z = w / vb[2]; zy = h / vb[3]; if !str_starts(svg_get(q, SvgA.Ratio), "none") { z = min(z, zy); zy = z; } }
+    let rx = svg_len(q, SvgA.RefX, vw, s.size, 0); let ry = svg_len(q, SvgA.RefY, vh, s.size, 0);
+    let t2 = CvMat { a: z, d: zy, e: -rx * z, f: -ry * zy };
+    c.st.m = cvm_mul(&c.st.m, &t2);
+    if z != 1 || zy != 1 || bx != 0 || by != 0 || svg_get(q, SvgA.Overflow_).len == 0 {
+        if svg_get(q, SvgA.Overflow_) != "visible" { var p: CvPath; let id = cvm_id(); p.rect(&id, bx, by, w / z, h / zy); c.clip_path(&p, true, false); p.free(); }
+    }
+    var base = SvgStyle { fill_c: 0xFF000000, fill_op: 1, stroke_op: 1, width: 1, miter: 4, color: s.color, visible: true, size: 16 }; var own: SvgStyle;
+    svg_style(u, q, &base, &own);
+    u.near_fill = s.fill_c; u.near_stroke = s.stroke_c;
+    q.busy = true; u.depth++;
+    _kids(u, q, &own);
+    q.busy = false; u.depth--; u.vw = vw; u.vh = vh;
+    c.restore();
+}
+fn _picture(u: *SvgCx, n: *SvgNode, s: *SvgStyle) {
+    let href = svg_get(n, SvgA.Href);
+    if (n.pic == null && !str_starts(href, "data:")) || !s.visible { return; }
+    var im = n.pic;
+    if im == null { var raw: Vec<u8>; svg_data(href, &raw); im = image_decode(raw.items()); raw.free(); svg_spend(href.len * 10.0 + im.w as f64 * im.h * 20); }
+    if im.state == 1 {
+        let px = image_pixels(im);
+        let x = svg_len(n, SvgA.X, u.vw, s.size, 0); let y = svg_len(n, SvgA.Y, u.vh, s.size, 0); var w = svg_len(n, SvgA.Width, u.vw, s.size, 0); var h = svg_len(n, SvgA.Height, u.vh, s.size, 0);
+        if w <= 0 && h <= 0 { w = im.w; h = im.h; } else if w <= 0 { w = h * im.w / im.h; } else if h <= 0 { h = w * im.h / im.w; }
+        if px != null {
+            u.c.save();
+            let vw = u.vw; let vh = u.vh; let par = svg_get(n, SvgA.Ratio);
+            _shift(u, x, y);
+            if str_find(par, "slice", 0) >= 0 { var p: CvPath; let id = cvm_id(); p.rect(&id, 0, 0, w, h); u.c.clip_path(&p, true, false); p.free(); }
+            var kx = w / im.w; var ky = h / im.h; var ax = 0.5; var ay = 0.5;
+            if !str_starts(par, "none") { let z = str_find(par, "slice", 0) >= 0 ? max(kx, ky) : min(kx, ky); kx = z; ky = z; if str_find(par, "xMin", 0) >= 0 { ax = 0; } else if str_find(par, "xMax", 0) >= 0 { ax = 1; } if str_find(par, "YMin", 0) >= 0 { ay = 0; } else if str_find(par, "YMax", 0) >= 0 { ay = 1; } }
+            u.c.draw_image(im, 0, 0, im.w, im.h, (w - im.w * kx) * ax, (h - im.h * ky) * ay, im.w * kx, im.h * ky);
+            u.vw = vw; u.vh = vh;
+            u.c.restore();
+        }
+    }
+    if n.pic == null { image_free(im); }
+}
+fn svg_data(href: str, raw: *Vec<u8>) {          // what is in a data: address
+    let k = str_find_char(href, ',', 0);
+    if k < 0 { return; }
+    if str_find(href[..k], "base64", 0) >= 0 { svg_base64(href[k + 1..], raw); return; }
+    let t = href[k + 1..]; var i = 0;
+    while i < t.len { if t[i] == '%' && i + 2 < t.len && hex_digit(t[i + 1]) >= 0 && hex_digit(t[i + 2]) >= 0 { raw.push(hex_digit(t[i + 1]) << 4 | hex_digit(t[i + 2])); i += 3; } else { raw.push(t[i]); i++; } }
+}
+fn svg_base64(t: str, out: *Vec<u8>) {
+    var acc = 0; var n = 0;
+    for c in t {
+        let v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : is_digit(c) ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+        if v < 0 { if c == '=' { return; } continue; }
+        acc = (acc << 6 | v) & 0xFFFFFF; n++;
+        if n == 4 { out.push(acc >> 16); out.push(acc >> 8); out.push(acc); n = 0; acc = 0; }
+    }
+    if n == 2 { out.push(acc >> 4); } else if n == 3 { out.push(acc >> 10); out.push(acc >> 2); }
+}
+
+// ---- text ----
+struct _Run { t: str, s: SvgStyle, abs: bool, x: f64, y: f64, dx: f64, dy: f64, w: f64, stretch: f64 }       // abs: starts at x, y instead of after the one before
+struct _Words { runs: Vec<_Run>, space: bool, keep: bool, x: f64, y: f64, hasx: bool, hasy: bool, dx: f64, dy: f64 }
+fn _text_node(u: *SvgCx, n: *SvgNode, s: *SvgStyle) {
+    var w = _Words { space: true };
+    w.hasx = true; w.hasy = true;
+    _collect(u, n, s, &w);
+    // chunks: from one absolute place to the next; each is anchored as a whole
+    let c = u.c; let st = c.st; var x = 0.0; var y = 0.0; var i = 0;
+    let len = svg_len(n, SvgA.TextLength, u.vw, s.size, 0);
+    while i < w.runs.len {
+        var j = i; var total = 0.0; var chars = 0;
+        while j < w.runs.len && (j == i || !w.runs.at(j).abs) {
+            let r = w.runs.at(j);
+            st.font_size = r.s.size; st.font_style = r.s.face; st.letter = r.s.letter;
+            r.w = r.s.size > 0 ? c.text_width(r.t) : 0.0;
+            if r.s.word != 0 { for q in r.t { if q == ' ' { r.w += r.s.word; } } }
+            total += r.w + r.dx; chars += utf8_len(r.t);
+            j++;
+        }
+        var more = 0.0;
+        if len > 0 && total > 0 && chars > 0 && abs(len - total) < total * 2 { more = (len - total) / chars; total = len; }
+        let a = w.runs.at(i);
+        if a.abs { x = a.x; y = a.y; }
+        x -= a.s.anchor == 1 ? total / 2 : a.s.anchor == 2 ? total : 0.0;
+        for k in i..j { let r = w.runs.at(k); x += r.dx; y += r.dy; _run(u, n, r, x, y, more); x += r.w + more * utf8_len(r.t); }
+        i = j;
+    }
+    for &r in w.runs.items() { free(r.t); }
+    w.runs.free();
+}
+fn _first_of(t: str, k: i32, base: f64, em: f64, out: *f64) -> bool { var i = 0; for q in 0..k { if !_length_at(t, &i, base, em, out) { return false; } } return _length_at(t, &i, base, em, out); }      // the k-th of a list
+fn _count_of(t: str) -> i32 { var i = 0; var v = 0.0; var n = 0; while n < 5000 && _length_at(t, &i, 1, 1, &v) { n++; } return n; }
+fn _collect(u: *SvgCx, n: *SvgNode, s: *SvgStyle, w: *_Words) {
+    let xs = svg_get(n, SvgA.X); let ys = svg_get(n, SvgA.Y); let dxs = svg_get(n, SvgA.Dx); let dys = svg_get(n, SvgA.Dy);
+    var v = 0.0;
+    if _first_of(xs, 0, u.vw, s.size, &v) { w.x = v; w.hasx = true; } if _first_of(ys, 0, u.vh, s.size, &v) { w.y = v; w.hasy = true; }
+    if _first_of(dxs, 0, u.vw, s.size, &v) { w.dx += v; } if _first_of(dys, 0, u.vh, s.size, &v) { w.dy += v; }
+    var each = max(_count_of(xs), max(_count_of(dxs), max(_count_of(ys), _count_of(dys)))); var at = 0;           // a place for every letter?
+    if each < 2 { each = 0; }
+    let keep = w.keep; if svg_get(n, SvgA.Space) == "preserve" { w.keep = true; } else if _has(n, SvgA.Space) { w.keep = false; }
+    for var k = n.first; k != null; k = k.next {
+        if k.kind == SvgK.Tspan || k.kind == SvgK.A || k.kind == SvgK.TextPath {
+            var own: SvgStyle; svg_style(u, k, s, &own);
+            if own.shown && u.depth < 60 { u.depth++; let sh = own.shift; w.dy -= sh; _collect(u, k, &own, w); w.dy += sh; u.depth--; }
+            continue;
+        }
+        if k.kind != SvgK.Chars { continue; }
+        var o: StrBuf;
+        for q in k.text { if is_space(q) { if w.keep || !w.space { o.add_byte(' '); } w.space = true; } else { o.add_byte(q); w.space = false; } }
+        if !w.keep && _last_words(k, n) { while o.len > 0 && o.data[o.len - 1] == ' ' { o.len--; } }
+        var i = 0;
+        while each > 0 && at < each && i < o.len {        // letter by letter, as long as there are places
+            let from = i; glyph_next(o.str(), &i);
+            if at > 0 { if _first_of(xs, at, u.vw, s.size, &v) { w.x = v; w.hasx = true; } if _first_of(ys, at, u.vh, s.size, &v) { w.y = v; w.hasy = true; } if _first_of(dxs, at, u.vw, s.size, &v) { w.dx += v; } if _first_of(dys, at, u.vh, s.size, &v) { w.dy += v; } }
+            _push_run(w, o.str()[from..i], s);
+            at++;
+        }
+        if i < o.len { _push_run(w, o.str()[i..], s); }
+        o.free();
+    }
+    w.keep = keep;
+}
+fn _last_words(k: *SvgNode, n: *SvgNode) -> bool { if n.kind != SvgK.Text { return n.next == null && n.parent != null && n.parent.kind == SvgK.Text && k.next == null; } return k.next == null; }
+fn _push_run(w: *_Words, t: str, s: *SvgStyle) {
+    let r = w.runs.add();
+    r.t = str_dup(t); r.s = *s; r.dx = w.dx; r.dy = w.dy; w.dx = 0; w.dy = 0;
+    if w.hasx || w.hasy { r.abs = true; r.x = w.x; r.y = w.y; w.hasx = false; w.hasy = false; }
+}
+fn _run(u: *SvgCx, n: *SvgNode, r: *_Run, x: f64, y: f64, more: f64) {
+    let c = u.c; let st = c.st; let s = &r.s;
+    if !s.visible || s.size <= 0 || r.t.len == 0 { return; }
+    st.font_size = s.size; st.font_style = s.face; st.letter = s.letter + more; st.align = CvAlign.Left; st.baseline = s.base;
+    var b: [4]f64 = [x, y - s.size, x + r.w, y + s.size * 0.25];
+    for pass in 0..2 {
+        let stroke = (pass == 0) == s.stroke_first;
+        if u.clip && stroke { continue; }
+        if stroke {
+            if s.width <= 0 || !_use_paint(u, s.stroke, s.stroke_c, s.stroke_op, &b, s, &st.stroke, &st.stroke_color) { _drop(&st.stroke); continue; }
+            _pen(u, s);
+        } else if !_use_paint(u, s.fill, s.fill_c, s.fill_op, &b, s, &st.fill, &st.fill_color) { _drop(&st.fill); continue; }
+        if s.word != 0 {                         // word by word
+            var i = 0; var px = x; let t = r.t;
+            while i < t.len { let a = i; while i < t.len && t[i] != ' ' { i++; } while i < t.len && t[i] == ' ' { i++; } c.text(t[a..i], px, y, 1e9, stroke); px += c.text_width(t[a..i]) + (t[i - 1] == ' ' ? s.word : 0.0); }
+        } else { c.text(r.t, x, y, 1e9, stroke); }
+        _drop(stroke ? &st.stroke : &st.fill);
+    }
+    if s.deco != 0 && !u.clip && s.fill.len == 0 {
+        st.fill_color = shade(s.fill_c, (s.fill_op * 256) as i32);
+        let t = s.size / 14; let w = r.w + more * utf8_len(r.t);
+        if (s.deco & Deco.Underline) != 0 { c.fill_rect(x, y + s.size * 0.1, w, t); } if (s.deco & Deco.LineThrough) != 0 { c.fill_rect(x, y - s.size * 0.28, w, t); } if (s.deco & Deco.Overline) != 0 { c.fill_rect(x, y - s.size * 0.85, w, t); }
+    }
+}

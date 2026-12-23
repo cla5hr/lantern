@@ -1,0 +1,414 @@
+// What form controls hold: values, ticks, choices, and how a form is packed for sending.
+// Only state is kept here, nothing is drawn or asked of a script; typing, clicking and
+// submitting are in moth/page_input.tlw.
+//   input, textarea   state.value once `dirty` (typed in or set by a script), before that the attribute or text
+//   checkbox, radio   state.checked once dirty
+//   option            state.checked once dirty; a single <select> shows its last chosen option
+import "moth/style.tlw"; import "moth/html.tlw";
+import "moth/url.tlw";
+import "moth/http.tlw";
+
+fn form_state(n: *Node) -> *FormState { if n.form == null { n.form = arena_new(&n.doc.arena, null as *FormState); } return n.form; }
+
+enum In { None = 0, Text, Search, Tel, Url, Email, Password, Number, Date, Hidden, Check, Radio, Range, Color, File, Submit, Image, Reset, Button }        // Date: date, time, month, week, datetime-local
+fn input_kind(n: *Node) -> i32 {
+    if !is_tag(n, Tag.Input) { return In.None; }
+    let t = attr_get(n, At.Type);
+    if t.len == 0 || t.len > 14 { return In.Text; }
+    var low: [16]u8;
+    for i, c in t { low[i] = to_lower(c); }
+    match low[..t.len] {
+        "search" => return In.Search, "tel" => return In.Tel, "url" => return In.Url, "email" => return In.Email, "password" => return In.Password, "number" => return In.Number,
+        "date", "time", "month", "week", "datetime-local" => return In.Date, "hidden" => return In.Hidden, "checkbox" => return In.Check, "radio" => return In.Radio, "range" => return In.Range,
+        "color" => return In.Color, "file" => return In.File, "submit" => return In.Submit, "image" => return In.Image, "reset" => return In.Reset, "button" => return In.Button,
+        else => return In.Text,
+    }
+    return In.Text;
+}
+fn form_editable(n: *Node) -> bool {             // is text typed into it?
+    if is_tag(n, Tag.Textarea) { return true; }
+    let k = input_kind(n);
+    return k >= In.Text && k <= In.Date;
+}
+fn form_disabled(n: *Node) -> bool {             // by itself or by a fieldset around it
+    if !is_elem(n) || n.ns != Ns.Html { return false; }
+    match n.tag { Tag.Button, Tag.Input, Tag.Select, Tag.Textarea, Tag.Fieldset, Tag.Option, Tag.Optgroup => {} else => return false, }
+    if attr_has(n, At.Disabled) { return true; }
+    if n.tag == Tag.Option { return is_tag(n.parent, Tag.Optgroup) && attr_has(n.parent, At.Disabled); }
+    for var f = n.parent; f != null; f = f.parent {
+        if !is_tag(f, Tag.Fieldset) || !attr_has(f, At.Disabled) { continue; }
+        var c = f.first; while c != null && !is_tag(c, Tag.Legend) { c = c.next; }         // its first legend stays alive
+        if c == null || !dom_contains(c, n) { return true; }
+    }
+    return false;
+}
+fn _top(n: *Node) -> *Node { var t = n; while t.parent != null { t = t.parent; } return t; }
+// The <form> a control belongs to. Pages from the time of <table><form><tr> leave the form empty
+// beside its controls: the nearest such form before them counts.
+fn form_owner(n: *Node) -> *Node {
+    if n == null { return null; }
+    let id = name_find("form");
+    if id >= 0 && attr_has(n, id) {
+        let want = attr_get(n, id); let top = _top(n);
+        for var x = top; x != null; x = dom_next(x, top, false) { if is_tag(x, Tag.Form) && attr_get(x, At.Id) == want { return x; } }
+        return null;
+    }
+    for var x = n.parent; x != null; x = x.parent { if is_tag(x, Tag.Form) { return x; } }
+    for var x = n; x != null; x = x.parent {
+        if x.parent == null { break; }
+        match x.parent.tag { Tag.Table, Tag.Tbody, Tag.Thead, Tag.Tfoot, Tag.Tr => { for var q = x.prev; q != null; q = q.prev { if is_tag(q, Tag.Form) { return q.first == null ? q : null; } } } else => {} }
+    }
+    return null;
+}
+
+// ---- values ------------------------------------------------------------------------------------------
+fn _one_line(s: str, sb: *StrBuf) { for c in s { if c != 10 && c != 13 { sb.add_byte(c); } } }
+fn _unix_lines(s: str, sb: *StrBuf) { var i = 0; while i < s.len { let c = s[i]; i++; if c == 13 { sb.add_byte(10); if i < s.len && s[i] == 10 { i++; } } else { sb.add_byte(c); } } }
+// The next node in the tree of `top`, in and out of the shadow trees on the way (first the shadow, then the children).
+fn deep_next(n: *Node, top: *Node) -> *Node {
+    if n.shadow != null && n.shadow.first != null { return n.shadow.first; }
+    if n.first != null { return n.first; }
+    var x = n;
+    while x != top {
+        if x.next != null { return x.next; }
+        let p = x.parent;
+        if p == null || p == top { return null; }
+        if p.host == null { x = p; continue; }
+        if p.host.first != null { return p.host.first; }
+        x = p.host;
+    }
+    return null;
+}
+fn num_of(s: str, ok: *bool) -> f64 {            // the whole text as a number
+    let t = str_trim(s); let neg = t.len > 0 && t[0] == '-'; let body = neg ? t[1..] : t; var used = 0;
+    let v = str_to_f64(body, &used);
+    *ok = used > 0 && used == body.len;
+    return neg ? -v : v;
+}
+fn _num_attr(n: *Node, name: str, other: f64) -> f64 { var ok = false; let v = num_of(attr_get(n, name_id(name)), &ok); return ok ? v : other; }
+// Puts v on the grid min + k * step and inside min … max, and writes it.
+fn _snap(n: *Node, v0: f64, sb: *StrBuf) {
+    let range = input_kind(n) == In.Range;
+    let lo = _num_attr(n, "min", range ? 0.0 : -1e15); let hi = max(_num_attr(n, "max", range ? 100.0 : 1e15), lo);
+    let any = str_eq_fold(attr_get(n, name_id("step")), "any");
+    var step = _num_attr(n, "step", 1.0); if step <= 0 { step = 1.0; }
+    let base = lo > -1e15 ? lo : 0.0;
+    var v = max(min(v0, hi), lo);
+    if !any { v = base + rint((v - base) / step) * step; if v > hi { v -= step; } if v < lo { v += step; } }
+    let r = rint(v * 1e6) / 1e6;                 // no 0.30000000000000004
+    fmt_f64(sb, r);
+}
+fn form_step(n: *Node, by: i32) {                // arrow keys in number and range fields
+    var sb: StrBuf; form_value(n, &sb); var ok = false; let v = num_of(sb.str(), &ok); sb.free();
+    var step = _num_attr(n, "step", 1.0); if step <= 0 { step = 1.0; }
+    var out: StrBuf; _snap(n, (ok ? v : 0.0) + step * by, &out);
+    form_set_value(n, out.str()); out.free();
+}
+fn form_opt_text(o: *Node, sb: *StrBuf) {        // the text of an <option> with its white space tidied
+    var t: StrBuf; dom_text(o, &t);
+    let at = sb.len; var space = false;
+    for c in t.str() { if is_space(c) { space = true; } else { if space && sb.len > at { sb.add_byte(' '); } space = false; sb.add_byte(c); } }
+    t.free();
+}
+// The files somebody picked. Kept apart from the state of the fields, which scripts can write: only a
+// path that came from the file dialog is ever read and sent.
+struct _Picked { n: *Node, path: str }
+var _picked: Vec<_Picked>;
+fn form_pick(n: *Node, path: str) {              // "" takes the choice back
+    for var i = _picked.len - 1; i >= 0; i-- { let e = _picked.at(i); if e.n == n { free(e.path); _picked.remove(i); } }
+    if path.len > 0 { _picked.push(_Picked { n: n, path: str_dup(path) }); }
+}
+fn _path_of(n: *Node) -> str { for &e in _picked.items() { if e.n == n { return e.path; } } return ""; }
+fn form_forget(d: *Doc) { for var i = _picked.len - 1; i >= 0; i-- { let e = _picked.at(i); if e.n.doc == d { free(e.path); _picked.remove(i); } } for var i = _blames.len - 1; i >= 0; i-- { let e = _blames.at(i); if e.n.doc == d { free(e.text); _blames.remove(i); } } }        // the document goes
+fn form_picked(n: *Node) -> str { return _path_of(n); }      // for input.files
+// What scripts said is wrong with a control (setCustomValidity).
+struct _Blame { n: *Node, text: str }
+var _blames: Vec<_Blame>;
+fn form_blame(n: *Node, text: str) {             // "" = nothing
+    for var i = _blames.len - 1; i >= 0; i-- { let e = _blames.at(i); if e.n == n { free(e.text); _blames.remove(i); } }
+    if text.len > 0 { _blames.push(_Blame { n: n, text: str_dup(text) }); }
+}
+fn form_blamed(n: *Node) -> str { for &e in _blames.items() { if e.n == n { return e.text; } } return ""; }
+fn form_group_checked(n: *Node) -> bool {        // is another radio button of its group on?
+    let name = attr_get(n, At.Name); let f = form_owner(n);
+    if name.len == 0 { return false; }
+    let top = _top(n);
+    for var x = top; x != null; x = dom_next(x, top, false) { if is_tag(x, Tag.Input) && x != n && input_kind(x) == In.Radio && attr_get(x, At.Name) == name && form_owner(x) == f && form_checked(x) { return true; } }
+    return false;
+}
+fn _mail_ok(v: str) -> bool {
+    let at = str_find_char(v, '@', 0);
+    if at <= 0 || at == v.len - 1 { return false; }
+    for i, c in v { if is_space(c) || (c == '@' && i != at) || c == ',' || c == ';' { return false; } }
+    let host = v[at + 1..];
+    for i, c in host { if !is_alnum(c) && c != '-' && c != '.' { return false; } if c == '.' && (i == 0 || i == host.len - 1 || host[i - 1] == '.') { return false; } }
+    return true;
+}
+// "" if the control may be sent as it is, else what to tell. (pattern= needs the script engine: moth/bind_more.js.)
+fn form_wrong(n: *Node) -> str {
+    if form_disabled(n) || attr_has(n, At.Readonly) { return ""; }
+    let k = input_kind(n);
+    if k == In.Hidden || k == In.Reset || k == In.Button { return ""; }
+    let said = form_blamed(n);
+    if said.len > 0 { return said; }
+    if k >= In.Submit || is_tag(n, Tag.Button) { return ""; }
+    let need = attr_has(n, name_id("required"));
+    if k == In.Check { return need && !form_checked(n) ? "Please tick this box to go on." : ""; }
+    if k == In.Radio { return need && !form_checked(n) && !form_group_checked(n) ? "Please choose one of these." : ""; }
+    var sb: StrBuf; form_value(n, &sb); defer sb.free();
+    let v = str_trim(sb.str());
+    if sb.len == 0 { return !need ? "" : is_tag(n, Tag.Select) ? "Please choose something from the list." : "Please fill in this field."; }
+    let typed = n.form != null && n.form.dirty;
+    if form_editable(n) && typed {
+        let least = parse_int(attr_get(n, name_id("minlength")), null); let most = attr_has(n, At.Maxlength) ? parse_int(attr_get(n, At.Maxlength), null) : -1;
+        if least > 0 && utf8_len(sb.str()) < least { return "Please write a little more here."; }
+        if most > 0 && utf8_len(sb.str()) > most { return "This is too long."; }
+    }
+    if k == In.Email {
+        var i = 0; let many = attr_has(n, At.Multiple); var ok = true;
+        while many && i < v.len { let j = str_find_char(v, ',', i); let e = j < 0 ? v.len : j; ok = ok && _mail_ok(str_trim(v[i..e])); i = e + 1; }
+        if !many { ok = _mail_ok(v); }
+        if !ok { return "Please enter an e-mail address, with an @ in the middle."; }
+    }
+    if k == In.Url { var u: Url; let ok = url_parse(v, "", &u); url_free(&u); if !ok { return "Please enter a full address, starting with http://"; } }
+    if k == In.Number || k == In.Range {
+        var ok = false; let x = num_of(v, &ok); var ok2 = false;
+        if !ok { return "Please enter a number."; }
+        let lo = num_of(attr_get(n, name_id("min")), &ok2); if ok2 && x < lo { return "This number is too small."; }
+        let has_lo = ok2;
+        let hi = num_of(attr_get(n, name_id("max")), &ok2); if ok2 && x > hi { return "This number is too big."; }
+        if k == In.Number && !str_eq_fold(str_trim(attr_get(n, name_id("step"))), "any") {
+            var step = _num_attr(n, "step", 1.0); if step <= 0 { step = 1.0; }
+            var ok3 = false; let first = num_of(attr_get(n, At.Value), &ok3);
+            let q = (x - (has_lo ? lo : ok3 ? first : 0.0)) / step;
+            if abs(q - rint(q)) > 1e-7 * max(1.0, abs(q)) { return "This number lies between two allowed ones."; }
+        }
+    }
+    return "";
+}
+fn form_valid(n: *Node) -> bool {                // for :valid and :invalid; also of a form or a fieldset
+    if is_tag(n, Tag.Form) || is_tag(n, Tag.Fieldset) {
+        let top = _top(n);
+        for var x = top; x != null; x = dom_next(x, top, false) {
+            if !is_elem(x) || (x.tag != Tag.Input && x.tag != Tag.Select && x.tag != Tag.Textarea) || (n.tag == Tag.Form ? form_owner(x) != n : !dom_contains(n, x)) { continue; }
+            if form_wrong(x).len > 0 { return false; }
+        }
+        return true;
+    }
+    return form_wrong(n).len == 0;
+}
+fn form_value(n: *Node, sb: *StrBuf) {           // input, textarea, select, button, option
+    match n.tag {
+        Tag.Input => {
+            match input_kind(n) {
+                In.Check, In.Radio => { sb.add(attr_has(n, At.Value) ? attr_get(n, At.Value) : "on"); return; }
+                In.Hidden, In.Submit, In.Image, In.Reset, In.Button => { sb.add(n.form != null && n.form.dirty && n.form.value.len > 0 ? n.form.value.str() : attr_get(n, At.Value)); return; }
+                In.File => { let v = _path_of(n); sb.add(v[str_rfind_char(v, '/') + 1..]); return; }          // where it lies is nobody's business
+                In.Range => {
+                    var ok = false; let v = num_of(n.form != null && n.form.dirty ? n.form.value.str() : attr_get(n, At.Value), &ok);
+                    let lo = _num_attr(n, "min", 0.0); let hi = max(_num_attr(n, "max", 100.0), lo);
+                    _snap(n, ok ? v : (lo + hi) / 2, sb);
+                    return;
+                }
+                In.Color => {
+                    let v = n.form != null && n.form.dirty ? n.form.value.str() : attr_get(n, At.Value);
+                    if v.len == 7 && v[0] == '#' { for c in v { sb.add_byte(to_lower(c)); } } else { sb.add("#000000"); }
+                    return;
+                }
+                else => {}
+            }
+            if n.form != null && n.form.dirty { sb.add(n.form.value.str()); } else { _one_line(attr_get(n, At.Value), sb); }
+        }
+        Tag.Textarea => {
+            if n.form != null && n.form.dirty { sb.add(n.form.value.str()); return; }
+            var t: StrBuf; dom_text(n, &t); _unix_lines(t.str(), sb); t.free();
+        }
+        Tag.Select => { let o = form_option(n, form_selected(n)); if o != null { form_value(o, sb); } }
+        Tag.Option => { if attr_has(n, At.Value) { sb.add(attr_get(n, At.Value)); } else { form_opt_text(n, sb); } }
+        else => sb.add(attr_get(n, At.Value)),
+    }
+}
+fn form_set_value(n: *Node, v: str) {
+    let st = form_state(n);
+    var sb: StrBuf;
+    if n.tag == Tag.Select {
+        var k = 0; var found = -1;
+        for var o = _opt(n, n); o != null; o = _opt(o, n) { sb.clear(); form_value(o, &sb); if sb.str() == v { found = k; break; } k++; }
+        sb.free();
+        form_select(n, found);
+        return;
+    }
+    if n.tag == Tag.Textarea { _unix_lines(v, &sb); }
+    else if n.tag == Tag.Input {
+        match input_kind(n) {
+            In.Check, In.Radio, In.Hidden, In.Submit, In.Image, In.Reset, In.Button => { attr_set(n, At.Value, v); return; }
+            In.File => { if v.len == 0 { form_pick(n, ""); dom_changed(n); } return; }
+            In.Range => { var ok = false; let x = num_of(v, &ok); if ok { _snap(n, x, &sb); } }
+            In.Number => { var ok = false; num_of(v, &ok); if ok { sb.add(str_trim(v)); } }
+            else => _one_line(v, &sb),
+        }
+    } else { attr_set(n, At.Value, v); return; }
+    st.value.free(); st.value = sb; st.dirty = true;
+    st.cur = min(st.cur, sb.len); st.sel = min(st.sel, sb.len);
+    dom_touched(n);
+}
+// Makes the shown value the control's own, ready to be edited.
+fn form_own(n: *Node) -> *FormState {
+    let st = form_state(n);
+    if !st.dirty { var sb: StrBuf; form_value(n, &sb); st.value.free(); st.value = sb; st.dirty = true; }
+    st.cur = max(min(st.cur, st.value.len), 0); st.sel = max(min(st.sel, st.value.len), 0);
+    return st;
+}
+
+// ---- ticks ---------------------------------------------------------------------------------------------
+fn form_checked(n: *Node) -> bool {
+    if n.form != null && n.form.dirty { return n.form.checked; }
+    if !attr_has(n, At.Checked) { return false; }
+    if input_kind(n) != In.Radio { return true; }
+    let top = _top(n);                           // of several buttons marked in the page the last one counts
+    var after = false;
+    for var x = top; x != null; x = dom_next(x, top, false) {
+        if x == n { after = true; }
+        else if is_tag(x, Tag.Input) && _same_group(x, n) { if x.form != null && x.form.dirty ? x.form.checked : after && attr_has(x, At.Checked) { return false; } }
+    }
+    return true;
+}
+fn _same_group(a: *Node, b: *Node) -> bool {
+    let name = attr_get(a, At.Name);
+    return name.len > 0 && name == attr_get(b, At.Name) && input_kind(a) == In.Radio && input_kind(b) == In.Radio && form_owner(a) == form_owner(b);
+}
+fn form_set_checked(n: *Node, on: bool) {        // unchecks the rest of a radio group
+    let st = form_state(n);
+    if on && input_kind(n) == In.Radio {
+        let top = _top(n);
+        for var x = top; x != null; x = dom_next(x, top, false) {
+            if x == n || !is_tag(x, Tag.Input) || !_same_group(x, n) { continue; }
+            let s = form_state(x); let was = s.dirty ? s.checked : attr_has(x, At.Checked);
+            s.dirty = true; s.checked = false;
+            if was { dom_changed(x); }
+        }
+    }
+    st.dirty = true; st.checked = on;
+    dom_touched(n);
+}
+
+// ---- choices --------------------------------------------------------------------------------------------
+fn _opt(from: *Node, sel: *Node) -> *Node { var x = dom_next(from, sel, is_tag(from, Tag.Option)); while x != null && !is_tag(x, Tag.Option) { x = dom_next(x, sel, false); } return x; }
+fn form_option(sel: *Node, index: i32) -> *Node { var k = index; if k < 0 { return null; } for var o = _opt(sel, sel); o != null; o = _opt(o, sel) { if k == 0 { return o; } k--; } return null; }
+fn form_option_index(sel: *Node, o: *Node) -> i32 { var k = 0; for var x = _opt(sel, sel); x != null; x = _opt(x, sel) { if x == o { return k; } k++; } return -1; }
+fn form_chosen(o: *Node) -> bool { return o.form != null && o.form.dirty ? o.form.checked : attr_has(o, At.Selected); }
+fn form_is_list(sel: *Node) -> bool { return attr_has(sel, At.Multiple) || parse_int(attr_get(sel, At.Size), null) > 1; }          // shown as a list, not as one line that opens
+fn form_select(n: *Node, index: i32) {           // <select>: this option and no other
+    var k = 0;
+    for var o = _opt(n, n); o != null; o = _opt(o, n) { let s = form_state(o); s.dirty = true; s.checked = k == index; k++; }
+    let st = form_state(n);
+    st.dirty = true; st.selected = index >= 0 && index < k ? index : -1;
+    if st.selected >= 0 { html_show_option(n, form_option(n, st.selected)); }
+    dom_changed(n);
+}
+fn form_selected(n: *Node) -> i32 {
+    var k = 0; var last = -1; var free_one = -1; let multi = attr_has(n, At.Multiple);
+    for var o = _opt(n, n); o != null; o = _opt(o, n) {
+        if form_chosen(o) { last = k; if multi { return k; } }
+        else if free_one < 0 && !form_disabled(o) { free_one = k; }
+        k++;
+    }
+    if last >= 0 { return last; }
+    if n.form != null && n.form.dirty && n.form.selected < 0 { return -1; }        // a script asked for no choice at all
+    return form_is_list(n) ? -1 : free_one >= 0 ? free_one : k > 0 ? 0 : -1;
+}
+
+// ---- whole forms ------------------------------------------------------------------------------------------
+fn form_reset(form: *Node) {
+    let top = _top(form);
+    for var x = top; x != null; x = dom_next(x, top, false) {
+        if x.type_ != NodeType.Element { continue; }
+        match x.tag {
+            Tag.Input, Tag.Textarea, Tag.Select => {
+                if form_owner(x) != form { continue; }
+                if x.tag == Tag.Select { for var o = _opt(x, x); o != null; o = _opt(o, x) { if o.form != null { o.form.dirty = false; } } }
+                form_pick(x, "");
+                if x.form != null { x.form.dirty = false; x.form.value.clear(); x.form.cur = 0; x.form.sel = 0; x.form.scroll = 0; }
+                dom_changed(x);
+            }
+            else => {}
+        }
+    }
+}
+struct FormEntry { name: str, value: str, file: bool, path: str, data: str, kind: str }      // all owned; file: value is its name, path where it lies, or data its bytes and kind its type (from scripts)
+fn _entry(out: *Vec<FormEntry>, name: str, value: str) { out.push(FormEntry { name: str_dup(name), value: str_dup(value), path: "", data: "", kind: "" }); }
+fn form_entry(out: *Vec<FormEntry>, name: str, value: str) -> *FormEntry { _entry(out, name, value); return out.last(); }
+// What the form sends, in the order of the page. submitter: the button used, or null.
+fn form_entries(form: *Node, submitter: *Node, out: *Vec<FormEntry>) {
+    let top = _top(form); var sb: StrBuf;
+    for var x = top; x != null; x = dom_next(x, top, false) {
+        if x.type_ != NodeType.Element || x.ns != Ns.Html { continue; }
+        match x.tag { Tag.Input, Tag.Textarea, Tag.Select, Tag.Button => {} else => continue, }
+        if form_owner(x) != form || form_disabled(x) { continue; }
+        let name = attr_get(x, At.Name); let k = input_kind(x);
+        if k == In.Image && x == submitter {
+            var t: StrBuf; format(&t, name, name.len > 0 ? "." : "", "x"); sb.clear(); fmt_int(&sb, form_state(x).cur); _entry(out, t.str(), sb.str());
+            t.clear(); format(&t, name, name.len > 0 ? "." : "", "y"); sb.clear(); fmt_int(&sb, form_state(x).sel); _entry(out, t.str(), sb.str());
+            t.free();
+            continue;
+        }
+        if name.len == 0 { continue; }
+        if x.tag == Tag.Button || k == In.Submit || k == In.Reset || k == In.Button || k == In.Image { if x != submitter { continue; } }
+        if (k == In.Check || k == In.Radio) && !form_checked(x) { continue; }
+        sb.clear();
+        if x.tag == Tag.Select {
+            let sel = attr_has(x, At.Multiple) ? -1 : form_selected(x); var i = 0;
+            for var o = _opt(x, x); o != null; o = _opt(o, x) { if (sel >= 0 ? i == sel : form_chosen(o)) && !form_disabled(o) { sb.clear(); form_value(o, &sb); _entry(out, name, sb.str()); } i++; }
+            continue;
+        }
+        if k == In.Hidden && str_eq_fold(name, "_charset_") { _entry(out, name, "UTF-8"); continue; }
+        form_value(x, &sb);
+        _entry(out, name, sb.str());
+        if k == In.File { let e = out.last(); e.file = true; e.path = str_dup(_path_of(x)); }
+    }
+    sb.free();
+}
+fn form_entries_free(v: *Vec<FormEntry>) { for &e in v.items() { free(e.name); free(e.value); free(e.path); free(e.data); free(e.kind); } v.free(); }
+fn _crlf(s: str, sb: *StrBuf) { for i, c in s { if c == 13 { continue; } if c == 10 { sb.add_byte(13); } sb.add_byte(c); } }     // line ends as they travel
+fn form_encode(form: *Node, submitter: *Node, sb: *StrBuf) { var v: Vec<FormEntry>; form_entries(form, submitter, &v); entries_encode(&v, sb); form_entries_free(&v); }
+fn entries_encode(v: *Vec<FormEntry>, sb: *StrBuf) {                               // application/x-www-form-urlencoded
+    var t: StrBuf;
+    for i, &e in v.items() {
+        if i > 0 { sb.add_byte('&'); }
+        t.clear(); _crlf(e.name, &t); form_escape(t.str(), sb);
+        sb.add_byte('=');
+        t.clear(); _crlf(e.value, &t); form_escape(t.str(), sb);
+    }
+    t.free();
+}
+fn _quoted(s: str, sb: *StrBuf) { for c in s { match c { '"' => sb.add("%22"), 10 => sb.add("%0A"), 13 => sb.add("%0D"), else => sb.add_byte(c) } } }
+fn form_multipart(form: *Node, submitter: *Node, boundary: str, sb: *StrBuf) { var v: Vec<FormEntry>; form_entries(form, submitter, &v); entries_multipart(&v, boundary, sb); form_entries_free(&v); }
+fn entries_multipart(v: *Vec<FormEntry>, boundary: str, sb: *StrBuf) {             // multipart/form-data
+    for &e in v.items() {
+        format(sb, "--", boundary, "\r\nContent-Disposition: form-data; name=\""); _quoted(e.name, sb); sb.add("\"");
+        if e.file {
+            sb.add("; filename=\""); _quoted(e.value, sb); var t = e.kind.len > 0 ? e.kind : type_of_name(e.value); let k = str_find_char(t, ';', 0); if k > 0 { t = t[..k]; } format(sb, "\"\r\nContent-Type: ", t.len > 0 ? t : "application/octet-stream", "\r\n\r\n");
+            if e.path.len > 0 { var err = 0; let d = file_read(e.path, &err); if err >= 0 { sb.add(d); free(d); } } else { sb.add(e.data); }
+        } else { sb.add("\r\n\r\n"); _crlf(e.value, sb); }
+        sb.add("\r\n");
+    }
+    format(sb, "--", boundary, "--\r\n");
+}
+fn entries_plain(v: *Vec<FormEntry>, sb: *StrBuf) { for &e in v.items() { format(sb, e.name, "=", e.value, "\r\n"); } }      // text/plain
+
+// Can it have the keyboard?
+fn focusable(n: *Node) -> bool {
+    if !is_elem(n) { return false; }
+    if n.style != null && (n.style.display == Display.None || !n.style.visible) { return false; }
+    if attr_has(n, At.Tabindex) { let t = str_trim(attr_get(n, At.Tabindex)); if t.len > 0 && (is_digit(t[0]) || t[0] == '-') { return !form_disabled(n); } }
+    if n.ns != Ns.Html { return false; }
+    match n.tag {
+        Tag.A, Tag.Area => return attr_has(n, At.Href),
+        Tag.Input => return input_kind(n) != In.Hidden && !form_disabled(n),
+        Tag.Button, Tag.Select, Tag.Textarea => return !form_disabled(n),
+        Tag.Iframe => return n.image != null,
+        Tag.Summary => return is_tag(n.parent, Tag.Details),
+        else => return false,
+    }
+    return false;
+}

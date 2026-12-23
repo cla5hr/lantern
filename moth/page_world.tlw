@@ -1,0 +1,105 @@
+// Several pages in one program: the tabs of a window, and the frames inside a page.
+//
+// The parts below a page (its loader, its input, the bindings, the whole script engine) keep their state in
+// global variables, one set of them. A World is such a set: when another page has its turn, the variables of
+// the last one are put away and those of the next one brought back. They are few (some 20 KB), so that costs
+// less than drawing a word.
+//
+//   main:  world_begin();  let w = world_new(width, height);  world_enter(w); … page_poll(w.p) …; world_leave();
+//
+// Which variables? The linker lays them out in the order in which it comes upon them, going through the program
+// from `main` on, depth first. world_begin is what main calls first. It names what all pages share (memory, the
+// screen, fonts, style, layout, painting, the net), then a marker, then everything a page has for itself, then
+// another marker. What lies between the two is swapped. What only the program itself uses comes after that and
+// stays where it is. tests/web/worlds.test.js looks whether every variable is on the right side.
+import "moth/page.tlw";
+
+struct WMail { from: i32, text: str, origin: str }   // a message from the window of another page: see bind_far.tlw
+struct World {
+    p: *Page, zoom: f64, wake: i32,              // wake: time_ms() when the page wants page_poll again, 0 = as soon as possible, -1 = when something comes
+    id: i32, up: *World, frame: *Node,           // id: never used twice; up, frame: a frame: the world and the <iframe> it stands in
+    name: str, sand: i32, loads: i32,            // window.name; what a sandbox forbids; how many documents have been loaded to the end
+    mail: Vec<WMail>, telling: bool,             // telling: the "load" event of its <iframe> is on
+    room: *u8,                                   // its variables while others have their turn
+    gc_limit: i32, busy: i32, over: bool         // busy: how often it is entered now; over: closed while it was busy
+}
+var _here: *World;                               // whose variables are in place; null: those of no page
+var _none: World;
+var _stack: Vec<*World>;                         // where world_leave goes back to
+var _free: Vec<*World>;
+var _never: bool; var _ids: i32;
+var _from: *u8; var _size: i32;
+var worlds: Vec<*World>;
+
+fn world_begin() {
+    if _never { _shared(); }
+    _from = &_first as *u8;
+    if _never { _own(); }
+    _size = &_last as *u8 as i32 - _from as i32;
+    _none.room = (new [_size]u8).ptr; _here = &_none; _none.zoom = 1.0;
+    http_origin = page_origin; http_around = page_around; http_visit = _visit; jb_wake = _wake_all;
+}
+var _first: i32;
+var _last: i32;
+fn _shared() {                                   // never runs: see above
+    let u = ui_open("", 0, 0, 0); ui_menu(u, 0, 0, ""); ui_ask(u, "", "", ""); u.done(); clip_set(clip_get());
+    _none.p = null; _stack.clear(); _free.clear(); worlds.clear(); _here = null; _from = null; _size = 0; _ids = 0;
+    let d = doc_new(""); let h = html_begin(d, ""); html_step(h); html_end(h); html_fragment(d, null, ""); css_parse(d, "", ""); css_media("", 0, 0); page_scripts = false; style_zoom = 1.0;
+    layout_update(d, 0, 0); layout_size(d, null, null); hit_test(d, 0, 0); node_rect(null, null); selection_text(d, null, null); layout_free(d); doc_free(d);
+    var g = gfx_on(null); paint_page(d, &g, 0, 0, null); paint_view(d, &g, 0, 0, null, false); paint_touch(null); image_free(image_decode("" as []u8));
+    http_poll(null); http_wait(); http_passive = false; page_pictures = 0; image_tick(0); jb_voices[0] = null; http_close(); cookies_load(); cookies_save(); cookies_clear(); cookie_set("", "", false); cookie_text("", null); page_request(null, "", "", "", "", null, null); request_cancel(null); cors_ok("", null); about_page = null; http_visit = null; jb_stores.clear(); jb_wake = null;
+    url_free(null); url_decode("", null); form_escape("", null);
+}
+fn _own() {
+    let p = page_new(0, 0); page_go(p, "", "", "", "", false, 0, 0, 0); page_poll(p); page_update(p); page_paint(p, null); page_input(p, null); input_poll(p); page_find(p, "", 0); page_find_end(); page_close(p);
+    js_open(p); js_close(p); js_event(p, null, "", null); js_poll(p, 0); js_history_go(p, 0); js_fragment(p, "", false); page_other_window = false; js_console = null; js_busy = null; js_dialog = null; page_new_doc = null; page_file = null; page_trouble = null; page_pick_file = null; page_download = null; page_save = null; page_popup = null; page_hide(p, false); page_by_hand(); page_may(p, "");
+    page_copy(p); page_menu(p, null); page_cursor(p); page_tip(p); page_file_chosen(p, null, ""); page_done(p); page_progress(p); page_ready(p); page_dirty(p); page_zoom(p, 0); page_resize(p, 0, 0); page_scroll_by(p, 0, 0); page_click(p, null); page_select_all(p); page_stop(p); page_navigate(p, "", false); page_bar(p, false); page_parsed(p); page_html(p, "", ""); frames_poll(p); frames_paint(p); frame_input(p, null, null); page_origin(p);
+}
+fn _swap(w: *World) {
+    if w == _here { return; }
+    memcopy(_here.room, _from, _size); _here.gc_limit = gc_limit; _here.zoom = style_zoom;
+    memcopy(_from, w.room, _size); gc_limit = w.gc_limit; style_zoom = w.zoom;
+    _here = w;
+}
+fn _wake_all() { for w in worlds.items() { w.wake = 0; } }
+fn world_enter(w: *World) { _stack.push(_here); _swap(w); w.busy++; }
+fn world_leave() {
+    let w = _here; w.busy--;
+    if w.over && w.busy == 0 { _bury(w); }
+    _swap(_stack.pop());
+}
+fn world_here() -> *World { return _here == &_none ? null : _here; }
+fn mail_clear(w: *World) { for &q in w.mail.items() { free(q.text); free(q.origin); } w.mail.clear(); }
+fn world_find(id: i32) -> *World { for w in worlds.items() { if w.id == id { return w; } } return null; }
+fn world_of(p: *Page) -> *World { return p == null ? null : p.ui as *World; }
+fn _visit(p: *Page) { if p == null { world_leave(); } else if p.ui != null { let w = p.ui as *World; w.wake = 0; world_enter(w); } else { world_enter(_here); } }        // http.tlw brings something for p
+
+// A world with an empty page. What the program has hung into the hooks of the page it is made from goes with it.
+fn world_new(w: i32, h: i32) -> *World {
+    let a = page_new_doc; let b = page_file; let c = page_trouble; let d = page_pick_file; let e = js_console; let f = js_busy; let g = js_dialog; let h1 = page_download; let h2 = page_popup; let h3 = page_save; let zoom = style_zoom;
+    let n = new World {};
+    let used = _free.len > 0;                    // the variables of a closed page are as they always are between two pages; the engine's tables in them are used again
+    if used { let old = _free.pop(); n.room = old.room; free(old); } else { n.room = (new [_size]u8).ptr; memfill(n.room, 0, _size); }
+    n.gc_limit = gc_min; n.zoom = zoom;
+    _ids++; n.id = _ids; n.name = "";
+    worlds.push(n);
+    world_enter(n);
+    page_new_doc = a; page_file = b; page_trouble = c; page_pick_file = d; js_console = e; js_busy = f; js_dialog = g; page_download = h1; page_popup = h2; page_save = h3;
+    page_hidden = false; page_acted = 0; page_opened = 0;
+    n.p = page_new(w, h); n.p.ui = n;
+    world_leave();
+    return n;
+}
+// The page goes, with its scripts. In the middle of something it does (a script closes its own window) that waits
+// until it is done.
+fn world_close(w: *World) {
+    if w.busy > 0 { w.over = true; return; }
+    world_enter(w); w.over = true; world_leave();
+}
+fn _bury(w: *World) {                            // w is in place
+    page_close(w.p); sessions_free(); free(w.p); w.p = null; mail_clear(w); w.mail.free(); free(w.name); w.name = ""; w.id = 0;
+    for i in 0..worlds.len { if worlds.get(i) == w { worlds.remove(i); break; } }
+    if worlds.len == 0 { http_close(); }
+    w.over = false; _free.push(w);
+}
+fn world_size() -> i32 { return _size; }

@@ -1,0 +1,172 @@
+// Scripting of a page, from its start to its end: what the page and the browser window call. The parts:
+//   bind_core.tlw    shared state (jb), interfaces from tables, wrappers, errors, tasks
+//   events.tlw       Event classes, listeners, dispatch, on… handlers
+//   bind_lists.tlw   live collections, class lists, attributes       bind_node.tlw  tree, text, geometry, custom elements
+//   bind_html.tlw    HTML elements, styles, clicks, forms            bind_win.tlw   timers, console, history, storage, network
+//   bind_canvas.tlw  the 2D context over canvas.tlw                  bind_*.js      the parts written in JavaScript
+import "moth/bind_shadow.tlw";
+import "moth/bind_canvas.tlw";
+import "lib/ui.tlw";
+import "moth/bind_far.tlw";
+
+const _NET = "URL URLSearchParams AbortSignal AbortController Blob File FileList FileReader TextEncoder TextDecoder FormData Headers Request Response fetch XMLHttpRequestEventTarget XMLHttpRequestUpload XMLHttpRequest";
+const _DOM = "MutationObserver MutationRecord ResizeObserver IntersectionObserver MediaQueryList matchMedia NodeFilter TreeWalker NodeIterator AbstractRange Range Selection getSelection CustomElementRegistry customElements structuredClone MessagePort MessageChannel postMessage requestIdleCallback cancelIdleCallback DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix CSS VisualViewport visualViewport OffscreenCanvas createImageBitmap DataTransfer DataTransferItemList";
+
+const _STREAMS = "ReadableStream ReadableStreamDefaultReader ReadableStreamDefaultController WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController TextDecoderStream TextEncoderStream CountQueuingStrategy ByteLengthQueuingStrategy SubtleCrypto";
+// Members that bind_more.js defines when the first of them is used. tag -1: a prototype by number.
+struct _More { tag: i32, proto: i32, names: str }
+const _VALID = "validity validationMessage willValidate checkValidity reportValidity setCustomValidity";
+const _MORE: []_More = [
+    _More { tag: Tag.Table, proto: 0, names: "createCaption deleteCaption createTHead deleteTHead createTFoot deleteTFoot createTBody insertRow deleteRow" },
+    _More { tag: Tag.Tbody, proto: 0, names: "insertRow deleteRow" }, _More { tag: Tag.Tr, proto: 0, names: "insertCell deleteCell" },
+    _More { tag: -1, proto: Jp.HTMLElement, names: "showPopover hidePopover togglePopover" }, _More { tag: Tag.Button, proto: 0, names: "popoverTargetElement popoverTargetAction" },
+    _More { tag: Tag.Dialog, proto: 0, names: "returnValue show showModal close requestClose" },
+    _More { tag: Tag.Input, proto: 0, names: _VALID }, _More { tag: Tag.Textarea, proto: 0, names: _VALID }, _More { tag: Tag.Select, proto: 0, names: _VALID }, _More { tag: Tag.Button, proto: 0, names: _VALID },
+    _More { tag: Tag.Output, proto: 0, names: _VALID }, _More { tag: Tag.Fieldset, proto: 0, names: _VALID }, _More { tag: Tag.Object, proto: 0, names: _VALID },
+    _More { tag: Tag.Form, proto: 0, names: "checkValidity reportValidity" },
+    _More { tag: Tag.Input, proto: 0, names: "valueAsNumber valueAsDate stepUp stepDown showPicker setRangeText" }, _More { tag: Tag.Textarea, proto: 0, names: "setRangeText" },
+    _More { tag: Tag.Video, proto: 0, names: "videoWidth videoHeight" }, _More { tag: Tag.Img, proto: 0, names: "decode" }, _More { tag: Tag.Link, proto: 0, names: "sheet" }, _More { tag: Tag.Style, proto: 0, names: "sheet disabled" },
+    _More { tag: -1, proto: Jp.Media, names: "play pause load canPlayType fastSeek paused ended seeking duration readyState networkState currentTime volume muted playbackRate defaultPlaybackRate currentSrc error buffered played seekable textTracks srcObject" },
+    _More { tag: -1, proto: Jp.Element, names: "animate getAnimations checkVisibility requestFullscreen requestPointerLock setPointerCapture releasePointerCapture hasPointerCapture" },
+    _More { tag: -1, proto: Jp.Document, names: "adoptedStyleSheets createRange createTreeWalker createNodeIterator getSelection fonts styleSheets fullscreenElement fullscreenEnabled pointerLockElement timeline exitFullscreen exitPointerLock getAnimations startViewTransition" },
+    _More { tag: -1, proto: Jp.Shadow, names: "adoptedStyleSheets styleSheets" }, _More { tag: -1, proto: Jp.Navigator, names: "clipboard permissions sendBeacon vibrate" }
+];
+const _PERF = "mark measure getEntries getEntriesByType getEntriesByName clearMarks clearMeasures clearResourceTimings setResourceTimingBufferSize";
+var _more_at: i32;
+fn _more_names(vm: *Vm, o: *Obj, names: str) {
+    var i = 0;
+    loop { let w = jb_word(names, &i); if w.len == 0 { break; } if own_find(o, atom(w)) < 0 { jb_accessor(vm, o, w, _more_get, _more_set, js_text(w)); } }
+}
+fn _more_load(vm: *Vm) -> bool { return jb_lib_load(vm, _more_at); }
+fn _more_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let k = str_atom(as_str(fn_data(vm))) as PKey;
+    if jb.libs.at(_more_at).done { return undef(); }
+    return _more_load(vm) ? get(vm, this, k) : exc();
+}
+fn _more_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let k = str_atom(as_str(fn_data(vm))) as PKey;
+    if jb.libs.at(_more_at).done { return undef(); }
+    return _more_load(vm) && set(vm, this, k, arg(args, 0)) ? undef() : exc();
+}
+
+// ---- console and scripts that never end -------------------------------------------------------------------------
+var js_console: fn(*Page, i32, str);             // gets console lines: level 0 log, 1 warning, 2 error. null: the debug log
+var js_busy: fn(*Page, i32) -> bool;             // asked now and then while a script runs, with the milliseconds so far. true: stop it. null: stop after JS_LIMIT
+const JS_LIMIT = 30000;
+fn _log_line(vm: *Vm, level: i32, s: str) {
+    if js_console != null { js_console(jb == null ? null as *Page : jb.p, level, s); return; }
+    if level > 0 { print(level == 1 ? "warning: " : "error: "); }
+    println(s);
+}
+fn _still_running(vm: *Vm) -> bool {
+    if jb == null { return false; }
+    let ms = (time_us() - jb.began) / 1000;
+    return js_busy != null ? js_busy(jb.p, ms) : ms > JS_LIMIT;
+}
+
+// ---- start and end -----------------------------------------------------------------------------------------------------
+// p.doc must be there already. One page at a time can have scripts.
+fn js_open(p: *Page) {
+    if jb != null { js_close(jb.p); }
+    let vm = vm_new(); jb_clock_us = time_us();          // else the first timers would wait as long as the program has been running
+    p.vm = vm; vm.host = p; vm.on_log = _log_line; vm.on_poll = _still_running;
+    jb_begin(p, vm);
+    events_init(vm); lists_init(vm); nodes_init(vm);
+    win_begin(vm); html_init(vm); win_init(vm); canvas_init(vm); ranges_init(vm);
+    jb_lib(vm, _NET, embed("moth/bind_net.js")); jb_lib(vm, _DOM, embed("moth/bind_dom.js"));
+    jb_lib(vm, _STREAMS, embed("moth/bind_more2.js"));
+    jb_lib(vm, "AudioContext BaseAudioContext AudioNode AudioParam AudioDestinationNode AudioScheduledSourceNode OscillatorNode GainNode", embed("moth/bind_sound.js"));
+    _more_at = jb.libs.len;
+    jb_lib(vm, "StyleSheet CSSStyleSheet MediaList CSSRuleList CSSRule CSSGroupingRule CSSStyleRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSContainerRule CSSLayerBlockRule CSSImportRule CSSFontFaceRule CSSKeyframeRule CSSKeyframesRule", embed("moth/bind_more.js"));
+    more_at = _more_at; shadow_init(vm);
+    for &m in _MORE { let o = m.tag < 0 ? jb.proto[m.proto] : jb.tag_proto[m.tag]; _more_names(vm, m.tag < 0 && m.proto == Jp.Document ? o.shape.proto : o, m.names); }     // Document's, not HTMLDocument's
+    far_init(vm); modules_begin(vm); for &d in [Fd { name: "anim", argc: 2, f: _n_anim, set: null }, Fd { name: "shown", argc: 1, f: _n_shown, set: null }, Fd { name: "tone", argc: 4, f: _n_tone, set: null }, Fd { name: "acted", argc: 0, f: _n_acted, set: null }] { def(jb.natives, atom(d.name), js_obj(native_new(vm, d.name, d.argc, d.f)), Pa.Hidden); } jb_popover = _popover; css_valid = form_valid; anim_event = _moved;
+    let pf = own_find(vm.global, atom("performance"));
+    if pf >= 0 { _more_names(vm, as_obj(vm.global.slots[pf]).shape.proto, _PERF); }
+}
+// The document stays usable afterwards, without scripts; free it later with doc_free.
+fn js_close(p: *Page) {
+    if p.vm == null { return; }
+    let vm = p.vm as *Vm; let b = p.js as *Bind;
+    _quiet(p); canvas_end(); win_end(); modules_end();
+    for i in 0..b.keep.elen { let n = js_node(b.keep.elems[i]); if n != null { n.wrapper = null; } }
+    vm_free(vm);
+    ranges_end();
+    for d in b.docs.items() {                    // nodes of these may have moved into the page: their memory joins the page's
+        if d.style_free != null { d.style_free(d); }
+        var last = d.arena.head;
+        if last != null && p.doc != null { let a = &p.doc.arena; while last.next != null { last = last.next; } if a.head == null { a.head = d.arena.head; } else { last.next = a.head.next; a.head.next = d.arena.head; } a.total += d.arena.total; }
+        else { d.arena.free(); }
+        d.sheets.free(); d.hosts.free(); free(d);
+    }
+    for &c in b.customs.items() { c.attrs.free(); }
+    for &q in b.queue.items() { free(q.text); free(q.url); }
+    b.queue.free(); b.customs.free(); b.docs.free(); b.timers.free(); b.frames.free(); b.libs.free(); b.refl.free(); b.log.free(); b.canvases.free(); b.styles.free();
+    p.vm = null; p.js = null;
+    if jb == b { jb = null; }
+    free(b);
+}
+// N.anim(what, element, …): 0 start (frames flat, ms, delay, count, direction, fill, easing) → number; 1 time; 2 phase; 3 control (number, what, ms): see anim.tlw
+fn _n_anim(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = is_int(arg(args, 0)) ? as_int(args[0]) : -1; let n = js_node(arg(args, 1));
+    if n == null { return js_int(-1); }
+    if what > 0 {
+        let id = is_int(arg(args, 2)) ? as_int(args[2]) : 0; var phase = 0; var ms = 0.0;
+        if what == 3 { if !to_num(vm, arg(args, 4), &ms) { return exc(); } let ok = anim_control(n, id, is_int(arg(args, 3)) ? as_int(args[3]) : 0, ms); page_repaint(); return js_bool(ok); }
+        let t = anim_time(n, id, &phase);
+        return t < 0 ? js_int(-1) : what == 1 ? js_num(t) : js_int(phase);
+    }
+    var v: [5]f64; var keys: Vec<CssFrame>; defer keys.free(); var s: StrBuf; defer s.free();
+    for i in 0..5 { if !to_num(vm, arg(args, 3 + i), &v[i]) { return exc(); } }
+    if !is_obj(arg(args, 2)) || !to_utf8(vm, arg(args, 8), &s) { return is_obj(arg(args, 2)) ? exc() : js_int(-1); }
+    let l = as_obj(args[2]); var i = 0;
+    while i + 2 < l.elen {
+        var at = 0.0; var css: StrBuf; var e: StrBuf; defer css.free(); defer e.free();
+        if !to_num(vm, l.elems[i], &at) || !to_utf8(vm, l.elems[i + 1], &css) || !to_utf8(vm, l.elems[i + 2], &e) { return exc(); }
+        keys.push(anim_frame(n.doc, at, css.str(), e.str())); i += 3;
+    }
+    var how = CssAnim { dur: v[0], delay: v[1], count: v[2], dir: v[3] as i32, fill: v[4] as i32 };
+    let ease = css_easing(&n.doc.arena, s.str()); if ease == null { return throw_type(vm, "This is not a valid easing"); }
+    how.ease = *ease;
+    let id = anim_play(n, keys.items(), &how); page_repaint();
+    return js_int(id);
+}
+// The four voices of the machine: whoever has one keeps it until it is silent.
+var jb_voices: [4]*Page;
+fn _n_tone(vm: *Vm, this: Val, args: []Val) -> Val {         // tone(voice, wave, volume 0-255, Hz)
+    var v: [4]f64; for i in 0..4 { if !to_num(vm, arg(args, i), &v[i]) { return exc(); } }
+    let k = v[0] as i32 & 3; let loud = min(max(v[2], 0.0), 255.0) as i32;
+    if jb_voices[k] != null && jb_voices[k] != jb.p { return js_bool(false); }
+    jb_voices[k] = loud > 0 ? jb.p : null;
+    sound(k, v[1] as i32, loud, min(max(v[3], 16.0), 20000.0));
+    return js_bool(true);
+}
+fn _quiet(p: *Page) { for k in 0..4 { if jb_voices[k] == p { jb_voices[k] = null; sound(k, 0, 0, 100.0); } } }
+fn _n_acted(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(page_acted != 0); }          // has anybody pressed anything on this page?
+fn _n_shown(vm: *Vm, this: Val, args: []Val) -> Val {        // shown(element[, on]): an open popover, or a dialog that keeps the rest of the page back
+    let n = js_node(arg(args, 0));
+    if n == null { return js_bool(false); }
+    if args.len > 1 { if to_bool(args[1]) { n.flags |= NF.Shown; } else { n.flags &= ~NF.Shown; } dom_changed(n); n.doc.style_dirty = true; }
+    return js_bool((n.flags & NF.Shown) != 0);
+}
+// A press on n (null: Escape) while popovers or modal dialogs are open. True: it was used up.
+fn js_lightly(p: *Page, n: *Node, key: bool) -> bool {
+    if p.vm == null || jb == null || !jb.libs.at(_more_at).done { return false; }
+    jb_enter(); let r = jb_hook(jb.vm, "lightly", [n == null ? js_null() : js_wrap(jb.vm, n), js_bool(key)]); if is_exc(r) { jb_report(jb.vm); } jb_leave(jb.vm);
+    return !is_exc(r) && to_bool(r);
+}
+// transitions and animations have something to tell: called inside anim_tick
+fn _moved(n: *Node, type_: str, name: str, at: f64, pseudo: str) {
+    if jb == null || n.doc != jb.p.doc || (pseudo != "script" && !jb_heard(jb.vm, n, atom(type_))) { return; }
+    let vm = jb.vm;
+    if !jb_lib_load(vm, _more_at) { jb_report(vm); return; }
+    jb_enter();
+    if is_exc(jb_hook(vm, "moved", [js_wrap(vm, n), js_text(type_), js_text(name), js_num(at), js_text(pseudo)])) { jb_report(vm); }
+    jb_leave(vm);
+}
+fn _popover(vm: *Vm, b: *Node) -> bool { if !jb_lib_load(vm, _more_at) { jb_report(vm); return false; } let r = jb_hook(vm, "popover", [js_wrap(vm, b)]); if is_exc(r) { jb_report(vm); return false; } return to_bool(r); }
+fn js_run(p: *Page, text: str, url: str, line: i32) { js_run_script(p, null, text, url, line); }
+fn js_poll(p: *Page, now: f64) -> i32 {
+    if p.vm == null || jb == null { return -1; }
+    return win_poll(p, now);
+}

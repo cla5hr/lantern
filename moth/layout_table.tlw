@@ -1,0 +1,343 @@
+// Layout, part 5: tables. Column widths follow the four guesses of the CSS table draft: all
+// columns at their minimum, then percentages, fixed widths and automatic widths fulfilled.
+import "moth/layout_box.tlw";
+
+const TAB_MAX_COLS = 2000;
+struct TCell { box: *Box, row: i32, col: i32, rs: i32, cs: i32, bw: [4]f32, bs: [4]i32, bc: [4]u32 }       // bw…: collapsed borders, full width
+struct TCol { min: f64, max: f64, pct: f64, fixed: bool, w: f64, x: f64, set: bool }
+struct TRow { box: *Box, group: *Box, h: f64, y: f64, base: f64, set: bool, first: i32, last: i32 }       // cells first..last; set: has a height of its own
+struct Table { cells: []TCell, cols: []TCol, rows: []TRow, sx: f64, sy: f64, collapse: bool, edge: [4]f64, foot: i32 }
+
+fn _span(b: *Box, name: i32, most: i32) -> i32 {
+    if b.node == null || b.node.type_ != NodeType.Element || !attr_has(b.node, name) { return 1; }
+    let v = parse_int(str_trim(attr_get(b.node, name)), null);
+    return v < 0 ? 1 : min(v, most);
+}
+fn _add_rows(rows: *Vec<TRow>, g: *Box) {
+    if g.kind == Bk.Row { rows.push(TRow { box: g }); return; }
+    for var r = g.first; r != null; r = r.next { if r.kind == Bk.Row { rows.push(TRow { box: r, group: g }); } }
+}
+fn lay_tab(b: *Box) -> *Table {
+    if b.tab != null { return b.tab; }
+    let t = arena_new(&lay.arena, null as *Table);
+    b.tab = t;
+    let s = b.style;
+    t.collapse = s.border_collapse;
+    if !t.collapse { t.sx = max(s.border_spacing as f64, 0.0); t.sy = max(s.border_spacing_v as f64, 0.0); }
+    var rows: Vec<TRow>; var cells: Vec<TCell>; var cols: Vec<TCol>; var busy: Vec<i32>;      // busy: column taken by a row span until that row
+    defer rows.free(); defer cells.free(); defer cols.free(); defer busy.free();
+    var head: *Box = null; var foot: *Box = null;
+    for var g = b.first; g != null; g = g.next { if g.kind == Bk.RowGroup { if head == null && g.style.display == Display.TableHeaderGroup { head = g; } if foot == null && g.style.display == Display.TableFooterGroup { foot = g; } } }
+    if head != null { _add_rows(&rows, head); }
+    for var g = b.first; g != null; g = g.next { if g != head && g != foot && (g.kind == Bk.RowGroup || g.kind == Bk.Row) { _add_rows(&rows, g); } }
+    if foot != null { _add_rows(&rows, foot); }
+    // <col> widths
+    for var g = b.first; g != null; g = g.next {
+        if g.kind == Bk.Col { _add_cols(&cols, g); }
+        else if g.kind == Bk.ColGroup { if g.first != null { for var c = g.first; c != null; c = c.next { if c.kind == Bk.Col { _add_cols(&cols, c); } } } else { _add_cols(&cols, g); } }
+    }
+    // the grid
+    var r = 0;
+    while r < rows.len {
+        var end = r + 1;                         // rows of the same group: a row span ends there
+        while end < rows.len && rows.at(end).group == rows.at(r).group && (rows.at(r).group != null || rows.at(end).box.prev != null) { end++; }
+        while r < end {
+            let rw = rows.at(r);
+            rw.first = cells.len;
+            var col = 0;
+            for var c = rw.box.first; c != null; c = c.next {
+                if c.kind != Bk.Cell { continue; }
+                while col < busy.len && busy.get(col) > r { col++; }
+                let cs = max(min(_span(c, At.Colspan, 1000), TAB_MAX_COLS - col), 1);
+                var rs = _span(c, At.Rowspan, 65534);
+                if rs == 0 || rs > end - r { rs = end - r; }
+                if col + cs > busy.len { if col >= TAB_MAX_COLS { break; } busy.resize(col + cs); }
+                for k in col..col + cs { busy.set(k, max(busy.get(k), r + rs)); }
+                cells.push(TCell { box: c, row: r, col: col, rs: rs, cs: cs });
+                col += cs;
+            }
+            rw.last = cells.len;
+            r++;
+        }
+    }
+    if cols.len < busy.len { cols.resize(busy.len); }
+    t.cells = arena_array(&lay.arena, null as *TCell, cells.len); memcopy(t.cells.ptr, cells.data, cells.len * sizeof(TCell));
+    t.rows = arena_array(&lay.arena, null as *TRow, rows.len); memcopy(t.rows.ptr, rows.data, rows.len * sizeof(TRow));
+    t.cols = arena_array(&lay.arena, null as *TCol, cols.len); memcopy(t.cols.ptr, cols.data, cols.len * sizeof(TCol));
+    if t.collapse { _collapse(b, t); } else { for i in 0..4 { t.edge[i] = s.border_width[i] + _tpx(&s.padding[i]); } for &c in t.cells { lay_edges(c.box, 0.0); } }
+    _widths(b, t);
+    return t;
+}
+fn _tpx(l: *Len) -> f64 { return l.kind == LenKind.Px ? max(l.px as f64, 0.0) : 0.0; }
+fn _add_cols(cols: *Vec<TCol>, c: *Box) {
+    var n = 1;
+    let id = name_find("span");
+    if id >= 0 && c.node != null { n = max(_span(c, id, 1000), 1); }
+    let w = &c.style.width;
+    for i in 0..n {
+        if cols.len >= TAB_MAX_COLS { return; }
+        let q = cols.add();
+        if w.kind == LenKind.Px && !_mixed(w) { if w.pct != 0 { q.pct = w.pct; } else if w.px > 0 { q.fixed = true; q.max = lay_sane(w.px); q.min = 0; q.set = true; } }
+    }
+}
+
+// ---- collapsed borders --------------------------------------------------------------------------------------
+struct _Edge { w: f32, s: i32, c: u32 }
+fn _rank(s: i32) -> i32 { match s { BorderStyle.Double => return 8, BorderStyle.Solid => return 7, BorderStyle.Dashed => return 6, BorderStyle.Dotted => return 5, BorderStyle.Ridge => return 4, BorderStyle.Outset => return 3, BorderStyle.Groove => return 2, BorderStyle.Inset => return 1, else => return 0 } }
+fn _win(e: *_Edge, st: *Style, side: i32) {      // the wider border wins, then the stronger style, then the first
+    if e.s == BorderStyle.Hidden { return; }
+    let w = st.border_width[side]; let s = st.border_style[side];
+    if s == BorderStyle.Hidden { e.s = s; e.w = 0; return; }
+    if w > e.w || (w == e.w && w > 0 && _rank(s) > _rank(e.s)) { e.w = w; e.s = s; e.c = st.border_color[side]; }
+}
+fn _collapse(b: *Box, t: *Table) {
+    let nc = t.cols.len; let nr = t.rows.len;
+    var map: []i32;                              // which cell (+1) covers a slot
+    if nc > 0 && nr <= 1000000 / nc { map = new [nc * nr]i32; }
+    if map.len > 0 { for i, &c in t.cells { for r in c.row..c.row + c.rs { for k in c.col..c.col + c.cs { map[r * nc + k] = i + 1; } } } }
+    for &c in t.cells {
+        for i in 0..4 {
+            var e: _Edge;
+            _win(&e, c.box.style, i);
+            let r = i == 0 ? c.row - 1 : i == 2 ? c.row + c.rs : c.row;
+            let k = i == 3 ? c.col - 1 : i == 1 ? c.col + c.cs : c.col;
+            let outer = r < 0 || r >= nr || k < 0 || k >= nc;
+            if !outer && map.len > 0 { let q = map[r * nc + k]; if q > 0 { _win(&e, t.cells[q - 1].box.style, i ^ 2); } }
+            if i == 0 || i == 2 {
+                let rw = &t.rows[i == 0 ? c.row : c.row + c.rs - 1];
+                _win(&e, rw.box.style, i);
+                if !outer { _win(&e, t.rows[r].box.style, i ^ 2); }
+                if rw.group != null && (outer || t.rows[r].group != rw.group) { _win(&e, rw.group.style, i); }
+                if !outer && t.rows[r].group != null && t.rows[r].group != rw.group { _win(&e, t.rows[r].group.style, i ^ 2); }
+            } else if outer { _win(&e, t.rows[c.row].box.style, i); }
+            if outer { _win(&e, b.style, i); }
+            c.bw[i] = e.w; c.bs[i] = e.s; c.bc[i] = e.c;
+            let half = floor(e.w / 2);
+            if outer { t.edge[i] = max(t.edge[i], i == 0 || i == 3 ? half : e.w - half); }
+        }
+        _cell_edges(c, 0.0);
+    }
+    if map.len > 0 { free(map); }
+    if t.cells.len == 0 { for i in 0..4 { t.edge[i] = b.style.border_width[i]; } }
+}
+fn _cell_edges(c: *TCell, w: f64) {
+    lay_edges(c.box, w);
+    for i in 0..4 { let half = floor(c.bw[i] / 2); c.box.b[i] = i == 0 || i == 3 ? c.bw[i] - half : half; }
+}
+
+// ---- columns ------------------------------------------------------------------------------------------------------
+fn _mixed(l: *Len) -> bool { return l.pct != 0 && l.px != 0; }         // calc(50% + 10px) counts as auto for columns
+fn _widths(b: *Box, t: *Table) {
+    var most = 1;
+    let fixed = b.style.table_fixed && b.style.width.kind == LenKind.Px;
+    for &c in t.cells {
+        if !fixed { lay_minmax(c.box); }
+        most = max(most, c.cs);
+        if c.cs > 1 || (fixed && c.row > 0) { continue; }
+        let q = &t.cols[c.col]; let w = &c.box.style.width;
+        if !fixed { q.min = max(q.min, ceil(c.box.minw - 0.001)); if !q.set { q.max = max(q.max, ceil(c.box.maxw - 0.001)); } }
+        if w.kind == LenKind.Px && !_mixed(w) && !(fixed && (q.set || q.pct > 0)) {
+            if w.pct != 0 { q.pct = max(q.pct, w.pct as f64); }
+            else if w.px > 0 { let v = c.box.style.border_box ? w.px as f64 : w.px + lay_hpb(c.box); q.max = q.fixed ? max(q.max, v) : fixed || !q.set ? v : max(q.max, v); q.fixed = true; }
+        }
+        q.max = max(q.max, q.min);
+    }
+    for &q in t.cols { q.max = max(q.max, q.min); }
+    if most > 1 {                                // cells over several columns, narrow ones first
+        var span = 2;
+        while span <= most {
+            var next = most + 1;
+            for &c in t.cells {
+                if c.cs > span { next = min(next, c.cs); }
+                if c.cs != span || (fixed && c.row > 0) { continue; }
+                if fixed { let w = &c.box.style.width; if w.kind == LenKind.Px && w.pct == 0 && w.px > 0 { let v = (w.px + (c.box.style.border_box ? 0.0 : lay_hpb(c.box)) - t.sx * (span - 1)) / span; for k in c.col..c.col + span { let q = &t.cols[k]; if !q.fixed && q.pct == 0 { q.fixed = true; q.max = max(v, 0.0); } } } continue; }
+                var mn = 0.0; var mx = 0.0; var loose = 0; var lmax = 0.0;
+                for k in c.col..c.col + span { let q = &t.cols[k]; mn += q.min; mx += q.max; if !q.fixed && q.pct == 0 { loose++; lmax += q.max; } }
+                var w = c.box.maxw; let sw = &c.box.style.width;
+                if sw.kind == LenKind.Px && sw.pct == 0 && sw.px > 0 { w = max(sw.px + (c.box.style.border_box ? 0.0 : lay_hpb(c.box)), c.box.minw); }
+                let gaps = t.sx * (span - 1);
+                let more = ceil(c.box.minw - gaps - mn - 0.001); let wide = w - gaps - max(mx, mn + max(more, 0.0));
+                if sw.kind == LenKind.Px && sw.pct > 0 { var have = 0.0; var free = 0; for k in c.col..c.col + span { let q = &t.cols[k]; have += q.pct; if q.pct == 0 { free++; } } if free > 0 && sw.pct > have { for k in c.col..c.col + span { let q = &t.cols[k]; if q.pct == 0 { q.pct = (sw.pct - have) / free; } } } }
+                for k in c.col..c.col + span {
+                    let q = &t.cols[k];
+                    let share = loose == 0 ? (mx > 0 ? q.max / mx : 1.0 / span) : q.fixed || q.pct > 0 ? 0.0 : lmax > 0 ? q.max / lmax : 1.0 / loose;
+                    if more > 0 { q.min += more * share; }
+                    if wide > 0 { q.max += wide * share; }
+                    q.max = max(q.max, q.min);
+                }
+            }
+            span = next;
+        }
+        for &q in t.cols { q.min = ceil(q.min - 0.001); q.max = max(ceil(q.max - 0.001), q.min); }
+    }
+}
+fn _gaps(t: *Table) -> f64 { return t.sx * (t.cols.len + 1); }
+fn _captions(b: *Box) -> f64 { var w = 0.0; for var c = b.first; c != null; c = c.next { if c.kind == Bk.Caption { lay_minmax(c); w = max(w, c.minw + lay_hmargin(c)); } } return w; }
+fn lay_table_minmax(b: *Box, mn: *f64, mx: *f64) {
+    let t = lay_tab(b);
+    let e = t.edge[1] + t.edge[3] + _gaps(t);
+    var a = 0.0; var z = 0.0; var pct = 0.0; var rest = 0.0; var need = 0.0;
+    for &q in t.cols { a += q.min; z += q.max; if q.pct > 0 { pct += q.pct; need = max(need, q.max * 100 / q.pct); } else { rest += q.max; } }
+    if pct > 0 { if rest > 0 { need = max(need, pct < 99.9 ? rest * 100 / (100 - pct) : 1e6); } z = max(z, min(need, 1e6)); }
+    if t.cols.len == 0 { z = 0; }
+    let cap = _captions(b);
+    *mn = max(a + e, cap) - lay_hedge(b); *mx = max(z + e, cap) - lay_hedge(b);
+}
+fn _distribute(b: *Box, t: *Table) {
+    let n = t.cols.len;
+    if n == 0 { return; }
+    let room = max(b.w - t.edge[1] - t.edge[3] - _gaps(t), 0.0);
+    let s = b.style;
+    if s.table_fixed && s.width.kind == LenKind.Px {
+        var used = 0.0; var free = 0;
+        for &q in t.cols { if q.pct > 0 { q.w = room * q.pct / 100; } else if q.fixed { q.w = q.max; } else { free++; q.w = 0; continue; } used += q.w; }
+        if free > 0 { for &q in t.cols { if q.pct == 0 && !q.fixed { q.w = max(room - used, 0.0) / free; } } }
+        else if used > 0 && used < room { for &q in t.cols { q.w = q.w * room / used; } }
+        else if used == 0 { for &q in t.cols { q.w = room / n; } }
+    } else {
+        // widths of the four guesses; the result lies between two of them
+        var sum: [4]f64; var pct = 0.0;
+        for g in 0..4 { pct = 0; for &q in t.cols { sum[g] += _guess(q, g, room, &pct); } }
+        if room >= sum[3] {
+            var extra = room - sum[3]; var am = 0.0; var fm = 0.0; var pm = 0.0; var na = 0;
+            for &q in t.cols { if q.pct > 0 { pm += q.pct; } else if q.fixed { fm += q.max; } else { am += q.max; na++; } }
+            pct = 0;
+            for &q in t.cols {
+                q.w = _guess(q, 3, room, &pct);
+                if na > 0 { if q.pct == 0 && !q.fixed { q.w += am > 0 ? extra * q.max / am : extra / na; } }
+                else if fm > 0 { if q.pct == 0 { q.w += extra * q.max / fm; } }
+                else if pm > 0 { q.w += extra * q.pct / pm; }
+            }
+        } else {
+            var g = 0;
+            while g < 2 && room >= sum[g + 1] { g++; }
+            let k = sum[g + 1] > sum[g] ? max((room - sum[g]) / (sum[g + 1] - sum[g]), 0.0) : 0.0;
+            var p1 = 0.0; var p2 = 0.0;
+            for &q in t.cols { let a = _guess(q, g, room, &p1); q.w = a + (_guess(q, g + 1, room, &p2) - a) * k; }
+        }
+    }
+    // whole pixels
+    var over = 0.0;
+    for &q in t.cols { let w = floor(q.w + 0.001); over += q.w - w; q.w = w; }
+    var left = floor(over + 0.01);
+    for &q in t.cols { if left < 1 { break; } q.w += 1; left -= 1; }
+    var x = t.edge[3] + t.sx;
+    for &q in t.cols { q.x = x; x += q.w + t.sx; }
+}
+fn _guess(q: *TCol, g: i32, room: f64, pct: *f64) -> f64 {
+    if g == 0 { return q.min; }
+    if q.pct > 0 { let p = max(min(q.pct, 100 - *pct), 0.0); *pct += p; return max(q.min, room * p / 100); }
+    return (g >= 2 && q.fixed) || g == 3 ? q.max : q.min;
+}
+
+// ---- rows and cells ------------------------------------------------------------------------------------------------------
+fn lay_move_contents(b: *Box, dy: f64) {
+    if dy == 0 { return; }
+    if lay_orth(b) { turn_move(b, dy); return; }
+    if b.base1 >= 0 { b.base1 += dy; b.base2 += dy; }
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &l in b.lines { l.y += dy; l.base += dy; }
+        for &r in b.frags { r.y += dy; r.base += dy; }
+        for &it in b.items { if it.kind == It.Atom || it.kind == It.Float || it.kind == It.Block { it.box.y += dy; } else if it.kind == It.Abs { it.box.sy += dy; } }
+    } else { for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Abs) != 0 { c.sy += dy; } else { c.y += dy; } } }
+    b.ly += dy; b.kw = -1;                       // no longer what lay_box made
+}
+fn lay_pct_inside(b: *Box) -> bool { for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Abs) == 0 && c.style.height.kind == LenKind.Px && c.style.height.pct != 0 { return true; } if (c.flags & Bf.Anon) != 0 && lay_pct_inside(c) { return true; } } return false; }
+fn lay_table(b: *Box, fh: f64, cbh: f64, fin: bool) {
+    let t = lay_tab(b);
+    for i in 0..4 { if t.collapse { b.b[i] = t.edge[i]; } }
+    _distribute(b, t);
+    let nr = t.rows.len;
+    // heights
+    let kh = lay_known_h(b, fh, cbh);            // of the grid
+    for &r in t.rows {
+        let l = &r.box.style.height;
+        r.set = l.kind == LenKind.Px && (l.pct == 0 || kh >= 0);
+        r.h = r.set ? max(lay_sane(len_of(l, max(kh - t.edge[0] - t.edge[2], 0.0))), 0.0) : 0.0;
+        r.base = 0;
+        lay_edges(r.box, 0.0); for i in 0..4 { r.box.b[i] = 0; r.box.p[i] = 0; r.box.m[i] = 0; }
+    }
+    for &c in t.cells {
+        let q = c.box;
+        let z = &t.cols[c.col + c.cs - 1];
+        if t.collapse { _cell_edges(c, b.w); } else { lay_edges(q, b.w); }
+        for i in 0..4 { q.m[i] = 0; }
+        lay_box(q, max(z.x + z.w - t.cols[c.col].x, lay_hpb(q)), -1.0, -1.0, fin && !lay_pct_inside(q));         // else it is laid out below, once its height is known
+        if q.style.height.kind == LenKind.Px && c.rs == 1 { t.rows[c.row].set = true; }
+        if _on_baseline(q) && q.base1 >= 0 { t.rows[c.row].base = max(t.rows[c.row].base, q.base1); }
+    }
+    for &c in t.cells {
+        if c.rs > 1 { continue; }
+        let r = &t.rows[c.row];
+        r.h = max(r.h, c.box.h + (_on_baseline(c.box) && c.box.base1 >= 0 ? r.base - c.box.base1 : 0.0));
+    }
+    for &c in t.cells {                          // a cell over several rows may need more than they have
+        if c.rs == 1 { continue; }
+        var have = t.sy * (c.rs - 1); var loose = 0.0;
+        for ri in c.row..c.row + c.rs { have += t.rows[ri].h; if !t.rows[ri].set { loose += t.rows[ri].h; } }
+        let more = c.box.h - have;
+        if more <= 0 { continue; }
+        if loose > 0 { for ri in c.row..c.row + c.rs { let q = &t.rows[ri]; if !q.set { q.h += more * q.h / loose; } } } else { t.rows[c.row + c.rs - 1].h += more; }
+    }
+    var sum = t.edge[0] + t.edge[2] + (nr > 0 ? t.sy * (nr + 1) : 0.0);
+    for &r in t.rows { r.h = ceil(r.h - 0.01); sum += r.h; }
+    let gh = max(sum, max(kh, lay_clamp_h(b, 0.0, cbh)));
+    if gh > sum && nr > 0 {                      // the table is higher than its rows
+        var loose = 0.0; var all = 0.0; var n = 0;
+        for &r in t.rows { all += r.h; if !r.set { loose += r.h; n++; } }
+        var left = gh - sum; let more = left;
+        for i, &r in t.rows { let k = floor(n > 0 ? (r.set ? 0.0 : loose > 0 ? more * r.h / loose : more / n) : all > 0 ? more * r.h / all : more / nr); r.h += k; left -= k; }
+        t.rows[nr - 1].h += left;
+    }
+    // captions
+    var top = 0.0; var under = 0.0;
+    for var c = b.first; c != null; c = c.next {
+        if c.kind != Bk.Caption { continue; }
+        lay_edges(c, b.w);
+        lay_box(c, lay_clamp_w(c, max(b.w - c.m[1] - c.m[3], 0.0), b.w), -1.0, -1.0, fin);
+        c.x = c.m[3];
+        if c.style.caption_bottom { c.y = gh + under + c.m[0]; under += c.m[0] + c.h + c.m[2]; } else { c.y = top + c.m[0]; top += c.m[0] + c.h + c.m[2]; }
+    }
+    if top > 0 { for var c = b.first; c != null; c = c.next { if c.kind == Bk.Caption && c.style.caption_bottom { c.y += top; } } }
+    b.gy = top; b.gh = gh; b.h = top + gh + under;
+    // places
+    var y = top + t.edge[0] + t.sy;
+    let x0 = t.edge[3] + t.sx; let x1 = max(b.w - t.edge[1] - t.sx, x0);
+    var g: *Box = null;
+    for i, &r in t.rows {
+        r.y = y;
+        let q = r.box;
+        if r.group != null {
+            if r.group != g { g = r.group; g.x = x0; g.y = y; g.w = x1 - x0; g.h = 0; lay_edges(g, 0.0); for k in 0..4 { g.b[k] = 0; g.p[k] = 0; g.m[k] = 0; } }
+            q.x = 0; q.y = y - g.y; g.h = y + r.h - g.y;
+        } else { q.x = x0; q.y = y; }
+        q.w = x1 - x0; q.h = r.h;
+        y += r.h + t.sy;
+        if r.group != null && (i + 1 == nr || t.rows[i + 1].group != g) { lay_rel(g, b.w, -1.0); }
+        lay_rel(q, b.w, -1.0);
+    }
+    for &c in t.cells {
+        let q = c.box; let z = &t.rows[c.row + c.rs - 1]; let r = &t.rows[c.row];
+        let h = z.y + z.h - r.y; let natural = min(q.h, lay_natural_h(q));
+        q.x = b.style.rtl ? x1 - t.cols[c.col].x - q.w : t.cols[c.col].x - x0; q.y = 0;
+        if fin && lay_pct_inside(q) { lay_box(q, q.w, h, -1.0, true); }
+        else if fin {
+            var dy = 0.0;
+            match q.style.valign {
+                VAlign.Middle => dy = floor((h - natural) / 2),
+                VAlign.Bottom => dy = h - natural,
+                VAlign.Top => {}
+                else => { if q.base1 >= 0 { dy = r.base - q.base1; } }
+            }
+            lay_move_contents(q, max(dy, 0.0));
+        }
+        q.h = h;
+        lay_rel(q, b.w, -1.0);
+    }
+    if nr > 0 {
+        var y0 = t.rows[0].base;                 // or else the lower end of the contents of the lowest cell
+        if y0 <= 0 { for &c in t.cells { if c.row == 0 { let q = c.box; y0 = max(y0, q.h - q.b[2] - q.p[2]); } } }
+        b.base1 = t.rows[0].y + (y0 > 0 ? y0 : t.rows[0].h); b.base2 = b.base1;
+    }
+}
+fn _on_baseline(b: *Box) -> bool { let v = b.style.valign; return v != VAlign.Top && v != VAlign.Middle && v != VAlign.Bottom; }

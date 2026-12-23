@@ -1,0 +1,632 @@
+// Moth, the web browser: the window around its pages. Usage: moth [--private] [address or file]…
+// The page itself (loading, scripts, input) is in moth/page.tlw and moth/page_input.tlw, the tabs with their
+// ways back and forward in tabs.tlw, what is being saved in downloads.tlw. Here are the bars, menus and keys.
+// The page is painted into a picture of its own, so that the bars can be drawn again without it.
+import "lib/ui.tlw";
+import "lib/ui_files.tlw";
+import "moth/page.tlw";
+import "apps/moth/store.tlw";
+import "apps/moth/tabs.tlw";
+import "apps/moth/downloads.tlw";
+import "apps/moth/pages.tlw";
+
+const HOME = "http://wickfinder.example/";
+const SEARCH = "http://wickfinder.example/search?q=";
+const _TOP = 42; const _MARKS_H = 28; const _FIND_H = 36; const _TABS_H = 34; const _DOWNS_H = 38;           // heights of the bars
+const _BUBBLE = 0xFFE4F1FB;
+
+struct Moth {
+    ui: *Ui, p: *Page,                           // p: the page on show, tab.p
+    y0: i32,                                     // where the bar with the address begins: below the tabs, if there are several
+    addr: TextField, shown: str, all: bool, edited: bool, hints: Vec<Visit>, pick: i32,                      // hints: what might be meant; all: keep the whole address selected
+    words: TextField, finding: bool, found: i32,
+    pic: Surface, view: Rect, painted: bool, held: bool, over: bool, pos: i32, side: i32,
+    marks: bool, name: str, drawn: i32, cost: i32, want: bool, quit: bool,
+    cmd: str, menu: PageMenu, has_menu: bool, file_for: *Node, file_in: i32, picking: bool, mark: i32,                    // file_for, file_in: the control that wants a file, and the world it is in
+    drag: *Tab, drag_x: i32, drag_at: i32, dragging: bool, of: *Tab, stopped: i32                            // drag: the tab that is held; of: the one a menu is about; stopped: a pop-up was, when
+}
+var m: Moth;
+
+// ---- going places ----------------------------------------------------------------------------------------
+fn go(url: str) { tab_go(tab, url); m.ui.focus = 0; m.edited = false; }
+fn _again(text: str) -> bool { return ui_ask(m.ui, "Send it again?", text, "Send again|Cancel") == 0; }
+fn _shown() {                                    // another tab is in front now
+    m.p = tab.p; m.painted = false; m.over = false; m.held = false; m.has_menu = false; m.file_for = null;
+    if m.finding { m.finding = false; page_find_end(); }
+    free(m.shown); m.shown = str_dup("?"); m.edited = false; _hints_end(); m.want = true;
+    if m.ui.focus == &m.words as i32 || m.ui.focus == &m.addr as i32 { m.ui.focus = 0; }
+    free(m.name); m.name = str_dup("");
+}
+fn _sync() {                                     // keeps the bars in step with the page on show
+    let p = m.p;
+    tab_sync(tab);
+    if tab.at < 0 || p.doc == null { if tab.name != m.name { free(m.name); m.name = str_dup(tab.name); _title(tab.name); } return; }
+    if tab.name != m.name { free(m.name); m.name = str_dup(tab.name); _title(tab.name); m.want = true; }
+    if p.url != m.shown && m.ui.focus != &m.addr as i32 { free(m.shown); m.shown = str_dup(p.url); m.addr.set(p.url == "about:blank" || p.url == "about:newtab" ? "" : p.url); m.addr.cur = 0; m.addr.sel = 0; m.edited = false; }
+}
+fn _title(t: str) {                              // the system keeps 51 bytes of a title
+    var n = t.len; var sb: StrBuf;
+    if n > 44 { n = 41; while n > 0 && (t[n] & 0xC0) == 0x80 { n--; } }
+    format(&sb, str_trim(t[..n]), n < t.len ? "\u{2026} - Moth" : t.len > 0 ? " - Moth" : "Moth"); m.ui.title(sb.str()); sb.free();
+}
+fn _new_tab() { tab_new("about:newtab", true, false); m.addr.set(""); m.ui.focus = &m.addr as i32; free(m.shown); m.shown = str_dup(""); }
+fn _close(t: *Tab) { if m.drag == t { m.drag = null; } if !tab_close(t) { m.quit = true; } m.want = true; }
+// What a page asked of the window: another page beside it, a step back. The page of t is in place.
+fn _asked(t: *Tab) {
+    let p = t.p;
+    if p.next_url.len == 0 { return; }
+    if p.next_method == "history" { let by = parse_int(p.next_url, null); page_next_clear(p); tab_travel(t, by); }
+    else if str_starts(p.next_method, "window") {
+        let u = str_dup(p.next_url); let b = str_dup(p.next_body); let k = str_dup(p.next_type); let post = p.next_method == "window-post"; let back = p.next_method == "window-back";
+        page_next_clear(p);
+        let n = tab_new(post ? "" : u, t == tab && !back, true);
+        if n != null { world_enter(n.w); if post { page_open(n.p, u, "POST", b, k); } if pg.nav != null { request_by(pg.nav, p); } world_leave(); n.w.wake = 0; }
+        free(u); free(b); free(k); m.want = true;
+    }
+}
+// Gives the tabs behind their turn. Returns the ms until one of them wants another. What only looks at the clock
+// may do so once a second there.
+fn _behind() -> i32 {
+    var ms = -1;
+    for var i = 0; i < tabs.len; i++ {
+        let t = tabs.get(i); let w = t.w; let now = time_ms();
+        if t == tab { continue; }
+        if w.wake == 0 || (w.wake > 0 && w.wake - now <= 0) {
+            let busy = t.p.loading; let news = t.news;
+            world_enter(w);
+            let k = page_poll(t.p); _asked(t); tab_sync(t);
+            w.wake = k < 0 ? -1 : k == 0 && t.p.next_url.len > 0 ? 0 : max(now + max(k, t.p.loading ? 5 : 1000), 1);
+            world_leave();
+            if t.p.loading != busy || t.news != news { m.want = true; }
+        }
+        if w.wake >= 0 { let left = w.wake == 0 ? 0 : max(w.wake - now, 0); ms = ms < 0 ? left : min(ms, left); }
+    }
+    return ms;
+}
+// What somebody typed: an address, a file, or words to look for. The caller frees the result.
+fn address_of(text: str) -> str {
+    let t = str_trim(text);
+    if t.len == 0 { return str_dup(""); }
+    for s in ["http:", "https:", "about:", "file:", "data:"] { if t.len >= s.len && str_eq_fold(t[..s.len], s) { return str_dup(t); } }
+    if t[0] == '/' { return str_cat("file://", t); }
+    var host = t; for i, c in t { if c == '/' || c == '?' || c == '#' { host = t[..i]; break; } }
+    var dot = false; var ok = host.len > 0;
+    for i, c in host { if c == '.' { if i > 0 && i < host.len - 1 { dot = true; } } else if !is_alnum(c) && c != '-' && c != ':' && c < 0x80 { ok = false; } }
+    if ok && (dot || str_starts(host, "localhost")) { return str_cat("http://", t); }
+    var sb: StrBuf; sb.add(SEARCH); form_escape(t, &sb);
+    return sb.str();
+}
+fn new_window(url: str) { if net_private { var sb: StrBuf; format(&sb, "--private ", url); ui_run("moth", sb.str()); sb.free(); } else { ui_run("moth", url); } }
+
+// ---- hooks ------------------------------------------------------------------------------------------------------
+fn _idle() -> i32 {                              // while a menu or a question is open
+    let w = page_poll(m.p); let b = _behind(); downs_step();
+    return w < 0 && b < 0 ? 200 : max(min(w < 0 ? 200 : w, b < 0 ? 200 : b), 5);
+}
+fn _other(e: *Event) { if e.kind == Ev.Net { m.ui.soon(1); } }
+fn _busy(p: *Page, ms: i32) -> bool {            // a script doesn't end
+    if ms < _ran { _patience = 8000; }           // another script
+    _ran = ms;
+    if ms < _patience && !m.ui._closing { return false; }
+    if m.ui._closing { return true; }            // nobody is there any more to wait for it
+    let old = m.ui.idle; m.ui.idle = null; let t = time_ms();
+    let k = ui_ask(m.ui, "This page is busy", "A script on this page has been running for a while and leaves no time for anything else.", "Stop it|Wait");
+    m.ui.idle = old;
+    _patience = ms + (time_ms() - t) + 15000;    // the time it took to answer isn't the script's fault
+    return k == 0;
+}
+var _patience: i32 = 8000; var _ran: i32;
+fn _file_came(p: *Page, r: *Resource) -> bool { if _may_keep(p) { down_done(r); } m.want = true; return true; }                  // something a page can't show, already here: keep it
+fn _file_comes(p: *Page, r: *Resource) { if _may_keep(p) { down_take(r, ""); } else { request_cancel(r); } m.want = true; }      // the same, on its way
+fn _file_link(p: *Page, url: str, name: str) { if _may_keep(p) { down_ask(p, url, name); } m.want = true; }  // a link with the attribute download
+// A page may send a few files for each press of a button. Then somebody has to say yes, or it could fill the disk.
+fn _may_keep(p: *Page) -> bool {
+    let w = world_of(p); let t = tab_of(w == null ? p : world_top(w).p); let ui = m.ui;
+    if t == null { return true; }
+    if t.full || (w != null && (w.sand & Sand.Downloads) != 0) { return false; }
+    if page_acted != 0 && t.kept_at != page_acted { t.kept = 0; t.kept_at = page_acted; }
+    t.kept++;
+    if t.kept <= 5 { return true; }
+    var sb: StrBuf; format(&sb, _host_of(p.url), " wants to save more files in Downloads, without anybody asking for them.");
+    let old = ui.idle; ui.idle = null; let yes = ui_ask(ui, "More files?", sb.str(), "Save them|No more") == 0; ui.idle = old; sb.free();
+    if yes { t.kept = -20; } else { t.full = true; }
+    return yes;
+}
+fn _pick(p: *Page, n: *Node) { let w = world_of(p); if w != null && world_top(w).p == m.p && !m.picking { m.file_for = n; m.file_in = w.id; m.cmd = "pick"; } }
+fn _new_doc(p: *Page, replace: bool) { let w = world_of(p); if w != null && w.id == m.file_in { m.file_for = null; } tab_new_doc(p, replace); }
+fn _stopped(p: *Page, url: str) { m.stopped = time_ms(); m.want = true; m.ui.soon(4200); }
+// alert, confirm and prompt. The script waits, so nothing else on the pages moves meanwhile.
+fn _dialog(p: *Page, kind: i32, text: str, old: str, out: *StrBuf) -> bool {
+    let ui = m.ui; var d: UiModal; var sb: StrBuf; var t: TextField; let w0 = world_of(p); let q = tab_of(w0 == null ? p : world_top(w0).p); let by = ui.idle;
+    if q == null || q.hush || ui._closing { return false; }
+    q.asked = time_ms() - q.said < 4000 ? q.asked + 1 : 1;
+    let host = _host_of(p.url); let more = q.asked > 2; var hush = false; var n = text.len; var got = -1; var on = 0;
+    if n > 900 { n = 900; while (text[n] & 0xC0) == 0x80 { n--; } }
+    var lines = 0; for i, c in text[..n] { if c == 10 { lines++; if lines > 14 { n = i; break; } } }
+    var body: StrBuf; body.add(text[..n]); if n < text.len { body.add(" \u{2026}"); }
+    if str_starts(p.url, "http") { if host.len > 34 { sb.add("\u{2026}"); } format(&sb, host[max(host.len - 34, 0)..], " says"); } else { sb.add("This page says"); }
+    t.set(old); t.sel = 0;
+    ui.idle = null; ui_need(ui, 300, 220); ui_modal_begin(ui, &d, true);
+    if kind == 2 { ui.focus = &t as i32; }
+    let w = min(ui.w, 420);
+    while got < 0 {
+        if !ui_modal_next(ui, &d) { got = 0; hush = true; break; }          // the window was closed
+        let k = ui.key();
+        if k == Key.Escape { got = kind == 0 ? 1 : 0; break; }
+        if k == Key.Enter && kind != 2 { got = on == 0 ? 1 : 0; break; }
+        if (k == Key.Tab || k == Key.Left || k == Key.Right) && kind == 1 { on = 1 - on; }
+        ui_modal_clear(ui, &d);
+        let clip = ui.g.push_clip(rect(0, 0, 0, 0)); let th = body.len > 0 ? ui.para(0, 0, w - 36, body.str(), ui.fnt, C_INK) : 0; ui.g.clip = clip;          // only measured
+        var y = 46 + th + (kind == 2 ? 44 : 0); let h = y + (more ? 28 : 0) + 58;
+        ui_card(ui, w, h, sb.str());
+        if body.len > 0 { ui.para(18, 46, w - 36, body.str(), ui.fnt, C_INK); }
+        if kind == 2 && ui.field(rect(18, 46 + th + 8, w - 36, 30), &t, "") { got = 1; }
+        if more { ui.checkbox(18, y + 4, "No more of these from this page", &hush); y += 28; }
+        if ui.button_is(rect(w - 106, h - 46, 90, 30), "OK", on == 0, true) { got = 1; }
+        if kind != 0 && ui.button_is(rect(w - 204, h - 46, 90, 30), "Cancel", on == 1, true) { got = 0; }
+        ui.done();
+    }
+    ui_modal_end(ui, &d);
+    if got == 1 { out.add(t.text()); }
+    if hush { q.hush = true; } q.said = time_ms();
+    t.buf.free(); sb.free(); body.free(); ui.idle = by; m.want = true;
+    return got == 1;
+}
+fn _last_part(u: str) -> str { var s = u; for i, c in u { if c == '?' || c == '#' { s = u[..i]; break; } } return s[str_rfind_char(s, '/') + 1..]; }
+
+// ---- commands -------------------------------------------------------------------------------------------------------
+fn _do(c: str) {                                 // from menus and keys; after ui.done()
+    let ui = m.ui; let p = m.p;
+    match c {
+        "" => {}
+        "Back" => tab_travel(tab, -1), "Forward" => tab_travel(tab, 1), "Reload" => tab_reload(tab), "Stop" => page_stop(p), "Home" => go(HOME),
+        "New window" => new_window(""), "New private window" => ui_run("moth", "--private"),
+        "New tab" => _new_tab(), "Close tab" => _close(tab), "Reopen closed tab" => tab_reopen(), "Next tab" => tab_step(1), "Previous tab" => tab_step(-1),
+        "tab" => _tab_menu(),
+        "Open file\u{2026}" => { let f = ui_open_file(ui, "Open a page", "/home", "html htm txt svg png gif jpg jpeg bmp md"); if f.len > 0 { let u = str_cat("file://", f); go(u); free(u); } free(f); }
+        "Save page\u{2026}" => {
+            var sb: StrBuf; sb.add("/home/"); let n = _last_part(p.url); sb.add(n.len > 0 ? n : "page"); if str_find_char(n, '.', 0) < 0 { sb.add(".html"); }
+            let f = ui_save_file(ui, "Save the page", sb.str(), ""); sb.free();
+            if f.len > 0 { let r = file_write(f, page_source()); if r < 0 { ui_tell(ui, "Not saved", ui_error(r)); } }
+            free(f);
+        }
+        "Find\u{2026}" => { m.finding = true; ui.focus = &m.words as i32; m.words.sel = 0; m.words.cur = m.words.buf.len; }
+        "Zoom in" => { let z = tab.zoom; tab_zoom(tab, z < 100 ? z + 10 : z < 200 ? z + 25 : z + 50); } "Zoom out" => { let z = tab.zoom; tab_zoom(tab, z <= 100 ? z - 10 : z <= 200 ? z - 25 : z - 50); } "Actual size" => tab_zoom(tab, 100),
+        "Bookmark" => _star(), "Bookmarks" => _beside("about:bookmarks"), "History" => _beside("about:history"), "Downloads" => _beside("about:downloads"), "Script messages" => _beside("about:messages"), "About Moth" => _beside("about:moth"),
+        "Reader view" => _reader(),
+        "Bookmarks bar" => { m.marks = !m.marks; setting_put("moth.bar", m.marks ? "on" : "off"); }
+        "Run scripts" => { page_scripts = !page_scripts; tab_reload(tab); }
+        "View source" => { if str_starts(p.url, "about:source") { return; } free(source_text); free(source_url); source_text = str_dup(page_source()); source_url = str_dup(p.url); go("about:source"); }
+        "Forget history and cookies\u{2026}" => { if ui_ask(ui, "Forget everything?", "Moth will forget which pages were visited and all cookies, also those of sites that know you. Bookmarks stay.", "Forget|Cancel") == 0 { visits_clear(); cookies_clear(); } }
+        "pick" => {                              // while the dialog is open the pages go on: the control may be gone afterwards
+            m.picking = true; let f = ui_open_file(ui, "Choose a file", "/home", ""); m.picking = false; let w = world_find(m.file_in);
+            if f.len > 0 && m.file_for != null && w != null { world_enter(w); page_file_chosen(w.p, m.file_for, f); world_leave(); w.wake = 0; }
+            free(f); m.file_for = null;
+        }
+        "main" => _do(_main_menu()),
+        "mark" => _mark_menu(),
+        "page" => _page_menu(),
+        else => { if c.len == 5 && str_starts(c, "tab ") { let k = c[4] - '1'; if k == 8 { tab_show(tabs.get(tabs.len - 1)); } else if k < tabs.len { tab_show(tabs.get(k)); } } }
+    }
+}
+fn _beside(u: str) { if m.p.url == "about:newtab" || str_starts(m.p.url, u) { go(u); } else { for t in tabs.items() { if t.p.url == u { tab_show(t); tab_reload(t); return; } } tab_new(u, true, true); } }
+fn _reader() {                                   // the text of the page alone, and back again
+    if str_starts(m.p.url, "about:reader") { tab_travel(tab, -1); return; }
+    if reader_make(m.p) { go("about:reader"); } else { ui_tell(m.ui, "Nothing to read", "The reader view needs a page with some paragraphs of text."); }
+}
+fn _tab_menu() {
+    let t = m.of; let k = tab_index(t);
+    if k < 0 { return; }
+    var sb: StrBuf; format(&sb, "New tab\tAlt+T\nReload\nDuplicate\nMove to a window of its own\n-\nClose\tAlt+W\n", tabs.len > 1 ? "" : "~", "Close the others\n", closed_tabs.len > 0 ? "" : "~", "Reopen closed tab\tAlt+Shift+T");
+    match ui_menu(m.ui, m.ui.mx, m.ui.my, sb.str()) {
+        "New tab" => _new_tab(), "Reload" => { if t == tab { tab_reload(t); } else { world_enter(t.w); tab_reload(t); world_leave(); t.w.wake = 0; } }
+        "Duplicate" => { let u = str_dup(t.p.url); tab_new(u, true, true); free(u); }
+        "Move to a window of its own" => { new_window(t.p.url); _close(t); }
+        "Close" => _close(t), "Close the others" => { tab_show(t); for var i = tabs.len - 1; i >= 0; i-- { if tabs.get(i) != t { tab_close(tabs.get(i)); } } m.want = true; }
+        "Reopen closed tab" => tab_reopen(),
+        else => {}
+    }
+    sb.free();
+}
+fn _star() { let on = mark_toggle(m.p.url, tab.name); if on && !m.marks && marks.len == 1 { m.marks = true; } }
+fn _main_menu() -> str {
+    var sb: StrBuf;
+    sb.add("New tab\tAlt+T\nNew window\tAlt+N\nNew private window\n-\nOpen file\u{2026}\tCtrl+O\nSave page\u{2026}\tCtrl+S\n-\nFind\u{2026}\tCtrl+F\nReader view\tAlt+R\nZoom in\tCtrl++\nZoom out\tCtrl+-\n");
+    if tab.zoom != 100 { format(&sb, "Actual size\t", tab.zoom, "%\n"); } else { sb.add("~Actual size\t100%\n"); }
+    format(&sb, "-\nBookmarks\tCtrl+B\nHistory\tCtrl+H\nDownloads\tCtrl+J\n", m.marks ? "*" : "", "Bookmarks bar\n-\nView source\tCtrl+U\nScript messages\n", page_scripts ? "*" : "", "Run scripts\nForget history and cookies\u{2026}\n-\nAbout Moth");
+    let r = str_dup(ui_menu(m.ui, m.ui.w - 250, m.y0 + _TOP - 2, sb.str())); sb.free();
+    return r;
+}
+fn _mark_menu() {                                // right click on the bookmarks bar
+    let k = m.mark;
+    if k < 0 || k >= marks.len { return; }
+    let u = str_dup(marks.at(k).url); defer free(u);
+    match ui_menu(m.ui, m.ui.mx, m.ui.my, "Open\nOpen in new tab\nOpen in new window\n-\nRename\u{2026}\nRemove\nEdit bookmarks") {
+        "Open" => go(u), "Open in new tab" => { tab_new(u, true, true); } "Open in new window" => new_window(u), "Edit bookmarks" => _beside("about:bookmarks"), "Remove" => { mark_toggle(u, ""); }
+        "Rename\u{2026}" => { var t: TextField; t.set(marks.at(k).title); if ui_prompt(m.ui, "Bookmark", "Name on the bar", &t, "Rename") && t.text().len > 0 { mark_rename(k, t.text()); } t.buf.free(); }
+        else => {}
+    }
+}
+fn _page_menu() {                                // right click in the page
+    let c = &m.menu; var sb: StrBuf; let ui = m.ui; let p = m.p; let link = str_dup(c.link); let image = str_dup(c.image); defer free(link); defer free(image);         // the page may go while the menu is open
+    if c.link.len > 0 { sb.add("Open link\nOpen link in new tab\nOpen link in new window\nSave what it leads to\nCopy address\n-\n"); }
+    if c.image.len > 0 { sb.add("Show picture\nSave picture\n-\n"); }
+    if c.field != null { sb.add("Undo\tCtrl+Z\n-\nCut\tCtrl+X\nCopy\tCtrl+C\nPaste\tCtrl+V\n-\nSelect all\tCtrl+A\n"); }
+    else {
+        var t: StrBuf;
+        if page_selected(p, &t) { sb.add("Copy\tCtrl+C\nLook for it\n-\n"); }
+        t.free();
+        if c.link.len == 0 && c.image.len == 0 { format(&sb, tab_can(tab, -1) ? "" : "~", "Back\tAlt+Left\n", tab_can(tab, 1) ? "" : "~", "Forward\tAlt+Right\nReload\tCtrl+R\n-\nSelect all\tCtrl+A\nSave page\u{2026}\tCtrl+S\nView source\tCtrl+U\n"); }
+    }
+    var list = str_trim(sb.str()); if str_ends(list, "\n-") { list = list[..list.len - 2]; }
+    let k = str_dup(ui_menu(ui, c.x + m.view.x, c.y + m.view.y, list)); sb.free(); defer free(k);
+    match k {
+        "Open link" => { page_navigate(p, link, false); } "Open link in new tab" => { tab_new(link, false, true); } "Open link in new window" => new_window(link), "Save what it leads to" => down_ask(p, link, ""), "Copy address" => clip_set(link),
+        "Show picture" => go(image), "Save picture" => down_ask(p, image, ""),
+        "Undo" => _key('z'), "Cut" => _key('x'), "Copy" => _key('c'), "Paste" => _key('v'), "Select all" => _key('a'),
+        "Look for it" => { var t: StrBuf; page_selected(p, &t); t.len = min(t.len, 200); var u: StrBuf; u.add(SEARCH); form_escape(str_trim(t.str()), &u); tab_new(u.str(), true, true); u.free(); t.free(); }
+        else => _do(k),
+    }
+}
+fn _key(k: i32) { var e = Event { kind: Ev.KeyDown, key: k, mods: Mod.Ctrl }; page_input(m.p, &e); }
+
+// ---- suggestions under the address -----------------------------------------------------------------------------------------
+fn _hints_end() { for &h in m.hints.items() { free(h.url); free(h.title); } m.hints.clear(); }                 // copies: the lists are read anew whenever a page has arrived
+fn _has_fold(s: str, w: str) -> bool { for i in 0..s.len - w.len + 1 { if str_eq_fold(s[i..i + w.len], w) { return true; } } return false; }
+fn _suggest() {
+    _hints_end(); m.pick = -1;
+    let t = str_trim(m.addr.text());
+    if t.len == 0 { return; }
+    for round in 0..2 {
+        let v = round == 0 ? &marks : &visits;
+        for var i = v.len - 1; i >= 0 && m.hints.len < 7; i-- {
+            let e = v.at(i); let k = url_host_at(e.url);
+            if !_has_fold(e.title, t) && !_has_fold(e.url[max(k, 0)..], t) { continue; }
+            var have = false; for &h in m.hints.items() { if h.url == e.url { have = true; } }
+            if !have { m.hints.push(Visit { url: str_dup(e.url), title: str_dup(e.title) }); }
+        }
+    }
+}
+fn _hint_rect() -> Rect { return rect(148, m.y0 + _TOP - 4, m.ui.w - 148 - 46 - (tabs.len < 2 ? 34 : 0), 8 + (m.hints.len + 1) * 26); }
+fn _draw_hints() {
+    let ui = m.ui; let g = &ui.g; let r = _hint_rect(); let t = str_trim(m.addr.text());
+    ui_shadow(g, r);
+    g.round(r.x, r.y, r.w, r.h, 8, C_FIELD); g.round_frame(r.x, r.y, r.w, r.h, 8, C_LINE);
+    for i in 0..m.hints.len + 1 {
+        let q = rect(r.x + 4, r.y + 4 + i * 26, r.w - 8, 26); let id = 0x4D0001 + i * 2;
+        let over = ui.zone(id, q);
+        if i - 1 == m.pick || over { g.round(q.x, q.y, q.w, q.h, 5, i - 1 == m.pick ? C_SELECT : C_HOVER); }
+        if i == 0 {
+            let u = address_of(t); let find = str_starts(u, SEARCH); free(u);
+            icon_sign(g, find ? "find" : "forward", q.x + 8, q.y + 6, 14, C_DIM);
+            g.text_fit(q.x + 32, q.y + 18, t, q.w - 180, ui.fnt, C_INK); ui.label_in(rect(q.x + q.w - 150, q.y, 142, q.h), find ? "Wickfinder search" : "Go there", font(13, 0), C_DIM, 2);
+        } else {
+            let h = m.hints.at(i - 1); let half = (q.w - 48) * 55 / 100; let k = url_host_at(h.url);
+            if mark_find(h.url) >= 0 { _star_at(g, q.x + 6, q.y + 4, true); } else { icon_sign(g, "undo", q.x + 8, q.y + 6, 14, C_DIM); }
+            g.text_fit(q.x + 32, q.y + 18, h.title, half, ui.fnt, C_INK);
+            g.text_fit(q.x + 40 + half, q.y + 18, h.url[max(k, 0)..], q.w - 48 - half, font(13, 0), C_DIM);
+        }
+        if ui.press && over { m.pick = i - 1; _take_address(); return; }
+    }
+}
+fn _take_address() {
+    let u = m.pick >= 0 && m.pick < m.hints.len ? str_dup(m.hints.at(m.pick).url) : address_of(m.addr.text());
+    _hints_end(); m.pick = -1; m.edited = false;
+    if u.len > 0 { free(m.shown); m.shown = str_dup(""); go(u); m.addr.set(u); }
+    free(u);
+}
+
+// ---- drawing ------------------------------------------------------------------------------------------------------------------
+const _STAR: []f64 = [0.0, -7.6, 1.94, -2.67, 7.23, -2.35, 3.14, 1.02, 4.47, 6.15, 0.0, 3.3, -4.47, 6.15, -3.14, 1.02, -7.23, -2.35, -1.94, -2.67];
+fn _star_at(g: *Gfx, x: i32, y: i32, on: bool) {
+    let cx = x + 9.0; let cy = y + 9.0;
+    for i in 0..10 {
+        let k = (i + 1) % 10; let x0 = cx + _STAR[i * 2]; let y0 = cy + _STAR[i * 2 + 1];
+        if on && i % 2 == 0 { g.line(cx, cy, (cx + x0) / 2, (cy + y0) / 2, 4.2, C_ACCENT); }
+        g.line(x0, y0, cx + _STAR[k * 2], cy + _STAR[k * 2 + 1], 1.5, on ? C_ACCENT : C_DIM);
+    }
+    if on { g.disc(cx, cy, 3.8, C_ACCENT); }
+}
+fn _top_bar() {
+    let ui = m.ui; let g = &ui.g; let p = m.p; let w = ui.w;
+    let y0 = m.y0; let plus = tabs.len < 2 ? 34 : 0;
+    g.fill(0, y0, w, _TOP, net_private ? 0xFFDCCFD6 : C_PANEL);
+    if ui.tool(rect(6, y0 + 6, 32, 30), "back", "Back", false, tab_can(tab, -1)) { m.cmd = "Back"; }
+    if ui.tool(rect(40, y0 + 6, 32, 30), "forward", "Forward", false, tab_can(tab, 1)) { m.cmd = "Forward"; }
+    if p.loading { if ui.tool(rect(74, y0 + 6, 32, 30), "close", "Stop", false, true) { m.cmd = "Stop"; } } else if ui.tool(rect(74, y0 + 6, 32, 30), "reload", "Reload", false, tab.at >= 0) { m.cmd = "Reload"; }
+    if ui.tool(rect(108, y0 + 6, 32, 30), "home", "Home", false, true) { m.cmd = "Home"; }
+    let r = rect(148, y0 + 7, w - 148 - 46 - plus, 28); let id = &m.addr as i32; let had = ui.focus == id;
+    let star = rect(r.x + r.w - 28, r.y + 2, 24, 24);
+    let on_star = ui.zone(0x4D5743, star);
+    let key = ui.ev.kind == Ev.KeyDown && had; let len = m.addr.buf.len; let sum = key ? hash_of(m.addr.text()) : 0 as u32;
+    if had && key && (ui.ev.key == Key.Down || ui.ev.key == Key.Up) && m.hints.len > 0 { m.pick = max(min(m.pick + (ui.ev.key == Key.Down ? 1 : -1), m.hints.len - 1), -1); ui.eat(); }
+    if had && key && ui.ev.key == Key.Escape { ui.eat(); ui.focus = 0; free(m.shown); m.shown = str_dup(""); _hints_end(); m.edited = false; ui.again = true; }
+    let chip = rect(r.x + r.w - 82, r.y + 4, 50, 20); let on_chip = tab.zoom != 100 && ui.zone(0x4D5745, chip);
+    let enter = ui.field(rect(r.x, r.y, r.w - (tab.zoom != 100 ? 86 : 30), r.h), &m.addr, "Search or type an address");
+    let has = ui.focus == id;
+    g.fill(r.x, r.y, r.w, r.h, net_private ? 0xFFDCCFD6 : C_PANEL);         // the toolkit's own frame has other corners
+    g.round(r.x, r.y, r.w, r.h, 14, has ? C_FIELD : 0xFFF8FCFE); g.round_frame(r.x, r.y, r.w, r.h, 14, has ? C_ACCENT : C_LINE);
+    if has && !had { m.all = true; }
+    if m.all { m.addr.sel = 0; m.addr.cur = m.addr.buf.len; m.addr.scroll = 0; if ui.release || !ui.down { m.all = false; } }
+    if key && (m.addr.buf.len != len || hash_of(m.addr.text()) != sum) { m.edited = true; _suggest(); }
+    _address(rect(r.x + 12, r.y, r.w - (tab.zoom != 100 ? 100 : 44), r.h), has);
+    if tab.zoom != 100 {
+        var sb: StrBuf; format(&sb, tab.zoom, "%");
+        g.round(chip.x, chip.y, chip.w, chip.h, 10, on_chip ? C_HOVER : C_PANEL); ui.label_in(chip, sb.str(), font(13, 0), C_INK, 1); sb.free();
+        ui.tip(chip, "Back to actual size"); if ui.clicked(0x4D5745, on_chip) { m.cmd = "Actual size"; }
+    }
+    if p.doc != null && !str_starts(p.url, "about:") {
+        if on_star { g.round(star.x, star.y, star.w, star.h, 12, C_HOVER); }
+        _star_at(g, star.x + 3, star.y + 3, mark_find(p.url) >= 0);
+        ui.tip(star, mark_find(p.url) >= 0 ? "Remove the bookmark" : "Bookmark this page");
+        if ui.clicked(0x4D5743, on_star) { m.cmd = "Bookmark"; }
+    }
+    if enter { _take_address(); }
+    if plus > 0 && ui.tool(rect(w - 74, y0 + 6, 32, 30), "plus", "New tab (Alt+T)", false, true) { m.cmd = "New tab"; }
+    if ui.tool(rect(w - 40, y0 + 6, 32, 30), "more", "Menu", false, true) { m.cmd = "main"; }
+    if p.loading { let k = page_progress(p); g.fill(0, y0 + _TOP - 2, w * k / 100, 2, C_ACCENT); g.fill(w * k / 100, y0 + _TOP - 2, w - w * k / 100, 2, C_LINE); } else { g.fill(0, y0 + _TOP - 1, w, 1, C_LINE); }
+}
+const _RING: []f64 = [0.0, -5.5, 3.9, -3.9, 5.5, 0.0, 3.9, 3.9, 0.0, 5.5, -3.9, 3.9, -5.5, 0.0, -3.9, -3.9];        // eight dots, for a tab that is loading
+fn _tab_width() -> i32 { return max(min((m.ui.w - 46) / max(tabs.len, 1), 210), 28); }
+fn _tab_strip() {
+    let ui = m.ui; let g = &ui.g; let f = font(13, 0); let w = _tab_width(); let h = _TABS_H; var held: *Tab = null;
+    g.fill(0, 0, ui.w, h, net_private ? 0xFF6E545F : 0xFFC9D6DF); g.fill(0, h - 1, ui.w, 1, C_LINE);
+    if m.drag != null {                          // held: it follows the mouse and takes the place it is over
+        if !ui.down && !ui.release { m.drag = null; m.dragging = false; }
+        else if m.dragging || abs(ui.mx - m.drag_x) > 7 { m.dragging = true; held = m.drag; let to = max(min((ui.mx - m.drag_at + w / 2) / w, tabs.len - 1), 0); if to != tab_index(held) { tab_move(held, to); } ui.again = ui.again || ui.release; }
+    }
+    for round in 0..2 { for i in 0..tabs.len {   // the held one last: it lies on top
+        let t = tabs.get(i); let id = t as i32;
+        if (t == held) != (round == 1) { continue; }
+        let x = t == held ? max(min(ui.mx - m.drag_at, ui.w - 46 - w), 0) : 4 + i * w; let q = rect(x, 4, w - 2, h - 4); let on = t == tab;
+        let shut = rect(x + w - 24, 10, 18, 18); let show = (on && w > 50) || (rect_has(&q, ui.mx, ui.my) && w > 80); let on_shut = show && ui.zone(id + 1, shut); let over = ui.zone(id, q) && !on_shut;      // the cross first: the first zone gets the button
+        if on { g.round(q.x, q.y, q.w, q.h + 6, 8, net_private ? 0xFFDCCFD6 : C_PANEL); g.fill(q.x, h - 1, q.w, 1, net_private ? 0xFFDCCFD6 : C_PANEL); } else if over || on_shut { g.round(q.x, q.y + 1, q.w, q.h - 5, 7, net_private ? 0xFF846874 : 0xFFD8E3EA); }
+        else if i + 1 < tabs.len && tabs.get(i + 1) != tab { g.fill(x + w - 2, 12, 1, 14, 0x40000000 | (C_DIM & 0xFFFFFF)); }
+        if t.p.loading { let a = (time_ms() / 90) % 8; for k in 0..8 { g.disc(x + 15 + _RING[k * 2], 19.5 + _RING[k * 2 + 1], 1.5, k == a || k == (a + 7) % 8 ? C_ACCENT : C_LINE); } ui.soon(90); }
+        else if t.p.url.len > 0 && !str_starts(t.p.url, "about:") { g.disc(x + 15.0, 19.5, 4.5, _mark_color(t.p.url)); }
+        else { icon_sign(g, "glow", x + 8, 12, 14, C_DIM); }
+        let name = t.name.len > 0 ? t.name : t.p.loading && t.asks.len > 0 ? _host_of(t.asks) : "New tab";
+        if w > 44 { let room = w - 32 - (show ? 22 : 8); g.text_fit(x + 26, 24, name, room, f, net_private && !on ? 0xFFF0E8EC : on || t.news ? C_INK : C_DIM); }
+        if show { if on_shut { g.round(shut.x, shut.y, 18, 18, 9, C_HOVER); } icon_sign(g, "close", shut.x + 4, shut.y + 4, 10, net_private && !on ? 0xFFF0E8EC : C_DIM); }
+        if held == null { ui.tip(on_shut ? shut : q, on_shut ? "Close" : name); }
+        if show && ui.clicked(id + 1, on_shut) { m.of = t; m.cmd = "close"; continue; }
+        if ui.press && ui.active == id && over { m.drag = t; m.drag_x = ui.mx; m.drag_at = ui.mx - x; m.dragging = false; m.of = t; m.cmd = "show"; }
+        if over && ui.right { m.of = t; m.cmd = "tab"; }
+        if over && ui.ev.kind == Ev.MouseDown && ui.ev.button == 1 { m.of = t; m.cmd = "close"; }
+    } }
+    if ui.tool(rect(8 + tabs.len * w, 5, 28, 26), "plus", "New tab (Alt+T)", false, tabs.len < TABS_MOST) { m.cmd = "New tab"; }
+}
+fn _address(r: Rect, has: bool) {                // the text in the address bar; the field itself has been painted over
+    let ui = m.ui; let g = &ui.g; let f = ui.fnt; let t = &m.addr; let s = t.text(); let base = r.y + (r.h + f.ascent - f.descent) / 2;
+    let old = g.push_clip(rect(r.x - 4, r.y + 1, r.w + 4, r.h - 2));
+    if has {
+        let cx = f.width(s[..t.cur]);
+        if cx - t.scroll > r.w - 8 { t.scroll = cx - r.w + 8; } if cx < t.scroll { t.scroll = cx; }
+        let x = r.x - t.scroll; let a = min(t.sel, t.cur); let b = max(t.sel, t.cur);
+        if a < b { let ax = f.width(s[..a]); g.fill(x + ax, r.y + 5, f.width(s[a..b]), r.h - 10, C_SELECT); }
+        if s.len == 0 { g.text(x, base, "Search or type an address", f, C_DIM); }
+        g.text(x, base, s, f, C_INK); g.fill(x + cx, r.y + 6, 1, r.h - 12, C_INK);
+    } else if s.len == 0 { g.text(r.x, base, "Search or type an address", f, C_DIM); }
+    else {
+        var x = r.x; let k = url_host_at(s); let safe = str_starts(s, "https:");
+        if safe { g.round(x, r.y + 13, 10, 8, 2, C_GOOD); g.round_frame(x + 2, r.y + 7, 6, 9, 3, C_GOOD); x += 16; }
+        if k < 0 || str_starts(s, "file:") { g.text_fit(x, base, s, r.w, f, C_INK); }
+        else {
+            let e = k + url_host_of(s).len;
+            x = g.text(x, base, s[k..e], f, C_INK);
+            if e < s.len - 1 { g.text_fit(x, base, s[e..], r.x + r.w - x, f, C_DIM); }
+        }
+    }
+    g.clip = old;
+}
+fn _mark_color(u: str) -> u32 { let c: [6]i32 = [0xD9772B, 0x3C7A89, 0xB5486B, 0x5C8A3A, 0x6A5BA8, 0xC49A1C]; return hexc(c[(hash_of(_host_of(u)) % 6) as i32]); }
+fn _host_of(u: str) -> str { return url_host_at(u) < 0 ? u : url_host_of(u); }
+fn _mark_bar(y: i32) {
+    let ui = m.ui; let g = &ui.g; let f = font(13, 0); var x = 8;
+    g.fill(0, y, ui.w, _MARKS_H, C_PANEL); g.fill(0, y + _MARKS_H - 1, ui.w, 1, C_LINE);
+    for i in 0..marks.len {
+        let e = marks.at(i); let w = min(f.width(e.title), 150) + 28; let q = rect(x, y + 2, w, _MARKS_H - 6); let id = 0x4D9001 + i * 2;
+        if x + w > ui.w - 40 { if ui.tool(rect(ui.w - 34, y + 1, 28, _MARKS_H - 4), "more", "All bookmarks", false, true) { m.cmd = "Bookmarks"; } break; }
+        let over = ui.zone(id, q);
+        if over { g.round(q.x, q.y, q.w, q.h, 6, C_HOVER); }
+        g.disc(x + 11.0, y + 13.0, 4.0, _mark_color(e.url)); g.text_fit(x + 20, y + 17, e.title, 152, f, C_INK);
+        ui.tip(q, e.url);
+        if ui.right && over { m.mark = i; m.cmd = "mark"; }
+        if ui.clicked(id, over) { if (ui.ev.mods & (Mod.Ctrl | Mod.Meta)) != 0 { tab_new(e.url, false, false); } else { go(e.url); } }
+        if over && ui.ev.kind == Ev.MouseDown && ui.ev.button == 1 { ui.ev.kind = 0; tab_new(e.url, false, false); ui.again = true; }
+        x += w + 2;
+    }
+    if marks.len == 0 { g.text(12, y + 17, "Bookmarks appear here: press the star in the address bar.", f, C_DIM); }
+}
+fn _find_bar(y: i32) {
+    let ui = m.ui; let g = &ui.g; let p = m.p; let id = &m.words as i32; let key = ui.ev.kind == Ev.KeyDown && ui.focus == id; let mods = ui.ev.mods;
+    g.fill(0, y, ui.w, _FIND_H, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE);
+    ui.label(12, y + 9, "Find");
+    if key && ui.ev.key == Key.Escape { ui.eat(); _find_end(); return; }
+    let old = key ? hash_of(m.words.text()) : 0 as u32;
+    if ui.field(rect(48, y + 5, 230, 26), &m.words, "words on this page") { m.found = page_find(p, m.words.text(), (mods & Mod.Shift) != 0 ? -1 : 1); ui.again = true; }
+    else if key && hash_of(m.words.text()) != old { m.found = page_find(p, m.words.text(), 0); ui.again = true; }
+    if ui.tool(rect(284, y + 4, 28, 28), "up", "Previous", false, m.found > 0) { page_find(p, m.words.text(), -1); }
+    if ui.tool(rect(314, y + 4, 28, 28), "down", "Next", false, m.found > 0) { page_find(p, m.words.text(), 1); }
+    var sb: StrBuf;
+    if m.words.buf.len > 0 { if m.found > 0 { format(&sb, page_find_at() + 1, " of ", m.found); } else { sb.add("Not on this page"); } }
+    ui.label_in(rect(352, y, 160, _FIND_H), sb.str(), ui.fnt, m.found > 0 ? C_DIM : C_BAD, 0); sb.free();
+    if ui.tool(rect(ui.w - 38, y + 4, 28, 28), "close", "Close", false, true) { _find_end(); }
+}
+fn _find_end() { m.finding = false; m.ui.focus = 0; page_find_end(); m.ui.again = true; }
+fn _bubble() {                                   // the address of the link under the mouse, or how loading goes
+    let ui = m.ui; let g = &ui.g; let p = m.p; var sb: StrBuf; defer sb.free();
+    if m.stopped != 0 && time_ms() - m.stopped < 4000 { sb.add("This page wanted to open another window. Moth did not let it."); }
+    else if m.over && p.status.len > 0 { sb.add(p.status); }
+    else if pg.nav != null && time_ms() - m.drawn > -1 {
+        let host = _host_of(pg.nav.url); var total = 0; let got = request_progress(pg.nav, &total);
+        if !request_connected(pg.nav) && got == 0 { format(&sb, "Asking ", host, " \u{2026}"); } else { format(&sb, "Loading from ", host, " \u{2026} "); if got > 0 { ui_size(&sb, got); } }
+    }
+    if sb.len == 0 { return; }
+    let f = font(13, 0); let w = min(f.width(sb.str()) + 20, m.view.w * 3 / 4); let y = m.view.y + m.view.h - 24; let left = m.over && ui.my > y - 20 && ui.mx < w + 30;
+    let x = left ? m.view.x + m.view.w - w : 0;  // steps aside when the mouse comes near
+    g.round(x - (left ? 0 : 8), y, w + 8, 32, 7, _BUBBLE); g.round_frame(x - (left ? 0 : 8), y, w + 8, 32, 7, C_LINE);
+    let old = g.push_clip(rect(x, y, w, 24)); g.text_fit(x + 10, y + 16, sb.str(), w - 18, f, C_INK); g.clip = old;
+}
+fn _layout() {
+    let ui = m.ui; m.y0 = tabs.len > 1 ? _TABS_H : 0; let y = m.y0 + _TOP + (m.marks ? _MARKS_H : 0);
+    m.view = rect(0, y, max(ui.w, 50), max(ui.h - y - (m.finding ? _FIND_H : 0) - (downs_open ? _DOWNS_H : 0), 40));
+    if m.pic.w != m.view.w || m.pic.h != m.view.h {
+        if m.pic.px != null { free(slice_of(m.pic.px, m.pic.w * m.pic.h)); }
+        m.pic = Surface { px: (new [m.view.w * m.view.h]u32).ptr, w: m.view.w, h: m.view.h, stride: m.view.w };
+        var g = gfx_on(&m.pic); g.fill(0, 0, m.pic.w, m.pic.h, 0xFFFFFFFF);
+        m.painted = false;
+    }
+    page_resize(m.p, m.view.w, m.view.h);
+}
+// The scroll bars lie over the page, so it has the whole width whether there is one or not.
+fn _bars(v: Rect, w: i32, h: i32) {
+    let ui = m.ui; let p = m.p; let up = page_bar(p, false); let side = page_bar(p, true);
+    m.pos = p.scroll_y; m.side = p.scroll_x;
+    if up != 0 && h > v.h { ui.bar(rect(v.w - 10, v.y, 10, v.h - (side != 0 && w > v.w ? 10 : 0)), h, &m.pos); if m.pos != p.scroll_y { page_scroll_to(p, p.scroll_x, m.pos); ui.again = true; } }
+    if side != 0 && w > v.w + 1 { ui.bar(rect(0, v.y + v.h - 10, v.w - 10, 10), w, &m.side); if m.side != p.scroll_x { page_scroll_to(p, m.side, p.scroll_y); ui.again = true; } }
+}
+fn _on_bar(x: i32, y: i32) -> bool {             // is there a scroll bar at this place of the page?
+    let p = m.p; var w = 0; var h = 0;
+    if p.doc == null || !m.painted { return false; }
+    layout_size(p.doc, &w, &h);
+    return (x >= m.view.w - 10 && h > m.view.h && page_bar(p, false) != 0) || (y >= m.view.h - 10 && w > m.view.w + 1 && page_bar(p, true) != 0);
+}
+fn draw() {
+    let ui = m.ui; let p = m.p; let t0 = time_ms();
+    _layout();
+    if p.doc != null && (page_dirty(p) || !m.painted) && page_ready(p) { if !m.painted { page_repaint(); } var g = gfx_on(&m.pic); page_paint(p, &g); m.painted = true; }
+    else if !m.painted && p.doc == null { var g = gfx_on(&m.pic); g.fill(0, 0, m.pic.w, m.pic.h, 0xFFFFFFFF); }
+    ui.clear();
+    let v = m.view; let g = &ui.g;
+    g.blit(v.x, v.y, &m.pic, rect(0, 0, v.w, v.h));
+    if ui.zone(0x4D0AD1, v) && m.hints.len == 0 { ui.cursor(page_cursor(p)); let tip = page_tip(p); if tip.len > 0 && !m.held { ui.tip(rect(ui.mx & ~31, ui.my & ~31, 32, 32), tip); } }
+    var w = 0; var h = 0; if p.doc != null && m.painted { layout_size(p.doc, &w, &h); _bars(v, w, h); }
+    _bubble();
+    if m.finding { _find_bar(v.y + v.h); }
+    if downs_open { downs_bar(ui, ui.h - _DOWNS_H, _DOWNS_H); }
+    if m.marks { _mark_bar(m.y0 + _TOP); }
+    _top_bar();
+    if m.y0 > 0 { _tab_strip(); }
+    if m.hints.len > 0 || (m.edited && ui.focus == &m.addr as i32 && m.addr.buf.len > 0) { if ui.focus == &m.addr as i32 || ui.active != 0 { _draw_hints(); } else { _hints_end(); m.edited = false; } }
+    ui.done();
+    m.drawn = time_ms(); m.cost = m.drawn - t0;
+}
+
+// ---- input ---------------------------------------------------------------------------------------------------------------------------
+// The browser around us keeps Ctrl+T, Ctrl+W, Ctrl+N and Ctrl+Tab for itself, so Alt does the same.
+const _NUMBERS: []str = ["tab 1", "tab 2", "tab 3", "tab 4", "tab 5", "tab 6", "tab 7", "tab 8", "tab 9"];
+fn _shortcut(e: *Event) -> str {
+    let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0; let alt = (e.mods & Mod.Alt) != 0; let shift = (e.mods & Mod.Shift) != 0;
+    if alt || ctrl {
+        match e.key {
+            't' => return shift ? "Reopen closed tab" : "New tab", 'w' => return "Close tab", 'n' => return shift ? "New private window" : "New window",
+            Key.PageDown => return "Next tab", Key.PageUp => return "Previous tab",
+            else => {}
+        }
+        if e.key >= '1' && e.key <= '9' { return _NUMBERS[e.key - '1']; }
+    }
+    if alt { if e.key == Key.Left { return "Back"; } if e.key == Key.Right { return "Forward"; } if e.key == Key.Home { return "Home"; } if e.key == 'd' { return "address"; } if e.key == 'r' { return "Reader view"; } return ""; }
+    if e.key == Key.F1 + 4 { return "Reload"; } if e.key == Key.F1 + 5 { return "address"; }
+    if e.key == Key.F1 + 2 && m.finding { return "next"; }
+    if !ctrl { return ""; }
+    match e.key {
+        Key.Tab => return shift ? "Previous tab" : "Next tab",
+        'l', 'k' => return "address", 'f' => return "Find\u{2026}", 'g' => return "next", 'd' => return "Bookmark", 'r' => return "Reload", 'o' => return "Open file\u{2026}", 's' => return "Save page\u{2026}",
+        'u' => return "View source", 'h' => return "History", 'j' => return "Downloads", 'b' => return shift ? "Bookmarks bar" : "Bookmarks", '=', '+' => return "Zoom in", '-', '_' => return "Zoom out", '0' => return "Actual size",
+        else => return "",
+    }
+    return "";
+}
+// One event for the page or the bars. True if the window has to be drawn again.
+fn _event() -> bool {
+    let ui = m.ui; let p = m.p; let v = m.view; var e = ui.ev;
+    match e.kind {
+        0 => return !ui.timeout,
+        Ev.MouseMove, Ev.MouseDown, Ev.MouseUp, Ev.Wheel => {
+            let hint = m.hints.len > 0 || m.edited; let hr = _hint_rect();
+            let inside = rect_has(&v, e.x, e.y) && !(hint && rect_has(&hr, e.x, e.y)) && !(ui.active != 0 && !m.held) && (e.kind == Ev.Wheel || m.held || !_on_bar(e.x - v.x, e.y - v.y));
+            e.x -= v.x; e.y -= v.y;
+            if inside || m.held {
+                if e.kind == Ev.MouseDown { m.held = true; if ui.focus != 0 { ui.focus = 0; _hints_end(); m.edited = false; } }
+                if e.kind == Ev.MouseUp { m.held = false; }
+                let old = page_cursor(p); let link = m.over ? hash_of(p.status) : 1 as u32; let came = !m.over;
+                m.over = true;
+                page_input(p, &e);
+                if page_menu(p, &m.menu) { m.cmd = "page"; m.held = false; }
+                return e.kind != Ev.MouseMove || came || page_cursor(p) != old || hash_of(p.status) != link || page_tip(p).len > 0;
+            }
+            if m.over { m.over = false; e.kind = Ev.MouseLeave; page_input(p, &e); }
+            return true;
+        }
+        Ev.MouseLeave => { if m.over { m.over = false; page_input(p, &e); } return true; }
+        Ev.KeyDown => {
+            let c = _shortcut(&e);
+            if c == "address" { ui.focus = &m.addr as i32; m.addr.sel = 0; m.addr.cur = m.addr.buf.len; m.addr.scroll = 0; ui.eat(); return true; }
+            if c == "next" { if m.finding { m.found = page_find(p, m.words.text(), (e.mods & Mod.Shift) != 0 ? -1 : 1); } ui.eat(); return true; }
+            if c.len > 0 { m.cmd = c; ui.eat(); return true; }
+            if ui.focus != 0 { return true; }
+            if !page_input(p, &e) {
+                if e.key == Key.Escape { if m.finding { _find_end(); } else if p.loading { page_stop(p); } }
+                else if e.key == Key.Tab { ui.focus = &m.addr as i32; m.addr.sel = 0; m.addr.cur = m.addr.buf.len; }
+            }
+            ui.eat();
+            return true;
+        }
+        Ev.KeyUp => { if ui.focus == 0 { page_input(p, &e); } return false; }
+        Ev.Focus, Ev.Blur => { page_input(p, &e); return true; }
+        else => return true,
+    }
+    return true;
+}
+fn main(args: []str) -> i32 {
+    world_begin();
+    var room: [2]i32; sys(48, &room); var from = 0;
+    var alone: str = "";
+    if args.len > 0 && str_starts(args[0], "--private") { net_private = true; from = 1; alone = str_trim(args[0][9..]); }
+    let ui = ui_open("Moth", max(min(1040, room[0] - 30), 320), max(min(720, room[1] - 50), 240), WinFlag.Resizable);
+    m.ui = ui; m.pick = -1; m.marks = !setting_is("moth.bar", "off"); m.shown = str_dup(""); m.name = str_dup("");
+    ui.always = true; ui.idle = _idle; ui.other = _other; tab_shown = _shown; tab_asks = _again; about_page = about_moth;
+    page_new_doc = _new_doc; page_file = _file_came; page_download = _file_comes; page_save = _file_link; page_trouble = trouble; page_pick_file = _pick; page_popup = _stopped; js_console = _console; js_busy = _busy; js_dialog = _dialog;
+    store_load();
+    if alone.len > 0 { let u = _argument(alone); tab_new(u, true, false); free(u); }
+    else if args.len <= from || args[from].len == 0 { tab_new(net_private ? "about:newtab" : HOME, true, false); }
+    else { for a in args[from..] { let u = _argument(a); tab_new(u, tabs.len == 0, false); free(u); } }
+    draw();
+    loop {
+        var wait = page_poll(m.p); _asked(tab);
+        let back = _behind(); if back >= 0 { wait = wait < 0 ? back : min(wait, back); }
+        let p = m.p;
+        if downs_step() { m.want = true; }
+        _sync();
+        // While a page is arriving it is shown now and then, not after every piece.
+        let now = time_ms(); let due = !p.loading || now - m.drawn > max(50, m.cost * 3);
+        if m.want || (page_dirty(p) && page_ready(p) && due) || (p.loading && now - m.drawn > 120) || ui.again { m.want = false; draw(); }
+        if downs_start.len > 0 { let f = downs_start; downs_start = ""; if ui_ask(ui, "Start this program?", "It came from the net. A program can read and change all files on this computer.", "Start it|Cancel") == 0 { ui_launch(f); } free(f); m.want = true; }
+        if m.cmd.len > 0 {
+            let c = m.cmd; m.cmd = "";
+            ui.press = false; ui.right = false; if ui.ev.kind == Ev.MouseDown { ui.ev.kind = 0; }        // else the next frame would find the same button pressed again
+            if c == "show" { tab_show(m.of); } else if c == "close" { _close(m.of); } else { _do(c); }
+            ui.again = false; m.want = true;
+            if m.quit { break; }
+            continue;
+        }
+        var ms = wait; if p.loading && (ms < 0 || ms > 60) { ms = 60; }
+        if page_dirty(p) && page_ready(p) { ms = ms < 0 ? 20 : min(ms, 20); }
+        if page_moves(p) { ms = 0; }
+        if downs_running() && (ms < 0 || ms > 200) { ms = 200; }
+        if !ui.next_in(m.want || ui.again ? 0 : ms) { break; }
+        if _event() { m.want = true; }
+    }
+    downs_end();
+    world_leave();
+    for t in tabs.items() { world_close(t.w); }
+    ui.close();
+    return 0;
+}
+fn _console(p: *Page, level: i32, s: str) { message_add(level, s); }
+fn _argument(a: str) -> str {                    // an address, or the path of a file
+    if str_find(a, ":", 0) > 0 && !file_exists(a) { return address_of(a); }
+    if a[0] == '/' || file_exists(a) { let f = ui_path_full(a); let u = str_cat("file://", f); free(f); return u; }
+    return address_of(a);
+}

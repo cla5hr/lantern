@@ -1,0 +1,510 @@
+// The list-like objects of the DOM: live collections, NodeList, classList, dataset, attributes.
+import "moth/events.tlw";
+import "moth/css.tlw";
+
+// ---- live lists -------------------------------------------------------------------------------------------
+enum Lk { Static = 0, ChildNodes, Children, Tag, Class, Name, Forms, Images, Links, Scripts, Anchors, Embeds, All, Elements, Options, Selected, Rows, SectionRows, Cells, Bodies, Labels, Datalist, Areas, Group }
+struct JbList { kind: i32, root: *Node, a: i32, b: i32, names: []i32, version: i32, items: Vec<*Node> }         // a, b: tag and namespace, attribute name …
+fn _list(o: *Obj) -> *JbList { return o.data as *JbList; }
+fn _finish_list(o: *Obj) { let l = _list(o); if l != null { l.items.free(); if l.names.len > 0 { free(l.names); } free(l); o.data = null; } }
+const _KEEP = 128;
+var _recent: [_KEEP]*Obj;                        // lists asked for lately: `el.children[i]` in a loop must not start over each time
+fn _mark_recent() { for o in _recent { gc_mark(o as *Cell); } }
+
+fn _wants(l: *JbList, n: *Node) -> bool {        // for the kinds that look at every element below the root
+    if n.type_ != NodeType.Element { return false; }
+    match l.kind {
+        Lk.Tag => return (l.a == 0 || n.tag == l.a) && (l.b < 0 || n.ns == l.b),
+        Lk.Class => { for c in l.names { if !has_class(n, c) { return false; } } return l.names.len > 0; }
+        Lk.Name => { let a = attr_find(n, At.Name); return a != null && n.ns == Ns.Html && name_find(a.value) == l.a; }
+        Lk.Forms => return is_tag(n, Tag.Form),
+        Lk.Images => return is_tag(n, Tag.Img),
+        Lk.Links => return (is_tag(n, Tag.A) || is_tag(n, Tag.Area)) && attr_has(n, At.Href),
+        Lk.Scripts => return is_tag(n, Tag.Script),
+        Lk.Anchors => return is_tag(n, Tag.A) && attr_has(n, At.Name),
+        Lk.Embeds => return is_tag(n, Tag.Embed),
+        Lk.Areas => return is_tag(n, Tag.Area),
+        Lk.All => return true,
+        Lk.Options, Lk.Datalist => return is_tag(n, Tag.Option),
+        Lk.Selected => return is_tag(n, Tag.Option) && jb_option_selected(n),
+        Lk.Labels => return is_tag(n, Tag.Label) && jb_label_target(n) == l.a as *Node,
+        Lk.Elements => {
+            if n.ns != Ns.Html { return false; }
+            match n.tag { Tag.Button, Tag.Fieldset, Tag.Object, Tag.Output, Tag.Select, Tag.Textarea => {} Tag.Input => { if str_eq_fold(attr_get(n, At.Type), "image") { return false; } } else => return false, }
+            return l.a == 0 || form_owner(n) == l.a as *Node;
+        }
+        Lk.Group => return (n.id == l.b || attr_get(n, At.Name) == name_of(l.b)) && _wants_control(l.a as *Node, n),
+        else => {}
+    }
+    return false;
+}
+fn _wants_control(form: *Node, n: *Node) -> bool { var l = JbList { kind: Lk.Elements, a: form as i32 }; return _wants(&l, n); }
+// The controls of a form with this name or id: null, the control, or a RadioNodeList when there are several.
+fn jb_form_named(vm: *Vm, form: *Node, s: str) -> Val {
+    var first: *Node = null; let top = jb_top(form);
+    if s.len == 0 { return hole(); }
+    for var x = dom_next(top, top, false); x != null; x = dom_next(x, top, false) {
+        if x.type_ != NodeType.Element || (attr_get(x, At.Name) != s && attr_get(x, At.Id) != s) || !_wants_control(form, x) { continue; }
+        if first != null { return jb_list(vm, Lk.Group, top, form as i32, name_id(s), null); }
+        first = x;
+    }
+    return first == null ? hole() : js_wrap(vm, first);
+}
+fn _group_value(vm: *Vm, this: Val, args: []Val) -> Val {        // RadioNodeList.value: of the chosen one
+    let l = _this_list(vm, this);
+    if l == null { return exc(); }
+    for n in l.items.items() { if is_tag(n, Tag.Input) && str_eq_fold(attr_get(n, At.Type), "radio") && form_checked(n) { return js_text(attr_has(n, At.Value) ? attr_get(n, At.Value) : "on"); } }
+    return js_str(str_empty);
+}
+fn _set_group_value(vm: *Vm, this: Val, args: []Val) -> Val {
+    let l = _this_list(vm, this); var sb: StrBuf; defer sb.free();
+    if l == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    for n in l.items.items() { if is_tag(n, Tag.Input) && str_eq_fold(attr_get(n, At.Type), "radio") && (attr_has(n, At.Value) ? attr_get(n, At.Value) : "on") == sb.str() { form_set_checked(n, true); dom_changed(n); break; } }
+    return undef();
+}
+fn jb_label_target(n: *Node) -> *Node {          // the control a label belongs to
+    let f = attr_find(n, At.For);
+    if f != null { let t = jb_by_id(n, f.value); return t != null && jb_labelable(t) ? t : null; }
+    for var x = dom_next(n, n, false); x != null; x = dom_next(x, n, false) { if jb_labelable(x) { return x; } }
+    return null;
+}
+fn jb_labelable(n: *Node) -> bool {
+    if n.type_ != NodeType.Element || n.ns != Ns.Html { return false; }
+    match n.tag { Tag.Button, Tag.Meter, Tag.Output, Tag.Progress, Tag.Select, Tag.Textarea => return true, Tag.Input => return !str_eq_fold(attr_get(n, At.Type), "hidden"), else => {} }
+    return false;
+}
+fn jb_top(n: *Node) -> *Node { var x = n; while x.parent != null { x = x.parent; } return x; }
+fn jb_by_id(any: *Node, id: str) -> *Node {      // in the tree that contains `any`
+    if id.len == 0 { return null; }
+    let want = name_find(id);
+    let quirks = any.doc.quirks;
+    if want < 0 && !quirks { return null; }
+    let top = jb_top(any);
+    for var x = top; x != null; x = dom_next(x, top, false) { if x.id != 0 && (quirks || x.id == want) && attr_get(x, At.Id) == id { return x; } }
+    return null;
+}
+fn jb_option_selected(n: *Node) -> bool {        // is this <option> chosen in its <select>?
+    var s = n.parent;
+    while s != null && !is_tag(s, Tag.Select) { s = s.parent; }
+    if s == null { return form_state(n).dirty ? form_state(n).checked : attr_has(n, At.Selected); }
+    if attr_has(s, At.Multiple) { let f = form_state(n); return f.dirty ? f.checked : attr_has(n, At.Selected); }
+    return jb_option_index(s, n) == form_selected(s);
+}
+fn jb_option_index(s: *Node, o: *Node) -> i32 {
+    var k = 0;
+    for var x = dom_next(s, s, false); x != null; x = dom_next(x, s, false) { if x == o { return k; } if is_tag(x, Tag.Option) { k++; } }
+    return -1;
+}
+fn _add_rows(l: *JbList, part: *Node) { for var r = part.first; r != null; r = r.next { if is_tag(r, Tag.Tr) { l.items.push(r); } } }
+fn jb_fill(l: *JbList) {
+    if l.kind == Lk.Static || l.version == l.root.doc.version { return; }
+    l.version = l.root.doc.version;
+    l.items.clear();
+    let top = l.root;
+    match l.kind {
+        Lk.ChildNodes => { for var c = top.first; c != null; c = c.next { l.items.push(c); } }
+        Lk.Children => { for var c = top.first; c != null; c = c.next { if c.type_ == NodeType.Element { l.items.push(c); } } }
+        Lk.SectionRows => _add_rows(l, top),
+        Lk.Cells => { for var c = top.first; c != null; c = c.next { if is_tag(c, Tag.Td) || is_tag(c, Tag.Th) { l.items.push(c); } } }
+        Lk.Bodies => { for var c = top.first; c != null; c = c.next { if is_tag(c, Tag.Tbody) { l.items.push(c); } } }
+        Lk.Rows => {
+            for var c = top.first; c != null; c = c.next { if is_tag(c, Tag.Thead) { _add_rows(l, c); } }
+            for var c = top.first; c != null; c = c.next { if is_tag(c, Tag.Tr) { l.items.push(c); } else if is_tag(c, Tag.Tbody) { _add_rows(l, c); } }
+            for var c = top.first; c != null; c = c.next { if is_tag(c, Tag.Tfoot) { _add_rows(l, c); } }
+        }
+        else => { for var x = dom_next(top, top, false); x != null; x = dom_next(x, top, false) { if _wants(l, x) { l.items.push(x); } } }
+    }
+}
+fn jb_list(vm: *Vm, kind: i32, root: *Node, a: i32, b: i32, names: []i32) -> Val {      // takes over names
+    var h = (root as i32 >> 3) * 31 + kind * 7 + a * 13 + b;
+    for x in names { h = h * 31 + x; }
+    let slot = (h ^ (h >> 9)) & (_KEEP - 1);
+    let old = _recent[slot];
+    if old != null {
+        let l = _list(old);
+        if l.kind == kind && l.root == root && l.a == a && l.b == b && l.names.len == names.len {
+            var same = true;
+            for i in 0..names.len { if names[i] != l.names[i] { same = false; } }
+            if same { if names.len > 0 { free(names); } return js_obj(old); }
+        }
+    }
+    let p = kind == Lk.Group ? Jp.RadioList : kind == Lk.ChildNodes || kind == Lk.Name || kind == Lk.Labels ? Jp.NodeList : kind == Lk.Options ? Jp.Options : Jp.HTMLCollection;
+    let o = jb_host(vm, Hc.List, p, new JbList { kind: kind, root: root, a: a, b: b, names: names, version: -1 });
+    o.c.flags |= OF.HostProps;
+    _recent[slot] = o;
+    return js_obj(o);
+}
+fn jb_static(vm: *Vm) -> *Obj {                  // an empty NodeList to be filled: jb_items(o).push(node)
+    let o = jb_host(vm, Hc.List, Jp.NodeList, new JbList { kind: Lk.Static });
+    o.c.flags |= OF.HostProps;
+    return o;
+}
+fn jb_items(o: *Obj) -> *Vec<*Node> { return &_list(o).items; }
+
+fn jb_on_proto(o: *Obj, k: PKey) -> bool {       // does a built-in property of this name win over a named one?
+    var p = o.shape.proto;
+    while p != null { if own_find(p, k) >= 0 { return true; } p = p.shape.proto; }
+    return false;
+}
+fn _named(l: *JbList, k: PKey) -> *Node {
+    var sb: StrBuf; defer sb.free();
+    if !jb_key_text(k, &sb) || sb.len == 0 { return null; }
+    let s = sb.str();
+    for n in l.items.items() { if n.id != 0 && attr_get(n, At.Id) == s { return n; } }
+    for n in l.items.items() { let a = attr_find(n, At.Name); if a != null && a.value == s && n.ns == Ns.Html { return n; } }
+    return null;
+}
+fn _list_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {
+    let l = _list(o);
+    if l == null { return hole(); }
+    if k == null { jb_fill(l); return i < l.items.len as u32 ? js_wrap(vm, l.items.data[i]) : hole(); }
+    if k.kind != Ck.Str || o.shape.proto == jb.proto[Jp.NodeList] || l.kind == Lk.Group || jb_on_proto(o, k) { return hole(); }
+    if l.kind == Lk.Elements && l.a != 0 { var sb: StrBuf; defer sb.free(); return jb_key_text(k, &sb) ? jb_form_named(vm, l.a as *Node, sb.str()) : hole(); }
+    jb_fill(l);
+    let n = _named(l, k);
+    return n == null ? hole() : js_wrap(vm, n);
+}
+fn _list_set(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 {
+    let l = _list(o);
+    if k != null || l == null { return 0; }
+    if l.kind != Lk.Options { return 1; }        // read-only: ignored
+    jb_fill(l);
+    let r = jb_set_option(vm, l.root, i as i32, v);
+    return r ? 1 : -1;
+}
+fn jb_set_option(vm: *Vm, s: *Node, i: i32, v: Val) -> bool {        // options[i] = option or null
+    let l = _list(as_obj(jb_list(vm, Lk.Options, s, 0, 0, null)));
+    jb_fill(l);
+    if is_nullish(v) { if i >= 0 && i < l.items.len { jb_remove_node(vm, l.items.get(i)); } return true; }
+    let n = js_node(v);
+    if n == null || !is_tag(n, Tag.Option) { throw_type(vm, "The value is not an HTMLOptionElement"); return false; }
+    if i >= 0 && i < l.items.len { let old = l.items.get(i); let q = old.parent; if !jb_insert_node(vm, q, n, old) { return false; } jb_remove_node(vm, old); return true; }
+    return jb_insert_node(vm, s, n, null);
+}
+var jb_insert_node: fn(*Vm, *Node, *Node, *Node) -> bool;    // set by bind_node.tlw: checked insertion and removal with all their consequences
+var jb_remove_node: fn(*Vm, *Node);
+fn jb_set_nothing(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 { return k == null ? 1 : 0; }        // items that come from the tree can't be written: ignored
+fn _list_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) { let l = _list(o); if l == null { return; } jb_fill(l); for i in 0..l.items.len { out.push(js_str(int_to_str(i))); } }
+
+fn _this_list(vm: *Vm, v: Val) -> *JbList {
+    if jb_is(v, Hc.List) && as_obj(v).data != null { let l = _list(as_obj(v)); jb_fill(l); return l; }
+    jb_illegal(vm);
+    return null;
+}
+fn _list_length(vm: *Vm, this: Val, args: []Val) -> Val { let l = _this_list(vm, this); if l == null { return exc(); } return js_int(l.items.len); }
+fn _list_item(vm: *Vm, this: Val, args: []Val) -> Val {
+    let l = _this_list(vm, this); var i: i32;
+    if l == null || !to_i32(vm, arg(args, 0), &i) { return exc(); }
+    return i >= 0 && i < l.items.len ? js_wrap(vm, l.items.get(i)) : js_null();
+}
+fn _named_item(vm: *Vm, this: Val, args: []Val) -> Val {
+    let l = _this_list(vm, this); let s = to_str(vm, arg(args, 0));
+    if l == null || s == null { return exc(); }
+    if l.kind == Lk.Elements && l.a != 0 { var sb: StrBuf; defer sb.free(); str_out(s, &sb); let v = jb_form_named(vm, l.a as *Node, sb.str()); return v.len == Vt.Hole ? js_null() : v; }
+    return js_wrap(vm, _named(l, s as *Cell));
+}
+fn _options_length(vm: *Vm, this: Val, args: []Val) -> Val { // options.length = n
+    let l = _this_list(vm, this); var n: i32;
+    if l == null || !to_i32(vm, arg(args, 0), &n) { return exc(); }
+    let s = l.root;
+    if n < 0 || n > 100000 { return undef(); }
+    while l.items.len > n { jb_remove_node(vm, *l.items.last()); jb_fill(l); }
+    var k = l.items.len;
+    while k < n { if !jb_insert_node(vm, s, elem_new(s.doc, Tag.Option), null) { return exc(); } k++; }
+    return undef();
+}
+
+// ---- classList and other token lists: data = *Node, aux = attribute name -------------------------------------------
+fn _tokens(s: str, out: *Vec<str>) {             // words without repeats
+    var i = 0;
+    loop { let w = jb_word(s, &i); if w.len == 0 { return; } var dup = false; for x in out.items() { if x == w { dup = true; } } if !dup { out.push(w); } }
+}
+fn _this_tokens(vm: *Vm, v: Val, name: *i32) -> *Node { if jb_is(v, Hc.Tokens) { *name = as_obj(v).aux; return as_obj(v).data as *Node; } jb_illegal(vm); return null; }
+fn _token_arg(vm: *Vm, v: Val, sb: *StrBuf) -> bool {
+    if !to_utf8(vm, v, sb) { return false; }
+    if sb.len == 0 { jb_throw(vm, "SyntaxError", "The token must not be empty"); return false; }
+    for c in sb.str() { if is_space(c) { jb_throw(vm, "InvalidCharacterError", "The token must not contain white space"); return false; } }
+    return true;
+}
+fn _token_save(vm: *Vm, n: *Node, name: i32, v: *Vec<str>) {
+    if v.len == 0 && !attr_has(n, name) { return; }
+    var sb: StrBuf;
+    for i, w in v.items() { if i > 0 { sb.add_byte(' '); } sb.add(w); }
+    jb_attr_set(vm, n, name, sb.str());
+    sb.free();
+}
+fn _token_find(v: *Vec<str>, w: str) -> i32 { for i, x in v.items() { if x == w { return i; } } return -1; }
+fn _tokens_edit(vm: *Vm, this: Val, args: []Val) -> Val {    // add, remove (fn data 1, 0)
+    let add = as_int(fn_data(vm)) == 1; var name: i32;
+    let n = _this_tokens(vm, this, &name);
+    if n == null { return exc(); }
+    let had = attr_find(n, name);
+    var v: Vec<str>; defer v.free();
+    let text = str_dup(had == null ? "" : had.value); defer free(text);
+    _tokens(text, &v);
+    var bufs: Vec<str>; defer bufs.free();       // texts of the new tokens, alive until saved
+    var ok = true;
+    for a in args {
+        var sb: StrBuf;
+        if !_token_arg(vm, a, &sb) { sb.free(); ok = false; break; }
+        let w = sb.str(); bufs.push(w);
+        let k = _token_find(&v, w);
+        if add { if k < 0 { v.push(w); } } else if k >= 0 { v.remove(k); }
+    }
+    if ok { _token_save(vm, n, name, &v); }
+    for b in bufs.items() { free(b); }
+    return ok ? undef() : exc();
+}
+fn _tokens_contains(vm: *Vm, this: Val, args: []Val) -> Val {
+    var name: i32; let n = _this_tokens(vm, this, &name); var sb: StrBuf; defer sb.free();
+    if n == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    let s = attr_get(n, name); var i = 0;
+    loop { let w = jb_word(s, &i); if w.len == 0 { return js_bool(false); } if w == sb.str() { return js_bool(true); } }
+}
+fn _tokens_toggle(vm: *Vm, this: Val, args: []Val) -> Val {
+    var name: i32; let n = _this_tokens(vm, this, &name); var sb: StrBuf; defer sb.free();
+    if n == null || !_token_arg(vm, arg(args, 0), &sb) { return exc(); }
+    var v: Vec<str>; defer v.free();
+    let text = str_dup(attr_get(n, name)); defer free(text);
+    _tokens(text, &v);
+    let k = _token_find(&v, sb.str()); let force = arg(args, 1);
+    if k >= 0 { if !is_undef(force) && to_bool(force) { return js_bool(true); } v.remove(k); _token_save(vm, n, name, &v); return js_bool(false); }
+    if !is_undef(force) && !to_bool(force) { return js_bool(false); }
+    v.push(sb.str()); _token_save(vm, n, name, &v);
+    return js_bool(true);
+}
+fn _tokens_replace(vm: *Vm, this: Val, args: []Val) -> Val {
+    var name: i32; let n = _this_tokens(vm, this, &name); var a: StrBuf; var b: StrBuf; defer a.free(); defer b.free();
+    if n == null || !_token_arg(vm, arg(args, 0), &a) || !_token_arg(vm, arg(args, 1), &b) { return exc(); }
+    var v: Vec<str>; defer v.free();
+    let text = str_dup(attr_get(n, name)); defer free(text);
+    _tokens(text, &v);
+    let k = _token_find(&v, a.str());
+    if k < 0 { return js_bool(false); }
+    let q = _token_find(&v, b.str());
+    v.set(k, b.str());
+    if q >= 0 && q != k { v.remove(max(q, k)); v.set(min(q, k), b.str()); }
+    _token_save(vm, n, name, &v);
+    return js_bool(true);
+}
+fn _tokens_item(vm: *Vm, this: Val, args: []Val) -> Val { var i: i32; if !to_i32(vm, arg(args, 0), &i) { return exc(); } let v = jb_is(this, Hc.Tokens) && i >= 0 ? _tokens_get(vm, as_obj(this), null, i as u32) : hole(); return v.len == Vt.Hole ? js_null() : v; }
+fn _tokens_length(vm: *Vm, this: Val, args: []Val) -> Val {
+    var name: i32; let n = _this_tokens(vm, this, &name);
+    if n == null { return exc(); }
+    var v: Vec<str>; _tokens(attr_get(n, name), &v);
+    let k = v.len; v.free();
+    return js_int(k);
+}
+fn _tokens_value(vm: *Vm, this: Val, args: []Val) -> Val { var name: i32; let n = _this_tokens(vm, this, &name); if n == null { return exc(); } return js_text(attr_get(n, name)); }
+fn _tokens_set_value(vm: *Vm, this: Val, args: []Val) -> Val {
+    var name: i32; let n = _this_tokens(vm, this, &name); var sb: StrBuf; defer sb.free();
+    if n == null || !to_utf8(vm, arg(args, 0), &sb) { return exc(); }
+    jb_attr_set(vm, n, name, sb.str());
+    return undef();
+}
+fn _tokens_supports(vm: *Vm, this: Val, args: []Val) -> Val { return js_bool(true); }
+fn _tokens_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {
+    if k != null || o.data == null { return hole(); }
+    var v: Vec<str>; _tokens(attr_get(o.data as *Node, o.aux), &v);
+    let r = i < v.len as u32 ? js_text(v.get(i as i32)) : hole();
+    v.free();
+    return r;
+}
+fn _tokens_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) { var v: Vec<str>; _tokens(attr_get(o.data as *Node, o.aux), &v); for i in 0..v.len { out.push(js_str(int_to_str(i))); } v.free(); }
+fn jb_token_list(vm: *Vm, this: Val, key: i32, name: i32) -> Val {      // key: enum Jk
+    let n = jb_elem(vm, this);
+    if n == null { return exc(); }
+    let old = jb_cached(as_obj(this), key);
+    if is_obj(old) { return old; }
+    let o = jb_host(vm, Hc.Tokens, Jp.Tokens, n);
+    o.aux = name; o.c.flags |= OF.HostProps;
+    return jb_cache(as_obj(this), key, js_obj(o));
+}
+
+// ---- dataset: data = *Node --------------------------------------------------------------------------------------------
+fn _data_name(k: PKey, sb: *StrBuf) -> bool {    // fooBar → data-foo-bar
+    var t: StrBuf; defer t.free();
+    if !jb_key_text(k, &t) { return false; }
+    sb.add("data-");
+    for c in t.str() { if c >= 'A' && c <= 'Z' { sb.add_byte('-'); sb.add_byte(c + 32); } else { sb.add_byte(c); } }
+    return true;
+}
+fn _data_attr(o: *Obj, k: PKey, i: u32) -> i32 { // -1: no attribute of that name was ever seen
+    var sb: StrBuf; defer sb.free();
+    if k == null { format(&sb, "data-", i); } else if !_data_name(k, &sb) { return -1; }
+    return name_find(sb.str());
+}
+fn _data_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {
+    let id = _data_attr(o, k, i);
+    let a = id < 0 ? null : attr_find(o.data as *Node, id);
+    return a == null ? hole() : js_text(a.value);
+}
+fn _data_set(vm: *Vm, o: *Obj, k: PKey, i: u32, v: Val) -> i32 {
+    var sb: StrBuf; var t: StrBuf; defer sb.free(); defer t.free();
+    if k == null { format(&sb, "data-", i); } else if !_data_name(k, &sb) { return 0; }
+    if k != null { var q: StrBuf; jb_key_text(k, &q); let s = q.str(); var bad = false; for j in 1..s.len { if s[j - 1] == '-' && s[j] >= 'a' && s[j] <= 'z' { bad = true; } } q.free(); if bad { jb_throw(vm, "SyntaxError", "The name must not have a hyphen before a lower case letter"); return -1; } }
+    if !to_utf8(vm, v, &t) { return -1; }
+    jb_attr_set(vm, o.data as *Node, name_id(sb.str()), t.str());
+    return 1;
+}
+fn _data_del(vm: *Vm, o: *Obj, k: PKey, i: u32) -> i32 {
+    let id = _data_attr(o, k, i);
+    if id < 0 || !attr_has(o.data as *Node, id) { return 0; }
+    jb_attr_remove(vm, o.data as *Node, id);
+    return 1;
+}
+fn _data_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) {
+    for var a = (o.data as *Node).attrs; a != null; a = a.next {
+        let s = name_of(a.name);
+        if !str_starts(s, "data-") { continue; }
+        var sb: StrBuf; var i = 5;
+        while i < s.len { if s[i] == '-' && i + 1 < s.len && s[i + 1] >= 'a' && s[i + 1] <= 'z' { sb.add_byte(s[i + 1] - 32); i += 2; } else { sb.add_byte(s[i]); i++; } }
+        out.push(js_buf(&sb));
+    }
+}
+
+// ---- attributes: NamedNodeMap (data = *Node) and Attr (data = *Node or null, aux = name, element 0 = value if loose) -----------
+fn jb_attr_new(vm: *Vm, n: *Node, name: i32) -> *Obj { let o = jb_host(vm, Hc.Attr, Jp.Attr, n); o.aux = name; return o; }
+fn _attr_value(o: *Obj) -> Val { let n = o.data as *Node; if n != null { let a = attr_find(n, o.aux); if a != null { return js_text(a.value); } } return o.elen > 0 ? o.elems[0] : js_str(str_empty); }
+fn _attr_at(n: *Node, i: u32) -> *Attr { var a = n.attrs; var k = i; while a != null && k > 0 { a = a.next; k--; } return a; }
+fn _attrs_get(vm: *Vm, o: *Obj, k: PKey, i: u32) -> Val {
+    let n = o.data as *Node;
+    if k == null { let a = _attr_at(n, i); return a == null ? hole() : js_obj(jb_attr_new(vm, n, a.name)); }
+    if k.kind != Ck.Str || jb_on_proto(o, k) { return hole(); }
+    var sb: StrBuf; defer sb.free(); jb_key_text(k, &sb);
+    let id = name_find(sb.str());
+    return id > 0 && attr_has(n, id) ? js_obj(jb_attr_new(vm, n, id)) : hole();
+}
+fn _attrs_keys(vm: *Vm, o: *Obj, out: *Vec<Val>) { var k = 0; for var a = (o.data as *Node).attrs; a != null; a = a.next { out.push(js_str(int_to_str(k))); k++; } }
+fn _this_attrs(vm: *Vm, v: Val) -> *Node { if jb_is(v, Hc.Attrs) { return as_obj(v).data as *Node; } jb_illegal(vm); return null; }
+fn _attrs_length(vm: *Vm, this: Val, args: []Val) -> Val { let n = _this_attrs(vm, this); if n == null { return exc(); } var k = 0; for var a = n.attrs; a != null; a = a.next { k++; } return js_int(k); }
+fn _attrs_item(vm: *Vm, this: Val, args: []Val) -> Val {
+    let n = _this_attrs(vm, this); var i: i32;
+    if n == null || !to_i32(vm, arg(args, 0), &i) { return exc(); }
+    let a = i < 0 ? null : _attr_at(n, i as u32);
+    return a == null ? js_null() : js_obj(jb_attr_new(vm, n, a.name));
+}
+fn _attrs_named(vm: *Vm, this: Val, args: []Val) -> Val {    // getNamedItem, removeNamedItem (fn data 0, 1)
+    let del = as_int(fn_data(vm)) == 1; let n = _this_attrs(vm, this);
+    if n == null { return exc(); }
+    let id = jb_attr_name(vm, n, arg(args, 0));
+    if id < 0 { return exc(); }
+    let a = attr_find(n, id);
+    if a == null { return del ? jb_throw(vm, "NotFoundError", "There is no attribute of this name") : js_null(); }
+    if !del { return js_obj(jb_attr_new(vm, n, id)); }
+    let o = jb_attr_new(vm, null, id); elem_put(o, 0, js_text(a.value), Pa.All);
+    jb_attr_remove(vm, n, id);
+    return js_obj(o);
+}
+fn _attrs_set(vm: *Vm, this: Val, args: []Val) -> Val { let n = _this_attrs(vm, this); if n == null { return exc(); } return jb_attach_attr(vm, n, arg(args, 0)); }
+fn jb_attach_attr(vm: *Vm, n: *Node, v: Val) -> Val {        // setAttributeNode: returns the old one or null
+    if !jb_is(v, Hc.Attr) { return throw_type(vm, "The argument is not an Attr"); }
+    let o = as_obj(v);
+    if o.data != null && o.data != n { return jb_throw(vm, "InUseAttributeError", "The attribute belongs to another element"); }
+    let old = attr_find(n, o.aux);
+    var r = js_null();
+    if old != null && o.data == null { let q = jb_attr_new(vm, null, o.aux); elem_put(q, 0, js_text(old.value), Pa.All); r = js_obj(q); }
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, _attr_value(o), &sb) { return exc(); }
+    jb_attr_set(vm, n, o.aux, sb.str());
+    o.data = n;
+    return r;
+}
+fn _attr_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let what = as_int(fn_data(vm));
+    if !jb_is(this, Hc.Attr) { return jb_illegal(vm); }
+    let o = as_obj(this); let n = o.data as *Node;
+    match what {
+        0 => return js_text(html_name(o.aux, n == null ? 0 : n.ns)),
+        1 => return _attr_value(o),
+        2 => return js_wrap(vm, n),
+        3 => return js_bool(true),
+        4 => return js_int(2),
+        else => return js_null(),
+    }
+    return undef();
+}
+fn _attr_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !jb_is(this, Hc.Attr) { return jb_illegal(vm); }
+    let o = as_obj(this); let n = o.data as *Node; let s = to_str(vm, arg(args, 0));
+    if s == null { return exc(); }
+    if n == null { elem_put(o, 0, js_str(s), Pa.All); return undef(); }
+    var sb: StrBuf; str_out(s, &sb);
+    jb_attr_set(vm, n, o.aux, sb.str());
+    sb.free();
+    return undef();
+}
+
+// ---- attributes with everything that follows from a change ------------------------------------------------------------------------
+fn jb_attr_name(vm: *Vm, n: *Node, v: Val) -> i32 {          // interned name from an argument; -1: exception
+    var sb: StrBuf; defer sb.free();
+    if !to_utf8(vm, v, &sb) { return -1; }
+    jb_lower(&sb);                               // all names are kept in lower case; html_name knows those of SVG
+    if sb.len == 0 { return 0; }
+    return name_id(sb.str());
+}
+var jb_attr_event: fn(*Vm, *Node, i32, str, bool, str);      // (node, name, old value, was there, new value) after a change; see bind_node.tlw
+fn jb_attr_set(vm: *Vm, n: *Node, name: i32, value: str) {
+    let a = attr_find(n, name);
+    let had = a != null; let old: str = had ? a.value : "";
+    attr_set(n, name, value);
+    jb_attr_event(vm, n, name, old, had, attr_get(n, name));
+}
+fn jb_attr_remove(vm: *Vm, n: *Node, name: i32) {
+    let a = attr_find(n, name);
+    if a == null { return; }
+    let old = a.value;
+    attr_remove(n, name);
+    jb_attr_event(vm, n, name, old, true, null);
+}
+
+fn _array_fns(vm: *Vm, o: *Obj, names: str) {    // borrows generic methods from Array.prototype
+    var i = 0;
+    loop { let w = jb_word(names, &i); if w.len == 0 { break; } let k = own_find(vm.array_proto, atom(w)); if k >= 0 { def(o, atom(w), vm.array_proto.slots[k], Pa.All); } }
+    let k = own_find(vm.array_proto, sym_iterator as PKey);
+    if k >= 0 { def(o, sym_iterator as PKey, vm.array_proto.slots[k], Pa.Hidden); }
+}
+const _LISTS: []Fd = [Fd { name: "length", argc: -1, f: _list_length, set: null }, Fd { name: "item", argc: 1, f: _list_item, set: null }];
+const _TOKENS: []Fd = [
+    Fd { name: "length", argc: -1, f: _tokens_length, set: null }, Fd { name: "value", argc: -1, f: _tokens_value, set: _tokens_set_value },
+    Fd { name: "item", argc: 1, f: _tokens_item, set: null }, Fd { name: "contains", argc: 1, f: _tokens_contains, set: null }, Fd { name: "toggle", argc: 1, f: _tokens_toggle, set: null },
+    Fd { name: "replace", argc: 2, f: _tokens_replace, set: null }, Fd { name: "supports", argc: 1, f: _tokens_supports, set: null }, Fd { name: "toString", argc: 0, f: _tokens_value, set: null }
+];
+fn lists_init(vm: *Vm) {
+    memfill(&_recent, 0, sizeof([_KEEP]*Obj));
+    gc_tracer(_mark_recent);
+    vm.classes[Hc.List] = ClassInfo { name: "List", finish: _finish_list, get: _list_get, set: _list_set, keys: _list_keys };
+    vm.classes[Hc.Tokens] = ClassInfo { name: "DOMTokenList", get: _tokens_get, set: jb_set_nothing, keys: _tokens_keys };
+    vm.classes[Hc.Dataset] = ClassInfo { name: "DOMStringMap", get: _data_get, set: _data_set, keys: _data_keys, del: _data_del };
+    vm.classes[Hc.Attrs] = ClassInfo { name: "NamedNodeMap", get: _attrs_get, set: jb_set_nothing, keys: _attrs_keys };
+    let nl = jb_iface(vm, "NodeList", null, null, 0); let hc = jb_iface(vm, "HTMLCollection", null, null, 0);
+    jb.proto[Jp.NodeList] = nl; jb.proto[Jp.HTMLCollection] = hc;
+    jb_install(vm, nl, _LISTS); jb_install(vm, hc, _LISTS);
+    def(hc, atom("namedItem"), js_obj(native_new(vm, "namedItem", 1, _named_item)), Pa.All);
+    _array_fns(vm, nl, "forEach entries keys values"); _array_fns(vm, hc, "");
+    jb.proto[Jp.RadioList] = jb_iface(vm, "RadioNodeList", nl, null, 0);
+    jb_accessor(vm, jb.proto[Jp.RadioList], "value", _group_value, _set_group_value, undef());
+    let op = jb_iface(vm, "HTMLOptionsCollection", hc, null, 0);
+    jb.proto[Jp.Options] = op;
+    jb_accessor(vm, op, "length", _list_length, _options_length, undef());
+    let t = jb_iface(vm, "DOMTokenList", null, null, 0);
+    jb.proto[Jp.Tokens] = t;
+    jb_install(vm, t, _TOKENS); _array_fns(vm, t, "forEach entries keys values");
+    def(t, atom("add"), closure(vm, "add", 0, _tokens_edit, js_int(1)), Pa.All); def(t, atom("remove"), closure(vm, "remove", 0, _tokens_edit, js_int(0)), Pa.All);
+    jb.proto[Jp.Dataset] = jb_iface(vm, "DOMStringMap", null, null, 0);
+    let m = jb_iface(vm, "NamedNodeMap", null, null, 0);
+    jb.proto[Jp.Attrs] = m;
+    jb_accessor(vm, m, "length", _attrs_length, null, undef());
+    def(m, atom("item"), js_obj(native_new(vm, "item", 1, _attrs_item)), Pa.All);
+    def(m, atom("getNamedItem"), closure(vm, "getNamedItem", 1, _attrs_named, js_int(0)), Pa.All); def(m, atom("removeNamedItem"), closure(vm, "removeNamedItem", 1, _attrs_named, js_int(1)), Pa.All);
+    def(m, atom("setNamedItem"), js_obj(native_new(vm, "setNamedItem", 1, _attrs_set)), Pa.All);
+    _array_fns(vm, m, "");
+}
+fn jb_attr_init(vm: *Vm) {                       // Attr inherits from Node, so this comes later
+    let a = jb_iface(vm, "Attr", jb.proto[Jp.Node], null, 0);
+    jb.proto[Jp.Attr] = a;
+    for w in ["name", "nodeName", "localName"] { jb_accessor(vm, a, w, _attr_get, null, js_int(0)); }
+    for w in ["value", "nodeValue", "textContent"] { jb_accessor(vm, a, w, _attr_get, _attr_set, js_int(1)); }
+    jb_accessor(vm, a, "ownerElement", _attr_get, null, js_int(2)); jb_accessor(vm, a, "specified", _attr_get, null, js_int(3));
+    jb_accessor(vm, a, "nodeType", _attr_get, null, js_int(4)); jb_accessor(vm, a, "namespaceURI", _attr_get, null, js_int(5)); jb_accessor(vm, a, "prefix", _attr_get, null, js_int(5));
+}

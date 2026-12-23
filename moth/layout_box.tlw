@@ -1,0 +1,561 @@
+// Layout, part 1: the boxes and how they are made from the document tree.
+// Boxes live in an arena that is thrown away by the next layout. All geometry is in f64 CSS
+// pixels. A box's x, y are those of its border box relative to the border box of lay_base(b):
+// the nearest ancestor that isn't an inline box, or the containing block if it is absolute.
+import "moth/style.tlw";
+import "moth/forms.tlw";
+import "moth/html.tlw";
+import "moth/layout_flow.tlw";
+
+enum Bk { Block = 0, Inline, Text, Br, Wbr, Replaced, Flex, Grid, Table, RowGroup, Row, Cell, Caption, Col, ColGroup }
+enum Bf {
+    InlineLevel = 1, Float = 2, Abs = 4, Fixed = 8,          // Abs: also set for fixed
+    Rel = 16, Sticky = 32, Anon = 64,
+    InlineKids = 128,            // a block container whose children are laid out in lines
+    Bfc = 256,                   // floats and margins inside stay inside
+    Ctx = 512, Layer = 1024,     // stacking context; painted in the z-order step of its context (Ctx is always a Layer, except the root)
+    Clip = 2048, Scroll = 4096,  // overflow is cut off; and can be scrolled
+    Sized = 8192,                // minw … cmax are known
+    Open = 16384,                // top edge not known yet: margins may still collapse through it
+    Items = 32768, Nest = 65536, // items are made; contains flex, grid or table boxes
+    Floats = 131072,             // there are floats somewhere inside
+    Legend = 262144, Marker = 524288, Pseudo = 1048576, Space = 2097152,
+    After = 8388608,             // Pseudo: ::after, not ::before
+    Bidi = 16777216,             // the text has to be put in order for the screen (layout_bidi)
+    Letter = 33554432,           // made for ::first-letter
+    Cont = 134217728,            // extra box of a columned block: the rest of a box that was cut, or a line between columns
+    Loose = 67108864,            // the height a flexbox gives it doesn't count for percentages
+    Below = 4194304              // absolute, and a block of its own by nature: its static position is under the text before it
+}
+struct Frag {                    // one piece of a line
+    box: *Box,                   // a Text, Inline, Br or atomic inline box
+    x: f32, y: f32, w: f32, h: f32,      // relative to the container's border box. Text and inline boxes: the area of the font (plus padding and border)
+    a: i32, b: i32,              // Text: byte range
+    base: f32,                   // baseline, relative to the container
+    gap: f32,                    // justified text: added to every space
+    pen: f32,                    // Text: distance from the start of the line, for tabs; PEN_BACK: read it from its end (right to left)
+    flags: i32, sub: i32
+}
+enum Fg { Text = 1, Box = 2, Atom = 4, First = 8, Last = 16, Hyphen = 32, Dots = 64, Gone = 128, Br = 256, Down = 512, Up = 1024, Upright = 2048, Rtl = 65536 }    // from Rtl on: 8 bits with the level of the bidi algorithm. First, Last: this piece has the left / right edge of the inline box
+struct LineBox { y: f64, h: f64, base: f64, a: i32, b: i32, block: *Box }       // frags a..b; block: a block inside an inline box, on a "line" of its own
+struct Item { kind: i32, box: *Box, a: i32, b: i32, lv: i32, base: i32 }          // lv: bidi level; base: that of its paragraph
+struct Box {
+    kind: i32, flags: i32, seq: i32,             // Text boxes take their style from the parent element: only inherited properties count there
+    node: *Node, style: *Style, font: *Font,
+    parent: *Box, first: *Box, last: *Box, prev: *Box, next: *Box,
+    text: str,                   // Text: the characters (white space not yet collapsed); others: the list marker
+    x: f64, y: f64, w: f64, h: f64,
+    m: [4]f64, b: [4]f64, p: [4]f64,     // margin, border, padding: top right bottom left
+    minw: f64, maxw: f64, cmin: f64, cmax: f64,      // border-box widths: what the parent must reckon with; from the content alone
+    base1: f64, base2: f64,      // first and last baseline, from the top of the border box; -1: none
+    items: []Item, lines: []LineBox, frags: []Frag,
+    f0: i32, f1: i32,            // Text, Inline: their frags in the container
+    ta: i32, tb: i32,            // Text: the part of `text` that is in this box
+    twin: *Box,                  // Text: the box with the first letter, if ::first-letter has cut it off
+    fline: *Box,                 // block with lines: stands for ::first-line (an Inline box with that style)
+    fcopy: *Box, orig: *Box,     // Text, Inline: the same in the style of the first line; and back
+    kw: f64, kh: f64, kcbh: f64, kfin: bool,          // what the present contents were laid out for
+    lw: f64, lx: f64, ly: f64, lh: f64, lcbh: f64, lfin: bool,          // InlineKids: the lines there are were made for the width lw (-1: can't be used again), begin at lx, ly and are lh high in all
+    known: *Heights, mn: i32,    // heights measured before; how many have been noted since the contents changed
+    cb: *Box, sx: f64, sy: f64, sflags: i32, anext: *Box,      // absolute boxes: containing block, static position in lay_base(parent). sx, sy of relative ones: how far they are moved
+    ox0: f64, oy0: f64, ox1: f64, oy1: f64,           // everything painted by this box and its descendants, relative to its border box
+    sw: f64, sh: f64,            // scrollable size (of the padding box)
+    neg: *Box, zero: *Box, zlast: *Box, pos: *Box, lnext: *Box,      // Ctx: its layers in painting order
+    tab: *Table, item_order: i32,
+    fr: i32, wm: i32, own: *Style, alt: *Style,       // writing modes, see layout_turn.tlw. own: the real style while `style` is a turned one; alt: the style in the frame of its contents
+    sub: *SubGrid, area: *RectF, // sub: item of a grid whose tracks it takes over; area: absolute child of a grid with grid lines of its own: the place between them, from the padding box
+    gy: f64, gh: f64,            // Table: the grid without captions. Fieldset: gy = top of the border
+    lpad: f64                    // how far anything in the lines may be painted above or below its line (and lines out of order)
+}
+struct Height { w: f64, fh: f64, cbh: f64, h: f64, base1: f64, base2: f64 }  // what lay_box found for w, fh, cbh
+struct Heights { a: [6]Height }  // as many as a nested box is asked for: then the work grows with the depth and does not double
+struct SubGrid { n: [2]i32, on: [2]bool, x: [2][]f64, w: [2][]f64 }          // per axis: how many tracks, where they are (known when `on` is set), from the start of the contents
+struct Lay {                     // the layout of one document
+    doc: *Doc, next: *Lay, arena: Arena, root: *Box, abs: *Box, abs_last: *Box,
+    vw: f64, vh: f64, seq: i32, w: i32, h: i32, frags: Vec<Frag>, lines: Vec<LineBox>, quirks: bool, astyle_of: [64]*Style, astyle: [64]*Style, sticky: bool, fixed: bool,
+    nodes: Vec<*Node>,                           // those that have a box: they lose it before the boxes go
+    boxes: i32, size: i32, built: i32,           // size: bytes used by a layout from scratch; built: how many of those there were
+    tries: i32,                                  // contents measured in this layout, see lay_box
+    turned: bool, odd: bool        // odd: some text has a style that its parent box doesn't have
+}
+var lay: *Lay;                   // the one being worked on
+var _all: *Lay;
+fn lay_find(doc: *Doc) -> *Lay { var l = _all; while l != null && l.doc != doc { l = l.next; } return l; }
+fn lay_open(doc: *Doc) -> *Lay {
+    var l = lay_find(doc);
+    if l == null { l = new Lay { doc: doc, next: _all }; _all = l; }
+    return l;
+}
+fn layout_free(doc: *Doc) {      // before doc_free
+    var link = &_all;
+    while *link != null && (*link).doc != doc { link = &(*link).next; }
+    let l = *link;
+    if l == null { return; }
+    *link = l.next;
+    if lay == l { lay = null; }
+    for n in l.nodes.items() { n.box = null; }
+    l.nodes.free(); l.arena.free(); l.frags.free(); l.lines.free(); free(l);
+}
+
+asm fn _stack_low() -> i32 {
+    lw a0, 0(tp)
+    ret
+}
+// True when the stack is nearly used up: whoever is about to go deeper leaves its box empty.
+fn lay_deep() -> bool { return stack_pointer() as i32 - _stack_low() < 20000; }
+
+fn lay_base(b: *Box) -> *Box {
+    if (b.flags & Bf.Abs) != 0 { let c = b.cb; return c != null && c.kind == Bk.Inline ? lay_base(c) : c; }
+    var p = b.parent;
+    while p != null && p.kind == Bk.Inline { p = p.parent; }
+    return p;
+}
+fn lay_block_of(b: *Box) -> *Box { var p = b.parent; while p != null && p.kind == Bk.Inline { p = p.parent; } return p; }      // whose lines b is in
+
+// ---- making boxes ------------------------------------------------------------------------------
+const LAY_DEPTH = 520;           // boxes nested deeper than this become siblings
+struct _Frame { next: *Node, elem: *Node, into: *Box, own: *Box, depth: i32, count: i32, step: i32, only: *Node }
+
+fn _reset_style(s: *Style) {     // initial values of what isn't inherited
+    memfill(&s.display, 0, s as i32 + sizeof(Style) - (&s.display) as i32);
+    s.display = Display.Block; s.z_auto = true; s.opacity = 1; s.shrink = 1; s.scale = 1;
+    s.width = len_auto(); s.height = len_auto(); s.basis = len_auto(); s.auto_rows.kind = 2; s.auto_cols.kind = 2;
+    s.min_width = len_auto(); s.min_height = len_auto();
+    s.max_width = Len { kind: LenKind.None }; s.max_height = Len { kind: LenKind.None };
+    for i in 0..4 { s.inset[i] = len_auto(); }
+    s.align_self = Al.Auto; s.justify_self = Al.Auto;
+    s.bg_w = len_auto(); s.bg_h = len_auto(); s.bg_repeat = 3; s.column_w = len_auto(); s.deco_thick = len_auto(); s.obj_x.pct = 50; s.obj_y.pct = 50; s.origin_x.pct = 50; s.origin_y.pct = 50;
+}
+fn style_initial(s: *Style) {    // everything
+    memfill(s, 0, sizeof(Style));
+    s.color = 0xFF000000; s.font_size = 16; s.font_weight = 400; s.text_align = TextAlign.Start; s.visible = true; s.cursor = -1;
+    s.pointer_events = true; s.user_select = true; s.text_indent = len_px(0); s.tab_size = 8; s.deco_offset = len_auto();
+    _reset_style(s);
+}
+fn _anon_style(from: *Style) -> *Style {
+    let k = ((from as u32 >> 3) * 0x9E3779B1 >> 26) as i32;
+    if lay.astyle_of[k] == from { return lay.astyle[k]; }
+    let s = arena_new(&lay.arena, null as *Style);
+    *s = *from;
+    _reset_style(s);
+    lay.astyle_of[k] = from; lay.astyle[k] = s;
+    return s;
+}
+fn _box(kind: i32, node: *Node, style: *Style) -> *Box {
+    let b = arena_new(&lay.arena, null as *Box);
+    b.kind = kind; b.node = node; b.style = style; b.base1 = -1; b.base2 = -1; b.kw = -1; b.lw = -1;
+    b.font = style_font(style);
+    lay.seq++; b.seq = lay.seq; lay.boxes++;
+    return b;
+}
+fn _append(p: *Box, b: *Box) {
+    b.parent = p; b.prev = p.last; b.next = null;
+    if b.kind == Bk.Text || b.kind == Bk.Br || b.kind == Bk.Wbr { b.fr = p.wm; b.wm = p.wm; }
+    if p.last != null { p.last.next = b; } else { p.first = b; }
+    p.last = b;
+}
+fn _unlink(b: *Box) {
+    let p = b.parent;
+    if b.prev != null { b.prev.next = b.next; } else { p.first = b.next; }
+    if b.next != null { b.next.prev = b.prev; } else { p.last = b.prev; }
+}
+fn lay_out_of_flow(b: *Box) -> bool { return (b.flags & (Bf.Float | Bf.Abs)) != 0; }
+fn lay_is_inline(b: *Box) -> bool { return (b.flags & Bf.InlineLevel) != 0; }
+
+// The replaced look of an element: its content isn't made from its children.
+fn _is_replaced(n: *Node) -> bool {
+    if n.ns != Ns.Html { return n.tag == Tag.Svg && n.ns == Ns.Svg; }
+    match n.tag {
+        Tag.Input => {                           // a box to tick without a look of its own may be drawn by ::before and ::after
+            if !n.style.plain || (n.before == null && n.after == null) { return true; }
+            let k = ctl_kind(n); return k != Ctl.Check && k != Ctl.Radio;
+        }
+        Tag.Img, Tag.Canvas, Tag.Iframe, Tag.Embed, Tag.Video, Tag.Audio, Tag.Select, Tag.Textarea, Tag.Progress, Tag.Meter, Tag.Svg => return true,
+        Tag.Object => return n.image != null,
+        else => return false
+    }
+}
+fn _inline_display(d: i32) -> bool { return d == Display.Inline || d == Display.InlineBlock || d == Display.InlineFlex || d == Display.InlineGrid || d == Display.InlineTable; }
+fn _kind(d: i32) -> i32 {
+    match d {
+        Display.Flex, Display.InlineFlex => return Bk.Flex,
+        Display.Grid, Display.InlineGrid => return Bk.Grid,
+        Display.Table, Display.InlineTable => return Bk.Table,
+        Display.TableRow => return Bk.Row,
+        Display.TableCell => return Bk.Cell,
+        Display.TableRowGroup, Display.TableHeaderGroup, Display.TableFooterGroup => return Bk.RowGroup,
+        Display.TableColumn => return Bk.Col,
+        Display.TableColumnGroup => return Bk.ColGroup,
+        Display.TableCaption => return Bk.Caption,
+        Display.Inline => return Bk.Inline,
+        else => return Bk.Block
+    }
+}
+// Flags that follow from the style. p: the parent box.
+fn _dress(b: *Box, p: *Box) {
+    let s = b.style;
+    var f = b.flags;
+    var d = s.display;
+    if s.position == Position.Absolute || s.position == Position.Fixed { f |= Bf.Abs; if s.position == Position.Fixed { f |= Bf.Fixed; lay.fixed = true; } }
+    else if s.float_ != 0 && p.kind != Bk.Flex && p.kind != Bk.Grid { f |= Bf.Float; }
+    let item = (p.kind == Bk.Flex || p.kind == Bk.Grid) && (p.flags & Bf.Anon) == 0;
+    if d == Display.Inline && s.writing != p.wm && b.kind == Bk.Block { d = Display.InlineBlock; }           // lines that run another way need a box
+    if b.kind != Bk.Replaced && b.kind != Bk.Br && b.kind != Bk.Wbr {
+        b.kind = _kind(d);
+        if b.kind == Bk.Flex && s.line_clamp > 0 { b.kind = Bk.Block; f |= Bf.Bfc; }           // display: -webkit-box
+        if (f & (Bf.Abs | Bf.Float)) != 0 || item || p.parent == null {          // usually the style says so already
+            if b.kind == Bk.Inline || (b.kind >= Bk.RowGroup) { b.kind = Bk.Block; f |= Bf.Bfc; d = Display.Block; }
+        }
+    }
+    if (f & Bf.Abs) != 0 && !s.was_inline { f |= Bf.Below; }
+    if s.position == Position.Relative { f |= Bf.Rel; } else if s.position == Position.Sticky { f |= Bf.Sticky; lay.sticky = true; }
+    if (f & (Bf.Abs | Bf.Float)) == 0 && !item && _inline_display(d) { f |= Bf.InlineLevel; }
+    if (f & (Bf.Abs | Bf.Float | Bf.InlineLevel)) != 0 && b.kind != Bk.Inline || item { f |= Bf.Bfc; }
+    if d == Display.FlowRoot || lay_in_columns(b) || s.line_clamp > 0 || (b.kind != Bk.Block && b.kind != Bk.Inline) { f |= Bf.Bfc; }
+    let own = b.node != null && b.node.type_ == NodeType.Element && (b.flags & Bf.Pseudo) == 0; let root = lay.doc.html;
+    let view = own && (b.node == root || (b.node == lay.doc.body && root != null && root.style != null && root.style.overflow_x == Overflow.Visible && root.style.overflow_y == Overflow.Visible));
+    if p.parent == null || (b.kind == Bk.Block && (b.flags & Bf.Pseudo) == 0 && (is_tag(b.node, Tag.Button) || is_tag(b.node, Tag.Fieldset))) { f |= Bf.Bfc; }
+    if b.kind != Bk.Inline && !view {            // the overflow of html is that of the window; that of body too if html has none
+        if s.overflow_x != Overflow.Visible || s.overflow_y != Overflow.Visible {
+            if b.kind != Bk.Replaced && b.kind != Bk.Row && b.kind != Bk.RowGroup && b.kind != Bk.Table {
+                if s.overflow_x == Overflow.Clip || s.overflow_y == Overflow.Clip { if s.overflow_x != Overflow.Visible && s.overflow_y != Overflow.Visible { f |= Bf.Clip; } }       // cut off, but no scrolling and no context of its own
+                else { f |= Bf.Clip | Bf.Bfc; if s.overflow_x != Overflow.Visible && s.overflow_y != Overflow.Visible { f |= Bf.Scroll; } }
+            }
+        }
+    }
+    if b.kind != Bk.Inline && (s.contain != 0 || s.cont != 0) {
+        if (s.contain & 12) != 0 || s.cont != 0 { f |= Bf.Bfc | Bf.Ctx | Bf.Layer; }
+        if (s.contain & 8) != 0 && !view && b.kind != Bk.Row && b.kind != Bk.RowGroup && b.kind != Bk.Table { f |= Bf.Clip; }
+    }
+    let moved = s.moved;
+    let placed = (f & (Bf.Abs | Bf.Rel | Bf.Sticky)) != 0;
+    if (placed && !s.z_auto) || s.opacity < 1 || (moved && b.kind != Bk.Inline) || (f & (Bf.Fixed | Bf.Sticky)) != 0 || (item && !s.z_auto) || s.isolate || s.blend != 0 || s.nfilter > 0 || s.nbackdrop > 0 || s.nmask > 0 || s.clip_path != null { f |= Bf.Ctx | Bf.Layer; }
+    if placed { f |= Bf.Layer; }
+    b.flags = f;
+    if (s.writing | p.wm) != 0 { turn_box(b, p); }
+}
+// Takes over new styles that differ in colours only.
+fn lay_recolour(top: *Box) {
+    var b = top.first;
+    while b != null {
+        if b.kind == Bk.Text { if b.node != null { let p = flat_parent(b.node); if p.style != null { b.style = p.style; } } else { let m = (b.flags & Bf.Marker) != 0 && b.parent.node != null ? b.parent.node.marker : null; b.style = m != null ? m : b.parent.style; } }
+        else if (b.flags & Bf.Anon) != 0 || b.node == null {
+            let s = b.style; let q = b.parent.style;
+            s.color = q.color; s.cursor = q.cursor; s.pointer_events = q.pointer_events; s.user_select = q.user_select; s.fill = q.fill; s.stroke = q.stroke;
+        }
+        else if (b.flags & Bf.Pseudo) != 0 { let s = (b.flags & Bf.After) != 0 ? b.node.after : b.node.before; if s != null { b.style = s; } }
+        else if b.node.style != null { b.style = b.node.style; }
+        if b.first != null { b = b.first; continue; }
+        while b != null && b.next == null { b = b.parent; if b == top { return; } }
+        if b != null { b = b.next; }
+    }
+}
+fn lay_moved(b: *Box) -> bool { return b.style.moved && b.kind != Bk.Inline; }
+fn _is_blank(s: str) -> bool { for c in s { if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != 12 { return false; } } return true; }
+fn lay_collapses(s: *Style) -> bool { return s.white_space != WhiteSpace.Pre && s.white_space != WhiteSpace.PreWrap; }
+
+fn lay_blank(s: *Style, text: str) -> bool { return lay_collapses(s) && _is_blank(text) && (s.white_space != WhiteSpace.PreLine || str_find_char(text, '\n', 0) < 0); }           // nothing but white space that may vanish
+fn _add_text(p: *Box, node: *Node, style: *Style, text: str) -> *Box {
+    if text.len == 0 { return null; }
+    let blank = lay_blank(style, text);
+    if blank {
+        if p.kind != Bk.Inline {                 // white space that can't become part of a line
+            if p.kind != Bk.Block && p.kind != Bk.Cell && p.kind != Bk.Caption { return null; }
+            var q = p.last;
+            while q != null && (lay_out_of_flow(q) || q.kind == Bk.Col) { q = q.prev; }
+            if q == null || !lay_is_inline(q) || (q.flags & Bf.Space) != 0 { return null; }
+        }
+    }
+    let b = _box(Bk.Text, node, style);
+    b.text = text; b.tb = text.len; b.flags = Bf.InlineLevel | (blank ? Bf.Space : 0);
+    _append(p, b);
+    return b;
+}
+fn _pseudo(p: *Box, n: *Node, s: *Style, after: bool) {
+    if s == null || !s.has_content || s.display == Display.None { return; }
+    var into = p;
+    if s.display != Display.Contents {
+        let b = _box(Bk.Block, n, s);
+        b.flags = Bf.Pseudo | (after ? Bf.After : 0);
+        _dress(b, p);
+        _append(p, b);
+        into = b;
+        if (b.flags & Bf.Abs) != 0 { _add_abs(b); }
+    } else { lay.odd = true; }
+    if s.content.len > 0 { _add_text(into, null, s, s.content); }
+    if into != p { _close(into); }
+}
+fn _add_abs(b: *Box) { if lay.abs_last != null { lay.abs_last.anext = b; } else { lay.abs = b; } lay.abs_last = b; }
+
+fn _roman(sb: *StrBuf, v: i32, upper: bool) {
+    let vals: [13]i32 = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+    let names: [13]str = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"];
+    var n = v;
+    for i in 0..13 { while n >= vals[i] { for c in names[i] { sb.add_byte(upper ? c - 32 : c); } n -= vals[i]; } }
+}
+fn _marker(s: *Style, v: i32) -> str {           // "" for the drawn ones
+    var sb: StrBuf;
+    match s.list_style {
+        ListStyle.LowerAlpha, ListStyle.UpperAlpha => {
+            if v < 1 { sb.add_int(v); } else {
+                var n = v; var tmp: [8]u8; var k = 8;
+                while n > 0 && k > 0 { k--; tmp[k] = (s.list_style == ListStyle.LowerAlpha ? 'a' : 'A') + (n - 1) % 26; n = (n - 1) / 26; }
+                sb.add(tmp[k..]);
+            }
+        }
+        ListStyle.LowerRoman, ListStyle.UpperRoman => { if v < 1 || v > 3999 { sb.add_int(v); } else { _roman(&sb, v, s.list_style == ListStyle.UpperRoman); } }
+        ListStyle.Decimal => sb.add_int(v),
+        else => {}
+    }
+    if sb.len > 0 { sb.add("."); }
+    let r = lay.arena.dup(sb.str());
+    sb.free();
+    return r;
+}
+fn _is_first_summary(n: *Node) -> bool {
+    if !is_tag(n, Tag.Summary) || !is_tag(n.parent, Tag.Details) { return false; }
+    var x = n.prev;
+    while x != null { if is_tag(x, Tag.Summary) { return false; } x = x.prev; }
+    return true;
+}
+fn lay_build(doc: *Doc) {
+    var st: Vec<_Frame>;
+    defer st.free();
+    let init = arena_new(&lay.arena, null as *Style);
+    style_initial(init);
+    let root = _box(Bk.Block, null, init);
+    root.flags = Bf.Bfc | Bf.Ctx;
+    lay.root = root;
+    if doc.html == null || doc.html.style == null { return; }
+    root.wm = doc.html.style.writing;            // the page runs like <html>, or else like <body>
+    if root.wm == 0 && doc.body != null && doc.body.style != null { root.wm = doc.body.style.writing; }
+    _node_box(doc, doc.html, _Frame { into: root }, &st, null);
+    var steps = 0; var full = false;             // full: no memory for more boxes, the rest of the page stays without
+    while st.len > 0 {
+        let f = st.last();
+        let n = f.next;
+        steps++;
+        if (steps & 1023) == 0 && (lay.arena.total > 24 << 20 || heap_bytes > 100 << 20) && !full { full = !html_room(180 - lay.boxes / 1400, (steps & 8191) == 1024); }     // the layout itself takes about 750 bytes for each
+        if full && n != null { n.box = null; _unbox(n); f.next = flat_next(n); continue; }
+        if n == null {
+            let top = st.pop();
+            if top.elem != null && top.elem.type_ == NodeType.Element && top.elem.after != null { _pseudo(top.into, top.elem, top.elem.after, true); }
+            if top.own != null { _close(top.own); if top.elem.first_letter != null { _first_letter(top.own, top.elem); } if top.elem.first_line != null { _first_line(top.own, top.elem.first_line); } }
+            continue;
+        }
+        f.next = flat_next(n);
+        if f.only != null && n != f.only { n.box = null; _unbox(n); continue; }
+        var count: *i32 = null;
+        if n.type_ == NodeType.Element && n.style != null && n.style.display == Display.ListItem {
+            if n.tag == Tag.Li && attr_has(n, At.Value) { f.count = parse_int(str_trim(attr_get(n, At.Value)), null); } else { f.count += f.step; }
+            count = &f.count;
+        }
+        _node_box(doc, n, *f, &st, count);
+    }
+    _close(root);
+}
+fn _unbox(n: *Node) { for var x = dom_next(n, n, false); x != null; x = dom_next(x, n, false) { x.box = null; } }           // what is inside has no boxes any more
+fn _node_box(doc: *Doc, n: *Node, f: _Frame, st: *Vec<_Frame>, count: *i32) {
+    n.box = null;
+    if n.type_ == NodeType.Text {
+        n.box = _add_text(f.into, n, f.elem != null && f.elem.style != null ? f.elem.style : f.into.style, n.text);
+        if n.box != null { lay.nodes.push(n); }
+        return;
+    }
+    if n.type_ != NodeType.Element { return; }
+    let s = n.style;
+    if s == null || s.display == Display.None { return; }
+    let p = f.into;
+    var g = _Frame { next: s.skipped ? null : flat_first(n), elem: n, into: p, depth: f.depth + 1, step: 1 };
+    if s.skipped { _unbox(n); }
+    if s.display == Display.Contents { if n.before != null { _pseudo(p, n, n.before, false); } st.push(g); return; }
+    let replaced = _is_replaced(n);
+    let b = _box(replaced ? Bk.Replaced : is_tag(n, Tag.Br) ? Bk.Br : is_tag(n, Tag.Wbr) ? Bk.Wbr : Bk.Block, n, s);
+    _dress(b, p);
+    if b.kind == Bk.Br || b.kind == Bk.Wbr { b.flags = Bf.InlineLevel; }
+    n.box = b; lay.nodes.push(n);
+    _append(p, b);
+    if (b.flags & Bf.Abs) != 0 { _add_abs(b); }
+    if replaced || b.kind == Bk.Br || b.kind == Bk.Wbr { return; }
+    if n.ns != Ns.Html && n.tag != Tag.Foreignobject && n.ns == Ns.Svg { return; }
+    if count != null && s.display == Display.ListItem && s.list_style != ListStyle.None {
+        b.flags |= Bf.Marker;
+        b.text = _marker(s, *count);
+        if s.list_inside {
+            var sb: StrBuf;
+            if b.text.len > 0 { format(&sb, b.text, " "); } else { sb.add("\u{2022} "); }
+            _append(b, _marker_text(lay.arena.dup(sb.str()), n.marker != null ? n.marker : s));
+            sb.free(); b.flags &= ~Bf.Marker;
+        }
+    }
+    if _is_first_summary(n) { _append(b, _marker_text(attr_has(n.parent, At.Open) ? "\u{25BC} " : "\u{25B6} ", s)); b.flags &= ~Bf.Marker; b.text = ""; }
+    if is_tag(n, Tag.Fieldset) { b.flags |= Bf.Bfc; }
+    if is_tag(n, Tag.Legend) && p.node != null && is_tag(p.node, Tag.Fieldset) && p.first == b { b.flags |= Bf.Legend | Bf.Bfc; }
+    if n.tag == Tag.Ol {
+        if attr_has(n, At.Reversed) { g.step = -1; g.count = 1; for var c = n.first; c != null; c = c.next { if is_tag(c, Tag.Li) { g.count++; } } }
+        if attr_has(n, At.Start) { var ok = false; let v = parse_int(str_trim(attr_get(n, At.Start)), &ok); if ok { g.count = v - g.step; } }
+    }
+    if is_tag(n, Tag.Details) && !attr_has(n, At.Open) { g.only = n; for var c = n.first; c != null; c = c.next { if is_tag(c, Tag.Summary) { g.only = c; break; } } }
+    if f.depth < LAY_DEPTH { g.into = b; g.own = b; if n.before != null { _pseudo(b, n, n.before, false); } } else { _close(b); }
+    st.push(g);
+}
+fn _marker_text(t: str, s: *Style) -> *Box {
+    let b = _box(Bk.Text, null, s);
+    b.text = t; b.tb = t.len; b.flags = Bf.InlineLevel | Bf.Marker;
+    return b;
+}
+
+// ---- ::first-letter and ::first-line --------------------------------------------------------------------
+// s with what it has in common with `base` replaced by what `with` has: inherited values seen through another ancestor.
+fn _through(s: *Style, base: *Style, with: *Style) -> *Style {
+    if s == base { return with; }
+    let r = arena_new(&lay.arena, null as *Style);
+    *r = *s;
+    if s.color == base.color { r.color = with.color; } if s.family == base.family { r.family = with.family; } if s.font_weight == base.font_weight { r.font_weight = with.font_weight; } if s.italic == base.italic { r.italic = with.italic; }
+    r.font_size = base.font_size > 0 ? s.font_size * with.font_size / base.font_size : with.font_size;
+    if s.line_height == base.line_height { r.line_height = with.line_height; } if s.letter_spacing == base.letter_spacing { r.letter_spacing = with.letter_spacing; } if s.word_spacing == base.word_spacing { r.word_spacing = with.word_spacing; }
+    if s.text_transform == base.text_transform { r.text_transform = with.text_transform; } if s.text_shadow == base.text_shadow { r.text_shadow = with.text_shadow; r.ntext_shadow = with.ntext_shadow; }
+    return r;
+}
+fn _first_line(b: *Box, s: *Style) {             // the first line may be that of a block inside
+    let base = b.style; var q = b;
+    while q != null && (q.flags & Bf.InlineKids) == 0 {
+        if q.kind != Bk.Block && q.kind != Bk.Cell && q.kind != Bk.Caption { return; }
+        q = q.first; while q != null && lay_out_of_flow(q) { q = q.next; }
+    }
+    if q == null || q.fline != null { return; }
+    let l = _box(Bk.Inline, null, _through(q.style, base, s));
+    l.parent = q; l.flags = Bf.InlineLevel; q.fline = l; lay.odd = true;
+}
+// b, a Text or Inline box in the lines of c (or c itself), as it looks on the first line.
+fn lay_first_line(c: *Box, b: *Box) -> *Box {
+    if b == c || b == c.fline { return c.fline; }
+    if b.fcopy == null {
+        let q = arena_new(&lay.arena, null as *Box);
+        *q = *b; q.orig = b; q.style = b.style == c.style ? c.fline.style : _through(b.style, c.style, c.fline.style); q.font = style_font(q.style);
+        q.parent = b.parent == c ? c.fline : lay_first_line(c, b.parent);           // so that its line decoration is found
+        b.fcopy = q;
+    }
+    return b.fcopy;
+}
+fn _punct(c: i32) -> bool { return c < 128 ? c > 32 && !is_alnum(c) && c != '$' && c != '+' && c != '<' && c != '=' && c != '>' && c != '^' && c != '`' && c != '|' && c != '~' && c != 127 : c == 0xA1 || c == 0xA7 || c == 0xAB || c == 0xB6 || c == 0xB7 || c == 0xBB || c == 0xBF || (c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E && c != 0x2044 && c != 0x2052) || (c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301F) || (c >= 0xFF01 && c <= 0xFF0F && c != 0xFF04 && c != 0xFF0B); }
+fn _first_text(b: *Box, stop: *bool) -> *Box {   // the text with the first letter of b
+    for var c = b.first; c != null && !*stop; c = c.next {
+        if lay_out_of_flow(c) || (c.flags & (Bf.Marker | Bf.Space)) != 0 && c.kind == Bk.Text { continue; }
+        if c.kind == Bk.Text { if _is_blank(c.text) { continue; } return c; }
+        if c.kind != Bk.Inline && (c.kind != Bk.Block || lay_is_inline(c)) { *stop = true; return null; }
+        let r = _first_text(c, stop);
+        if r != null { return r; }
+    }
+    return null;
+}
+fn _flag_part(c: i32) -> bool { return c >= 0x1F1E6 && c <= 0x1F1FF; }        // two of them make a flag
+fn _first_letter(b: *Box, n: *Node) {
+    if b.kind != Bk.Block && b.kind != Bk.Cell && b.kind != Bk.Caption { return; }
+    var stop = false;
+    let t = _first_text(b, &stop);
+    if t == null || (t.parent.flags & Bf.Letter) != 0 { return; }
+    let s = t.text; var i = 0;
+    while i < s.len && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i++; }
+    var j = i;
+    loop { if j >= s.len { return; } var k = j; let c = utf8_next(s, &k); if !_punct(c) { if c != ' ' && c != 0xA0 && c != '\n' { j = k; if _flag_part(c) && k < s.len && _flag_part(utf8_next(s, &k)) { j = k; } } break; } j = k; }
+    while j < s.len { var k = j; let c = utf8_next(s, &k); if c == 0x200D && k < s.len { utf8_next(s, &k); } else if !_punct(c) && !(c >= 0x300 && c < 0x370) && !(c >= 0xFE00 && c <= 0xFE0F) && !(c >= 0x1F3FB && c <= 0x1F3FF) { break; } j = k; }
+    if j <= i { return; }
+    let p = t.parent; lay.odd = true;
+    let f = _box(Bk.Block, n, t.style == b.style ? n.first_letter : _through(n.first_letter, b.style, t.style));
+    f.flags = Bf.Letter; f.seq = t.seq;
+    _dress(f, p);
+    f.parent = p; f.next = t; f.prev = t.prev;
+    if t.prev != null { t.prev.next = f; } else { p.first = f; }
+    t.prev = f;
+    let q = _add_text(f, t.node, f.style, s);
+    q.tb = j; t.ta = j; t.twin = q;
+    _close(f);
+}
+
+// ---- repairs when all children are known ------------------------------------------------------------
+fn _anon(p: *Box, kind: i32, before: *Box) -> *Box {        // a new box in front of `before`
+    let b = _box(kind, null, _anon_style(p.style)); b.fr = p.wm; b.wm = p.wm;
+    b.flags = Bf.Anon | (kind == Bk.Block ? 0 : Bf.Bfc);
+    b.seq = before.seq;
+    b.parent = p; b.next = before; b.prev = before.prev;
+    if before.prev != null { before.prev.next = b; } else { p.first = b; }
+    before.prev = b;
+    return b;
+}
+fn _move_into(b: *Box, c: *Box) { _unlink(c); _append(b, c); }
+fn _is_space(b: *Box) -> bool { return (b.flags & Bf.Space) != 0; }
+fn _drop(b: *Box) { _unlink(b); if b.node != null && b.node.type_ == NodeType.Text { b.node.box = null; } }
+
+// Wraps every run of children for which ok(c) is false in an anonymous box of `kind`.
+fn _wrap(p: *Box, kind: i32, ok: fn(*Box) -> bool) {
+    var c = p.first;
+    while c != null {
+        if ok(c) || (c.flags & Bf.Abs) != 0 { c = c.next; continue; }
+        if _is_space(c) { let n = c.next; _drop(c); c = n; continue; }
+        let a = _anon(p, kind, c);
+        while c != null && !ok(c) { let n = c.next; _move_into(a, c); c = n; }
+        while a.last != null && _is_space(a.last) { _drop(a.last); }
+        _close(a);
+    }
+}
+fn _ok_table(b: *Box) -> bool { return b.kind == Bk.RowGroup || b.kind == Bk.Row || b.kind == Bk.Caption || b.kind == Bk.Col || b.kind == Bk.ColGroup; }
+fn _ok_group(b: *Box) -> bool { return b.kind == Bk.Row; }
+fn _ok_row(b: *Box) -> bool { return b.kind == Bk.Cell; }
+fn _ok_item(b: *Box) -> bool { return b.kind != Bk.Text && b.kind != Bk.Br && b.kind != Bk.Wbr && b.kind != Bk.Inline; }
+fn _not_part(b: *Box) -> bool { return b.kind < Bk.RowGroup; }
+fn _order(b: *Box) -> i32 { return (b.flags & (Bf.Anon | Bf.Abs)) != 0 ? 0 : b.style.order; }
+fn _by_box_order(a: **Box, b: **Box) -> bool { return _order(*a) < _order(*b); }
+fn _reorder(p: *Box) {           // items stand, and are painted, in the order of `order`
+    var n = 0; var some = false;
+    for var c = p.first; c != null; c = c.next { n++; if _order(c) != 0 { some = true; } }
+    if !some || n < 2 { return; }
+    let all = new [n]*Box; var i = 0;
+    for var c = p.first; c != null; c = c.next { all[i] = c; i++; }
+    sort(all, _by_box_order);
+    for k in 0..n { all[k].prev = k > 0 ? all[k - 1] : null; all[k].next = k + 1 < n ? all[k + 1] : null; }
+    p.first = all[0]; p.last = all[n - 1];
+    free(all);
+}
+fn _close(b: *Box) {
+    match b.kind {
+        Bk.Table => { _wrap(b, Bk.Row, _ok_table); b.flags |= Bf.Nest; }
+        Bk.RowGroup => _wrap(b, Bk.Row, _ok_group),
+        Bk.Row => _wrap(b, Bk.Cell, _ok_row),
+        Bk.Col, Bk.ColGroup, Bk.Replaced, Bk.Text, Bk.Br, Bk.Wbr => {}
+        else => {
+            if b.kind == Bk.Flex || b.kind == Bk.Grid { b.flags |= Bf.Nest; }
+            var part = false;
+            for var c = b.first; c != null; c = c.next { if c.kind >= Bk.RowGroup { part = true; } }
+            if part { _wrap_parts(b); }
+            if b.kind == Bk.Flex || b.kind == Bk.Grid { _wrap(b, Bk.Block, _ok_item); _reorder(b); }
+            else if b.kind != Bk.Inline { _block_kids(b); }
+        }
+    }
+    if (b.flags & Bf.Nest) != 0 && b.parent != null { b.parent.flags |= Bf.Nest; }
+}
+fn _wrap_parts(b: *Box) {        // stray cells and rows get a table around them
+    var c = b.first;
+    while c != null {
+        if _not_part(c) { c = c.next; continue; }
+        let inl = b.kind == Bk.Inline || (c.prev != null && lay_is_inline(c.prev) && !_is_space(c.prev));
+        let a = _anon(b, Bk.Table, c);
+        if inl { a.flags |= Bf.InlineLevel; }
+        while c != null && (!_not_part(c) || (_is_space(c) && c.next != null && !_not_part(c.next))) { let n = c.next; if _is_space(c) { _drop(c); } else { _move_into(a, c); } c = n; }
+        _close(a);
+    }
+}
+fn _block_kids(b: *Box) {
+    var inl = false; var blk = false;
+    for var c = b.first; c != null; c = c.next { if lay_out_of_flow(c) { continue; } if lay_is_inline(c) { if !_is_space(c) { inl = true; } } else { blk = true; } }
+    if !blk && !lay_in_columns(b) { b.flags |= Bf.InlineKids; return; }
+    var c = b.first;
+    while c != null {
+        if lay_out_of_flow(c) || !lay_is_inline(c) { c = c.next; continue; }
+        if _is_space(c) && (c.next == null || !lay_is_inline(c.next)) { let n = c.next; _drop(c); c = n; continue; }
+        let a = _anon(b, Bk.Block, c);
+        while c != null && (lay_out_of_flow(c) || lay_is_inline(c)) { let n = c.next; _move_into(a, c); c = n; }
+        a.flags |= Bf.InlineKids;
+        if (b.flags & Bf.Nest) != 0 { a.flags |= Bf.Nest; }
+    }
+}

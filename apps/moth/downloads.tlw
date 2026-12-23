@@ -1,0 +1,94 @@
+// Files on their way to /home/Downloads. A page hands its request over as soon as the answer turns out to be a file;
+// from then on it goes its own way, whatever becomes of the page. The bar at the foot of the window shows them.
+import "lib/ui.tlw";
+import "lib/ui_files.tlw";
+import "moth/http.tlw";
+
+enum DownState { Coming, Kept, Failed, Stopped }
+struct Down { r: *Resource, url: str, name: str, path: str, state: i32, got: i32, total: i32, began: i32, took: i32, why: str }
+const DOWNS = "/home/Downloads";
+var downs: Vec<*Down>;                           // the newest last
+var downs_open: bool;                            // is the bar there?
+var downs_start: str = "";                       // a program that came from the net and that somebody wants to start: the window asks first
+
+fn _named(r: *Resource, name: str) -> str {      // a name without anything that could lead out of the folder
+    var sb: StrBuf; var t: StrBuf; var v: str = "";
+    if name.len > 0 { t.add(name); }
+    else if header_word(http_header(r.headers, "content-disposition"), "filename", &v) && v.len > 0 { url_decode(v, &t); }
+    else if str_starts(r.url, "data:") || str_starts(r.url, "blob:") { t.add("file"); }
+    else { var u = r.url; for i, c in u { if c == '?' || c == '#' { u = u[..i]; break; } } let k = str_find(u, "://", 0); u = u[k < 0 ? 0 : k + 3..]; url_decode(u[str_rfind_char(u, '/') + 1..], &t); }
+    let s = t.str();
+    for c in s[str_rfind_char(s, '/') + 1..] { if c >= 32 && c != 127 && c != '\\' && sb.len < 100 { sb.add_byte(c); } }
+    let q = str_trim(sb.str()); t.clear(); var i = 0; while i < q.len && q[i] == '.' { i++; }
+    t.add(q[i..]); sb.free();
+    if t.len == 0 { t.add("file"); }
+    if ui_path_ext(t.str()).len == 0 {
+        for w in ["text/plain", "txt", "text/html", "html", "text/css", "css", "text/csv", "csv", "image/png", "png", "image/jpeg", "jpg", "image/gif", "gif", "image/svg+xml", "svg", "image/webp", "webp", "application/json", "json", "text/javascript", "js"] { if sb.len > 0 { format(&t, ".", w); sb.free(); break; } if w == r.type_ { sb.add("x"); } }
+        sb.free();
+    }
+    return t.str();
+}
+fn _down(r: *Resource, name: str) -> *Down {
+    let d = new Down { r: r, url: str_dup(r.url), name: str_dup(name), path: "", why: "", began: time_ms() };
+    downs.push(d); downs_open = true;
+    if downs.len > 60 { let o = downs.get(0); if o.state != DownState.Coming { downs.remove(0); free(o.url); free(o.name); free(o.path); free(o.why); free(o); } }
+    return d;
+}
+fn _keep(d: *Down, r: *Resource) {               // everything is here
+    d.r = null; d.took = time_ms() - d.began; d.got = r.body.len; d.total = r.body.len;
+    if r.error != 0 || r.status >= 400 { d.state = DownState.Failed; var sb: StrBuf; if r.error != 0 { sb.add(request_reason(r)); } else { format(&sb, "The server answered with number ", r.status, "."); } d.why = sb.str(); return; }
+    let n = _named(r, d.name); free(d.name);
+    file_mkdir(DOWNS);
+    d.path = ui_path_free(DOWNS, n); d.name = str_dup(ui_path_name(d.path)); free(n);
+    let e = file_write(d.path, r.body.items());
+    if e < 0 { file_remove(d.path); d.state = DownState.Failed; d.why = str_dup(ui_error(e)); return; }
+    d.state = DownState.Kept;
+    if d.took > 4000 { var sb: StrBuf; format(&sb, d.name, "\nhas arrived in Downloads\n", d.path); notify(sb.str()); sb.free(); }
+}
+fn _down_came(p: *Page, r: *Resource) { let d = r.ctx as *Down; if d.state == DownState.Coming { _keep(d, r); } }
+fn down_done(r: *Resource) { _keep(_down(r, ""), r); }
+fn down_take(r: *Resource, name: str) {          // an answer that has begun to arrive; name: "" to take the server's
+    let d = _down(r, name);
+    if name.len == 0 { free(d.name); d.name = _named(r, ""); }
+    request_detach(r, _down_came, d); request_priority(r, 1);
+}
+fn down_ask(p: *Page, url: str, name: str) {     // from a menu, or a link with the attribute download
+    let r = page_request(p, url, "GET", "", "", null, null);
+    down_take(r, name);
+}
+fn down_stop(d: *Down) { if d.state != DownState.Coming { return; } d.state = DownState.Stopped; request_cancel(d.r); d.r = null; }
+fn downs_running() -> bool { for d in downs.items() { if d.state == DownState.Coming { return true; } } return false; }
+fn downs_step() -> bool {                        // true: there is something new to be seen
+    var new_ = false;
+    for d in downs.items() { if d.state == DownState.Coming { var t = 0; let g = request_progress(d.r, &t); if g != d.got || t != d.total { d.got = g; d.total = t; new_ = true; } } }
+    let n = _count(); if n != _seen { _seen = n; new_ = true; }
+    return new_;
+}
+var _seen: i32;
+fn _count() -> i32 { var n = 0; for d in downs.items() { n = n * 5 + d.state + 1; } return n; }
+fn downs_end() { for d in downs.items() { down_stop(d); } }
+fn down_share(d: *Down) -> i32 { return d.total <= 0 ? 0 : (d.got as f64 * 100 / d.total) as i32; }
+fn down_text(d: *Down, sb: *StrBuf) {
+    match d.state {
+        DownState.Coming => { ui_size(sb, d.got); if d.total > 0 { sb.add(" of "); ui_size(sb, d.total); } }
+        DownState.Kept => ui_size(sb, d.got), DownState.Failed => sb.add("did not arrive"), else => sb.add("stopped"),
+    }
+}
+fn downs_bar(ui: *Ui, y: i32, h: i32) {
+    let g = &ui.g; let f = font(13, 0); var x = 8; let w = 230;
+    g.fill(0, y, ui.w, h, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE);
+    for var i = downs.len - 1; i >= 0 && x + w < ui.w - 130; i-- {
+        let d = downs.get(i); let q = rect(x, y + 4, w - 8, h - 8); let id = d as i32; let shut = rect(q.x + q.w - 20, q.y + 6, 16, 18); let on = ui.zone(id + 1, shut); let over = ui.zone(id, q) && !on; var sb: StrBuf; let coming = d.state == DownState.Coming;
+        g.round(q.x, q.y, q.w, q.h, 6, over ? C_HOVER : C_BG); g.round_frame(q.x, q.y, q.w, q.h, 6, C_LINE);
+        if coming { g.round(q.x + 1, q.y + q.h - 4, max((q.w - 2) * down_share(d) / 100, 6), 3, 1, C_ACCENT); }
+        down_text(d, &sb); let k = f.width(sb.str());
+        g.text_fit(q.x + 10, q.y + 19, d.name, q.w - 36 - k, f, C_INK); g.text(q.x + q.w - 22 - k, q.y + 19, sb.str(), f, d.state == DownState.Failed ? C_BAD : C_DIM); sb.free();
+        icon_sign(g, "close", shut.x + 3, shut.y + 4, 10, on ? C_INK : C_DIM);
+        ui.tip(q, coming ? d.url : d.state == DownState.Failed ? d.why : "Open it");
+        if ui.clicked(id + 1, on) { if coming { down_stop(d); } else { downs.remove(i); free(d.url); free(d.name); free(d.path); free(d.why); free(d); if downs.len == 0 { downs_open = false; } return; } }
+        else if ui.clicked(id, over) && d.state == DownState.Kept { let k = ui_type_of(d.path); if k != null && k.app.len == 0 { free(downs_start); downs_start = str_dup(d.path); ui.again = true; } else { ui_launch(d.path); } }
+        x += w;
+    }
+    if ui.button(rect(ui.w - 126, y + 5, 88, h - 10), "Folder") { file_mkdir(DOWNS); ui_run("files", DOWNS); }
+    if ui.tool(rect(ui.w - 34, y + 5, 28, h - 10), "close", "Put the bar away", false, true) { downs_open = false; ui.again = true; }
+}

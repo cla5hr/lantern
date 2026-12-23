@@ -1,0 +1,331 @@
+// Effects on pictures with straight alpha (0xAABBGGRR): blur, colour matrices, shadows. They serve the filters of SVG
+// (svg_filter, at the end) and the CSS property `filter` (moth/paint_fx.tlw).
+import "lib/std.tlw";
+import "moth/canvas.tlw";
+import "moth/image.tlw";
+import "moth/svg.tlw";
+
+fn fx_premul(px: *u32, n: i32) { for i in 0..n { let c = px[i]; let a = c >> 24; if a == 255 { continue; } if a == 0 { px[i] = 0; continue; } let rb = (c & 0xFF00FF) * a + 0x800080; let g = (c >> 8 & 255) * a + 128; px[i] = a << 24 | (rb + (rb >> 8 & 0xFF00FF)) >> 8 & 0xFF00FF | (g + (g >> 8)) & 0xFF00; } }
+fn fx_unmul(px: *u32, n: i32) { for i in 0..n { let c = px[i]; let a = c >> 24; if a == 255 || a == 0 { continue; } let h = a / 2; px[i] = a << 24 | min(((c >> 16 & 255) * 255 + h) / a, 255 as u32) << 16 | min(((c >> 8 & 255) * 255 + h) / a, 255 as u32) << 8 | min(((c & 255) * 255 + h) / a, 255 as u32); } }
+
+// ---- blur ----------------------------------------------------------------------------------------------------------
+fn _box_row(s: *u32, d: *u32, n: i32, left: i32, size: i32, k: u32) {          // moving average of `size` pixels; k = 2^32 / size
+    var a: u32 = 0; var r: u32 = 0; var g: u32 = 0; var b: u32 = 0; let h = (size / 2) as u32;
+    let ahead = size - left - 1;
+    for i in 0..min(ahead, n) { let c = s[i]; a += c >> 24; r += c & 255; g += c >> 8 & 255; b += c >> 16 & 255; }
+    for i in 0..n {
+        let q = i + ahead; if q < n { let c = s[q]; a += c >> 24; r += c & 255; g += c >> 8 & 255; b += c >> 16 & 255; }
+        d[i] = a == 0 ? 0 : mulhu(a + h, k) << 24 | mulhu(b + h, k) << 16 | mulhu(g + h, k) << 8 | mulhu(r + h, k);
+        let o = i - left; if o >= 0 { let c = s[o]; a -= c >> 24; r -= c & 255; g -= c >> 8 & 255; b -= c >> 16 & 255; }
+    }
+}
+fn _three(s: *u32, w: i32, h: i32, sigma: f64, line: *u32) {       // three averages come close to a Gaussian
+    let d = max(floor(sigma * 3 * 2.5066282746310002 / 4 + 0.5) as i32, 1);
+    if d < 2 { return; }
+    let k0 = (4294967295.0 / d) as u32 + 1; let k1 = (4294967295.0 / (d + 1)) as u32 + 1; let even = (d & 1) == 0;
+    for y in 0..h {
+        let p = s + y * w; let t = line + w;
+        var any: u32 = 0; for i in 0..w { any |= p[i]; }
+        if any == 0 { continue; }
+        _box_row(p, line, w, d / 2, d, k0);
+        _box_row(line, t, w, even ? d / 2 - 1 : d / 2, d, k0);
+        _box_row(t, p, w, d / 2, even ? d + 1 : d, even ? k1 : k0);
+    }
+}
+fn _flip(s: *u32, d: *u32, w: i32, h: i32) {     // rows become columns, in small squares because of the memory
+    for var y0 = 0; y0 < h; y0 += 16 { for var x0 = 0; x0 < w; x0 += 16 {
+        let y1 = min(y0 + 16, h); let x1 = min(x0 + 16, w);
+        for y in y0..y1 { let p = s + y * w; for x in x0..x1 { d[x * h + y] = p[x]; } }
+    } }
+}
+fn fx_blur_premul(px: *u32, w: i32, h: i32, sx: f64, sy: f64) {   // outside the picture everything is transparent
+    if w <= 0 || h <= 0 { return; }
+    let line = new [max(w, h) * 2]u32;
+    if sx > 0.25 { _three(px, w, h, min(sx, 2000.0), line.ptr); }
+    if sy > 0.25 { let t = new [w * h]u32; _flip(px, t.ptr, w, h); _three(t.ptr, h, w, min(sy, 2000.0), line.ptr); _flip(t.ptr, px, h, w); free(t); }
+    free(line);
+}
+fn fx_blur(px: *u32, w: i32, h: i32, sx: f64, sy: f64) { fx_premul(px, w * h); fx_blur_premul(px, w, h, sx, sy); fx_unmul(px, w * h); }
+fn fx_move(px: *u32, w: i32, h: i32, dx: i32, dy: i32) {
+    let t = new [w * h]u32; memcopy(t.ptr, px, w * h * 4); memfill32(px, 0, w * h);
+    let x0 = max(dx, 0); let n = w - abs(dx);
+    if n > 0 { for y in max(dy, 0)..min(h + dy, h) { memcopy(px + (y * w + x0), t.ptr + ((y - dy) * w + x0 - dx), n * 4); } }
+    free(t);
+}
+// A shadow of what is in px, under it.
+fn fx_shadow(px: *u32, w: i32, h: i32, dx: f64, dy: f64, sx: f64, sy: f64, color: u32) {
+    let n = w * h; let t = new [n]u32; let ca = color >> 24;
+    for i in 0..n { t[i] = (px[i] >> 24) << 24; }
+    if rint(dx) != 0 || rint(dy) != 0 { fx_move(t.ptr, w, h, rint(max(min(dx, 1e6), -1e6)) as i32, rint(max(min(dy, 1e6), -1e6)) as i32); }
+    fx_blur_premul(t.ptr, w, h, sx, sy);
+    for i in 0..n { let a = (t[i] >> 24) * ca / 255; if a != 0 && (px[i] >> 24) != 255 { px[i] = cv_over(color & 0xFFFFFF | a << 24, px[i], (px[i] >> 24) as i32); } }
+    free(t);
+}
+
+// ---- colours -------------------------------------------------------------------------------------------------------------
+fn _exp(x: f64) -> f64 { let n = rint(x * 1.4426950408889634); let r = x - n * 0.6931471805599453; var t = 1.0; for var k = 14; k > 0; k-- { t = 1 + t * r / k; } var v = t; var m = abs(n) as i32; let f = n < 0 ? 0.5 : 2.0; while m > 0 { v *= f; m--; } return v; }
+fn _ln(x: f64) -> f64 { var y = x; var n = 0; while y > 1.4142 { y /= 2; n++; } while y < 0.7071 { y *= 2; n--; } let z = (y - 1) / (y + 1); let q = z * z; var s = 0.0; for var k = 15; k > 0; k -= 2 { s = 1.0 / k + s * q; } return 2 * z * s + n * 0.6931471805599453; }
+fn fx_pow(x: f64, y: f64) -> f64 { return x <= 0 ? 0.0 : x < 1e-9 ? 0.0 : _exp(max(min(_ln(x) * y, 60.0), -60.0)); }
+var _lin: []f64; var _back: []u8;                // sRGB -> linear light, and back (of 1/4096)
+fn _light() {
+    if _lin.len > 0 { return; }
+    _lin = new [256]f64; _back = new [4097]u8;
+    for i in 0..256 { let c = i / 255.0; _lin[i] = c <= 0.04045 ? c / 12.92 : fx_pow((c + 0.055) / 1.055, 2.4); }
+    for i in 0..4097 { let c = i / 4096.0; _back[i] = rint((c <= 0.0031308 ? c * 12.92 : 1.055 * fx_pow(c, 1 / 2.4) - 0.055) * 255) as i32; }
+}
+fn _byte(v: f64) -> u32 { return v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) as i32 as u32; }
+// The matrix of <feColorMatrix>, 4 rows of 5: r g b a 1 -> r g b a. linear: in linear light.
+fn fx_matrix(px: *u32, n: i32, m: *f64, linear: bool) {
+    if linear { _light(); }
+    let k: f64 = 1 / 255.0;
+    var last: u32 = 0; var got: u32 = 0; var any = false;
+    for i in 0..n {
+        let c = px[i];
+        if any && c == last { px[i] = got; continue; }        // pictures have many equal neighbours
+        let r = linear ? _lin[c & 255] : (c & 255) * k; let g = linear ? _lin[c >> 8 & 255] : (c >> 8 & 255) * k; let b = linear ? _lin[c >> 16 & 255] : (c >> 16 & 255) * k; let a = (c >> 24) * k;
+        let r1 = m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]; let g1 = m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]; let b1 = m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14];
+        let a1 = _byte(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]);
+        last = c; any = true;
+        got = a1 == 0 ? 0 : linear ? a1 << 24 | _back[(max(min(b1, 1.0), 0.0) * 4096) as i32] << 16 | _back[(max(min(g1, 1.0), 0.0) * 4096) as i32] << 8 | _back[(max(min(r1, 1.0), 0.0) * 4096) as i32] : a1 << 24 | _byte(b1) << 16 | _byte(g1) << 8 | _byte(r1);
+        px[i] = got;
+    }
+}
+fn fx_unit(m: *f64) { for i in 0..20 { m[i] = i % 6 == 0 ? 1.0 : 0.0; } }
+fn fx_saturate(m: *f64, s: f64) { fx_unit(m); m[0] = 0.213 + 0.787 * s; m[1] = 0.715 - 0.715 * s; m[2] = 0.072 - 0.072 * s; m[5] = 0.213 - 0.213 * s; m[6] = 0.715 + 0.285 * s; m[7] = m[2]; m[10] = m[5]; m[11] = m[1]; m[12] = 0.072 + 0.928 * s; }
+fn fx_hue(m: *f64, degrees: f64) {
+    var s: f64; var c: f64; cv_sincos(degrees * CV_PI / 180, &s, &c);
+    fx_unit(m);
+    m[0] = 0.213 + c * 0.787 - s * 0.213; m[1] = 0.715 - c * 0.715 - s * 0.715; m[2] = 0.072 - c * 0.072 + s * 0.928;
+    m[5] = 0.213 - c * 0.213 + s * 0.143; m[6] = 0.715 + c * 0.285 + s * 0.140; m[7] = 0.072 - c * 0.072 - s * 0.283;
+    m[10] = 0.213 - c * 0.213 - s * 0.787; m[11] = 0.715 - c * 0.715 + s * 0.715; m[12] = 0.072 + c * 0.928 + s * 0.072;
+}
+fn fx_matrix_of(op: i32, v: f64, m: *f64) {      // the CSS functions, numbered as in struct Filter
+    fx_unit(m);
+    match op {
+        1 => { m[0] = v; m[6] = v; m[12] = v; }
+        2 => { for i in 0..3 { m[i * 6] = v; m[i * 5 + 4] = 0.5 - v / 2; } }
+        3 => fx_saturate(m, 1 - min(v, 1.0)),
+        4 => { let s = 1 - min(v, 1.0); m[0] = 0.393 + 0.607 * s; m[1] = 0.769 - 0.769 * s; m[2] = 0.189 - 0.189 * s; m[5] = 0.349 - 0.349 * s; m[6] = 0.686 + 0.314 * s; m[7] = 0.168 - 0.168 * s; m[10] = 0.272 - 0.272 * s; m[11] = 0.534 - 0.534 * s; m[12] = 0.131 + 0.869 * s; }
+        5 => fx_saturate(m, v),
+        6 => fx_hue(m, v),
+        7 => { let s = min(v, 1.0); for i in 0..3 { m[i * 6] = 1 - 2 * s; m[i * 5 + 4] = s; } }
+        8 => { m[18] = min(v, 1.0); }
+        else => {}
+    }
+}
+
+// ---- <filter> ---------------------------------------------------------------------------------------------------------------
+struct _Fx { u: *SvgCx, w: i32, h: i32, m: CvMat, box: *[4]f64, unit: bool, names: Vec<str>, made: Vec<*u32>, src: *u32, last: *u32 }      // m: user space -> pixels; unit: lengths are parts of the box
+// How far outside of itself a drawing may show, in user space.
+fn svg_filter_room(u: *SvgCx, f: *SvgNode, s: *SvgStyle) -> f64 {
+    var room = 0.0;
+    for var k = f.first; k != null; k = k.next {
+        if k.kind == SvgK.FeBlur || k.kind == SvgK.FeDrop { room += _number_or(svg_get(k, SvgA.Dev), k.kind == SvgK.FeDrop ? 2.0 : 0.0) * 3; }
+        if k.kind == SvgK.FeOffset || k.kind == SvgK.FeDrop { room += max(abs(_number_or(svg_get(k, SvgA.Dx), k.kind == SvgK.FeDrop ? 2.0 : 0.0)), abs(_number_or(svg_get(k, SvgA.Dy), k.kind == SvgK.FeDrop ? 2.0 : 0.0))); }
+        if k.kind == SvgK.FeMorph { room += _number_or(svg_get(k, SvgA.Radius), 0.0); }
+    }
+    return min(room, 2000.0);
+}
+fn _number_or(t: str, other: f64) -> f64 { var i = 0; var v = 0.0; return svg_number(t, &i, &v) ? v : other; }
+fn _second(t: str, first: f64) -> f64 { var i = 0; var v = 0.0; if !svg_number(t, &i, &v) || !svg_number(t, &i, &v) { return first; } return v; }
+fn _sheet(x: *_Fx) -> *u32 { return rt_alloc(x.w * x.h * 4) as *u32; }
+fn _copy(x: *_Fx, from: *u32) -> *u32 { let p = _sheet(x); memcopy(p, from, x.w * x.h * 4); return p; }
+fn _input(x: *_Fx, name: str) -> *u32 {          // a copy that the caller owns
+    if name.len == 0 { return _copy(x, x.last); }
+    if name == "SourceGraphic" { return _copy(x, x.src); }
+    if name == "SourceAlpha" { let p = _copy(x, x.src); for i in 0..x.w * x.h { p[i] &= 0xFF000000; } return p; }
+    if name == "BackgroundImage" || name == "BackgroundAlpha" { return _sheet(x); }
+    for var k = x.names.len - 1; k >= 0; k-- { if x.names.get(k) == name { return _copy(x, x.made.get(k)); } }
+    return _copy(x, x.last);
+}
+fn _cut(x: *_Fx, p: *u32, x0: f64, y0: f64, x1: f64, y1: f64) {      // clears everything outside a rectangle of user space
+    var a0 = 1e9; var b0 = 1e9; var a1 = -1e9; var b1 = -1e9;
+    for i in 0..4 { let px = (i & 1) != 0 ? x1 : x0; let py = (i & 2) != 0 ? y1 : y0; let u = cvm_x(&x.m, px, py); let v = cvm_y(&x.m, px, py); a0 = min(a0, u); a1 = max(a1, u); b0 = min(b0, v); b1 = max(b1, v); }
+    let l = min(max(rint(a0), 0.0), x.w) as i32; let r = min(max(rint(a1), l), x.w) as i32; let t = min(max(rint(b0), 0.0), x.h) as i32; let b = min(max(rint(b1), t), x.h) as i32;
+    memfill32(p, 0, t * x.w); memfill32(p + b * x.w, 0, (x.h - b) * x.w);
+    if l > 0 || r < x.w { for y in t..b { memfill32(p + y * x.w, 0, l); memfill32(p + (y * x.w + r), 0, x.w - r); } }
+}
+fn _srgb(n: *SvgNode) -> bool { return str_find(svg_own(n, SvgA.Lights), "sRGB", 0) >= 0; }
+fn svg_filter(u: *SvgCx, f: *SvgNode, s: *SvgStyle, im: *Image, m: *CvMat, box: *[4]f64) {
+    var x = _Fx { u: u, w: im.w, h: im.h, m: *m, box: box, unit: svg_get(f, SvgA.PrimUnits) == "objectBoundingBox" };
+    let bw = (*box)[2] - (*box)[0]; let bh = (*box)[3] - (*box)[1]; let n = x.w * x.h;
+    let kx = sqrt(m.a * m.a + m.b * m.b) * (x.unit ? bw : 1.0); let ky = sqrt(m.c * m.c + m.d * m.d) * (x.unit ? bh : 1.0);           // lengths -> pixels
+    x.src = _copy(&x, im.px); x.last = _copy(&x, im.px);
+    var count = 0;
+    for var k = f.first; k != null; k = k.next {
+        if k.kind < SvgK.FeBlur || k.kind > SvgK.FeSpec || count > 100 || !image_room(n as f64 * 8) { continue; }
+        let radius = k.kind == SvgK.FeMorph ? min(_number_or(svg_get(k, SvgA.Radius), 0.0) * max(kx, ky), 60.0) : 0.0; let waves = k.kind == SvgK.FeNoise ? min(max(_number_or(svg_get(k, SvgA.Octaves), 1.0), 1.0), 6.0) : 0.0;
+        if !svg_spend(n * (30 + max(radius, 0.0) * 16 + waves * 300)) { break; }              // about the nanoseconds it takes
+        count++;
+        var o = _input(&x, svg_get(k, SvgA.In));
+        let linear = !(_srgb(k) || _srgb(f));
+        match k.kind {
+            SvgK.FeBlur => { let d = _number_or(svg_get(k, SvgA.Dev), 0); fx_blur(o, x.w, x.h, d * kx, _second(svg_get(k, SvgA.Dev), d) * ky); }
+            SvgK.FeOffset => _offset(&x, o, _number_or(svg_get(k, SvgA.Dx), 0), _number_or(svg_get(k, SvgA.Dy), 0)),
+            SvgK.FeFlood => { var t: SvgStyle; svg_style(u, k, s, &t); memfill32(o, shade(t.flood_c, (t.flood_op * 256) as i32), n); }
+            SvgK.FeDrop => {
+                var t: SvgStyle; svg_style(u, k, s, &t);
+                let d = _number_or(svg_get(k, SvgA.Dev), 2); let dx = _number_or(svg_get(k, SvgA.Dx), 2) * (x.unit ? bw : 1.0); let dy = _number_or(svg_get(k, SvgA.Dy), 2) * (x.unit ? bh : 1.0);
+                fx_shadow(o, x.w, x.h, m.a * dx + m.c * dy, m.b * dx + m.d * dy, d * kx, _second(svg_get(k, SvgA.Dev), d) * ky, shade(t.flood_c, (t.flood_op * 256) as i32));
+            }
+            SvgK.FeMerge => {
+                memfill32(o, 0, n);
+                for var q = k.first; q != null; q = q.next { if q.kind != SvgK.FeNode { continue; } let p = _input(&x, svg_get(q, SvgA.In)); for i in 0..n { let c = p[i]; if c != 0 { o[i] = cv_over(o[i], c, (c >> 24) as i32); } } rt_free(p as *u8); }
+            }
+            SvgK.FeBlend => { let p = _input(&x, svg_get(k, SvgA.In2)); let md = svg_get(k, SvgA.Mode); var op: i32 = CvOp.Over; for i in CvOp.Multiply..CV_OPS.len { if CV_OPS[i] == md { op = i; } } for i in 0..n { o[i] = cv_comp(op, p[i], o[i], (o[i] >> 24) as i32); } rt_free(p as *u8); }
+            SvgK.FeComposite => _composite(&x, k, o),
+            SvgK.FeMatrix => _colours(k, o, n, linear),
+            SvgK.FeTransfer => _transfer(k, o, n, linear),
+            SvgK.FeMorph => { let d = _number_or(svg_get(k, SvgA.Radius), 0); _morph(o, x.w, x.h, min(rint(d * kx), 60.0) as i32, min(rint(_second(svg_get(k, SvgA.Radius), d) * ky), 60.0) as i32, svg_get(k, SvgA.Operator) == "dilate"); }
+            SvgK.FeNoise => _noise(&x, k, o),
+            else => {}                           // displacement, light: the picture stays as it is
+        }
+        let has = svg_get(k, SvgA.X).len + svg_get(k, SvgA.Y).len + svg_get(k, SvgA.Width).len + svg_get(k, SvgA.Height).len;
+        if has > 0 { _region(&x, k, o, x.unit, svg_get(k, SvgA.X).len > 0 ? -0.1 : -1e6, 2e6, s); }
+        rt_free(x.last as *u8); x.last = o;
+        let name = svg_get(k, SvgA.Result);
+        if name.len > 0 { x.names.push(name); x.made.push(_copy(&x, o)); }
+    }
+    if count == 0 { memfill32(x.last, 0, n); }   // an empty filter shows nothing
+    _region(&x, f, x.last, svg_get(f, SvgA.FiltUnits) != "userSpaceOnUse", -0.1, 1.2, s);
+    memcopy(im.px, x.last, n * 4);
+    for p in x.made.items() { rt_free(p as *u8); } x.made.free(); x.names.free(); rt_free(x.src as *u8); rt_free(x.last as *u8);
+}
+fn _region(x: *_Fx, k: *SvgNode, p: *u32, unit: bool, from: f64, size: f64, s: *SvgStyle) {        // x, y, width, height of a filter or a step
+    let u = x.u; let bx = x.box; let bw = (*bx)[2] - (*bx)[0]; let bh = (*bx)[3] - (*bx)[1]; let w = unit ? 1.0 : u.vw; let h = unit ? 1.0 : u.vh;
+    var x0 = svg_len(k, SvgA.X, w, s.size, from * w); var y0 = svg_len(k, SvgA.Y, h, s.size, from * h); var rw = svg_len(k, SvgA.Width, w, s.size, size * w); var rh = svg_len(k, SvgA.Height, h, s.size, size * h);
+    if unit { x0 = (*bx)[0] + x0 * bw; y0 = (*bx)[1] + y0 * bh; rw *= bw; rh *= bh; }
+    _cut(x, p, x0, y0, x0 + rw, y0 + rh);
+}
+fn _offset(x: *_Fx, o: *u32, dx: f64, dy: f64) {
+    let ux = dx * (x.unit ? (*x.box)[2] - (*x.box)[0] : 1.0); let uy = dy * (x.unit ? (*x.box)[3] - (*x.box)[1] : 1.0);
+    fx_move(o, x.w, x.h, rint(max(min(x.m.a * ux + x.m.c * uy, 1e6), -1e6)) as i32, rint(max(min(x.m.b * ux + x.m.d * uy, 1e6), -1e6)) as i32);
+}
+fn _composite(x: *_Fx, k: *SvgNode, o: *u32) {
+    let p = _input(x, svg_get(k, SvgA.In2)); let n = x.w * x.h; let name = svg_get(k, SvgA.Operator);
+    if name == "arithmetic" {
+        let k1 = _number_or(svg_get(k, SvgA.K1), 0); let k2 = _number_or(svg_get(k, SvgA.K2), 0); let k3 = _number_or(svg_get(k, SvgA.K3), 0); let k4 = _number_or(svg_get(k, SvgA.K4), 0);
+        fx_premul(o, n); fx_premul(p, n);
+        for i in 0..n {
+            var c: u32 = 0; let a = o[i]; let b = p[i]; var top: u32 = 255;
+            for q in 0..4 { let sh = 24 - q * 8; let i1 = (a >> sh & 255) / 255.0; let i2 = (b >> sh & 255) / 255.0; let v = min(_byte(k1 * i1 * i2 + k2 * i1 + k3 * i2 + k4), top); if q == 0 { top = v; } c |= v << sh; }
+            o[i] = c;
+        }
+        fx_unmul(o, n);
+    } else {
+        let op: i32 = name == "in" ? CvOp.In : name == "out" ? CvOp.Out : name == "atop" ? CvOp.Atop : name == "xor" ? CvOp.Xor : name == "lighter" ? CvOp.Lighter : CvOp.Over;
+        for i in 0..n { o[i] = cv_comp(op, p[i], o[i], (o[i] >> 24) as i32); }
+    }
+    rt_free(p as *u8);
+}
+fn _colours(k: *SvgNode, o: *u32, n: i32, linear: bool) {
+    var m: [20]f64; let t = svg_get(k, SvgA.Values); let how = svg_get(k, SvgA.Type);
+    match how {
+        "saturate" => fx_saturate(&m[0], _number_or(t, 1)),
+        "hueRotate", "huerotate" => fx_hue(&m[0], _number_or(t, 0)),
+        "luminanceToAlpha", "luminancetoalpha" => { m[15] = 0.2126; m[16] = 0.7152; m[17] = 0.0722; }
+        else => { var i = 0; var c = 0; while c < 20 && svg_number(t, &i, &m[c]) { c++; } if c < 20 { return; } }
+    }
+    fx_matrix(o, n, &m[0], linear);
+}
+fn _transfer(k: *SvgNode, o: *u32, n: i32, linear: bool) {
+    var t: [4][256]u8;
+    if linear { _light(); }
+    for c in 0..4 {
+        for i in 0..256 { t[c][i] = i; }
+        var f: *SvgNode = null; for var q = k.first; q != null; q = q.next { if q.kind == SvgK.FeR + c { f = q; } }
+        if f == null { continue; }
+        let how = svg_get(f, SvgA.Type); var v: Vec<f64>; let tv = svg_get(f, SvgA.Table); var at = 0; var x = 0.0; while v.len < 300 && svg_number(tv, &at, &x) { v.push(x); }
+        for i in 0..256 {
+            let lin = linear && c < 3; let a = lin ? _lin[i] : i / 255.0; var y = a;
+            match how {
+                "table" => { if v.len > 0 { let z = a * (v.len - 1); let j = min(floor(z) as i32, v.len - 1); y = v.data[j] + (v.data[min(j + 1, v.len - 1)] - v.data[j]) * (z - j); } }
+                "discrete" => { if v.len > 0 { y = v.data[min(floor(a * v.len) as i32, v.len - 1)]; } }
+                "linear" => { y = a * _number_or(svg_get(f, SvgA.Slope), 1) + _number_or(svg_get(f, SvgA.Intercept), 0); }
+                "gamma" => { y = _number_or(svg_get(f, SvgA.Amplitude), 1) * fx_pow(a, _number_or(svg_get(f, SvgA.Exponent), 1)) + _number_or(svg_get(f, SvgA.Offset), 0); }
+                else => {}
+            }
+            y = max(min(y, 1.0), 0.0);
+            t[c][i] = lin ? _back[(y * 4096) as i32] as i32 : rint(y * 255) as i32;
+        }
+        v.free();
+    }
+    for i in 0..n { let c = o[i]; o[i] = t[3][(c >> 24) as i32] << 24 | t[2][(c >> 16 & 255) as i32] << 16 | t[1][(c >> 8 & 255) as i32] << 8 | t[0][(c & 255) as i32]; }
+}
+fn _more_of(a: u32, b: u32, big: bool) -> u32 {  // the larger or smaller of each channel
+    var r: u32 = 0;
+    for q in 0..4 { let x = a >> (q * 8) & 255; let y = b >> (q * 8) & 255; r |= ((x > y) == big ? x : y) << (q * 8); }
+    return r;
+}
+fn _morph(px: *u32, w: i32, h: i32, rx: i32, ry: i32, big: bool) {
+    let n = w * h; let t = new [n]u32;
+    fx_premul(px, n);
+    for pass in 0..2 {
+        let r = pass == 0 ? rx : ry; let step = pass == 0 ? 1 : w;
+        if r <= 0 { continue; }
+        memcopy(t.ptr, px, n * 4);
+        for y in 0..h { for x in 0..w {
+            let at = pass == 0 ? x : y; let most = pass == 0 ? w : h; let i = y * w + x; var v = t[i];
+            for d in -r..r + 1 { let o = at + d >= 0 && at + d < most ? t[i + d * step] : 0; if o != v { v = _more_of(v, o, big); } }
+            px[i] = v;
+        } }
+    }
+    fx_unmul(px, n);
+    free(t);
+}
+fn _grain(x: i32, y: i32, c: i32) -> f64 {       // a fixed random number, -1..1, for a corner of the lattice
+    var h = (x * 374761393 + y * 668265263 + c * 1274126177) as u32; h = (h ^ h >> 13) * 1274126177; h ^= h >> 16;
+    return (h & 0xFFFF) / 32767.5 - 1;
+}
+fn _wave(x: f64, y: f64, c: i32) -> f64 {        // smooth noise from slopes at the corners of a lattice
+    let xi = floor(x) as i32; let yi = floor(y) as i32; let u = x - xi; let v = y - yi; let su = u * u * (3 - 2 * u); let sv = v * v * (3 - 2 * v);
+    let a = _grain(xi, yi, c) * u + _grain(xi, yi, c + 7) * v; let b = _grain(xi + 1, yi, c) * (u - 1) + _grain(xi + 1, yi, c + 7) * v;
+    let d = _grain(xi, yi + 1, c) * u + _grain(xi, yi + 1, c + 7) * (v - 1); let e = _grain(xi + 1, yi + 1, c) * (u - 1) + _grain(xi + 1, yi + 1, c + 7) * (v - 1);
+    let p = a + (b - a) * su; let q = d + (e - d) * su;
+    return p + (q - p) * sv;
+}
+fn _noise(x: *_Fx, k: *SvgNode, o: *u32) {       // <feTurbulence>: the same character as elsewhere, not the same grains
+    let fx = _number_or(svg_get(k, SvgA.BaseFreq), 0); let fy = _second(svg_get(k, SvgA.BaseFreq), fx); let fractal = svg_get(k, SvgA.Type) == "fractalNoise";
+    let oct = max(min(_number_or(svg_get(k, SvgA.Octaves), 1), 6.0), 1.0) as i32; let seed = _number_or(svg_get(k, SvgA.Seed), 0) as i32 * 16;
+    var inv: CvMat;
+    if !cvm_inv(&x.m, &inv) { return; }
+    for j in 0..x.h { for i in 0..x.w {
+        let ux = max(min(cvm_x(&inv, i + 0.5, j + 0.5) * fx, 1e8), -1e8); let uy = max(min(cvm_y(&inv, i + 0.5, j + 0.5) * fy, 1e8), -1e8);
+        var c: u32 = 0;
+        for q in 0..4 {
+            var sum = 0.0; var f = 1.0;
+            for z in 0..oct { let v = _wave(ux * f, uy * f, seed + q) / f; sum += fractal ? v : abs(v); f *= 2; }
+            c |= _byte(fractal ? (sum + 1) / 2 : sum) << (q * 8);
+        }
+        o[j * x.w + i] = c;
+    } }
+}
+// A wide blur on a coarser grid: groups of k x k pixels are averaged, blurred and spread again. The grid begins at a
+// multiple of k from the place 0, 0; the first pixel is at ax, ay.
+fn fx_blur_fast(px: *u32, w: i32, h: i32, sigma: f64, ax: i32, ay: i32) {     // premultiplied
+    let k = sigma >= 24 ? 8 : sigma >= 10 ? 4 : sigma >= 5 ? 2 : 1;
+    if k == 1 || w < k * 2 || h < k * 2 { fx_blur_premul(px, w, h, sigma, sigma); return; }
+    let ox = ax & k - 1; let oy = ay & k - 1; let cw = (w + ox + k - 1) / k; let ch = (h + oy + k - 1) / k; let sh = (k == 8 ? 6 : k == 4 ? 4 : 2) as u32;
+    let s = new [cw * ch]u32; let sum = new [cw * 4]u32; let half = (k * k / 2) as u32;
+    for j in 0..ch {
+        memfill(sum.ptr as *u8, 0, cw * 16);
+        for y in max(j * k - oy, 0)..min(j * k - oy + k, h) { let p = px + y * w; for x in 0..w { let c = p[x]; if c != 0 { let q = sum.ptr + (x + ox) / k * 4; q[0] += c & 255; q[1] += c >> 8 & 255; q[2] += c >> 16 & 255; q[3] += c >> 24; } } }
+        for i in 0..cw { let q = sum.ptr + i * 4; s.ptr[j * cw + i] = q[0] + half >> sh | (q[1] + half >> sh) << 8 | (q[2] + half >> sh) << 16 | (q[3] + half >> sh) << 24; }
+    }
+    let v = sqrt(max(sigma * sigma - (k * k - 1) / 12.0 - k * k / 6.0, 0.0)) / k;         // averaging and spreading blur a little by themselves
+    fx_blur_premul(s.ptr, cw, ch, v, v);
+    for y in 0..h {
+        let fy = (y + oy) * 2 + 1 - k; let y0 = fy < 0 ? -1 : fy / (2 * k); let wy = (fy - y0 * 2 * k) as u32;        // 0..2k
+        let r0 = s.ptr + max(y0, 0) * cw; let r1 = s.ptr + min(y0 + 1, ch - 1) * cw; let p = px + y * w; let two = (2 * k) as u32; let shift = sh + 2;
+        for x in 0..w {
+            let fx = (x + ox) * 2 + 1 - k; let x0 = fx < 0 ? -1 : fx / (2 * k); let wx = (fx - x0 * 2 * k) as u32; let i0 = max(x0, 0); let i1 = min(x0 + 1, cw - 1);
+            let a = r0[i0]; let b = r0[i1]; let c = r1[i0]; let d = r1[i1];
+            if a == b && a == c && a == d { p[x] = a; continue; }
+            let wd = wx * wy; let wb = wx * two - wd; let wc = wy * two - wd; let wa = two * two - wb - wc - wd; let e = 1 << shift - 1;
+            let rb = (a & 0xFF00FF) * wa + (b & 0xFF00FF) * wb + (c & 0xFF00FF) * wc + (d & 0xFF00FF) * wd + e as u32 * 0x10001;
+            let ag = (a >> 8 & 0xFF00FF) * wa + (b >> 8 & 0xFF00FF) * wb + (c >> 8 & 0xFF00FF) * wc + (d >> 8 & 0xFF00FF) * wd + e as u32 * 0x10001;
+            p[x] = rb >> shift & 0xFF00FF | (ag >> shift & 0xFF00FF) << 8;
+        }
+    }
+    free(s); free(sum);
+}

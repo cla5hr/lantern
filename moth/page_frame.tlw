@@ -1,0 +1,213 @@
+// Frames: pages inside a page. Every <iframe> has a world of its own (page_world.tlw) with a Page, a document and,
+// if scripts may run, an engine. Its page is painted into a picture that hangs on the element (node.image); mouse and
+// keys over it go to it. What the scripts of the two may do with each other is in bind_far.tlw.
+import "moth/page_world.tlw";
+import "moth/bind_far.tlw";
+
+enum Sand { Scripts = 1, Origin = 2, Forms = 4, Popups = 8, Top = 16, TopByHand = 32, Modals = 64, Downloads = 128 }     // what the attribute sandbox forbids
+struct PgFrame { n: *Node, w: *World, id: i32, url: str, loads: i32, held: bool, lazy: bool, again: bool, stale: bool, r: RectF }          // r: the inside of the frame, in the page
+const _FRAMES_MOST = 40; const _FRAMES_DEEP = 5;
+
+fn frame_of(n: *Node) -> *PgFrame { for f in pg.frames.items() { if f.n == n { return f; } } return null; }       // of the page in place
+fn _frame_here(f: *PgFrame, id: i32) -> bool { for x in pg.frames.items() { if x == f && x.id == id { return true; } } return false; }
+fn world_top(w: *World) -> *World { var t = w; while t != null && t.up != null { t = t.up; } return t; }
+fn _sandbox(n: *Node) -> i32 {
+    let k = name_id("sandbox");
+    if !attr_has(n, k) { return 0; }
+    var f = 255; let s = attr_get(n, k);
+    for i, w in ["allow-scripts", "allow-same-origin", "allow-forms", "allow-popups", "allow-top-navigation", "allow-top-navigation-by-user-activation", "allow-modals", "allow-downloads"] { if _word_in(s, w) { f &= ~(1 << i); } }
+    return f;
+}
+fn _word_in(s: str, w: str) -> bool { var i = 0; while i < s.len { while i < s.len && is_space(s[i]) { i++; } let a = i; while i < s.len && !is_space(s[i]) { i++; } if i > a && str_eq_fold(s[a..i], w) { return true; } } return false; }
+// The address whose origin the scripts of this page have: a document without an address of its own has that of the page
+// around it. "": an origin like no other.
+fn page_origin(p: *Page) -> str {
+    var q = p;
+    for i in 0.._FRAMES_DEEP + 2 {
+        let w = world_of(q);
+        if w != null && (w.sand & Sand.Origin) != 0 { return ""; }
+        if w == null || w.up == null || q.doc == null || !str_starts(q.doc.url, "about:") { break; }
+        q = w.up.p;
+    }
+    return q.doc == null ? "" : q.doc.url;
+}
+
+fn page_around(p: *Page) -> str {                // the address of the page at the top, for a page in a frame; else ""
+    let w = world_of(p); if w == null || w.up == null { return ""; }
+    let t = world_top(w).p; return t.doc == null ? "" : t.doc.url;
+}
+
+// An <iframe> has come into the page, or its address has changed.
+fn frame_meet(p: *Page, n: *Node) {
+    let me = world_of(p); var f = frame_of(n);
+    if me == null { return; }                    // the program has not asked for worlds
+    if f == null {
+        var deep = 0; for var w = me; w.up != null; w = w.up { deep++; }
+        if deep >= _FRAMES_DEEP || worlds.len > 90 || pg.frames.len >= _FRAMES_MOST { return; }
+        let w = world_new(300, 150);
+        f = new PgFrame { n: n, w: w, id: w.id, url: str_dup("") };
+        w.up = me; w.frame = n; w.zoom = style_zoom; w.sand = _sandbox(n) | me.sand; w.name = str_dup(attr_get(n, At.Name));
+        pg.frames.push(f);
+        n.image = new Image {}; f.stale = true;
+        world_enter(w); page_html(w.p, "about:blank", ""); f.loads = w.loads; world_leave();        // a document is there at once: scripts count on it
+    }
+    let src = str_trim(attr_get(n, At.Src)); let doc = name_id("srcdoc"); let has = attr_has(n, doc);
+    let u = has ? str_dup("about:srcdoc") : src.len > 0 ? url_join(p.doc.base, src) : str_dup("about:blank"); defer free(u);
+    if u.len == 0 || (u == f.url && !has) || str_starts(u, "javascript:") { return; }
+    var same = 0; let bare = url_strip_hash(u);
+    for var w = me; w != null; w = w.up { if !str_starts(bare, "about:") && w.p.doc != null && url_strip_hash(w.p.doc.url) == bare { same++; } }
+    if same > 1 { return; }                      // a page that contains itself, again and again
+    free(f.url); f.url = str_dup(u); f.w.sand = _sandbox(n) | me.sand;
+    if str_eq_fold(attr_get(n, name_id("loading")), "lazy") && !has && !_near_view(p, n) { f.lazy = true; return; }
+    _frame_go(p, f);
+}
+fn _near_view(p: *Page, n: *Node) -> bool { var r: RectF; if p.doc.layout_dirty || node_box(n) == null || !node_rect(n, &r) { return false; } return r.y < p.scroll_y + p.height * 2 && r.y + r.h > p.scroll_y - p.height; }
+fn _frame_go(p: *Page, f: *PgFrame) {
+    f.lazy = false;
+    if f.w.busy > 0 { f.again = true; f.w.wake = 0; return; }      // its own script is at work: when that is done
+    if !f.held { f.held = true; pg.holds++; }
+    if f.url == "about:srcdoc" { let t = attr_get(f.n, name_id("srcdoc")); world_enter(f.w); page_html(f.w.p, "about:srcdoc", t); }
+    else if !page_may(p, f.url) || (str_starts(page_origin(p), "https:") && str_starts(f.url, "http:")) { if js_console != null { var sb: StrBuf; format(&sb, "Not allowed in a frame: ", f.url); js_console(p, 2, sb.str()); sb.free(); } f.held = false; pg.holds--; return; }
+    else if f.url == "about:blank" { world_enter(f.w); page_html(f.w.p, "about:blank", ""); }
+    else { let from = str_dup(page_origin(p)); world_enter(f.w); page_go(f.w.p, f.url, "GET", "", "", true, Fetch.Normal, 0, 0); request_top(pg.nav, from); free(from); }
+    f.w.wake = 0;
+    world_leave();
+}
+fn _frame_close(i: i32) {
+    let f = pg.frames.get(i); let n = f.n;
+    pg.frames.remove(i);
+    if f.held { pg.holds--; }
+    if n.image != null { if n.image.px != null { rt_free(n.image.px as *u8); } free(n.image); n.image = null; }
+    if f.w.id == f.id { f.w.up = null; f.w.frame = null; world_close(f.w); }
+    free(f.url); free(f);
+}
+fn frames_end() { while pg.frames.len > 0 { _frame_close(pg.frames.len - 1); } pg.frames.free(); }
+
+// ---- pages by name: target=, window.open(…, name) ------------------------------------------------------------------
+fn page_name_near(t: str) -> bool { return t.len == 0 || str_eq_fold(t, "_self") || str_eq_fold(t, "_parent") || str_eq_fold(t, "_top"); }
+fn _seek_named(w: *World, name: str) -> *World { for x in worlds.items() { if x.name == name && x != w && x.up != null && world_top(x) == world_top(w) { return x; } } return null; }
+fn page_named(p: *Page, t: str) -> *World {     // null: a new window (or, without worlds, the page itself)
+    let w = world_of(p);
+    if w == null { return null; }
+    if t.len == 0 || str_eq_fold(t, "_self") { return w; }
+    if str_eq_fold(t, "_parent") { return w.up != null ? w.up : w; }
+    if str_eq_fold(t, "_top") { return world_top(w); }
+    return str_eq_fold(t, "_blank") ? null : w.up != null && w.name == t ? w : _seek_named(w, t);
+}
+// The page p leads another one of its window elsewhere. type_: null, or a form's text goes there. False: it may not.
+fn page_send(p: *Page, w: *World, url: str, body: str, type_: str, replace: bool) -> bool {
+    let me = world_of(p);
+    if w.up == null && (me.sand & Sand.Top) != 0 && ((me.sand & Sand.TopByHand) != 0 || !page_by_hand()) { return false; }
+    if w.up == null && w != me && !worlds_near(me, w) && !page_by_hand() { return false; }         // a strange frame may not take the window away by itself
+    if w.up != null && w != me && !page_inside(w, me) && !worlds_near(me, w.up) { return false; }      // only frames of one's own, or of a page one may touch
+    if !page_may(p, url) || str_starts(url, "javascript:") { return false; }
+    world_enter(w);
+    if type_.ptr != null { page_post(w.p, url, body, type_); } else { page_navigate(w.p, url, replace); }
+    world_leave();
+    for var x = w; x != null; x = x.up { x.wake = 0; }
+    return true;
+}
+fn page_inside(w: *World, of: *World) -> bool { for var x = w.up; x != null; x = x.up { if x == of { return true; } } return false; }
+
+// Gives the frames of the page in place their turn. The ms until one wants another, -1 = when something comes.
+fn frames_poll(p: *Page) -> i32 {
+    var ms = -1; let me = world_of(p);
+    if me == null || pg.frames.len == 0 { return -1; }
+    if pg.parser != null && !pg.hand && (pg.block == null || pg.block.state != 0) && time_ms() - pg.start < 3000 { return 4; }     // the scripts below an <iframe> count on being there before its page
+    var i = 0; let hid = page_hidden;
+    while i < pg.frames.len {
+        let f = pg.frames.get(i); let id = f.id; let w = f.w;
+        if (f.n.flags & NF.InDoc) == 0 || f.n.doc != p.doc { _frame_close(i); continue; }
+        if f.lazy && _near_view(p, f.n) { _frame_go(p, f); }
+        let now = time_ms();
+        if w.busy == 0 && (w.wake == 0 || (w.wake > 0 && w.wake - now <= 0)) {
+            if f.again { f.again = false; _frame_go(p, f); }
+            world_enter(w); let q = w.p;
+            if page_hidden != hid { page_hide(q, hid); }
+            let k = page_poll(q); _frame_asks(q);
+            let dirty = page_dirty(q) && page_ready(q); let done = page_done(q); let loads = w.loads;
+            w.wake = k < 0 ? -1 : max(time_ms() + k, 1);
+            world_leave();
+            if p.doc == null { return 0; }
+            if !_frame_here(f, id) { continue; } // it took itself away
+            if f.again { w.wake = 0; }           // its own script has asked for another page in it
+            if dirty { f.stale = true; pg.paint = true; }
+            if done && loads != f.loads { f.loads = loads; if f.held { f.held = false; pg.holds--; } pg.fire.push(PgFire { n: f.n, what: "load" }); ms = 0; }
+        }
+        i++;
+    }
+    for f in pg.frames.items() { let k = f.w.wake; if k >= 0 { let left = k == 0 ? 0 : max(k - time_ms(), 0); ms = ms < 0 ? left : min(ms, left); } }
+    if me.mail.len > 0 { ms = 0; }
+    return ms;
+}
+// What the page of a frame wants of the window goes up to the page at the top. A sandbox may forbid it.
+fn _frame_asks(q: *Page) {
+    let w = world_of(q);
+    if q.next_url.len == 0 || !(str_starts(q.next_method, "window") || q.next_method == "history") { return; }
+    if (w.sand & Sand.Popups) != 0 && q.next_method != "history" { page_next_clear(q); return; }
+    let t = world_top(w).p;
+    if t.next_url.len == 0 && t != q { t.next_url = q.next_url; t.next_method = q.next_method; t.next_body = q.next_body; t.next_type = q.next_type; q.next_url = ""; q.next_method = ""; q.next_body = ""; q.next_type = ""; world_top(w).wake = 0; } else { page_next_clear(q); }
+}
+
+// Gives the frames their places and sizes: after each layout of the page.
+fn frames_place(p: *Page) {
+    let me = world_of(p); var i = 0; let z = style_zoom;
+    while me != null && i < pg.frames.len {
+        let f = pg.frames.get(i); let id = f.id; let w = f.w; let b = node_box(f.n); let im = f.n.image; i++;
+        if b == null || im == null || !node_rect(f.n, &f.r) { f.r.w = 0; continue; }
+        f.r.x += b.b[3] + b.p[3]; f.r.y += b.b[0] + b.p[0]; f.r.w = max(b.w - b.b[1] - b.b[3] - b.p[1] - b.p[3], 0.0); f.r.h = max(b.h - b.b[0] - b.b[2] - b.p[0] - b.p[2], 0.0);
+        let iw = min(rint(f.r.w) as i32, 4000); let ih = min(rint(f.r.h) as i32, 4000);
+        if iw < 1 || ih < 1 || (w.p.width == iw && w.p.height == ih && w.zoom == z) { continue; }
+        world_enter(w);
+        if style_zoom != z { page_zoom(w.p, rint(z * 100) as i32); }
+        page_resize(w.p, iw, ih); f.stale = true; w.wake = 0;
+        world_leave();
+        if !_frame_here(f, id) { i = 0; }
+    }
+}
+// Paints the frames that can be seen and have changed, each into its picture. Before the page is painted.
+fn frames_paint(p: *Page) {
+    let me = world_of(p); var i = 0;
+    while me != null && i < pg.frames.len {
+        let f = pg.frames.get(i); let id = f.id; let w = f.w; let im = f.n.image; let iw = w.p.width; let ih = w.p.height; i++;
+        if im == null || f.r.w < 1 || f.r.h < 1 || f.r.y >= p.scroll_y + p.height || f.r.y + f.r.h <= p.scroll_y || f.r.x >= p.scroll_x + p.width || f.r.x + f.r.w <= p.scroll_x { continue; }
+        if im.w != iw || im.h != ih || im.px == null { if im.px != null { rt_free(im.px as *u8); } im.px = rt_alloc(iw * ih * 4) as *u32; im.w = iw; im.h = ih; im.state = 1; memfill(im.px as *u8, 255, iw * ih * 4); f.stale = true; }
+        world_enter(w);
+        if (f.stale || page_dirty(w.p)) && page_ready(w.p) {
+            var s = Surface { px: im.px, w: iw, h: ih, stride: iw }; var g = gfx_on(&s);
+            f.stale = false; w.wake = 0; page_paint(w.p, &g); _frame_bars(w.p, &g);
+        }
+        world_leave();
+        if !_frame_here(f, id) { i = 0; }
+    }
+}
+fn _frame_bars(q: *Page, g: *Gfx) {              // inside a frame the scroll bar only shows where one is
+    var w = 0; var h = 0; layout_size(q.doc, &w, &h);
+    if h > q.height && page_bar(q, false) != 0 { let len = max(q.height * q.height / h, 20); let at = ((q.height - len) as f64 * q.scroll_y / max(h - q.height, 1)) as i32; g.round(q.width - 8, at + 1, 6, len - 2, 3, 0xFFB8C4CC); }
+    if w > q.width && page_bar(q, true) != 0 { let len = max(q.width * q.width / w, 20); let at = ((q.width - len) as f64 * q.scroll_x / max(w - q.width, 1)) as i32; g.round(at + 1, q.height - 8, len - 2, 6, 3, 0xFFB8C4CC); }
+}
+
+// ---- mouse and keys --------------------------------------------------------------------------------------------
+// One event for a frame, with places in the page around it. False: the frame has no use for it.
+fn frame_input(p: *Page, f: *PgFrame, e: *Event) -> bool {
+    var k = *e; let w = f.w; let id = f.id;
+    k.x = e.x - (rint(f.r.x) as i32 - p.scroll_x); k.y = e.y - (rint(f.r.y) as i32 - p.scroll_y);
+    world_enter(w);
+    let q = w.p; var used = true;
+    if k.kind == Ev.Wheel && !_can_go(q, &k) { used = false; } else { used = page_input(q, &k); }
+    _frame_asks(q);
+    if page_dirty(q) { w.wake = 0; }
+    world_leave();
+    if _frame_here(f, id) { if w.wake == 0 { pg.paint = true; f.stale = true; } }
+    return used;
+}
+fn _can_go(q: *Page, e: *Event) -> bool {        // is there anything in the frame that this turn of the wheel would move?
+    let side = (e.mods & Mod.Shift) != 0; var w = 0; var h = 0;
+    if q.doc == null || q.doc.html == null { return false; }
+    page_update(q); layout_size(q.doc, &w, &h);
+    if page_bar(q, side) != 0 && (side ? (e.button > 0 ? q.scroll_x + q.width < w : q.scroll_x > 0) : (e.button > 0 ? q.scroll_y + q.height < h : q.scroll_y > 0)) { return true; }
+    return hit_scroller(q.doc, e.x + q.scroll_x, e.y + q.scroll_y) != null;
+}
+fn frame_cursor(f: *PgFrame) -> i32 { world_enter(f.w); let c = page_cursor(f.w.p); world_leave(); return c; }
+fn frame_tip(f: *PgFrame) -> str { world_enter(f.w); let s = page_tip(f.w.p); world_leave(); return s; }
+fn frame_menu(p: *Page, f: *PgFrame, m: *PageMenu) -> bool { world_enter(f.w); let had = page_menu(f.w.p, m); world_leave(); if had { m.x += rint(f.r.x) as i32 - p.scroll_x; m.y += rint(f.r.y) as i32 - p.scroll_y; m.field = null; } return had; }

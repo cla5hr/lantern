@@ -1,0 +1,480 @@
+// Effects on whole layers: transforms, filter, backdrop-filter, blend modes, masks, clip-path; and soft or patterned
+// things around text. What needs to know how transparent a layer is gets painted twice, on black and on white
+// (struct Two in paint_fill.tlw).
+import "lib/std.tlw";
+import "lib/gfx.tlw";
+import "moth/layout.tlw";
+import "moth/paint.tlw";
+import "moth/paint_prim.tlw";
+import "moth/paint_fill.tlw";
+import "moth/svg_fx.tlw";
+import "moth/image.tlw";
+import "moth/canvas.tlw";
+
+fn _px(v: f64) -> i32 { return floor(max(min(v, 2e8), -2e8) + 0.5) as i32; }
+fn fx_own(s: *Style) -> bool { return s.nfilter > 0 || s.nmask > 0 || s.nbackdrop > 0 || s.clip_path != null; }        // in the layer's own coordinates
+fn fx_any(s: *Style) -> bool { return s.blend != 0 || fx_own(s); }
+fn fx_room(s: *Style) -> f64 {                   // how far a filter reaches outside
+    var room = 0.0;
+    for i in 0..s.nfilter { let f = s.filter + i; if f.op == 0 { room += min(max(f.v, 0.0), 300.0) * 3; } else if f.op == 9 { room += max(abs(f.shadow.x as f64), abs(f.shadow.y as f64)) + min(f.shadow.blur, 600.0) * 1.5; } }
+    return ceil(min(room, 3000.0));
+}
+fn _surface_rect(g: *Gfx, e: *RectF, x: f64, y: f64) -> Rect {      // the pixels e (relative to x, y) touches
+    let x0 = max(min(x + e.x, 1e8), -1e8); let y0 = max(min(y + e.y, 1e8), -1e8);
+    return rect(floor(x0) as i32 + g.ox, floor(y0) as i32 + g.oy, ceil(min(e.w, 2e8)) as i32 + 1, ceil(min(e.h, 2e8)) as i32 + 1);
+}
+fn _border_box(b: *Box, x: f64, y: f64) -> RectF {         // of an inline box: around all of its pieces
+    if b.kind != Bk.Inline { return RectF { x: x, y: y, w: b.w, h: b.h }; }
+    let c = lay_block_of(b); var x0 = 1e9; var y0 = 1e9; var x1 = -1e9; var y1 = -1e9;
+    for i in b.f0..min(b.f1, c.frags.len) { let f = &c.frags[i]; if f.box == b { x0 = min(x0, f.x as f64); y0 = min(y0, f.y as f64); x1 = max(x1, f.x as f64 + f.w); y1 = max(y1, f.y as f64 + f.h); } }
+    return x1 < x0 ? RectF { x: x, y: y } : RectF { x: x + x0, y: y + y0, w: x1 - x0, h: y1 - y0 };
+}
+// Paints a layer on two sheets for area r; mode 0: plain, 1: with its transform and own effects. Null: too deep or no memory.
+fn _sheets(p: *Paint, b: *Box, x: f64, y: f64, r: Rect, body: bool) -> []u32 {
+    if p.depth > 3 || r.w <= 0 || r.h <= 0 || !image_room(r.w as f64 * r.h * 8) || !fx_may(r.w as f64 * r.h * 8) { return null; }
+    var t = Two { r: r }; let keep = *p;
+    two_begin(&t, keep.g);
+    for pass in 0..2 {
+        var q = two_gfx(&t, keep.g, pass);
+        p.g = &q; p.depth = keep.depth + 1; p.deco_of = null; p.log = null;
+        if body { layer_body(p, b, x, y); } else { layer_plain(p, b, x, y); }
+    }
+    *p = keep;
+    return two_end(&t);
+}
+fn fx_blended(p: *Paint, b: *Box, x: f64, y: f64) {        // mix-blend-mode
+    let g = p.g; var e = paint_extent(b, 0);
+    if lay_moved(b) { var m: Xform; lay_xform(b, &m); xform_rect(&m, &e); }
+    let c = rect_and(g.clip, _surface_rect(g, &e, x, y));
+    let px = _sheets(p, b, x, y, c, true);
+    if px.len == 0 { if c.w > 0 && c.h > 0 { layer_body(p, b, x, y); } return; }
+    fx_unmul(px.ptr, px.len);
+    two_blend(g, c, px, CvOp.Multiply as i32 + b.style.blend - 1, 256);
+    free(px);
+}
+fn fx_paint(p: *Paint, b: *Box, x: f64, y: f64) {          // filter, clip-path, mask, backdrop-filter
+    let g = p.g; let s = b.style; var e = paint_extent(b, 0);
+    let c = rect_and(g.clip, _surface_rect(g, &e, x, y));
+    if c.w <= 0 || c.h <= 0 { return; }
+    let box = _border_box(b, x, y); let cut = s.nmask > 0 || s.clip_path != null;
+    var u: Under;
+    if cut { u = under_begin(g, c.x - g.ox, c.y - g.oy, c.w, c.h); }
+    if s.nbackdrop > 0 && p.ink == 0 { _behind(g, s, &box); }
+    if s.nfilter == 0 || !_filtered(p, b, x, y, c) { layer_plain(p, b, x, y); }
+    if !cut || u.px.len == 0 { return; }
+    var cover: []u8 = null;
+    if s.clip_path != null { cover = shape_cover(g, s.clip_path, box.x, box.y, box.w, box.h, c); }
+    if s.nmask > 0 {
+        var bx = Boxes { fx: p.fx, fy: p.fy };
+        if p.stop == null { bx.vw = lay.vw; bx.vh = lay.vh; }
+        bx.x[0] = _px(box.x); bx.y[0] = _px(box.y); bx.w[0] = _px(box.x + box.w) - bx.x[0]; bx.h[0] = _px(box.y + box.h) - bx.y[0];
+        for k in 1..3 { let q = k == 1 ? &b.b : &b.p; bx.x[k] = bx.x[k - 1] + (*q)[3]; bx.y[k] = bx.y[k - 1] + (*q)[0]; bx.w[k] = max(bx.w[k - 1] - (*q)[1] - (*q)[3], 0.0); bx.h[k] = max(bx.h[k - 1] - (*q)[0] - (*q)[2], 0.0); }
+        let m = mask_cover(g, s, &bx, c);
+        if cover.len > 0 { for i in 0..m.len { let v = m.ptr[i] * cover.ptr[i]; cover.ptr[i] = (v + 127) / 255; } free(m); } else { cover = m; }
+    }
+    under_cover(g, &u, cover, 1.0);
+    free(cover);
+}
+
+// ---- filters --------------------------------------------------------------------------------------------------------------
+fn _idle(f: *Filter) -> bool {                   // changes nothing
+    match f.op { 0 => return f.v < 0.05, 1, 2, 5 => return f.v == 1, 3, 4, 6, 7 => return f.v == 0, 8 => return f.v >= 1, else => return (f.shadow.color >> 24) == 0, }
+    return true;
+}
+// Applies a list of filters to premultiplied pixels. ax, ay: the place of the first pixel relative to the element, so that a rough blur does not depend on what is painted.
+fn _apply(px: *u32, w: i32, h: i32, f: *Filter, n: i32, ax: i32, ay: i32) {
+    for i in 0..n {
+        let q = f + i;
+        if _idle(q) { continue; }
+        if q.op == 0 { fx_blur_fast(px, w, h, min(q.v as f64, 300.0), ax, ay); continue; }
+        if q.op == 9 {
+            let d = &q.shadow; let sigma = min(d.blur / 2, 300.0);
+            let t = new [w * h]u32; let k = d.color >> 24;
+            for j in 0..w * h { let a = (px[j] >> 24) * k / 255; t[j] = a << 24; }
+            fx_move(t.ptr, w, h, _px(d.x), _px(d.y));
+            fx_blur_fast(t.ptr, w, h, sigma, ax, ay);
+            for j in 0..w * h {
+                let a = t[j] >> 24; let o = px[j]; let oa = o >> 24;
+                if a == 0 || oa == 255 { continue; }
+                let left = a * (255 - oa) / 255;           // what shows of the shadow
+                px[j] = (oa + left) << 24 | min((o & 255) + (d.color & 255) * left / 255, 255 as u32) | min((o >> 8 & 255) + (d.color >> 8 & 255) * left / 255, 255 as u32) << 8 | min((o >> 16 & 255) + (d.color >> 16 & 255) * left / 255, 255 as u32) << 16;
+            }
+            free(t);
+            continue;
+        }
+        var m: [20]f64; fx_matrix_of(q.op, q.v, &m[0]);
+        fx_unmul(px, w * h); fx_matrix(px, w * h, &m[0], false); fx_premul(px, w * h);
+    }
+}
+fn _filtered(p: *Paint, b: *Box, x: f64, y: f64, c: Rect) -> bool {           // false: not possible or not needed
+    let s = b.style; let g = p.g; var any = false;
+    for i in 0..s.nfilter { if !_idle(s.filter + i) { any = true; } }
+    if !any { return false; }
+    let room = fx_room(s) as i32; var e = paint_extent(b, 0);
+    let ax = _px(x) + g.ox; let ay = _px(y) + g.oy;        // the element's corner on the surface
+    var r = rect_and(rect(c.x - room, c.y - room, c.w + room * 2, c.h + room * 2), _surface_rect(g, &e, x, y));
+    r.w += (r.x - ax) & 7; r.x -= (r.x - ax) & 7; r.h += (r.y - ay) & 7; r.y -= (r.y - ay) & 7;            // on the grid of fx_blur_fast
+    let px = _sheets(p, b, x, y, r, false);
+    if px.len == 0 { return false; }
+    _apply(px.ptr, r.w, r.h, s.filter, s.nfilter, r.x - ax, r.y - ay);
+    for j in c.y..c.y + c.h {
+        let d = g.s.px + j * g.s.stride; let q = px.ptr + ((j - r.y) * r.w - r.x);
+        for i in c.x..c.x + c.w { let v = q[i]; let a = v >> 24; if a != 0 { d[i] = a == 255 ? v : over_premul(d[i], v); } }
+    }
+    free(px);
+    return true;
+}
+fn _behind(g: *Gfx, s: *Style, b: *RectF) {      // backdrop-filter: what is already painted under the box
+    var any = false; for i in 0..s.nbackdrop { if !_idle(s.backdrop + i) { any = true; } }
+    let x = _px(b.x); let y = _px(b.y); let w = _px(b.x + b.w) - x; let h = _px(b.y + b.h) - y;
+    let r = rect_and(g.clip, rect(x + g.ox, y + g.oy, w, h));
+    if !any || r.w <= 0 || r.h <= 0 || !image_room(r.w as f64 * r.h * 8) || !fx_may(r.w as f64 * r.h * 8) { return; }
+    var rad: Radii; radii_of(s, b.w, b.h, &rad);
+    let cs = corners_begin(g, x, y, w, h, &rad);
+    let px = new [r.w * r.h]u32;
+    for j in 0..r.h { memcopy(px.ptr + j * r.w, g.s.px + ((r.y + j) * g.s.stride + r.x), r.w * 4); }
+    _apply(px.ptr, r.w, r.h, s.backdrop, s.nbackdrop, r.x - x - g.ox, r.y - y - g.oy);
+    fx_unmul(px.ptr, px.len);
+    for j in 0..r.h { let d = g.s.px + ((r.y + j) * g.s.stride + r.x); for i in 0..r.w { d[i] = px.ptr[j * r.w + i] | 0xFF000000; } }
+    free(px);
+    corners_end(g, cs);
+}
+
+// ---- transforms --------------------------------------------------------------------------------------------------------------
+// The layer is painted upright on two sheets, which are then drawn through the matrix. Letters and pictures would become
+// blurred that way: they are noted while painting, taken out again if nothing was painted over them, and drawn at the end:
+// letters as strokes that go through the matrix, pictures from their own pixels.
+struct LogItem { f: *Frag, im: *Image, x: i32, y: i32, w: i32, h: i32, c: u32, r: Rect, clip: Rect, cut: bool, was: [2][]u32, now: [2][]u32 }      // r, clip: on the sheet; its pixels before and after
+struct TextLog { pass: i32, n: i32, bytes: i32, items: Vec<LogItem> }
+fn _save(g: *Gfx, r: Rect) -> []u32 { let t = new [r.w * r.h]u32; for j in 0..r.h { memcopy(t.ptr + j * r.w, g.s.px + ((r.y + j) * g.s.stride + r.x), r.w * 4); } return t; }
+fn log_text(p: *Paint, f: *Frag, x: i32, base: i32, w: i32) -> bool {
+    let ft = f.box.font; let e = ft.size;
+    return _log(p, rect(x - e / 2, base - ft.ascent - e / 2, w + e, ft.ascent + ft.descent + e), LogItem { f: f, x: x, y: base });
+}
+fn log_picture(p: *Paint, im: *Image, x: i32, y: i32, w: i32, h: i32) -> bool { return _log(p, rect(x, y, w, h), LogItem { im: im, x: x, y: y, w: w, h: h }); }
+fn _log(p: *Paint, area: Rect, item: LogItem) -> bool {
+    let l = p.log; let g = p.g;
+    if l.pass == 0 {
+        if l.bytes > 24000000 || l.items.len >= 4000 { return false; }
+        let q = l.items.add();
+        let all = rect_and(rect(0, 0, g.s.w, g.s.h), rect(area.x + g.ox, area.y + g.oy, area.w, area.h));
+        *q = item; q.clip = g.clip; q.r = rect_and(g.clip, all);
+        q.cut = q.r.w != all.w || q.r.h != all.h;
+        if q.r.w <= 0 || q.r.h <= 0 { q.r = rect(0, 0, 0, 0); }
+        l.bytes += q.r.w * q.r.h * 16;
+    } else if l.n >= l.items.len { return false; }
+    let q = l.items.at(l.n);
+    if q.r.w > 0 { q.was[l.pass] = _save(g, q.r); }
+    return true;
+}
+fn log_end(p: *Paint, c: u32) { let l = p.log; let q = l.items.at(l.n); q.c = c; if q.r.w > 0 { q.now[l.pass] = _save(p.g, q.r); } l.n++; }
+fn _untouched(q: *LogItem, a: *Surface, b: *Surface) -> bool {      // still as it was right after drawing it?
+    for k in 0..2 { let s = k == 0 ? a : b; let was = q.was[k].ptr; let now = q.now[k].ptr; for j in 0..q.r.h { let d = s.px + ((q.r.y + j) * s.stride + q.r.x); for i in 0..q.r.w { let z = j * q.r.w + i; if was[z] != now[z] && d[i] != now[z] { return false; } } } }
+    for k in 0..2 { let s = k == 0 ? a : b; let was = q.was[k].ptr; let now = q.now[k].ptr; for j in 0..q.r.h { let d = s.px + ((q.r.y + j) * s.stride + q.r.x); for i in 0..q.r.w { let z = j * q.r.w + i; if was[z] != now[z] { d[i] = was[z]; } } } }
+    return true;
+}
+fn _strokes(c: *Canvas2D, q: *LogItem, m: *CvMat, ox: i32, oy: i32) {         // the text through m (sheet without origin -> surface)
+    let f = q.f; let b = f.box; var r: Run; var pen = q.x as f64; var v: Vec<f64>;
+    let k = sqrt(abs(m.a * m.d - m.b * m.c));
+    if k < 1e-3 || k * b.font.size > 3000 { return; }
+    c.save();
+    if q.cut {        // cut like the upright text
+        var p: CvPath; p.rect(m, q.clip.x - ox, q.clip.y - oy, q.clip.w, q.clip.h); c.clip_path(&p, false, false); p.free();
+    }
+    c.poly.clear();
+    let size = b.font.size as f64 * k; var t = CvMat { a: 1 / k, d: -1 / k, f: q.y }; t = cvm_mul(m, &t);
+    c.st.fill_color = q.c;
+    run_start(&r, b, f.a, f.b, f.pen, f.gap);
+    while run_next(&r) { if r.code > ' ' && r.code != 0xA0 { c.letter(&t, size, b.font.style, r.code, pen * k, &v); } pen += r.adv; }
+    c.fill_letters();
+    v.free();
+    c.restore();
+}
+fn _picture_through(g: *Gfx, c: *Canvas2D, q: *LogItem, m: *CvMat, ox: i32, oy: i32) {
+    if m.b == 0 && m.c == 0 && m.a > 0 && m.d > 0 {
+        let old = g.clip; let k = q.clip;
+        g.clip = rect_and(g.clip, c.st.clip);
+        if q.cut { let x0 = _px(m.a * (k.x - ox) + m.e); let y0 = _px(m.d * (k.y - oy) + m.f); g.clip = rect_and(g.clip, rect(x0, y0, _px(m.a * (k.x - ox + k.w) + m.e) - x0, _px(m.d * (k.y - oy + k.h) + m.f) - y0)); }
+        let x0 = _px(m.a * q.x + m.e); let y0 = _px(m.d * q.y + m.f);
+        image_put(g, q.im, x0 - g.ox, y0 - g.oy, max(_px(m.a * (q.x + q.w) + m.e) - x0, 1), max(_px(m.d * (q.y + q.h) + m.f) - y0, 1), true, true);
+        g.clip = old;
+        return;
+    }
+    if image_pixels(q.im) == null { return; }
+    c.save();
+    if q.cut { var p: CvPath; p.rect(m, q.clip.x - ox, q.clip.y - oy, q.clip.w, q.clip.h); c.clip_path(&p, false, false); p.free(); }
+    c.st.m = *m;
+    c.draw_image(q.im, 0, 0, q.im.w, q.im.h, q.x, q.y, q.w, q.h);
+    c.restore();
+}
+fn _at(s: *u32, x: i32, y: i32, w: i32, h: i32) -> u32 { return x < 0 || y < 0 || x >= w || y >= h ? 0 : s[y * w + x]; }
+fn _mix4(a: u32, b: u32, c: u32, d: u32, kx: u32, ky: u32) -> u32 {
+    let w3 = kx * ky >> 8; let w1 = kx - w3; let w2 = ky - w3; let w0 = 256 - kx - w2;
+    let rb = (a & 0xFF00FF) * w0 + (b & 0xFF00FF) * w1 + (c & 0xFF00FF) * w2 + (d & 0xFF00FF) * w3;
+    let ag = (a >> 8 & 0xFF00FF) * w0 + (b >> 8 & 0xFF00FF) * w1 + (c >> 8 & 0xFF00FF) * w2 + (d >> 8 & 0xFF00FF) * w3;
+    return (rb >> 8 & 0xFF00FF) | (ag & 0xFF00FF00);
+}
+fn _is_whole(v: f64) -> bool { return abs(v - rint(v)) < 1e-6; }
+fn _scaled_leaf(p: *Paint, b: *Box, x: f64, y: f64, m: *Xform) -> bool {      // a picture that is only made larger or smaller is drawn from its own pixels
+    if b.kind != Bk.Replaced || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 || b.style.nshadow > 0 || fx_own(b.style) || b.style.outline_width > 0 { return false; }
+    let k = ctl_kind(b.node); var vb: [4]f64;
+    if !(k == Ctl.Image && b.node.image != null && b.node.image.state == 1) && !(k == Ctl.Svg && svg_box(b.node, &vb)) { return false; }
+    var q = *b; var s = *b.style;
+    q.style = &s; q.w = b.w * m.a; q.h = b.h * m.d; q.flags &= ~(Bf.Ctx | Bf.Clip);
+    q.ox0 = b.ox0 * m.a; q.ox1 = b.ox1 * m.a; q.oy0 = b.oy0 * m.d; q.oy1 = b.oy1 * m.d;
+    for i in 0..4 { let e = i == 0 || i == 2 ? m.d : m.a; q.b[i] = b.b[i] * e; q.p[i] = b.p[i] * e; s.radius[i].px = b.style.radius[i].px * m.a; }
+    if s.radius_v != null { return false; }
+    layer_plain(p, &q, x + m.e, y + m.f);
+    return true;
+}
+fn fx_moved(p: *Paint, b: *Box, x: f64, y: f64) {
+    var m: Xform;
+    lay_xform(b, &m);
+    let keep = *p; let own = fx_own(b.style);
+    p.stop = b;
+    if m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 {      // only shifted
+        p.x0 = x + m.e; p.y0 = y + m.f; p.fx = p.x0; p.fy = p.y0;
+        if own { fx_paint(p, b, p.x0, p.y0); } else { layer_plain(p, b, p.x0, p.y0); }
+        *p = keep;
+        return;
+    }
+    if _scaled_leaf(p, b, x, y, &m) { *p = keep; return; }
+    let e = paint_extent(b, 0); var r = e;
+    xform_rect(&m, &r);
+    let g = p.g; let det = m.a * m.d - m.b * m.c;
+    r = RectF { x: r.x - 1, y: r.y - 1, w: r.w + 2, h: r.h + 2 };
+    let c = rect_and(g.clip, _surface_rect(g, &r, x, y));
+    if c.w <= 0 || c.h <= 0 || abs(det) < 1e-4 || p.depth > 3 { *p = keep; return; }
+    // turns by 90 degrees and mirror images that would land between pixels are moved onto them
+    var mx = x + m.e; var my = y + m.f;
+    let exact = _is_whole(m.a) && _is_whole(m.b) && _is_whole(m.c) && _is_whole(m.d) && abs(abs(det) - 1) < 1e-6;
+    if exact { m.a = rint(m.a); m.b = rint(m.b); m.c = rint(m.c); m.d = rint(m.d); mx = floor(mx + 0.5); my = floor(my + 0.5); }
+    let dt = m.a * m.d - m.b * m.c;
+    let ia = m.d / dt; let ib = -m.b / dt; let ic = -m.c / dt; let id = m.a / dt;
+    // the part of the box that shows in c
+    var v0 = 1e9; var v1 = 1e9; var v2 = -1e9; var v3 = -1e9;
+    for k in 0..4 {
+        let u = (k & 1) * c.w + c.x - g.ox - mx; let v = (k >> 1) * c.h + c.y - g.oy - my;
+        let bx = ia * u + ic * v; let by = ib * u + id * v;
+        v0 = min(v0, bx); v1 = min(v1, by); v2 = max(v2, bx); v3 = max(v3, by);
+    }
+    let ax = floor(max(v0 - 2, e.x)) as i32; let ay = floor(max(v1 - 2, e.y)) as i32;
+    let w = min(ceil(min(v2 + 2, e.x + e.w)) as i32 - ax, 6000); let h = min(ceil(min(v3 + 2, e.y + e.h)) as i32 - ay, 6000);
+    if w <= 0 || h <= 0 || !image_room(w as f64 * h * 8) || !fx_may(w as f64 * h * 8) { *p = keep; return; }
+    var t = Two { r: rect(0, 0, w, h) }; var log: TextLog;
+    var flat = gfx_on(&g.s);                    // coordinates of the box itself on the sheets
+    flat.ox = -ax; flat.oy = -ay;
+    two_begin(&t, &flat);
+    for k in 0..2 {
+        var q = two_gfx(&t, &flat, k);
+        p.g = &q; p.x0 = 0; p.y0 = 0; p.fx = 0; p.fy = 0; p.depth = keep.depth + 1; p.deco_of = null;
+        log.pass = k; log.n = 0; p.log = exact ? null : &log;
+        if own { fx_paint(p, b, 0.0, 0.0); } else { layer_plain(p, b, 0.0, 0.0); }
+    }
+    *p = keep;
+    for var i = log.items.len - 1; i >= 0; i-- {           // from the last to the first, so that letters that touch don't disturb each other
+        let q = log.items.at(i);
+        if q.r.w > 0 && (q.now[0].len == 0 || q.now[1].len == 0 || !_untouched(q, &t.sa, &t.sb)) { q.r.w = 0; }
+    }
+    let px = two_end(&t); let s0 = px.ptr;
+    if !exact && m.b == 0 && m.c == 0 && m.a > 0 && m.d > 0 { _stretch(g, c, s0, w, h, mx + ax * m.a + g.ox, my + ay * m.d + g.oy, m.a, m.d); free(px); _late(g, &log, &m, mx, my, c, ax, ay); return; }
+    let small = sqrt(abs(dt)); let n = small >= 0.75 ? 1 : min(ceil(1 / small) as i32, 6);          // several samples a pixel when it gets smaller
+    for j in 0..c.h {
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x);
+        if !exact && n == 1 { _turned_row(d, c.w, s0, w, h, (c.x - g.ox + 0.5 - mx) * ia + (c.y + j - g.oy + 0.5 - my) * ic - ax - 0.5, (c.x - g.ox + 0.5 - mx) * ib + (c.y + j - g.oy + 0.5 - my) * id - ay - 0.5, ia, ib); continue; }
+        for i in 0..c.w {
+            var q: u32 = 0;
+            if exact {
+                let u = c.x + i - g.ox + 0.5 - mx; let v = c.y + j - g.oy + 0.5 - my;
+                q = _at(s0, floor(ia * u + ic * v) as i32 - ax, floor(ib * u + id * v) as i32 - ay, w, h);
+            } else {
+                var a0: u32 = 0; var a1: u32 = 0; var a2: u32 = 0; var a3: u32 = 0;
+                for z in 0..n * n {
+                    let u = c.x + i - g.ox + (z % n + 0.5) / n - mx; let v = c.y + j - g.oy + (z / n + 0.5) / n - my;
+                    let o = _at(s0, floor(ia * u + ic * v) as i32 - ax, floor(ib * u + id * v) as i32 - ay, w, h);
+                    a0 += o & 255; a1 += o >> 8 & 255; a2 += o >> 16 & 255; a3 += o >> 24;
+                }
+                let nn = (n * n) as u32; let half = nn / 2;
+                q = (a0 + half) / nn | (a1 + half) / nn << 8 | (a2 + half) / nn << 16 | (a3 + half) / nn << 24;
+            }
+            let a = q >> 24;
+            if a != 0 { d[i] = a == 255 ? q : over_premul(d[i], q); }
+        }
+    }
+    free(px);
+    _late(g, &log, &m, mx, my, c, ax, ay);
+}
+// n pixels to d; the first lies at sx, sy between the pixels of s (w x h), each next one dx, dy farther.
+fn _turned_row(d: *u32, n: i32, s: *u32, w: i32, h: i32, sx: f64, sy: f64, dx: f64, dy: f64) {
+    var a = 0.0; var b = n as f64;               // where the row meets the sheet
+    if abs(dx) > 1e-9 { let u = (-1 - sx) / dx; let v = (w - sx) / dx; a = max(a, min(u, v)); b = min(b, max(u, v)); } else if sx <= -1 || sx >= w { return; }
+    if abs(dy) > 1e-9 { let u = (-1 - sy) / dy; let v = (h - sy) / dy; a = max(a, min(u, v)); b = min(b, max(u, v)); } else if sy <= -1 || sy >= h { return; }
+    if !(b > a) { return; }
+    let from = max(floor(a) as i32, 0); let to = min(ceil(b) as i32 + 1, n);
+    for i in from..to {
+        let x = sx + dx * i; let y = sy + dy * i;
+        if x <= -1 || y <= -1 || x >= w || y >= h { continue; }
+        let xi = floor(x) as i32; let yi = floor(y) as i32; var q: u32;
+        if xi >= 0 && yi >= 0 && xi + 1 < w && yi + 1 < h {
+            let p = s + (yi * w + xi); let r = p + w; let v = p[0];
+            if p[1] == v && r[0] == v && r[1] == v { q = v; } else { q = _mix4(v, p[1], r[0], r[1], ((x - xi) * 256) as u32, ((y - yi) * 256) as u32); }
+        } else { q = _mix4(_at(s, xi, yi, w, h), _at(s, xi + 1, yi, w, h), _at(s, xi, yi + 1, w, h), _at(s, xi + 1, yi + 1, w, h), ((x - xi) * 256) as u32, ((y - yi) * 256) as u32); }
+        if q >= 0xFF000000 { d[i] = q; } else if q >= 0x1000000 { d[i] = over_premul(d[i], q); }
+    }
+}
+fn _late(g: *Gfx, log: *TextLog, m: *Xform, mx: f64, my: f64, c: Rect, ax: i32, ay: i32) {        // what was noted, on top
+    if log.items.len == 0 { return; }
+    var im = Image { w: g.s.stride, h: g.s.h, px: g.s.px, state: 1 };
+    let cv = canvas_new(&im);
+    cv.st.clip = c;
+    var q = CvMat { a: m.a, b: m.b, c: m.c, d: m.d, e: mx + g.ox, f: my + g.oy };
+    for &z in log.items.items() {
+        if z.r.w > 0 { if z.im != null { _picture_through(g, cv, z, &q, -ax, -ay); } else if (z.c >> 24) != 0 { _strokes(cv, z, &q, -ax, -ay); } }
+        for k in 0..2 { free(z.was[k]); free(z.now[k]); }
+    }
+    cv.free();
+    log.items.free();
+}
+struct _Parts { from: []i32, n: []i32, w: []u32, most: i32 }          // for every target pixel: the first source pixel, how many, their weights: 256 in all, less at the edges
+fn _parts(q: *_Parts, o: f64, k: f64, a: i32, n: i32, size: i32) {     // for target pixels a..a + n; the source begins at o and is k times as large
+    q.most = ceil(1 / k) as i32 + 1; q.from = new [n]i32; q.n = new [n]i32; q.w = new [n * q.most]u32;
+    for i in 0..n {
+        let u0 = max((a + i - o) / k, 0.0); let u1 = min((a + i + 1 - o) / k, size as f64);
+        if u1 - u0 < 1e-6 { continue; }
+        let f = min(floor(u0 + 1e-9) as i32, size - 1); let e = min(max(min(ceil(u1 - 1e-9) as i32, size), f + 1), f + q.most);
+        var sum = 0; q.from[i] = f; q.n[i] = e - f;
+        for j in f..e { let upto = rint((min(u1, j + 1.0) - u0) * k * 256) as i32; q.w[i * q.most + j - f] = (upto - sum) as u32; sum = upto; }
+    }
+}
+fn _free_parts(q: *_Parts) { free(q.from); free(q.n); free(q.w); }
+fn _stretch(g: *Gfx, c: Rect, s: *u32, w: i32, h: i32, ox: f64, oy: f64, kx: f64, ky: f64) {
+    var xs: _Parts; var ys: _Parts; _parts(&xs, ox, kx, c.x, c.w, w); _parts(&ys, oy, ky, c.y, c.h, h);
+    let rows = new [ys.most * c.w]u32; let which = new [ys.most]i32; for &q in which { *q = -1; }       // source rows, already scaled across
+    let line = new [c.w]u32; let mk: u32 = 0xFF00FF; let e: u32 = 0x800080;
+    for j in 0..c.h {
+        let n = ys.n[j]; if n == 0 { continue; }
+        let top = ys.from[j]; let wt = ys.w.ptr + j * ys.most;
+        for y in top..top + n { let slot = y % ys.most; if which[slot] != y { which[slot] = y; _across(rows.ptr + slot * c.w, s + y * w, &xs, c.w); } }
+        var o = rows.ptr + top % ys.most * c.w; let w0 = wt[0];
+        if n > 1 || w0 != 256 {
+            let p = o; o = line.ptr;
+            if n == 1 { for i in 0..c.w { let v = p[i]; o[i] = ((v & mk) * w0 + e >> 8 & mk) | ((v >> 8 & mk) * w0 + e & 0xFF00FF00); } }
+            else {
+                let p1 = rows.ptr + (top + 1) % ys.most * c.w; let w1 = wt[1];
+                for i in 0..c.w {
+                    let v = p[i]; let u = p1[i];
+                    if u == v && n == 2 && w0 + w1 == 256 { o[i] = v; continue; }
+                    var rb = (v & mk) * w0 + (u & mk) * w1 + e; var ag = (v >> 8 & mk) * w0 + (u >> 8 & mk) * w1 + e;
+                    if n > 2 { for z in 2..n { let v2 = rows.ptr[(top + z) % ys.most * c.w + i]; let g2 = wt[z]; rb += (v2 & mk) * g2; ag += (v2 >> 8 & mk) * g2; } }
+                    o[i] = (rb >> 8 & mk) | (ag & 0xFF00FF00);
+                }
+            }
+        }
+        let d = g.s.px + ((c.y + j) * g.s.stride + c.x);
+        for i in 0..c.w { let q = o[i]; if q >= 0xFF000000 { d[i] = q; } else if q != 0 { d[i] = over_premul(d[i], q); } }
+    }
+    free(rows); free(which); free(line); _free_parts(&xs); _free_parts(&ys);
+}
+fn _across(r: *u32, s: *u32, a: *_Parts, n: i32) {
+    let mk: u32 = 0xFF00FF; let e: u32 = 0x800080; var wt = a.w.ptr;
+    for i in 0..n {
+        let k = a.n.ptr[i]; let q = s + a.from.ptr[i]; let g0 = wt[0];
+        if k == 1 { let v = *q; r[i] = g0 == 256 ? v : ((v & mk) * g0 + e >> 8 & mk) | ((v >> 8 & mk) * g0 + e & 0xFF00FF00); }
+        else if k == 0 { r[i] = 0; }
+        else {
+            let v = q[0]; let u = q[1]; let g1 = wt[1];
+            var rb = (v & mk) * g0 + (u & mk) * g1 + e; var ag = (v >> 8 & mk) * g0 + (u >> 8 & mk) * g1 + e;
+            if k > 2 { for z in 2..k { let v2 = q[z]; let g2 = wt[z]; rb += (v2 & mk) * g2; ag += (v2 >> 8 & mk) * g2; } }
+            r[i] = (rb >> 8 & mk) | (ag & 0xFF00FF00);
+        }
+        wt = wt + a.most;
+    }
+}
+
+// ---- around text ------------------------------------------------------------------------------------------------------------
+fn fx_text_cover(p: *Paint, b: *Box, x: f64, y: f64, c: Rect) -> []u8 {      // how much of each pixel of c is covered by the text in b
+    let n = c.w * c.h; let px = new [n]u32; let out = new [n]u8;
+    memfill32(px.ptr, 0xFF000000, n);
+    var s = Surface { px: px.ptr, w: c.w, h: c.h, stride: c.w }; var q = gfx_on(&s); let keep = *p;
+    q.ox = keep.g.ox - c.x; q.oy = keep.g.oy - c.y;
+    p.g = &q; p.ink = 0xFFFFFFFF; p.log = null; p.deco_of = null;
+    if b.kind == Bk.Inline { paint_pieces(p, lay_block_of(b), x, y, b); } else { paint_inside(p, b, x, y); }
+    *p = keep;
+    for i in 0..n { out.ptr[i] = px.ptr[i] >> 8 & 255; }
+    free(px);
+    return out;
+}
+fn fx_soft_text(g: *Gfx, f: *Frag, x: i32, base: i32, w: i32, c: u32, sigma: f64) {   // text-shadow with a blur
+    let ft = f.box.font; let e = ceil(sigma * 3) as i32 + 1; let side = ft.size / 2 + e;
+    let all = rect(x + g.ox - side, base + g.oy - ft.ascent - side, w + side * 2, ft.ascent + ft.descent + side * 2);
+    let r = rect_and(rect(g.clip.x - e, g.clip.y - e, g.clip.w + e * 2, g.clip.h + e * 2), all);
+    let v = rect_and(g.clip, all);
+    if r.w <= 0 || r.h <= 0 || v.w <= 0 || v.h <= 0 || !image_room(r.w as f64 * r.h * 8) || !fx_may(r.w as f64 * r.h * 8) { return; }
+    let n = r.w * r.h; let px = new [n]u32; memfill32(px.ptr, 0xFF000000, n);
+    var s = Surface { px: px.ptr, w: r.w, h: r.h, stride: r.w }; var q = gfx_on(&s);
+    q.ox = g.ox - r.x; q.oy = g.oy - r.y;
+    glyphs_of(&q, f, x, base, 0xFFFFFFFF);
+    for i in 0..n { px.ptr[i] = (px.ptr[i] & 255) << 24; }
+    fx_blur_premul(px.ptr, r.w, r.h, sigma, sigma);
+    let a = c >> 24;
+    for j in v.y..v.y + v.h {
+        let d = g.s.px + j * g.s.stride; let o = px.ptr + ((j - r.y) * r.w - r.x);
+        for i in v.x..v.x + v.w { let k = (o[i] >> 24) * a / 255; if k != 0 { d[i] = blend(d[i], c, k + (k >> 7)); } }
+    }
+    free(px);
+}
+// Text with -webkit-text-stroke: the letters, and over their edge a line w wide, half of it inside.
+fn fx_outlined(g: *Gfx, f: *Frag, x: i32, base: i32, w: i32, fill: u32, line: u32, wide: f64) {
+    let ft = f.box.font; let e = ceil(min(wide, 200.0)) as i32 + 2; let side = ft.size / 2 + e;
+    let r = rect_and(g.clip, rect(min(x, x + w) + g.ox - side, base + g.oy - ft.ascent - side, abs(w) + side * 2, ft.ascent + ft.descent + side * 2));
+    if r.w <= 0 || r.h <= 0 || !image_room(r.w as f64 * r.h * 8) { return; }
+    let im = image_make(r.w, r.h); let hole = image_make(r.w, r.h);
+    for pass in 0..3 {                           // the inside; the edge: what a fat pen covers and a thin one does not
+        if pass == 0 && (fill >> 24) == 0 { continue; }
+        let to = pass == 2 ? hole : im; memfill32(to.px, 0, r.w * r.h);
+        let c = canvas_new(to); c.st.fill_color = 0xFF000000; c.fat = pass == 0 ? 0.0 : pass == 1 ? wide : -wide;
+        let t = CvMat { a: 1, d: -1, e: x + g.ox - r.x, f: base + g.oy - r.y }; var u: Run; var pen = 0.0; var v: Vec<f64>;
+        run_start(&u, f.box, f.a, f.b, f.pen, f.gap);
+        while run_next(&u) {
+            if u.code > ' ' && u.code != 0xA0 {
+                if u.code >= 0x2000 && ft.glyph(u.code).pix != null { if pass == 1 { g.glyph(x + _px(pen), base, u.code, ft, line); } }
+                else { c.letter(&t, ft.size, f.box.font.style, u.code, pen, &v); c.fill_letters(); }
+            }
+            pen += u.adv;
+        }
+        v.free(); c.free();
+        if pass == 1 { continue; }
+        let col = pass == 0 ? fill : line; let a = col >> 24;
+        for j in 0..r.h {
+            let d = g.s.px + ((r.y + j) * g.s.stride + r.x); let p = im.px + j * r.w; let q = hole.px + j * r.w;
+            for i in 0..r.w { var k = p[i] >> 24; if pass == 2 { let o = q[i] >> 24; k = k > o ? k - o : 0; } if k != 0 { k = k * a / 255; d[i] = blend(d[i], col, k + (k >> 7)); } }
+        }
+    }
+    image_free(im); image_free(hole);
+}
+fn _wave(t: i32) -> f64 { return t <= 1 ? 1.4 : t * 1.1; }
+fn wave_height(t: i32) -> i32 { return ceil(_wave(t) * 2) as i32 + t; }
+// A line of text-decoration: style 0 solid 1 double 2 dotted 3 dashed 4 wavy; x0: where the pattern begins.
+fn deco_line(g: *Gfx, x: i32, y: i32, w: i32, t: i32, style: i32, c: u32, x0: i32) {
+    if w <= 0 || (c >> 24) == 0 || !visible_in(g, x, y, w, max(wave_height(t), t * 3)) { return; }
+    match style {
+        1 => { g.fill(x, y, w, t, c); g.fill(x, y + t * 2, w, t, c); }
+        2, 3 => {
+            let on = style == 2 ? t : max(t * 3, 3); let step = style == 2 ? t * 2 : on + max(t * 2, 2);
+            let old = g.push_clip(rect(x, y - 1, w, t + 2));
+            for var k = max((x - x0) / step - 1, (g.clip.x - g.ox - x0) / step - 1); x0 + k * step < min(x + w, g.clip.x - g.ox + g.clip.w); k++ {
+                if style == 2 && t > 2 { g.disc(x0 + k * step + t / 2.0, y + t / 2.0, t / 2.0, c); } else { g.fill(x0 + k * step, y, on, t, c); }
+            }
+            g.clip = old;
+        }
+        4 => {
+            let a = _wave(t); let q = 6.283185307179586 / max(t * 5.0, 6.0);
+            for i in max(x, g.clip.x - g.ox)..min(x + w, g.clip.x - g.ox + g.clip.w) {
+                var sn: f64; var cs: f64; sin_cos((i - x0 + 0.5) * q, &sn, &cs);
+                let mid = y + a + t / 2.0 - a * sn; let half = t / 2.0 * sqrt(1 + a * q * cs * (a * q * cs));
+                for j in floor(mid - half - 1) as i32..ceil(mid + half + 1) as i32 { let k = half + 0.5 - abs(j + 0.5 - mid); if k > 0 { px_put(g, i, j, shade(c, (min(k, 1.0) * 256) as i32)); } }
+            }
+        }
+        else => g.fill(x, y, w, t, c)
+    }
+}

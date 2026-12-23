@@ -1,0 +1,364 @@
+// What all the bindings share: the state of the page's scripting (jb), the classes of host objects, helpers to
+// define interfaces from tables, wrappers of nodes, exceptions, and running callbacks as tasks.
+//
+// Names that other binding files use begin with jb_. Host objects keep native data in Obj.data; objects that can
+// receive events keep their listeners (*JbTarget) in Obj.aux.
+import "lib/std.tlw";
+import "moth/page.tlw";
+import "moth/html.tlw";
+import "moth/forms.tlw";
+import "moth/image.tlw";
+import "moth/url.tlw";
+import "flit/engine.tlw";
+import "flit/builtins.tlw";
+import "flit/b_promise.tlw";
+import "flit/conv.tlw";
+import "flit/ops.tlw";
+
+// Classes of host objects. Node: data = *Node. Attr: data = *Node, aux = name. Cell: data = *JbRange.
+enum Hc { Node = 32, Window, Target, Event, List, Tokens, Dataset, Styles, Storage, Canvas, Paint, Path, Attrs, Attr, Named, Cell }
+// Prototypes the native code needs by number
+enum Jp {
+    EventTarget = 0, Node, Element, HTMLElement, SVGElement, Unknown, Document, XMLDocument, CharacterData, Text, CData, Comment, Fragment, Shadow, Doctype,
+    HTMLCollection, NodeList, RadioList, Options, Tokens, Dataset, Styles, Storage, Attrs, Attr, Window, Named, Event, DomException, Location, History, Navigator, Screen,
+    Canvas2D, Gradient, Pattern, Path2D, ImageData, TextMetrics, Canvas, Anchor, Area, Media, Cell, Last
+}
+enum Jk { Classes = 0, Rel, Style, Data, Attrs, Sync, Mixed, Default, Last }                      // things remembered with a wrapper, under names no script can see
+struct JbTimer { id: i32, due: f64, every: f64, f: Val, args: Val, nest: i32, seq: i32 }        // every < 0: once
+struct JbFrame { id: i32, f: Val }
+struct JbScript { n: *Node, state: i32, text: str, url: str }                                      // one that waits for its turn. state: 0 on its way, 1 here, 2 failed
+struct JbCustom { tag: i32, ctor: Val, proto: Val, on: [4]Val, attrs: Vec<i32> }                  // a custom element; on: connected, disconnected, attribute changed, adopted
+struct JbLib { names: str, src: str, done: bool }                                                  // parts of the library written in JavaScript, compiled when first used
+struct JbRefl { attr: i32, kind: i32, dflt: i32 }                                                  // a property that mirrors an attribute
+struct Bind {
+    p: *Page, vm: *Vm,
+    keep: *Obj,                                  // array with every node's wrapper: they live as long as the page
+    proto: [Jp.Last]*Obj, tag_proto: [Tag.Last]*Obj,
+    keys: [Jk.Last]*Sym,
+    natives: *Obj,                               // the object handed to the JavaScript part of the library
+    hooks: *Obj,                                 // functions it gives back, by name
+    depth: i32,                                  // how many tasks are running (scripts, handlers, timers)
+    began: i32,                                  // time_us() when the outermost one started
+    timers: Vec<JbTimer>, timer_id: i32, timer_seq: i32, nest: i32,
+    frames: Vec<JbFrame>, frame_at: f64,
+    libs: Vec<JbLib>, refl: Vec<JbRefl>, customs: Vec<JbCustom>, upgrading: *Node, custom_seen: i32,
+    observers: i32,                              // MutationObservers with something to watch
+    watching: i32,                               // Resize- and IntersectionObservers, media queries
+    event: *Obj,                                 // window.event
+    scroll_manual: bool,
+    records: *Obj,                               // their pending records
+    docs: Vec<*Doc>, inert: *Doc,                // documents made by scripts; inert: the owner of what is in templates
+    canvases: Vec<*Node>, queue: Vec<JbScript>,
+    styles: Vec<*Node>,                          // <style> elements whose text a script changed: read again before the next layout
+    painted: bool,                               // a canvas changed since js_painted was asked
+    script: *Node,                               // document.currentScript
+    starved: bool,                               // there was not even memory to tell about an error
+    reporting: bool, slotted: bool,              // slotted: a job will look what the slots hold now
+    log: StrBuf
+}
+var jb: *Bind;                                   // one page at a time
+
+// ---- small helpers ------------------------------------------------------------------------------------
+fn js_text(s: str) -> Val { return js_str(str_utf8(s)); }
+fn js_buf(sb: *StrBuf) -> Val { let v = js_str(str_utf8(sb.str())); sb.free(); return v; }        // takes the buffer
+fn jb_proto(i: i32) -> *Obj { return jb.proto[i]; }
+fn jb_host(vm: *Vm, cls: i32, proto: i32, data: *void) -> *Obj { let o = obj_with(vm, cls, jb.proto[proto]); o.data = data; return o; }
+fn jb_is(v: Val, cls: i32) -> bool { return is_obj(v) && as_obj(v).c.cls == cls; }
+fn jb_cached(o: *Obj, k: i32) -> Val { let i = own_find(o, jb.keys[k] as PKey); return i < 0 ? undef() : o.slots[i]; }
+fn jb_cache(o: *Obj, k: i32, v: Val) -> Val { def(o, jb.keys[k] as PKey, v, Pa.Hidden); return v; }
+fn jb_illegal(vm: *Vm) -> Val { return throw_type(vm, "Illegal invocation"); }
+fn jb_node(vm: *Vm, v: Val) -> *Node {           // null: TypeError is pending
+    if jb_is(v, Hc.Node) { return as_obj(v).data as *Node; }
+    jb_illegal(vm);
+    return null;
+}
+fn jb_elem(vm: *Vm, v: Val) -> *Node {
+    if jb_is(v, Hc.Node) { let n = as_obj(v).data as *Node; if n.type_ == NodeType.Element { return n; } }
+    jb_illegal(vm);
+    return null;
+}
+fn jb_node_arg(vm: *Vm, args: []Val, i: i32) -> *Node {      // an argument that must be a node
+    let v = arg(args, i);
+    if jb_is(v, Hc.Node) { return as_obj(v).data as *Node; }
+    var sb: StrBuf; format(&sb, "parameter ", i + 1, " is not of type 'Node'"); throw_type(vm, sb.str()); sb.free();
+    return null;
+}
+fn js_node(v: Val) -> *Node { return jb_is(v, Hc.Node) ? as_obj(v).data as *Node : null; }
+fn jb_need(vm: *Vm, args: []Val, n: i32) -> bool {           // enough arguments?
+    if args.len >= n { return true; }
+    var sb: StrBuf; format(&sb, n, n == 1 ? " argument required, but only " : " arguments required, but only ", args.len, " present"); throw_type(vm, sb.str()); sb.free();
+    return false;
+}
+fn jb_lower(sb: *StrBuf) { for i in 0..sb.len { sb.data[i] = to_lower(sb.data[i]); } }
+fn jb_key_text(k: PKey, sb: *StrBuf) -> bool {   // false: a symbol
+    if k == null || k.kind != Ck.Str { return false; }
+    str_out(k as *Str, sb);
+    return true;
+}
+// Positions in text: scripts count UTF-16 units, nodes store UTF-8.
+fn jb_units(s: str) -> i32 { var n = 0; for c in s { if (c & 0xC0) != 0x80 { n++; if c >= 0xF0 { n++; } } } return n; }
+fn jb_byte_at(s: str, units: i32) -> i32 {       // byte offset of a unit offset, at most s.len
+    var i = 0; var n = 0;
+    while i < s.len && n < units { let c = s[i]; n += c >= 0xF0 ? 2 : 1; i += c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; }
+    return min(i, s.len);
+}
+
+// ---- exceptions ----------------------------------------------------------------------------------------
+const _DOM_ERRORS: []str = ["", "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError", "InvalidCharacterError", "", "NoModificationAllowedError", "NotFoundError", "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError", "InvalidModificationError", "NamespaceError", "InvalidAccessError", "", "TypeMismatchError", "SecurityError", "NetworkError", "AbortError", "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError", "DataCloneError"];
+fn jb_dom_error(vm: *Vm, name: str, msg: str) -> *Obj {
+    let o = error_new(vm, jb.proto[Jp.DomException], str_utf8(msg));
+    var code = 0;
+    for i, s in _DOM_ERRORS { if s.len > 0 && s == name { code = i; } }
+    def(o, k_name, js_text(name), Pa.Hidden);
+    def(o, atom("code"), js_int(code), Pa.Hidden);
+    stack_capture(vm, o);
+    return o;
+}
+fn jb_throw(vm: *Vm, name: str, msg: str) -> Val { return throw_val(vm, js_obj(jb_dom_error(vm, name, msg))); }
+fn _dom_exception(vm: *Vm, this: Val, args: []Val) -> Val {
+    var m: StrBuf; var n: StrBuf; defer m.free(); defer n.free();
+    if args.len > 0 && !is_undef(args[0]) && !to_utf8(vm, args[0], &m) { return exc(); }
+    if args.len > 1 && !is_undef(args[1]) { if !to_utf8(vm, args[1], &n) { return exc(); } } else { n.add("Error"); }
+    return js_obj(jb_dom_error(vm, n.str(), m.str()));
+}
+
+// ---- interfaces from tables -------------------------------------------------------------------------------
+struct Fd { name: str, argc: i32, f: Native, set: Native }   // argc -1: a property with getter f and setter `set` (null: read-only)
+fn _illegal_ctor(vm: *Vm, this: Val, args: []Val) -> Val { return throw_type(vm, "Illegal constructor"); }
+fn jb_install(vm: *Vm, o: *Obj, t: []Fd) { for &d in t { if d.argc < 0 { jb_accessor(vm, o, d.name, d.f, d.set, undef()); } else { def(o, atom(d.name), js_obj(native_new(vm, d.name, d.argc, d.f)), Pa.All); } } }
+fn jb_accessor(vm: *Vm, o: *Obj, name: str, get: Native, set: Native, data: Val) {
+    var nm: StrBuf; format(&nm, "get ", name);
+    let g = native_new(vm, nm.str(), 0, get);
+    func_data(g).data = data;
+    var s: *Obj = null;
+    if set != null { nm.data[0] = 's'; s = native_new(vm, nm.str(), 1, set); func_data(s).data = data; }
+    nm.free();
+    def_accessor(o, atom(name), g, s, Pa.Enum | Pa.Config);
+}
+// A constructor and its prototype. ctor null: scripts can't make one.
+fn jb_iface(vm: *Vm, name: str, parent: *Obj, ctor: Native, argc: i32) -> *Obj {
+    let proto = obj_with(vm, Cls.Object, parent == null ? vm.object_proto : parent);
+    let c = native_new(vm, name, argc, ctor == null ? _illegal_ctor : ctor);
+    link_ctor(c, proto);
+    if parent != null { let i = own_find(parent, k_constructor); if i >= 0 && is_obj(parent.slots[i]) { set_proto(c, as_obj(parent.slots[i])); } }
+    global_set(vm, name, js_obj(c));
+    tag(proto, name);
+    return proto;
+}
+fn jb_ctor(proto: *Obj) -> *Obj { return as_obj(proto.slots[own_find(proto, k_constructor)]); }
+fn jb_consts(o: *Obj, names: str, first: i32) {  // numbered constants on a constructor and its prototype
+    var i = 0; var v = first;
+    while i < names.len {
+        var j = i; while j < names.len && names[j] != ' ' { j++; }
+        if names[i..j] != "_" { def(o, atom(names[i..j]), js_int(v), Pa.Enum); def(jb_ctor(o), atom(names[i..j]), js_int(v), Pa.Enum); }
+        v++; i = j + 1;
+    }
+}
+fn jb_word(s: str, i: *i32) -> str {             // next word of a list separated by spaces, "" at the end
+    while *i < s.len && is_space(s[*i]) { (*i)++; }
+    let a = *i;
+    while *i < s.len && !is_space(s[*i]) { (*i)++; }
+    return s[a..*i];
+}
+
+// ---- wrappers of nodes ---------------------------------------------------------------------------------------
+fn js_wrap(vm: *Vm, n: *Node) -> Val {
+    if n == null { return js_null(); }
+    if n.wrapper != null { return js_obj(n.wrapper as *Obj); }
+    var p = 0;
+    match n.type_ {
+        NodeType.Element => {
+            p = Jp.Element;
+            if n.ns == Ns.Svg { p = Jp.SVGElement; }
+            else if n.ns == Ns.Html {
+                if n.tag < Tag.Last && jb.tag_proto[n.tag] != null { return _wrapper(vm, n, jb.tag_proto[n.tag]); }
+                p = str_find_char(name_of(n.tag), '-', 0) > 0 || n.tag < Tag.Last ? Jp.HTMLElement : Jp.Unknown;
+            }
+        }
+        NodeType.Text => { p = Jp.Text; }
+        NodeType.Comment => { p = Jp.Comment; }
+        NodeType.Document => { p = Jp.Document; }
+        NodeType.Doctype => { p = Jp.Doctype; }
+        NodeType.Instruct => { p = Jp.CharacterData; }
+        else => { p = n.host != null ? Jp.Shadow : Jp.Fragment; }
+    }
+    return _wrapper(vm, n, jb.proto[p]);
+}
+fn _wrapper(vm: *Vm, n: *Node, proto: *Obj) -> Val {
+    let o = obj_with(vm, Hc.Node, proto);
+    o.data = n; n.wrapper = o;
+    if is_tag(n, Tag.Form) || is_tag(n, Tag.Select) { o.c.flags |= OF.HostProps; }      // form.fieldname, select[0]
+    arr_push(jb.keep, js_obj(o));
+    return js_obj(o);
+}
+
+// ---- listeners: stored here because the collector must see them ------------------------------------------------
+enum Lf { Capture = 1, Once = 2, Passive = 4, Handler = 8, FromAttr = 16, Gone = 32 }
+struct JbLis { type_: PKey, f: Val, flags: i32, src: *u8 }   // Handler: onclick and the like. src: the attribute text f was compiled from (or that it replaced)
+struct JbTarget { lis: Vec<JbLis>, busy: i32 }               // busy: being called right now, don't move entries
+fn jb_lis(o: *Obj) -> *JbTarget { return o.aux as *JbTarget; }
+fn _trace_target(o: *Obj) { let t = jb_lis(o); if t != null { for &l in t.lis.items() { gc_mark(l.type_); gc_mark_val(l.f); } } if o.c.cls == Hc.Target { gc_mark(o.data as *Cell); } }
+fn _finish_target(o: *Obj) { let t = jb_lis(o); if t != null { t.lis.free(); free(t); o.aux = 0; } }
+
+fn _mark_all() {
+    let b = jb;
+    if b == null { return; }
+    for s in b.keys { gc_mark(s as *Cell); }
+    gc_mark(b.event as *Cell); gc_mark(b.keep as *Cell); gc_mark(b.natives as *Cell); gc_mark(b.hooks as *Cell); gc_mark(b.records as *Cell);
+    for o in b.proto { gc_mark(o as *Cell); }
+    for o in b.tag_proto { gc_mark(o as *Cell); }
+    for &t in b.timers.items() { gc_mark_val(t.f); gc_mark_val(t.args); }
+    for &f in b.frames.items() { gc_mark_val(f.f); }
+    for &c in b.customs.items() { gc_mark_val(c.ctor); gc_mark_val(c.proto); for v in c.on { gc_mark_val(v); } }
+}
+fn _room_left() { if !gc_can(8 << 20) && gc_full != null { gc_full(); } }       // for dom_room
+fn jb_begin(p: *Page, vm: *Vm) {
+    dom_room = _room_left;
+    jb = new Bind { p: p, vm: vm };
+    p.js = jb;
+    gc_tracer(_mark_all);
+    jb.keep = arr_new(vm, 0); jb.natives = obj_new(vm); jb.hooks = obj_new(vm);
+    for c in [Hc.Node, Hc.Window, Hc.Target] { vm.classes[c].trace = _trace_target; vm.classes[c].finish = _finish_target; }
+    for i in 0..Jk.Last { let s = sym_new(str_empty); s.c.flags |= Sf.Private; jb.keys[i] = s; }
+    let ex = jb_iface(vm, "DOMException", vm.error_proto, _dom_exception, 0);
+    jb.proto[Jp.DomException] = ex;
+    for i, s in _DOM_ERRORS {                    // DOMException.NOT_FOUND_ERR and the like
+        if s.len == 0 { continue; }
+        var sb: StrBuf;
+        let t = s[..s.len - 5];
+        for j, c in t { if j > 0 && c < 'a' && t[j - 1] >= 'a' { sb.add_byte('_'); } sb.add_byte(to_upper(c)); }
+        sb.add("_ERR");
+        jb_consts(ex, sb.str(), i);
+        sb.free();
+    }
+}
+
+// ---- running scripts as tasks ------------------------------------------------------------------------------------
+fn jb_log(level: i32, s: str) { let vm = jb.vm; if vm.on_log != null { vm.on_log(vm, level, s); } }
+var jb_error_event: fn(*Vm, Val, str, str, i32) -> bool;     // (error, message, file, line) → window.onerror; true: handled. Set by events.tlw
+// Takes the pending exception and tells window.onerror and the console about it.
+fn jb_report(vm: *Vm) {
+    let e = vm.exc;
+    vm.exc = undef();
+    if vm.stop { return; }
+    if !gc_can(4096) { jb.starved = true; return; }
+    var sb: StrBuf; defer sb.free();
+    error_text(vm, e, &sb);
+    var line = 0; var file: str = "";
+    // the first "(file:line)" or "at file:line" of the stack
+    let t = sb.str();
+    let k = str_find(t, "\n", 0);
+    if k >= 0 {
+        var end = str_find_char(t, '\n', k + 1);
+        if end < 0 { end = t.len; }
+        var row = str_trim(t[k + 1..end]);
+        if row.len > 0 && row[row.len - 1] == ')' { row = row[max(str_rfind_char(row, '(') + 1, 0)..row.len - 1]; } else if str_starts(row, "at ") { row = row[3..]; }
+        let c = str_rfind_char(row, ':');
+        if c > 0 { var ok = false; line = parse_int(row[c + 1..], &ok); file = ok ? row[..c] : row; }
+    }
+    if !jb.reporting && jb_error_event != null {
+        jb.reporting = true;
+        var first = k >= 0 ? t[..k] : t;
+        var m: StrBuf; format(&m, str_starts(first, "Uncaught ") ? "" : "Uncaught ", first);
+        let done = jb_error_event(vm, e, m.str(), file, line);
+        m.free();
+        jb.reporting = false;
+        if done { return; }
+    }
+    var m: StrBuf; format(&m, str_starts(t, "Uncaught ") ? "" : "Uncaught ", t);
+    jb_log(2, m.str());
+    m.free();
+}
+// Enter before running script code from the outside, leave afterwards: when the outermost task ends the microtasks run.
+fn jb_enter() { if jb.depth == 0 { jb.began = time_us(); } jb.depth++; }
+// A <style> gets its rules again when its children change. Not at once: libraries add hundreds of pieces of text.
+fn jb_style_text(n: *Node) {                     // n: the parent of the text that changed
+    if !is_style(n) || (n.flags & NF.InDoc) == 0 || n.doc != jb.p.doc { return; }
+    for s in jb.styles.items() { if s == n { return; } }
+    jb.styles.push(n);
+}
+fn jb_restyle() {
+    if jb.styles.len == 0 { return; }
+    for s in jb.styles.items() { if (s.flags & NF.InDoc) != 0 && s.doc == jb.p.doc { page_node_added(jb.p, s); } }
+    jb.styles.clear();
+}
+fn jb_leave(vm: *Vm) {
+    if jb.depth == 1 {
+        run_jobs(vm);
+        for turn in 0..100 { let p = vm.stop ? null : promise_unhandled(vm); if p == null { break; } jb_rejected(vm, p); run_jobs(vm); }
+        if vm.stop { vm.stop = false; vm.exc = undef(); vm.jobs.clear(); vm.job_at = 0; jb_log(2, "This page's script was stopped: it ran for too long"); }
+        jb_restyle();
+    }
+    jb.depth--;
+}
+// Calls f as a task or as part of one; errors are reported, never passed on.
+fn jb_call(vm: *Vm, f: Val, this: Val, args: []Val) -> Val {
+    jb_enter();
+    var r = call(vm, f, this, args);
+    if is_exc(r) { jb_report(vm); r = undef(); }
+    jb_leave(vm);
+    return r;
+}
+fn jb_hook(vm: *Vm, name: str, args: []Val) -> Val {         // calls a function the JavaScript part registered; undefined if there is none
+    let i = own_find(jb.hooks, atom(name));
+    if i < 0 { return undef(); }
+    return call(vm, jb.hooks.slots[i], undef(), args);
+}
+fn jb_has_hook(name: str) -> bool { return own_find(jb.hooks, atom(name)) >= 0; }
+
+// ---- the part of the library written in JavaScript ---------------------------------------------------------------------
+// A source is the body of a function with the parameters N (native helpers) and window. It returns an object with the
+// globals it defines. They are compiled when one of the names is first used.
+fn jb_lib(vm: *Vm, names: str, src: str) {
+    let k = jb.libs.len;
+    jb.libs.push(JbLib { names: names, src: src });
+    var i = 0;
+    loop {
+        let w = jb_word(names, &i);
+        if w.len == 0 { break; }
+        let g = native_new(vm, w, 0, _lib_get); let s = native_new(vm, w, 1, _lib_set);
+        let d = arr_new(vm, 0); arr_push(d, js_int(k)); arr_push(d, js_text(w));
+        func_data(g).data = js_obj(d); func_data(s).data = js_obj(d);
+        def_accessor(vm.global, atom(w), g, s, Pa.Config);
+    }
+}
+fn jb_lib_load(vm: *Vm, k: i32) -> bool {
+    let l = jb.libs.at(k);
+    if l.done { return true; }
+    l.done = true;
+    let f = compile_function(vm, "N, window", l.src, "", 0);
+    if is_exc(f) { return false; }
+    let r = call(vm, f, undef(), [js_obj(jb.natives), js_obj(vm.global)]);
+    if is_exc(r) { return false; }
+    if !is_obj(r) { return true; }
+    let o = as_obj(r);
+    for i in 0..o.shape.n {                      // only where the script has not put something else
+        let key = shape_key(o.shape, i);
+        let at = own_find(vm.global, key);
+        if at >= 0 { let v = vm.global.slots[at]; if (own_attr(vm.global, at) & Pa.Accessor) == 0 || (v.ptr as *Accessor).get == null || func_data((v.ptr as *Accessor).get).native != _lib_get { continue; } own_delete(vm.global, at); }
+        def(vm.global, key, o.slots[i], Pa.Hidden);
+        gc_epoch(vm);
+    }
+    return true;
+}
+fn jb_lib_need(vm: *Vm, name: str) -> bool {      // loads the part that defines name; false: exception
+    for k in 0..jb.libs.len { var i = 0; loop { let w = jb_word(jb.libs.at(k).names, &i); if w.len == 0 { break; } if w == name { return jb_lib_load(vm, k); } } }
+    return true;
+}
+fn gc_epoch(vm: *Vm) { vm.epoch++; }             // the global object changed: cached lookups are out of date
+fn _lib_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let d = as_obj(fn_data(vm));
+    let name = str_atom(as_str(d.elems[1])) as PKey;
+    let k = as_int(d.elems[0]);
+    if jb.libs.at(k).done { return undef(); }
+    if !jb_lib_load(vm, k) { return exc(); }
+    return get(vm, js_obj(vm.global), name);
+}
+fn _lib_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let name = str_atom(as_str(as_obj(fn_data(vm)).elems[1])) as PKey;
+    let at = own_find(vm.global, name);
+    if at >= 0 { own_delete(vm.global, at); }
+    def(vm.global, name, arg(args, 0), Pa.Hidden);
+    gc_epoch(vm);
+    return undef();
+}

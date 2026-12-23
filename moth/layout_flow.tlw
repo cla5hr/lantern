@@ -1,0 +1,537 @@
+// Layout, part 2: sizes, block formatting with margins and floats, absolute positioning,
+// replaced elements.
+import "moth/layout_box.tlw";
+import "moth/layout_text.tlw";
+import "moth/layout_table.tlw";
+import "moth/layout_flex.tlw";
+import "moth/layout_grid.tlw";
+import "moth/layout_ctl.tlw";
+import "moth/layout_cols.tlw";
+import "moth/layout_turn.tlw";
+
+const LAY_HUGE = 1e7;            // sizes are kept below this
+fn lay_sane(v: f64) -> f64 { return v > LAY_HUGE ? LAY_HUGE : v > -LAY_HUGE ? v : v < 0 ? -LAY_HUGE : 0.0; }      // also turns NaN into 0
+
+// ---- lengths. Sizes are border-box sizes; -1 stands for "auto" or "not known" ------------------------
+fn _edge(l: *Len, base: f64) -> f64 { return l.kind != LenKind.Px ? 0.0 : lay_sane(l.pct != 0 ? len_of(l, max(base, 0.0)) : l.px); }
+fn lay_edges(b: *Box, cbw: f64) {                // auto margins count as 0 here
+    let s = b.style;
+    for i in 0..4 { b.m[i] = _edge(&s.margin[i], cbw); b.p[i] = max(_edge(&s.padding[i], cbw), 0.0); b.b[i] = s.border_width[i]; }
+    if b.kind == Bk.Table && s.border_collapse { for i in 0..4 { b.p[i] = 0; } }
+}
+fn lay_hpb(b: *Box) -> f64 { return b.b[1] + b.b[3] + b.p[1] + b.p[3]; }
+fn lay_vpb(b: *Box) -> f64 { return b.b[0] + b.b[2] + b.p[0] + b.p[2]; }
+// Horizontal border and padding for intrinsic sizes: percentages don't count.
+fn lay_hedge(b: *Box) -> f64 {
+    if b.kind == Bk.Cell { return lay_hpb(b); }
+    let s = b.style;
+    if b.kind == Bk.Table && s.border_collapse { return s.border_width[1] + s.border_width[3]; }
+    return s.border_width[1] + s.border_width[3] + lay_px(&s.padding[1]) + lay_px(&s.padding[3]);
+}
+fn lay_px(l: *Len) -> f64 { return l.kind == LenKind.Px ? lay_sane(l.px) : 0.0; }
+fn lay_hmargin(b: *Box) -> f64 { return lay_px(&b.style.margin[1]) + lay_px(&b.style.margin[3]); }
+
+fn lay_collapsed(b: *Box) -> bool { return b.style.collapse && (b.flags & Bf.Anon) == 0; }
+fn lay_scrolls(b: *Box) -> bool { let o = b.style.overflow_x; return (b.flags & Bf.Clip) != 0 && o != Overflow.Visible && o != Overflow.Clip; }
+fn _is_set(l: *Len, base: f64) -> bool { return l.kind == LenKind.Px && (l.pct == 0 || base >= 0); }
+fn _to_border(b: *Box, v: f64, pb: f64) -> f64 { return b.style.border_box ? max(v, pb) : max(v, 0.0) + pb; }
+fn lay_len_w(b: *Box, l: *Len, base: f64, avail: f64) -> f64 {
+    match l.kind {
+        LenKind.Px => { if l.pct != 0 && base < 0 { return -1; } return _to_border(b, lay_sane(len_of(l, base)), lay_hpb(b)); }
+        LenKind.MinContent => { lay_minmax(b); return b.cmin; }
+        LenKind.MaxContent => { lay_minmax(b); return b.cmax; }
+        LenKind.FitContent => { if l.px == 0 && l.pct == 0 { return lay_fit(b, avail); } if l.pct != 0 && base < 0 { return -1; } return lay_fit(b, max(lay_sane(len_of(l, base)), 0.0) + lay_hpb(b)); }
+        LenKind.Stretch => return avail < 0 ? -1.0 : max(avail, lay_hpb(b)),
+        else => return -1
+    }
+}
+fn lay_len_h(b: *Box, l: *Len, base: f64) -> f64 {
+    if l.kind == LenKind.Stretch && base >= 0 { return max(base - ((b.sflags & 8) != 0 ? 0.0 : b.m[0]) - ((b.sflags & 16) != 0 ? 0.0 : b.m[2]), lay_vpb(b)); }
+    return _is_set(l, base) ? _to_border(b, lay_sane(len_of(l, base)), lay_vpb(b)) : -1.0;
+}
+fn lay_fit(b: *Box, avail: f64) -> f64 { lay_minmax(b); return min(max(b.cmin, avail), b.cmax); }
+fn lay_clamp_w(b: *Box, w: f64, cbw: f64) -> f64 {
+    let s = b.style;
+    var r = w;
+    let avail = cbw - b.m[1] - b.m[3];
+    let mx = lay_len_w(b, &s.max_width, cbw, avail);
+    if mx >= 0 && r > mx { r = mx; }
+    let mn = lay_len_w(b, &s.min_width, cbw, avail);
+    if mn >= 0 && r < mn { r = mn; }
+    if b.kind == Bk.Table { lay_minmax(b); return max(r, b.cmin); }
+    return max(r, lay_hpb(b));
+}
+fn lay_clamp_h(b: *Box, h: f64, cbh: f64) -> f64 {
+    let s = b.style;
+    var r = h;
+    let mx = lay_len_h(b, &s.max_height, cbh);
+    if mx >= 0 && r > mx { r = mx; }
+    var mn = lay_len_h(b, &s.min_height, cbh);
+    if mn < 0 && s.min_height.kind == LenKind.Px && s.min_height.px > 0 { mn = s.border_box ? s.min_height.px as f64 : s.min_height.px + lay_vpb(b); }           // calc(40px + 10%) of nothing
+    if mn >= 0 && r < mn { r = mn; }
+    return max(r, lay_vpb(b));
+}
+fn lay_ratio_h(b: *Box) -> f64 {                 // height from aspect-ratio, for the width b.w
+    let r = b.style.ratio as f64;
+    if r <= 0 { return -1; }
+    return b.style.border_box && !b.style.ratio_auto ? max(b.w / r, lay_vpb(b)) : (b.w - lay_hpb(b)) / r + lay_vpb(b);
+}
+fn lay_ratio_w(b: *Box, h: f64) -> f64 {
+    let r = b.style.ratio as f64;
+    return b.style.border_box && !b.style.ratio_auto ? max(h * r, lay_hpb(b)) : (h - lay_vpb(b)) * r + lay_hpb(b);
+}
+// The height if it is known before the contents are laid out, else -1.
+fn lay_known_h(b: *Box, fh: f64, cbh: f64) -> f64 {
+    if fh >= 0 { return fh; }
+    let h = lay_len_h(b, &b.style.height, cbh);
+    if h >= 0 { return lay_clamp_h(b, h, cbh); }
+    let r = lay_ratio_h(b);
+    return r >= 0 && b.kind != Bk.Table ? lay_clamp_h(b, r, cbh) : -1.0;
+}
+// The height inside of b as far as styles alone tell, or -1: for asking before anything has been laid out.
+// limit: a greatest height will do as well.
+fn lay_styled_h(b: *Box, limit: bool) -> f64 {
+    let s = b.style; let base = b.alt == null && (s.height.pct != 0 || s.max_height.pct != 0 || s.min_height.pct != 0) ? lay_room_h(b, false) : -1.0;
+    var h = _styled(s, &s.height, base); let mx = _styled(s, &s.max_height, base);
+    if h < 0 { if !limit || mx < 0 { return -1.0; } h = mx; } else if mx >= 0 { h = min(h, mx); }
+    return max(h, _styled(s, &s.min_height, base));
+}
+fn _styled(s: *Style, l: *Len, base: f64) -> f64 {
+    if !_is_set(l, base) { return -1.0; }
+    let v = lay_sane(len_of(l, base));
+    return max(s.border_box ? v - s.border_width[0] - s.border_width[2] - lay_px(&s.padding[0]) - lay_px(&s.padding[2]) : v, 0.0);
+}
+fn lay_room_h(b: *Box, limit: bool) -> f64 {     // the same for what b stands in
+    let p = b.parent;
+    if p == null || lay_deep() { return -1.0; }
+    if p.parent == null { return lay.vh; }
+    if p.kind == Bk.Inline || ((p.flags & Bf.Anon) != 0 && p.kind == Bk.Block) { return lay_room_h(p, limit); }
+    if p.kind == Bk.Cell || p.kind == Bk.Row || p.kind == Bk.RowGroup { return -1.0; }
+    let s = p.style; let h = lay_styled_h(p, limit);
+    if h >= 0 && p.kind == Bk.Flex && s.flex_lines > 1 && s.flex_wrap >= 3 && s.flex_dir < FlexDir.Column { return max((h - lay_sane(len_of(&s.row_gap, h)) * (s.flex_lines - 1)) / s.flex_lines, 0.0); }
+    return h;
+}
+fn lay_kids_cbh(b: *Box, fh: f64, cbh: f64) -> f64 {      // what percentage heights of the children refer to
+    if b.kind == Bk.Block && (b.flags & Bf.Anon) != 0 && fh < 0 { return cbh; }
+    let h = lay_known_h(b, (b.flags & Bf.Loose) != 0 ? -1.0 : fh, cbh);
+    if h < 0 && lay.quirks && b.node != null && (b.node == lay.doc.html || b.node == lay.doc.body) { return cbh; }
+    return h < 0 ? -1.0 : max(h - lay_vpb(b), 0.0);
+}
+fn lay_final_h(b: *Box, natural: f64, fh: f64, cbh: f64) -> f64 {
+    if fh >= 0 { return max(fh, lay_vpb(b)); }
+    var h = lay_len_h(b, &b.style.height, cbh);
+    if h < 0 { h = lay_sealed_h(b) ? lay_vpb(b) + lay_inner_h(b) : natural; if b.style.ratio > 0 { let r = lay_ratio_h(b); if (b.flags & Bf.Clip) != 0 || r > h { h = r; } } }
+    if b.kind == Bk.Cell { h = max(h, natural); }
+    return lay_clamp_h(b, h, cbh);
+}
+// contain: size, container-type: the size must not depend on what is inside.
+fn lay_sealed_w(b: *Box) -> bool { let s = b.style; return (s.contain & 3) != 0 || s.cont != 0; }
+// What stands in for the contents then (contain-intrinsic-size).
+fn lay_inner_w(b: *Box) -> f64 { let l = &b.style.contain_w; return l.kind == LenKind.Px ? max(lay_sane(l.px), 0.0) : 0.0; }
+fn lay_inner_h(b: *Box) -> f64 { let l = &b.style.contain_h; return l.kind == LenKind.Px ? max(lay_sane(l.px), 0.0) : 0.0; }
+fn lay_sealed_h(b: *Box) -> bool { let s = b.style; return (s.contain & 1) != 0 || s.cont == 2; }
+// How far position: relative moves b.
+fn lay_shift(b: *Box, cbw: f64, cbh: f64, dx: *f64, dy: *f64) {
+    let i = &b.style.inset;
+    if (*i)[3].kind == LenKind.Px { *dx += lay_sane(len_of(&(*i)[3], max(cbw, 0.0))); } else if (*i)[1].kind == LenKind.Px { *dx -= lay_sane(len_of(&(*i)[1], max(cbw, 0.0))); }
+    if _is_set(&(*i)[0], cbh) { *dy += lay_sane(len_of(&(*i)[0], cbh)); } else if _is_set(&(*i)[2], cbh) { *dy -= lay_sane(len_of(&(*i)[2], cbh)); }
+}
+fn lay_rel(b: *Box, cbw: f64, cbh: f64) {
+    if (b.flags & Bf.Rel) == 0 { return; }
+    b.sx = 0; b.sy = 0;
+    lay_shift(b, cbw, cbh, &b.sx, &b.sy);
+    b.x += b.sx; b.y += b.sy;
+}
+
+// ---- intrinsic widths ----------------------------------------------------------------------------------
+// Least and most width of the contents, without edges.
+fn lay_content_w(b: *Box, mn: *f64, mx: *f64) {
+    let s = b.style;
+    if b.kind != Bk.Replaced && lay_sealed_w(b) { *mn = lay_inner_w(b); *mx = *mn; return; }
+    if lay_deep() { return; }
+    match b.kind {
+        Bk.Replaced => { let keep = *b; lay_edges(b, 0.0); lay_replaced(b, -1.0, -1.0, -1.0, -1.0); let v = b.w - lay_hpb(b); *b = keep; *mn = v; *mx = v; }
+        Bk.Flex => lay_flex_minmax(b, mn, mx),
+        Bk.Grid => lay_grid_minmax(b, mn, mx),
+        Bk.Table => { lay_table_minmax(b, mn, mx); if s.table_fixed && s.width.kind == LenKind.Px && s.width.pct != 0 { *mx = max(*mx, LAY_HUGE); } }      // takes whatever room there is
+        else => { if (b.flags & Bf.InlineKids) != 0 { lay_lines_minmax(b, mn, mx); } else { _kids_minmax(b, mn, mx); if lay_in_columns(b) { lay_cols_minmax(b, mn, mx); } } }
+    }
+}
+fn lay_minmax(b: *Box) {
+    if (b.flags & Bf.Sized) != 0 { return; }
+    b.flags |= Bf.Sized;
+    let s = b.style;
+    var mn = 0.0; var mx = 0.0;
+    if lay_orth(b) { mn = turn_across(b); mx = mn; } else { lay_content_w(b, &mn, &mx); }
+    let e = lay_hedge(b);
+    mn = lay_sane(mn) + e; mx = max(lay_sane(mx) + e, mn);
+    if s.ratio > 0 && s.height.kind == LenKind.Px && s.height.pct == 0 && b.kind != Bk.Replaced && b.kind != Bk.Table {          // the height decides
+        let ve = s.border_width[0] + s.border_width[2] + lay_px(&s.padding[0]) + lay_px(&s.padding[2]);
+        let h = s.border_box ? max(s.height.px as f64, ve) : s.height.px + ve;
+        let w = s.border_box && !s.ratio_auto ? max(h * s.ratio, e) : (h - ve) * s.ratio + e;
+        mx = s.min_width.kind == LenKind.Auto && !lay_scrolls(b) ? max(w, mn) : w; mn = mx;
+    }
+    b.cmin = mn; b.cmax = mx;
+    let pct = s.width.kind == LenKind.Px && s.width.pct != 0;
+    if s.width.kind == LenKind.Px && !pct && b.kind != Bk.Cell { let w = s.border_box ? max(s.width.px as f64, e) : max(s.width.px as f64, 0.0) + e; mx = w; mn = b.kind == Bk.Table ? max(w, mn) : w; mx = mn; }
+    else if s.width.kind == LenKind.MinContent { mx = mn; }
+    else if s.width.kind == LenKind.MaxContent { mn = mx; }
+    if b.kind == Bk.Replaced && (pct || (s.max_width.kind == LenKind.Px && s.max_width.pct != 0)) { mn = e; }
+    if s.max_width.kind == LenKind.Px && s.max_width.pct == 0 { let w = s.border_box ? max(s.max_width.px as f64, e) : s.max_width.px + e; mn = min(mn, w); mx = min(mx, w); }
+    if s.min_width.kind == LenKind.Px && (s.min_width.pct == 0 || s.min_width.px > 0) { let w = s.border_box ? max(s.min_width.px as f64, e) : s.min_width.px + e; mn = max(mn, w); mx = max(mx, w); }
+    b.minw = mn; b.maxw = mx;
+}
+fn _kids_minmax(b: *Box, mn: *f64, mx: *f64) {
+    var fl = 0.0;                                // floats standing side by side
+    for var c = b.first; c != null; c = c.next {
+        if (c.flags & Bf.Abs) != 0 { continue; }
+        lay_minmax(c);
+        let e = lay_hmargin(c);
+        *mn = max(*mn, c.minw + e);
+        if (c.flags & Bf.Float) != 0 { if c.style.clear != 0 { fl = 0; } fl += max(c.maxw + e, 0.0); *mx = max(*mx, fl); }
+        else { if c.style.clear != 0 { fl = 0; } *mx = max(*mx, c.maxw + e + ((c.flags & Bf.Bfc) != 0 ? fl : 0.0)); }
+    }
+}
+
+// ---- one block formatting context ------------------------------------------------------------------------
+// Coordinates here are relative to the border box of the root of the context. Margins that
+// may still collapse are collected in pos/neg; `open` are the boxes whose top edge depends
+// on them, `wait` the floats inside those. flow_resolve settles all of them.
+struct Flt { x0: f64, y0: f64, x1: f64, y1: f64, right: bool }
+struct Wait { box: *Box, x0: f64, x1: f64, px: f64, cbh: f64 }        // px: x of its parent
+struct Flow {
+    fl: Vec<Flt>, y: f64, pos: f64, neg: f64, forced: bool, force: f64,       // forced: the next top edge is at `force` (clearance)
+    open: Vec<*Box>, wait: Vec<Wait>, lb: f64, rb: f64, ftop: f64, fin: bool,
+    clamp: i32, lines: i32, cut: f64             // line-clamp: how many lines there may be, how many there are, the lower edge of the last one
+}
+fn flow_free(f: *Flow) { f.fl.free(); f.open.free(); f.wait.free(); }
+fn flow_margin(f: *Flow, m: f64) { if m >= 0 { f.pos = max(f.pos, m); } else { f.neg = min(f.neg, m); } }
+fn flow_here(f: *Flow) -> f64 { return f.forced ? f.force : f.y + f.pos + f.neg; }
+fn flow_resolve(f: *Flow) {
+    f.y = flow_here(f);
+    f.pos = 0; f.neg = 0; f.forced = false;
+    _settle(f, f.y);
+}
+fn _settle(f: *Flow, y: f64) {
+    for b in f.open.items() { b.y = y; b.flags &= ~Bf.Open; }
+    f.open.clear();
+    for &w in f.wait.items() { flow_float(f, w.box, y, w.x0, w.x1); w.box.x -= w.px; w.box.y -= y; lay_rel(w.box, w.x1 - w.x0, w.cbh); }
+    f.wait.clear();
+}
+// The end of the contents: settles what is still open, returns the lower edge with the last margin.
+fn flow_settle(f: *Flow) -> f64 { if f.open.len > 0 || f.wait.len > 0 { _settle(f, flow_here(f)); } return flow_here(f); }
+// Free space between y and y+h, inside *l..*r.
+fn flow_edges(f: *Flow, y: f64, h: f64, l: *f64, r: *f64) {
+    if y >= f.lb && y >= f.rb { return; }
+    let e = max(h, 0.01);
+    for &q in f.fl.items() {
+        if q.y1 <= y || q.y0 >= y + e { continue; }
+        if q.right { if q.x0 < *r { *r = q.x0; } } else if q.x1 > *l { *l = q.x1; }
+    }
+}
+fn flow_next(f: *Flow, y: f64) -> f64 {          // the next lower edge of a float below y; y if there is none
+    var n = 1e18;
+    for &q in f.fl.items() { if q.y1 > y && q.y1 < n { n = q.y1; } }
+    return n < 1e18 ? n : y;
+}
+fn flow_clear(f: *Flow, which: i32) -> f64 { return max((which & 1) != 0 ? f.lb : 0.0, (which & 2) != 0 ? f.rb : 0.0); }
+// Finds the place of a float whose size is known; x0..x1 is its container. Sets c.x, c.y.
+fn flow_float(f: *Flow, c: *Box, top: f64, x0: f64, x1: f64) {
+    let right = c.style.float_ == Float.Right;
+    let w = max(c.m[3] + c.w + c.m[1], 0.0); let h = c.m[0] + c.h + c.m[2];
+    var y = max(top, f.ftop);
+    if c.style.clear != 0 { y = max(y, flow_clear(f, c.style.clear)); }
+    var l = x0; var r = x1;
+    loop {
+        l = x0; r = x1;
+        flow_edges(f, y, h, &l, &r);
+        if r - l >= w - 0.01 || (l <= x0 && r >= x1) { break; }
+        let n = flow_next(f, y);
+        if n <= y { break; }
+        y = n;
+    }
+    let x = right ? max(r, x0) - w : l;
+    c.x = x + c.m[3]; c.y = y + c.m[0];
+    f.ftop = y;
+    if h > 0 && w > 0 { f.fl.push(Flt { x0: x, y0: y, x1: x + w, y1: y + h, right: right }); }
+    if right { f.rb = max(f.rb, y + h); } else { f.lb = max(f.lb, y + h); }
+}
+// Chooses the width of a float, inline-block or the like and lays it out.
+fn lay_shrink(c: *Box, cbw: f64, cbh: f64, avail: f64, fin: bool) {
+    lay_edges(c, cbw);
+    if c.kind == Bk.Replaced { lay_replaced(c, cbw, cbh, -1.0, -1.0); return; }
+    var w = lay_len_w(c, &c.style.width, cbw, avail - c.m[1] - c.m[3]);
+    if w < 0 && c.style.ratio > 0 { let h = lay_len_h(c, &c.style.height, cbh); if h >= 0 { w = lay_ratio_w(c, lay_clamp_h(c, h, cbh)); } }
+    if w < 0 { w = lay_fit(c, avail - c.m[1] - c.m[3]); }
+    lay_box(c, lay_clamp_w(c, w, cbw), -1.0, cbh, fin);
+}
+fn lay_float(f: *Flow, p: *Box, c: *Box, cx: f64, cw: f64, cbh: f64) {      // p: the block that contains it
+    lay_shrink(c, cw, cbh, cw, f.fin);
+    if (p.flags & Bf.Open) != 0 { f.wait.push(Wait { box: c, x0: cx, x1: cx + cw, px: p.x, cbh: cbh }); return; }
+    flow_float(f, c, flow_here(f), cx, cx + cw);
+    c.x -= p.x; c.y -= p.y;
+    lay_rel(c, cw, cbh);
+}
+
+fn _auto_margins(c: *Box, room: f64) {  // room: container width minus the border box
+    let s = c.style;
+    let la = s.margin[3].kind == LenKind.Auto; let ra = s.margin[1].kind == LenKind.Auto;
+    if la && ra { c.m[3] = max(room / 2, 0.0); c.m[1] = max(room - c.m[3], 0.0); }
+    else if la { c.m[3] = max(room - c.m[1], 0.0); }
+    else if ra { c.m[1] = max(room - c.m[3], 0.0); }
+    else if c.parent != null && c.parent.style.rtl && (c.flags & Bf.InlineLevel) == 0 { c.m[3] = room - c.m[1]; }          // stands at the right
+}
+// Lays out one child of a block container and moves the flow on. cx, cw: content box of p.
+fn lay_child(f: *Flow, p: *Box, c: *Box, cx: f64, cw: f64, cbh: f64) {
+    if (c.flags & Bf.Abs) != 0 { c.sx = cx - p.x + (p.style.rtl ? cw : 0.0); c.sy = (p.flags & Bf.Open) != 0 ? 0.0 : flow_here(f) - p.y; c.sflags = 0; return; }
+    if (c.flags & Bf.Float) != 0 { lay_float(f, p, c, cx, cw, cbh); return; }
+    lay_edges(c, cw);
+    if c.style.clear != 0 {
+        if f.wait.len > 0 { flow_resolve(f); }
+        let to = flow_clear(f, c.style.clear);
+        if to > f.y + max(f.pos, max(c.m[0], 0.0)) + min(f.neg, min(c.m[0], 0.0)) && !f.forced { if f.open.len > 0 { flow_resolve(f); } f.forced = true; f.force = to; }
+    }
+    if c.style.height.kind == LenKind.Stretch || c.style.min_height.kind == LenKind.Stretch {          // margins that collapse with those of the parent don't make it smaller
+        var z = c.next; while z != null && lay_out_of_flow(z) { z = z.next; }
+        c.sflags = ((p.flags & Bf.Open) != 0 ? 8 : 0) | (z == null && (p.flags & Bf.Bfc) == 0 && p.b[2] + p.p[2] == 0 ? 16 : 0);
+    }
+    if (c.flags & Bf.Bfc) != 0 || c.kind != Bk.Block { _separate(f, p, c, cx, cw, cbh); } else { _block(f, p, c, cx, cw, cbh); }
+    c.x -= p.x;
+    if (c.flags & Bf.Open) != 0 { c.flags &= ~Bf.Open; c.y = 0; } else { c.y -= p.y; }
+    lay_rel(c, cw, cbh);
+}
+// A child with a formatting context of its own: stands beside floats.
+fn _separate(f: *Flow, p: *Box, c: *Box, cx: f64, cw: f64, cbh: f64) {
+    flow_margin(f, c.m[0]);
+    flow_resolve(f);
+    let s = c.style;
+    let free = f.y >= f.lb && f.y >= f.rb;       // no floats here
+    let rep = c.kind == Bk.Replaced; let shrink = c.kind == Bk.Table || lay_button(c);
+    var y = f.y; var h = 0.0; var tries = 0;
+    loop {
+        var l = cx; var r = cx + cw;
+        if !free { flow_edges(f, y, h, &l, &r); }
+        let beside = l > cx || r < cx + cw;
+        let ml = l > cx ? max(c.m[3], l - cx) : c.m[3]; let mr = r < cx + cw ? max(c.m[1], cx + cw - r) : c.m[1];          // a margin may lie under a float
+        let room = cw - ml - mr;
+        var w = -1.0;
+        if rep { lay_replaced(c, cw, cbh, -1.0, -1.0); w = c.w; }
+        else {
+            w = lay_len_w(c, &s.width, cw, room);
+            if w < 0 && s.ratio > 0 { let h2 = lay_len_h(c, &s.height, cbh); if h2 >= 0 { w = lay_ratio_w(c, lay_clamp_h(c, h2, cbh)); } }
+            if w < 0 { w = shrink || lay_orth(c) ? lay_fit(c, room) : room; }
+            w = lay_clamp_w(c, w, cw);
+        }
+        tries++;
+        if beside && tries < 200 && (!rep && !shrink && s.width.kind == LenKind.Auto ? _least(c) : w) > room + 0.01 { let n = flow_next(f, y); if n > y { y = n; continue; } }
+        if !rep { lay_box(c, w, -1.0, cbh, f.fin); }
+        if !free && tries < 200 && c.h > h {     // floats further down may still be in the way
+            var l2 = cx; var r2 = cx + cw;
+            flow_edges(f, y, c.h, &l2, &r2);
+            if l2 > l || r2 < r { h = c.h; continue; }
+        }
+        if beside && (ml > c.m[3] || mr > c.m[1]) { c.x = cx + ml; } else { _auto_margins(c, cw - c.w); c.x = cx + c.m[3]; }
+        break;
+    }
+    c.y = y;
+    f.y = y + c.h;
+    flow_margin(f, c.m[2]);
+}
+// Height b would have if nothing but its contents asked for any.
+fn lay_natural_h(b: *Box) -> f64 {
+    if lay_orth(b) { return turn_along(b); }
+    var y = b.b[0] + b.p[0];
+    if (b.flags & Bf.InlineKids) != 0 {
+        for &l in b.lines { y = max(y, l.y + l.h); }
+        for &it in b.items { if it.kind == It.Float { y = max(y, it.box.y + it.box.h + it.box.m[2]); } }
+    } else { for var c = b.first; c != null; c = c.next { if (c.flags & Bf.Abs) == 0 { y = max(y, c.y + c.h + max(c.m[2], 0.0)); } } }
+    return y + b.p[2] + b.b[2];
+}
+fn lay_button(b: *Box) -> bool { return is_tag(b.node, Tag.Button) && (b.flags & Bf.Pseudo) == 0; }
+fn _least(c: *Box) -> f64 { lay_minmax(c); return c.minw; }
+
+fn _block(f: *Flow, p: *Box, c: *Box, cx: f64, cw: f64, cbh: f64) {
+    let s = c.style;
+    var w = lay_len_w(c, &s.width, cw, cw - c.m[1] - c.m[3]);
+    if w < 0 && s.ratio > 0 { let h = lay_len_h(c, &s.height, cbh); if h >= 0 { w = lay_ratio_w(c, lay_clamp_h(c, h, cbh)); } }
+    if w < 0 { w = cw - c.m[1] - c.m[3]; }
+    w = lay_clamp_w(c, w, cw);
+    _auto_margins(c, cw - w);
+    c.x = cx + c.m[3]; c.w = w;
+    flow_margin(f, c.m[0]);
+    f.open.push(c); c.flags |= Bf.Open;
+    let top = c.b[0] + c.p[0]; let bottom = c.b[2] + c.p[2];
+    if top > 0 { flow_resolve(f); f.y += top; }
+    let kx = c.x + c.b[3] + c.p[3]; let kw = max(w - lay_hpb(c), 0.0);
+    let kh = lay_kids_cbh(c, -1.0, cbh);
+    _contents(f, c, kx, kw, kh);
+    let known = lay_len_h(c, &s.height, cbh);
+    if (c.flags & Bf.Open) != 0 {                // nothing inside so far
+        let h = lay_final_h(c, top + bottom, -1.0, cbh);
+        if h > 0 || f.forced { flow_resolve(f); }
+        else {
+            c.h = 0;
+            if (p.flags & Bf.Open) == 0 { _settle(f, flow_here(f)); } else { f.open.pop(); }
+            flow_margin(f, c.m[2]);
+            lay_baselines(c);
+            return;
+        }
+    }
+    if known < 0 && bottom > 0 { flow_resolve(f); }
+    let natural = f.y - c.y + bottom;
+    c.h = lay_final_h(c, natural, -1.0, cbh);
+    if known >= 0 || c.h != natural { f.pos = 0; f.neg = 0; f.forced = false; }
+    f.y = c.y + c.h;
+    flow_margin(f, c.m[2]);
+    lay_baselines(c);
+}
+fn _contents(f: *Flow, c: *Box, kx: f64, kw: f64, kh: f64) {
+    if lay_deep() { return; }
+    if (c.flags & Bf.InlineKids) != 0 { lay_lines(f, c, kx, kw, kh); }
+    else { for var k = c.first; k != null; k = k.next { lay_child(f, c, k, kx, kw, kh); } }
+    if (c.flags & Bf.Marker) != 0 && c.lines.len == 0 && c.first == null {       // an empty list item is still one line high
+        flow_resolve(f);
+        c.base1 = lay_strut_base(c); c.base2 = c.base1;
+        f.y += lay_line_h(c.style, c.font);
+    }
+}
+fn lay_baselines(c: *Box) {
+    if (c.flags & Bf.InlineKids) != 0 || c.first == null { return; }              // lay_lines did it
+    c.base1 = -1; c.base2 = -1;
+    for var k = c.first; k != null; k = k.next { if !lay_out_of_flow(k) && k.base1 >= 0 && (k.flags & Bf.Legend) == 0 { c.base1 = k.y + k.base1; break; } }
+    for var k = c.last; k != null; k = k.prev {
+        if lay_out_of_flow(k) { continue; }
+        if k.kind == Bk.Block && (k.flags & Bf.Clip) != 0 { c.base2 = k.y + k.h + k.m[2]; break; }      // boxes that scroll sit on the line with their bottom margin edge
+        if k.base2 >= 0 { c.base2 = k.y + k.base2; break; }
+    }
+}
+
+// ---- boxes that lay out their contents on their own ------------------------------------------------------
+// Lays out b with the border-box width w. fh: height decided by the parent (or -1); cbh: height
+// that percentages refer to (or -1). lay_edges(b) was called before. Sets b.h and the baselines.
+// fin false: only the height is of interest; a call with fin true follows. fh -2: as -1, but for contents measured without a height of their own.
+fn lay_box(b: *Box, w: f64, fh: f64, cbh: f64, fin: bool) {
+    if b.fr != b.wm { turn_lay(b, w, fh, cbh, fin); return; }
+    if b.kw == w && b.kh == fh && b.kcbh == cbh && (b.kfin || !fin) { return; }
+    b.w = w;
+    if !fin {                                    // measured before? After far too much measuring the last answer has to do: boxes nested deeply with sizes that differ at every level
+        for i in 0..min(b.mn, 6) { let q = &b.known.a[i]; if q.w == w && q.fh == fh && q.cbh == cbh { _recall(b, q); return; } }
+        lay.tries++;
+        if b.mn > 0 && lay.tries > lay.boxes * 50 + 20000 { _recall(b, &b.known.a[(b.mn - 1) % 6]); return; }
+    }
+    b.base1 = -1; b.base2 = -1;
+    if lay_deep() { b.h = lay_final_h(b, lay_vpb(b), fh, cbh); return; }
+    match b.kind {
+        Bk.Flex => lay_flex(b, fh, cbh, fin),
+        Bk.Grid => lay_grid(b, fh, cbh, fin),
+        Bk.Table => lay_table(b, fh, cbh, fin),
+        Bk.Replaced => lay_replaced(b, w, cbh, w, fh),
+        else => { if lay_in_columns(b) { lay_cols(b, fh, cbh, fin); } else { _root_block(b, fh, cbh, fin); } }
+    }
+    if lay_button(b) && b.kind == Bk.Block { let spare = b.h - lay_natural_h(b); if spare > 0 { lay_move_contents(b, floor(spare / 2)); } }
+    b.kw = w; b.kh = fh; b.kcbh = cbh; b.kfin = fin;
+    if !fin || fh < 0 {
+        if b.known == null { b.known = arena_new(&lay.arena, null as *Heights); }
+        b.known.a[b.mn % 6] = Height { w: w, fh: fh, cbh: cbh, h: b.h, base1: b.base1, base2: b.base2 }; b.mn = b.mn == 11 ? 6 : b.mn + 1;
+    }
+}
+fn _recall(b: *Box, q: *Height) { b.h = q.h; b.base1 = q.base1; b.base2 = q.base2; b.kw = -1; }
+fn _root_block(b: *Box, fh: f64, cbh: f64, fin: bool) {
+    var f: Flow;
+    f.fin = fin; f.clamp = b.style.line_clamp;
+    let x = b.x; let y = b.y;                    // b's own place may already be known: its coordinates are the origin here
+    b.x = 0; b.y = 0;
+    f.y = b.b[0] + b.p[0];
+    let kx = b.b[3] + b.p[3]; let kw = max(b.w - lay_hpb(b), 0.0);
+    b.gy = 0;
+    var kh = lay_kids_cbh(b, fh, cbh);
+    if b.first != null && (b.first.flags & Bf.Legend) != 0 {      // <legend> sits on the upper border of its <fieldset>
+        let g = b.first;
+        lay_shrink(g, kw, kh, kw, fin);
+        let gh = g.m[0] + g.h + g.m[2];
+        g.x = kx + (g.style.margin[3].kind == LenKind.Auto ? max(kw - g.w, 0.0) / 2 : g.m[3]); g.y = g.m[0] + max((b.b[0] - gh) / 2, 0.0);
+        b.gy = max((gh - b.b[0]) / 2, 0.0);
+        f.y = max(gh, b.b[0]) + b.p[0];
+        for var k = g.next; k != null; k = k.next { lay_child(&f, b, k, kx, kw, kh); }
+    } else { _contents(&f, b, kx, kw, kh); }
+    lay_baselines(b);
+    var end = max(flow_settle(&f), max(f.lb, f.rb));
+    if f.cut > 0 { end = f.cut; }                // what follows is still there, but only to be cut off
+    b.h = lay_final_h(b, end + b.b[2] + b.p[2], fh, cbh);
+    b.x = x; b.y = y;
+    flow_free(&f);
+}
+
+// ---- absolute and fixed boxes ------------------------------------------------------------------------------
+fn lay_holds_fixed(p: *Box) -> bool { let s = p.style; return p.kind != Bk.Inline && (s.moved || s.nfilter > 0 || s.nbackdrop > 0 || (s.contain & 12) != 0 || s.cont != 0); }
+fn _find_cb(b: *Box) -> *Box {                   // null: the window or the start of the page
+    var p = b.parent;
+    let fixed = (b.flags & Bf.Fixed) != 0;
+    while p != null && p.parent != null {
+        if (!fixed && (p.flags & (Bf.Rel | Bf.Abs | Bf.Sticky)) != 0) || lay_holds_fixed(p) { return p; }
+        p = p.parent;
+    }
+    return null;
+}
+fn lay_absolutes(l: *Lay) { for var b = l.abs; b != null; b = b.anext { _absolute(l, b); } }
+fn _absolute(l: *Lay, b: *Box) {
+    let s = b.style;
+    b.cb = _find_cb(b);
+    let cb = b.cb;
+    var ox = 0.0; var oy = 0.0; var cw = l.vw; var ch = l.vh;            // the padding box of cb, relative to lay_base(b)
+    if cb != null && cb.kind == Bk.Inline {
+        let c = lay_block_of(cb);
+        if cb.f1 > cb.f0 && c.frags.len >= cb.f1 {
+            let a = &c.frags[cb.f0]; var z = a;
+            for i in cb.f0..cb.f1 { if c.frags[i].box == cb { z = &c.frags[i]; } }
+            ox = a.x + cb.b[3]; oy = a.y + cb.b[0];
+            cw = max(z.x + z.w - cb.b[1] - ox, 0.0); ch = max(z.y + z.h - cb.b[2] - oy, 0.0);
+        }
+    } else if cb != null { ox = cb.b[3]; oy = cb.b[0]; cw = max(cb.w - cb.b[1] - cb.b[3], 0.0); ch = max(cb.h - cb.b[0] - cb.b[2], 0.0); if cb.kind == Bk.Table { oy += cb.gy; ch = max(cb.gh - cb.b[0] - cb.b[2], 0.0); } }
+    if b.area != null && cb != null && cb == b.parent { ox += b.area.x; oy += b.area.y; cw = b.area.w; ch = b.area.h; }
+    // static position, from the containing block's padding box
+    var sx = b.sx; var sy = b.sy;
+    var q = lay_block_of(b);
+    let stop = cb != null && cb.kind == Bk.Inline ? lay_block_of(cb) : cb;
+    while q != null && q != stop { sx += q.x; sy += q.y; q = lay_base(q); }
+    sx -= ox; sy -= oy;
+
+    lay_edges(b, cw);
+    let la = s.inset[3].kind == LenKind.Auto; let ra = s.inset[1].kind == LenKind.Auto; let ta = s.inset[0].kind == LenKind.Auto; let ba = s.inset[2].kind == LenKind.Auto;
+    let left = la ? 0.0 : lay_sane(len_of(&s.inset[3], cw)); let right = ra ? 0.0 : lay_sane(len_of(&s.inset[1], cw));
+    let top = ta ? 0.0 : lay_sane(len_of(&s.inset[0], ch)); let bottom = ba ? 0.0 : lay_sane(len_of(&s.inset[2], ch));
+    let mh = b.m[1] + b.m[3]; let mv = b.m[0] + b.m[2];
+    let fp = lay_block_of(b);
+    let flex = fp != null && (fp.kind == Bk.Flex || fp.kind == Bk.Grid) && (fp.flags & Bf.InlineKids) == 0;
+    let back = fp != null && fp.style.rtl && !flex && fp.wm == 0;          // the static position is that of its right edge
+    let left_out = cb != null && cb.style.rtl && !la && !ra; // too much is given: `left` doesn't count
+    var h = lay_len_h(b, &s.height, ch);
+    if h < 0 && !ta && !ba && s.height.kind == LenKind.Auto && b.kind != Bk.Replaced && b.kind != Bk.Table && (s.ratio <= 0 || la || ra) { h = max(ch - top - bottom - mv, lay_vpb(b)); }
+    if h >= 0 { h = lay_clamp_h(b, h, ch); }
+    if b.kind == Bk.Replaced { lay_replaced(b, cw, ch, -1.0, -1.0); }
+    else {
+        var w = lay_len_w(b, &s.width, cw, cw - left - right - mh);
+        if w < 0 {
+            if s.ratio > 0 && h >= 0 { w = lay_ratio_w(b, h); }
+            else if !la && !ra && b.kind != Bk.Table { w = max(cw - left - right - mh, lay_hpb(b)); }
+            else { w = lay_fit(b, (la && ra ? (back ? sx : cw - max(sx, 0.0)) : cw - left - right) - mh); }
+        }
+        lay_box(b, lay_clamp_w(b, w, cw), h, ch, true);
+        if l.turned { turn_back(b); }
+    }
+    // place it
+    if back || (fp != null && (fp.wm & 1) != 0) { sx -= b.w + mh; }
+    if flex && fp.wm == 0 && ((la && ra) || (ta && ba)) { var ax = 0.0; var ay = 0.0; lay_item_static(fp, b, &ax, &ay); if la && ra { sx += ax; } if ta && ba { sy += ay; } }
+    if !la && !ra {
+        let room = cw - left - right - b.w;
+        let lm = s.margin[3].kind == LenKind.Auto; let rm = s.margin[1].kind == LenKind.Auto;
+        if lm && rm { b.m[3] = room > 0 ? room / 2 : left_out ? room : 0.0; b.m[1] = room - b.m[3]; } else if lm { b.m[3] = room - b.m[1]; } else if rm { b.m[1] = room - b.m[3]; }
+    }
+    if !ta && !ba {
+        let room = ch - top - bottom - b.h;
+        let tm = s.margin[0].kind == LenKind.Auto; let bm = s.margin[2].kind == LenKind.Auto;
+        if tm && bm { b.m[0] = room / 2; b.m[2] = room / 2; } else if tm { b.m[0] = room - b.m[2]; } else if bm { b.m[2] = room - b.m[0]; }
+    }
+    b.x = ox + b.m[3] + (!la && !left_out ? left : !ra ? cw - right - mh - b.w : sx);
+    b.y = oy + b.m[0] + (!ta ? top : !ba ? ch - bottom - mv - b.h : sy);
+}

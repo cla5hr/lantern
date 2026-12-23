@@ -1,0 +1,99 @@
+// Moving pictures: GIF, animated PNG and WebP. The file is kept and one frame after the other is painted onto the
+// pixels of the Image, so even a long film needs little memory. Only what is on screen moves.
+import "lib/std.tlw";
+import "moth/dom.tlw";
+import "moth/image.tlw";
+import "moth/image_webp.tlw";
+
+enum AnimKind { Gif, Png, Webp }
+enum AnimOff { Keep, Clear, Back }               // what happens to a frame before the next one comes
+struct AnimFrame { at: i32, len: i32, x: i32, y: i32, w: i32, h: i32, ms: i32, dispose: i32, over: bool, key: i32, flags: i32 }      // over: drawn on top; otherwise replaces
+struct Anim {
+    kind: i32, data: []u8, frames: Vec<AnimFrame>, plays: i32,           // plays: 0 = for ever
+    at: i32, done: i32, saved: *u32,             // the frame that is shown; saved: what was under it
+    png: *Png, colors: []u32,
+    im: *Image, seen: bool, fresh: bool, due: i32, started: bool, ended: bool
+}
+fn anim_free(a: *Anim) { if a == null { return; } free(a.data); a.frames.free(); if a.saved != null { rt_free(a.saved as *u8); } free(a.png); free(a.colors); free(a); }
+// Makes the Image: the first frame, and what is needed for the others. Takes a; b is copied if there is more than one frame.
+fn anim_image(a: *Anim, b: []u8, w: i32, h: i32) -> *Image {
+    if a.frames.len == 0 { anim_free(a); return null; }
+    let im = image_make(w, h);
+    a.data = b;
+    let ok = _show(a, im);
+    a.data = null;
+    if !ok && a.frames.len == 1 { image_free(im); anim_free(a); return null; }
+    if a.frames.len < 2 || !image_room(b.len as f64) { anim_free(a); return im; }
+    let q = new [b.len]u8; memcopy(q.ptr, b.ptr, b.len); a.data = q;
+    image_moves(im, a);
+    return im;
+}
+fn _show(a: *Anim, im: *Image) -> bool {         // paints frame a.at
+    let f = a.frames.at(a.at);
+    if f.dispose == AnimOff.Back {
+        if a.saved == null && image_room(im.w as f64 * im.h * 4) { a.saved = rt_alloc(im.w * im.h * 4) as *u32; }
+        if a.saved != null { memcopy(a.saved as *u8, im.px as *u8, im.w * im.h * 4); }
+    }
+    let p = a.kind == AnimKind.Gif ? gif_frame(a.data, f, a.colors) : a.kind == AnimKind.Png ? png_frame(a.png, a.data, f) : webp_frame(a.data[f.at..f.at + f.len]);
+    if p == null { return false; }
+    let w = min(min(f.w, p.w), im.w - f.x); let h = min(min(f.h, p.h), im.h - f.y);
+    for y in 0..h {
+        let s = p.px + y * p.w; let d = im.px + ((f.y + y) * im.w + f.x);
+        if !f.over { memcopy(d as *u8, s as *u8, w * 4); continue; }
+        for x in 0..w {
+            let c = s[x]; let k = c >> 24;
+            if k == 255 || (d[x] >> 24) == 0 { if k != 0 { d[x] = c; } }
+            else if k != 0 { d[x] = _over(d[x], c); }
+        }
+    }
+    image_free(p);
+    return true;
+}
+fn _over(d: u32, s: u32) -> u32 {                // neither is multiplied with its alpha
+    let a = (s >> 24) as i32; let b = ((d >> 24) as i32 * (255 - a) + 127) / 255; let t = a + b;
+    if t == 0 { return 0; }
+    var o = (t << 24) as u32;
+    for var k = 0; k < 24; k += 8 { o |= ((((s >> k & 255) as i32 * a + (d >> k & 255) as i32 * b + t / 2) / t) << k) as u32; }
+    return o;
+}
+fn _clear(im: *Image, f: *AnimFrame) { for y in f.y..min(f.y + f.h, im.h) { memfill32(im.px + (y * im.w + f.x), 0, min(f.w, im.w - f.x)); } }
+fn anim_step(a: *Anim, im: *Image) -> bool {     // the next frame; false: that was all
+    if a.at == a.frames.len - 1 {
+        if a.plays > 0 && a.done + 1 >= a.plays { return false; }
+        a.done++; a.at = 0;
+        memfill32(im.px, 0, im.w * im.h);
+    } else {
+        let f = a.frames.at(a.at);
+        if f.dispose == AnimOff.Clear || (f.dispose == AnimOff.Back && (a.saved == null || a.at == 0)) { _clear(im, f); }
+        else if f.dispose == AnimOff.Back { memcopy(im.px as *u8, a.saved as *u8, im.w * im.h * 4); }
+        a.at++;
+    }
+    _show(a, im);
+    image_forget(im);
+    return true;
+}
+fn _wait(a: *Anim) -> i32 { let ms = a.frames.at(a.at).ms; return ms <= 10 ? 100 : ms; }      // as everywhere: files without a time are not a flicker
+
+var image_changed = false;                       // a picture on the page looks different now: paint again, and set this back
+// Moves the pictures that were painted since they changed last. Returns the milliseconds until something happens, -1: nothing moves.
+fn image_tick(now: i32) -> i32 {
+    var best = -1;
+    for i in 0..image_extras() {
+        let a = image_anim_at(i);
+        if a == null || !a.seen || a.ended { continue; }
+        if !a.started { a.started = true; a.due = now + _wait(a); }
+        var late = now - a.due;
+        if late >= 0 {
+            if late > 2000 { a.due = now; late = 0; }                    // it was away for a while: go on from here
+            var steps = 0; var alive = true;
+            while alive && now - a.due >= 0 && steps < 8 { alive = anim_step(a, a.im); steps++; if alive { a.due += _wait(a); } }
+            if now - a.due >= 0 { a.due = now + 1; }
+            if steps > 1 || alive { image_changed = true; a.fresh = true; }
+            a.seen = false;                      // until it is painted again
+            if !alive { a.ended = true; continue; }
+        }
+        let left = max(a.due - now, 1);
+        best = best < 0 ? left : min(best, left);
+    }
+    return best;
+}
