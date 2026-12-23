@@ -1,0 +1,715 @@
+// The desktop: wallpaper with icons, the dock with open windows and workspaces, the launcher, the
+// clock and its calendar, messages in the corner, pictures of the screen, files dropped on it from
+// outside. The kernel starts it first and restarts it if it stops. It follows these lines of
+// /home/.settings: wallpaper (a name from lib/wallpaper.tlw or a picture's path), clock (12 or 24),
+// welcome (off: no tour at the start).
+import "lib/wallpaper.tlw";
+import "lib/icons.tlw";
+import "lib/ui_sum.tlw";
+import "lib/ui_pict.tlw";
+
+struct App { file: str, title: str, icon: str, group: str }
+var _apps: Vec<App>;
+var _bar: *Ui; var _menu: *Ui; var _cal: *Ui; var _wall: *Ui;
+var _busy: bool;                         // a question is open in the launcher
+var _list: [32]WinInfo; var _n: i32; var _icons: [32]str;
+const BAR = 44;
+
+// ---- the list of programs -------------------------------------------------------------------
+fn load_list(path: str) {
+    let t = file_read(path, null);                       // file|title|icon|group per line; kept
+    var i = 0;
+    while i < t.len {
+        var j = str_find_char(t, 10, i);
+        if j < 0 { j = t.len; }
+        let line = str_trim(t[i..j]);
+        i = j + 1;
+        if line.len == 0 || line[0] == '#' || !file_exists(ui_part(line, 0)) { continue; }
+        _apps.push(App { file: ui_part(line, 0), title: ui_part(line, 1), icon: ui_part(line, 2), group: ui_part(line, 3) });
+    }
+}
+fn app_named(name: str) -> *App {                        // "editor"; null if it isn't there
+    for &a in _apps.items() { let n = ui_path_name(a.file); if n.len == name.len + 3 && str_starts(n, name) { return a; } }
+    return null;
+}
+// First start: a few folders and files to begin with. Never touches what is there.
+fn plant(from: str, to: str) {
+    var v: Vec<DirEntry>;
+    if dir_list(from, &v) < 0 { return; }
+    for &e in v.items() {
+        let a = ui_path_join(from, e.name); let b = ui_path_join(to, e.name);
+        if e.dir { file_mkdir(b); plant(a, b); } else if !file_exists(b) { let d = file_read(a, null); file_write(b, d); free(d); }
+        free(a); free(b);
+    }
+    dir_free(&v);
+}
+
+// ---- the wall ----------------------------------------------------------------------------------
+struct Thing { title: str, icon: str, path: str, own: bool }      // own: from /home/Desktop, strings are ours
+var _things: Vec<Thing>; var _sel: i32 = -1;
+var _paper: Surface; var _paper_name: str; var _settings: u32; var _folder: u32; var _short: bool;
+const MAIN = "moth|editor|terminal|paint|music|calc";
+fn folder_hash(v: *Vec<DirEntry>) -> u32 { var h: u32 = 1; for &e in v.items() { h = h * 31 + str_hash(e.name) + (e.dir ? 1 : 0); } return h; }
+fn gather() -> bool {                                    // the icons; true if they changed
+    var v: Vec<DirEntry>;
+    dir_list("/home/Desktop", &v);
+    let h = folder_hash(&v);
+    if h == _folder { dir_free(&v); return false; }
+    _folder = h;
+    for &t in _things.items() { if t.own { free(t.title); free(t.path); } }
+    _things.clear();
+    _things.push(Thing { title: "Home", icon: "home", path: "/home" });
+    for i in 0..ui_part_count(MAIN) { let a = app_named(ui_part(MAIN, i)); if a != null { _things.push(Thing { title: a.title, icon: a.icon, path: a.file }); } }
+    for &e in v.items() { if e.name[0] != '.' { _things.push(Thing { title: str_dup(e.name), icon: ui_file_icon(e.name, e.dir), path: ui_path_join("/home/Desktop", e.name), own: true }); } }
+    dir_free(&v);
+    _sel = -1;
+    return true;
+}
+const PAPER_TRIED = "/tmp/.paper";
+fn paint_paper() {
+    if _paper.px != null { free(_paper.px); }
+    _paper = pict_new(_wall.w, _wall.h);
+    var g = gfx_on(&_paper);
+    let own = _paper_name.len > 0 && _paper_name[0] == '/';
+    if own { file_write(PAPER_TRIED, ""); }              // should a picture end the desktop, the next one does without it
+    wall_paint(&g, _paper.w, _paper.h, _paper_name);
+    if own { file_remove(PAPER_TRIED); }
+}
+fn follow_settings() -> bool {                           // true if the wall must be drawn again
+    let t = file_read(UI_SETTINGS, null);
+    let h = str_hash(t) | 1;
+    free(t);
+    if h == _settings { return false; }
+    _settings = h;
+    _short = setting_is("clock", "12");
+    let p = setting_get("wallpaper", "dusk");
+    if p == _paper_name { free(p); return false; }
+    if _paper_name.len > 0 { free(_paper_name); }
+    _paper_name = p;
+    return true;
+}
+var _tapped: i32 = -1000;                // when a finger opened something
+fn say(title: str, code: i32) { ui_tell(_wall, title, ui_error(code)); }
+fn open_thing(path: str) { let r = ui_launch(path); if r < 0 { say("It can't be opened", r); } }
+fn draw_wall() {
+    let ui = _wall;
+    let g = &ui.g;
+    ui.clear();
+    g.blit(0, 0, &_paper, rect(0, 0, _paper.w, _paper.h));
+    let rows = max(1, (ui.h - BAR - 20) / 90);
+    var open = -1;
+    let k = ui.key();
+    if k == Key.Down { _sel = min(_sel + 1, _things.len - 1); } else if k == Key.Up { _sel = max(_sel - 1, 0); }
+    else if k == Key.Right { _sel = min(_sel + rows, _things.len - 1); } else if k == Key.Left { _sel = max(_sel - rows, 0); }
+    else if k == Key.Enter && _sel >= 0 { open = _sel; }
+    var hit = false;
+    let touch = (host_screen(-1) & HostIs.Touch) != 0;     // a finger opens with one tap; a second one right after it means the same
+    for i in 0.._things.len {
+        let t = _things.at(i);
+        let r = rect(12 + i / rows * 98, 12 + i % rows * 90, 92, 84);
+        let over = ui.zone(100 + i, r);
+        if i == _sel { g.round(r.x, r.y, r.w, r.h, 9, 0x50FFFFFF); } else if over { g.round(r.x, r.y, r.w, r.h, 9, 0x28FFFFFF); }
+        icon(g, t.icon, r.x + 24, r.y + 9, 44);
+        let f = font(13, Face.Bold);
+        ui.label_in(rect(r.x + 5, r.y + 59, r.w - 8, 20), t.title, f, 0x90000000, 1);      // readable on any picture
+        ui.label_in(rect(r.x + 4, r.y + 58, r.w - 8, 20), t.title, f, 0xFFFFFFFF, 1);
+        if (ui.press || ui.right) && over { hit = true; _sel = i; if ui.press && ui.clicks == 2 && !touch { open = i; } }
+        if touch && ui.clicked(100 + i, over) && time_ms() - _tapped > 600 { open = i; _tapped = time_ms(); }
+    }
+    if (ui.press || ui.right) && !hit { _sel = -1; }
+    let right = ui.right;
+    ui.done();
+    if open >= 0 { open_thing(_things.at(open).path); }
+    if right { wall_menu(); }
+}
+fn wall_menu() {
+    let ui = _wall;
+    let own = _sel >= 0;
+    var sb: StrBuf;
+    if own { sb.add("Open\n-\n"); }
+    sb.add("New folder\nNew text\nOpen Files\nBring in from your computer…\n-\n");
+    for i in 0..ui_part_count(WALLS) { format(&sb, ui_part(WALLS, i) == _paper_name ? "*" : "", ui_part(WALL_TITLES, i), "\n"); }
+    if app_named("settings") != null { sb.add("-\nSettings"); }
+    let r = ui_menu(ui, ui.mx, ui.my, sb.str());
+    match r {
+        "Open" => open_thing(_things.at(_sel).path),
+        "Open Files" => open_thing("/home"),
+        "Bring in from your computer…" => { let e = host_ask(1); if e < 0 { say("Nothing can come in here", e); } }
+        "Settings" => ui_run("settings", ""),
+        "New folder", "New text" => {
+            file_mkdir("/home/Desktop");
+            let p = ui_path_free("/home/Desktop", r == "New folder" ? "New folder" : "New text.txt");
+            let e = r == "New folder" ? file_mkdir(p) : file_write(p, "");
+            if e < 0 { say("That didn't work", e); } else if gather() { ui.again = true; }
+            free(p);
+        }
+        else => { for i in 0..ui_part_count(WALLS) { if r.len > 0 && r == ui_part(WALL_TITLES, i) { setting_put("wallpaper", ui_part(WALLS, i)); refresh(); } } }
+    }
+    sb.free();
+}
+fn refresh() {                                           // what may have changed behind our back
+    let a = follow_settings();
+    if a { paint_paper(); }
+    if gather() || a { _wall.again = true; }
+}
+
+// ---- messages in the corner -----------------------------------------------------------------------
+struct Note { ui: *Ui, title: str, text: str, path: str, h: i32 }   // path: opened by a click
+var _notes: Vec<Note>;
+const NOTE_W = 330;
+fn show_note(s: str) {                                   // "title\nmore\npath"
+    if _notes.len == 4 { close_note(0); }
+    var n: Note;
+    n.title = str_dup(_piece_of(s, 0)); n.text = str_dup(_piece_of(s, 1)); n.path = str_dup(_piece_of(s, 2));
+    n.h = 42 + (n.text.len > 0 ? min(ui_para_height(NOTE_W - 66, n.text, font(14, 0)), 80) : 0);
+    n.ui = ui_open("Message", NOTE_W, n.h, WinFlag.Bare | WinFlag.Quiet);
+    n.ui.timer(7000);
+    _notes.push(n);
+    place_notes();
+    draw_note(_notes.len - 1);
+}
+fn _piece_of(s: str, k: i32) -> str { var a = 0; for i in 0..k { let j = str_find_char(s, 10, a); if j < 0 { return ""; } a = j + 1; } let b = str_find_char(s, 10, a); return str_trim(s[a..b < 0 ? s.len : b]); }
+fn place_notes() {                                       // the newest at the bottom
+    var scr: [2]i32;
+    sys(48, &scr);
+    var y = scr[1] - 10;
+    for var i = _notes.len - 1; i >= 0; i-- { let n = _notes.at(i); y -= n.h; sys(55, n.ui.win, scr[0] - NOTE_W - 10, y); y -= 8; }
+}
+fn close_note(i: i32) { let n = _notes.remove(i); n.ui.drop(); free(n.title); free(n.text); free(n.path); place_notes(); }
+fn draw_note(i: i32) {
+    let n = _notes.at(i);
+    let ui = n.ui;
+    ui.clear();
+    let g = &ui.g;
+    let over = ui.zone(1, rect(0, 0, ui.w, ui.h));
+    g.fill(0, 0, ui.w, ui.h, over && n.path.len > 0 ? 0xFFFFFFFF : C_BG);
+    g.frame(0, 0, ui.w, ui.h, hexc(0x4A3D66)); g.fill(0, 0, 4, ui.h, C_ACCENT);
+    icon(g, "lantern", 14, 10, 24);
+    ui.label_in(rect(48, 8, ui.w - 84, 24), n.title, ui.bold, C_INK, 0);
+    if n.text.len > 0 { let old = g.push_clip(rect(0, 0, ui.w, ui.h - 6)); ui.para(48, 32, ui.w - 66, n.text, ui.fnt, C_DIM); g.clip = old; }
+    let gone = ui.tool(rect(ui.w - 32, 6, 26, 26), "close", "", false, true);
+    let go = ui.clicked(1, over) && n.path.len > 0;
+    ui.done();
+    if go { open_thing(n.path); }
+    if gone || go { close_note(i); }
+}
+fn note_event(e: *Event) -> bool {                       // false: not for a message
+    for i in 0.._notes.len {
+        let n = _notes.at(i);
+        if n.ui.win != e.win { continue; }
+        if e.kind == Ev.Timer { if n.ui.mx < 0 || n.ui.ev.kind == 0 || n.ui.ev.kind == Ev.MouseLeave || n.ui.ev.kind == Ev.Paint { close_note(i); } }   // not while the mouse is on it
+        else if n.ui.feed(e) { draw_note(i); }
+        return true;
+    }
+    return false;
+}
+fn note_file(title: str, dir: str, path: str) { var sb: StrBuf; format(&sb, title, "\n", ui_path_name(path), " is in ", ui_path_name(dir), "\n", path); show_note(sb.str()); sb.free(); }
+
+// ---- files from outside, pictures of the screen ------------------------------------------------------
+var _take: UiTake;
+fn take_in() {
+    let dir = "/home/Downloads";
+    if !ui_take(&_take, dir) { return; }
+    var sb: StrBuf;
+    sb.add("From your computer\n");
+    let was = sb.len;
+    ui_took(&sb, &_take, dir);
+    if sb.len > was { format(&sb, "\n", _take.files + _take.failed == 1 && _take.failed == 0 && !ui_is_dir(_take.last) ? _take.last : dir); show_note(sb.str()); }
+    sb.free();
+    if _take.last.len > 0 { free(_take.last); }
+    _take = UiTake {};
+}
+fn take_picture(one: bool) {                             // of the window in front or of everything
+    var r: [4]i32; var info: SysInfo;
+    sys_info(&info);
+    r[2] = info.screen & 0xFFFF; r[3] = info.screen >> 16;
+    if one { look_windows(); for i in 0.._n { if (_list[i].state & 1) != 0 { win_rect(_list[i].id, &r); } } }
+    var s = pict_new(r[2], r[3]);
+    screen_copy(r[0], r[1], r[2], r[3], s.px);
+    let now = ui_now();
+    var y = 0; var m = 0; var d = 0; var sb: StrBuf;
+    ui_date_of(now / 86400, &y, &m, &d);
+    format(&sb, "Screen ", y, "-"); two(&sb, m + 1); sb.add("-"); two(&sb, d); sb.add(" "); two(&sb, now / 3600 % 24); sb.add("."); two(&sb, now / 60 % 60); sb.add(".png");
+    file_mkdir("/home/Pictures");
+    let p = ui_path_free("/home/Pictures", sb.str());
+    let e = pict_save(p, &s);
+    if e < 0 { say("The picture was not saved", e); } else { note_file("Picture taken", "/home/Pictures", p); }
+    free(p); sb.free(); free(s.px);
+}
+
+// ---- the dock --------------------------------------------------------------------------------------
+fn two(sb: *StrBuf, v: i32) { fmt_pad(sb, v, 2, '0'); }
+fn time_text(sb: *StrBuf, s: i32) {
+    let h = s / 3600 % 24;
+    if _short { format(sb, (h + 11) % 12 + 1, ":"); two(sb, s / 60 % 60); sb.add(h < 12 ? " am" : " pm"); } else { two(sb, h); sb.add(":"); two(sb, s / 60 % 60); }
+}
+fn look_windows() {
+    let all = max(0, min(sys(52, &_list, 32), 32));
+    _desk = desk_set(-1, 0) & 255; _n = 0;
+    memfill(&_desks, 0, sizeof([8]i32));
+    for i in 0..all { let s = _list[i].state; _desks[s >> 8 & 7]++; if (s & 4) == 0 { _list[_n] = _list[i]; _n++; } }     // only those of this workspace
+    let ps = new [64]ProcInfo;
+    let k = min(sys(34, ps.ptr, 64), 64);
+    for i in 0.._n {
+        _icons[i] = "program";
+        for j in 0..k {
+            if ps[j].pid != _list[i].pid { continue; }
+            var len = 0;
+            while len < 48 && ps[j].name[len] != 0 { len++; }
+            for &a in _apps.items() { if a.file == slice_of(&ps[j].name[0], len) { _icons[i] = a.icon; } }
+        }
+    }
+    free(ps);
+}
+// A menu above the dock, in a window of its own.
+var _pop: *Ui;
+fn pop_menu(x: i32, items: str) -> str {
+    var scr: [2]i32; var w = 0; var h = 0;
+    if _menu != null { toggle_menu(); }
+    if _cal != null { toggle_cal(); }
+    sys(48, &scr);
+    ui_menu_size(_bar, items, &w, &h);
+    h = min(h, scr[1]);
+    _pop = ui_open("Menu", w, h, WinFlag.Bare | WinFlag.Top);
+    _pop.other = route;
+    sys(55, _pop.win, max(4, min(x, scr[0] - w - 4)), scr[1] - h - 4);
+    _pop.g.fill(0, 0, w, h, hexc(0x4A3D66));
+    _busy = true;
+    let r = ui_menu(_pop, 0, 0, items);
+    _busy = false;
+    _pop.drop(); _pop = null;
+    return r;
+}
+fn window_menu(x: i32, k: i32) {                         // for window k of the dock
+    let w = _list[k];
+    let zone = w.state >> 16; let on = w.state >> 8 & 255;
+    var sb: StrBuf;
+    format(&sb, zone == 1 ? "*" : "", "Left half\n", zone == 2 ? "*" : "", "Right half\n", zone == 15 ? "*" : "", "Whole screen\n", (w.state & 2) != 0 ? "Bring back" : "Put away", "\n-\n");
+    for i in 0..DESKS { if i != on { format(&sb, "To workspace ", i + 1, "\n"); } }
+    sb.add("-\nClose");
+    let r = pop_menu(x, sb.str());
+    match r {
+        "Left half" => { sys(53, w.id); win_zone(w.id, zone == 1 ? 0 : 1); }
+        "Right half" => { sys(53, w.id); win_zone(w.id, zone == 2 ? 0 : 2); }
+        "Whole screen" => { sys(53, w.id); win_zone(w.id, zone == 15 ? 0 : 15); }
+        "Put away" => sys(54, w.id),
+        "Bring back" => sys(53, w.id),
+        "Close" => win_zone(w.id, WinZone.Close),
+        else => { if str_starts(r, "To ") { desk_set(r[r.len - 1] as i32 - '1', w.id); } }
+    }
+    sb.free();
+}
+fn bar_menu(x: i32) {
+    var sb: StrBuf;
+    let h = host_screen(-1);
+    sb.add("Take a picture\tPrint\nTake a picture of the window\tAlt+Print\n-\nShow the desktop\n");
+    if h & HostIs.CanFull { sb.add(h & HostIs.Full ? "Leave full screen\tF11\n" : "Full screen\tF11\n"); }
+    sb.add("-\nMonitor\nSettings");
+    let r = pop_menu(x, sb.str());
+    match r {
+        "Take a picture" => take_picture(false),
+        "Take a picture of the window" => take_picture(true),
+        "Show the desktop" => { for i in 0.._n { sys(54, _list[i].id); } }
+        "Full screen" => host_screen(HostDo.Full),
+        "Leave full screen" => host_screen(HostDo.NoFull),
+        "Monitor" => ui_run("monitor", ""),
+        "Settings" => ui_run("settings", ""),
+        else => {}
+    }
+    sb.free();
+}
+const DESKS = 3;
+var _desks: [8]i32; var _desk: i32;                       // windows on each workspace, the one that is shown
+fn draw_bar() {
+    let ui = _bar;
+    if ui.press && _pop != null { _pop._closing = true; ui.press = false; }
+    ui.clear();
+    let g = &ui.g;
+    g.fill(0, 0, ui.w, BAR, hexc(0x241C3C));
+    g.fill(0, 0, ui.w, 1, hexc(0x4A3D66));
+    let home = rect(6, 6, 108, 32);
+    var over = ui.zone(1, home);
+    g.round(home.x, home.y, home.w, home.h, 8, _menu != null ? C_ACCENT : over ? hexc(0x4A3D66) : hexc(0x362B52));
+    icon(g, "lantern", home.x + 7, home.y + 4, 24);
+    ui.label_in(rect(home.x + 37, home.y, 70, 32), "Lantern", ui.bold, 0xFFFFFFFF, 0);
+    let menu = ui.press && over;
+    let cw = _short ? 104 : 84;
+    let dw = ui.w >= 640 ? DESKS * 24 + 10 : 0;
+    let each = _n > 0 ? min(184, (ui.w - 122 - cw - 12 - dw) / _n - 5) : 0;
+    var pop = -1; var to = -1;
+    for i in 0.._n {
+        let w = &_list[i];
+        let r = rect(122 + i * (each + 5), 6, each, 32);
+        over = ui.zone(10 + i, r);
+        let on = (w.state & 1) != 0; let away = (w.state & 2) != 0;
+        g.round(r.x, r.y, r.w, r.h, 8, on ? hexc(0x5A4B7C) : over ? hexc(0x4A3D66) : hexc(0x2E2548));
+        if on { g.round(r.x + 10, r.y + 29, r.w - 20, 3, 1, C_ACCENT); }
+        if each >= 34 { icon(g, _icons[i], r.x + 8, r.y + 7, 18); }
+        var len = 0;
+        while len < 52 && w.title[len] != 0 { len++; }
+        if each >= 60 { ui.label_in(rect(r.x + 33, r.y, r.w - 40, 32), slice_of(&w.title[0], len), ui.fnt, away ? hexc(0x9C92B4) : 0xFFFFFFFF, 0); }
+        if ui.clicked(10 + i, over) { if on { sys(54, w.id); } else { sys(53, w.id); } }
+        if ui.right && over { pop = i; }
+    }
+    for i in 0..(dw > 0 ? DESKS : 0) {
+        let r = rect(ui.w - cw - 6 - dw + i * 24, 12, 21, 20);
+        over = ui.zone(3 + i, r);
+        g.round(r.x, r.y, r.w, r.h, 5, i == _desk ? hexc(0x5A4B7C) : over ? hexc(0x4A3D66) : hexc(0x2E2548));
+        let no: [1]u8 = [49 + i];
+        ui.label_in(rect(r.x, r.y, r.w, r.h), no[..], font(13, i == _desk ? Face.Bold : 0), i == _desk ? 0xFFFFFFFF : _desks[i] > 0 ? hexc(0xF6C177) : hexc(0x8478A0), 1);
+        if ui.press && over { to = i; }
+    }
+    let c = rect(ui.w - cw - 6, 6, cw, 32);
+    over = ui.zone(2, c);
+    if _cal != null || over { g.round(c.x, c.y, c.w, c.h, 8, _cal != null ? C_ACCENT : hexc(0x4A3D66)); }
+    var sb: StrBuf;
+    time_text(&sb, ui_now() % 86400);
+    ui.label_in(c, sb.str(), ui.bold, 0xFFFFFFFF, 1);
+    sb.free();
+    let cal = ui.press && over;
+    let right = ui.right; let at = ui.mx;
+    ui.done();
+    ui.press = false; ui.right = false;                  // used up: we draw again below
+    if to >= 0 { desk_set(to, 0); }
+    if right && !_busy { if pop >= 0 { window_menu(at - 20, pop); } else { bar_menu(at - 20); } draw_bar(); return; }
+    if right && _pop != null { _pop._closing = true; }
+    if menu && !_busy { toggle_menu(); draw_bar(); }
+    if cal && !_busy { toggle_cal(); draw_bar(); }
+}
+
+// ---- the launcher -----------------------------------------------------------------------------------
+var _query: TextField; var _pick: i32; var _pos: i32;
+var _files: Vec<str>;                    // everything in /home, for searching
+var _across: i32;                        // programs side by side
+struct Hit { score: i32, app: *App, file: str }
+fn walk(dir: str, depth: i32) {
+    var v: Vec<DirEntry>;
+    if depth > 5 || dir_list(dir, &v) < 0 { return; }
+    for &e in v.items() {
+        if e.name[0] == '.' || _files.len >= 600 { continue; }
+        let p = ui_path_join(dir, e.name);
+        _files.push(p);
+        if e.dir { walk(p, depth + 1); }
+    }
+    dir_free(&v);
+}
+fn toggle_menu() {
+    if _menu != null { _menu.drop(); _menu = null; for f in _files.items() { free(f); } _files.clear(); return; }
+    if _cal != null { toggle_cal(); }
+    _menu = ui_open("Launcher", 480, 380, WinFlag.Bare | WinFlag.Top);
+    place_menu();
+    _menu.other = route;
+    _query.set(""); _pick = 0; _pos = 0;
+    _menu.focus = (&_query) as i32;
+    walk("/home", 0);
+}
+fn place_menu() {
+    var scr: [2]i32;
+    sys(48, &scr);
+    var games = 0;                                       // as tall as the programs need; wider where the screen is too low for that
+    for &a in _apps.items() { if a.group == "game" || a.group == "games" { games++; } }
+    var need = 0;
+    for i in 5..9 {
+        if i > 5 && (need <= scr[1] - 12 || i * 90 + 42 > scr[0]) { break; }
+        _across = i;
+        need = 142 + (_apps.len - games + i - 1) / i * 86 + (games > 0 ? 28 + (games + i - 1) / i * 86 : 0);
+    }
+    let h = min(scr[1] - 12, max(380, need)); let w = _across * 90 + 30;
+    sys(47, _menu.win, w, h);
+    sys(55, _menu.win, max(0, min(6, scr[0] - w)), scr[1] - h - 6);
+}
+fn score_of(name: str, q: str) -> i32 {                  // how well a name fits what was typed; 0 not at all
+    let k = text_at(name, q);
+    if k < 0 { return 0; }
+    return (k == 0 ? 300 : name[k - 1] == ' ' ? 200 : 100) - min(name.len, 90);
+}
+fn text_at(s: str, q: str) -> i32 { for i in 0..s.len - q.len + 1 { if str_eq_fold(s[i..i + q.len], q) { return i; } } return -1; }
+fn is_plain(q: str) -> bool { for c in q { if !is_alnum(c) && c != '.' { return false; } } return true; }      // a word or a number, no sum
+fn hit_less(a: *Hit, b: *Hit) -> bool { return a.score > b.score; }
+// What the question before turning off says. true: work would be lost. Programs put a dot before the title then.
+fn unsaved(sb: *StrBuf) -> bool {
+    let all = max(0, min(sys(52, &_list, 32), 32));
+    var n = 0;
+    for i in 0..all {
+        let w = &_list[i];
+        var len = 0;
+        while len < 52 && w.title[len] != 0 { len++; }
+        let s = slice_of(&w.title[0], len);
+        if str_starts(s, "• ") { n++; if n == 1 { format(sb, "“", s["• ".len..], "”"); } }
+    }
+    look_windows();
+    if n == 0 { sb.add("Your files are safe. The programs are closed."); return false; }
+    if n > 1 { format(sb, " and ", n - 1, n == 2 ? " other window have" : " other windows have"); } else { sb.add(" has"); }
+    sb.add(" changes that are not saved. They are lost if you go on.");
+    return true;
+}
+// Programs hear that they are closed, so that those that keep things by themselves can do it.
+fn leave() {
+    let all = max(0, min(sys(52, &_list, 32), 32));
+    for i in 0..all { win_zone(_list[i].id, WinZone.Close); }
+    let end = time_ms() + 500;
+    while time_ms() < end && sys(52, &_list, 32) > 0 { sleep(20); }
+    file_sync();
+}
+fn draw_menu() {
+    let ui = _menu;
+    var app: *App = null; var file = ""; var power = 0;
+    let q = str_trim(_query.text());
+    var hits: Vec<Hit>;
+    let grid = q.len == 0;
+    if grid { for &a in _apps.items() { hits.push(Hit { app: a }); } }
+    else {
+        for &a in _apps.items() { let s = score_of(a.title, q); if s > 0 { hits.push(Hit { score: s + 1000, app: a }); } }
+        for f in _files.items() { let s = score_of(ui_path_name(f), q); if s > 0 { hits.push(Hit { score: s, file: f }); } }
+        sort(hits.items(), hit_less);
+    }
+    let k = ui.key();
+    let across = grid ? _across : 1;
+    if k == Key.Down { _pick += across; ui.eat(); } else if k == Key.Up { _pick -= across; ui.eat(); }
+    else if grid && k == Key.Right { _pick++; ui.eat(); } else if grid && k == Key.Left { _pick--; ui.eat(); }
+    else if k == Key.Escape { hits.free(); toggle_menu(); return; }
+    _pick = max(0, min(_pick, hits.len - 1));
+    let moved = k == Key.Down || k == Key.Up || k == Key.Left || k == Key.Right;
+    ui.clear();
+    let g = &ui.g;
+    g.frame(0, 0, ui.w, ui.h, hexc(0x4A3D66));
+    let was = _query.buf.len;
+    let go = ui.field(rect(14, 14, ui.w - 28, 34), &_query, "");
+    if _query.buf.len == 0 { icon_sign(g, "find", 26, 23, 16, C_DIM); g.text(50, 36, "Type to find a program or a file", ui.fnt, C_DIM); }
+    if _query.buf.len != was { _pick = 0; ui.again = true; }
+    var top = 56;
+    var v = 0.0;
+    if !grid && sum_of(q, &v) && !is_plain(q) {              // a sum: answer it
+        var sb: StrBuf;
+        sb.add("= "); sum_show(&sb, v);
+        icon(g, "calc", 24, 60, 24);
+        g.text(60, 80, sb.str(), font(18, Face.Bold), C_INK);
+        if go && hits.len == 0 { clip_set(sb.str()[2..]); sb.free(); hits.free(); ui.done(); toggle_menu(); return; }
+        ui.label_in(rect(ui.w - 220, 58, 200, 28), "Enter copies it", font(13, 0), C_DIM, 2);
+        sb.free();
+        top = 96;
+    }
+    let box = rect(8, top, ui.w - 16, ui.h - top - 50);
+    if grid {
+        var tall = 8; var games = false;                 // programs first, then games under their own heading
+        for i in 0..2 { var n = 0; for h in hits.items() { if (h.app.group == "game" || h.app.group == "games") == (i == 1) { n++; } } if n > 0 { tall += 28 + (n + _across - 1) / _across * 86; } }
+        let old = ui.scroll_begin(box, tall, &_pos);
+        var y = 0; var num = 0;
+        for part in 0..2 {
+            var n = 0;
+            for h in hits.items() {
+                if (h.app.group == "game" || h.app.group == "games") != (part == 1) { continue; }
+                if n == 0 { ui.label_in(rect(8, y + 4, 200, 22), part == 0 ? "Programs" : "Games", ui.bold, C_DIM, 0); y += 28; }
+                let r = rect(4 + n % _across * 90, y + n / _across * 86, 86, 82);
+                let over = ui.zone(200 + num, r);
+                if ui.ev.kind == Ev.MouseMove && over { _pick = num; }
+                if num == _pick { g.round(r.x, r.y, r.w, r.h, 8, C_SELECT); if moved { _pos = max(0, min(max(_pos, r.y + r.h + 6 - box.h), r.y - 30)); } } else if over { g.round(r.x, r.y, r.w, r.h, 8, C_HOVER); }
+                icon(g, h.app.icon, r.x + 23, r.y + 9, 40);
+                ui.label_in(rect(r.x + 3, r.y + 55, r.w - 6, 20), h.app.title, font(13, 0), C_INK, 1);
+                if ui.clicked(200 + num, over) || (go && num == _pick) { app = h.app; }
+                n++; num++;
+            }
+            if n > 0 { y += (n + _across - 1) / _across * 86; }
+        }
+        ui.scroll_end(old);
+    } else {
+        let old = ui.scroll_begin(box, hits.len * 40 + 4, &_pos);
+        for i, h in hits.items() {
+            let r = rect(4, 2 + i * 40, box.w - 20, 38);
+            let over = ui.zone(400 + i, r);
+            if ui.ev.kind == Ev.MouseMove && over { _pick = i; }
+            if i == _pick { g.round(r.x, r.y, r.w, r.h, 7, C_SELECT); if moved { _pos = max(0, min(max(_pos, r.y + r.h - box.h), r.y)); } }
+            let name = h.app != null ? h.app.title : ui_path_name(h.file);
+            icon(g, h.app != null ? h.app.icon : ui_file_icon(name, ui_type_of(name) == null && ui_is_dir(h.file)), r.x + 8, r.y + 7, 24);
+            ui.label_in(rect(r.x + 42, r.y, r.w * 6 / 10 - 42, 38), name, ui.fnt, C_INK, 0);
+            ui.label_in(rect(r.x + r.w * 6 / 10 + 8, r.y, r.w * 4 / 10 - 18, 38), h.app != null ? "Program" : ui_path_dir(h.file), font(13, 0), C_DIM, 2);
+            if ui.clicked(400 + i, over) || (go && i == _pick) { app = h.app; file = h.file; }
+        }
+        ui.scroll_end(old);
+        if hits.len == 0 && top == 56 { ui.label_in(rect(box.x, box.y, box.w, 90), "Nothing has that name", ui.fnt, C_DIM, 1); }
+    }
+    g.fill(1, ui.h - 44, ui.w - 2, 43, C_PANEL); g.fill(1, ui.h - 44, ui.w - 2, 1, C_LINE);
+    ui.label_in(rect(16, ui.h - 44, 200, 44), "Hearth on Lantern", ui.fnt, C_DIM, 0);
+    let hs = host_screen(-1);
+    if (hs & HostIs.CanFull) != 0 && ui.tool(rect(ui.w - 240, ui.h - 37, 30, 30), "full", hs & HostIs.Full ? "Leave full screen" : "Full screen", (hs & HostIs.Full) != 0, true) { host_screen(hs & HostIs.Full ? HostDo.NoFull : HostDo.Full); }
+    if ui.button(rect(ui.w - 204, ui.h - 37, 88, 30), "Restart") { power = 1; }
+    if ui.button(rect(ui.w - 108, ui.h - 37, 94, 30), "Turn off") { power = 2; }
+    ui.done();
+    hits.free();
+    if power != 0 {
+        _busy = true;
+        var sb: StrBuf;
+        let lost = unsaved(&sb);
+        let yes = ui_ask(ui, power == 1 ? "Restart the computer?" : "Turn the computer off?", sb.str(), power == 1 ? (lost ? "Restart anyway|Cancel" : "Restart|Cancel") : lost ? "Turn off anyway|Cancel" : "Turn off|Cancel") == 0;
+        _busy = false; sb.free();
+        if yes { leave(); sys(71, power == 1 ? 1 : 0); }
+    }
+    if app != null || file.len > 0 {
+        let r = app != null ? ui_run(app.file, "") : ui_launch(file);
+        toggle_menu();
+        if r < 0 { say("It can't be opened", r); }
+    }
+}
+
+// ---- the calendar --------------------------------------------------------------------------------------
+var _month: i32;                         // shown month: year * 12 + month (0-11)
+var _paged: Vec<i32>;                    // days with a page in the Daybook
+fn look_pages() {
+    var list: Vec<DirEntry>;
+    _paged.clear();
+    if dir_list(DAYBOOK, &list) >= 0 { for &e in list.items() { let d = ui_day_of(e.name); if d >= 0 { _paged.push(d); } } }
+    dir_free(&list);
+}
+// Lines of today's page that begin with a time are said when it is that late.
+var _said: i32;                          // the minute up to which that is done
+fn say_page() {
+    let now = ui_now() / 60;
+    var from = _said + 1;
+    _said = now;
+    if from > now { return; }
+    from = max(from, max(now - 180, now / 1440 * 1440));       // what was missed while the computer slept, but not yesterday's
+    let name = ui_day_name(now / 1440); let a = str_cat(DAYBOOK, "/"); let b = str_cat(a, name); let path = str_cat(b, ".txt");
+    var err = 0;
+    let d = file_read(path, &err);
+    if err >= 0 && d.len > 0 {
+        var i = 0;
+        while i < d.len {
+            var j = i;
+            while j < d.len && d[j] != 10 { j++; }
+            let s = str_trim(d[i..j]);
+            i = j + 1;
+            let k = s.len > 1 && s[1] == ':' ? 1 : 2;
+            if s.len < k + 3 || s[k] != ':' || !is_digit(s[0]) || !is_digit(s[k - 1]) || !is_digit(s[k + 1]) || !is_digit(s[k + 2]) || (s.len > k + 3 && is_digit(s[k + 3])) { continue; }
+            let at = now / 1440 * 1440 + ((k == 2 ? (s[0] - '0') * 10 : 0) + s[k - 1] - '0') * 60 + (s[k + 1] - '0') * 10 + s[k + 2] - '0';
+            if at < from || at > now { continue; }
+            var sb: StrBuf;
+            let words = str_trim(s[k + 3..]);
+            format(&sb, words.len > 0 ? words : "It is time", "\nIt is ", s[..k + 3], "\n", path);
+            show_note(sb.str());
+            _notes.last().ui.timer(0);                       // stays until it is clicked away
+            sb.free();
+        }
+    }
+    if d.len > 0 { free(d); }
+    free(name); free(a); free(b); free(path);
+}
+fn toggle_cal() {
+    if _cal != null { _cal.drop(); _cal = null; return; }
+    if _menu != null { toggle_menu(); }
+    var y = 0; var m = 0; var d = 0;
+    ui_date_of(ui_now() / 86400, &y, &m, &d);
+    _month = y * 12 + m;
+    look_pages();
+    _cal = ui_open("Calendar", 272, 336, WinFlag.Bare | WinFlag.Top);
+    place_cal();
+}
+fn place_cal() { var scr: [2]i32; sys(48, &scr); sys(55, _cal.win, scr[0] - 278, max(0, scr[1] - 342)); }
+fn draw_cal() {
+    let ui = _cal;
+    if ui.key() == Key.Escape { toggle_cal(); return; }
+    if ui.key() == Key.Left || ui.key() == Key.PageUp { _month--; } else if ui.key() == Key.Right || ui.key() == Key.PageDown { _month++; }
+    if ui.ev.kind == Ev.Wheel { _month += ui.ev.button > 0 ? 1 : -1; }
+    let now = ui_now(); let today = now / 86400;
+    var y = 0; var m = 0; var d = 0;
+    ui_date_of(today, &y, &m, &d);
+    ui.clear();
+    let g = &ui.g;
+    g.frame(0, 0, ui.w, ui.h, hexc(0x4A3D66));
+    var sb: StrBuf;
+    time_text(&sb, now % 86400);
+    g.text(18, 42, sb.str(), font(30, Face.Bold), C_INK);
+    sb.clear();
+    format(&sb, ui_part(UI_DAYS, (today + 3) % 7), ", ", d, " ", ui_part(UI_MONTHS, m), " ", y);
+    ui.label_in(rect(18, 52, ui.w - 30, 22), sb.str(), ui.fnt, C_DIM, 0);
+    g.fill(18, 82, ui.w - 36, 1, C_LINE);
+    if ui.tool(rect(12, 90, 30, 28), "back", "", false, true) { _month--; }
+    if ui.tool(rect(ui.w - 42, 90, 30, 28), "forward", "", false, true) { _month++; }
+    _month = max(1970 * 12, min(_month, 2037 * 12 + 11));
+    sb.clear();
+    format(&sb, ui_part(UI_MONTHS, _month % 12), " ", _month / 12);
+    if ui.zone(3, rect(44, 90, ui.w - 88, 28)) && ui.press { _month = y * 12 + m; ui.again = true; }
+    ui.label_in(rect(44, 90, ui.w - 88, 28), sb.str(), ui.bold, C_INK, 1);
+    let first = ui_days_of(_month / 12, _month % 12, 1);
+    let days = ui_days_of((_month + 1) / 12, (_month + 1) % 12, 1) - first;
+    let lead = (first + 3) % 7;                          // Monday first
+    var open = -1;                                       // a click opens the page of that day
+    for i in 0..7 { ui.label_in(rect(15 + i * 35, 122, 34, 22), ui_part(UI_DAYS, i)[..2], font(13, 0), i > 4 ? C_ACCENT : C_DIM, 1); }
+    for i in 0..days {
+        let c = lead + i;
+        let r = rect(15 + c % 7 * 35, 146 + c / 7 * 30, 34, 28);
+        let on = first + i == today;
+        if ui.zone(10 + i, r) && !on { g.disc(r.x + 17.0, r.y + 14.0, 14, C_HOVER); }
+        if on { g.disc(r.x + 17.0, r.y + 14.0, 14, C_ACCENT); }
+        sb.clear(); sb.add_int(i + 1);
+        ui.label_in(r, sb.str(), on ? ui.bold : ui.fnt, on ? 0xFFFFFFFF : c % 7 > 4 ? C_ACCENT_DARK : C_INK, 1);
+        for p in _paged.items() { if p == first + i { g.disc(r.x + 17.0, r.y + 24.5, 1.8, on ? C_FIELD : C_ACCENT); break; } }
+        if ui.press && ui.active == 10 + i { open = first + i; }
+    }
+    sb.free();
+    ui.done();
+    if open >= 0 { let s = ui_day_name(open); let r = ui_run("daybook", s); free(s); if r >= 0 { toggle_cal(); } else { say("It can't be opened", r); } }
+}
+
+// ---- events ------------------------------------------------------------------------------------------------
+fn wake_clock() { _bar.timer((60 - ui_now() % 60) * 1000); }   // when the next minute begins
+fn wall_event(e: *Event) {
+    if e.kind == Ev.Resize { _wall.surface(); paint_paper(); draw_wall(); place_notes(); if _menu != null { place_menu(); } if _cal != null { place_cal(); } }
+    else if e.kind != Ev.Close && _wall.feed(e) { draw_wall(); }
+}
+fn route(e: *Event) {
+    if e.kind == Ev.Files { refresh(); return; }
+    if e.kind == Ev.DropFile { take_in(); return; }
+    if e.win == _wall.win { wall_event(e); return; }
+    if _notes.len > 0 && note_event(e) { return; }
+    if _menu != null && e.win == _menu.win {
+        if e.kind == Ev.Blur { toggle_menu(); draw_bar(); }
+        else if _menu.feed(e) { draw_menu(); while _menu != null && _menu.again { _menu.again = false; _menu.eat(); _menu.press = false; _menu.release = false; draw_menu(); } if _menu == null { draw_bar(); } }
+    } else if _cal != null && e.win == _cal.win {
+        if e.kind == Ev.Blur { toggle_cal(); draw_bar(); }
+        else if _cal.feed(e) { draw_cal(); while _cal != null && _cal.again { _cal.again = false; _cal.eat(); _cal.press = false; _cal.release = false; draw_cal(); } if _cal == null { draw_bar(); } }
+    } else if e.win == _bar.win {
+        if e.kind == Ev.Timer {
+            wake_clock();
+            draw_bar();
+            say_page();
+            if _cal != null { draw_cal(); }
+            return;
+        }
+        if e.kind == Ev.Note { var t: [1000]u8; loop { let n = note_take(t[..]); if n <= 0 { break; } show_note(t[..n]); } return; }
+        if e.kind == Ev.KeyDown {
+            if e.key == Key.Meta { if _pop != null { _pop._closing = true; } else if !_busy { toggle_menu(); draw_bar(); } }
+            else if (e.key & 0xFFFF) == Key.Print { take_picture(e.key >> 16 != 0); }
+            return;
+        }
+        if e.kind == Ev.Windows || e.kind == Ev.Paint { look_windows(); }
+        if _bar.feed(e) { draw_bar(); }
+    }
+}
+fn main(args: []str) -> i32 {
+    load_list("/sys/share/apps.txt"); load_list("/sys/share/games.txt");
+    if !setting_is("planted", "yes") { file_mkdir("/home/Documents"); file_mkdir("/home/Pictures"); file_mkdir("/home/Music"); file_mkdir("/home/Desktop"); plant("/sys/share/home", "/home"); setting_put("planted", "yes"); }
+    _wall = ui_open("Desktop", 100, 100, WinFlag.Desktop);
+    _wall.other = route; _wall.foot = BAR + 2;
+    _bar = ui_open("Bar", 100, BAR, WinFlag.Dock);
+    if file_exists(PAPER_TRIED) { file_remove(PAPER_TRIED); setting_put("wallpaper", "dusk"); }
+    follow_settings(); paint_paper(); gather();
+    draw_wall();
+    file_watch(0, "/home/Desktop"); file_watch(1, "/home");
+    _said = ui_now() / 60;
+    wake_clock();
+    look_windows();
+    draw_bar();
+    if !file_exists("/tmp/.greeted") {                    // once after each start, not when only the desktop starts again
+        file_write("/tmp/.greeted", "");
+        if !setting_is("welcome", "off") { ui_run("welcome", ""); }
+        let is = host_screen(-1);                         // both messages stay until they are clicked away
+        if is & HostIs.Second { show_note("This Lantern is a second one\nThe first is open in another tab. What you save here is gone when you close it."); _notes.last().ui.timer(0); }
+        else if is & HostIs.Forgets { show_note("This browser keeps nothing\nYour files are gone when this tab is closed. Settings can save a copy of them on your own computer."); _notes.last().ui.timer(0); }
+    }
+    loop {
+        if _wall.again { _wall.again = false; _wall.eat(); _wall.press = false; _wall.release = false; _wall.right = false; draw_wall(); continue; }
+        var e: Event;
+        sys(45, &e, -1);
+        route(&e);
+    }
+}

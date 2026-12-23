@@ -1,0 +1,1023 @@
+// The terminal: runs the shell (bin/sh.tlw) and shows what it and its programs print.
+//
+// Codes programs may print (ESC = \x1b):
+//   ESC[1m bold  [2m dim  [4m underlined  [7m reversed  [0m everything back to normal
+//   ESC[30m-[37m, [90m-[97m text colour, [40m-[47m, [100m-[107m background, [39m, [49m normal
+//   ESC[38;5;Nm, ESC[48;5;Nm colour N of 256: 0-15 the ones above, 16-231 a 6x6x6 cube, 232-255 greys
+//   ESC[R;CH move to row R, column C (from 1)      ESC[nA up  [nB down  [nC right  [nD left  [nG column n
+//   ESC[J clear to the end of the screen  [2J all of it  [3J the past too  ESC[K rest of the line  [2K the line
+//   ESC[?25l, [?25h hide, show the cursor          ESC[s, ESC[u remember the position, go back there
+//   ESC[?1h a separate screen; keys are sent at once, unseen  ESC[?1l back to normal
+//   \a flashes, \b goes back one, \r to the start of the line, \t to the next multiple of 8
+//   ESC]8;HERTZ;MILLISECONDS\a plays a note
+//   ESC]7;DIRECTORY;CODE\a the shell waits for a command there; the last one ended with CODE
+//   ESC]0;TEXT\a the title of the tab
+//   ESC]9;WHAT;N\a from the shell: park puts the separate screen of job N aside, back shows it again, gone
+//   forgets it, busy: the shell runs something it was told before it asked
+// The window can hold several shells in tabs. All that belongs to one is kept in globals while it is shown
+// (or takes in output) and in a Sess otherwise.
+// Normally a line is edited here and sent when it is complete. On the separate screen each key is
+// sent as its character; arrows are ESC[A up [B down [C right [D left, ESC[H Home, ESC[F End,
+// ESC[3~ Delete, ESC[5~ Page up, ESC[6~ Page down; Ctrl+letter is 1-26.
+import "lib/ui_files.tlw";
+
+const PAST = 4000;                                // lines remembered
+const PAD = 8;
+enum F { Bold = 1, Dim = 2, Under = 4, Back = 8, Fg = 16, Bg = 32 }   // Fg, Bg: the cell has a colour of its own
+struct Cell { ch: u32, fg: u8, bg: u8, fl: u8, spare: u8 }
+struct Row { c: *Cell, cap: i32, n: i32, wrap: bool }                  // wrap: the text goes on in the next row
+struct Page { rows: Vec<Row>, y: i32, x: i32, sy: i32, sx: i32, base: i32 }   // base: number of the first row still there
+struct Park { no: i32, page: Page, hide: bool }                        // the separate screen of a stopped program
+struct Sess {
+    main: Page, alt: Page, pen: Cell, hide: bool, raw: bool, hin: i32, hout: i32, shell: i32, ready: bool, over: bool, gone: bool,
+    cwd: StrBuf, back: i32, send: StrBuf, title: StrBuf, parks: Vec<Park>,
+    state: i32, num: [8]i32, nn: i32, ask: bool, text: StrBuf, u: i32, un: i32,
+    line: Vec<i32>, at: i32, here: i32, typed: StrBuf
+}
+var _all: Vec<Sess>; var _now: i32;
+var _top: i32;                                    // height of the row of tabs, 0 with one shell
+var _title: StrBuf; var _parks: Vec<Park>; var _gone: bool; var _strip: bool;      // _strip: the tabs must be drawn again
+var _ui: *Ui;
+var _main: Page;
+var _alt: Page;
+var _p: *Page;                                    // the one shown
+var _cols: i32; var _lines: i32;
+var _cw: i32; var _ch: i32; var _size: i32;
+var _pen: Cell;                                   // colours for what comes next
+var _hide: bool;                                  // no cursor
+var _raw: bool;                                   // separate screen
+var _in: i32; var _out: i32; var _shell: i32;
+var _ready: bool;                                 // the shell waits for a command
+var _cwd: StrBuf;
+var _over: bool;                                  // the shell has ended
+var _seen: [256]u32;                              // hash of every row on the glass
+var _back: i32;                                   // rows scrolled back
+var _flash: i32;
+var _on: bool;                                    // cursor blink
+var _send: StrBuf;                                // typed, but the program has not read enough yet
+
+// ---- colours ----------------------------------------------------------------------------------
+const INK: [16]i32 = [0x3A3452, 0xD8604F, 0x7FB069, 0xE0A040, 0x5B8FD0, 0xB07CC6, 0x4FB0AE, 0xD9D2C5,
+    0x857C9E, 0xFF8370, 0xA5D67F, 0xFFC860, 0x86B8F5, 0xD9A2EC, 0x7EDCD6, 0xFFFFFF];
+fn paper() -> u32 { return hexc(0x1D1930); }
+fn colour(n: i32) -> u32 {
+    if n < 16 { return hexc(INK[n]); }
+    if n >= 232 { let v = 8 + (n - 232) * 10; return rgb(v, v, v); }
+    let k = n - 16;
+    return rgb(_step(k / 36), _step(k / 6 % 6), _step(k % 6));
+}
+fn _step(v: i32) -> i32 { return v == 0 ? 0 : 55 + v * 40; }
+
+// ---- the page -----------------------------------------------------------------------------------
+fn stow() {
+    let s = _all.at(_now);
+    s.main = _main; s.alt = _alt; s.pen = _pen; s.hide = _hide; s.raw = _raw; s.hin = _in; s.hout = _out; s.shell = _shell; s.ready = _ready; s.over = _over; s.gone = _gone;
+    s.cwd = _cwd; s.back = _back; s.send = _send; s.title = _title; s.parks = _parks;
+    s.state = _state; s.num = _num; s.nn = _nn; s.ask = _ask; s.text = _text; s.u = _u; s.un = _un;
+    s.line = _line; s.at = _at; s.here = _here; s.typed = _typed;
+}
+fn bring(k: i32) {
+    let s = _all.at(k);
+    _now = k;
+    _main = s.main; _alt = s.alt; _pen = s.pen; _hide = s.hide; _raw = s.raw; _in = s.hin; _out = s.hout; _shell = s.shell; _ready = s.ready; _over = s.over; _gone = s.gone;
+    _cwd = s.cwd; _back = s.back; _send = s.send; _title = s.title; _parks = s.parks;
+    _state = s.state; _num = s.num; _nn = s.nn; _ask = s.ask; _text = s.text; _u = s.u; _un = s.un;
+    _line = s.line; _at = s.at; _here = s.here; _typed = s.typed;
+    _p = _raw ? &_alt : &_main;
+}
+fn turn(k: i32) {                                 // shows another shell
+    if k == _now || k < 0 || k >= _all.len { return; }
+    hints_off();
+    stow(); bring(k);
+    fresh_look();
+}
+fn fresh_look() { _sel = false; _ghost.clear(); _strip = true; _la = -1; for &s in _seen[..] { *s = 0; } }
+fn new_tab(args: []str) {
+    let dir = str_dup(_cwd.str());
+    if _all.len > 0 { hints_off(); stow(); }
+    _all.push(Sess {});
+    bring(_all.len - 1);
+    row_at(0);
+    _here = _past.len;
+    if dir.len > 0 { chdir(dir); free(dir); }     // the new shell starts where this one is
+    measure();
+    start(args);
+    fresh_look();
+}
+fn close_tab(k: i32) {                            // the last one takes the window with it
+    let back = _now;
+    stow(); bring(k);
+    if !_over { proc_job(_shell, Job.End); file_close(_in); file_close(_out); }
+    if _all.len == 1 { _ui.close(); sys_exit(0); }
+    for p in _parks.items() { _alt = p.page; wipe(&_alt); _alt.rows.free(); }
+    wipe(&_main); _main.rows.free(); if _raw { wipe(&_alt); _alt.rows.free(); }
+    _cwd.free(); _send.free(); _title.free(); _parks.free(); _text.free(); _line.free(); _typed.free();
+    _all.remove(k);
+    bring(back > k ? back - 1 : min(back, _all.len - 1));
+    measure();
+    fresh_look();
+}
+fn row_at(i: i32) -> *Row { while _p.rows.len <= i { _p.rows.push(Row {}); } return _p.rows.at(i); }
+fn top() -> i32 { return max(0, _p.rows.len - _lines); }       // first row of the screen
+fn trim() {                                       // forget the oldest rows
+    if _p.rows.len < PAST + 500 { return; }
+    let k = _p.rows.len - PAST;
+    for i in 0..k { free(_p.rows.at(i).c); }
+    memcopy(_p.rows.data, _p.rows.data + k, (_p.rows.len - k) * sizeof(Row));
+    _p.rows.len -= k;
+    _p.y = max(_p.y - k, 0); _p.base += k;
+}
+fn row_fit(r: *Row, n: i32) {                     // makes room for n cells
+    if n <= r.cap { return; }
+    let cap = max(n, min(r.cap * 2 + 16, _cols));
+    let c = new [cap]Cell;
+    memcopy(c.ptr, r.c, r.n * sizeof(Cell));
+    free(r.c);
+    r.c = c.ptr; r.cap = cap;
+}
+// Signs and letters of some scripts take two cells: the second holds 0. Marks belong to the cell before.
+fn cells_of(ch: i32) -> i32 { return ch >= 0x1100 && !(ch >= 0x2500 && ch < 0x25A0) && font(_size, Face.Mono).glyph(ch).adv >= 2 * _cw ? 2 : 1; }
+fn add_cell(sb: *StrBuf, ch: u32) {               // its characters
+    var p: [CLUSTER]i32;
+    for i in 0..cluster_parts(ch as i32, &p) {
+        let form = p[i] < PIECE ? p[i] >> 21 : 0;     // lib/glyph_join.tlw: 8 in colour, 9 as ink, 10-14 a skin tone
+        sb.add_char(p[i] & 0x1FFFFF);
+        if form >= 10 { sb.add_char(0x1F3FB + form - 10); } else if form >= 8 { sb.add_char(form == 8 ? 0xFE0F : 0xFE0E); }
+    }
+}
+fn joins(old: i32, ch: i32) -> i32 {              // one code for both; 0: nothing to draw, -1: they stand side by side
+    var p: [CLUSTER]i32;
+    let n = cluster_parts(old, &p);
+    if ch < 0x300 || !(is_mark(ch) || is_unseen(ch) || ch >= 0x1F000 || p[n - 1] == 0x200D) { return -1; }
+    if n == CLUSTER { return is_mark(ch) || is_unseen(ch) ? 0 : -1; }
+    var sb: StrBuf; add_cell(&sb, old as u32); sb.add_char(ch);
+    var i = 0; let c = glyph_next(sb.str(), &i); let all = i == sb.len;
+    sb.free();
+    return all ? c : is_unseen(ch) ? 0 : -1;
+}
+fn put(c: i32) {
+    var ch = c;
+    if ch >= 0x300 && _p.x > 0 && _p.x <= row_at(_p.y).n {
+        let r = row_at(_p.y); let x = _p.x > 1 && r.c[_p.x - 1].ch == 0 ? _p.x - 2 : _p.x - 1;
+        let k = joins(r.c[x].ch as i32, ch);
+        if k == 0 { return; }
+        if k > 0 { ch = k; _p.x = x; }
+    }
+    let two = cells_of(ch) == 2 && _cols > 1;
+    if _p.x >= _cols || two && _p.x + 1 >= _cols { row_at(_p.y).wrap = true; line_feed(); _p.x = 0; }
+    let r = row_at(_p.y);
+    row_fit(r, _p.x + (two ? 2 : 1));
+    if _p.x < r.n && r.c[_p.x].ch == 0 && _p.x > 0 { r.c[_p.x - 1].ch = ' '; }     // half of a wide one goes, all of it goes
+    if _p.x >= r.n { for i in r.n.._p.x { r.c[i] = Cell { ch: ' ' }; } r.n = _p.x + 1; }
+    _pen.ch = ch as u32;
+    r.c[_p.x] = _pen;
+    _p.x++;
+    if two { r.c[_p.x] = _pen; r.c[_p.x].ch = 0; _p.x++; r.n = max(r.n, _p.x); }
+    if _p.x < r.n && r.c[_p.x].ch == 0 { r.c[_p.x].ch = ' '; }
+}
+fn line_feed() { _p.y++; row_at(_p.y); if _raw && _p.y - _p.base >= _lines { scroll_alt(); } else { trim(); } }
+fn scroll_alt() {                                 // the separate screen has no past
+    while _p.rows.len > _lines { free(_p.rows.at(0).c); _p.rows.remove(0); _p.y--; }
+}
+fn cut_row(r: *Row, from: i32, to: i32) {         // blanks a part; to -1 = the rest
+    if to < 0 || to >= r.n {
+        if (_pen.fl & F.Bg) != 0 { row_fit(r, _cols); for i in from.._cols { r.c[i] = Cell { ch: ' ', bg: _pen.bg, fl: F.Bg }; } r.n = _cols; }
+        else { r.n = min(r.n, from); r.wrap = false; }
+        return;
+    }
+    for i in from..to { r.c[i] = Cell { ch: ' ' }; }
+}
+fn wipe(p: *Page) { for &r in p.rows.items() { free(r.c); } p.rows.clear(); p.x = 0; p.y = 0; p.sx = 0; p.sy = 0; }
+fn clear_screen() {                               // rows on the glass move into the past, unless they are empty
+    if _raw { for i in 0.._lines { let r = row_at(i); r.n = 0; r.wrap = false; cut_row(r, 0, -1); } return; }
+    let y = max(0, _p.y - top());
+    while _p.rows.len > 0 && _p.rows.last().n == 0 { free(_p.rows.pop().c); }
+    let last = _p.rows.len;
+    for i in 0.._lines { row_at(last + i); }
+    _p.y = last + y;
+    trim();
+}
+var _keep: i32;                                   // where the top row went
+fn reflow(cols: i32) {                            // rows that belong together are cut anew
+    let old = _main.rows;
+    let above = _keep;
+    var fresh: Vec<Row>;
+    var ny = 0; var nx = 0;
+    var i = 0;
+    while i < old.len {
+        var j = i;                                // i..=j is one line of text
+        while j < old.len - 1 && old.data[j].wrap { j++; }
+        let first = fresh.len;
+        var n = 0;
+        for k in i..=j {
+            let r = &old.data[k];
+            if k == above { _keep = first + n / cols; }
+            if k == _main.y { ny = first + (n + _main.x) / cols; nx = (n + _main.x) % cols; if nx == 0 && _main.x > 0 && n + _main.x >= cols { ny--; nx = cols; } }
+            for c in 0..r.n {
+                if n % cols == 0 { let cells = new [cols]Cell; if n > 0 { fresh.last().wrap = true; } fresh.push(Row { c: cells.ptr, cap: cols }); }
+                let t = fresh.last();
+                t.c[n % cols] = r.c[c]; t.n = n % cols + 1;
+                n++;
+            }
+            free(r.c);
+        }
+        if n == 0 { fresh.push(Row {}); }
+        i = j + 1;
+    }
+    _main.rows.free();
+    _main.rows = fresh;
+    while _main.rows.len <= ny { _main.rows.push(Row {}); }
+    _main.y = ny; _main.x = nx;
+}
+fn measure() {                                    // the window, the letters or the number of tabs have changed
+    let f = font(_size, Face.Mono);
+    _cw = f.glyph('m').adv; _ch = f.line + 1; _top = _all.len > 1 ? 30 : 0; _strip = true;
+    let cols = max(20, min((_ui.w - 2 * PAD - 6) / _cw, 400)); let lines = max(4, min((_ui.h - _top - 2 * PAD) / _ch, 250));
+    for &s in _seen[..] { *s = 0; }
+    _ui.g.fill(0, 0, _ui.w, _ui.h, paper());
+    _ui.show(rect(0, 0, _ui.w, _ui.h));
+    if cols == _cols && lines == _lines { return; }
+    let oc = _cols; let ol = _lines; let shown = _now;
+    stow();
+    for k in 0.._all.len { bring(k); _cols = oc; _lines = ol; if _main.rows.len > 0 { fit(cols, lines); } stow(); }
+    _cols = cols; _lines = lines;
+    bring(shown);
+    _sel = false;
+}
+fn fit(cols: i32, lines: i32) {
+    _keep = max(0, _main.rows.len - _lines);
+    let loose = _main.y < _main.rows.len - 1;     // there is room below the cursor
+    if _cols != 0 && cols != _cols { reflow(cols); }
+    _cols = cols; _lines = lines;
+    // Give up empty rows below the cursor rather than the first ones on the glass.
+    while _main.rows.len - lines > _keep && _main.rows.len - 1 > _main.y && _main.rows.last().n == 0 { free(_main.rows.pop().c); }
+    if loose { while _main.rows.len - lines < _keep { _main.rows.push(Row {}); } }
+    if _raw { while _alt.rows.len > _lines { free(_alt.rows.pop().c); } while _alt.rows.len < _lines { _alt.rows.push(Row {}); } _alt.y = min(_alt.y, _lines - 1); _alt.x = min(_alt.x, _cols); }
+    _back = 0;
+    if _out > 0 { pipe_mark(_out, _cols | _lines << 16); pipe_mark(_in, _cols | _lines << 16); }
+}
+fn screen(alt: bool) {
+    if alt == _raw { return; }
+    _raw = alt; _hide = false; _sel = false; _back = 0;
+    _pen = Cell {};
+    if alt { _p = &_alt; wipe(_p); for i in 0.._lines { row_at(i); } } else { wipe(&_alt); _p = &_main; }
+}
+
+// ---- output ---------------------------------------------------------------------------------------
+var _state: i32;                                  // 0 text, 1 after ESC, 2 in ESC[, 3 in ESC]
+var _num: [8]i32; var _nn: i32; var _ask: bool;
+var _text: StrBuf;                                // of ESC]
+var _u: i32; var _un: i32;                        // UTF-8 character under way, bytes missing
+fn feed(b: []u8) {
+    for c in b {
+        if c == 27 { _state = 1; _un = 0; continue; }            // even in the middle of another code
+        if _state == 0 {
+            if _un > 0 && (c & 0xC0) == 0x80 { _u = _u << 6 | (c & 63); _un--; if _un == 0 { put(_u); } continue; }
+            _un = 0;
+            if c >= 32 && c < 127 { put(c); }
+            else if c >= 0xC2 && c < 0xF5 { if c < 0xE0 { _u = c & 31; _un = 1; } else if c < 0xF0 { _u = c & 15; _un = 2; } else { _u = c & 7; _un = 3; } }
+            else { control(c); }
+        }
+        else if _state == 1 { _state = 0; if c == '[' { _state = 2; _nn = 0; _num[0] = 0; _ask = false; } else if c == ']' { _state = 3; _text.clear(); } }
+        else if _state == 2 {
+            if c == '?' { _ask = true; }
+            else if is_digit(c) { _num[_nn] = min(_num[_nn] * 10 + c - '0', 9999); }
+            else if c == ';' { if _nn < 7 { _nn++; _num[_nn] = 0; } }
+            else if c >= 64 { _state = 0; code(c); }
+        }
+        else if c == 7 { _state = 0; let t = _text.str(); if str_starts(t, "7;") { prompt(t[2..]); } else if str_starts(t, "8;") { let k = str_rfind_char(t, ';'); if k > 2 { beep(number(t[2..k]), number(t[k + 1..])); } } else if str_starts(t, "9;") { let k = str_rfind_char(t, ';'); if k > 2 { job_news(t[2..k], number(t[k + 1..])); } } else if str_starts(t, "0;") { name_it(t[2..]); } }
+        else if _text.len < 1000 { _text.add_byte(c); }
+    }
+}
+fn number(s: str) -> i32 { var ok = false; let v = parse_int(s, &ok); return ok ? v : 0; }
+fn name_it(s: str) { _title.clear(); for c in s[..min(s.len, 200)] { if c >= ' ' { _title.add_byte(c); } } _strip = true; }
+fn job_news(what: str, no: i32) {
+    match what {
+        "park" => { if _raw { _parks.push(Park { no: no, page: _alt, hide: _hide }); _alt = Page {}; screen(false); } }
+        "back", "gone" => {
+            for i in 0.._parks.len {
+                if _parks.at(i).no != no { continue; }
+                let p = _parks.get(i);
+                _parks.remove(i);
+                let old = _alt;
+                _alt = p.page;
+                if what == "gone" { wipe(&_alt); _alt.rows.free(); _alt = old; return; }
+                let keep = _alt;
+                _alt = old; screen(true); wipe(&_alt); _alt.rows.free();
+                _alt = keep; _hide = p.hide;
+                while _alt.rows.len > _lines { free(_alt.rows.pop().c); } while _alt.rows.len < _lines { _alt.rows.push(Row {}); }
+                _alt.y = min(_alt.y, _lines - 1); _alt.x = min(_alt.x, _cols);
+                return;
+            }
+        }
+        "busy" => _ready = false,
+        else => {}
+    }
+}
+var _quiet_at: i32;                               // when the note ends
+fn beep(hz: i32, ms: i32) { sound(0, 4, 70, max(20, min(hz, 8000))); let n = max(10, min(ms, 2000)); _quiet_at = max(time_ms() + n, 1); _ui.soon(n); }
+fn control(c: i32) {
+    match c {
+        10 => { line_feed(); _p.x = 0; }
+        13 => _p.x = 0,
+        8 => _p.x = max(_p.x - 1, 0),
+        9 => _p.x = min((_p.x / 8 + 1) * 8, _cols - 1),
+        7 => { _flash = time_ms(); beep(660, 90); _ui.soon(120); }
+        else => { if c >= 127 { put(0xFFFD); } }
+    }
+}
+fn code(c: i32) {
+    let n = max(_num[0], 1);
+    let t = top();
+    _p.y = max(_p.y, t);                          // it may be above the glass after larger letters
+    match c {
+        'm' => { var i = 0; while i <= _nn { i += style(i); } }
+        'H' => { _p.y = t + min(n, _lines) - 1; _p.x = min(max(_num[1] * (_nn > 0 ? 1 : 0), 1), _cols) - 1; row_at(_p.y); }
+        'A' => _p.y = max(_p.y - n, t),
+        'B' => { _p.y = min(_p.y + n, t + _lines - 1); row_at(_p.y); }
+        'C' => _p.x = min(_p.x + n, _cols - 1),
+        'D' => _p.x = max(min(_p.x, _cols - 1) - n, 0),
+        'G' => _p.x = min(n, _cols) - 1,
+        'J' => {
+            if _num[0] == 2 { clear_screen(); }
+            else if _num[0] == 3 { let y = _p.y - top(); let k = top(); if !_raw { for i in 0..k { free(_p.rows.at(i).c); } memcopy(_p.rows.data, _p.rows.data + k, (_p.rows.len - k) * sizeof(Row)); _p.rows.len -= k; _p.y = y; _p.base += k; } }
+            else { cut_row(row_at(_p.y), _p.x, -1); for i in _p.y + 1.._p.rows.len { let r = _p.rows.at(i); r.n = 0; r.wrap = false; } }
+        }
+        'K' => cut_row(row_at(_p.y), _num[0] == 2 ? 0 : _p.x, -1),
+        's' => { _p.sx = _p.x; _p.sy = _p.y - t; }
+        'u' => { _p.x = min(_p.sx, _cols - 1); _p.y = t + min(_p.sy, _lines - 1); row_at(_p.y); }
+        'h', 'l' => { if _ask && _num[0] == 25 { _hide = c == 'l'; } else if _ask && _num[0] == 1 { screen(c == 'h'); } }
+        else => {}
+    }
+}
+fn style(i: i32) -> i32 {                         // returns how many numbers it used
+    let v = _num[i];
+    match v {
+        0 => _pen = Cell {},
+        1 => _pen.fl |= F.Bold, 2 => _pen.fl |= F.Dim, 4 => _pen.fl |= F.Under, 7 => _pen.fl |= F.Back,
+        22 => _pen.fl &= ~(F.Bold | F.Dim), 24 => _pen.fl &= ~F.Under, 27 => _pen.fl &= ~F.Back,
+        30..=37 => { _pen.fg = v - 30; _pen.fl |= F.Fg; }
+        90..=97 => { _pen.fg = v - 82; _pen.fl |= F.Fg; }
+        40..=47 => { _pen.bg = v - 40; _pen.fl |= F.Bg; }
+        100..=107 => { _pen.bg = v - 92; _pen.fl |= F.Bg; }
+        39 => _pen.fl &= ~F.Fg, 49 => _pen.fl &= ~F.Bg,
+        38, 48 => {
+            if i + 2 > _nn || _num[i + 1] != 5 { return 8; }
+            if v == 38 { _pen.fg = _num[i + 2]; _pen.fl |= F.Fg; } else { _pen.bg = _num[i + 2]; _pen.fl |= F.Bg; }
+            return 3;
+        }
+        else => {}
+    }
+    return 1;
+}
+fn prompt(s: str) {                               // DIRECTORY;CODE
+    screen(false);
+    _pen = Cell {}; _hide = false; _ready = true;
+    if _p.x > 0 { line_feed(); _p.x = 0; }        // the last program did not end its line
+    let k = str_rfind_char(s, ';');
+    _cwd.clear(); _cwd.add(s[..max(k, 0)]);
+    var t: StrBuf;
+    if str_starts(_cwd.str(), "/home") { t.add("~"); t.add(_cwd.str()[5..]); } else { t.add(_cwd.str()); }
+    name_it(t.str());
+    t.free();
+}
+// Takes what has arrived, but not for so long that the window freezes.
+fn drain() {
+    let t0 = time_ms();
+    var buf: [8192]u8;
+    loop {
+        let n = pipe_ready(_out);
+        if n == 0 { break; }
+        if n < 0 { ended(); break; }
+        let k = sys_read(_out, buf);
+        if k <= 0 { break; }
+        feed(buf[..k]);
+        if time_ms() - t0 >= 10 { _ui.soon(1); break; }
+    }
+    if _send.len > 0 { flush_keys(); }
+}
+fn send(s: str) { _send.add(s); flush_keys(); }
+fn flush_keys() {
+    while _send.len > 0 && !_over {
+        let room = pipe_ready(_in);
+        if room <= 0 { _ui.soon(30); return; }
+        let n = sys_write(_in, _send.str()[..min(room, _send.len)]);
+        if n <= 0 { _send.clear(); return; }
+        memcopy(_send.data, _send.data + n, _send.len - n);
+        _send.len -= n;
+    }
+}
+fn start(args: []str) {
+    var a: [2]i32; var b: [2]i32;
+    if pipe(&a) < 0 || pipe(&b) < 0 { panic("no pipes left"); }
+    _in = a[1]; _out = b[0];
+    pipe_mark(_in, _cols | _lines << 16); pipe_mark(_out, _cols | _lines << 16);
+    let live: [1]str = ["-i"];
+    _shell = proc_spawn("/sys/bin/sh.lx", live, a[0], b[1]);
+    file_close(a[0]); file_close(b[1]);
+    if _shell < 0 { feed("The shell /sys/bin/sh.lx can't be started.\n"); _over = true; return; }
+    _over = false; _ready = false;
+    if args.len > 0 { for i, x in args { if i > 0 { _send.add_byte(' '); } _send.add(x); } _send.add_byte(10); flush_keys(); }
+}
+fn ended() {                                      // by itself: close the window; by trouble: say so
+    if _over { return; }
+    let code = proc_wait(_shell);
+    file_close(_in); file_close(_out);
+    _in = 0; _out = 0; _over = true;
+    if code != 101 && code != 130 { _gone = true; return; }
+    screen(false);
+    feed("\n\x1b[91mThe shell has stopped.\x1b[0m Enter starts a new one.\n");
+}
+
+// ---- the line being typed -----------------------------------------------------------------------------
+var _line: Vec<i32>; var _at: i32;                // characters, cursor
+var _ghost: Vec<i32>;                             // how the line may go on, from the history
+var _past: Vec<str>; var _here: i32;              // history; position in it
+var _typed: StrBuf;                               // what was there before going through the history
+fn line_str() -> str { var sb: StrBuf; for c in _line.items() { sb.add_char(c); } return sb.str(); }   // caller frees
+fn line_set(s: str) { _line.clear(); var i = 0; while i < s.len { _line.push(utf8_next(s, &i)); } _at = _line.len; }
+fn line_add(s: str) { var i = 0; while i < s.len { _line.insert(_at, utf8_next(s, &i)); _at++; } }
+fn line_cut(a: i32, b: i32) { for i in a..b { _line.remove(a); } _at = a; }
+fn enter() {
+    let s = line_str();
+    for c in _line.items() { put(c); }
+    line_feed(); _p.x = 0;
+    if _ready && str_trim(s).len > 0 && s[0] != ' ' && (_past.len == 0 || *_past.last() != s) {
+        _past.push(str_dup(s));
+        let h = file_open("/home/.history", 4);
+        if h >= 0 { let t = str_cat(s, "\n"); sys_write(h, t); file_close(h); free(t); }
+    }
+    if _ready && str_trim(s).len > 0 { _ready = false; let w = str_trim(s); name_it(w[..min(w.len, 50)]); }
+    _here = _past.len;
+    _line.clear(); _at = 0;
+    send(s); send("\n");
+    free(s);
+}
+fn load_past() {
+    let t = file_read("/home/.history", null);
+    var i = 0;
+    while i < t.len { var j = str_find_char(t, 10, i); if j < 0 { j = t.len; } if j > i { _past.push(t[i..j]); } i = j + 1; }
+    if _past.len > 1000 {                          // keep the file from growing for ever
+        for k in 0.._past.len - 500 { _past.remove(0); }
+        var sb: StrBuf;
+        for s in _past.items() { sb.add(s); sb.add_byte(10); }
+        file_write("/home/.history", sb.str());
+        sb.free();
+    }
+    _here = _past.len;
+}
+fn walk_past(d: i32) {                            // to the next entry that starts like what was typed
+    if _here == _past.len { _typed.clear(); let s = line_str(); _typed.add(s); free(s); }
+    var i = _here + d;
+    while i >= 0 && i < _past.len && !str_starts(_past.get(i), _typed.str()) { i += d; }
+    if i < 0 { return; }
+    _here = min(i, _past.len);
+    line_set(_here == _past.len ? _typed.str() : _past.get(_here));
+}
+fn guess() {                                      // the newest entry that goes on from here
+    _ghost.clear();
+    if !_ready || _line.len < 2 || _at != _line.len || _hints.len > 0 { return; }
+    let s = line_str();
+    for var i = _past.len - 1; i >= 0; i-- {
+        let h = _past.get(i);
+        if h.len > s.len && str_starts(h, s) { var k = s.len; while k < h.len { _ghost.push(utf8_next(h, &k)); } break; }
+    }
+    free(s);
+}
+fn word_left() -> i32 { var i = _at; while i > 0 && _line.get(i - 1) == ' ' { i--; } while i > 0 && _line.get(i - 1) != ' ' && _line.get(i - 1) != '/' { i--; } if i > 0 && i == _at { i--; } return i; }
+fn word_right() -> i32 { var i = _at; while i < _line.len && _line.get(i) == ' ' { i++; } while i < _line.len && _line.get(i) != ' ' { i++; } return i; }
+
+// ---- completion ---------------------------------------------------------------------------------------
+var _hints: Vec<DirEntry>;                        // offered in a small list
+var _pick: i32;
+var _from: i32;                                   // where the word starts that they replace the end of
+fn hints_off() { dir_free(&_hints); }
+fn complete() {
+    hints_off();
+    var a = _at;                                  // start of the word
+    var first = true;                             // is it the name of a command?
+    while a > 0 && !(is_space(_line.get(a - 1)) && (a < 2 || _line.get(a - 2) != 92)) && _line.get(a - 1) != '|' && _line.get(a - 1) != ';' && _line.get(a - 1) != '&' && _line.get(a - 1) != '>' && _line.get(a - 1) != '<' && _line.get(a - 1) != '=' { a--; }
+    var b = a;
+    while b > 0 && _line.get(b - 1) == ' ' { b--; }
+    if b > 0 && _line.get(b - 1) != '|' && _line.get(b - 1) != ';' && _line.get(b - 1) != '&' { first = false; }
+    var w: StrBuf;                                // the word without \ and quotes
+    defer w.free();
+    for i in a.._at { let c = _line.get(i); if c != 92 && c != '"' && c != 39 { w.add_char(c); } }
+    let s = w.str();
+    let slash = str_rfind_char(s, '/');
+    var v: Vec<DirEntry>;
+    if first && slash < 0 {
+        let dirs: [3]str = ["/sys/bin", "/sys/apps", "/home/bin"];
+        for d in dirs[..] { dir_list(d, &v); }
+        for k in ["cd", "exit", "read", "history", "source", "which", "alias", "unset", "test", "time", "wait", "set"][..] { v.push(DirEntry { name: str_dup(k) }); }
+    } else {
+        var d: StrBuf;
+        if s.len > 0 && s[0] == '/' { d.add(s[..slash + 1]); }
+        else if str_starts(s, "~/") { d.add("/home"); d.add(s[1..slash + 1]); }
+        else { format(&d, _cwd.str(), "/", s[..slash + 1]); }
+        dir_list(d.str(), &v);
+        d.free();
+    }
+    let start = s[slash + 1..];
+    var same = -1;                                // length all candidates have in common
+    for &e in v.items() {
+        var n = e.name;
+        if str_ends(n, ".lx") && first && slash < 0 { n = n[..n.len - 3]; }
+        if !str_starts(n, start) || (n[0] == '.' && start.len == 0) { free(e.name); continue; }
+        var dup = false;
+        for &h in _hints.items() { if h.name == n { dup = true; } }
+        if dup { free(e.name); continue; }
+        if same < 0 { same = n.len; } else { let q = _hints.at(0).name; var k = 0; while k < min(same, n.len) && q[k] == n[k] { k++; } same = k; }
+        _hints.push(DirEntry { name: str_dup(n), dir: e.dir });
+        free(e.name);
+    }
+    v.free();
+    _from = _at - utf8_len(start);
+    if _hints.len == 0 { _flash = time_ms(); _ui.soon(120); return; }
+    if _hints.len == 1 { take(0); return; }
+    if same > start.len { let q = str_dup(_hints.at(0).name[..same]); insert_name(q, start.len); free(q); _from = _at - same; hints_off(); return; }
+    sort(_hints.items(), _hint_less);
+    _pick = -1;
+}
+fn _hint_less(a: *DirEntry, b: *DirEntry) -> bool { return str_cmp(a.name, b.name) < 0; }
+fn insert_name(n: str, skip: i32) {               // adds n[skip..], with \ where the shell needs it
+    var i = skip;
+    while i < n.len { let c = utf8_next(n, &i); if str_find_char(" |;&<>()$*?[\"'\\#", c, 0) >= 0 { _line.insert(_at, 92); _at++; } _line.insert(_at, c); _at++; }
+}
+fn take(k: i32) {                                 // one was chosen
+    let e = *_hints.at(k);
+    line_cut(_from, _at);
+    insert_name(e.name, 0);
+    if e.dir { line_add("/"); } else if _at == _line.len { line_add(" "); }
+    hints_off();
+}
+
+// ---- selection -----------------------------------------------------------------------------------------
+var _sel: bool; var _ay: i32; var _ax: i32; var _by: i32; var _bx: i32;    // rows counted from the very first one
+var _wheel: i32;                                  // distance not yet scrolled
+var _dragging: i32;                               // 1 characters, 2 words, 3 rows
+fn ordered(ay: *i32, ax: *i32, by: *i32, bx: *i32) {
+    let swap = _by < _ay || (_by == _ay && _bx < _ax);
+    *ay = swap ? _by : _ay; *ax = swap ? _bx : _ax; *by = swap ? _ay : _by; *bx = swap ? _ax : _bx;
+}
+fn selected(y: i32, x: i32) -> bool {             // x: is the cell inside?
+    if !_sel { return false; }
+    var a = 0; var b = 0; var c = 0; var d = 0;
+    ordered(&a, &b, &c, &d);
+    let r = y + _p.base;
+    return (r > a || (r == a && x >= b)) && (r < c || (r == c && x < d));
+}
+fn copy() {
+    var a = 0; var b = 0; var c = 0; var d = 0;
+    ordered(&a, &b, &c, &d);
+    var sb: StrBuf;
+    for r in a..=c {
+        let y = r - _p.base;
+        if y < 0 { continue; }
+        let from = r == a ? b : 0; let to = r == c ? d : _cols;
+        let start = sb.len;
+        var x = from;
+        while x < to { let k = cell(y, x); if k.ch != 0 { add_cell(&sb, k.ch); } else if x == 0 || cells_of(cell(y, x - 1).ch as i32) == 1 { sb.add_byte(' '); } x++; }
+        let goes_on = y < _p.rows.len && _p.rows.at(y).wrap;
+        if !goes_on { while sb.len > start && sb.data[sb.len - 1] == ' ' { sb.len--; } if r < c { sb.add_byte(10); } }
+    }
+    if sb.len > 0 { clip_set(sb.str()); }
+    sb.free();
+}
+fn paste() {
+    let s = clip_get();
+    var i = 0;
+    while i < s.len {
+        var j = i;
+        while j < s.len && s[j] != 10 && s[j] != 13 { j++; }
+        if _raw { send(s[i..j]); if j < s.len { send("\r"); } } else { line_add(s[i..j]); if j < s.len { enter(); } }
+        if j + 1 < s.len && s[j] == 13 && s[j + 1] == 10 { j++; }
+        i = j + 1;
+    }
+    free(s);
+}
+
+// ---- painting -------------------------------------------------------------------------------------------
+// The page with the line being typed laid over it.
+fn typing() -> bool { return !_raw && !_over; }
+var _laid: Vec<i32>; var _caret: i32; var _laid_n: i32;   // the line being typed in cells, and what follows from the history; the cursor and the end of the line there
+fn lay() {
+    _laid.clear(); _caret = 0;
+    for i in 0..=_line.len {
+        if i == _at { _caret = _laid.len; }
+        if i < _line.len { let c = _line.get(i); _laid.push(c); if cells_of(c) == 2 { _laid.push(0); } }
+    }
+    _laid_n = _laid.len;
+    for c in _ghost.items() { _laid.push(c); if cells_of(c) == 2 { _laid.push(0); } }
+}
+fn total() -> i32 {
+    if !typing() { return _p.rows.len; }
+    lay();
+    return max(_p.rows.len, _p.y + (_p.x + _laid_n + (_at == _line.len ? 1 : 0) + _cols - 1) / _cols);
+}
+fn cell(y: i32, x: i32) -> Cell {
+    if typing() && y >= _p.y {
+        let k = (y - _p.y) * _cols + x - _p.x;
+        if k >= 0 && k < _laid_n { return Cell { ch: _laid.get(k) as u32 }; }
+        if k >= _laid_n && k < _laid.len { return Cell { ch: _laid.get(k) as u32, fg: 8, fl: F.Fg }; }
+    }
+    if y < _p.rows.len { let r = _p.rows.at(y); if x < r.n { return r.c[x]; } }
+    return Cell {};
+}
+fn draw() {
+    let g = &_ui.g;
+    let all = total();
+    _back = max(0, min(_back, all - _lines));
+    let first = max(0, all - _lines) - _back;
+    var cy = _p.y; var cx = _p.x;                 // the cursor
+    if typing() { cy += (cx + _caret) / _cols; cx = (cx + _caret) % _cols; } else { cx = min(cx, _cols - 1); }
+    let show = !_hide && !_over && _back == 0;
+    let flash = _flash != 0 && time_ms() - _flash < 100;
+    if !flash { _flash = 0; }
+    var lo = _lines; var hi = -1;                 // rows that changed
+    for i in 0.._lines {
+        let y = first + i;
+        var row: [400]Cell;
+        var h: u32 = flash ? 9 : 17;
+        for x in 0.._cols {
+            var c = cell(y, x);
+            if selected(y, x) { c.spare = 1; }
+            if _la >= 0 && (y - _lrow) * _cols + x >= _la && (y - _lrow) * _cols + x < _lb { c.spare |= 8; }
+            if show && y == cy && x == cx { c.spare |= _ui.focused ? (_on ? 2 : 0) : 4; }
+            row[x] = c;
+            h = (rotl(h, 5) ^ c.ch) * 0x9E3779B1 + ((c.fg as i32 | c.bg as i32 << 8 | c.fl as i32 << 16 | c.spare as i32 << 24) as u32);
+        }
+        if h == _seen[i] { continue; }
+        _seen[i] = h;
+        lo = min(lo, i); hi = i;
+        paint_row(g, PAD, _top + PAD + i * _ch, row[.._cols], flash);
+    }
+    if _strip && _top > 0 { draw_tabs(g); }
+    if _strip { _strip = false; var sb: StrBuf; format(&sb, _title.str(), _ready ? " – Terminal" : ""); _ui.title(sb.str()); sb.free(); }
+    let r = rect(_ui.w - 7, _top + 2, 5, _ui.h - _top - 4);     // how far back we are
+    g.fill(r.x - 1, _top, 8, _ui.h - _top, paper());
+    if all > _lines { let len = max(20, r.h * _lines / all); g.round(r.x, r.y + (r.h - len) * first / (all - _lines), r.w, len, 2, hexc(_back > 0 ? 0x857C9E : 0x3A3452)); }
+    if _hints.len > 0 { for &s in _seen[..] { *s = 0; } draw_hints(g, PAD + (cx - (_at - _from)) * _cw, _top + PAD + (cy - first) * _ch); _ui.show(rect(0, 0, _ui.w, _ui.h)); return; }
+    if hi >= lo { _ui.show(rect(0, _top + PAD + lo * _ch, _ui.w, (hi - lo + 1) * _ch)); }
+    _ui.show(rect(r.x - 1, _top, 8, _ui.h - _top));
+}
+fn tab_wide() -> i32 { return min(190, max(50, (_ui.w - 40) / _all.len)); }
+var _tab_hot: i32 = -1;                           // under the pointer
+fn draw_tabs(g: *Gfx) {
+    let w = tab_wide(); let f = font(13, 0);
+    g.fill(0, 0, _ui.w, _top, hexc(0x2E2850));
+    stow();
+    for i in 0.._all.len {
+        let s = _all.at(i);
+        let x = 4 + i * w;
+        if i == _now { g.round(x, 4, w - 4, _top + 4, 6, paper()); } else if i == _tab_hot { g.round(x, 4, w - 4, _top - 7, 6, hexc(0x3A3452)); }
+        let old = g.push_clip(rect(x, 0, w - 24, _top));
+        g.text(x + 10, 8 + f.ascent, s.title.len > 0 ? s.title.str() : "Terminal", f, hexc(i == _now ? 0xEDE6DA : 0xA39BB8));
+        g.clip = old;
+        if !s.ready && !s.over { g.disc((x + w - 14) as f64, 15, 3, hexc(0x7FB069)); }      // something runs there
+        if i == _tab_hot || (i == _now && s.ready) { if !s.ready { g.fill(x + w - 20, 8, 14, 14, i == _now ? paper() : hexc(0x3A3452)); } icon_sign(g, "close", x + w - 19, 10, 10, hexc(0xA39BB8)); }
+    }
+    g.fill(0, _top - 1, _ui.w, 1, paper());
+    icon_sign(g, "plus", 4 + _all.len * w + 8, 9, 12, hexc(0xEDE6DA));
+    _ui.show(rect(0, 0, _ui.w, _top));
+}
+fn tab_mouse(e: *Event) {
+    let w = tab_wide(); let k = (e.x - 4) / w;
+    let hot = e.x >= 4 && k < _all.len ? k : -1;
+    if hot != _tab_hot { _tab_hot = hot; _strip = true; }
+    if e.kind != Ev.MouseDown { return; }
+    if hot < 0 { if e.button == 0 && e.x < 4 + _all.len * w + 30 { let none: []str = null; new_tab(none); } return; }
+    if e.button == 1 || (e.button == 0 && e.x - 4 - k * w > w - 24) { close_tab(k); } else if e.button == 0 { turn(k); }
+}
+
+// ---- links: addresses and names of files in the text ---------------------------------------------------
+var _la: i32 = -1; var _lb: i32; var _lrow: i32;  // the one under the pointer while Ctrl is held: cells from the start of row _lrow
+var _link: StrBuf;
+fn link_at(x0: i32, y0: i32) -> bool {            // sets _link and its place
+    _la = -1;
+    var y = max(0, total() - _lines) - _back + (y0 - _top - PAD) / _ch; let x = (x0 - PAD) / _cw;
+    if x < 0 || x >= _cols || y0 < _top + PAD || y >= _p.rows.len { return false; }
+    var first = y;
+    while first > 0 && _p.rows.at(first - 1).wrap && y - first < 20 { first--; }
+    let at = (y - first) * _cols + x;
+    var a = at; var b = at;
+    while a > 0 && _part(first, a - 1) { a--; }
+    if !_part(first, at) { return false; }
+    while b - a < 2000 && (b % _cols != 0 || b == at || _p.rows.at(first + b / _cols - 1).wrap) && _part(first, b) { b++; }
+    _link.clear();
+    for i in a..b { let c = cell(first + i / _cols, i % _cols).ch; if c != 0 { add_cell(&_link, c); } }
+    while _link.len > 1 && str_find_char(".,;:!?)", _link.data[_link.len - 1], 0) >= 0 { _link.len--; b--; }
+    while _link.len > 1 && _link.data[0] == '(' { memcopy(_link.data, _link.data + 1, _link.len - 1); _link.len--; a++; }
+    let s = _link.str();
+    if !(str_starts(s, "http://") || str_starts(s, "https://")) {
+        var p = s; var line = 0;                  // NAME, NAME:LINE, NAME:LINE:COLUMN
+        for k in 0..2 { let c = str_rfind_char(p, ':'); if c > 0 && c + 1 < p.len && is_digit(p[c + 1]) { line = parse_int(p[c + 1..], null); p = p[..c]; } }
+        if p.len < 2 || (str_find_char(p, '.', 0) < 0 && str_find_char(p, '/', 0) < 0) || p == ".." { return false; }
+        let full = p[0] == '/' ? str_dup(p) : p[0] == '~' ? str_cat("/home", p[1..]) : path_of(p);
+        let there = file_exists(full);
+        if there { _link.clear(); _link.add(full); if line > 0 { format(&_link, ":", line); } }
+        free(full);
+        if !there { return false; }
+    }
+    _la = a; _lb = b; _lrow = first;
+    return true;
+}
+fn path_of(p: str) -> str { let j = ui_path_join(_cwd.str(), p); let r = ui_path_full(j); free(j); return r; }
+fn _part(first: i32, i: i32) -> bool { let c = cell(first + i / _cols, i % _cols).ch; if c == 0 && i % _cols > 0 { return cells_of(cell(first + i / _cols, i % _cols - 1).ch as i32) == 2; } return c > 32 && str_find_char("\"'<>|`", c as i32, 0) < 0 && !(c >= 0x2500 && c < 0x2600); }
+fn follow() {
+    let s = _link.str();
+    if str_starts(s, "http") { ui_run("moth", s); return; }
+    let c = str_rfind_char(s, ':');
+    if c > 0 && c + 1 < s.len && is_digit(s[c + 1]) { let a: [2]str = [s[..c], s[c + 1..]]; let r = proc_spawn("/sys/apps/editor.lx", a, -1, -1); if r > 0 { proc_job(r, Job.Detach); } return; }
+    ui_launch(s);
+}
+fn paint_row(g: *Gfx, x0: i32, y: i32, row: []Cell, flash: bool) {
+    g.fill(0, y, _ui.w, _ch, flash ? hexc(0x2E2850) : paper());
+    let clip = g.push_clip(rect(0, y, _ui.w, _ch));    // high letters must not leave traces in the row above
+    let base = y + font(_size, Face.Mono).ascent;
+    for x, c in row {
+        let px = x0 + x * _cw;
+        if c.ch == 0 && x > 0 && row[x - 1].ch >= 0x1100 && cells_of(row[x - 1].ch as i32) == 2 { continue; }     // done with the one before
+        let w = c.ch >= 0x1100 && x + 1 < row.len && row[x + 1].ch == 0 ? cells_of(c.ch as i32) * _cw : _cw;
+        var fg = (c.fl & F.Fg) != 0 ? colour((c.fl & F.Bold) != 0 && c.fg < 8 ? c.fg + 8 : c.fg) : hexc(0xEDE6DA);
+        var bg = (c.fl & F.Bg) != 0 ? colour(c.bg) : paper();
+        var solid = (c.fl & F.Bg) != 0;
+        if (c.fl & F.Back) != 0 { let t = fg; fg = bg; bg = t; solid = true; }
+        if (c.fl & F.Dim) != 0 { fg = mix(fg, bg, 110); }
+        if (c.spare & 1) != 0 { bg = hexc(0x5A4B7C); solid = true; }
+        if (c.spare & 2) != 0 { bg = hexc(0xFFB347); fg = paper(); solid = true; }
+        if solid { g.fill(px, y, w, _ch, bg); }
+        if (c.spare & 4) != 0 { g.frame(px, y + 1, w, _ch - 2, hexc(0xFFB347)); }
+        if (c.spare & 8) != 0 { fg = hexc(0x86B8F5); g.fill(px, base + 2, w, 1, fg); }
+        if (c.fl & F.Under) != 0 { g.fill(px, base + 2, w, 1, fg); }
+        if c.ch <= 32 { continue; }
+        if c.ch >= 0x2500 && c.ch < 0x2900 && shape(g, c.ch as i32, px, y, fg) { continue; }
+        g.glyph(px, base, c.ch as i32, font(_size, (c.fl & F.Bold) != 0 ? Face.Mono | Face.Bold : Face.Mono), fg);
+    }
+    g.clip = clip;
+}
+// Lines, blocks and dots are drawn so that they join; false if ch is none of them.
+fn shape(g: *Gfx, ch: i32, x: i32, y: i32, c: u32) -> bool {
+    let w = _cw; let h = _ch;
+    if ch < 0x2580 {
+        var d = 0;                                // 1 left 2 right 4 up 8 down
+        match ch {
+            0x2500, 0x2501, 0x2550 => d = 3, 0x2502, 0x2503, 0x2551 => d = 12, 0x250C, 0x256D, 0x2554 => d = 10, 0x2510, 0x256E, 0x2557 => d = 9,
+            0x2514, 0x2570, 0x255A => d = 6, 0x2518, 0x256F, 0x255D => d = 5, 0x251C, 0x2560 => d = 14, 0x2524, 0x2563 => d = 13, 0x252C, 0x2566 => d = 11, 0x2534, 0x2569 => d = 7, 0x253C, 0x256C => d = 15,
+            else => return false,
+        }
+        let mx = x + w / 2; let my = y + h / 2;
+        let t = ch >= 0x2550 && ch < 0x256D || ch == 0x2501 || ch == 0x2503 ? 3 : 1;
+        if d & 1 { g.fill(x, my, w / 2 + t, t, c); } if d & 2 { g.fill(mx, my, x + w - mx, t, c); }
+        if d & 4 { g.fill(mx, y, t, h / 2 + t, c); } if d & 8 { g.fill(mx, my, t, y + h - my, c); }
+        return true;
+    }
+    if ch < 0x25A0 {
+        if ch == 0x2580 { g.fill(x, y, w, h / 2, c); }
+        else if ch <= 0x2588 { let k = h * (ch - 0x2580) / 8; g.fill(x, y + h - k, w, k, c); }
+        else if ch <= 0x258F { g.fill(x, y, w * (0x2590 - ch) / 8, h, c); }
+        else if ch == 0x2590 { g.fill(x + w / 2, y, w - w / 2, h, c); }
+        else if ch <= 0x2593 { g.fill(x, y, w, h, with_alpha(c, (ch - 0x2590) * 64)); }
+        else if ch >= 0x2596 {                    // quarters: 1 upper left 2 upper right 4 lower left 8 lower right
+            let bits: [10]i32 = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+            let b = bits[ch - 0x2596];
+            if b & 1 { g.fill(x, y, w / 2, h / 2, c); } if b & 2 { g.fill(x + w / 2, y, w - w / 2, h / 2, c); }
+            if b & 4 { g.fill(x, y + h / 2, w / 2, h - h / 2, c); } if b & 8 { g.fill(x + w / 2, y + h / 2, w - w / 2, h - h / 2, c); }
+        }
+        else { return false; }
+        return true;
+    }
+    if ch < 0x2800 { return false; }
+    let b = ch - 0x2800;                          // eight dots
+    let s = max(w / 4, 1);
+    let order: [8]i32 = [0, 2, 4, 1, 3, 5, 6, 7]; // bit -> column + 2 * row
+    for i in 0..8 { if b >> i & 1 { let o = order[i]; g.fill(x + w / 4 - s / 2 + (o & 1) * (w / 2), y + h / 8 - s / 2 + (o >> 1) * h / 4, s, s, c); } }
+    return true;
+}
+fn draw_hints(g: *Gfx, x: i32, y: i32) {
+    let f = font(_size, Face.Mono);
+    let n = min(_hints.len, 9);
+    var wide = 0;
+    for &e in _hints.items() { wide = max(wide, utf8_len(e.name) + (e.dir ? 1 : 0)); }
+    let w = wide * _cw + 24; let h = n * _ch + 10;
+    let bx = max(4, min(x - 9, _ui.w - w - 12));
+    let by = y + _ch + h + 4 < _ui.h ? y + _ch + 2 : y - h - 2;
+    g.round(bx - 1, by - 1, w + 2, h + 2, 7, hexc(0x857C9E));
+    g.round(bx, by, w, h, 6, hexc(0x2E2850));
+    let from = max(0, min(_pick - n / 2, _hints.len - n));
+    for i in 0..n {
+        let e = _hints.at(from + i);
+        let ry = by + 5 + i * _ch;
+        if from + i == _pick { g.round(bx + 4, ry, w - 8, _ch, 4, hexc(0x5A4B7C)); }
+        let px = g.text(bx + 9, ry + f.ascent, e.name, f, e.dir ? colour(12) : hexc(0xEDE6DA));
+        if e.dir { g.text(px, ry + f.ascent, "/", f, colour(8)); }
+    }
+    if _hints.len > n { let len = max(8, (h - 10) * n / _hints.len); g.round(bx + w - 7, by + 5 + (h - 10 - len) * from / (_hints.len - n), 3, len, 1, colour(8)); }
+}
+
+// ---- keys and mouse ----------------------------------------------------------------------------------------
+fn interrupt() {
+    if _raw || !_ready { _send.clear(); }
+    if _raw { proc_job(_shell, Job.Interrupt); return; }
+    for c in _line.items() { put(c); }
+    _pen = Cell { fg: 8, fl: F.Fg }; put('^'); put('C'); _pen = Cell {};
+    line_feed(); _p.x = 0;
+    let asked = _ready;
+    _line.clear(); _at = 0; _here = _past.len; _ready = false;
+    proc_job(_shell, Job.Interrupt);              // ends what the shell started and tells it to stop
+    if asked { send("\n"); }                      // it reads a line: an empty one brings the next prompt
+}
+fn stop_it() {                                    // Ctrl+Z: puts aside what runs in front
+    if _ready || proc_job(_shell, Job.Stop) <= 0 { _flash = time_ms(); _ui.soon(120); return; }
+    if !_raw { _pen = Cell { fg: 8, fl: F.Fg }; put('^'); put('Z'); _pen = Cell {}; line_feed(); _p.x = 0; }
+}
+fn zoom(n: i32) { _size = max(9, min(n, 32)); measure(); }
+fn key(e: *Event) {
+    let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0; let shift = (e.mods & Mod.Shift) != 0; let k = e.key;
+    if k == Key.Ctrl && _dragging == 0 && link_at(_ui.mx, _ui.my) { sys(46, _ui.win, Cursor.Hand); }
+    if k >= Key.Shift && k <= Key.Meta { return; }
+    if ctrl {
+        if k == 'c' && (_sel || shift) { if _sel { copy(); _sel = false; } return; }
+        if k == 'v' { paste(); _back = 0; return; }
+        if k == '=' || k == '+' { zoom(_size + 1); return; } if k == '-' { zoom(_size - 1); return; } if k == '0' { zoom(15); return; }
+    }
+    if shift && k == Key.PageUp { _back += _lines - 1; return; }
+    if shift && k == Key.PageDown { _back -= _lines - 1; return; }
+    let alt = (e.mods & Mod.Alt) != 0 && !ctrl;
+    if alt && k == 't' { let none: []str = null; new_tab(none); return; }
+    if alt && k == 'w' { close_tab(_now); return; }
+    if alt && k >= '1' && k <= '9' { turn(k - '1'); return; }
+    if ctrl && k == Key.Tab { turn((_now + (shift ? _all.len - 1 : 1)) % _all.len); return; }
+    if _over { if k == Key.Enter { let none: []str = null; start(none); } return; }
+    _sel = false; _back = 0;
+    if ctrl && k == 'c' { hints_off(); interrupt(); return; }
+    if ctrl && k == 'z' { hints_off(); stop_it(); return; }
+    if _raw { raw_key(e, ctrl); return; }
+    if _hints.len > 0 {
+        let d = k == Key.Tab ? (shift ? -1 : 1) : k == Key.Down ? 1 : k == Key.Up ? -1 : 0;
+        if d != 0 { _pick = _pick < 0 && d < 0 ? _hints.len - 1 : (_pick + d + _hints.len) % _hints.len; return; }
+        if k == Key.Enter && _pick >= 0 { take(_pick); return; }
+        hints_off();
+        if k == Key.Escape { return; }
+    }
+    if ctrl {
+        match k {
+            'a' => _at = 0, 'e' => { _at = _line.len; }
+            'u' => line_cut(0, _at), 'k' => { let a = _at; line_cut(a, _line.len); }
+            'w', Key.Backspace => { let a = word_left(); line_cut(a, _at); }
+            'l' => { let x = _p.x; let old = *row_at(_p.y); let keep = new [max(old.n, 1)]Cell; memcopy(keep.ptr, old.c, old.n * sizeof(Cell)); row_at(_p.y).n = 0; clear_screen(); _p.y = top(); let r = row_at(_p.y); row_fit(r, old.n); memcopy(r.c, keep.ptr, old.n * sizeof(Cell)); r.n = old.n; _p.x = x; free(keep); }
+            'd' => { if _line.len == 0 { if _ready { send("exit\n"); _ready = false; } else { flush_keys(); if _send.len == 0 { sys_write(_in, ""); } } } else if _at < _line.len { _line.remove(_at); } }
+            Key.Left => _at = word_left(), Key.Right => _at = word_right(),
+            else => {}
+        }
+        return;
+    }
+    match k {
+        Key.Enter => enter(),
+        Key.Tab => { if _ready { complete(); } else { line_add("\t"); } }
+        Key.Left => _at = max(_at - 1, 0),
+        Key.Right, Key.End => { if _at == _line.len { for c in _ghost.items() { _line.push(c); } _at = _line.len; } else { _at = k == Key.End ? _line.len : _at + 1; } }
+        Key.Home => _at = 0,
+        Key.Backspace => { if _at > 0 { _at--; _line.remove(_at); } }
+        Key.Delete => { if _at < _line.len { _line.remove(_at); } }
+        Key.Up => { if _ready { walk_past(-1); } }
+        Key.Down => { if _ready && _here < _past.len { walk_past(1); } }
+        Key.PageUp => _back += _lines - 1, Key.PageDown => _back -= _lines - 1,
+        Key.Escape => { _line.clear(); _at = 0; _here = _past.len; }
+        else => { if e.ch >= 32 { _line.insert(_at, e.ch); _at++; } }
+    }
+}
+fn raw_key(e: *Event, ctrl: bool) {
+    var b: [4]u8;
+    match e.key {
+        Key.Up => send("\x1b[A"), Key.Down => send("\x1b[B"), Key.Right => send("\x1b[C"), Key.Left => send("\x1b[D"),
+        Key.Home => send("\x1b[H"), Key.End => send("\x1b[F"), Key.Delete => send("\x1b[3~"), Key.PageUp => send("\x1b[5~"), Key.PageDown => send("\x1b[6~"),
+        else => {
+            var c = e.ch;
+            if ctrl && e.key >= 'a' && e.key <= 'z' { c = e.key & 31; }
+            else if e.key == Key.Enter || e.key == Key.Backspace || e.key == Key.Tab || e.key == Key.Escape { c = e.key; }
+            if c > 0 { send(b[..utf8_put(&b[0], c)]); }
+        }
+    }
+}
+fn mouse(e: *Event) {
+    let first = max(0, total() - _lines) - _back;
+    let y = first + max(0, min((e.y - _top - PAD) / _ch, _lines - 1));
+    let x = max(0, min((e.x - PAD + _cw / 2) / _cw, _cols));
+    if e.kind == Ev.Wheel { _wheel += e.button; let k = _wheel / 30; _wheel -= k * 30; _back = max(0, _back - k); return; }
+    if (e.mods & Mod.Ctrl) != 0 && _dragging == 0 && (e.kind == Ev.MouseMove || e.kind == Ev.MouseDown) {
+        let on = link_at(e.x, e.y);
+        sys(46, _ui.win, on ? Cursor.Hand : Cursor.Text);
+        if e.kind == Ev.MouseDown && e.button == 0 && on { follow(); }
+        return;
+    }
+    if _la >= 0 { _la = -1; sys(46, _ui.win, Cursor.Text); }
+    if e.kind == Ev.MouseDown && e.button == 0 {
+        _dragging = max(_ui.clicks, 1);
+        _sel = _dragging > 1;
+        if (e.mods & Mod.Shift) != 0 && _dragging == 1 { _sel = true; } else { _ay = y + _p.base; _ax = x; }
+        _by = y + _p.base; _bx = x;
+        if _dragging == 2 {                       // a word
+            var a = max(0, min((e.x - PAD) / _cw, _cols - 1));
+            var b = a;
+            while a > 0 && in_word(y, a - 1) { a--; }
+            while b < _cols && in_word(y, b) { b++; }
+            _ax = a; _bx = max(b, a + 1);
+        }
+        if _dragging == 3 { _ax = 0; _bx = _cols; while _ay > _p.base && _p.rows.len > _ay - _p.base - 1 && _p.rows.at(_ay - _p.base - 1).wrap { _ay--; } while _by - _p.base < _p.rows.len && _p.rows.at(_by - _p.base).wrap { _by++; } }
+        return;
+    }
+    if e.kind == Ev.MouseUp { _dragging = 0; return; }
+    if e.kind == Ev.MouseMove && _dragging == 1 {
+        if e.y < _top { _back++; } else if e.y > _ui.h { _back--; }
+        _by = y + _p.base; _bx = x;
+        _sel = _ay != _by || _ax != _bx;
+    }
+}
+fn in_word(y: i32, x: i32) -> bool { let c = cell(y, x).ch; return c > 127 || is_alnum(c) || str_find_char("_-./~:?=&%+@", c, 0) >= 0; }
+fn menu() {
+    var sb: StrBuf;
+    let to = link_at(_ui.mx, _ui.my);
+    if to { let s = _link.str(); format(&sb, "Open ", s.len > 40 ? s[..utf8_back(s, 38)] : s, s.len > 40 ? "…" : "", "\tCtrl+click\n-\n"); }
+    format(&sb, _sel ? "" : "~", "Copy\tCtrl+C\nPaste\tCtrl+V\n-\n", _ready || _over ? "~" : "", "Stop for now\tCtrl+Z\n", _ready || _over ? "~" : "", "End the program\tCtrl+C\n-\nBigger\tCtrl++\nSmaller\tCtrl+-\nClear\tCtrl+L\n-\nNew tab\tAlt+T\nClose tab\tAlt+W\nNew window");
+    let t = ui_menu(_ui, _ui.mx, _ui.my, sb.str());
+    _la = -1;
+    if to && str_starts(t, "Open ") { follow(); }
+    match t {
+        "Stop for now" => stop_it(), "End the program" => interrupt(),
+        "New tab" => { let none: []str = null; new_tab(none); }
+        "Close tab" => close_tab(_now),
+        "Copy" => { copy(); _sel = false; }
+        "Paste" => { if !_over { paste(); } }
+        "Bigger" => zoom(_size + 1), "Smaller" => zoom(_size - 1),
+        "Clear" => { if !_raw { var e = Event { kind: Ev.KeyDown, key: 'l', mods: Mod.Ctrl }; key(&e); } }
+        "New window" => { let none: []str = null; proc_job(proc_spawn("/sys/apps/terminal.lx", none, -1, -1), Job.Detach); }
+        else => {}
+    }
+    sb.free();
+    measure();
+}
+fn news(e: *Event) { if e.kind == Ev.Pipe { _ui.soon(0); } }   // events without a window
+
+var _rest: i32;                                   // when a key was pressed last
+fn wake() { _on = true; _rest = time_ms(); _ui.timer(530); }
+fn look_round() {                                 // takes what the programs of all tabs have printed
+    drain();
+    if _all.len > 1 {
+        let shown = _now;
+        stow();
+        for k in 0.._all.len {
+            let s = _all.at(k);
+            if k == shown || s.over || (s.send.len == 0 && pipe_ready(s.hout) == 0) { continue; }
+            let ready = s.ready;
+            bring(k); drain(); stow();
+            if _ready != ready { _strip = true; }
+        }
+        bring(shown);
+        for &s in _seen[..] { *s = 0; }
+    }
+    if _gone { stow(); }
+    for var k = _all.len - 1; k >= 0; k-- { if (k == _now && _gone) || (k != _now && _all.at(k).gone) { close_tab(k); } }
+}
+fn main(args: []str) -> i32 {
+    _size = 15;
+    let f = font(_size, Face.Mono);               // 90 columns, 24 rows, if the screen has room for them
+    var room: [2]i32;
+    sys(48, &room);
+    _ui = ui_open("Terminal", min(f.glyph('m').adv * 90 + 2 * PAD + 6, room[0] - 20), min((f.line + 1) * 24 + 2 * PAD, room[1] - 60), WinFlag.Resizable | WinFlag.Drops);
+    _ui.other = news;
+    _ui.keep_open = true;
+    _ui.focused = true;
+    _ui.always = true;                            // moves of the mouse, for links and tabs, and keys let go
+    _p = &_main;
+    load_past();
+    new_tab(args);
+    sys(46, _ui.win, Cursor.Text);
+    wake();
+    var take: UiTake;
+    loop {
+        if _quiet_at != 0 { let left = _quiet_at - time_ms(); if left <= 0 { sound(0, 0, 0, 100); _quiet_at = 0; } else { _ui.soon(left); } }
+        look_round();
+        guess();
+        draw();
+        _ui.next();
+        let e = &_ui.ev;
+        match e.kind {
+            Ev.Close => { stow(); for &s in _all.items() { if !s.over { proc_job(s.shell, Job.End); } } return 0; }
+            Ev.Focus => wake(),
+            Ev.Blur => { _ui.timer(0); _on = true; }
+            Ev.DropFile => {                      // from the computer around us: into this directory, and the name into the line
+                if ui_take(&take, _ready ? _cwd.str() : "/home/Downloads") { if _ready && take.last.len > 0 { insert_name(ui_path_dir(take.last) == _cwd.str() ? ui_path_name(take.last) : take.last, 0); line_add(" "); } take = UiTake {}; } else { _ui.soon(100); }
+            }
+            Ev.Timer => { _on = !_on; if time_ms() - _rest > 20000 { _ui.timer(0); _on = true; }      // nobody types: let the machine sleep
+                if !_over && proc_job(_shell, Job.Alive) < 0 { drain(); ended(); } }
+            Ev.Resize, Ev.Paint => measure(),
+            Ev.KeyDown => { wake(); key(e); }
+            Ev.KeyUp => { if e.key == Key.Ctrl && _la >= 0 { _la = -1; sys(46, _ui.win, Cursor.Text); } }
+            Ev.MouseLeave => { if _tab_hot >= 0 { _tab_hot = -1; _strip = true; } _la = -1; }
+            Ev.MouseDown, Ev.MouseUp, Ev.MouseMove, Ev.Wheel => { if _ui.right && e.y >= _top { _ui.right = false; menu(); } else if e.y < _top && _dragging == 0 { tab_mouse(e); } else { if _tab_hot >= 0 { _tab_hot = -1; _strip = true; } mouse(e); } }
+            else => {}
+        }
+    }
+    return 0;
+}

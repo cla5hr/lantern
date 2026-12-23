@@ -1,0 +1,1184 @@
+// The shell. sh -i talks to a terminal, sh FILE ARGS runs a script, sh -c TEXT ARGS runs text.
+//
+//   a b "c d" 'e' \f    words; "..." expands $, '...' does not
+//   a | b    a > f    a >> f    a < f    a 2> f    a &    a ; b    a && b    a || b    ! a
+//   x=5  $x  ${x}  ${x:-other}  ${#x}  $1 $# "$@" $? $$ $!   $(command)   $((1 + x * 2))
+//   *  ?  [a-z]  ~      files that fit
+//   if a; then b; elif c; then d; else e; fi     while a; do b; done     until a; do b; done
+//   for x in 1 2 3; do b; done     { a; b; }     name() { b; }     # a comment
+//   case $x in a|b) c ;; *.txt) d ;; *) e ;; esac
+//   a <<END   the lines up to END are what a reads; <<'END' leaves $ alone, <<-END drops tabs in front
+//   a <<< text      jobs, fg 1, bg 1, kill %1 (in a terminal, where Ctrl+Z stops what runs)
+//
+// Text is parsed into a tree which is then walked. A part of a pipe that is not a plain program
+// runs in a second shell that gets the variables and functions as text.
+import "lib/cli.tlw";
+
+// ---- the tree -----------------------------------------------------------------------------
+enum N { Cmd, Pipe, List, And, Or, Not, Bg, If, While, Until, For, Group, Func, Case, When }
+struct Redir { fd: i32, mode: i32, to: str }                 // mode 1 < 2 > 4 >>, 0: >&1, 8 << (text in `to`), 9 the same without $, 10 <<<
+struct Node { kind: i32, a: *Node, b: *Node, c: *Node, next: *Node, words: []str, redirs: []Redir, name: str, src: str }
+struct Parser { s: str, i: i32, ar: *Arena, err: str, more: bool, keep: bool, here: i32, body: i32, after: i32 }
+// here: where a << stands whose text (body..after) begins on the next line, which is still to come; body 0: there is none. more: the text stops too early; keep: a function was defined
+
+fn _bad(p: *Parser, why: str) -> *Node { if p.err.len == 0 { p.err = why; } return null; }
+fn _skip(p: *Parser, lines: bool) {
+    while p.i < p.s.len {
+        let c = p.s[p.i];
+        if c == 10 && lines && p.body > 0 && p.i + 1 == p.body { p.i = p.after; p.body = 0; }
+        else if c == ' ' || c == 9 || (lines && c == 10) { p.i++; }
+        else if c == 92 && p.i + 1 < p.s.len && p.s[p.i + 1] == 10 { p.i += 2; }
+        else if c == '#' { while p.i < p.s.len && p.s[p.i] != 10 { p.i++; } }
+        else { return; }
+    }
+}
+fn _peek(p: *Parser) -> i32 { return p.i < p.s.len ? p.s[p.i] as i32 : 0; }
+fn _at(p: *Parser, t: str) -> bool { return str_starts(p.s[p.i..], t); }
+fn _breaks(c: i32) -> bool { return c == 0 || c == ' ' || c == 9 || c == 10 || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')'; }
+// Moves past one piece of a word: a character, a quoted part or a $ construct.
+fn _piece(p: *Parser) {
+    let c = p.s[p.i];
+    p.i++;
+    match c {
+        92 => { if p.i < p.s.len { p.i++; } else { p.more = true; } }
+        39 => { while p.i < p.s.len && p.s[p.i] != 39 { p.i++; } if p.i < p.s.len { p.i++; } else { p.more = true; } }
+        '"' => { while p.i < p.s.len && p.s[p.i] != '"' { if p.s[p.i] == 39 { p.i++; } else { _piece(p); } } if p.i < p.s.len { p.i++; } else { p.more = true; } }
+        '$' => {
+            let open = _peek(p);
+            if open != '(' && open != '{' { return; }
+            let shut = open == '(' ? ')' : '}';
+            p.i++;
+            var depth = 1;
+            while p.i < p.s.len {
+                if p.s[p.i] == open { depth++; } else if p.s[p.i] == shut { depth--; if depth == 0 { p.i++; return; } }
+                _piece(p);
+            }
+            p.more = true;
+        }
+        else => {}
+    }
+}
+fn _word(p: *Parser) -> str {
+    let a = p.i;
+    while !_breaks(_peek(p)) { _piece(p); }
+    return p.s[a..p.i];
+}
+fn _keyword(p: *Parser) -> str {                             // the reserved word that starts here, or ""
+    var j = p.i;
+    while j < p.s.len && !_breaks(p.s[j]) { j++; }
+    let w = p.s[p.i..j];
+    match w { "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "in", "case", "esac", "{", "}", "!" => return w, else => return "", }
+}
+fn _take(p: *Parser, w: str) -> bool { _skip(p, true); if _keyword(p) == w { p.i += w.len; return true; } if p.i >= p.s.len { p.more = true; } return false; }
+fn _new(p: *Parser, kind: i32) -> *Node { let n = arena_new(p.ar, null as *Node); n.kind = kind; return n; }
+
+fn _list(p: *Parser) -> *Node {                              // commands up to the end or a closing word
+    let n = _new(p, N.List);
+    var last: *Node = null;
+    loop {
+        _skip(p, true);
+        let c = _peek(p);
+        if c == 0 || c == ')' || _at(p, ";;") { return n; }
+        let k = _keyword(p);
+        if k.len > 0 && k != "case" && k != "if" && k != "while" && k != "until" && k != "for" && k != "{" && k != "!" { return n; }
+        let from = p.i;
+        var x = _and_or(p);
+        if x == null { return null; }
+        if x.src.len == 0 { x.src = _src(p, from); }
+        _skip(p, false);
+        if _peek(p) == '&' { p.i++; let b = _new(p, N.Bg); b.a = x; x = b; }
+        else if _peek(p) == ';' && !_at(p, ";;") { p.i++; }
+        if last == null { n.a = x; } else { last.next = x; }
+        last = x;
+        _skip(p, false);
+        let d = _peek(p);
+        if (d == ';' && !_at(p, ";;")) || d == '|' || d == '&' { return _bad(p, "a command is missing"); }
+    }
+}
+fn _src(p: *Parser, from: i32) -> str {                      // a command as text, with what follows its <<
+    if p.body == 0 || p.here < from { return p.s[from..p.i]; }
+    var sb: StrBuf;
+    format(&sb, p.s[from..p.i], "\n", p.s[p.body..p.after]);
+    let r = p.ar.dup(sb.str());
+    sb.free();
+    return r;
+}
+fn _and_or(p: *Parser) -> *Node {
+    var l = _pipe(p);
+    loop {
+        if l == null { return null; }
+        _skip(p, false);
+        let and = _at(p, "&&");
+        if !and && !_at(p, "||") { return l; }
+        p.i += 2;
+        _skip(p, true);
+        if p.i >= p.s.len { p.more = true; return null; }
+        let n = _new(p, and ? N.And : N.Or);
+        n.a = l; n.b = _pipe(p);
+        l = n.b == null ? null : n;
+    }
+}
+fn _pipe(p: *Parser) -> *Node {
+    if _keyword(p) == "!" { p.i++; _skip(p, false); let n = _new(p, N.Not); n.a = _pipe(p); return n.a == null ? null : n; }
+    let first = _command(p);
+    if first == null { return null; }
+    _skip(p, false);
+    if _peek(p) != '|' || _at(p, "||") { return first; }
+    let n = _new(p, N.Pipe);
+    n.a = first;
+    var last = first;
+    while _peek(p) == '|' && !_at(p, "||") {
+        p.i++;
+        _skip(p, true);
+        if p.i >= p.s.len { p.more = true; return null; }
+        last.next = _command(p);
+        last = last.next;
+        if last == null { return null; }
+        _skip(p, false);
+    }
+    return n;
+}
+fn _body(p: *Parser, from: str, to: str) -> *Node {          // from LIST to
+    if from.len > 0 && !_take(p, from) { return _missing(p, from); }
+    let l = _list(p);
+    if l == null { return null; }
+    if to.len > 0 && !_take(p, to) { return _missing(p, to); }
+    return l;
+}
+fn _missing(p: *Parser, w: str) -> *Node { var sb: StrBuf; format(&sb, "\"", w, "\" is missing"); return p.more ? null : _bad(p, p.ar.dup(sb.str())); }
+fn _command(p: *Parser) -> *Node {
+    let from = p.i;
+    let k = _keyword(p);
+    var n: *Node;
+    match k {
+        "if" => { p.i += 2; n = _if(p); }
+        "while", "until" => {
+            p.i += 5;
+            n = _new(p, k == "while" ? N.While : N.Until);
+            n.a = _body(p, "", ""); if n.a == null { return null; }
+            n.b = _body(p, "do", "done"); if n.b == null { return null; }
+        }
+        "for" => {
+            p.i += 3;
+            _skip(p, false);
+            n = _new(p, N.For);
+            n.name = _word(p);
+            if !_good_var(n.name) { return p.i >= p.s.len ? _more(p) : _bad(p, "for needs the name of a variable"); }
+            if !_take(p, "in") { return _missing(p, "in"); }
+            var w: Vec<str>;
+            loop { _skip(p, false); if _breaks(_peek(p)) { break; } w.push(_word(p)); }
+            n.words = _keep_words(p, &w);
+            _skip(p, false);
+            if _peek(p) == ';' { p.i++; }
+            n.b = _body(p, "do", "done"); if n.b == null { return null; }
+        }
+        "case" => { p.i += 4; n = _case(p); }
+        "{" => { p.i++; n = _new(p, N.Group); n.a = _body(p, "", "}"); if n.a == null { return null; } }
+        "" => n = _simple(p),
+        else => { var sb: StrBuf; format(&sb, "\"", k, "\" does not belong here"); return _bad(p, p.ar.dup(sb.str())); }
+    }
+    if n == null { return null; }
+    if n.kind != N.Cmd && n.kind != N.Func { var r: Vec<Redir>; loop { _skip(p, false); if !_redir(p, &r) { break; } } n.redirs = _keep_redirs(p, &r); }
+    n.src = _src(p, from);
+    return p.more || p.err.len > 0 ? null : n;
+}
+fn _case(p: *Parser) -> *Node {
+    let n = _new(p, N.Case);
+    _skip(p, false);
+    var w: Vec<str>;
+    w.push(_word(p));
+    if w.get(0).len == 0 { w.free(); return p.i >= p.s.len ? _more(p) : _bad(p, "case needs a word"); }
+    n.words = _keep_words(p, &w);
+    if !_take(p, "in") { return _missing(p, "in"); }
+    var last: *Node = null;
+    loop {
+        _skip(p, true);
+        if _keyword(p) == "esac" { p.i += 4; return n; }
+        if _peek(p) == '(' { p.i++; }
+        let m = _new(p, N.When);
+        var q: Vec<str>;
+        loop {
+            _skip(p, false);
+            let t = _word(p);
+            if t.len == 0 { q.free(); return p.i >= p.s.len ? _more(p) : _bad(p, "a pattern is missing: case x in a) command ;; esac"); }
+            q.push(t);
+            _skip(p, false);
+            if _peek(p) != '|' { break; }
+            p.i++;
+        }
+        m.words = _keep_words(p, &q);
+        if _peek(p) != ')' { return p.i >= p.s.len ? _more(p) : _bad(p, "a ) is missing after the pattern"); }
+        p.i++;
+        m.a = _list(p);
+        if m.a == null { return null; }
+        if last == null { n.b = m; } else { last.next = m; }
+        last = m;
+        _skip(p, true);
+        if _at(p, ";;") { p.i += 2; } else if _keyword(p) != "esac" { return p.i >= p.s.len ? _more(p) : _bad(p, "\";;\" or \"esac\" is missing"); }
+    }
+    return null;
+}
+// After <<: the word, and the lines up to the one that is this word.
+fn _here(p: *Parser, r: *Vec<Redir>) -> bool {
+    let from = p.i;
+    p.i += 2;
+    let drop = _peek(p) == '-';
+    if drop { p.i++; }
+    _skip(p, false);
+    let w = _word(p);
+    if w.len == 0 { _bad(p, "a word is missing after <<"); return false; }
+    var end: StrBuf;                                         // without quotes
+    var plain = false;
+    for c in w { if c == 39 || c == '"' || c == 92 { plain = true; } else { end.add_byte(c); } }
+    if p.body == 0 { let nl = str_find_char(p.s, 10, p.i); p.here = from; p.body = nl < 0 ? p.s.len : nl + 1; p.after = p.body; }
+    var body: StrBuf;
+    var i = p.after;
+    var found = false;
+    while i < p.s.len && !found {
+        var e = str_find_char(p.s, 10, i);
+        if e < 0 { e = p.s.len; }
+        var a = i;
+        if drop { while a < e && p.s[a] == 9 { a++; } }
+        if p.s[a..e] == end.str() { found = true; } else { body.add(p.s[a..e]); body.add_byte(10); }
+        i = min(e + 1, p.s.len);
+    }
+    p.after = i;
+    if !found { p.more = true; }
+    r.push(Redir { mode: plain ? 9 : 8, to: p.ar.dup(body.str()) });
+    end.free(); body.free();
+    return found;
+}
+fn _more(p: *Parser) -> *Node { p.more = true; return null; }
+fn _if(p: *Parser) -> *Node {
+    let n = _new(p, N.If);
+    n.a = _body(p, "", ""); if n.a == null { return null; }
+    n.b = _body(p, "then", ""); if n.b == null { return null; }
+    if _take(p, "elif") { n.c = _if(p); return n.c == null ? null : n; }
+    if _take(p, "else") { n.c = _list(p); if n.c == null { return null; } }
+    return _take(p, "fi") ? n : _missing(p, "fi");
+}
+fn _good_var(s: str) -> bool {
+    for i, c in s { if !(is_alpha(c) || c == '_' || (i > 0 && is_digit(c))) { return false; } }
+    return s.len > 0;
+}
+fn _redir(p: *Parser, r: *Vec<Redir>) -> bool {
+    var x: Redir;
+    x.fd = 1;
+    let j = p.i;
+    if (_peek(p) == '1' || _peek(p) == '2') && p.i + 1 < p.s.len && p.s[p.i + 1] == '>' { x.fd = _peek(p) - '0'; p.i++; }
+    if _at(p, ">&1") || _at(p, ">&2") { x.to = p.s[p.i + 2..p.i + 3]; p.i += 3; r.push(x); return true; }
+    if _at(p, "<<<") { p.i += 3; x.mode = 10; x.fd = 0; }
+    else if _at(p, "<<") { return _here(p, r); }
+    else if _at(p, ">>") { x.mode = 4; p.i += 2; } else if _peek(p) == '>' { x.mode = 2; p.i++; } else if _peek(p) == '<' { x.mode = 1; x.fd = 0; p.i++; } else { p.i = j; return false; }
+    _skip(p, false);
+    x.to = _word(p);
+    if x.to.len == 0 { _bad(p, x.mode == 10 ? "a word is missing after <<<" : "a file name is missing"); return false; }
+    r.push(x);
+    return true;
+}
+fn _simple(p: *Parser) -> *Node {
+    let n = _new(p, N.Cmd);
+    var w: Vec<str>;
+    var r: Vec<Redir>;
+    loop {
+        _skip(p, false);
+        if _redir(p, &r) { continue; }
+        if p.err.len > 0 || p.more { return null; }
+        if _breaks(_peek(p)) { break; }
+        w.push(_word(p));
+        if w.len == 1 && _at(p, "()") && _good_var(w.get(0)) {
+            p.i += 2;
+            _skip(p, true);
+            n.kind = N.Func; n.name = w.get(0); p.keep = true;
+            w.free();
+            if p.i >= p.s.len { return _more(p); }
+            if _keyword(p) != "{" { return _bad(p, "a function needs { }"); }
+            n.b = _command(p);
+            return n.b == null ? null : n;
+        }
+    }
+    if _peek(p) == '(' { return _bad(p, "( ) only works in $( ) and after a function's name; use { }"); }
+    if w.len == 0 && r.len == 0 { return p.i >= p.s.len ? _more(p) : _bad(p, "a command is missing"); }
+    n.words = _keep_words(p, &w);
+    n.redirs = _keep_redirs(p, &r);
+    return n;
+}
+fn _keep_words(p: *Parser, v: *Vec<str>) -> []str { let r = arena_array(p.ar, null as *str, v.len); memcopy(r, v.data, v.len * sizeof(str)); v.free(); return r; }
+fn _keep_redirs(p: *Parser, v: *Vec<Redir>) -> []Redir { let r = arena_array(p.ar, null as *Redir, v.len); memcopy(r, v.data, v.len * sizeof(Redir)); v.free(); return r; }
+
+// ---- state ----------------------------------------------------------------------------------
+var _vars: Map<str, str>;                                    // names and values are heap copies
+var _funcs: Map<str, *Node>;
+var _args: []str;                                            // $1...
+var _self: str;                                              // $0
+var _last: i32;                                              // $?
+var _bg: i32;                                                // $!
+enum Flow { On = 0, Break, Next, Return, Exit, Stop }        // Stop: Ctrl+C
+var _flow: i32;
+var _depth: i32;
+
+fn var_set(k: str, v: str) {
+    let p = _vars.get(k);
+    if p != null { let old = *p; *p = str_dup(v); free(old); return; }
+    _vars.put(str_dup(k), str_dup(v));
+}
+fn var_get(k: str) -> str { return _vars.find(k, ""); }
+fn _say(a: str, b: str) { var sb: StrBuf; format(&sb, "sh: ", a, b, "\n"); sys_write(2, sb.str()); sb.free(); }
+
+// ---- expansion ------------------------------------------------------------------------------
+// While a word is put together, \x01 stands before a character that must not act as a pattern.
+struct Exp { out: *Vec<str>, cur: StrBuf, any: bool, split: bool, doc: bool, pat: bool, ar: *Arena }     // doc: the text after <<; pat: a pattern of case
+
+fn _lit(x: *Exp, c: i32) { if c == '*' || c == '?' || c == '[' || c == 1 { x.cur.add_byte(1); } x.cur.add_byte(c); x.any = true; }
+fn _emit(x: *Exp) {                                          // one word is complete
+    if !x.any && x.cur.len == 0 { return; }
+    let s = x.cur.str();
+    var wild = false;
+    for i in 0..s.len { if (s[i] == '*' || s[i] == '?' || s[i] == '[') && (i == 0 || s[i - 1] != 1) { wild = true; } }
+    let before = x.out.len;
+    if wild && x.split { _glob("", s, x); }
+    if x.out.len == before { x.out.push(_unmark(s, x.ar)); }
+    x.cur.clear(); x.any = false;
+}
+fn _unmark(s: str, ar: *Arena) -> str {
+    let r = ar.dup(s);
+    var n = 0;
+    var i = 0;
+    while i < s.len { if s[i] == 1 && i + 1 < s.len { i++; } r[n] = s[i]; n++; i++; }
+    return r[..n];
+}
+// Does name fit the pattern (with \x01 marks)?
+fn fits(pat: str, name: str) -> bool {
+    var p = 0;
+    var n = 0;
+    while p < pat.len {
+        let c = pat[p];
+        if c == '*' {
+            for k in n..=name.len { if fits(pat[p + 1..], name[k..]) { return true; } }
+            return false;
+        }
+        if n >= name.len { return false; }
+        if c == '?' { p++; utf8_next(name, &n); continue; }
+        if c == '[' && str_find_char(pat, ']', p + 2) > 0 {
+            let end = str_find_char(pat, ']', p + 2);
+            var q = p + 1;
+            let not = pat[q] == '!' || pat[q] == '^';
+            if not { q++; }
+            var hit = false;
+            while q < end { if q + 2 < end && pat[q + 1] == '-' { if name[n] >= pat[q] && name[n] <= pat[q + 2] { hit = true; } q += 3; } else { if name[n] == pat[q] { hit = true; } q++; } }
+            if hit == not { return false; }
+            p = end + 1; n++;
+            continue;
+        }
+        if c == 1 { p++; }
+        if p >= pat.len || pat[p] != name[n] { return false; }
+        p++; n++;
+    }
+    return n == name.len;
+}
+fn _glob(base: str, pat: str, x: *Exp) {                     // base: the part already settled, ends with / or is empty
+    var j = 0;
+    while j < pat.len && pat[j] != '/' { j++; }
+    let part = pat[..j];
+    var rest = pat[j..];
+    var slashes = 0;
+    while slashes < rest.len && rest[slashes] == '/' { slashes++; }
+    var sb: StrBuf;
+    defer sb.free();
+    var wild = false;
+    for i in 0..part.len { if (part[i] == '*' || part[i] == '?' || part[i] == '[') && (i == 0 || part[i - 1] != 1) { wild = true; } }
+    if !wild {
+        format(&sb, base, _unmark(part, x.ar), rest[..slashes]);
+        if slashes == rest.len { if sb.len == 0 || file_exists(sb.str()) { x.out.push(x.ar.dup(sb.str())); } }
+        else { _glob(sb.str(), rest[slashes..], x); }
+        return;
+    }
+    var v: Vec<DirEntry>;
+    if dir_list(base.len == 0 ? "." : base, &v) < 0 { return; }
+    var names: Vec<str>;
+    for &e in v.items() { if fits(part, e.name) && (e.name[0] != '.' || part[0] == '.') && (rest.len == 0 || e.dir) { names.push(e.name); } }
+    sort(names.items(), str_less);
+    for n in names.items() {
+        sb.clear();
+        format(&sb, base, n, rest[..slashes]);
+        if slashes == rest.len { x.out.push(x.ar.dup(sb.str())); } else { _glob(sb.str(), rest[slashes..], x); }
+    }
+    names.free();
+    dir_free(&v);
+}
+fn _value(x: *Exp, v: str, quoted: bool) {                   // puts the value of a $ thing into the word
+    if x.pat && !quoted { x.cur.add(v); return; }
+    if quoted || !x.split { for c in v { _lit(x, c); } if quoted { x.any = true; } return; }
+    for c in v { if is_space(c) { _emit(x); } else { x.cur.add_byte(c); } }
+}
+fn _dollar(x: *Exp, s: str, at: *i32, quoted: bool) {        // s[*at] is the $
+    var i = *at + 1;
+    if i >= s.len { _lit(x, '$'); *at = i; return; }
+    let c = s[i];
+    var sb: StrBuf;
+    if c == '(' {
+        var p = Parser { s: s, i: i - 1 };
+        _piece(&p);
+        *at = p.i;
+        if i + 1 < s.len && s[i + 1] == '(' && p.i - 2 > i && s[p.i - 2] == ')' {
+            var words: Vec<str>;                             // $((...)): variables with and without $
+            var y = Exp { out: &words, ar: x.ar };
+            _expand_into(&y, s[i + 2..p.i - 2], true);
+            _emit(&y);
+            sb.add_int(sum_of(words.len > 0 ? words.get(0) : "0"));
+            words.free(); y.cur.free();
+        } else {
+            _capture(s[i + 1..p.i - 1], &sb);
+            while sb.len > 0 && sb.data[sb.len - 1] == 10 { sb.len--; }
+        }
+        _value(x, sb.str(), quoted);
+        sb.free();
+        return;
+    }
+    if (c == '@' || c == '*') && (i + 1 >= s.len || true) {
+        *at = i + 1;
+        if quoted && c == '@' {
+            for k, a in _args { if k > 0 { _emit(x); } for ch in a { _lit(x, ch); } x.any = true; }
+            if _args.len == 0 && x.cur.len == 0 { x.any = false; }
+            return;
+        }
+        for k, a in _args { if k > 0 { sb.add_byte(' '); } sb.add(a); }
+        _value(x, sb.str(), quoted);
+        sb.free();
+        return;
+    }
+    var name: str;
+    var other: str;
+    var has_other = false;
+    var length = false;
+    if c == '{' {
+        var p = Parser { s: s, i: i - 1 };
+        _piece(&p);
+        *at = p.i;
+        name = s[i + 1..p.i - 1];
+        if name.len > 1 && name[0] == '#' { length = true; name = name[1..]; }
+        let k = str_find(name, ":-", 0);
+        if k >= 0 { other = name[k + 2..]; name = name[..k]; has_other = true; }
+    } else if is_digit(c) || c == '?' || c == '#' || c == '$' || c == '!' { name = s[i..i + 1]; *at = i + 1; }
+    else {
+        var j = i;
+        while j < s.len && (is_alnum(s[j]) || s[j] == '_') { j++; }
+        if j == i { _lit(x, '$'); *at = i; return; }
+        name = s[i..j]; *at = j;
+    }
+    if name == "?" { sb.add_int(_last); }
+    else if name == "#" { sb.add_int(_args.len); }
+    else if name == "$" { sb.add_int(sys(35)); }
+    else if name == "!" { sb.add_int(_bg); }
+    else if name.len > 0 && is_digit(name[0]) { let k = parse_int(name, null); if k == 0 { sb.add(_self); } else if k <= _args.len { sb.add(_args[k - 1]); } }
+    else if name == "RANDOM" { sb.add_int((random() >> 17) as i32); }
+    else { sb.add(var_get(name)); }
+    if length { let n = utf8_len(sb.str()); sb.clear(); sb.add_int(n); }
+    if sb.len == 0 && has_other { _expand_into(x, other, quoted); } else { _value(x, sb.str(), quoted); }
+    sb.free();
+}
+fn _expand_into(x: *Exp, s: str, quoted: bool) {
+    var q = quoted;                                          // inside "..."
+    var i = 0;
+    while i < s.len {
+        let c = s[i];
+        if c == '$' { _dollar(x, s, &i, q); continue; }
+        i++;
+        if c == 92 && i < s.len {
+            if q && !((s[i] == '"' && !x.doc) || s[i] == 92 || s[i] == '$' || s[i] == 10) { _lit(x, c); }
+            if s[i] != 10 { _lit(x, s[i]); }
+            i++;
+        }
+        else if c == '"' && !x.doc { q = !q; x.any = true; }
+        else if c == 39 && !q { x.any = true; while i < s.len && s[i] != 39 { _lit(x, s[i]); i++; } i++; }
+        else if q { _lit(x, c); }
+        else { x.cur.add_byte(c); }
+    }
+}
+fn expand(raw: str, out: *Vec<str>, split: bool, ar: *Arena) {
+    var x = Exp { out: out, split: split, ar: ar };
+    var s = raw;
+    if s.len > 0 && s[0] == '~' && (s.len == 1 || s[1] == '/') { x.cur.add("/home"); s = s[1..]; }
+    _expand_into(&x, s, false);
+    if !split { x.any = true; }
+    _emit(&x);
+    x.cur.free();
+}
+fn expand_one(raw: str, ar: *Arena) -> str { var v: Vec<str>; expand(raw, &v, false, ar); let r = v.len > 0 ? v.get(0) : ""; v.free(); return r; }
+
+fn _matches(raw: str, word: str, ar: *Arena) -> bool {       // for case
+    var v: Vec<str>;
+    var x = Exp { out: &v, pat: true, ar: ar };
+    _expand_into(&x, raw, false);
+    let r = fits(x.cur.str(), word);
+    x.cur.free(); v.free();
+    return r;
+}
+
+// ---- arithmetic -------------------------------------------------------------------------------
+struct Sum { s: str, i: i32, bad: bool }
+fn sum_of(s: str) -> i32 {
+    var p = Sum { s: s };
+    let v = _choice(&p);
+    _gap(&p);
+    if p.bad || p.i < s.len { _say("can't work out ", s); _last = 1; return 0; }
+    return v;
+}
+fn _gap(p: *Sum) { while p.i < p.s.len && is_space(p.s[p.i]) { p.i++; } }
+fn _op(p: *Sum, t: str) -> bool { _gap(p); if str_starts(p.s[p.i..], t) { p.i += t.len; return true; } return false; }
+fn _choice(p: *Sum) -> i32 {
+    let c = _level(p, 0);
+    if !_op(p, "?") { return c; }
+    let a = _choice(p);
+    if !_op(p, ":") { p.bad = true; }
+    let b = _choice(p);
+    return c != 0 ? a : b;
+}
+const _OPS: [7]str = ["||", "&&", "== !=", "<= >= < >", "+ -", "* / %", "**"];
+fn _level(p: *Sum, l: i32) -> i32 {
+    if l == 7 { return _atom(p); }
+    var a = _level(p, l + 1);
+    loop {
+        var op: str;
+        var k = 0;
+        let ops = _OPS[l];
+        _gap(p);
+        while k < ops.len && op.len == 0 {
+            var j = k;
+            while j < ops.len && ops[j] != ' ' { j++; }
+            if str_starts(p.s[p.i..], ops[k..j]) && !(l == 5 && str_starts(p.s[p.i..], "**")) { op = ops[k..j]; }
+            k = j + 1;
+        }
+        if op.len == 0 { return a; }
+        p.i += op.len;
+        let b = _level(p, l == 6 ? 6 : l + 1);
+        match op {
+            "||" => a = a != 0 || b != 0 ? 1 : 0, "&&" => a = a != 0 && b != 0 ? 1 : 0,
+            "==" => a = a == b ? 1 : 0, "!=" => a = a != b ? 1 : 0,
+            "<=" => a = a <= b ? 1 : 0, ">=" => a = a >= b ? 1 : 0, "<" => a = a < b ? 1 : 0, ">" => a = a > b ? 1 : 0,
+            "+" => a += b, "-" => a -= b, "*" => a *= b,
+            "/", "%" => { if b == 0 { p.bad = true; } else if op == "/" { a /= b; } else { a %= b; } }
+            "**" => { var r = 1; for n in 0..min(b, 64) { r *= a; } a = r; }
+            else => {}
+        }
+    }
+}
+fn _atom(p: *Sum) -> i32 {
+    if _op(p, "-") { return -_atom(p); }
+    if _op(p, "!") { return _atom(p) == 0 ? 1 : 0; }
+    if _op(p, "(") { let v = _choice(p); if !_op(p, ")") { p.bad = true; } return v; }
+    let a = p.i;
+    while p.i < p.s.len && (is_alnum(p.s[p.i]) || p.s[p.i] == '_') { p.i++; }
+    let w = p.s[a..p.i];
+    if w.len == 0 { p.bad = true; return 0; }
+    if is_digit(w[0]) {
+        var ok = false;
+        if w.len > 2 && w[0] == '0' && (w[1] | 32) == 'x' { var v = 0; for c in w[2..] { let d = hex_digit(c); if d < 0 { p.bad = true; } v = v << 4 | d; } return v; }
+        let v = parse_int(w, &ok);
+        if !ok { p.bad = true; }
+        return v;
+    }
+    return parse_int(var_get(w), null);
+}
+
+// ---- running ---------------------------------------------------------------------------------
+fn _path_of(name: str, sb: *StrBuf) -> bool {                // finds a program; sb = its path
+    sb.clear();
+    if str_find_char(name, '/', 0) >= 0 { sb.add(name); var st: Stat; return file_stat(name, &st) >= 0 && st.kind == 1; }
+    for k in 0..4 {
+        sb.clear();
+        match k { 0 => format(sb, "/sys/bin/", name, ".lx"), 1 => format(sb, "/home/bin/", name, ".lx"), 2 => format(sb, "/home/bin/", name), else => format(sb, "/sys/apps/", name, ".lx"), }
+        if file_exists(sb.str()) { return true; }
+    }
+    return false;
+}
+fn _quote(sb: *StrBuf, s: str) { sb.add_byte(39); for c in s { if c == 39 { sb.add("'\\''"); } else { sb.add_byte(c); } } sb.add_byte(39); }
+fn _prelude(sb: *StrBuf) {                                   // variables and functions as text for a second shell
+    for &e in _vars.entries() { if e.used { format(sb, e.key, "="); _quote(sb, e.val); sb.add(";"); } }
+    for &f in _funcs.entries() { if f.used { format(sb, f.key, "() ", f.val.src, "\n"); } }
+}
+fn _subshell(text: str, hin: i32, hout: i32) -> i32 {
+    var sb: StrBuf;
+    _prelude(&sb);
+    format(&sb, "\n", text, "\n");
+    var a: Vec<str>;
+    a.push("-c"); a.push(sb.str()); a.push(_self);
+    for x in _args { a.push(x); }
+    let r = proc_spawn("/sys/bin/sh.lx", a.items(), hin, hout);
+    a.free(); sb.free();
+    return r;
+}
+fn _capture(text: str, out: *StrBuf) {
+    var p: [2]i32;
+    if pipe(&p) < 0 { return; }
+    let pid = _subshell(text, 0, p[1]);
+    file_close(p[1]);
+    if pid >= 0 {
+        loop { out.reserve(8192); let n = sys_read(p[0], slice_of(out.data + out.len, 8192)); if n <= 0 { break; } out.len += n; }
+        _last = _wait(pid);
+    }
+    file_close(p[0]);
+}
+fn _wait(pid: i32) -> i32 {
+    let r = proc_wait(pid);
+    if proc_job(0, Job.Interrupted) != 0 { _flow = Flow.Stop; }
+    return r;
+}
+// ---- programs in the background, and stopped ones ------------------------------------------------
+struct Work { no: i32, pids: Vec<i32>, text: str, stopped: bool }
+var _jobs: Vec<Work>;
+var _live: bool;                                             // talking to a terminal
+var _text: str;                                              // the command under way, for the list of jobs
+var _warned: bool;
+var _aside: bool;                                            // the command was stopped, not ended
+fn _add_job(pids: []i32, text: str, stopped: bool) -> *Work {
+    var no = 1;
+    for &j in _jobs.items() { no = max(no, j.no + 1); }
+    let j = _jobs.add();
+    *j = Work { no: no, text: str_dup(str_trim(text[..min(text.len, 200)])), stopped: stopped };
+    for p in pids { j.pids.push(p); proc_job(p, Job.Behind); }
+    _warned = false;
+    return j;
+}
+fn _tell_job(j: *Work, how: str) {                           // [1] stopped  worm
+    var sb: StrBuf;
+    let e = str_find_char(j.text, 10, 0);
+    format(&sb, "\x1b[90m[", j.no, "]\x1b[0m ", how); for i in how.len..9 { sb.add_byte(' '); }
+    format(&sb, j.text[..e < 0 ? j.text.len : e], e < 0 ? "\n" : " ...\n");
+    write_all(1, sb.str());
+    sb.free();
+}
+fn _state_of(j: *Work) -> i32 {                              // 0 runs, 1 stopped, 2 ended
+    var v: [64]ProcInfo;
+    let n = proc_list(v);
+    var r = 2;
+    for p in j.pids.items() { for i in 0..n { if v[i].pid == p { r = min(r, v[i].state == 3 ? 1 : 0); } } }
+    return r;
+}
+fn _drop_job(k: i32) { let j = _jobs.at(k); if j.text.len > 0 { free(j.text); } j.pids.free(); _jobs.remove(k); }
+fn _reap() {                                                 // before a prompt: what happened to them
+    var k = 0;
+    while k < _jobs.len {
+        let j = _jobs.at(k);
+        let s = _state_of(j);
+        if s == 1 && !j.stopped { j.stopped = true; _tell_job(j, "stopped"); }
+        if s != 2 { k++; continue; }
+        let code = proc_wait(j.pids.get(j.pids.len - 1));
+        if _live { var sb: StrBuf; format(&sb, "\x1b]9;gone;", j.no, "\x07"); write_all(1, sb.str()); sb.clear(); if code > 0 { format(&sb, "code ", code); } _tell_job(j, code > 0 ? sb.str() : "done"); sb.free(); }
+        _drop_job(k);
+    }
+}
+fn _find_job(s: str) -> i32 {                                // "1", "%1" or "": the newest stopped one, else the newest
+    if s.len == 0 { for var i = _jobs.len - 1; i >= 0; i-- { if _jobs.at(i).stopped { return i; } } return _jobs.len - 1; }
+    let no = parse_int(s[0] == '%' ? s[1..] : s, null);
+    for i in 0.._jobs.len { if _jobs.at(i).no == no { return i; } }
+    return -1;
+}
+// Waits for programs that belong together; the exit code of the last one. Ctrl+Z makes them a job.
+fn _wait_all(pids: []i32, text: str) -> i32 {
+    var r = 0;
+    for i, pid in pids {
+        r = _live ? proc_job(pid, Job.Await) : proc_wait(pid);
+        if r == Err.Again {
+            let j = _add_job(pids[i..], text, true);
+            var sb: StrBuf;
+            format(&sb, "\x1b]9;park;", j.no, "\x07"); write_all(1, sb.str()); sb.free();
+            _tell_job(j, "stopped");
+            _flow = Flow.Stop; _aside = true;
+            return 0;
+        }
+    }
+    if proc_job(0, Job.Interrupted) != 0 { _flow = Flow.Stop; }
+    return r;
+}
+fn _job_command(w: []str, io: *Io) -> i32 {                  // jobs, fg, bg
+    _reap();
+    if w[0] == "jobs" { for &j in _jobs.items() { _tell_job(j, j.stopped ? "stopped" : "runs"); } return 0; }
+    let k = _find_job(w.len > 1 ? w[1] : "");
+    if k < 0 { _say(w[0], w.len > 1 ? ": there is no such job (jobs lists them)" : ": there is nothing to bring back"); return 1; }
+    let j = _jobs.at(k);
+    if w[0] == "bg" { j.stopped = false; _tell_job(j, "runs"); for p in j.pids.items() { proc_job(p, Job.Continue); } return 0; }
+    var sb: StrBuf;
+    format(&sb, j.text, "\n\x1b]9;back;", j.no, "\x07"); write_all(1, sb.str()); sb.free();
+    let pids = j.pids; let text = j.text;                    // they are waited for here now; stopped again they are a new job
+    _jobs.remove(k);
+    for p in pids.items() { proc_job(p, Job.Front); }
+    for p in pids.items() { proc_job(p, Job.Continue); }
+    let r = _wait_all(pids.items(), text);
+    if text.len > 0 { free(text); }
+    pids.free();
+    return r;
+}
+fn _spawn_error(name: str, e: i32) -> i32 { _say(name, e == Err.NoSpace ? ": not enough memory" : e == Err.TooMany ? ": too many programs are running" : e == Err.IsDir ? ": is a directory" : ": can't be run"); return 126; }
+// Starts a program or script. Returns its pid, or -code after a message. *gui: it has a window
+// and nobody should wait for it.
+fn _start(w: []str, hin: i32, hout: i32, gui: *bool) -> i32 {
+    var sb: StrBuf;
+    defer sb.free();
+    if !_path_of(w[0], &sb) {
+        if is_dir(w[0]) { _say(w[0], " is a directory (cd goes there)"); return -126; }
+        _unknown(w[0]);
+        return -127;
+    }
+    let path = sb.str();
+    *gui = str_starts(path, "/sys/apps/");
+    var r = 0;
+    if !str_ends(path, ".lx") {                              // a script
+        var a: Vec<str>;
+        a.push(path);
+        for x in w[1..] { a.push(x); }
+        r = proc_spawn("/sys/bin/sh.lx", a.items(), hin, hout);
+        a.free();
+    } else { r = proc_spawn(path, w[1..], *gui ? -1 : hin, *gui ? -1 : hout); }
+    if r < 0 { return -_spawn_error(w[0], r); }
+    if *gui { proc_job(r, Job.Detach); }
+    return r;
+}
+fn _distance(a: str, b: str) -> i32 {                        // how many letters to change, up to 20 letters
+    if a.len > 20 || b.len > 20 { return 99; }
+    var row: [21]i32;
+    for j in 0..=b.len { row[j] = j; }
+    for i in 1..=a.len {
+        var diag = row[0];
+        row[0] = i;
+        for j in 1..=b.len { let up = row[j]; row[j] = min(min(up, row[j - 1]) + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)); diag = up; }
+    }
+    return row[b.len];
+}
+fn _unknown(name: str) {
+    var best = 99;
+    var hint: str;
+    let dirs: [2]str = ["/sys/bin", "/sys/apps"];
+    for d in dirs[..] {
+        var v: Vec<DirEntry>;
+        dir_list(d, &v);
+        for &e in v.items() { if !str_ends(e.name, ".lx") { continue; } let n = e.name[..e.name.len - 3]; let k = _distance(name, n); if k < best { best = k; hint = str_dup(n); } }
+        dir_free(&v);
+    }
+    var sb: StrBuf;
+    format(&sb, "sh: there is no command \"", name, "\"");
+    if best <= (name.len < 5 ? 1 : 2) { format(&sb, ". Did you mean ", hint, "?"); } else { sb.add(" (help lists them)"); }
+    sb.add("\n");
+    sys_write(2, sb.str());
+    sb.free();
+}
+
+var _heres: i32;
+fn _text_in(r: *Redir, ar: *Arena) -> i32 {                  // a handle that gives the text after << or <<<
+    var t = r.to;
+    if r.mode == 10 { let w = expand_one(t, ar); let s = str_cat(w, "\n"); t = ar.dup(s); free(s); }
+    else if r.mode == 8 {
+        var v: Vec<str>;
+        var x = Exp { out: &v, doc: true, ar: ar };
+        _expand_into(&x, t, true);
+        t = _unmark(x.cur.str(), ar);
+        x.cur.free(); v.free();
+    }
+    var p: [2]i32;
+    let e = pipe(&p);
+    if e < 0 { return e; }
+    if pipe_ready(p[1]) >= t.len { write_all(p[1], t); file_close(p[1]); return p[0]; }
+    file_close(p[0]); file_close(p[1]);                      // too long for a pipe nobody reads yet
+    var sb: StrBuf;
+    defer sb.free();
+    _heres++;
+    format(&sb, "/tmp/.text-", sys(35), "-", _heres);
+    let w = file_write(sb.str(), t);
+    return w < 0 ? w : file_open(sb.str(), 1);
+}
+struct Io { hin: i32, hout: i32, saved2: i32, opened: [6]i32, n: i32, ok: bool }
+fn _redirect(io: *Io, rs: []Redir, ar: *Arena) {             // opens the files; undone by _restore
+    io.saved2 = -1; io.ok = true;
+    for &r in rs {
+        var h = 0;
+        if r.mode == 0 { h = r.to == "2" ? 2 : io.hout; }
+        else if r.mode >= 8 {
+            h = _text_in(r, ar);
+            if h < 0 { _say("<<: ", err_text(h)); io.ok = false; return; }
+            if io.n < 6 { io.opened[io.n] = h; io.n++; }
+        }
+        else {
+            let name = expand_one(r.to, ar);
+            h = file_open(name, r.mode);
+            if h < 0 { var sb: StrBuf; format(&sb, name, ": "); _say(sb.str(), err_text(h)); sb.free(); io.ok = false; return; }
+            if io.n < 6 { io.opened[io.n] = h; io.n++; }
+        }
+        if r.fd == 0 { io.hin = h; }
+        else if r.fd == 1 { io.hout = h; }
+        else {                                               // handle 2 is inherited, so change it here for a while
+            if io.saved2 < 0 { var p: [2]i32; if pipe(&p) >= 0 { file_close(p[1]); io.saved2 = handle_copy(2, p[0]) < 0 ? -2 : p[0]; } }
+            handle_copy(h, 2);
+        }
+    }
+}
+fn _restore(io: *Io) {
+    if io.saved2 != -1 { if io.saved2 >= 0 { handle_copy(io.saved2, 2); file_close(io.saved2); } else { handle_copy(-1, 2); } }
+    for i in 0..io.n { file_close(io.opened[i]); }
+    while _heres > 0 { var sb: StrBuf; format(&sb, "/tmp/.text-", sys(35), "-", _heres); if file_remove(sb.str()) < 0 { sb.free(); break; } sb.free(); _heres--; }
+}
+fn _assign_at(w: str) -> i32 { let e = str_find_char(w, '=', 0); return e > 0 && _good_var(w[..e]) ? e : -1; }
+
+fn run(n: *Node, hin: i32, hout: i32) -> i32 {
+    if _flow != Flow.On || n == null { return _last; }
+    if _depth > 400 { _say("too many levels", ""); _flow = Flow.Return; _last = 1; return 1; }
+    _depth++;
+    var r = 0;
+    match n.kind {
+        N.List => { for var x = n.a; x != null && _flow == Flow.On; x = x.next { r = run(x, hin, hout); _last = r; } }
+        N.And => { r = run(n.a, hin, hout); _last = r; if r == 0 && _flow == Flow.On { r = run(n.b, hin, hout); } }
+        N.Or => { r = run(n.a, hin, hout); _last = r; if r != 0 && _flow == Flow.On { r = run(n.b, hin, hout); } }
+        N.Not => r = run(n.a, hin, hout) == 0 ? 1 : 0,
+        N.Bg => {
+            r = _subshell(n.a.src.len > 0 ? n.a.src : "true", -1, hout);
+            if r < 0 { r = _spawn_error("&", r); } else { _bg = r; let one: [1]i32 = [r]; let j = _add_job(one, n.a.src, false); if _live { _tell_job(j, "runs"); } r = 0; }
+        }
+        N.Func => { _funcs.put(n.name, n); n.src = n.b.src; }
+        N.Pipe => r = _run_pipe(n, hin, hout),
+        else => {
+            var ar: Arena;
+            var io = Io { hin: hin, hout: hout };
+            _redirect(&io, n.redirs, &ar);
+            if !io.ok { r = 1; }
+            else if n.kind == N.Cmd { r = _run_cmd(n, &io, &ar); }
+            else if n.kind == N.Group { r = run(n.a, io.hin, io.hout); }
+            else if n.kind == N.If { let c = run(n.a, io.hin, io.hout); if _flow == Flow.On { if c == 0 { r = run(n.b, io.hin, io.hout); } else if n.c != null { r = run(n.c, io.hin, io.hout); } } }
+            else if n.kind == N.Case {
+                let w = expand_one(n.words[0], &ar);
+                var hit: *Node = null;
+                for var m = n.b; m != null && hit == null; m = m.next { for t in m.words { if _matches(t, w, &ar) { hit = m; } } }
+                if hit != null { r = run(hit.a, io.hin, io.hout); }
+            }
+            else if n.kind == N.For {
+                var v: Vec<str>;
+                for w in n.words { expand(w, &v, true, &ar); }
+                for x in v.items() { var_set(n.name, x); r = run(n.b, io.hin, io.hout); if _loop_ends() { break; } }
+                v.free();
+            }
+            else { loop { let c = run(n.a, io.hin, io.hout); if _flow != Flow.On || (c == 0) != (n.kind == N.While) { break; } r = run(n.b, io.hin, io.hout); if _loop_ends() { break; } } }
+            _restore(&io);
+            ar.free();
+        }
+    }
+    _depth--;
+    return r;
+}
+fn _loop_ends() -> bool {
+    if _flow == Flow.On && proc_job(0, Job.Interrupted) != 0 { _flow = Flow.Stop; }
+    if _flow == Flow.Next { _flow = Flow.On; }
+    if _flow == Flow.Break { _flow = Flow.On; return true; }
+    return _flow != Flow.On;
+}
+fn _is_builtin(w: str) -> bool {
+    match w { "cd", "exit", "set", "unset", "alias", "read", "test", "[", "echo", "source", ".", "which", "break", "continue", "return", "shift", "wait", "history", "time", ":", "true", "false", "jobs", "fg", "bg" => return true, else => return false, }
+}
+fn _run_pipe(n: *Node, hin: i32, hout: i32) -> i32 {
+    var pids: Vec<i32>;
+    var from = hin;
+    var r = 0;
+    for var x = n.a; x != null; x = x.next {
+        var p: [2]i32 = [-1, hout];
+        if x.next != null && pipe(&p) < 0 { _say("too many pipes", ""); break; }
+        var pid = -1;
+        var ar: Arena;
+        var v: Vec<str>;
+        var io = Io { hin: from, hout: p[1] };
+        if x.kind == N.Cmd && x.words.len > 0 && _assign_at(x.words[0]) < 0 {
+            _redirect(&io, x.redirs, &ar);
+            for w in x.words { expand(w, &v, true, &ar); }
+            var gui = false;
+            if !io.ok { pid = -1; }
+            else if v.len == 0 { pid = 0; }
+            else if (!_is_builtin(v.get(0)) || v.get(0) == "echo") && !_funcs.has(v.get(0)) { pid = _start(v.items(), io.hin, io.hout, &gui); }
+            else { _restore(&io); io = Io { hin: from, hout: p[1], saved2: -1 }; pid = _subshell(x.src, io.hin, io.hout); }
+            _restore(&io);
+        } else { pid = _subshell(x.src, io.hin, io.hout); }
+        v.free(); ar.free();
+        if from != hin { file_close(from); }
+        if x.next != null { file_close(p[1]); }
+        from = p[0];
+        r = pid < 0 ? -pid : 0;
+        if pid > 0 { pids.push(pid); }
+        if x.next == null && pid > 0 { r = -1; }
+    }
+    let c = _wait_all(pids.items(), n.src);
+    if r == -1 || _flow == Flow.Stop { r = c; }
+    pids.free();
+    return r;
+}
+fn _run_cmd(n: *Node, io: *Io, ar: *Arena) -> i32 {
+    var k = 0;
+    while k < n.words.len {                                  // x=5 y=6
+        let e = _assign_at(n.words[k]);
+        if e < 0 { break; }
+        _last = 0;
+        var_set(n.words[k][..e], expand_one(n.words[k][e + 1..], ar));
+        k++;
+    }
+    var v: Vec<str>;
+    defer v.free();
+    _text = n.src;
+    let assigned = _last;
+    for w in n.words[k..] { expand(w, &v, true, ar); }
+    return v.len == 0 ? (k > 0 ? assigned : 0) : _run_words(v.items(), io, ar);
+}
+fn _run_words(v: []str, io: *Io, ar: *Arena) -> i32 {
+    let f = _funcs.get(v[0]);
+    if f != null {
+        let old = _args;
+        _args = v[1..];
+        let r = run((*f).b, io.hin, io.hout);
+        _args = old;
+        if _flow == Flow.Return { _flow = Flow.On; return _last; }
+        return r;
+    }
+    if _is_builtin(v[0]) { return _builtin(v, io, ar); }
+    if v[0] == "kill" {                                      // %1 means the programs of job 1
+        var a: Vec<str>;
+        for x in v {
+            let k = x.len > 1 && x[0] == '%' ? _find_job(x) : -1;
+            if k < 0 { a.push(x); continue; }
+            for p in _jobs.at(k).pids.items() { var sb: StrBuf; sb.add_int(p); a.push(ar.dup(sb.str())); sb.free(); }
+        }
+        let r = _go(a.items(), io);
+        a.free();
+        return r;
+    }
+    return _go(v, io);
+}
+fn _go(v: []str, io: *Io) -> i32 {
+    var gui = false;
+    let one: [1]i32 = [_start(v, io.hin, io.hout, &gui)];
+    if one[0] < 0 { return -one[0]; }
+    if gui { return 0; }
+    return _wait_all(one, _text);
+}
+fn _builtin(w: []str, io: *Io, ar: *Arena) -> i32 {
+    var sb: StrBuf;
+    defer sb.free();
+    match w[0] {
+        ":", "true" => {}
+        "false" => return 1,
+        "echo" => {
+            var i = 1;
+            let bare = w.len > 1 && w[1] == "-n";
+            if bare { i = 2; }
+            for k in i..w.len { if k > i { sb.add_byte(' '); } sb.add(w[k]); }
+            if !bare { sb.add_byte(10); }
+            write_all(io.hout, sb.str());
+        }
+        "cd" => {
+            var b: [512]u8;
+            let here = str_dup(getcwd(b));
+            let to = w.len < 2 ? "/home" : w[1] == "-" ? var_get("OLDPWD") : w[1];
+            let r = chdir(to);
+            if r < 0 { format(&sb, "cd: ", to, ": "); _say(sb.str(), r == Err.NotFound ? "there is no such directory" : err_text(r)); free(here); return 1; }
+            var_set("OLDPWD", here);
+            free(here);
+        }
+        "exit" => {
+            if _live && !_warned { for &j in _jobs.items() { if j.stopped { _warned = true; } } if _warned { _say("some programs are stopped (jobs lists them); exit once more to leave them", ""); return 1; } }
+            _last = w.len > 1 ? parse_int(w[1], null) : _last; _flow = Flow.Exit; return _last;
+        }
+        "return" => { _last = w.len > 1 ? parse_int(w[1], null) : _last; _flow = Flow.Return; return _last; }
+        "break" => _flow = Flow.Break,
+        "continue" => _flow = Flow.Next,
+        "shift" => { if _args.len > 0 { _args = _args[1..]; } else { return 1; } }
+        "set" => { for &e in _vars.entries() { if e.used { format(&sb, e.key, "="); _quote(&sb, e.val); sb.add_byte(10); } } write_all(io.hout, sb.str()); }
+        "unset" => { for x in w[1..] { _vars.remove(x); _funcs.remove(x); } }
+        "alias" => {                                         // a shortcut is a small function
+            if w.len < 2 { for &f in _funcs.entries() { if f.used { format(&sb, f.key, " ", f.val.src, "\n"); } } write_all(io.hout, sb.str()); return 0; }
+            for x in w[1..] {
+                let e = _assign_at(x);
+                if e < 0 { _say("alias: write it as name='command'", ""); return 1; }
+                sb.clear();
+                format(&sb, x[..e], "() { ", x[e + 1..], " \"$@\"; }");
+                run_text(sb.str(), false);
+            }
+        }
+        "read" => {
+            var got = false;
+            loop {
+                while _live && pipe_mark(io.hin, -1) > 0 && pipe_ready(io.hin) == 0 {      // at the keyboard: Ctrl+C ends the waiting
+                    var e: Event;
+                    if proc_job(0, Job.Interrupted) != 0 { _flow = Flow.Stop; return 130; }
+                    sys(45, &e, 100);
+                }
+                var b: [1]u8;
+                let k = sys_read(io.hin, b);
+                if k <= 0 { break; }
+                got = true;
+                if b[0] == 10 { break; }
+                sb.add_byte(b[0]);
+            }
+            var rest = str_trim(sb.str());
+            for i in 1..w.len {
+                var j = i == w.len - 1 ? rest.len : 0;
+                if j == 0 { while j < rest.len && !is_space(rest[j]) { j++; } }
+                var_set(w[i], rest[..j]);
+                rest = str_trim(rest[j..]);
+            }
+            if proc_job(0, Job.Interrupted) != 0 { _flow = Flow.Stop; }
+            return got ? 0 : 1;
+        }
+        "test", "[" => {
+            var a = w[1..];
+            if w[0] == "[" { if a.len == 0 || a[a.len - 1] != "]" { _say("[ needs a ]", ""); return 2; } a = a[..a.len - 1]; }
+            return _test(a) ? 0 : 1;
+        }
+        "source", "." => {
+            if w.len < 2 { return 2; }
+            var err = 0;
+            let t = file_read(w[1], &err);
+            if err < 0 { _say(w[1], ": can't be read"); return 1; }
+            let r = run_text(t, true);
+            if _flow == Flow.Return { _flow = Flow.On; }
+            return r;
+        }
+        "which" => {
+            var r = 0;
+            for x in w[1..] {
+                var p: StrBuf;
+                if _funcs.has(x) { format(&sb, x, " is a function\n"); } else if _is_builtin(x) { format(&sb, x, " is part of the shell\n"); }
+                else if _path_of(x, &p) { format(&sb, p.str(), "\n"); } else { format(&sb, x, " is unknown\n"); r = 1; }
+                p.free();
+            }
+            write_all(io.hout, sb.str());
+            return r;
+        }
+        "wait" => {                                          // for one of them, or all
+            if w.len > 1 && w[1][0] != '%' { return _wait(parse_int(w[1], null)); }
+            var r = 0;
+            for &j in _jobs.items() { if w.len == 1 || _jobs.at(max(_find_job(w[1]), 0)) == j { if _state_of(j) != 1 { for p in j.pids.items() { r = _wait(p); if _flow != Flow.On { return r; } } } } }
+            return r;
+        }
+        "jobs", "fg", "bg" => return _job_command(w, io),
+        "history" => {
+            let t = file_read("/home/.history", null);
+            var k = 0;
+            var i = 0;
+            while i < t.len { var j = str_find_char(t, 10, i); if j < 0 { j = t.len; } k++; fmt_pad(&sb, k, 5, ' '); format(&sb, "  ", t[i..j], "\n"); i = j + 1; }
+            free(t);
+            write_all(io.hout, sb.str());
+        }
+        "time" => {
+            if w.len < 2 { return 0; }
+            let t0 = time_us();
+            let r = _run_words(w[1..], io, ar);
+            let us = time_us() - t0;
+            format(&sb, "took ", us / 1000, "."); fmt_pad(&sb, us % 1000 / 10, 2, '0'); sb.add(" ms\n");
+            sys_write(2, sb.str());
+            return r;
+        }
+        else => {}
+    }
+    return 0;
+}
+fn _test(a: []str) -> bool {
+    if a.len == 0 { return false; }
+    if a[0] == "!" { return !_test(a[1..]); }
+    if a.len == 1 { return a[0].len > 0; }
+    if a.len == 2 {
+        var st: Stat;
+        let there = file_stat(a[1], &st) >= 0;
+        match a[0] { "-e" => return there, "-f" => return there && st.kind == 1, "-d" => return there && st.kind == 2, "-s" => return there && st.size > 0, "-z" => return a[1].len == 0, "-n" => return a[1].len > 0, else => {} }
+        _say("test: what is ", a[0]);
+        return false;
+    }
+    let x = parse_int(a[0], null); let y = parse_int(a[2], null);
+    match a[1] {
+        "=", "==" => return a[0] == a[2], "!=" => return a[0] != a[2],
+        "-eq" => return x == y, "-ne" => return x != y, "-lt" => return x < y, "-le" => return x <= y, "-gt" => return x > y, "-ge" => return x >= y,
+        else => { _say("test: what is ", a[1]); return false; }
+    }
+}
+
+// ---- reading commands ---------------------------------------------------------------------------
+// Parses and runs text. *incomplete (may be null) is set instead of complaining when it stops too early.
+fn _run(text: str, incomplete: *bool) -> i32 {
+    let ar = new Arena;
+    let s = ar.dup(text);
+    var p = Parser { s: s, ar: ar };
+    var n = _list(&p);
+    if n != null { _skip(&p, true); if p.i < p.s.len { n = null; var sb: StrBuf; format(&sb, "\"", p.s[p.i..min(p.i + 10, p.s.len)], "\" does not belong here"); _bad(&p, ar.dup(str_trim(sb.str()))); sb.free(); } }
+    var r = 0;
+    if n == null || p.more {
+        if p.err.len == 0 && incomplete != null { *incomplete = true; ar.free(); free(ar); return 0; }
+        var line = 1;
+        for c in s[..min(p.i, s.len)] { if c == 10 { line++; } }
+        var sb: StrBuf;
+        if incomplete == null { format(&sb, "line ", line, ": "); }
+        _say(sb.str(), p.err.len > 0 ? p.err : "the text stops too early (an open quote, or fi, done, } missing?)");
+        sb.free();
+        r = 2;
+        _last = r;
+    } else { r = run(n, 0, 1); _last = r; }
+    if !p.keep { ar.free(); free(ar); }                      // functions stay in memory
+    return r;
+}
+fn run_text(text: str, whole: bool) -> i32 { return _run(text, null); }
+
+fn _line(sb: *StrBuf) -> bool {                              // byte by byte: what follows belongs to the programs
+    var some = false;
+    loop {
+        var b: [64]u8;
+        let k = sys_read(0, b[..1]);
+        if k <= 0 { return some; }
+        some = true;
+        sb.add_byte(b[0]);
+        if b[0] == 10 { return true; }
+    }
+}
+fn _prompt(more: bool) {
+    var b: [512]u8;
+    let cwd = getcwd(b);
+    var sb: StrBuf;
+    format(&sb, "\x1b]7;", cwd, ";", _last, "\x07");         // tells the terminal where we are
+    if more { sb.add("\x1b[90m  ... \x1b[0m"); }
+    else {
+        if _last != 0 { format(&sb, "\x1b[91m", _last, "\x1b[0m "); }
+        sb.add("\x1b[96m");
+        if cwd == "/home" { sb.add("~"); } else if str_starts(cwd, "/home/") { format(&sb, "~", cwd[5..]); } else { sb.add(cwd); }
+        sb.add("\x1b[0m \x1b[93m\u{25B6}\x1b[0m ");
+    }
+    write_all(1, sb.str());
+    sb.free();
+}
+fn main(args: []str) -> i32 {
+    _self = "sh";
+    if args.len > 0 && args[0] == "-c" {
+        if args.len > 2 { _self = args[2]; _args = args[3..]; }
+        _run(args.len > 1 ? args[1] : "", null);
+        return _last;
+    }
+    if args.len > 0 && args[0] != "-i" {
+        var err = 0;
+        let t = file_read(args[0], &err);
+        if err < 0 { _say(args[0], err == Err.NotFound ? ": there is no such script" : ": can't be read"); return 127; }
+        _self = args[0]; _args = args[1..];
+        _run(t, null);
+        return _last;
+    }
+    let live = args.len > 0;
+    _live = live;
+    if live && file_exists("/home/.shrc") { let t = file_read("/home/.shrc", null); _run(t, null); _flow = Flow.On; _last = 0; }
+    var text: StrBuf;
+    loop {
+        let from = text.len;
+        if live { if from == 0 { _reap(); } _prompt(from > 0); }
+        let ahead = live && pipe_ready(0) > 0;               // typed while something else ran: show it where it belongs
+        let more = _line(&text);
+        if ahead && more { write_all(1, text.str()[from..]); write_all(1, "\x1b]9;busy;0\x07"); }
+        if !more && text.len == 0 { break; }
+        if proc_job(0, Job.Interrupted) != 0 { text.clear(); continue; }
+        var open = false;
+        _run(text.str(), more ? &open : null);
+        if open { continue; }
+        text.clear();
+        _depth = 0;
+        if _flow == Flow.Exit { break; }
+        if _flow == Flow.Stop { _last = _aside ? 0 : 130; }
+        _aside = false;
+        _flow = Flow.On;
+    }
+    return _last;
+}

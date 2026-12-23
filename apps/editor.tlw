@@ -1,0 +1,738 @@
+// The text editor.   editor [FILE [LINE]]
+// Several texts stand in tabs. F5 runs a program (Tallow, JavaScript, a shell script; a web page opens in Moth)
+// and shows what it prints below; a click on a message there goes to its place.
+import "lib/ui_files.tlw";
+import "lib/ui_text.tlw";
+
+enum Lang { None, Tallow, Js, Css, Html, Json, Shell }
+struct Leaf { t: *UiText, path: str, lang: i32, crlf: bool, time: i32, size: i32 }     // a text in a tab; of the one shown only t is right
+var _leaves: Vec<Leaf>; var _now: i32;
+var t: *UiText;                      // the one shown, and what belongs to it:
+var _path: str;                      // full path, empty for a new text
+var _lang: i32; var _crlf: bool; var _size: i32 = 14;
+var _seen_time: i32; var _seen_size: i32;       // the file on disk as last read or written
+var _bar: i32;                       // 0 none, 1 find, 2 find and replace
+var _find: TextField; var _with: TextField; var _case: bool;
+var _swapped: i32;                   // how many the last Replace all changed
+var _hits: i32; var _hits_for: i32; var _hits_key: u32;      // number of matches, cached
+
+// ---- colouring ------------------------------------------------------------------------------
+// States: 0 plain, 1 block comment, 2 line comment, 3 `raw text`, 4 "text", 5 'text'. Rows may be
+// parts of a line (when wrapped), so everything can go on in the next row.
+const TLW_WORDS: str = " fn let var const struct enum type impl import if else while for in loop match return break continue defer new free as asm true false null self embed ";
+const JS_WORDS: str = " function var let const class extends if else while for of in do switch case default return break continue new delete typeof instanceof void this super null undefined true false try catch finally throw async await yield import export from static get set ";
+const TLW_TYPES: str = " i8 u8 i16 u16 i32 u32 f32 f64 int bool str void ";
+const SH_WORDS: str = " if then else elif fi while until for in do done case esac function return exit read cd echo set unset export alias local shift break continue true false test ";
+const JSON_WORDS: str = " true false null ";
+fn has_word(list: str, w: str) -> bool {
+    if w.len < 2 { return false; }
+    var at = str_find(list, w, 0);
+    while at >= 0 { if list[at - 1] == ' ' && list[at + w.len] == ' ' { return true; } at = str_find(list, w, at + 1); }
+    return false;
+}
+fn paint(ink: *u8, a: i32, b: i32, k: i32) { if ink != null && b > a { memfill(ink + a, k, b - a); } }
+fn string_end(s: str, from: i32, q: i32, open: *bool) -> i32 {      // after the closing quote
+    var i = from;
+    while i < s.len { if s[i] == '\\' && q != 0 { i += 2; continue; } if s[i] == q { *open = false; return i + 1; } i++; }
+    *open = true;
+    return s.len;
+}
+fn lex_code(s: str, state: i32, ink: *u8, lang: i32) -> i32 {
+    var i = 0;
+    let ended = s.len > 0 && s[s.len - 1] == 10;
+    var open = false;
+    match state {
+        1 => { let e = str_find(s, "*/", 0); if e < 0 { paint(ink, 0, s.len, Ink.Note); return 1; } i = e + 2; paint(ink, 0, i, Ink.Note); }
+        2 => { paint(ink, 0, s.len, Ink.Note); return ended ? 0 : 2; }
+        3, 4, 5 => { i = string_end(s, 0, state == 3 ? '`' : state == 4 ? '"' : '\'', &open); paint(ink, 0, i, Ink.Str); if open { return state == 3 || !ended ? state : 0; } }
+        else => {}
+    }
+    var last = 0;                                        // last thing that was not a space: tells / apart from a pattern
+    while i < s.len {
+        let c = s[i] as i32;
+        if is_space(c) { i++; continue; }
+        if c == '/' && i + 1 < s.len && s[i + 1] == '/' && lang != Lang.Json { paint(ink, i, s.len, Ink.Note); return ended ? 0 : 2; }
+        if c == '/' && i + 1 < s.len && s[i + 1] == '*' && lang != Lang.Tallow && lang != Lang.Json { let e = str_find(s, "*/", i + 2); if e < 0 { paint(ink, i, s.len, Ink.Note); return 1; } paint(ink, i, e + 2, Ink.Note); i = e + 2; continue; }
+        if c == '"' || c == '\'' || c == '`' {
+            let e = string_end(s, i + 1, c, &open);
+            var k = e;                                   // in JSON a name before a colon
+            while k < s.len && s[k] == ' ' { k++; }
+            paint(ink, i, e, lang == Lang.Json && k < s.len && s[k] == ':' ? Ink.Name : Ink.Str);
+            if open { return c == '`' ? 3 : ended ? 0 : c == '"' ? 4 : 5; }
+            i = e; last = c; continue;
+        }
+        if c == '/' && lang == Lang.Js && (last == 0 || str_find_char("(=,:[!&|?{};+-*%<>~^", last, 0) >= 0) {
+            var e = i + 1; var set = false;
+            while e < s.len && s[e] != 10 && (s[e] != '/' || set) { if s[e] == '\\' { e++; } else if s[e] == '[' { set = true; } else if s[e] == ']' { set = false; } e++; }
+            if e < s.len && s[e] == '/' { e++; while e < s.len && is_alpha(s[e]) { e++; } paint(ink, i, e, Ink.Str); i = e; last = '/'; continue; }
+        }
+        if is_digit(c) { var e = i; while e < s.len && (is_alnum(s[e]) || s[e] == '_' || (s[e] == '.' && e + 1 < s.len && is_digit(s[e + 1]))) { e++; } paint(ink, i, e, Ink.Num); i = e; last = '0'; continue; }
+        if is_alpha(c) || c == '_' || c == '$' {
+            var e = i;
+            while e < s.len && (is_alnum(s[e]) || s[e] == '_' || s[e] == '$') { e++; }
+            let w = s[i..e];
+            let word = has_word(lang == Lang.Tallow ? TLW_WORDS : lang == Lang.Js ? JS_WORDS : JSON_WORDS, w);
+            if word { paint(ink, i, e, Ink.Word); }
+            else if lang == Lang.Tallow && (has_word(TLW_TYPES, w) || (c >= 'A' && c <= 'Z' && w.len > 1 && to_lower(w[1]) == w[1] as i32)) { paint(ink, i, e, Ink.Name); }
+            else if e < s.len && s[e] == '(' { paint(ink, i, e, Ink.Mark); }
+            i = e; last = word && w == "return" ? '(' : 'a'; continue;
+        }
+        last = c;
+        i++;
+    }
+    return 0;
+}
+// 0 selectors, 8 inside braces before a colon, 16 after it; plus 1 in a comment
+fn lex_css(s: str, state: i32, ink: *u8) -> i32 {
+    var at = state & 24;
+    var i = 0;
+    if (state & 1) != 0 { let e = str_find(s, "*/", 0); if e < 0 { paint(ink, 0, s.len, Ink.Note); return state; } i = e + 2; paint(ink, 0, i, Ink.Note); }
+    while i < s.len {
+        let c = s[i] as i32;
+        if c == '/' && i + 1 < s.len && s[i + 1] == '*' { let e = str_find(s, "*/", i + 2); if e < 0 { paint(ink, i, s.len, Ink.Note); return at | 1; } paint(ink, i, e + 2, Ink.Note); i = e + 2; continue; }
+        if c == '"' || c == '\'' { var open = false; let e = string_end(s, i + 1, c, &open); paint(ink, i, e, Ink.Str); i = e; continue; }
+        if c == '{' { at = 8; i++; continue; }
+        if c == '}' { at = 0; i++; continue; }
+        if c == ':' && at == 8 { at = 16; i++; continue; }
+        if c == ';' && at == 16 { at = 8; i++; continue; }
+        if at == 16 && (is_digit(c) || c == '#') { var e = i + 1; while e < s.len && (is_alnum(s[e]) || s[e] == '.' || s[e] == '%') { e++; } paint(ink, i, e, Ink.Num); i = e; continue; }
+        if is_alpha(c) || c == '-' || c == '.' || c == '#' || c == '@' || c == '_' {
+            var e = i + 1;
+            while e < s.len && (is_alnum(s[e]) || s[e] == '-' || s[e] == '_') { e++; }
+            if c == '@' { paint(ink, i, e, Ink.Word); } else if at == 0 { paint(ink, i, e, Ink.Tag); } else if at == 8 { paint(ink, i, e, Ink.Name); }
+            i = e; continue;
+        }
+        i++;
+    }
+    return at;
+}
+// 0 text, 1 comment, 2 in a tag, 3 and 4 in its quoted values; 5 script, 6 style. Bits 4-6: the tag
+// opens a script (1) or a style (2). Bits 8 on: state of the script or style.
+fn lex_html(s: str, state: i32, ink: *u8) -> i32 {
+    var m = state & 15; var kind = state >> 4 & 15; var sub = state >> 8;
+    var i = 0;
+    while i < s.len {
+        if m == 5 || m == 6 {
+            var e = text_find(s, m == 5 ? "</script" : "</style", i, false, false);
+            if e < 0 { e = s.len; }
+            let p = ink == null ? null : ink + i;
+            sub = m == 5 ? lex_code(s[i..e], sub, p, Lang.Js) : lex_css(s[i..e], sub, p);
+            i = e;
+            if e < s.len { m = 0; sub = 0; }
+            continue;
+        }
+        if m == 1 { let e = str_find(s, "-->", i); if e < 0 { paint(ink, i, s.len, Ink.Note); return 1; } paint(ink, i, e + 3, Ink.Note); i = e + 3; m = 0; continue; }
+        if m == 3 || m == 4 { var open = false; let e = string_end(s, i, m == 3 ? '"' : '\'', &open); paint(ink, i, e, Ink.Str); i = e; if !open { m = 2; } continue; }
+        let c = s[i] as i32;
+        if m == 2 {
+            if c == '>' { paint(ink, i, i + 1, Ink.Tag); i++; m = kind == 1 ? 5 : kind == 2 ? 6 : 0; kind = 0; continue; }
+            if c == '"' || c == '\'' { paint(ink, i, i + 1, Ink.Str); i++; m = c == '"' ? 3 : 4; continue; }
+            var e = i;
+            while e < s.len && !is_space(s[e]) && s[e] != '>' && s[e] != '=' && s[e] != '"' && s[e] != '\'' { e++; }
+            if e > i { paint(ink, i, e, Ink.Name); i = e; } else { i++; }
+            continue;
+        }
+        if c == '<' && str_starts(s[i..], "<!--") { m = 1; continue; }
+        if c == '<' && i + 1 < s.len && (is_alpha(s[i + 1]) || s[i + 1] == '/' || s[i + 1] == '!') {
+            var e = i + 2;
+            while e < s.len && (is_alnum(s[e]) || s[e] == '-') { e++; }
+            paint(ink, i, e, Ink.Tag);
+            kind = str_eq_fold(s[i + 1..e], "script") ? 1 : str_eq_fold(s[i + 1..e], "style") ? 2 : 0;
+            i = e; m = 2; continue;
+        }
+        if c == '&' { var e = i + 1; while e < s.len && (is_alnum(s[e]) || s[e] == '#') { e++; } if e < s.len && s[e] == ';' { paint(ink, i, e + 1, Ink.Num); i = e + 1; continue; } }
+        i++;
+    }
+    return m | kind << 4 | sub << 8;
+}
+fn lex_shell(s: str, state: i32, ink: *u8) -> i32 {      // 0 text, 4 and 5 in quotes
+    var i = 0; var open = false; var fresh = true;       // fresh: a command may start here
+    if state != 0 { i = string_end(s, 0, state == 4 ? '"' : '\'', &open); paint(ink, 0, i, Ink.Str); if open { return state; } fresh = false; }
+    while i < s.len {
+        let c = s[i] as i32;
+        if c == '#' && (i == 0 || is_space(s[i - 1])) { paint(ink, i, s.len, Ink.Note); return 0; }
+        if c == '\\' { i += 2; continue; }
+        if c == '"' || c == '\'' { let e = string_end(s, i + 1, c, &open); paint(ink, i, e, Ink.Str); if open { return c == '"' ? 4 : 5; } i = e; continue; }
+        if c == '$' { var e = i + 1; if e < s.len && s[e] == '{' { while e < s.len && s[e] != '}' { e++; } e++; } else { while e < s.len && (is_alnum(s[e]) || s[e] == '_') { e++; } if e == i + 1 { e++; } } e = min(e, s.len); paint(ink, i, e, Ink.Num); i = e; continue; }
+        if is_alnum(c) || c == '_' { var e = i; while e < s.len && (is_alnum(s[e]) || s[e] == '_' || s[e] == '-' || s[e] == '.') { e++; } if has_word(SH_WORDS, s[i..e]) { paint(ink, i, e, Ink.Word); } else if e < s.len && s[e] == '=' && fresh { paint(ink, i, e, Ink.Name); } i = e; continue; }
+        i++;
+    }
+    return 0;
+}
+fn lex(s: str, state: i32, ink: *u8) -> i32 {
+    match _lang { Lang.Shell => return lex_shell(s, state, ink), Lang.Css => return lex_css(s, state, ink), Lang.Html => return lex_html(s, state, ink), else => return lex_code(s, state, ink, _lang), }
+}
+fn lang_of(path: str) -> i32 {
+    let e = ui_path_ext(path);
+    if ui_ext_in(e, "tlw c h") { return Lang.Tallow; }
+    if ui_ext_in(e, "js") { return Lang.Js; }
+    if ui_ext_in(e, "css") { return Lang.Css; }
+    if ui_ext_in(e, "html htm svg xml") { return Lang.Html; }
+    if ui_ext_in(e, "sh") { return Lang.Shell; }
+    return ui_ext_in(e, "json") ? Lang.Json : Lang.None;
+}
+fn lang_name() -> str { match _lang { Lang.Tallow => return "Tallow", Lang.Js => return "JavaScript", Lang.Css => return "Style sheet", Lang.Html => return "Web page", Lang.Json => return "JSON", Lang.Shell => return "Shell script", else => return "Plain text", } }
+
+// ---- tabs -------------------------------------------------------------------------------------
+fn stow() { let k = _leaves.at(_now); k.path = _path; k.lang = _lang; k.crlf = _crlf; k.time = _seen_time; k.size = _seen_size; }
+fn bring(k: i32) {                                      // shows another one
+    let e = _leaves.at(k);
+    _now = k; t = e.t; _path = e.path; _lang = e.lang; _crlf = e.crlf; _seen_time = e.time; _seen_size = e.size;
+    if t.fnt != null && t.fnt != font(_size, _lang != Lang.None ? Face.Mono : 0) { look(); }
+    _hits_for = -1; _swapped = 0;
+}
+fn turn(ui: *Ui, k: i32) { if k != _now && k >= 0 && k < _leaves.len { stow(); bring(k); ui.focus = t as i32; ui.again = true; check_disk(ui); } }
+fn add_leaf(ui: *Ui) {
+    if _leaves.len > 0 { stow(); }
+    _leaves.push(Leaf { t: new UiText });
+    bring(_leaves.len - 1);
+    set_path("");
+    t.set(""); t.readonly = false;
+    ui.focus = t as i32;
+}
+fn is_blank() -> bool { return _path.len == 0 && t.buf.len == 0 && !t.changed(); }
+fn close_leaf(ui: *Ui, k: i32) -> bool {                // asks about changes; false: it stays
+    let back = _now;
+    turn(ui, k);
+    if !may_leave(ui) { return false; }
+    if _leaves.len == 1 { set_path(""); t.set(""); t.readonly = false; _crlf = false; ui.again = true; return true; }
+    if _path.len > 0 { free(_path); }
+    t.free(); free(t);
+    _leaves.remove(k);
+    bring(back > k ? back - 1 : min(back, _leaves.len - 1));
+    ui.focus = t as i32; ui.again = true;
+    return true;
+}
+fn may_quit(ui: *Ui) -> bool {
+    for k in 0.._leaves.len { if _leaves.at(k).t.changed() { turn(ui, k); redraw(ui); if !may_leave(ui) { return false; } } }
+    return true;
+}
+// Opens p, or goes to it if it is open already.
+fn open_path(ui: *Ui, p: str) -> bool {                 // takes over p
+    stow();
+    for k in 0.._leaves.len { if _leaves.at(k).path == p { free(p); turn(ui, k); return true; } }
+    let fresh = !is_blank();
+    let back = _now;
+    if fresh { add_leaf(ui); }
+    if load(ui, p) { ui.again = true; return true; }
+    if fresh { t.free(); free(t); _leaves.pop(); bring(back); ui.focus = t as i32; }
+    return false;
+}
+const TABS_H = 30;
+fn draw_tabs(ui: *Ui, y: i32) {
+    let g = &ui.g; let n = _leaves.len;
+    g.fill(0, y, ui.w, TABS_H, C_PANEL); g.fill(0, y + TABS_H - 1, ui.w, 1, C_LINE);
+    stow();
+    let wide = min(190, max(40, (ui.w - 12) / n));
+    var go = -1; var shut = -1;
+    for i in 0..n {
+        let e = _leaves.at(i);
+        let r = rect(6 + i * wide, y + 3, wide - 3, TABS_H - 3);
+        let over = ui.zone(9000 + i * 2, r);
+        if i == _now { g.round(r.x, r.y, r.w, r.h + 6, 6, C_LINE); g.round(r.x + 1, r.y + 1, r.w - 2, r.h + 6, 5, C_FIELD); g.fill(r.x + 8, r.y + 1, r.w - 16, 2, C_ACCENT); }
+        else if over { g.round(r.x, r.y, r.w, r.h - 2, 6, C_HOVER); }
+        let nm = e.path.len > 0 ? ui_path_name(e.path) : "Untitled";
+        let x = rect(r.x + r.w - 21, r.y + 5, 16, 16);
+        let room = wide > 80 || i == _now;
+        let on = room && ui.zone(9001 + i * 2, x);
+        ui.label_in(rect(r.x + 9, r.y, r.w - (room ? 30 : 12), r.h - 2), nm, ui.fnt, i == _now ? C_INK : C_DIM, 0);
+        if on { g.round(x.x, x.y, 16, 16, 4, C_SELECT); }
+        if room { if e.t.changed() && !on { g.disc((x.x + 8) as f64, (x.y + 8) as f64, 3.5, C_ACCENT); } else if over || on || i == _now { icon_sign(g, "close", x.x + 3, x.y + 3, 10, C_DIM); } }
+        ui.tip(rect(r.x, r.y, r.w - 24, r.h), e.path);
+        if ui.clicked(9001 + i * 2, on) || (over && ui.ev.kind == Ev.MouseDown && ui.ev.button == 1) { shut = i; }
+        else if ui.press && ui.active == 9000 + i * 2 { go = i; }
+    }
+    g.clip = rect(0, 0, ui.w, ui.h);
+    if shut >= 0 { _wish = shut + 1; } else if go >= 0 { turn(ui, go); }
+}
+var _wish: i32;                      // the tab to close when this picture is done, from 1
+
+// ---- running ----------------------------------------------------------------------------------
+var _out: UiText; var _out_h: i32;   // what the program printed; height of the pane, 0: closed
+var _tall: i32 = 170; var _pull: i32;
+var _pid: i32; var _pipe: i32; var _began: i32;
+var _done: StrBuf;                   // how it ended
+var _ran: StrBuf;                    // the directory names in messages count from
+fn lex_out(s: str, state: i32, ink: *u8) -> i32 {
+    if ink == null { return 0; }
+    var a = 0; var b = 0; var line = 0;
+    if spot(s, &a, &b, &line) { paint(ink, a, b, Ink.Name); if str_find(s[b..], "error", 0) >= 0 { paint(ink, b, s.len, Ink.Word); } }
+    else if str_starts(s, "Uncaught") || str_starts(s, "panic") || (str_find(s, "Error: ", 0) > 0 && str_find_char(s, 32, 0) > str_find(s, "Error: ", 0)) { paint(ink, 0, s.len, Ink.Word); }
+    return 0;
+}
+// A place in a text, written NAME.EXT:LINE or NAME.EXT:LINE:COLUMN: where it stands and which line it means.
+fn spot(s: str, a: *i32, b: *i32, line: *i32) -> bool {
+    var i = 1;
+    while i + 1 < s.len {
+        if s[i] != ':' || !is_digit(s[i + 1]) || !is_alnum(s[i - 1]) { i++; continue; }
+        var k = i;
+        while k > 0 && s[k - 1] > ' ' && str_find_char("()<>\"'", s[k - 1], 0) < 0 { k--; }
+        let dot = str_rfind_char(s[k..i], '.');
+        var e = i + 1; var n = 0;
+        while e < s.len && is_digit(s[e]) && n < 1000000 { n = n * 10 + s[e] - '0'; e++; }
+        if dot <= 0 || i - k - dot > 6 { i = e; continue; }
+        if e + 1 < s.len && s[e] == ':' && is_digit(s[e + 1]) { e++; while e < s.len && is_digit(s[e]) { e++; } }
+        *a = k; *b = e; *line = n;
+        return true;
+    }
+    return false;
+}
+fn follow(ui: *Ui, s: str) -> bool {                    // opens the place named in a line of the output
+    var a = 0; var b = 0; var line = 0;
+    if !spot(s, &a, &b, &line) { return false; }
+    var from = 0;
+    while from < s.len && s[from] == ' ' { from++; }
+    let end = str_find_char(s, ':', a);
+    var col = 0; let c = str_find_char(s[..b], ':', end + 1);
+    if c >= 0 { col = max(parse_int(s[c + 1..b], null) - 1, 0); }
+    for k in 0..4 {                                      // names with spaces start further left
+        let nm = s[(k & 1) == 0 ? a : min(from, a)..end];
+        let p = k < 2 ? (nm[0] == '/' ? str_dup(nm) : ui_path_join(_ran.str(), nm)) : ui_path_join("/sys/share/tallow", nm);
+        if !file_exists(p) { free(p); continue; }
+        if !open_path(ui, p) { return true; }
+        t.goto_line(max(line - 1, 0));
+        if col > 0 { t.caret(min(t.cur + col, t.line_end(t.cur)), false); t._mid = true; }
+        ui.focus = t as i32; ui.again = true;
+        return true;
+    }
+    return false;
+}
+fn runs() -> bool { return _lang == Lang.Tallow || _lang == Lang.Js || _lang == Lang.Shell || _lang == Lang.Html; }
+fn halt() { if _pid > 0 { proc_job(_pid, Job.End); } }
+fn quote_for_shell(sb: *StrBuf, s: str) { sb.add_byte(39); for c in s { if c == 39 { sb.add("'\\''"); } else { sb.add_byte(c); } } sb.add_byte(39); }
+fn start_it(ui: *Ui, apart: bool) {                     // apart: in a terminal, for programs that read the keyboard
+    if !runs() { ui_tell(ui, "This can't be run", "Programs end in .tlw (Tallow), .js (JavaScript) or .sh (for the shell); web pages in .html open in Moth. Save the text under such a name first."); return; }
+    stow();
+    let back = _now;                                     // what it imports may stand in the other tabs
+    for k in 0.._leaves.len { if k != back && _leaves.at(k).t.changed() && _leaves.at(k).path.len > 0 { bring(k); let ok = save(ui, false); stow(); if !ok { return; } } }
+    bring(back);
+    if (t.changed() || _path.len == 0) && !(t.readonly && _path.len > 0) && !save(ui, false) { return; }
+    if _lang == Lang.Html { ui_run("moth", _path); return; }
+    let prog = _lang == Lang.Tallow ? "/sys/bin/tlw.lx" : _lang == Lang.Js ? "/sys/bin/flit.lx" : "/sys/bin/sh.lx";
+    if apart {
+        var sb: StrBuf;
+        sb.add("cd "); quote_for_shell(&sb, ui_path_dir(_path)); sb.add(_lang == Lang.Tallow ? "; tlw run " : _lang == Lang.Js ? "; flit " : "; sh ");
+        quote_for_shell(&sb, ui_path_name(_path));
+        ui_run("terminal", sb.str());
+        sb.free();
+        return;
+    }
+    if _pid > 0 { halt(); finish(); }
+    if _out_h == 0 { _out_h = _tall; }
+    _out.set(""); _done.clear(); _ran.clear(); _ran.add(ui_path_dir(_path));
+    var a: [2]i32; var b: [2]i32;
+    if pipe(&a) < 0 || pipe(&b) < 0 { _done.add("No memory left for it"); return; }
+    let args: [3]str = [_lang == Lang.Tallow ? "run" : _path, "--plain", _path];
+    chdir(_ran.str());
+    _began = time_ms();
+    _pid = proc_spawn(prog, args[..][.._lang == Lang.Tallow ? 3 : 1], a[0], b[1]);
+    file_close(a[0]); file_close(a[1]); file_close(b[1]);      // it finds nothing to read
+    _pipe = b[0];
+    if _pid < 0 { file_close(_pipe); _pid = 0; format(&_done, "It can't be started: ", ui_path_name(prog), file_exists(prog) ? "" : " is not on this disk"); return; }
+}
+fn drain(ui: *Ui) {                                     // takes what the program has printed
+    if _pid <= 0 { return; }
+    var buf: [8192]u8;
+    let t0 = time_ms(); var more = false;
+    loop {
+        let n = pipe_ready(_pipe);
+        if n == 0 { break; }
+        if n < 0 { more = true; break; }
+        let k = sys_read(_pipe, buf);
+        if k <= 0 { break; }
+        if _out.buf.len > 400000 { _out._splice(0, _out.line_end(100000), ""); }      // an endless one: only the end is kept
+        let s = clean(buf[..k]);
+        let at = _out.buf.len;
+        _out._splice(at, at, s);
+        _out.caret(_out.buf.len, false);
+        if time_ms() - t0 > 12 { ui.soon(1); return; }
+    }
+    if more { finish(); if _bad && _out.buf.len > 0 { let e = _out.line_end(0); if str_find(_out.text()[..e], ": error: ", 0) > 0 { let s = str_dup(_out.text()[..e]); follow(ui, s); free(s); _out.caret(0, false); } } }
+}
+var _bad: bool;
+fn clean(s: []u8) -> str {                              // without colours and other codes for a terminal
+    var n = 0; var i = 0;
+    while i < s.len {
+        if s[i] == 27 { i++; if i < s.len && s[i] == '[' { i++; while i < s.len && s[i] < 64 { i++; } } i++; continue; }
+        if s[i] >= ' ' || s[i] == 10 || s[i] == 9 { s[n] = s[i]; n++; }
+        i++;
+    }
+    return s[..n];
+}
+fn finish() {
+    let code = proc_wait(_pid);
+    let ms = time_ms() - _began;
+    file_close(_pipe);
+    _pid = 0; _bad = code != 0;
+    _done.clear();
+    if code == 130 { _done.add("Stopped"); } else if code == 0 { _done.add("Finished"); } else { format(&_done, "Ended with code ", code); }
+    format(&_done, " after ", ms / 1000, ".", ms % 1000 / 100, " s");
+}
+fn draw_out(ui: *Ui, y: i32, h: i32) {
+    let g = &ui.g;
+    let rail = rect(0, y - 3, ui.w, 7);                  // the edge can be pulled
+    g.fill(0, y, ui.w, 27, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE); g.fill(0, y + 26, ui.w, 1, C_LINE);
+    let over = ui.zone(8001, rail);
+    if over || ui.active == 8001 { ui.cursor(Cursor.ResizeNS); }
+    if ui.press && ui.active == 8001 { _pull = _out_h + ui.my; }
+    if ui.active == 8001 && ui.down { _tall = max(60, min(_pull - ui.my, max(60, ui.h - 200))); _out_h = _tall; }
+    ui.label_in(rect(12, y, 60, 27), "Output", ui.bold, C_INK, 0);
+    ui.label_in(rect(74, y, max(0, ui.w - 180), 27), _pid > 0 ? "Running…" : _done.str(), ui.fnt, _pid <= 0 && _bad ? C_BAD : C_DIM, 0);
+    if ui.tool(rect(ui.w - 62, y + 2, 24, 24), "stop", "Stop it (Shift+F5)", false, _pid > 0) { halt(); }
+    if ui.tool(rect(ui.w - 32, y + 2, 24, 24), "close", "Close the output", false, true) { halt(); _out_h = 0; ui.focus = t as i32; }
+    let r = rect(0, y + 27, ui.w, h - 27);
+    let click = ui.release && ui.active == (&_out) as i32 && _out.sel == _out.cur;
+    _out.fnt = font(max(_size - 1, 11), Face.Mono); _out.readonly = true; _out.lexer = lex_out;
+    ui_text(ui, r, &_out);
+    if click && _out.sel == _out.cur {
+        var a = _out.line_start(_out.cur);
+        for k in 0..3 {                                  // the lines of the program below a message belong to it
+            let s = str_dup(_out.text()[a.._out.line_end(a)]);
+            let inner = str_starts(s, "    ");
+            let ok = follow(ui, s);
+            free(s);
+            if ok || !inner || a == 0 { break; }
+            a = _out.line_start(a - 1);
+        }
+    }
+}
+
+// ---- files ------------------------------------------------------------------------------------
+fn look() {                                             // font and layout for the kind of text
+    t.fnt = font(_size, _lang != Lang.None ? Face.Mono : 0);
+    t.lexer = _lang != Lang.None ? lex : null;
+    t._width = 0;
+    t._all();
+    t._show = true;
+}
+fn note_disk() { var st: Stat; if _path.len > 0 && file_stat(_path, &st) >= 0 { _seen_time = st.mtime; _seen_size = st.size; } }
+fn set_path(p: str) {                                   // takes over p
+    let old = _path;
+    _path = p;
+    if old.len > 0 && old.ptr != p.ptr { free(old); }
+    let l = lang_of(p);
+    if l != _lang || t.fnt == null { _lang = l; t.numbers = l != Lang.None; t.wrap = l == Lang.None; look(); }
+}
+fn load(ui: *Ui, p: str) -> bool {                      // takes over p
+    var err = 0;
+    let d = file_read(p, &err);
+    if err < 0 && err != Err.NotFound { ui_tell(ui, "Can't open this", ui_error(err)); free(p); return false; }
+    var st: Stat;
+    set_path(p);
+    _crlf = str_find(d, "\r\n", 0) >= 0;
+    for i in 0..d.len { if d[i] == 10 && (i == 0 || d[i - 1] != 13) { _crlf = false; break; } }       // both kinds of line ends: they stay as they are
+    var n = d.len;
+    if _crlf { n = 0; for i in 0..d.len { if d[i] == 13 && i + 1 < d.len && d[i + 1] == 10 { continue; } d[n] = d[i]; n++; } }
+    t.tabs = str_find(d[..n], "\n\t", 0) >= 0;
+    t.set(d[..n]);
+    t.readonly = file_stat(p, &st) >= 0 && st.readonly != 0;
+    free(d);
+    note_disk();
+    return true;
+}
+fn write(path: str) -> i32 {
+    var sb: StrBuf;
+    var data = t.text();
+    if _crlf { for c in data { if c == 10 { sb.add_byte(13); } sb.add_byte(c); } data = sb.str(); }
+    let r = file_write(path, data);
+    sb.free();
+    return r;
+}
+fn save(ui: *Ui, ask: bool) -> bool {
+    var p = "";
+    if ask || _path.len == 0 || t.readonly {
+        var from: StrBuf;
+        if _path.len == 0 { from.add(file_exists("/home/Documents") ? "/home/Documents/" : "/home/"); from.add("Untitled.txt"); }
+        else if t.readonly { from.add("/home/"); from.add(ui_path_name(_path)); }
+        else { from.add(_path); }
+        p = ui_save_file(ui, "Save the text", from.str(), "");
+        from.free();
+        if p.len == 0 { return false; }
+    }
+    let r = write(p.len > 0 ? p : _path);
+    if r < 0 { ui_tell(ui, "It could not be saved", ui_error(r)); if p.len > 0 { free(p); } return false; }
+    if p.len > 0 { set_path(p); t.readonly = false; }
+    t.saved();
+    note_disk();
+    return true;
+}
+fn may_leave(ui: *Ui) -> bool {                         // asks about changes; true: go on
+    if !t.changed() { return true; }
+    var sb: StrBuf;
+    format(&sb, "“", _path.len > 0 ? ui_path_name(_path) : "Untitled", "” has changes that are not saved yet. They are lost if you go on without saving.");
+    let k = ui_ask(ui, "Save your changes?", sb.str(), "Save|Don't save|Cancel");
+    sb.free();
+    return k == 1 || (k == 0 && save(ui, false));
+}
+fn check_disk(ui: *Ui) {                                // another program may have written the file
+    var st: Stat;
+    if _path.len == 0 || file_stat(_path, &st) < 0 || (st.mtime == _seen_time && st.size == _seen_size) { return; }
+    let k = t.changed() ? ui_ask(ui, "The file has changed", "Another program wrote to this file. Read it again and lose your changes here, or keep them?", "Keep mine|Read again|Cancel") : 1;
+    if k == 2 { return; }                                // asks again next time
+    _seen_time = st.mtime; _seen_size = st.size;
+    if k == 0 { return; }
+    let at = t.cur; let top = t.top;
+    if load(ui, str_dup(_path)) { t.caret(at, false); t.top = top; }
+}
+
+// ---- finding --------------------------------------------------------------------------------------
+fn step_to(back: bool) {
+    let w = _find.text();
+    if w.len == 0 { return; }
+    var k = t.find(w, back ? min(t.sel, t.cur) : max(t.sel, t.cur), back, _case);
+    if k < 0 { k = t.find(w, back ? t.buf.len : 0, back, _case); }
+    if k >= 0 { t.select(k, k + w.len); t.reveal(); }
+    _swapped = 0;
+}
+fn is_hit() -> bool { let s = t.selected(); return s.len > 0 && (_case ? s == _find.text() : str_eq_fold(s, _find.text())); }
+fn count_hits() {
+    let key = str_hash(_find.text()) ^ (_case ? 1 : 0);
+    if _hits_for == t.version && key == _hits_key { return; }
+    _hits_for = t.version; _hits_key = key; _hits = 0;
+    var k = t.find(_find.text(), 0, false, _case);
+    while k >= 0 { _hits++; k = t.find(_find.text(), k + _find.buf.len, false, _case); }
+}
+fn replace_all() -> i32 {
+    let w = _find.text();
+    var n = 0; var at = 0;
+    var sb: StrBuf;
+    var k = t.find(w, 0, false, _case);
+    while k >= 0 { sb.add(t.text()[at..k]); sb.add(_with.text()); at = k + w.len; n++; k = t.find(w, at, false, _case); }
+    if n > 0 { sb.add(t.text()[at..]); let c = t.cur; t.replace(0, t.buf.len, sb.str()); t.caret(c, false); }
+    sb.free();
+    return n;
+}
+fn open_bar(ui: *Ui, k: i32) {
+    _bar = k;
+    let s = t.selected();
+    if s.len > 0 && s.len < 200 && str_find_char(s, 10, 0) < 0 { _find.set(s); }
+    _find.sel = 0; _find.cur = _find.buf.len;
+    ui.focus = (&_find) as i32;
+}
+fn close_bar(ui: *Ui) { _bar = 0; t.mark = ""; ui.focus = t as i32; }
+fn draw_bar(ui: *Ui, y: i32) {
+    let g = &ui.g;
+    let h = _bar == 2 ? 72 : 38;
+    g.fill(0, y, ui.w, h, C_PANEL); g.fill(0, y + h - 1, ui.w, 1, C_LINE);
+    if ui.key() == Key.Escape { ui.eat(); close_bar(ui); return; }
+    let was = str_hash(_find.text());
+    let fw = min(280, max(120, ui.w - 400));
+    let shift = (ui.ev.mods & Mod.Shift) != 0;
+    if ui.field(rect(8, y + 5, fw, 28), &_find, "Find") { step_to(shift); }
+    if str_hash(_find.text()) != was { t.caret(min(t.sel, t.cur), false); step_to(false); }      // search while typing
+    if ui.tool(rect(fw + 14, y + 5, 28, 28), "up", "Previous (Shift+F3)", false, _find.buf.len > 0) { step_to(true); }
+    if ui.tool(rect(fw + 44, y + 5, 28, 28), "down", "Next (F3)", false, _find.buf.len > 0) { step_to(false); }
+    if ui.checkbox(fw + 84, y + 8, "Match case", &_case) { _hits_for = -1; }
+    count_hits();
+    var sb: StrBuf;
+    if _find.buf.len > 0 { if _swapped > 0 { format(&sb, _swapped, " replaced"); } else if _hits == 0 { sb.add("Not found"); } else { format(&sb, _hits, _hits == 1 ? " match" : " matches"); } }
+    ui.label_in(rect(fw + 200, y + 5, max(0, ui.w - fw - 240), 28), sb.str(), ui.fnt, _hits == 0 && _swapped == 0 ? C_BAD : C_DIM, 0);
+    sb.free();
+    if ui.tool(rect(ui.w - 34, y + 5, 28, 28), "close", "Close (Esc)", false, true) { close_bar(ui); return; }
+    if _bar == 2 {
+        let go = ui.field(rect(8, y + 38, fw, 28), &_with, "Replace with");
+        if ui.button_is(rect(fw + 14, y + 38, 90, 28), "Replace", false, _hits > 0 && !t.readonly) || (go && !t.readonly) { if is_hit() { t.type_text(_with.text()); } step_to(false); }
+        if ui.button_is(rect(fw + 110, y + 38, 110, 28), "Replace all", false, _hits > 0 && !t.readonly) { _swapped = replace_all(); }
+    }
+    t.mark = _bar > 0 ? _find.text() : ""; t.mark_case = _case;
+}
+fn goto_ask(ui: *Ui) {
+    var f: TextField;
+    var sb: StrBuf;
+    sb.add_int(t.line_of(t.cur) + 1);
+    f.set(sb.str()); f.sel = 0;
+    var ok = false;
+    if ui_prompt(ui, "Go to line", "Line number", &f, "Go") { let n = parse_int(str_trim(f.text()), &ok); if ok { t.goto_line(max(n - 1, 0)); } }
+    f.buf.free(); sb.free();
+}
+
+// ---- the window -------------------------------------------------------------------------------------
+const NAMES = "File|Edit|View|Run";
+var _some: bool;                     // a text in one of the tabs is not saved
+fn show_title(ui: *Ui) {
+    var sb: StrBuf;
+    format(&sb, _some ? "• " : "", _path.len > 0 ? ui_path_name(_path) : "Untitled", " – Editor");
+    ui.title(sb.str());
+    sb.free();
+}
+fn pick_menu(ui: *Ui, k: i32) -> str {
+    let some = t.sel != t.cur; let ro = t.readonly;
+    var a: StrBuf; var b: StrBuf;
+    format(&a, t.undo.len > 0 ? "" : "~", "Undo\tCtrl+Z\n", t.redo.len > 0 ? "" : "~", "Redo\tCtrl+Y\n-\n", some && !ro ? "" : "~", "Cut\tCtrl+X\n", some ? "" : "~", "Copy\tCtrl+C\n", ro ? "~" : "", "Paste\tCtrl+V\nSelect all\tCtrl+A\n-\nFind…\tCtrl+F\n", ro ? "~" : "", "Replace…\tCtrl+H\nGo to line…\tCtrl+G\n-\n");
+    format(&a, ro ? "~" : "", "Duplicate line\tCtrl+D\n", ro || _lang == Lang.None || _lang == Lang.Json ? "~" : "", "Comment lines\tCtrl+/");
+    var c: StrBuf;
+    format(&c, runs() ? "" : "~", _lang == Lang.Html ? "Open in Moth\tF5" : "Run\tF5", "\n", runs() && _lang != Lang.Html ? "" : "~", "Run in a terminal\tCtrl+F5\n", _pid > 0 ? "" : "~", "Stop\tShift+F5\n-\n", _out.buf.len > 0 ? "" : "~", "Next message\tF8\n", _out_h > 0 ? "*" : "", "Output\tF6", _lang == Lang.Tallow ? "\n-\nTutorial" : "");
+    format(&b, t.wrap ? "*" : "", "Wrap lines\tAlt+Z\n", t.numbers ? "*" : "", "Line numbers\n-\nLarger\tCtrl++\nSmaller\tCtrl+-\nNormal size\tCtrl+0");
+    let menus: [4]str = ["New\tAlt+N\nNew window\nOpen…\tCtrl+O\n-\nSave\tCtrl+S\nSave as…\tShift+Ctrl+S\nSave to your computer\n-\nClose\tAlt+W\nNext tab\tCtrl+Tab\n-\nQuit", a.str(), b.str(), c.str()];
+    let r = str_dup(ui_menubar(ui, NAMES, menus[..], k));
+    a.free(); b.free(); c.free();
+    return r;
+}
+// What a key means as a menu entry.
+fn shortcut(ui: *Ui) -> str {
+    if ui.ev.kind != Ev.KeyDown { return ""; }
+    let shift = (ui.ev.mods & Mod.Shift) != 0;
+    if ui.ev.key == Key.F3 { return shift ? "previous" : "next"; }
+    if ui.ev.key == Key.F5 { return shift ? "Stop" : (ui.ev.mods & Mod.Ctrl) != 0 ? "Run in a terminal" : "Run"; }
+    if ui.ev.key == Key.F6 { return "Output"; }
+    if ui.ev.key == Key.F8 { return "Next message"; }
+    if (ui.ev.mods & Mod.Alt) != 0 && ui.ev.key >= '1' && ui.ev.key <= '9' { turn(ui, ui.ev.key - '1'); ui.eat(); return ""; }
+    if (ui.ev.mods & Mod.Alt) != 0 && (ui.ev.mods & Mod.Ctrl) == 0 { match ui.ev.key { 'z' => return "Wrap lines", 'n' => return "New", 'w' => return "Close", else => {} } }      // browsers keep Ctrl+N and Ctrl+W
+    if (ui.ev.mods & (Mod.Ctrl | Mod.Meta)) == 0 { return ""; }
+    match ui.ev.key {
+        'n' => return "New",
+        'o' => return "Open…",
+        'w' => return "Close",
+        Key.Tab => return shift ? "Previous tab" : "Next tab",
+        Key.PageDown => return "Next tab", Key.PageUp => return "Previous tab",
+        's' => return shift ? "Save as…" : "Save",
+        'f' => return "Find…",
+        'h' => return "Replace…",
+        'g' => return "Go to line…",
+        '/' => return "Comment lines",
+        '=', '+' => return "Larger",
+        '-' => return "Smaller",
+        '0' => return "Normal size",
+        'q' => return "Quit",
+        'z' => return shift ? "Redo" : "Undo",          // also from the find bar, whose fields have no undo
+        'y' => return "Redo",
+        else => return "",
+    }
+}
+fn run(ui: *Ui, what: str) -> bool {                    // false: quit
+    match what {
+        "New" => add_leaf(ui),
+        "Close" => { if _leaves.len == 1 && is_blank() { return false; } close_leaf(ui, _now); }
+        "Next tab" => turn(ui, (_now + 1) % _leaves.len),
+        "Previous tab" => turn(ui, (_now + _leaves.len - 1) % _leaves.len),
+        "Run", "Open in Moth" => start_it(ui, false),
+        "Run in a terminal" => start_it(ui, true),
+        "Stop" => halt(),
+        "Output" => _out_h = _out_h > 0 ? 0 : _tall,
+        "Next message" => next_message(ui),
+        "Tutorial" => { let e = ui_run("moth", "file:///sys/share/tallow/tutorial.html"); if e < 0 { ui_tell(ui, "It didn't open", ui_error(e)); } }
+        "Save to your computer" => give_away(ui),
+        "New window" => ui_run("editor", ""),
+        "Open…" => { let p = ui_open_file(ui, "Open a text", _path.len > 0 ? ui_path_dir(_path) : file_exists("/home/Documents") ? "/home/Documents" : "/home", ""); if p.len > 0 { open_path(ui, p); } }
+        "Save" => save(ui, false),
+        "Save as…" => save(ui, true),
+        "Quit" => return !may_quit(ui),
+        "Undo" => t.undo_step(),
+        "Redo" => t.redo_step(),
+        "Cut" => t.cut(),
+        "Copy" => t.copy(),
+        "Paste" => t.paste(),
+        "Select all" => t.select(0, t.buf.len),
+        "Find…" => open_bar(ui, 1),
+        "Replace…" => { if !t.readonly { open_bar(ui, 2); } }
+        "Go to line…" => goto_ask(ui),
+        "next" => { if _find.buf.len == 0 { open_bar(ui, 1); } else { step_to(false); } }
+        "previous" => step_to(true),
+        "Duplicate line" => { var e = Event { kind: Ev.KeyDown, key: 'd', mods: Mod.Ctrl }; t.key(&e); }
+        "Comment lines" => {
+            if t.readonly { return true; }
+            match _lang { Lang.Tallow, Lang.Js => t.shift_lines(false, "//"), Lang.Shell => t.shift_lines(false, "#"), Lang.Css => t.enclose("/*", "*/"), Lang.Html => t.enclose("<!--", "-->"), else => {} }
+        }
+        "Wrap lines" => { t.wrap = !t.wrap; look(); }
+        "Line numbers" => t.numbers = !t.numbers,
+        "Larger" => { _size = min(_size + 2, 32); look(); }
+        "Smaller" => { _size = max(_size - 2, 10); look(); }
+        "Normal size" => { _size = 14; look(); }
+        else => {}
+    }
+    ui.again = true;
+    return true;
+}
+fn next_message(ui: *Ui) {                              // the next place the output speaks of
+    var a = 0; var b = 0; var line = 0;
+    var at = _out.line_end(_out.cur) + 1;
+    for round in 0..2 {
+        if round == 1 || at >= _out.buf.len { at = 0; }
+        while at < _out.buf.len {
+            let e = _out.line_end(at);
+            if spot(_out.text()[at..e], &a, &b, &line) { let s = str_dup(_out.text()[at..e]); _out.caret(at, false); let ok = follow(ui, s); free(s); if ok { return; } }
+            at = e + 1;
+        }
+    }
+}
+fn give_away(ui: *Ui) {                                 // to the computer around us
+    if (t.changed() || _path.len == 0) && !(t.readonly && _path.len > 0) && !save(ui, false) { return; }
+    let r = ui_give(_path);
+    if r < 0 { ui_tell(ui, "It can't be saved there", r == Err.Denied ? "There is no computer around this one that takes files." : ui_error(r)); }
+}
+fn redraw(ui: *Ui) { let e = ui.ev; memfill(&ui.ev, 0, sizeof(Event)); ui.press = false; ui.release = false; picture(ui); ui.ev = e; }
+fn picture(ui: *Ui) -> i32 {                            // draws the window; the menu asked for
+    ui.clear();
+    let menu = ui.menubar(NAMES);
+    if runs() && ui.tool(rect(ui.w - 32, 1, 26, UI_BAR - 4), _pid > 0 ? "stop" : "play", _pid > 0 ? "Stop (Shift+F5)" : _lang == Lang.Html ? "Open in Moth (F5)" : "Run (F5)", false, true) { if _pid > 0 { halt(); } else { _go = true; } }
+    var y = UI_BAR;
+    if _leaves.len > 1 { draw_tabs(ui, y); y += TABS_H; }
+    if _bar > 0 { draw_bar(ui, y); y += _bar == 2 ? 72 : _bar == 1 ? 38 : 0; }
+    let low = _out_h > 0 ? min(_out_h, ui.h - y - 24 - 60) : 0;
+    let h = ui.h - y - 24 - low;
+    ui.g.fill(0, y, ui.w, h, C_FIELD);
+    if ui.focus == 0 { ui.focus = t as i32; }
+    ui_text(ui, rect(0, y, ui.w, h), t);
+    _in_text = ui.right && ui.my >= y && ui.my < y + h; _in_out = ui.right && low > 0 && ui.my >= y + h + 27 && ui.my < ui.h - 24;
+    if low > 0 { draw_out(ui, y + h, low); }
+    status(ui, ui.h - 24);
+    ui.done();
+    return menu;
+}
+var _go: bool; var _in_text: bool; var _in_out: bool;
+fn status(ui: *Ui, y: i32) {
+    let g = &ui.g;
+    g.fill(0, y, ui.w, 24, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE);
+    let f = font(13, 0);
+    var sb: StrBuf;
+    let a = t.line_start(t.cur);
+    format(&sb, "Line ", t.line_of(t.cur) + 1, ", column ", utf8_len(t.text()[a..t.cur]) + 1);
+    if t.sel != t.cur { format(&sb, "   ", utf8_len(t.selected()), " selected"); }
+    ui.label_in(rect(12, y, ui.w / 2, 24), sb.str(), f, C_DIM, 0);
+    sb.clear();
+    if t.readonly { sb.add("Read only   "); }
+    ui_size(&sb, t.buf.len);
+    format(&sb, "   ", lang_name());
+    if _crlf { sb.add("   CR LF"); }
+    ui.label_in(rect(ui.w / 2, y, ui.w / 2 - 12, 24), sb.str(), f, C_DIM, 2);
+    sb.free();
+}
+fn news(e: *Event) { if e.kind == Ev.Pipe { _news = true; _ui.soon(0); } }
+var _news: bool; var _ui: *Ui;
+fn main(args: []str) -> i32 {
+    let ui = ui_open("Editor", 780, 540, WinFlag.Resizable | WinFlag.Drops);
+    _ui = ui;
+    ui.keep_open = true; ui.other = news;
+    _out.set("");
+    add_leaf(ui);
+    ui.clear(); ui.done();
+    if args.len > 0 && load(ui, ui_path_full(args[0])) && args.len > 1 { t.goto_line(max(parse_int(args[1], null) - 1, 0)); }
+    show_title(ui);
+    var dirty = false;
+    var name = _path.ptr;
+    var take: UiTake;
+    while ui.next() {
+        if ui.ev.kind == Ev.Close { if may_quit(ui) { break; } continue; }
+        if ui.ev.kind == Ev.Focus { check_disk(ui); }
+        if ui.ev.kind == Ev.DropFile {                   // from the computer around us: kept in Downloads, and shown
+            if ui_take(&take, "/home/Downloads") { if take.files > 0 && !ui_is_dir(take.last) { open_path(ui, str_dup(take.last)); } take = UiTake {}; } else { ui.soon(100); }
+        }
+        drain(ui);
+        if ui.ev.kind == Ev.KeyDown && ui.focus == (&_out) as i32 && ui.ev.ch >= 32 && (ui.ev.mods & (Mod.Ctrl | Mod.Meta | Mod.Alt)) == 0 { ui.focus = t as i32; }      // nothing can be typed there
+        var cmd = shortcut(ui);
+        if cmd.len > 0 { ui.eat(); }
+        let menu = picture(ui);
+        if _wish > 0 { let k = _wish - 1; _wish = 0; close_leaf(ui, k); }
+        if _go { _go = false; start_it(ui, false); ui.again = true; }
+        if menu > 0 { cmd = pick_menu(ui, menu); }
+        if cmd.len > 0 && !run(ui, cmd) { break; }
+        if menu > 0 && cmd.len > 0 { free(cmd); }
+        if _in_text { _in_text = false; ui_text_menu(ui, t); }
+        if _in_out { _in_out = false; ui_text_menu(ui, &_out); }
+        stow();
+        _some = false; for &l in _leaves.items() { if l.t.changed() && (l.t.buf.len > 0 || l.path.len > 0) { _some = true; } } ui_unsaved(_some);
+        if _some != dirty || _path.ptr != name { dirty = _some; name = _path.ptr; show_title(ui); }
+    }
+    halt();
+    return 0;
+}

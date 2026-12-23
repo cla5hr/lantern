@@ -1,0 +1,601 @@
+// Tally: a table that does sums. The sums are worked out in lib/ui_sheet.tlw; files are plain
+// text with commas (.csv), formulas and all.
+import "lib/ui_files.tlw";
+import "lib/icons.tlw";
+import "lib/ui_sheet.tlw";
+
+const TOP = UI_BAR + 40;             // the line with the formula ends here
+const HEAD_W = 46; const HEAD_H = 22; const ROW_H = 23; const FOOT = 25;
+const NAMES = "File|Edit|Table|Sums";
+const TYPES = "csv tsv txt";
+var _path: str;
+var _r: i32; var _c: i32;            // the cell in hand
+var _ar: i32; var _ac: i32;          // the other corner of what is chosen
+var _x: i32; var _y: i32;            // how far the table is scrolled
+var _w: [COLS]i32;
+var _view: Rect;
+enum Mode { None, Cell, Bar }        // where the text is being written
+var _mode: i32; var _edit: TextField;
+var _quick: bool;                    // begun by typing: arrows leave the cell
+var _pa: i32; var _pb: i32;          // text[_pa.._pb]: a name put there by a click, null if equal
+var _pr: i32; var _pc: i32;          // the cell that click began on
+var _size: i32; var _size_x: i32; var _size_w: i32;      // column whose width is being pulled + 1
+
+// ---- changes, and taking them back ------------------------------------------------------------
+struct Change { step: i32, r: i32, c: i32, old: str, new_: str }
+var _done: Vec<Change>; var _at: i32; var _step: i32; var _saved: i32;
+fn set(r: i32, c: i32, s: str) {
+    let old = sheet_src(r, c);
+    if old == s || r < 0 || c < 0 || r >= ROWS || c >= COLS { return; }
+    while _done.len > _at { let d = _done.pop(); drop_change(&d); }
+    if _saved > _at { _saved = -1; }
+    _done.push(Change { step: _step, r: r, c: c, old: str_dup(old), new_: str_dup(s) });
+    _at++;
+    sheet_put(r, c, s);
+}
+fn drop_change(d: *Change) { if d.old.len > 0 { free(d.old); } if d.new_.len > 0 { free(d.new_); } }
+fn finish() { _step++; sheet_work_out(); }
+fn undo(back: bool) {
+    if back ? _at == 0 : _at == _done.len { return; }
+    let step = _done.data[back ? _at - 1 : _at].step;
+    while back ? _at > 0 && _done.data[_at - 1].step == step : _at < _done.len && _done.data[_at].step == step {
+        if back { _at--; }
+        let d = &_done.data[_at];
+        sheet_put(d.r, d.c, back ? d.old : d.new_);
+        _r = d.r; _c = d.c; _ar = _r; _ac = _c;
+        if !back { _at++; }
+    }
+    sheet_work_out();
+    show_cell();
+}
+fn forget() { while _done.len > 0 { let d = _done.pop(); drop_change(&d); } _at = 0; _saved = 0; _step = 0; }
+
+// ---- what is chosen -----------------------------------------------------------------------------
+fn r0() -> i32 { return min(_r, _ar); }
+fn c0() -> i32 { return min(_c, _ac); }
+fn r1() -> i32 { return max(_r, _ar); }
+fn c1() -> i32 { return max(_c, _ac); }
+fn last_r() -> i32 { return min(r1(), max(sheet_rows - 1, r0())); }        // whole columns end where the table ends
+fn last_c() -> i32 { return min(c1(), max(sheet_cols - 1, c0())); }
+fn col_x(c: i32) -> i32 { var x = 0; for i in 0..c { x += _w[i]; } return x; }
+fn at_x(x: i32) -> i32 { var k = x + _x; for c in 0..COLS { if k < _w[c] { return c; } k -= _w[c]; } return COLS - 1; }     // x, y: inside the view
+fn at_y(y: i32) -> i32 { return max(0, min(ROWS - 1, (y + _y) / ROW_H)); }
+fn show_cell() {
+    let x = col_x(_c);
+    if x < _x { _x = x; } else if x + _w[_c] > _x + _view.w { _x = min(x, x + _w[_c] - _view.w); }
+    if _r * ROW_H < _y { _y = _r * ROW_H; } else if (_r + 1) * ROW_H > _y + _view.h { _y = (_r + 1) * ROW_H - _view.h; }
+}
+fn go(r: i32, c: i32, more: bool) {
+    _r = max(0, min(ROWS - 1, r)); _c = max(0, min(COLS - 1, c));
+    if !more { _ar = _r; _ac = _c; }
+    show_cell();
+}
+fn full(r: i32, c: i32) -> bool { return sheet_at(r, c) != null; }
+fn leap(dr: i32, dc: i32) {                                 // Ctrl and an arrow: to the end of what is filled
+    var r = _r; var c = _c;
+    let inside = full(r, c) && full(r + dr, c + dc);
+    loop {
+        let nr = r + dr; let nc = c + dc;
+        if nr < 0 || nc < 0 || nr >= max(sheet_rows, 1) || nc >= max(sheet_cols, 1) { break; }
+        if inside && !full(nr, nc) { break; }
+        r = nr; c = nc;
+        if !inside && full(r, c) { break; }
+    }
+    go(r, c, (_mods & Mod.Shift) != 0);
+}
+var _mods: i32;
+
+// ---- writing into a cell ------------------------------------------------------------------------
+fn begin(mode: i32, s: str, quick: bool) { _mode = mode; _edit.set(s); _quick = quick; _pa = 0; _pb = 0; show_cell(); }
+fn commit() {
+    if _mode == Mode.None { return; }
+    _mode = Mode.None; _pa = 0; _pb = 0;
+    let s = str_trim(_edit.text());
+    var sb: StrBuf;
+    sb.add(s);
+    if s.len > 1 && s[0] == '=' {                           // forgotten brackets at the end
+        var deep = 0; var quoted = false;
+        for ch in s { if ch == '"' { quoted = !quoted; } else if !quoted { if ch == '(' { deep++; } else if ch == ')' { deep--; } } }
+        if !quoted { for i in 0..min(deep, 60) { sb.add_byte(')'); } }
+    }
+    set(_r, _c, sb.str());
+    sb.free();
+    finish();
+}
+// May a click put the name of a cell here?
+fn can_point() -> bool {
+    if _mode == Mode.None { return false; }
+    let s = _edit.text();
+    if s.len == 0 || s[0] != '=' { return false; }
+    if _pb > _pa && _edit.cur == _pb { return true; }
+    var i = _edit.cur - 1;
+    while i > 0 && s[i] == ' ' { i--; }
+    return i >= 0 && str_find_char("=+-*/^&(,;<>:", s[i], 0) >= 0;
+}
+fn point(r: i32, c: i32, more: bool) {
+    if !more || _pb == _pa { _pr = r; _pc = c; if _pb == _pa || _edit.cur != _pb { _pa = _edit.cur; _pb = _pa; } }
+    var sb: StrBuf;
+    sheet_name(&sb, min(r, _pr), min(c, _pc));
+    if r != _pr || c != _pc { sb.add_byte(':'); sheet_name(&sb, max(r, _pr), max(c, _pc)); }
+    _edit.sel = _pa; _edit.cur = _pb;
+    _edit.insert(sb.str());
+    _pb = _edit.cur;
+    sb.free();
+}
+
+// ---- commands -------------------------------------------------------------------------------------
+var _clip: Vec<str>; var _clip_w: i32; var _clip_r: i32; var _clip_c: i32; var _clip_text: StrBuf;      // the formulas behind the text that was copied last
+fn copy() {
+    while _clip.len > 0 { let s = _clip.pop(); if s.len > 0 { free(s); } }
+    _clip_r = r0(); _clip_c = c0(); _clip_w = last_c() - c0() + 1;
+    for r in r0()..=last_r() { for c in c0()..=last_c() { _clip.push(str_dup(sheet_src(r, c))); } }
+    _clip_text.clear();
+    sheet_write(&_clip_text, r0(), c0(), last_r(), last_c(), 9, true);
+    if _clip_text.len > 0 { _clip_text.len--; }
+    clip_set(_clip_text.str());
+}
+fn clear_cells() { for r in r0()..=last_r() { for c in c0()..=last_c() { set(r, c, ""); } } }
+fn paste(results: bool) {
+    let t = clip_get();
+    if t.len == 0 { return; }
+    let own = !results && _clip.len > 0 && t == _clip_text.str();
+    if own {
+        let h = _clip.len / _clip_w;
+        let more = _clip.len == 1;                           // one cell fills everything chosen
+        let a = r0(); let b = c0(); let er = more ? last_r_all() : a + h - 1; let ec = more ? c1() : b + _clip_w - 1;
+        for r in a..=min(er, ROWS - 1) { for c in b..=min(ec, COLS - 1) {
+            let k = more ? 0 : (r - a) * _clip_w + c - b;
+            let s = sheet_moved(_clip.get(k), r - _clip_r - (more ? 0 : (r - a)), c - _clip_c - (more ? 0 : c - b), -1, -1);
+            set(r, c, s);
+            if s.len > 0 { free(s); }
+        } }
+        _ar = a; _ac = b; _r = min(er, ROWS - 1); _c = min(ec, COLS - 1);
+    } else { let n = sheet_paste(t, r0(), c0(), 9, set); let a = r0(); let b = c0(); _r = a; _c = b; _ar = max(a, a + n - 1); _ac = b; }
+    free(t);
+}
+fn last_r_all() -> i32 { return r1() - r0() > 1000 ? last_r() : r1(); }
+// Continues what stands at the beginning: two numbers go on in their steps, everything else is copied.
+fn fill(down: bool) {
+    var a = down ? r0() : c0(); let b = down ? last_r_all() : c1();
+    if a == b { if a == 0 { return; } a--; }
+    for o in (down ? c0() : r0())..=(down ? last_c() : last_r_all()) {
+        let first = down ? sheet_at(a, o) : sheet_at(o, a); let second = down ? sheet_at(a + 1, o) : sheet_at(o, a + 1);
+        let steps = b - a > 1 && plain(first) && plain(second);
+        let src = first == null ? "" : first.src;
+        for k in (steps ? a + 2 : a + 1)..=b {
+            var sb: StrBuf;
+            if steps { sheet_show(&sb, first.num + (second.num - first.num) * (k - a), max(first.places, second.places)); }
+            else { let s = sheet_moved(src, down ? k - a : 0, down ? 0 : k - a, -1, -1); sb.add(s); if s.len > 0 { free(s); } }
+            if down { set(k, o, sb.str()); } else { set(o, k, sb.str()); }
+            sb.free();
+        }
+    }
+}
+fn plain(e: *Cell) -> bool { return e != null && e.kind == Kind.Num && e.src[0] != '='; }
+struct Moved { r: i32, c: i32, src: str }
+// Makes room (n > 0) or takes rows or columns away (n < 0) from position at on; formulas follow.
+fn shift(rows: bool, at: i32, n: i32) {
+    var all: Vec<Moved>;
+    for r in 0..sheet_rows { for c in 0..sheet_cols {
+        let s = sheet_src(r, c);
+        if s.len > 0 { all.push(Moved { r: r, c: c, src: sheet_moved(s, rows ? n : 0, rows ? 0 : n, rows ? at : -1, rows ? -1 : at) }); }
+    } }
+    var there: Map<i32, bool>;
+    for &m in all.items() {
+        let k = rows ? m.r : m.c;
+        if n < 0 && k >= at && k < at - n { m.r = -1; }
+        else if k >= at { if rows { m.r += n; } else { m.c += n; } }
+        if m.r >= 0 { there.put(m.r * COLS + m.c, true); }
+    }
+    let h = sheet_rows; let w = sheet_cols;
+    for r in 0..h { for c in 0..w { if !there.has(r * COLS + c) { set(r, c, ""); } } }
+    for &m in all.items() { if m.r >= 0 { set(m.r, m.c, m.src); } free(m.src); }
+    there.free(); all.free();
+    if !rows { if n > 0 { for var i = COLS - 1; i >= at + n; i-- { _w[i] = _w[i - n]; } } else { for i in at..COLS { _w[i] = i - n < COLS ? _w[i - n] : 84; } } }
+    if n < 0 { go(rows ? at : _r, rows ? _c : at, false); }
+}
+var _by: i32; var _up: bool;
+fn before(a: *i32, b: *i32) -> bool {                        // numbers first, then texts, empty ones last
+    let x = sheet_at(*a, _by); let y = sheet_at(*b, _by);
+    let kx = x == null ? 3 : x.kind == Kind.Num ? 0 : 1; let ky = y == null ? 3 : y.kind == Kind.Num ? 0 : 1;
+    if kx != ky { return kx == 3 || ky == 3 ? kx < ky : _up ? kx < ky : kx > ky; }
+    let d = kx == 3 ? 0 : kx == 0 ? (x.num < y.num ? -1 : x.num > y.num ? 1 : 0) : fold_cmp(x.text, y.text);
+    return d != 0 ? (_up ? d < 0 : d > 0) : *a < *b;
+}
+fn fold_cmp(a: str, b: str) -> i32 { for i in 0..min(a.len, b.len) { let d = to_lower(a[i]) - to_lower(b[i]); if d != 0 { return d; } } return a.len - b.len; }
+fn sort_rows(up: bool) {
+    var a = r0(); var b = last_r(); var l = c0(); var h = last_c();
+    if a == b {                                              // nothing chosen: the whole table, but not its heading
+        a = 0; b = sheet_rows - 1; l = 0; h = sheet_cols - 1;
+        var words = true; var numbers = false;
+        for c in 0..sheet_cols { let x = sheet_at(0, c); let y = sheet_at(1, c); if x != null && x.kind == Kind.Num { words = false; } if y != null && y.kind == Kind.Num { numbers = true; } }
+        if words && numbers { a = 1; }
+    }
+    if b <= a { return; }
+    var o: Vec<i32>;
+    for i in a..=b { o.push(i); }
+    _by = _c; _up = up;
+    sort(o.items(), before);
+    var all: Vec<str>;
+    for i, &from in o.items() { for c in l..=h { all.push(sheet_moved(sheet_src(*from, c), a + i - *from, 0, -1, -1)); } }
+    var k = 0;
+    for r in a..=b { for c in l..=h { let s = all.get(k); set(r, c, s); if s.len > 0 { free(s); } k++; } }
+    all.free(); o.free();
+}
+// =SUM(…) of the numbers above, or of those to the left, or under what is chosen.
+fn sum_here(name: str) {
+    var sb: StrBuf;
+    if _mode != Mode.None { if can_point() || _edit.text().len == 0 { if _edit.text().len == 0 { _edit.set("="); } format(&sb, name, "("); _edit.insert(sb.str()); } sb.free(); return; }
+    var a = r0(); var b = last_r(); var l = c0(); var h = last_c();
+    if a == b && l == h {
+        let e = sheet_at(a - 1, l);
+        if e != null && e.kind == Kind.Num { b = a - 1; while a > 0 && sheet_at(a - 1, l) != null && sheet_at(a - 1, l).kind == Kind.Num { a--; } }
+        else { h = l - 1; while l > 0 && sheet_at(a, l - 1) != null && sheet_at(a, l - 1).kind == Kind.Num { l--; } }
+        if h < l || b < a { format(&sb, "=", name, "("); begin(Mode.Cell, sb.str(), true); sb.free(); return; }
+    } else if a == b { go(a, h + 1, false); } else { for c in l..=h { sum_into(b + 1, c, name, a, b, c, c); } go(b + 1, l, false); return; }
+    sum_into(_r, _c, name, a, b, l, h);
+}
+fn sum_into(r: i32, c: i32, name: str, a: i32, b: i32, l: i32, h: i32) {
+    var sb: StrBuf;
+    format(&sb, "=", name, "("); sheet_name(&sb, a, l); sb.add_byte(':'); sheet_name(&sb, b, h); sb.add_byte(')');
+    set(r, c, sb.str());
+    sb.free();
+}
+fn fit(ui: *Ui, c: i32) {
+    var w = 40;
+    for r in 0..sheet_rows { let e = sheet_at(r, c); if e != null { var sb: StrBuf; sheet_text(e, &sb); w = max(w, ui.fnt.width(sb.str())); sb.free(); } }
+    _w[c] = min(280, max(w + 16, sheet_rows == 0 ? 84 : 64));
+}
+
+// ---- files ----------------------------------------------------------------------------------------
+fn load(ui: *Ui, path: str) {                                // takes over path
+    var err = 0;
+    let d = file_read(path, &err);
+    if err < 0 { ui_tell(ui, "It didn't open", ui_error(err)); free(path); return; }
+    if _path.len > 0 { free(_path); }
+    _path = path;
+    sheet_read(d);
+    if d.len > 0 { free(d); }
+    let cut = sheet_cut;
+    if cut { free(_path); _path = ""; }                      // saving must not put this part in the place of the whole
+    forget(); go(0, 0, false); _x = 0; _y = 0;
+    for c in 0..COLS { if c < sheet_cols { fit(ui, c); } else { _w[c] = 84; } }
+    if cut { ui_tell(ui, "Only a part of it is here", "Tally has 2000 rows and 52 columns, and this table has more. The file stays as it is: when you save, you choose a new name."); }
+}
+fn save(ui: *Ui, other: bool) -> bool {
+    var to = _path;
+    if other || _path.len == 0 { to = ui_save_file(ui, "Save the table", _path.len > 0 ? _path : "/home/Documents/Untitled.csv", TYPES); if to.len == 0 { return false; } }
+    var sb: StrBuf;
+    sheet_write(&sb, 0, 0, sheet_rows - 1, max(sheet_cols - 1, 0), str_eq_fold(ui_path_ext(to), "tsv") ? 9 : ',', false);
+    let r = file_write(to, sb.str());
+    sb.free();
+    if r < 0 { ui_tell(ui, "The table is not saved", ui_error(r)); if to.ptr != _path.ptr { free(to); } return false; }
+    if to.ptr != _path.ptr { if _path.len > 0 { free(_path); } _path = to; }
+    _saved = _at;
+    return true;
+}
+fn may_leave(ui: *Ui) -> bool {
+    commit();
+    if _at == _saved { return true; }
+    let k = ui_ask(ui, "Save your table?", "It has changes that are not saved yet. They are lost if you go on without saving.", "Save|Don't save|Cancel");
+    return k == 1 || (k == 0 && save(ui, false));
+}
+
+const HELP = "A sum begins with =, and a cell is called by its column and row: =A1*2, =SUM(B2:B9).\n\nSUM  AVERAGE  MIN  MAX  COUNT  COUNTA  PRODUCT  MEDIAN\nROUND(a, 2)  INT  ABS  SQRT  POWER  MOD  EXP  LN  LOG  SIN  COS  TAN  PI()\nIF(a > 5, this, that)  AND  OR  NOT\nSUMIF(A1:A9, \">5\")  COUNTIF(A1:A9, \"pears\")\nLEFT(a, 3)  RIGHT  MID(a, 2, 3)  LEN  UPPER  LOWER  TRIM  and a & b joins texts\n\n$A$1 stays the same when a sum is copied. While you write a sum, a click on a cell puts its name in.";
+fn run(ui: *Ui, cmd: str) -> bool {                          // false: the program ends
+    if cmd != "Every function…" && _mode != Mode.None && !str_starts(cmd, "Sum") { commit(); }
+    let n = last_r() - r0() + 1; let m = last_c() - c0() + 1;
+    match cmd {
+        "" => return true,
+        "New" => { if may_leave(ui) { if _path.len > 0 { free(_path); } _path = ""; sheet_clear(); sheet_work_out(); forget(); go(0, 0, false); for i in 0..COLS { _w[i] = 84; } } }
+        "Open…" => { if may_leave(ui) { let p = ui_open_file(ui, "Open a table", _path.len > 0 ? _path : "/home/Documents/", "csv tsv txt"); if p.len > 0 { load(ui, p); } } }
+        "Save" => { save(ui, false); } "Save as…" => { save(ui, true); }
+        "Save to your computer" => { if save(ui, false) { let k = ui_give(_path); if k < 0 { ui_tell(ui, "It didn't work", ui_error(k)); } } }
+        "Close" => return !may_leave(ui),
+        "Undo" => undo(true), "Redo" => undo(false),
+        "Cut" => { copy(); clear_cells(); finish(); } "Copy" => copy(),
+        "Paste", "Paste results" => { sheet_cut = false; paste(cmd != "Paste"); finish(); if sheet_cut { ui_tell(ui, "Not everything fits", "Tally has 2000 rows and 52 columns. What would stand outside of them is missing."); } }
+        "Clear" => { clear_cells(); finish(); }
+        "Choose all" => { _ar = max(sheet_rows - 1, 0); _ac = max(sheet_cols - 1, 0); _r = 0; _c = 0; }
+        "Fill down" => { fill(true); finish(); } "Fill to the right" => { fill(false); finish(); }
+        "Insert row above" => { shift(true, r0(), 1); go(r0(), _c, false); finish(); } "Insert column before" => { shift(false, c0(), 1); go(_r, c0(), false); finish(); }
+        "Remove row" => { shift(true, r0(), -n); finish(); } "Remove column" => { shift(false, c0(), -m); finish(); }
+        "Sort upwards" => { sort_rows(true); finish(); } "Sort downwards" => { sort_rows(false); finish(); }
+        "Fit widths" => { for c in 0..max(sheet_cols, 1) { fit(ui, c); } }
+        "Sum" => { sum_here("SUM"); if _mode == Mode.None { finish(); } }
+        "Average" => { sum_here("AVERAGE"); if _mode == Mode.None { finish(); } }
+        "Smallest" => { sum_here("MIN"); if _mode == Mode.None { finish(); } }
+        "Largest" => { sum_here("MAX"); if _mode == Mode.None { finish(); } }
+        "How many" => { sum_here("COUNT"); if _mode == Mode.None { finish(); } }
+        "Every function…" => ui_tell(ui, "Sums", HELP),
+        else => {}
+    }
+    return true;
+}
+const EDIT_MENU = "Undo\tCtrl+Z\nRedo\tCtrl+Y\n-\nCut\tCtrl+X\nCopy\tCtrl+C\nPaste\tCtrl+V\nPaste results\tCtrl+Shift+V\n-\nClear\tDel\nChoose all\tCtrl+A";
+const TABLE_MENU = "Fill down\tCtrl+D\nFill to the right\tCtrl+Shift+D\n-\nInsert row above\nInsert column before\nRemove row\nRemove column\n-\nSort upwards\nSort downwards\n-\nFit widths";
+fn shortcut(ui: *Ui) -> str {
+    if ui.ev.kind != Ev.KeyDown { return ""; }
+    let k = ui.ev.key; let shift = (ui.ev.mods & Mod.Shift) != 0;
+    if (ui.ev.mods & Mod.Alt) != 0 { if k == '=' { return "Sum"; } if k == 'n' { return "New"; } return ""; }
+    if (ui.ev.mods & (Mod.Ctrl | Mod.Meta)) == 0 { return ""; }
+    match k { 'n' => return "New", 'o' => return "Open…", 's' => return shift ? "Save as…" : "Save", else => {} }
+    if _mode != Mode.None { return ""; }
+    match k { 'z' => return shift ? "Redo" : "Undo", 'y' => return "Redo", 'x' => return "Cut", 'c' => return "Copy", 'v' => return shift ? "Paste results" : "Paste", 'a' => return "Choose all", 'd' => return shift ? "Fill to the right" : "Fill down", else => return "", }
+}
+fn keys(ui: *Ui) {                                           // everything that isn't a command
+    let e = &ui.ev;
+    if e.kind != Ev.KeyDown { return; }
+    let k = e.key; let shift = (e.mods & Mod.Shift) != 0; let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0;
+    _mods = e.mods;
+    if _mode != Mode.None {
+        let arrow = k == Key.Up || k == Key.Down || k == Key.Left || k == Key.Right;
+        if arrow && !ctrl && can_point() && (_quick || k == Key.Up || k == Key.Down) {      // arrows walk to a cell for the sum
+            if _pb == _pa { _pr = _r; _pc = _c; _qr = _r; _qc = _c; }
+            _qr = max(0, min(ROWS - 1, _qr + (k == Key.Down ? 1 : k == Key.Up ? -1 : 0))); _qc = max(0, min(COLS - 1, _qc + (k == Key.Right ? 1 : k == Key.Left ? -1 : 0)));
+            point(_qr, _qc, shift);
+            ui.eat(); return;
+        }
+        if k == Key.Enter { commit(); go(_r + (shift ? -1 : 1), _c, false); }
+        else if k == Key.Tab { commit(); go(_r, _c + (shift ? -1 : 1), false); }
+        else if k == Key.Escape { _mode = Mode.None; }
+        else if arrow && _quick && !shift && !ctrl { commit(); go(_r + (k == Key.Down ? 1 : k == Key.Up ? -1 : 0), _c + (k == Key.Right ? 1 : k == Key.Left ? -1 : 0), false); }
+        else if k == Key.F1 + 1 { _quick = !_quick; }
+        else if !_edit.edit(e) { return; } else { if _edit.cur != _pb { _pa = 0; _pb = 0; } }
+        ui.eat();
+        return;
+    }
+    let page = max(1, _view.h / ROW_H - 1);
+    match k {
+        Key.Up => { if ctrl { leap(-1, 0); } else { go(_r - 1, _c, shift); } }
+        Key.Down => { if ctrl { leap(1, 0); } else { go(_r + 1, _c, shift); } }
+        Key.Left => { if ctrl { leap(0, -1); } else { go(_r, _c - 1, shift); } }
+        Key.Right => { if ctrl { leap(0, 1); } else { go(_r, _c + 1, shift); } }
+        Key.PageUp => go(_r - page, _c, shift), Key.PageDown => go(_r + page, _c, shift),
+        Key.Home => go(ctrl ? 0 : _r, 0, shift), Key.End => go(ctrl ? sheet_rows - 1 : _r, sheet_cols - 1, shift),
+        Key.Enter => go(_r + (shift ? -1 : 1), _c, false), Key.Tab => go(_r, _c + (shift ? -1 : 1), false),
+        Key.Delete, Key.Backspace => { clear_cells(); finish(); }
+        Key.F1 + 1 => begin(Mode.Cell, sheet_src(_r, _c), false),
+        Key.Escape => go(_r, _c, false),
+        else => {
+            if e.ch < 32 || ctrl || (e.mods & Mod.Alt) != 0 { return; }
+            begin(Mode.Cell, "", true);
+            _edit.edit(e);
+        }
+    }
+    ui.eat();
+}
+var _qr: i32; var _qc: i32;
+
+// ---- drawing ----------------------------------------------------------------------------------------
+fn write_field(ui: *Ui, r: Rect) {                          // the text being written, with its cursor
+    let g = &ui.g; let f = ui.fnt; let s = _edit.text();
+    let old = g.push_clip(r);
+    let cx = f.width(s[.._edit.cur]);
+    if cx - _edit.scroll > r.w - 8 { _edit.scroll = cx - r.w + 8; }
+    if cx < _edit.scroll { _edit.scroll = cx; }
+    if f.width(s) < r.w - 8 { _edit.scroll = 0; }
+    let x = r.x + 4 - _edit.scroll; let base = r.y + (r.h + f.ascent - f.descent) / 2;
+    if _edit.sel != _edit.cur { let a = f.width(s[..min(_edit.sel, _edit.cur)]); let b = f.width(s[..max(_edit.sel, _edit.cur)]); g.fill(x + a, r.y + 2, b - a, r.h - 4, C_SELECT); }
+    g.text(x, base, s, f, C_INK);
+    if _pb > _pa && _pb <= s.len { g.text(x + f.width(s[.._pa]), base, s[_pa.._pb], f, C_ACCENT_DARK); }
+    g.fill(x + cx, r.y + 3, 1, r.h - 6, C_INK);
+    g.clip = old;
+}
+fn field_mouse(ui: *Ui, id: i32, r: Rect) {                 // clicks into that text
+    if ui.zone(id, r) { ui.cursor(Cursor.Text); }
+    if ui.active == id && (ui.press || (ui.down && ui.ev.kind == Ev.MouseMove)) {
+        _edit.cur = _edit.index_at(ui.fnt, ui.mx - r.x - 4 + _edit.scroll);
+        if ui.press { _edit.sel = _edit.cur; if ui.clicks >= 2 { _edit.sel = 0; _edit.cur = _edit.text().len; } }
+        _pa = 0; _pb = 0; _quick = false;
+    }
+}
+fn cell_rect(r: i32, c: i32) -> Rect { return rect(_view.x + col_x(c) - _x, _view.y + r * ROW_H - _y, _w[c], ROW_H); }
+fn draw_pointed(g: *Gfx) {                               // the cells the sum is being pointed at
+    var i = _pa; var r = 0; var c = 0; var r2 = 0; var c2 = 0; var fixed = 0; let s = _edit.text();
+    if sheet_ref(s, &i, &r, &c, &fixed) {
+        r2 = r; c2 = c;
+        if i < _pb && s[i] == ':' { i++; sheet_ref(s, &i, &r2, &c2, &fixed); }
+        let p = cell_rect(r, c); let z = cell_rect(r2, c2);
+        g.fill(p.x, p.y, z.x + z.w - p.x - 1, z.y + z.h - p.y - 1, 0x30897A3C); g.frame(p.x, p.y, z.x + z.w - p.x - 1, z.y + z.h - p.y - 1, C_BLUE);
+    }
+}
+fn draw(ui: *Ui) {
+    let g = &ui.g; let f = ui.fnt; let small = font(13, 0);
+    let ra = _y / ROW_H; let rb = min(ROWS - 1, (_y + _view.h) / ROW_H);
+    let ca = at_x(0); let cb = at_x(_view.w);
+    let base = (ROW_H + f.ascent - f.descent) / 2;
+    var old = g.push_clip(_view);
+    g.fill(_view.x, _view.y, _view.w, _view.h, C_FIELD);
+    let a = cell_rect(r0(), c0()); let b = cell_rect(r1(), c1());
+    let whole = rect(a.x, a.y, b.x + b.w - a.x, b.y + b.h - a.y);
+    g.fill(whole.x, whole.y, whole.w, whole.h, r0() == r1() && c0() == c1() ? C_FIELD : 0xFFDCEBFB);
+    for r in ra..=rb { g.fill(_view.x, _view.y + (r + 1) * ROW_H - _y - 1, _view.w, 1, 0xFFE3EAEF); }
+    for c in ca..=cb { g.fill(_view.x + col_x(c + 1) - _x - 1, _view.y, 1, _view.h, 0xFFE3EAEF); }
+    for r in ra..=rb {
+        // a long text to the left of the view may reach into it
+        var from = ca; while from > 0 && sheet_at(r, from) == null { from--; }
+        for c in from..=cb {
+            let e = sheet_at(r, c);
+            if e == null || (_mode == Mode.Cell && r == _r && c == _c) { continue; }
+            var q = cell_rect(r, c);
+            var sb: StrBuf;
+            sheet_text(e, &sb);
+            let s = sb.str(); let w = f.width(s);
+            if e.kind == Kind.Num {
+                if w > q.w - 8 { var x = q.x + 4; while x < q.x + q.w - 8 { g.text(x, q.y + base, "~", f, C_DIM); x += 9; } }      // no half numbers
+                else { g.text(q.x + q.w - 6 - w, q.y + base, s, f, e.num < 0 ? C_BAD : C_INK); }
+            } else {
+                if e.kind == Kind.Text && w > q.w - 6 { var k = c + 1; while k < COLS && sheet_at(r, k) == null && w > q.w - 6 { q.w += _w[k]; k++; } g.fill(q.x + 4, q.y, min(w, q.w - 6), ROW_H - 1, r >= r0() && r <= r1() && c >= c0() && c <= c1() && c1() > c0() ? 0xFFDCEBFB : C_FIELD); }
+                let o = g.push_clip(rect(q.x, q.y, q.w - 2, q.h));
+                g.text(q.x + 5, q.y + base, s, e.kind == Kind.Bad ? small : f, e.kind == Kind.Bad ? C_BAD : C_INK);
+                g.clip = o;
+            }
+            sb.free();
+        }
+    }
+    g.frame(whole.x - 1, whole.y - 1, whole.w + 1, whole.h + 1, C_ACCENT);
+    let q = cell_rect(_r, _c);
+    g.frame(q.x - 1, q.y - 1, q.w + 1, q.h + 1, C_ACCENT); g.frame(q.x, q.y, q.w - 1, q.h - 1, C_ACCENT);
+    if _pb > _pa { draw_pointed(g); }
+    if _mode == Mode.Cell {
+        let w = min(max(q.w, f.width(_edit.text()) + 14), max(q.w, _view.x + _view.w - q.x));
+        let box = rect(q.x, q.y, w - 1, q.h - 1);
+        g.fill(box.x, box.y, box.w, box.h, C_FIELD); g.frame(box.x - 1, box.y - 1, box.w + 2, box.h + 2, C_ACCENT);
+        write_field(ui, box);
+    }
+    g.clip = old;
+    // letters and numbers at the edges
+    let hy = TOP; let hh = HEAD_H;
+    g.fill(0, hy, ui.w, hh, C_PANEL); g.fill(0, hy, HEAD_W, ui.h - FOOT - hy, C_PANEL);
+    old = g.push_clip(rect(HEAD_W, hy, _view.w, hh));
+    for c in ca..=cb {
+        let x = HEAD_W + col_x(c) - _x; let on = c >= c0() && c <= c1();
+        if on { g.fill(x, hy, _w[c], hh, C_SELECT); }
+        var sb: StrBuf;
+        sheet_name(&sb, -1, c);
+        ui.label_in(rect(x, hy, _w[c], hh), sb.str(), small, on ? C_INK : C_DIM, 1);
+        g.fill(x + _w[c] - 1, hy + 4, 1, hh - 8, C_LINE);
+        sb.free();
+    }
+    g.clip = old;
+    old = g.push_clip(rect(0, _view.y, HEAD_W, _view.h));
+    for r in ra..=rb {
+        let y = _view.y + r * ROW_H - _y; let on = r >= r0() && r <= r1();
+        if on { g.fill(0, y, HEAD_W, ROW_H, C_SELECT); }
+        var sb: StrBuf;
+        sb.add_int(r + 1);
+        ui.label_in(rect(0, y, HEAD_W - 8, ROW_H), sb.str(), small, on ? C_INK : C_DIM, 2);
+        sb.free();
+    }
+    g.clip = old;
+    g.fill(0, hy + hh - 1, ui.w, 1, C_LINE); g.fill(HEAD_W - 1, hy, 1, ui.h - FOOT - hy, C_LINE);
+}
+fn foot(ui: *Ui) {
+    let y = ui.h - FOOT; let small = font(13, 0);
+    ui.g.fill(0, y, ui.w, FOOT, C_PANEL); ui.g.fill(0, y, ui.w, 1, C_LINE);
+    let e = sheet_at(_r, _c);
+    var n = 0; var any = 0; var sum = 0.0; var places = 0;
+    for r in r0()..=last_r() { for c in c0()..=last_c() { let x = sheet_at(r, c); if x != null { any++; if x.kind == Kind.Num { n++; sum += x.num; places = max(places, x.places); } } } }
+    var sb: StrBuf;
+    if n > 1 { sb.add("Sum "); sheet_show(&sb, sum, places); sb.add("     Average "); sheet_show(&sb, sum / n, places); format(&sb, "     ", n, " numbers"); }
+    else if any > 1 { format(&sb, any, " cells"); }
+    let w = small.width(sb.str());
+    ui.label_in(rect(ui.w - w - 12, y, w + 2, FOOT), sb.str(), small, C_INK, 0);
+    var hint: StrBuf;
+    if e != null && e.kind == Kind.Bad && _mode == Mode.None { format(&hint, "This sum doesn't work: ", e.text); }
+    else if can_point() { hint.add("Click a cell, or pull over several, to put them into the sum"); }
+    else if sheet_rows == 0 && _mode == Mode.None { hint.add("Write a number, a word, or a sum such as =2*21"); }
+    ui.label_in(rect(12, y, ui.w - w - 40, FOOT), hint.str(), small, e != null && e.kind == Kind.Bad && _mode == Mode.None ? C_BAD : C_DIM, 0);
+    hint.free(); sb.free();
+}
+fn heads(ui: *Ui) {                                          // clicks on the letters and numbers
+    let top = ui.zone(6, rect(HEAD_W, TOP, _view.w, HEAD_H)); let side = ui.zone(7, rect(0, _view.y, HEAD_W, _view.h));
+    let x = ui.mx - HEAD_W;
+    if top || (_size > 0 && ui.down) {
+        var near = -1;
+        for c in at_x(x - 5)..=at_x(x + 5) { if abs(col_x(c + 1) - _x - x) <= 4 { near = c; } }
+        if near >= 0 || _size > 0 { ui.cursor(Cursor.ResizeEW); }
+        if ui.press && top {
+            commit();
+            if near >= 0 { if ui.clicks >= 2 { fit(ui, near); } else { _size = near + 1; _size_x = ui.mx; _size_w = _w[near]; } }
+            else { let c = at_x(x); if (ui.ev.mods & Mod.Shift) == 0 { _c = c; } _r = 0; _ar = ROWS - 1; _ac = c; }
+        } else if _size > 0 && ui.down { _w[_size - 1] = max(24, _size_w + ui.mx - _size_x); }
+        else if ui.active == 6 && ui.down { _ac = at_x(x); }
+    }
+    if !ui.down { _size = 0; }
+    if ui.active == 7 && (ui.press || ui.down) {
+        let r = at_y(ui.my - _view.y);
+        if ui.press { commit(); if (ui.ev.mods & Mod.Shift) == 0 { _r = r; } _c = 0; _ac = COLS - 1; }
+        _ar = r;
+    }
+    if ui.zone(8, rect(0, TOP, HEAD_W, HEAD_H)) && ui.press { run(ui, "Choose all"); }
+}
+fn grid(ui: *Ui) {
+    var over = ui.zone(5, _view);
+    if _mode == Mode.Cell {
+        let q = cell_rect(_r, _c);
+        let box = rect_and(rect(q.x, q.y, max(q.w, ui.fnt.width(_edit.text()) + 14), q.h), _view);
+        field_mouse(ui, 9, box);
+        if rect_has(&box, ui.mx, ui.my) { over = false; }
+    }
+    if ui.active == 5 && (ui.press || (ui.down && ui.ev.kind == Ev.MouseMove)) {
+        let r = at_y(ui.my - _view.y); let c = at_x(ui.mx - _view.x);
+        if ui.press && _mode != Mode.None { if can_point() { point(r, c, (ui.ev.mods & Mod.Shift) != 0); _qr = r; _qc = c; _pointing = true; return; } commit(); }
+        if _pointing { point(r, c, true); return; }
+        if ui.press {
+            if (ui.ev.mods & Mod.Shift) == 0 { _ar = r; _ac = c; _r = r; _c = c; } else { _ar = r; _ac = c; }
+            if ui.clicks == 2 { begin(Mode.Cell, sheet_src(r, c), false); }
+        } else {
+            _ar = r; _ac = c;
+            if ui.my > _view.y + _view.h { _y += ROW_H; } else if ui.my < _view.y { _y = max(0, _y - ROW_H); }
+            if ui.mx > _view.x + _view.w { _x += 20; } else if ui.mx < _view.x { _x = max(0, _x - 20); }
+        }
+    }
+    if !ui.down { _pointing = false; }
+    if ui.right && over && _mode == Mode.None { let r = at_y(ui.my - _view.y); let c = at_x(ui.mx - _view.x); if r < r0() || r > r1() || c < c0() || c > c1() { go(r, c, false); } _ask = true; }
+}
+var _pointing: bool; var _ask: bool;
+
+fn show_title(ui: *Ui) {
+    var sb: StrBuf;
+    format(&sb, _at != _saved ? "• " : "", _path.len > 0 ? ui_path_name(_path) : "Untitled", " – Tally");
+    ui.title(sb.str());
+    sb.free();
+}
+fn main(args: []str) -> i32 {
+    let ui = ui_open("Tally", 800, 540, WinFlag.Resizable);
+    ui.keep_open = true;
+    for i in 0..COLS { _w[i] = 84; }
+    _view = rect(HEAD_W, TOP + HEAD_H, ui.w - HEAD_W - 11, ui.h - TOP - HEAD_H - FOOT - 11);
+    if args.len > 0 { ui.clear(); ui.done(); load(ui, ui_path_full(args[0])); }
+    var was = -1; var name = "?".ptr;
+    ui.again = true;
+    while ui.next() {
+        if ui.ev.kind == Ev.Close { if may_leave(ui) { break; } continue; }
+        ui.clear();
+        let g = &ui.g;
+        _view = rect(HEAD_W, TOP + HEAD_H, ui.w - HEAD_W - 11, ui.h - TOP - HEAD_H - FOOT - 11);
+        let cmd = shortcut(ui);
+        if cmd.len > 0 { ui.eat(); } else { keys(ui); }
+        if ui.ev.kind == Ev.Wheel && rect_has(&_view, ui.mx, ui.my) { if (ui.ev.mods & Mod.Shift) != 0 { _x += ui.ev.button; } else { _y += ui.ev.button; } }
+        heads(ui);
+        grid(ui);
+        let wide = col_x(COLS); let high = ROWS * ROW_H;
+        _x = max(0, min(_x, wide - _view.w)); _y = max(0, min(_y, high - _view.h));
+        draw(ui);
+        // the bars reach a little further than the table does
+        ui.bar(rect(ui.w - 11, _view.y, 10, _view.h), max(max(sheet_rows + 20, _r + 5) * ROW_H, _y + _view.h), &_y);
+        ui.bar(rect(HEAD_W, _view.y + _view.h, _view.w, 10), max(col_x(min(COLS, max(sheet_cols, _c) + 4)), _x + _view.w), &_x);
+
+        g.fill(0, UI_BAR, ui.w, TOP - UI_BAR, C_PANEL); g.fill(0, TOP - 1, ui.w, 1, C_LINE);
+        var sb: StrBuf;
+        if r0() == r1() && c0() == c1() { sheet_name(&sb, _r, _c); } else { sheet_name(&sb, r0(), c0()); sb.add_byte(':'); sheet_name(&sb, r1(), c1()); }
+        ui.label_in(rect(10, UI_BAR, 92, TOP - UI_BAR), sb.str(), ui.bold, C_INK, 0);
+        sb.free();
+        var sum = ui.tool(rect(104, UI_BAR + 5, 30, 30), "sum", "Sum of the numbers above (Alt+=)", false, true);
+        let bar = rect(142, UI_BAR + 6, ui.w - 154, 28);
+        g.round(bar.x, bar.y, bar.w, bar.h, 6, C_FIELD); g.round_frame(bar.x, bar.y, bar.w, bar.h, 6, _mode == Mode.Bar ? C_ACCENT : C_LINE);
+        let inner = rect(bar.x + 5, bar.y + 1, bar.w - 10, bar.h - 2);
+        if ui.zone(4, bar) { ui.cursor(Cursor.Text); if ui.press && _mode != Mode.Bar { if _mode == Mode.None { begin(Mode.Bar, sheet_src(_r, _c), false); } _mode = Mode.Bar; _quick = false; } }
+        if _mode == Mode.Bar { field_mouse(ui, 4, inner); write_field(ui, inner); }
+        else { ui.label_in(rect(inner.x + 4, inner.y, inner.w - 8, inner.h), _mode == Mode.Cell ? _edit.text() : sheet_src(_r, _c), ui.fnt, C_INK, 0); }
+        foot(ui);
+        let menu = ui.menubar(NAMES);
+        ui.done();
+
+        var go_on = true;
+        if menu > 0 {
+            let menus: [4]str = ["New\tAlt+N\nOpen…\tCtrl+O\n-\nSave\tCtrl+S\nSave as…\tCtrl+Shift+S\nSave to your computer\n-\nClose", EDIT_MENU, TABLE_MENU, "Sum\tAlt+=\nAverage\nSmallest\nLargest\nHow many\n-\nEvery function…"];
+            let c = str_dup(ui_menubar(ui, NAMES, menus[..], menu));
+            go_on = run(ui, c); if c.len > 0 { free(c); }
+        }
+        else if _ask { _ask = false; let c = str_dup(ui_menu(ui, ui.mx, ui.my, "Cut\nCopy\nPaste\nPaste results\nClear\n-\nFill down\nInsert row above\nInsert column before\nRemove row\nRemove column\n-\nSort upwards\nSort downwards")); go_on = run(ui, c); if c.len > 0 { free(c); } }
+        else if sum { run(ui, "Sum"); ui.again = true; }
+        else if cmd.len > 0 { go_on = run(ui, cmd); ui.again = true; }
+        if !go_on { break; }
+        ui_unsaved(_at != _saved);
+        if _at != was || _path.ptr != name { was = _at; name = _path.ptr; show_title(ui); }
+    }
+    return 0;
+}

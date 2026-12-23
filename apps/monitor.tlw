@@ -1,0 +1,172 @@
+// The monitor: what the processor and the memory do, which programs run, and a button to stop them.
+import "lib/icons.tlw";
+import "lib/ui_files.tlw";
+
+struct Item { pid: i32, name: str, title: str, icon: str, mem: i32, ms: i32, load: i32, waits: bool, win: bool }   // load in 1/10 %
+struct Known { file: str, title: str, icon: str }
+struct Was { pid: i32, ms: i32 }
+const PAST = 90;                                  // seconds shown in the pictures
+var _ui: *Ui;
+var _known: Vec<Known>;
+var _items: Vec<Item>;
+var _was: Vec<Was>;                               // processor time of each program a second ago
+var _info: SysInfo; var _busy: i32; var _up: i32;
+var _load: [PAST]i32; var _mem: [PAST]i32;        // newest last; 1/1000 of all
+var _sort: i32 = 2;                               // column: 0 name, 1 memory, 2 load, 3 time
+var _back: bool = true;                           // biggest first
+var _pick: i32;                                   // pid of the chosen row
+var _pos: i32;
+var _next: i32;
+var _wins: i32;                                   // with a frame
+
+fn learn(path: str) {                             // titles and icons of programs
+    let t = file_read(path, null);
+    var i = 0;
+    while i < t.len {
+        var j = str_find_char(t, 10, i);
+        if j < 0 { j = t.len; }
+        let s = str_trim(t[i..j]);
+        i = j + 1;
+        if s.len == 0 || s[0] == '#' || ui_part_count(s) < 3 { continue; }
+        _known.push(Known { file: ui_part(s, 0), title: ui_part(s, 1), icon: ui_part(s, 2) });
+    }
+}
+fn measure() {
+    sys_info(&_info);
+    let span = max(_info.up_ms - _up, 1);
+    for i in 0..PAST - 1 { _load[i] = _load[i + 1]; _mem[i] = _mem[i + 1]; }
+    _load[PAST - 1] = max(0, min(1000, (_info.busy_ms - _busy) * 1000 / span));
+    _mem[PAST - 1] = (_info.mem_kb - _info.free_kb) / max(_info.mem_kb / 1000, 1);
+    _busy = _info.busy_ms; _up = _info.up_ms;
+    var v: [64]ProcInfo;
+    let n = proc_list(v);
+    var w: [64]WinInfo;
+    let wins = max(sys(52, &w[0], 64), 0);
+    _wins = wins;
+    for &it in _items.items() { free(it.name); }
+    _items.clear();
+    for i in 0..n {
+        let p = &v[i];
+        var k = 0;
+        while k < 48 && p.name[k] != 0 { k++; }
+        let path = str_dup(slice_of(&p.name[0], k));
+        var it = Item { pid: p.pid, name: path, mem: p.mem_kb, ms: p.cpu_ms, waits: p.state != 1, icon: "program" };
+        it.title = ui_path_name(path);
+        if str_ends(it.title, ".lx") { it.title = it.title[..it.title.len - 3]; }
+        for &q in _known.items() { if q.file == path { it.title = q.title; it.icon = q.icon; } }
+        if str_starts(path, "/sys/bin/") { it.icon = "terminal"; }
+        if it.title == "desktop" { it.title = "Desktop"; it.icon = "lantern"; }
+        for q in 0..wins { if w[q].pid == p.pid { it.win = true; } }
+        for &q in _was.items() { if q.pid == p.pid { it.load = max(0, min(1000, (p.cpu_ms - q.ms) * 1000 / span)); } }
+        _items.push(it);
+    }
+    _was.clear();
+    for i in 0..n { _was.push(Was { pid: v[i].pid, ms: v[i].cpu_ms }); }
+    sort(_items.items(), before);
+}
+fn before(a: *Item, b: *Item) -> bool {
+    var c = 0;
+    match _sort { 1 => c = a.mem - b.mem, 2 => c = a.load - b.load, 3 => c = a.ms - b.ms, else => c = str_cmp(a.title, b.title), }
+    if c == 0 { return a.pid < b.pid; }
+    return _back ? c > 0 : c < 0;
+}
+fn picture(r: Rect, title: str, now: str, v: *[PAST]i32, c: u32) {
+    let g = &_ui.g;
+    g.round(r.x, r.y, r.w, r.h, 8, hexc(0x1D1930));
+    let a = rect(r.x + 12, r.y + 34, r.w - 24, r.h - 46);
+    for i in 0..5 { g.fill(a.x, a.y + a.h * i / 4, a.w, 1, hexc(0x3A3452)); }
+    for x in 0..a.w {                             // the area under the line, then the line itself
+        let t = x * (PAST - 1) * 256 / max(a.w - 1, 1);
+        let i = min(t >> 8, PAST - 2);
+        let y = ((*v)[i] * (256 - (t - (i << 8))) + (*v)[i + 1] * (t - (i << 8))) >> 8;
+        let top = a.y + a.h - y * a.h / 1000;
+        g.fill(a.x + x, top, 1, a.y + a.h - top, with_alpha(c, 60));
+    }
+    for i in 0..PAST - 1 { g.line(a.x + (i as f64) * (a.w - 1) / (PAST - 1), a.y + a.h - (*v)[i] * a.h / 1000.0, a.x + (i + 1.0) * (a.w - 1) / (PAST - 1), a.y + a.h - (*v)[i + 1] * a.h / 1000.0, 1.8, c); }
+    _ui.label_in(rect(r.x + 14, r.y + 6, r.w, 24), title, _ui.bold, hexc(0xEDE6DA), 0);
+    _ui.label_in(rect(r.x, r.y + 6, r.w - 14, 24), now, _ui.bold, c, 2);
+}
+fn tenth(sb: *StrBuf, v: i32) { format(sb, v / 10, ".", v % 10, " %"); }
+fn span_text(sb: *StrBuf, ms: i32) { let s = ms / 1000; if s >= 3600 { format(sb, s / 3600, " h "); } if s >= 60 { format(sb, s / 60 % 60, " min "); } if s < 60 { format(sb, s, ".", ms % 1000 / 100, " s"); } else if s < 3600 { format(sb, s % 60, " s"); } }
+fn mem_text(sb: *StrBuf, kb: i32) { if kb < 1024 { format(sb, kb, " KB"); } else { format(sb, kb / 1024, ".", kb % 1024 * 10 / 1024, " MB"); } }
+
+fn stop(it: *Item) {
+    var sb: StrBuf;
+    if it.title == "Desktop" { sb.add("The desktop comes back by itself, and your windows stay."); }
+    else if it.win { sb.add("What isn't saved in it is lost."); } else { sb.add("It ends at once."); }
+    var t: StrBuf;
+    format(&t, "Stop ", it.title, "?");
+    let pid = it.pid;
+    if ui_ask(_ui, t.str(), sb.str(), "Stop it|Cancel") == 0 { proc_kill(pid); _pick = 0; _next = time_ms() + 150; }
+    sb.free(); t.free();
+}
+fn main(args: []str) -> i32 {
+    _ui = ui_open("Monitor", 640, 500, WinFlag.Resizable);
+    let ui = _ui;
+    learn("/sys/share/apps.txt"); learn("/sys/share/games.txt");
+    sys_info(&_info); _busy = _info.busy_ms; _up = _info.up_ms;
+    let now = (_info.mem_kb - _info.free_kb) / max(_info.mem_kb / 1000, 1);
+    for &m in _mem[..] { *m = now; }
+    measure();
+    _next = time_ms() + 400;                      // first real numbers soon, then every second
+    loop {
+        ui.soon(max(_next - time_ms(), 1));
+        if !ui.next() { return 0; }
+        if time_ms() >= _next { measure(); _next = time_ms() + 1000; }
+        draw();
+    }
+    return 0;
+}
+fn draw() {
+    let ui = _ui;
+    let g = &ui.g;
+    ui.clear();
+    var sb: StrBuf;
+    let half = (ui.w - 36) / 2;
+    tenth(&sb, _load[PAST - 1]);
+    picture(rect(12, 12, half, 136), "Processor", sb.str(), &_load, hexc(0xFFC860));
+    sb.clear(); mem_text(&sb, _info.mem_kb - _info.free_kb); sb.add(" of "); mem_text(&sb, _info.mem_kb);
+    picture(rect(24 + half, 12, half, 136), "Memory", sb.str(), &_mem, hexc(0x7EDCD6));
+
+    // The list. Columns are measured from the right.
+    let area = rect(12, 160, ui.w - 24, ui.h - 160 - 56);
+    let at: [4]i32 = [area.x + 40, area.x + area.w - 340, area.x + area.w - 230, area.x + area.w - 130];
+    let wide: [4]i32 = [area.w - 400, 100, 90, 110];
+    let names: [4]str = ["Program", "Memory", "Load", "Time used"];
+    for i in 0..4 {
+        let r = rect(at[i], area.y, wide[i], 24);
+        let over = ui.zone(20 + i, r);
+        if over { g.round(r.x - 4, r.y, r.w + 8, r.h, 5, C_HOVER); }
+        ui.label_in(r, names[i], ui.bold, _sort == i ? C_ACCENT_DARK : C_DIM, i == 0 ? 0 : 2);
+        if _sort == i { let x = i == 0 ? r.x + ui.bold.width(names[i]) + 6 : r.x + r.w - ui.bold.width(names[i]) - 16; icon_sign(g, _back ? "down" : "up", x, r.y + 7, 10, C_ACCENT_DARK); }
+        if ui.clicked(20 + i, over) { if _sort == i { _back = !_back; } else { _sort = i; _back = i > 0; } sort(_items.items(), before); }
+    }
+    let list = rect(area.x, area.y + 28, area.w, area.h - 28);
+    g.round(list.x, list.y, list.w, list.h, 6, C_FIELD); g.round_frame(list.x, list.y, list.w, list.h, 6, C_LINE);
+    var chosen: *Item = null;
+    var here = -1;
+    for i, &it in _items.items() { if it.pid == _pick { here = i; } }
+    let k = ui.key();
+    if k == Key.Down || k == Key.Up { here = max(0, min(_items.len - 1, here + (k == Key.Down ? 1 : -1))); _pick = _items.at(here).pid; _pos = max(min(_pos, here * 28), here * 28 + 28 - list.h + 8); }
+    let old = ui.scroll_begin(rect(list.x + 1, list.y + 4, list.w - 2, list.h - 8), _items.len * 28, &_pos);
+    var again = false;
+    for i, &it in _items.items() {
+        let r = rect(0, i * 28, list.w, 28);
+        let over = ui.zone(100 + i, r);
+        if over && ui.press { _pick = it.pid; again = ui.clicks == 2; }
+        if it.pid == _pick { g.fill(r.x, r.y, r.w, r.h, C_SELECT); chosen = it; } else if over { g.fill(r.x, r.y, r.w, r.h, C_HOVER); }
+        icon(g, it.icon, 10, r.y + 5, 18);
+        ui.label_in(rect(39, r.y, wide[0], 28), it.title, ui.fnt, C_INK, 0);
+        sb.clear(); mem_text(&sb, it.mem); ui.label_in(rect(at[1] - list.x - 1, r.y, wide[1], 28), sb.str(), ui.fnt, C_INK, 2);
+        sb.clear(); tenth(&sb, it.load); ui.label_in(rect(at[2] - list.x - 1, r.y, wide[2], 28), sb.str(), ui.fnt, it.load > 0 ? C_INK : C_DIM, 2);
+        sb.clear(); span_text(&sb, it.ms); ui.label_in(rect(at[3] - list.x - 1, r.y, wide[3], 28), sb.str(), ui.fnt, C_INK, 2);
+    }
+    ui.scroll_end(old);
+    sb.clear();
+    format(&sb, _info.procs, " programs, ", _wins, _wins == 1 ? " window, on for " : " windows, on for "); span_text(&sb, _info.up_ms);
+    ui.label_in(rect(14, ui.h - 44, ui.w - 170, 30), sb.str(), ui.fnt, C_DIM, 0);
+    let end = ui.button_is(rect(ui.w - 142, ui.h - 44, 130, 30), "Stop program", false, chosen != null) || (chosen != null && (k == Key.Delete || again));
+    ui.done();
+    sb.free();
+    if end { stop(chosen); }
+}

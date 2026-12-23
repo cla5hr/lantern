@@ -1,0 +1,690 @@
+// Paint: a small picture editor.   paint [FILE]
+// The picture is _pic. _base is a copy of it as of the last finished step: tools draw on _pic
+// and say what they _touch; finish() then keeps the old pixels of that area for undo.
+import "lib/ui_pict.tlw";
+import "lib/icons.tlw";
+
+struct Step { r: Rect, w: i32, h: i32, px: []u32, id: i32 }     // w, h: size of the whole picture then
+var _pic: Surface; var _base: Surface; var _touch: Rect;
+var _undo: Vec<Step>; var _redo: Vec<Step>; var _held: i32;      // bytes in _undo
+var _id: i32 = 1; var _next_id: i32 = 2; var _saved: i32 = 1;    // every state of the picture has a number
+var _path: str;
+const UNDO_MOST = 48000000; const PIC_MOST = 8000000;
+
+enum Tool { Select, Pick, Pencil, Brush, Spray, Eraser, Line, Box, Oval, Fill, Text, Glow }
+struct ToolInfo { sign: str, tip: str, key: i32 }
+const TOOLS: []ToolInfo = [
+    ToolInfo { sign: "select", tip: "Choose a part (S)", key: 's' }, ToolInfo { sign: "pick", tip: "Take a colour (I)", key: 'i' },
+    ToolInfo { sign: "pencil", tip: "Pencil (P)", key: 'p' }, ToolInfo { sign: "brush", tip: "Brush (B)", key: 'b' },
+    ToolInfo { sign: "spray", tip: "Spray can (A)", key: 'a' }, ToolInfo { sign: "eraser", tip: "Eraser (E)", key: 'e' },
+    ToolInfo { sign: "line", tip: "Line (L)", key: 'l' }, ToolInfo { sign: "rect", tip: "Box (R)", key: 'r' },
+    ToolInfo { sign: "oval", tip: "Oval (O)", key: 'o' }, ToolInfo { sign: "fill", tip: "Fill (F)", key: 'f' },
+    ToolInfo { sign: "text", tip: "Text (T)", key: 't' }, ToolInfo { sign: "glow", tip: "Lamp light (G)", key: 'g' }];
+var _tool: i32 = Tool.Brush; var _size: [12]i32; var _style: i32;                    // _style: 0 outline 1 filled 2 both
+var _ink: u32 = 0xFF38222B; var _paper: u32 = 0xFFFFFFFF;
+const COLOURS: []i32 = [
+    0x2B2238, 0x5A5266, 0x8E8798, 0xC9C3CC, 0xFFFFFF, 0x7A2E2E, 0xC0392F, 0xE8663C, 0xF39A2E, 0xF7C948, 0xFBE7A1, 0x8A5A34, 0xC48A54, 0xEBC9A0,
+    0x1E4D3A, 0x3C8A4F, 0x7FBF5A, 0xCBE39A, 0x1F5F6B, 0x3C97A8, 0x9ED6D8, 0x24427A, 0x3F74C4, 0x9CC2EE, 0x4A2F73, 0x8656B5, 0xC9A3DE, 0xE58BA8];
+var _more: [8]u32; var _more_n: i32;                              // colours mixed by hand
+
+var _zoom: i32 = 256; var _sx: i32; var _sy: i32;                 // 256 = one to one; scroll in screen pixels
+var _view: Rect; var _ox: i32; var _oy: i32;                      // where the picture's corner is in the window
+var _drawing: bool; var _x0: f64; var _y0: f64; var _lx: f64; var _ly: f64; var _mx: f64; var _my: f64;
+var _hand: bool; var _grab_x: i32; var _grab_y: i32;
+var _sel: Rect; var _float: Surface; var _alpha: bool; var _moving: bool;    // chosen part; _float: its pixels once lifted
+
+// ---- steps -----------------------------------------------------------------------------------
+fn whole(s: *Surface) -> Rect { return rect(0, 0, s.w, s.h); }
+fn touch(r: Rect) { let c = rect_and(r, whole(&_pic)); if c.w > 0 && c.h > 0 { _touch = _touch.w > 0 ? rect_or(_touch, c) : c; } }
+fn copy_px(from: *Surface, to: *Surface, r: Rect) { for y in r.y..r.y + r.h { memcopy(to.px + (y * to.stride + r.x), from.px + (y * from.stride + r.x), r.w * 4); } }
+fn cut_out(s: *Surface, r: Rect) -> Step {
+    let px = new [r.w * r.h]u32;
+    for y in 0..r.h { memcopy(px.ptr + y * r.w, s.px + ((r.y + y) * s.stride + r.x), r.w * 4); }
+    return Step { r: r, w: s.w, h: s.h, px: px, id: _id };
+}
+fn drop_steps(v: *Vec<Step>) { for &s in v.items() { free(s.px); } v.clear(); }
+fn keep_step(s: Step) {
+    _undo.push(s); _held += s.px.len * 4;
+    drop_steps(&_redo);
+    while _held > UNDO_MOST && _undo.len > 1 { let o = _undo.remove(0); _held -= o.px.len * 4; free(o.px); }
+    _id = _next_id; _next_id++;
+}
+fn finish() {
+    if _touch.w <= 0 { return; }
+    keep_step(cut_out(&_base, _touch));
+    copy_px(&_pic, &_base, _touch);
+    _touch = rect(0, 0, 0, 0);
+}
+fn cancel() { if _touch.w > 0 { copy_px(&_base, &_pic, _touch); _touch = rect(0, 0, 0, 0); } }      // back to the last finished step
+fn set_base() { if _base.px != null { free(_base.px); } _base = pict_new(_pic.w, _pic.h); copy_px(&_pic, &_base, whole(&_pic)); _touch = rect(0, 0, 0, 0); }
+fn replace(s: Surface) { let_go(); finish(); keep_step(cut_out(&_pic, whole(&_pic))); free(_pic.px); _pic = s; set_base(); }      // a new picture as one step
+fn step_back(from: *Vec<Step>, to: *Vec<Step>) {
+    if _float.px != null { free(_float.px); _float.px = null; _sel.w = 0; cancel(); return; }
+    _sel.w = 0;
+    if from.len == 0 { return; }
+    let s = from.pop();
+    let same = s.w == _pic.w && s.h == _pic.h;
+    let other = cut_out(&_pic, same ? s.r : whole(&_pic));
+    if !same { free(_pic.px); _pic = pict_new(s.w, s.h); }
+    let src = Surface { px: s.px.ptr, w: s.r.w, h: s.r.h, stride: s.r.w };
+    var g = gfx_on(&_pic);
+    g.blit(s.r.x, s.r.y, &src, rect(0, 0, s.r.w, s.r.h));
+    if same { copy_px(&_pic, &_base, s.r); } else { set_base(); }
+    let d = (other.px.len as i32) * 4; let e = s.px.len * 4;
+    if from == &_undo { _held -= e; } else { _held += d; }
+    to.push(other);
+    _id = s.id;
+    free(s.px);
+}
+
+// ---- the chosen part -----------------------------------------------------------------------------
+fn lift() {                                              // takes the chosen part off the picture
+    if _float.px != null || _sel.w <= 0 { return; }
+    let s = cut_out(&_pic, _sel);
+    _float = Surface { px: s.px.ptr, w: _sel.w, h: _sel.h, stride: _sel.w };
+    _alpha = false;
+    var g = gfx_on(&_pic);
+    g.fill(_sel.x, _sel.y, _sel.w, _sel.h, _paper);
+    touch(_sel);
+}
+fn let_go() {                                            // puts it down where it is
+    if _float.px != null {
+        var g = gfx_on(&_pic);
+        if _alpha { g.blit_alpha(_sel.x, _sel.y, &_float, whole(&_float)); } else { g.blit(_sel.x, _sel.y, &_float, whole(&_float)); }
+        touch(_sel);
+        free(_float.px);
+        _float.px = null;
+        finish();
+    }
+    _sel.w = 0;
+}
+fn hang(s: Surface, x: i32, y: i32, alpha: bool) { let_go(); _float = s; _alpha = alpha; _sel = rect(x, y, s.w, s.h); _tool = Tool.Select; }      // something new to place
+const CLIP_FILE = "/tmp/.picture.glow"; const CLIP_TEXT = "a picture from Paint";
+fn copy_part(ui: *Ui) -> bool {
+    if _sel.w <= 0 { return false; }
+    if _float.px != null && !_alpha { pict_save(CLIP_FILE, &_float); }
+    else {
+        var s = pict_new(_sel.w, _sel.h);
+        var g = gfx_on(&s);
+        g.fill(0, 0, s.w, s.h, _paper);
+        g.blit(-_sel.x, -_sel.y, &_pic, whole(&_pic));
+        if _float.px != null { g.blit_alpha(0, 0, &_float, whole(&_float)); }
+        pict_save(CLIP_FILE, &s);
+        free(s.px);
+    }
+    clip_set(CLIP_TEXT);
+    return true;
+}
+fn paste_part(ui: *Ui) {
+    let c = clip_get();
+    var s: Surface;
+    let x = max(0, (_view.x - _ox) * 256 / _zoom); let y = max(0, (_view.y - _oy) * 256 / _zoom);
+    if c == CLIP_TEXT && pict_load(CLIP_FILE, &s) { hang(s, x, y, false); }
+    else if c.len > 0 && c != CLIP_TEXT { write_text(c[..min(c.len, 400)], x, y); }
+    free(c);
+}
+fn write_text(s: str, x: i32, y: i32) {
+    let f = font(max(10, _size[Tool.Text]), 0);
+    let line = str_find_char(s, 10, 0);
+    let one = line >= 0 ? s[..line] : s;
+    let w = min(f.width(one) + 4, 4000); let h = f.ascent + f.descent + 4;
+    if w <= 4 { return; }
+    var t = pict_new(w, h);
+    var g = gfx_on(&t);
+    g.fill(0, 0, w, h, 0xFF000000);
+    g.text(2, 2 + f.ascent, one, f, 0xFFFFFFFF);
+    for i in 0..w * h { t.px[i] = _ink & 0xFFFFFF | (t.px[i] & 255) << 24; }      // how white it came out is how solid it is
+    hang(t, x, y - h / 2, true);
+}
+fn wipe() { if _sel.w <= 0 { return; } lift(); free(_float.px); _float.px = null; _sel.w = 0; finish(); }
+
+// ---- tools --------------------------------------------------------------------------------------------
+fn grow(x0: f64, y0: f64, x1: f64, y1: f64, by: i32) -> Rect { let a = floor(min(x0, x1)) as i32 - by; let b = floor(min(y0, y1)) as i32 - by; return rect(a, b, ceil(max(x0, x1)) as i32 + by - a + 1, ceil(max(y0, y1)) as i32 + by - b + 1); }
+fn stroke(x0: f64, y0: f64, x1: f64, y1: f64, w: i32, c: u32) { var g = gfx_on(&_pic); g.line(x0, y0, x1, y1, w, c); touch(grow(x0, y0, x1, y1, w / 2 + 2)); }
+fn curve(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, w: i32, c: u32) {      // from a to c, drawn towards b
+    let n = max(1, min(12, ((abs(ax - bx) + abs(ay - by) + abs(bx - cx) + abs(by - cy)) / 5) as i32));
+    var px = ax; var py = ay;
+    for i in 1..=n { let t = i as f64 / n; let u = 1 - t; let x = u * u * ax + 2 * u * t * bx + t * t * cx; let y = u * u * ay + 2 * u * t * by + t * t * cy; stroke(px, py, x, y, w, c); px = x; py = y; }
+}
+fn pencil(x0: i32, y0: i32, x1: i32, y1: i32, w: i32) {   // hard pixels, for small pictures
+    var g = gfx_on(&_pic);
+    let n = max(abs(x1 - x0), abs(y1 - y0));
+    for i in 0..=n { let x = x0 + (n > 0 ? rint((x1 - x0) as f64 * i / n) as i32 : 0); let y = y0 + (n > 0 ? rint((y1 - y0) as f64 * i / n) as i32 : 0); g.fill(x - w / 2, y - w / 2, w, w, _ink); }
+    touch(grow(x0, y0, x1, y1, w));
+}
+fn rnd(n: i32) -> i32 { return (random() % n as u32) as i32; }
+fn spray(x: f64, y: f64, r: i32) {
+    for i in 0..r * 2 + 4 {
+        let dx = rnd(r * 2 + 1) - r; let dy = rnd(r * 2 + 1) - r;
+        let px = x as i32 + dx; let py = y as i32 + dy;
+        if dx * dx + dy * dy <= r * r && px >= 0 && py >= 0 && px < _pic.w && py < _pic.h { _pic.px[py * _pic.stride + px] = _ink; }
+    }
+    touch(grow(x, y, x, y, r + 1));
+}
+fn glow(x: f64, y: f64, r: i32) {                        // adds light, strongest in the middle
+    let q = rect_and(grow(x, y, x, y, r), whole(&_pic));
+    for j in q.y..q.y + q.h { for i in q.x..q.x + q.w {
+        let dx = i + 0.5 - x; let dy = j + 0.5 - y; let d = 1 - (dx * dx + dy * dy) / (r * r);
+        if d <= 0 { continue; }
+        let k = (d * d * 26) as i32;
+        let p = _pic.px + (j * _pic.stride + i); let c = *p;
+        var o: u32 = 0xFF000000;
+        for var s = 0; s < 24; s += 8 { o |= min(255, (c >> s & 255) as i32 + ((_ink >> s & 255) as i32 * k + 128) / 256) as u32 << s; }
+        *p = o;
+    } }
+    touch(q);
+}
+fn oval(r: Rect, w: i32, line: u32, fill: u32, style: i32) {
+    let c = rect_and(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), whole(&_pic));
+    let rx = r.w / 2.0; let ry = r.h / 2.0; let cx = r.x + rx; let cy = r.y + ry;
+    for j in c.y..c.y + c.h { for i in c.x..c.x + c.w {
+        let dx = i + 0.5 - cx; let dy = j + 0.5 - cy;
+        let a = _cover(dx, dy, rx, ry);
+        if a <= 0 { continue; }
+        let b = style == 1 ? 0 : _cover(dx, dy, rx - w, ry - w);
+        let p = _pic.px + (j * _pic.stride + i);
+        if style == 1 { *p = blend(*p, line, a as u32); } else if style == 2 { *p = blend(*p, blend(line, fill, b as u32), a as u32); } else if a > b { *p = blend(*p, line, (a - b) as u32); }
+    } }
+}
+fn _cover(dx: f64, dy: f64, rx: f64, ry: f64) -> i32 {   // 0..256: how much of a pixel an oval covers
+    if rx < 0.5 || ry < 0.5 { return 0; }
+    let u = dx / rx; let v = dy / ry; let f = u * u + v * v;
+    if f < 0.0001 { return 256; }
+    let gx = u / rx; let gy = v / ry;
+    let d = (f - 1) / (2 * sqrt(gx * gx + gy * gy));     // distance from the rim
+    return d >= 0.5 ? 0 : d <= -0.5 ? 256 : ((0.5 - d) * 256) as i32;
+}
+fn shape(x0: f64, y0: f64, x1: f64, y1: f64, even: bool) {
+    let w = _size[_tool];
+    var g = gfx_on(&_pic);
+    var bx = x1; var by = y1;
+    if even && _tool == Tool.Line {                       // whole steps of 45 degrees
+        let dx = x1 - x0; let dy = y1 - y0;
+        if abs(dx) > abs(dy) * 2.4 { by = y0; } else if abs(dy) > abs(dx) * 2.4 { bx = x0; } else { let d = max(abs(dx), abs(dy)); bx = x0 + (dx < 0 ? -d : d); by = y0 + (dy < 0 ? -d : d); }
+    } else if even { let d = max(abs(x1 - x0), abs(y1 - y0)); bx = x0 + (x1 < x0 ? -d : d); by = y0 + (y1 < y0 ? -d : d); }
+    if _tool == Tool.Line { stroke(x0, y0, bx, by, w, _ink); return; }
+    let ax = floor(min(x0, bx)) as i32; let ay = floor(min(y0, by)) as i32;
+    let r = rect(ax, ay, max(1, floor(max(x0, bx)) as i32 - ax + 1), max(1, floor(max(y0, by)) as i32 - ay + 1));
+    if _tool == Tool.Oval { oval(r, w, _ink, _paper, _style); }
+    else if _style == 1 || r.w <= 2 * w || r.h <= 2 * w { g.fill(r.x, r.y, r.w, r.h, _ink); }
+    else {
+        if _style == 2 { g.fill(r.x, r.y, r.w, r.h, _paper); }
+        g.fill(r.x, r.y, r.w, w, _ink); g.fill(r.x, r.y + r.h - w, r.w, w, _ink); g.fill(r.x, r.y, w, r.h, _ink); g.fill(r.x + r.w - w, r.y, w, r.h, _ink);
+    }
+    touch(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2));
+}
+fn near(a: u32, b: u32, t: i32) -> bool { return abs((a & 255) as i32 - (b & 255) as i32) <= t && abs((a >> 8 & 255) as i32 - (b >> 8 & 255) as i32) <= t && abs((a >> 16 & 255) as i32 - (b >> 16 & 255) as i32) <= t; }
+struct Rim { at: i32, c: u32, k: i32 }
+fn apart(a: u32, b: u32) -> i32 { return abs((a & 255) as i32 - (b & 255) as i32) + abs((a >> 8 & 255) as i32 - (b >> 8 & 255) as i32) + abs((a >> 16 & 255) as i32 - (b >> 16 & 255) as i32); }
+fn flood(x: i32, y: i32, t: i32) {                       // whole runs at a time
+    if x < 0 || y < 0 || x >= _pic.w || y >= _pic.h { return; }
+    let from = _pic.px[y * _pic.stride + x];
+    let seen = new [_pic.w * _pic.h]bool;
+    var todo: Vec<i32>;
+    todo.push(y * _pic.w + x);
+    var l = x; var r = x; var top = y; var low = y;
+    while todo.len > 0 {
+        let at = todo.pop();
+        if seen[at] { continue; }
+        let yy = at / _pic.w; let row = yy * _pic.w;
+        var a = at; var b = at;
+        while a > row && !seen[a - 1] && near(_pic.px[a - 1], from, t) { a--; }
+        while b < row + _pic.w - 1 && !seen[b + 1] && near(_pic.px[b + 1], from, t) { b++; }
+        for i in a..=b { seen[i] = true; }
+        l = min(l, a - row); r = max(r, b - row); top = min(top, yy); low = max(low, yy);
+        for var d = -1; d <= 1; d += 2 {
+            if yy + d < 0 || yy + d >= _pic.h { continue; }
+            var run = false;
+            for i in a + d * _pic.w..=b + d * _pic.w { let ok = !seen[i] && near(_pic.px[i], from, t); if ok && !run { todo.push(i); } run = ok; }
+        }
+    }
+    // Smooth edges are a mix of the old colour and what is next to it: only that share changes,
+    // so that no pale rim stays.
+    var rim: Vec<Rim>;
+    for j in max(0, top - 1)..min(_pic.h, low + 2) { for i in max(0, l - 1)..min(_pic.w, r + 2) {
+        let at = j * _pic.w + i;
+        if seen[at] || !((i > 0 && seen[at - 1]) || (i < _pic.w - 1 && seen[at + 1]) || (j > 0 && seen[at - _pic.w]) || (j < _pic.h - 1 && seen[at + _pic.w])) { continue; }
+        var most = 1;
+        for y2 in max(0, j - 2)..min(_pic.h, j + 3) { for x2 in max(0, i - 2)..min(_pic.w, i + 3) { most = max(most, apart(_pic.px[y2 * _pic.w + x2], from)); } }
+        let k = 256 - apart(_pic.px[at], from) * 256 / most;
+        if k > 0 { rim.push(Rim { at: at, c: _pic.px[at], k: k }); }
+    } }
+    for j in top..=low { for i in l..=r { if seen[j * _pic.w + i] { _pic.px[j * _pic.w + i] = _ink; } } }
+    for &e in rim.items() {
+        var o: u32 = 0xFF000000;
+        for var b = 0; b < 24; b += 8 { o |= max(0, min(255, (e.c >> b & 255) as i32 + ((_ink >> b & 255) as i32 - (from >> b & 255) as i32) * e.k / 256)) as u32 << b; }
+        _pic.px[e.at] = o;
+    }
+    free(seen); todo.free(); rim.free();
+    touch(rect(l - 1, top - 1, r - l + 3, low - top + 3));
+}
+
+// ---- the whole picture --------------------------------------------------------------------------------
+fn turned(how: i32) {                                    // 0 mirror 1 upside down 2 right 3 left 4 opposite colours 5 greys
+    let_go();
+    let w = how == 2 || how == 3 ? _pic.h : _pic.w; let h = how == 2 || how == 3 ? _pic.w : _pic.h;
+    let s = pict_new(w, h);
+    for y in 0..h { for x in 0..w {
+        let sx = how == 0 ? w - 1 - x : how == 2 ? y : how == 3 ? _pic.w - 1 - y : x; let sy = how == 1 ? h - 1 - y : how == 2 ? _pic.h - 1 - x : how == 3 ? x : y;
+        var c = _pic.px[sy * _pic.stride + sx];
+        if how == 4 { c = c ^ 0xFFFFFF; }
+        if how == 5 { let l = ((c & 255) * 77 + (c >> 8 & 255) * 150 + (c >> 16 & 255) * 29) >> 8; c = 0xFF000000 | l << 16 | l << 8 | l; }
+        s.px[y * w + x] = c;
+    } }
+    replace(s);
+}
+fn resized(ui: *Ui, stretch: bool) {
+    var f: TextField;
+    var sb: StrBuf;
+    format(&sb, _pic.w, " x ", _pic.h);
+    f.set(sb.str()); f.sel = 0;
+    if ui_prompt(ui, stretch ? "Stretch the picture" : "Size of the sheet", "Width x height", &f, "Change") {
+        let s = str_trim(f.text());
+        var i = 0;
+        while i < s.len && is_digit(s[i]) { i++; }
+        let w = i > 0 && i < 6 ? parse_int(s[..i], null) : 0;
+        while i < s.len && !is_digit(s[i]) { i++; }
+        var h = i < s.len && s.len - i < 6 ? parse_int(s[i..], null) : 0;
+        if h == 0 && stretch && w > 0 { h = max(1, _pic.h * w / _pic.w); }      // one number: in proportion
+        if w < 1 || h < 1 || w > 8000 || h > 8000 || w * h > PIC_MOST { ui_tell(ui, "That size doesn't work", "Write two numbers like 640 x 400."); }
+        else {
+            let_go();
+            var n = pict_new(w, h);
+            var g = gfx_on(&n);
+            g.fill(0, 0, w, h, _paper);
+            if stretch { pict_scale(&g, &_pic, 0, 0, w, h); } else { g.blit(0, 0, &_pic, whole(&_pic)); }
+            replace(n);
+        }
+    }
+    sb.free(); f.buf.free();
+}
+fn crop() {
+    if _sel.w <= 0 { return; }
+    let r = rect_and(_sel, whole(&_pic));
+    if r.w <= 0 || r.h <= 0 { return; }                  // the part was moved off the sheet
+    if _float.px != null { let k = _sel; let_go(); _sel = k; }
+    let c = cut_out(&_pic, r);
+    _sel.w = 0;
+    replace(Surface { px: c.px.ptr, w: r.w, h: r.h, stride: r.w });
+}
+
+// ---- files ------------------------------------------------------------------------------------------------
+fn changed() -> bool { return _id != _saved || _float.px != null; }
+fn start_with(s: Surface, path: str) {                   // takes over both
+    if _pic.px != null { free(_pic.px); }
+    if _float.px != null { free(_float.px); _float.px = null; }
+    drop_steps(&_undo); drop_steps(&_redo); _held = 0; _sel.w = 0; _drawing = false;
+    _pic = s; set_base();
+    if _path.len > 0 { free(_path); }
+    _path = path; _id = _next_id; _next_id++; _saved = _id; _sx = 0; _sy = 0;
+}
+fn blank() { let s = pict_new(720, 440); for i in 0..s.w * s.h { s.px[i] = 0xFFFFFFFF; } start_with(s, ""); }
+fn load(ui: *Ui, path: str) {                            // takes over path
+    var s: Surface;
+    if !pict_load(path, &s) { ui_tell(ui, "This picture can't be opened", file_exists(path) ? "Paint reads .glow, .png and .bmp." : "There is no such file."); free(path); return; }
+    if s.w * s.h > PIC_MOST { free(s.px); free(path); ui_tell(ui, "This picture is too large", "Paint takes up to 8 million pixels."); return; }
+    start_with(s, path);
+    _zoom = 256;
+    while _zoom > 32 && (s.w * _zoom / 256 > ui.w - 100 || s.h * _zoom / 256 > ui.h - 140) { _zoom /= 2; }
+}
+fn save(ui: *Ui, other: bool) -> bool {
+    var to = _path;
+    if other || _path.len == 0 { to = ui_save_file(ui, "Save the picture", _path.len > 0 ? _path : "/home/Pictures/Untitled.png", PICT_TYPES); if to.len == 0 { return false; } }
+    let keep = _sel; let had = _float.px != null;
+    let_go();
+    if !had { _sel = keep; }
+    let r = pict_save(to, &_pic);
+    if r < 0 { ui_tell(ui, "The picture is not saved", ui_error(r)); if to.ptr != _path.ptr { free(to); } return false; }
+    if to.ptr != _path.ptr { if _path.len > 0 { free(_path); } _path = to; }
+    _saved = _id;
+    return true;
+}
+fn may_leave(ui: *Ui) -> bool {
+    if !changed() { return true; }
+    let k = ui_ask(ui, "Save your picture?", "It has changes that are not saved yet. They are lost if you go on without saving.", "Save|Don't save|Cancel");
+    return k == 1 || (k == 0 && save(ui, false));
+}
+
+// ---- mixing a colour -------------------------------------------------------------------------------------
+fn hsv(h: f64, s: f64, v: f64) -> u32 {                  // each 0..1
+    let k = h * 6; let i = floor(k) as i32; let f = k - i;
+    let p = v * (1 - s); let q = v * (1 - s * f); let t = v * (1 - s * (1 - f));
+    var r = v; var g = t; var b = p;
+    match i % 6 { 1 => { r = q; g = v; } 2 => { r = p; g = v; b = t; } 3 => { r = p; g = q; b = v; } 4 => { r = t; g = p; b = v; } 5 => { r = v; g = p; b = q; } else => {} }
+    return rgb((r * 255 + 0.5) as i32, (g * 255 + 0.5) as i32, (b * 255 + 0.5) as i32);
+}
+fn to_hsv(c: u32, h: *f64, s: *f64, v: *f64) {
+    let r = (c & 255) as i32; let g = (c >> 8 & 255) as i32; let b = (c >> 16 & 255) as i32;
+    let hi = max(r, max(g, b)); let lo = min(r, min(g, b)); let d = hi - lo;
+    *v = hi / 255.0; *s = hi > 0 ? d as f64 / hi : 0.0;
+    if d > 0 { let k = hi == r ? (g - b) as f64 / d : hi == g ? 2 + (b - r) as f64 / d : 4 + (r - g) as f64 / d; *h = (k < 0 ? k + 6 : k) / 6; }
+}
+fn mix_colour(ui: *Ui) {
+    ui_need(ui, 330, 330);
+    var m: UiModal;
+    ui_modal_begin(ui, &m, true);
+    var h = 0.0; var s = 0.0; var v = 0.0;
+    var c = _ink;
+    var f: TextField;
+    to_hsv(c, &h, &s, &v);
+    var named = true;                                    // write the number into the field
+    ui.focus = (&f) as i32;
+    var ok = false;
+    while ui_modal_next(ui, &m) && ui.key() != Key.Escape {
+        ui_modal_clear(ui, &m);
+        ui_card(ui, 316, 312, "Mix a colour");
+        let g = &ui.g;
+        let sq = rect(18, 46, 232, 160); let st = rect(262, 46, 34, 160);
+        ui.zone(1, sq); ui.zone(2, st);
+        let x = max(0, min(ui.mx - g.ox - sq.x, sq.w - 1)); let y = max(0, min(ui.my - g.oy - sq.y, sq.h - 1));
+        if ui.active == 1 && (ui.press || ui.down) { s = x as f64 / (sq.w - 1); v = 1 - y as f64 / (sq.h - 1); c = hsv(h, s, v); named = true; }
+        if ui.active == 2 && (ui.press || ui.down) { h = y as f64 / sq.h; c = hsv(h, s, v); named = true; }
+        for j in 0..sq.h / 4 { for i in 0..sq.w / 4 { g.fill(sq.x + i * 4, sq.y + j * 4, 4, 4, hsv(h, i / (sq.w / 4 - 1.0), 1 - j / (sq.h / 4 - 1.0))); } }
+        for j in 0..st.h { g.fill(st.x, st.y + j, st.w, 1, hsv(j as f64 / st.h, 0.85, 0.95)); }
+        let px = sq.x + s * (sq.w - 1); let py = sq.y + (1 - v) * (sq.h - 1);
+        g.disc(px, py, 7, 0xFFFFFFFF); g.disc(px, py, 5.5, c);
+        g.frame(st.x - 2, st.y + (h * st.h) as i32 - 2, st.w + 4, 5, C_INK);
+        g.round(18, 218, 60, 32, 6, c); g.round_frame(18, 218, 60, 32, 6, C_LINE);
+        if named { named = false; var sb: StrBuf; sb.add_byte('#'); for k in 0..6 { let d = (c >> (k / 2 * 8 + (k & 1 ^ 1) * 4) & 15) as i32; sb.add_byte("0123456789ABCDEF"[d]); } f.set(sb.str()); f.sel = 0; sb.free(); }
+        let was = str_hash(f.text());
+        if ui.field(rect(90, 218, 110, 32), &f, "#RRGGBB") { ok = true; }
+        if str_hash(f.text()) != was {
+            let t = f.text(); let d = t.len > 0 && t[0] == '#' ? t[1..] : t;
+            var n = 0; var good = d.len == 6;
+            for ch in d { let k = is_digit(ch) ? ch - '0' : to_lower(ch) >= 'a' && to_lower(ch) <= 'f' ? to_lower(ch) - 'a' + 10 : -1; if k < 0 { good = false; } n = n << 4 | k & 15; }
+            if good { c = hexc(n); to_hsv(c, &h, &s, &v); ui.again = true; }
+        }
+        if ui.button_is(rect(206, 266, 92, 30), "Use it", true, true) { ok = true; }
+        if ui.button(rect(108, 266, 90, 30), "Cancel") { ui.done(); break; }
+        ui.done();
+        if ok { break; }
+    }
+    ui_modal_end(ui, &m);
+    f.buf.free();
+    if ok { _ink = c; _more[_more_n % 8] = c; _more_n++; }
+}
+
+// ---- the window ----------------------------------------------------------------------------------------------
+const LEFT = 84; const TOP = 69; const FOOT = 62;
+fn draw_picture(g: *Gfx) {
+    let w = _pic.w * _zoom / 256; let h = _pic.h * _zoom / 256;
+    let c = rect_and(rect(_ox, _oy, w, h), g.clip);
+    if c.w <= 0 || c.h <= 0 { return; }
+    if _zoom == 256 { g.blit(_ox, _oy, &_pic, whole(&_pic)); return; }
+    var last = -1;
+    for y in c.y..c.y + c.h {
+        let sy = min((y - _oy) * 256 / _zoom, _pic.h - 1);
+        let to = g.s.px + (y * g.s.stride + c.x);
+        if sy == last { memcopy(to, to - g.s.stride, c.w * 4); continue; }
+        last = sy;
+        let from = _pic.px + sy * _pic.stride;
+        for x in 0..c.w { to[x] = from[(c.x + x - _ox) * 256 / _zoom]; }
+    }
+}
+fn to_x(px: i32) -> i32 { return _ox + px * _zoom / 256; }
+fn to_y(py: i32) -> i32 { return _oy + py * _zoom / 256; }
+fn ants(g: *Gfx, r: Rect) {                              // a dashed frame
+    for i in 0..r.w { let c = (i / 4 & 1) == 0 ? 0xFF38222B : 0xFFFFFFFF; g.dot(r.x + i, r.y, c, 255); g.dot(r.x + i, r.y + r.h - 1, c, 255); }
+    for i in 0..r.h { let c = (i / 4 & 1) == 0 ? 0xFF38222B : 0xFFFFFFFF; g.dot(r.x, r.y + i, c, 255); g.dot(r.x + r.w - 1, r.y + i, c, 255); }
+}
+fn zoom_to(z: i32, x: i32, y: i32) {                     // the picture's point under (x, y) stays there
+    let n = max(32, min(z, 8192));
+    if n == _zoom { return; }
+    let px = (x - _ox) as f64 * 256 / _zoom; let py = (y - _oy) as f64 * 256 / _zoom;
+    _zoom = n;
+    _sx = (px * n / 256) as i32 - (x - _view.x) + 12; _sy = (py * n / 256) as i32 - (y - _view.y) + 12;
+}
+fn place_view() {
+    let w = _pic.w * _zoom / 256 + 24; let h = _pic.h * _zoom / 256 + 24;
+    _sx = max(0, min(_sx, w - _view.w)); _sy = max(0, min(_sy, h - _view.h));
+    _ox = _view.x + 12 + (w < _view.w ? (_view.w - w) / 2 : -_sx); _oy = _view.y + 12 + (h < _view.h ? (_view.h - h) / 2 : -_sy);
+}
+fn take(x: i32, y: i32) { if x >= 0 && y >= 0 && x < _pic.w && y < _pic.h { _ink = _pic.px[y * _pic.stride + x] | 0xFF000000; } }
+fn use_tool(ui: *Ui, over: bool) {
+    let x = (ui.mx - _ox) as f64 * 256 / _zoom; let y = (ui.my - _oy) as f64 * 256 / _zoom;
+    let ix = floor(x) as i32; let iy = floor(y) as i32;
+    let n = _size[_tool];
+    if _hand || (ui.active == 5 && _grab_x >= 0) {       // moving the sheet about
+        ui.cursor(Cursor.Move);
+        if ui.press && over { _grab_x = ui.mx + _sx; _grab_y = ui.my + _sy; }
+        if ui.active == 5 && ui.down && _grab_x >= 0 { _sx = _grab_x - ui.mx; _sy = _grab_y - ui.my; ui.again = true; }
+        if ui.release { _grab_x = -1; }
+        return;
+    }
+    if ui.right && over { take(ix, iy); ui.again = true; return; }
+    if ui.press && over && ui.active == 5 {
+        if _tool != Tool.Select && _sel.w > 0 { let_go(); }
+        _drawing = true; _x0 = x; _y0 = y; _lx = x; _ly = y; _mx = x; _my = y;
+        match _tool {
+            Tool.Pick => { take(ix, iy); }
+            Tool.Pencil => pencil(ix, iy, ix, iy, n),
+            Tool.Brush => stroke(x, y, x, y, n, _ink),
+            Tool.Eraser => stroke(x, y, x, y, n, _paper),
+            Tool.Spray => { spray(x, y, n); ui.soon(20); }
+            Tool.Glow => glow(x, y, n),
+            Tool.Fill => { flood(ix, iy, n); _drawing = false; finish(); }
+            Tool.Text => _drawing = false,
+            Tool.Select => {
+                _moving = rect_has(&_sel, ix, iy) && _sel.w > 0;
+                if _moving { lift(); _grab_y = iy - _sel.y; _lx = ix - _sel.x; } else { let_go(); }
+            }
+            else => shape(x, y, x, y, false),
+        }
+        ui.again = true;
+        return;
+    }
+    if !_drawing || ui.active != 5 { return; }
+    let shift = (ui.ev.mods & Mod.Shift) != 0;
+    let moved = x != _lx || y != _ly;
+    match _tool {
+        Tool.Pick => { take(ix, iy); }
+        Tool.Pencil => { if moved { pencil(floor(_lx) as i32, floor(_ly) as i32, ix, iy, n); } }
+        Tool.Brush, Tool.Eraser => {                      // curves through the middles of what the mouse reports
+            let c = _tool == Tool.Brush ? _ink : _paper;
+            if moved { let qx = (_lx + x) / 2; let qy = (_ly + y) / 2; curve(_mx, _my, _lx, _ly, qx, qy, n, c); _mx = qx; _my = qy; }
+            if ui.release { stroke(_mx, _my, x, y, n, c); }
+        }
+        Tool.Spray => { let k = max(1, (sqrt((x - _lx) * (x - _lx) + (y - _ly) * (y - _ly)) / max(4, n)) as i32); if ui.down { for i in 1..=k { spray(_lx + (x - _lx) * i / k, _ly + (y - _ly) * i / k, n); } ui.soon(20); } }
+        Tool.Glow => { let d = sqrt((x - _mx) * (x - _mx) + (y - _my) * (y - _my)); let gap = max(2.0, n / 5.0); var t = gap; while t <= d { glow(_mx + (x - _mx) * t / d, _my + (y - _my) * t / d, n); t += gap; } if d >= gap { let k = (t - gap) / d; _mx += (x - _mx) * k; _my += (y - _my) * k; } }
+        Tool.Select => {
+            if _moving { _sel.x = ix - _lx as i32; _sel.y = iy - _grab_y; }
+            else {
+                let ax = max(0, min(floor(_x0) as i32, ix)); let ay = max(0, min(floor(_y0) as i32, iy));
+                let bx = min(_pic.w, max(floor(_x0) as i32, ix) + 1); let by = min(_pic.h, max(floor(_y0) as i32, iy) + 1);
+                _sel = rect(ax, ay, bx - ax, by - ay);
+                if _sel.h <= 0 || (ui.release && (_sel.w < 3 && _sel.h < 3)) { _sel.w = 0; }
+            }
+        }
+        else => { cancel(); shape(_x0, _y0, x, y, shift); }
+    }
+    if _tool != Tool.Select { _lx = x; _ly = y; }
+    if ui.release { _drawing = false; if _tool != Tool.Select { finish(); } }
+    ui.again = ui.release;
+}
+fn draw_ring(g: *Gfx, x: i32, y: i32, r: f64) {           // how large the brush is
+    let n = max(12, min(180, (r * 6) as i32));
+    var vx = r; var vy = 0.0;
+    let a = 6.283185307179586 / n; let ca = 1 - a * a / 2 + a * a * a * a / 24; let sa = a - a * a * a / 6;
+    for i in 0..n { let px = rint(x + vx - 0.5) as i32; let py = rint(y + vy - 0.5) as i32; g.dot(px, py, (i & 1) == 0 ? 0xFF38222B : 0xFFFFFFFF, 200); let t = vx * ca - vy * sa; vy = vx * sa + vy * ca; vx = t; }
+}
+fn swatch(ui: *Ui, id: i32, r: Rect, c: u32, tip: str) -> bool {
+    let over = ui.zone(id, r);
+    ui.g.round(r.x, r.y, r.w, r.h, 4, c); ui.g.round_frame(r.x, r.y, r.w, r.h, 4, over ? C_INK : C_LINE);
+    if tip.len > 0 { ui.tip(r, tip); }
+    if ui.right && over { _paper = c; ui.right = false; ui.again = true; }
+    return ui.press && over;
+}
+const NAMES = "File|Edit|Picture|View";
+fn pick_menu(ui: *Ui, k: i32) -> str {
+    let part = _sel.w > 0 ? "" : "~";
+    var e: StrBuf; var p: StrBuf;
+    format(&e, _undo.len > 0 || _float.px != null ? "" : "~", "Undo\tCtrl+Z\n", _redo.len > 0 ? "" : "~", "Redo\tCtrl+Y\n-\n", part, "Cut\tCtrl+X\n", part, "Copy\tCtrl+C\nPaste\tCtrl+V\n", part, "Clear the part\tDel\n-\nChoose all\tCtrl+A");
+    format(&p, "Size of the sheet…\nStretch…\n", part, "Crop to the part\n-\nMirror\nUpside down\nTurn right\nTurn left\n-\nOpposite colours\nGreys\n-\n", _path.len > 0 ? "" : "~", "Use as desktop picture");
+    let menus: [4]str = ["New\tCtrl+N\nOpen…\tCtrl+O\n-\nSave\tCtrl+S\nSave as…\tCtrl+Shift+S\n-\nClose", e.str(), p.str(), "Larger\tCtrl++\nSmaller\tCtrl+-\nReal size\tCtrl+0\nAll of it"];
+    let r = str_dup(ui_menubar(ui, NAMES, menus[..], k));
+    e.free(); p.free();
+    return r;
+}
+fn shortcut(ui: *Ui) -> str {
+    if ui.ev.kind != Ev.KeyDown { return ""; }
+    let k = ui.ev.key; let shift = (ui.ev.mods & Mod.Shift) != 0;
+    if (ui.ev.mods & (Mod.Ctrl | Mod.Meta)) != 0 {
+        match k {
+            'n' => return "New", 'o' => return "Open…", 's' => return shift ? "Save as…" : "Save", 'z' => return shift ? "Redo" : "Undo", 'y' => return "Redo",
+            'x' => return "Cut", 'c' => return "Copy", 'v' => return "Paste", 'a' => return "Choose all", '0' => return "Real size", '-' => return "Smaller", '+', '=' => return "Larger",
+            else => return "",
+        }
+    }
+    if (ui.ev.mods & Mod.Alt) != 0 { return ""; }
+    match k {
+        Key.Delete, Key.Backspace => return "Clear the part",
+        Key.Escape, Key.Enter => { if _drawing && k == Key.Escape { cancel(); _drawing = false; ui.active = 0; } else { let_go(); } }
+        Key.Left, Key.Right, Key.Up, Key.Down => { if _sel.w > 0 { lift(); let n = shift ? 10 : 1; if k == Key.Left { _sel.x -= n; } if k == Key.Right { _sel.x += n; } if k == Key.Up { _sel.y -= n; } if k == Key.Down { _sel.y += n; } } }
+        '[', ']' => { let v = _size[_tool]; _size[_tool] = max(1, min(120, k == '[' ? v - max(1, v / 8) : v + max(1, v / 8))); }
+        'x' => { let c = _ink; _ink = _paper; _paper = c; }
+        ' ' => _hand = true,
+        else => { for i, &t in TOOLS { if t.key == k && !_drawing { if i != Tool.Select { let_go(); } _tool = i; } } }
+    }
+    return "";
+}
+fn run(ui: *Ui, cmd: str) -> bool {                      // false: close
+    match cmd {
+        "New" => { if may_leave(ui) { blank(); _zoom = 256; } }
+        "Open…" => { if may_leave(ui) { let p = ui_open_file(ui, "Open a picture", _path.len > 0 ? ui_path_dir(_path) : "/home/Pictures", PICT_TYPES); if p.len > 0 { load(ui, p); } } }
+        "Save" => { save(ui, false); }
+        "Save as…" => { save(ui, true); }
+        "Close" => return !may_leave(ui),
+        "Undo" => { cancel_drawing(ui); step_back(&_undo, &_redo); }
+        "Redo" => { cancel_drawing(ui); if _float.px == null { step_back(&_redo, &_undo); } }
+        "Cut" => { if copy_part(ui) { wipe(); } }
+        "Copy" => { copy_part(ui); }
+        "Paste" => paste_part(ui),
+        "Clear the part" => wipe(),
+        "Choose all" => { let_go(); _tool = Tool.Select; _sel = whole(&_pic); }
+        "Size of the sheet…" => resized(ui, false),
+        "Stretch…" => resized(ui, true),
+        "Crop to the part" => crop(),
+        "Mirror" => turned(0),
+        "Upside down" => turned(1),
+        "Turn right" => turned(2),
+        "Turn left" => turned(3),
+        "Opposite colours" => turned(4),
+        "Greys" => turned(5),
+        "Use as desktop picture" => { if !changed() || save(ui, false) { setting_put("wallpaper", _path); } }
+        "Larger" => zoom_to(_zoom * 2, _view.x + _view.w / 2, _view.y + _view.h / 2),
+        "Smaller" => zoom_to(_zoom / 2, _view.x + _view.w / 2, _view.y + _view.h / 2),
+        "Real size" => zoom_to(256, _view.x + _view.w / 2, _view.y + _view.h / 2),
+        "All of it" => { var z = 256; while z > 32 && (_pic.w * z / 256 > _view.w - 24 || _pic.h * z / 256 > _view.h - 24) { z /= 2; } while _pic.w * z / 128 <= _view.w - 24 && _pic.h * z / 128 <= _view.h - 24 && z < 8192 { z *= 2; } _zoom = z; }
+        else => {}
+    }
+    ui.again = true;
+    return true;
+}
+fn cancel_drawing(ui: *Ui) { if _drawing { cancel(); _drawing = false; ui.active = 0; } }
+fn show_title(ui: *Ui) { var sb: StrBuf; format(&sb, changed() ? "• " : "", _path.len > 0 ? ui_path_name(_path) : "Untitled", " – Paint"); ui.title(sb.str()); sb.free(); }
+
+fn main(args: []str) -> i32 {
+    let ui = ui_open("Paint", 860, 608, WinFlag.Resizable);
+    ui.keep_open = true; ui.always = true;
+    let sizes: [12]i32 = [1, 1, 1, 6, 16, 24, 4, 4, 4, 24, 32, 40];
+    for i in 0..12 { _size[i] = sizes[i]; }
+    _grab_x = -1;
+    blank();
+    if args.len > 0 { ui.clear(); ui.done(); load(ui, ui_path_full(args[0])); }
+    var was = false; var name = "?".ptr;
+    ui.again = true;
+    while ui.next() {
+        if ui.ev.kind == Ev.Close { if may_leave(ui) { break; } continue; }
+        if ui.ev.kind == Ev.KeyUp && ui.ev.key == ' ' { _hand = false; }
+        ui.clear();
+        let g = &ui.g;
+        let cmd = shortcut(ui);
+        if cmd.len > 0 { ui.eat(); }
+        _view = rect(LEFT, TOP, ui.w - LEFT - 11, ui.h - TOP - FOOT - 11);
+        let over = ui.zone(5, _view);
+        if ui.ev.kind == Ev.Wheel && rect_has(&_view, ui.mx, ui.my) {
+            if (ui.ev.mods & Mod.Ctrl) != 0 { place_view(); zoom_to(ui.ev.button > 0 ? _zoom / 2 : _zoom * 2, ui.mx, ui.my); }
+            else if (ui.ev.mods & Mod.Shift) != 0 { _sx += ui.ev.button; } else { _sy += ui.ev.button; }
+        }
+        place_view();
+        use_tool(ui, over);
+
+        // the sheet
+        g.fill(LEFT, TOP, ui.w - LEFT, ui.h - TOP - FOOT, 0xFFB9B2AE);
+        let old = g.push_clip(_view);
+        let w = _pic.w * _zoom / 256; let h = _pic.h * _zoom / 256;
+        g.fill(_ox + 3, _oy + h, w, 3, 0x40000000); g.fill(_ox + w, _oy + 3, 3, h - 3, 0x40000000);
+        draw_picture(g);
+        if _sel.w > 0 {
+            let r = rect(to_x(_sel.x), to_y(_sel.y), max(2, _sel.w * _zoom / 256), max(2, _sel.h * _zoom / 256));
+            if _float.px != null {
+                if _zoom == 256 { if _alpha { g.blit_alpha(r.x, r.y, &_float, whole(&_float)); } else { g.blit(r.x, r.y, &_float, whole(&_float)); } }
+                else { let c = rect_and(r, _view); for y in c.y..c.y + c.h { for x in c.x..c.x + c.w { let p = _float.px[min((y - r.y) * 256 / _zoom, _sel.h - 1) * _float.stride + min((x - r.x) * 256 / _zoom, _sel.w - 1)]; let a = _alpha ? p >> 24 : 255; g.dot(x, y, p | 0xFF000000, a as i32); } } }
+            }
+            ants(g, r);
+        }
+        let ix = floor((ui.mx - _ox) as f64 * 256 / _zoom) as i32; let iy = floor((ui.my - _oy) as f64 * 256 / _zoom) as i32;
+        if over && !_hand {
+            let n = _size[_tool] as f64 * _zoom / 256;
+            match _tool { Tool.Brush, Tool.Eraser, Tool.Line => { if n > 5 { draw_ring(g, ui.mx, ui.my, n / 2); } } Tool.Spray, Tool.Glow => draw_ring(g, ui.mx, ui.my, n), else => {} }
+            if _tool == Tool.Select && _sel.w > 0 && rect_has(&_sel, ix, iy) { ui.cursor(Cursor.Move); }
+            if _tool == Tool.Text { ui.cursor(Cursor.Text); }
+        }
+        g.clip = old;
+        ui.bar(rect(ui.w - 11, TOP, 10, _view.h), h + 24, &_sy);
+        ui.bar(rect(LEFT, ui.h - FOOT - 11, _view.w, 10), w + 24, &_sx);
+
+        // tools and what they do
+        g.fill(0, UI_BAR, LEFT, ui.h, C_PANEL); g.fill(LEFT - 1, UI_BAR, 1, ui.h, C_LINE);
+        g.fill(0, UI_BAR, ui.w, TOP - UI_BAR, C_PANEL); g.fill(0, TOP - 1, ui.w, 1, C_LINE);
+        for i, &t in TOOLS { if ui.tool(rect(8 + i % 2 * 35, TOP + 8 + i / 2 * 35, 33, 33), t.sign, t.tip, _tool == i, true) { if i != Tool.Select { let_go(); } _tool = i; ui.again = true; } }
+        var x = 12;
+        ui.label_in(rect(x, UI_BAR, 104, 40), TOOLS[_tool].tip[..str_find_char(TOOLS[_tool].tip, '(', 0) - 1], ui.bold, C_INK, 0);
+        x = LEFT + 40;
+        if _tool != Tool.Select && _tool != Tool.Pick {
+            let word = _tool == Tool.Fill ? "Tolerance" : _tool == Tool.Text ? "Height" : "Size";
+            var sb: StrBuf;
+            sb.add_int(_size[_tool]);
+            x += 14 + ui.label(x, UI_BAR + 11, word) - x;
+            ui.slider(rect(x, UI_BAR + 8, 150, 24), &_size[_tool], _tool == Tool.Text ? 10 : 1, _tool == Tool.Pencil ? 16 : _tool == Tool.Line || _tool == Tool.Box || _tool == Tool.Oval ? 40 : 120);
+            ui.label(x + 158, UI_BAR + 11, sb.str());
+            sb.free();
+            x += 200;
+            if _tool == Tool.Box || _tool == Tool.Oval { ui.tabs(rect(x, UI_BAR + 7, 210, 26), "Outline|Filled|Both", &_style); }
+            else if _tool == Tool.Text { ui.label_in(rect(x, UI_BAR, 280, 40), "Click where it should go", ui.fnt, C_DIM, 0); }
+        } else { ui.label_in(rect(x, UI_BAR, 380, 40), _tool == Tool.Pick ? "Click a colour in the picture" : "Drag a frame, then move what is in it", ui.fnt, C_DIM, 0); }
+        if ui.tool(rect(ui.w - 104, UI_BAR + 5, 30, 30), "minus", "Smaller (Ctrl+-)", false, _zoom > 32) { zoom_to(_zoom / 2, _view.x + _view.w / 2, _view.y + _view.h / 2); ui.again = true; }
+        if ui.tool(rect(ui.w - 36, UI_BAR + 5, 30, 30), "plus", "Larger (Ctrl++)", false, _zoom < 8192) { zoom_to(_zoom * 2, _view.x + _view.w / 2, _view.y + _view.h / 2); ui.again = true; }
+        var sb: StrBuf;
+        format(&sb, _zoom * 100 / 256, "%");
+        ui.label_in(rect(ui.w - 78, UI_BAR, 46, 40), sb.str(), ui.fnt, C_INK, 1);
+
+        // colours
+        let y = ui.h - FOOT;
+        g.fill(0, y, ui.w, FOOT, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE);
+        var mixing = false;
+        if swatch(ui, 31, rect(36, y + 22, 34, 30), _paper, "Second colour: X swaps them") { let c = _ink; _ink = _paper; _paper = c; ui.again = true; }
+        if swatch(ui, 30, rect(14, y + 10, 34, 30), _ink, "Your colour: click to mix one") { mixing = true; }
+        for i, &c in COLOURS { if swatch(ui, 40 + i, rect(LEFT + 12 + i % 14 * 25, y + 8 + i / 14 * 24, 22, 21), hexc(*c), "") { _ink = hexc(*c); ui.again = true; } }
+        let mx = LEFT + 12 + 14 * 25 + 8;
+        for i in 0..min(_more_n, 8) { if swatch(ui, 90 + i, rect(mx + i % 4 * 25, y + 8 + i / 4 * 24, 22, 21), _more[i], "") { _ink = _more[i]; ui.again = true; } }
+        if ui.button(rect(mx + (_more_n > 0 ? min(_more_n, 4) * 25 + 6 : 0), y + 16, 60, 28), "Mix…") { mixing = true; }
+        sb.clear();
+        if _sel.w > 0 { format(&sb, _sel.w, " x ", _sel.h); } else if over && ix >= 0 && iy >= 0 && ix < _pic.w && iy < _pic.h { format(&sb, ix, ", ", iy); }
+        ui.label_in(rect(ui.w - 130, y, 118, 18), sb.str(), font(13, 0), C_DIM, 2);
+        sb.clear(); format(&sb, _pic.w, " x ", _pic.h);
+        ui.label_in(rect(ui.w - 130, y + 38, 118, 22), sb.str(), font(13, 0), C_DIM, 2);
+        sb.free();
+        let menu = ui.menubar(NAMES);
+        let writing = ui.press && over && _tool == Tool.Text && ui.active == 5;
+        ui.done();
+
+        if writing { var f: TextField; if ui_prompt(ui, "Write on the picture", "Your text", &f, "Place it") { write_text(f.text(), ix, iy); } f.buf.free(); }
+        if mixing { mix_colour(ui); }
+        if menu > 0 { let c = pick_menu(ui, menu); let go = run(ui, c); if c.len > 0 { free(c); } if !go { break; } }
+        else if cmd.len > 0 && !run(ui, cmd) { break; }
+        ui_unsaved(changed());
+        if changed() != was || _path.ptr != name { was = changed(); name = _path.ptr; show_title(ui); }
+    }
+    return 0;
+}
