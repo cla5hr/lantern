@@ -1,0 +1,180 @@
+// Decompression of deflate data (raw, zlib, gzip). Input may be damaged or hostile: every
+// length and distance is checked, and the output is limited.
+import "lib/std.tlw";
+enum Zf { Raw = 0, Zlib = 1, Gzip = 2 }
+const INFLATE_MAX = 0x10000000;                  // give up beyond 256 MB of output
+const _FAST = 10;                                // codes up to this length are decoded by one table look-up
+// Codes in a canonical Huffman table. fast[next 10 bits] = symbol << 4 | length, 0 = longer code or none.
+struct _Huff { fast: [1024]u16, count: [16]i32, sym: [320]u16 }
+struct _Inf { src: []u8, at: i32, bits: u32, n: i32, lit: _Huff, dist: _Huff, out: *Vec<u8>, base: i32, limit: i32 }
+const _LEN_BASE: [31]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0];
+const _LEN_EXTRA: [31]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0];
+const _DIST_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const _ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// false: damaged data (out has what was readable). Appends to out. Zlib also accepts data
+// without the zlib header, as some servers send for "deflate".
+fn inflate(bytes: []u8, format: i32, out: *Vec<u8>) -> bool { return inflate_limit(bytes, format, out, INFLATE_MAX); }
+fn inflate_limit(bytes: []u8, format: i32, out: *Vec<u8>, limit: i32) -> bool {
+    let z = new _Inf { src: bytes, out: out, base: out.len, limit: limit };
+    defer free(z);
+    if format == Zf.Raw { return _blocks(z); }
+    if format == Zf.Zlib {
+        if bytes.len < 2 { return false; }
+        if (bytes[0] & 15) != 8 || ((bytes[0] as i32 << 8) | bytes[1]) % 31 != 0 || (bytes[1] & 32) != 0 { return _blocks(z); }
+        z.at = 2;
+        if !_blocks(z) { return false; }
+        let at = z.at - (z.n >> 3);
+        return at + 4 <= bytes.len && adler32(out.items()[z.base..]) == _be32(bytes, at);
+    }
+    let from = out.len;
+    loop {                                       // gzip: one or more members, the limit is for all of them together
+        var i = z.at;
+        if i + 18 > bytes.len || bytes[i] != 0x1F || bytes[i + 1] != 0x8B || bytes[i + 2] != 8 { return z.at > 0; }   // rubbish after a good member is ignored
+        let f = bytes[i + 3];
+        i += 10;
+        if (f & 4) != 0 { i += 2 + (bytes[i] as i32 | (bytes[i + 1] as i32 << 8)); }
+        for k in 0..2 { if (f & (8 << k)) != 0 { while i < bytes.len && bytes[i] != 0 { i++; } i++; } }     // name, comment
+        if (f & 2) != 0 { i += 2; }
+        if i >= bytes.len { return false; }
+        z.at = i; z.bits = 0; z.n = 0; z.base = out.len; z.limit = limit - (out.len - from);
+        if !_blocks(z) { return false; }
+        let at = z.at - (z.n >> 3);
+        if at + 8 > bytes.len { return false; }
+        let want = bytes[at] as u32 | (bytes[at + 1] as u32 << 8) | (bytes[at + 2] as u32 << 16) | (bytes[at + 3] as u32 << 24);
+        if crc32(0, out.items()[z.base..]) != want { return false; }
+        z.at = at + 8;
+        if z.at >= bytes.len { return true; }
+    }
+}
+fn _be32(b: []u8, i: i32) -> u32 { return (b[i] as u32 << 24) | (b[i + 1] as u32 << 16) | (b[i + 2] as u32 << 8) | b[i + 3] as u32; }
+fn adler32(s: []u8) -> u32 {
+    var a: u32 = 1; var b: u32 = 0; var i = 0;
+    while i < s.len { let e = min(i + 5552, s.len); while i < e { a += s.ptr[i]; b += a; i++; } a %= 65521; b %= 65521; }
+    return (b << 16) | a;
+}
+var _crc: [256]u32;
+fn crc32(start: u32, s: []u8) -> u32 {           // start: 0, or the result for the bytes before s
+    if _crc[1] == 0 { for i in 0..256 { var c = i as u32; for k in 0..8 { c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320 : c >> 1; } _crc[i] = c; } }
+    var c = ~start;
+    for x in s { c = _crc[((c ^ x) & 255) as i32] ^ (c >> 8); }
+    return ~c;
+}
+
+// After the end of the input zero bits follow; `at` then runs past src.len, which _blocks notices.
+fn _need(z: *_Inf) { while z.n <= 24 { if z.at < z.src.len { z.bits |= z.src.ptr[z.at] as u32 << z.n; } z.at++; z.n += 8; } }
+fn _take(z: *_Inf, k: i32) -> i32 { _need(z); let v = z.bits & ((1 << k) - 1) as u32; z.bits >>= k; z.n -= k; return v as i32; }    // k <= 16
+fn _huff(h: *_Huff, lens: []u8) -> bool {
+    memfill(h, 0, sizeof(_Huff));
+    for l in lens { h.count[l]++; }
+    h.count[0] = 0;
+    var left = 1;
+    var at: [17]i32; var code: [17]i32;
+    for l in 1..16 { left = left * 2 - h.count[l]; if left < 0 { return false; } at[l + 1] = at[l] + h.count[l]; code[l + 1] = (code[l] + h.count[l]) << 1; }
+    for i, l in lens {
+        if l == 0 { continue; }
+        h.sym[at[l]] = i; at[l]++;
+        var c = code[l]; code[l]++;
+        if l > _FAST { continue; }
+        var r = 0;                               // codes arrive with their first bit lowest
+        for k in 0..l { r = (r << 1) | (c & 1); c >>= 1; }
+        while r < 1 << _FAST { h.fast[r] = (i << 4) | l; r += 1 << l; }
+    }
+    return true;
+}
+fn _slow(z: *_Inf, h: *_Huff) -> i32 {
+    var code = 0; var first = 0; var index = 0;
+    for l in 1..16 {
+        code |= (z.bits >> (l - 1)) as i32 & 1;
+        let n = h.count[l];
+        if code - n < first { z.bits >>= l; z.n -= l; return h.sym[index + code - first]; }
+        index += n; first = (first + n) << 1; code <<= 1;
+    }
+    return -1;
+}
+fn _blocks(z: *_Inf) -> bool {
+    loop {
+        let last = _take(z, 1);
+        let kind = _take(z, 2);
+        if kind == 0 {
+            z.at -= z.n >> 3; z.n = 0; z.bits = 0;          // to the next whole byte
+            if z.at + 4 > z.src.len { return false; }
+            let n = z.src[z.at] as i32 | (z.src[z.at + 1] as i32 << 8);
+            if (n ^ 0xFFFF) != (z.src[z.at + 2] as i32 | (z.src[z.at + 3] as i32 << 8)) { return false; }
+            z.at += 4;
+            let k = min(n, z.src.len - z.at);
+            if z.out.len - z.base + k > z.limit { return false; }
+            z.out.reserve(z.out.len + k);
+            memcopy(z.out.data + z.out.len, z.src.ptr + z.at, k);
+            z.out.len += k; z.at += k;
+            if k < n { return false; }
+        } else {
+            var lens: [320]u8;
+            if kind == 1 {
+                for i in 0..288 { lens[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8; }
+                _huff(&z.lit, lens[..288]);
+                for i in 0..30 { lens[i] = 5; }
+                _huff(&z.dist, lens[..30]);
+            } else if kind == 2 {
+                let nl = _take(z, 5) + 257; let nd = _take(z, 5) + 1; let nc = _take(z, 4) + 4;
+                if nl > 286 || nd > 30 { return false; }
+                for i in 0..nc { lens[_ORDER[i]] = _take(z, 3); }
+                if !_huff(&z.lit, lens[..19]) { return false; }
+                var i = 0; var prev = 0;
+                memfill(&lens[0], 0, 320);
+                while i < nl + nd {
+                    _need(z);
+                    let s = _slow(z, &z.lit);
+                    if s < 0 { return false; }
+                    if s < 16 { lens[i] = s; prev = s; i++; continue; }
+                    var n = 0;
+                    if s == 16 { if i == 0 { return false; } n = 3 + _take(z, 2); } else { prev = 0; n = s == 17 ? 3 + _take(z, 3) : 11 + _take(z, 7); }
+                    if i + n > nl + nd { return false; }
+                    for k in 0..n { lens[i + k] = prev; }
+                    i += n;
+                }
+                if lens[256] == 0 || !_huff(&z.dist, lens[nl..nl + nd]) || !_huff(&z.lit, lens[..nl]) { return false; }
+            } else { return false; }
+            if !_codes(z) { return false; }
+        }
+        if z.at - (z.n >> 3) > z.src.len { return false; }
+        if last != 0 { return true; }
+    }
+}
+fn _codes(z: *_Inf) -> bool {
+    let out = z.out;
+    let src = z.src;
+    var at = z.at; var bits = z.bits; var n = z.n;
+    var room = 0;                                // bytes that surely fit into out
+    var p = out.data + out.len;
+    loop {
+        if room < 260 {
+            out.len = p - out.data;
+            if out.len - z.base > z.limit || at > src.len + 8 { z.at = at; z.bits = bits; z.n = n; return false; }
+            out.reserve(out.len + 1024);
+            p = out.data + out.len; room = min(out.cap - out.len, max(z.limit - (out.len - z.base), 0) + 300);        // not far beyond the limit, however much was reserved
+        }
+        while n <= 24 { if at < src.len { bits |= src.ptr[at] as u32 << n; } at++; n += 8; }
+        var e = z.lit.fast[(bits & 1023) as i32] as i32;
+        var s = 0;
+        if e != 0 { s = e >> 4; e &= 15; bits >>= e; n -= e; }
+        else { z.bits = bits; z.n = n; s = _slow(z, &z.lit); bits = z.bits; n = z.n; }
+        if s < 256 && s >= 0 { *p = s; p += 1; room--; continue; }
+        if s <= 256 || s > 285 { out.len = p - out.data; z.at = at; z.bits = bits; z.n = n; return s == 256; }
+        let ex = _LEN_EXTRA[s - 257] as i32;
+        let len = _LEN_BASE[s - 257] as i32 + (bits & ((1 << ex) - 1) as u32) as i32;
+        bits >>= ex; n -= ex;
+        while n <= 24 { if at < src.len { bits |= src.ptr[at] as u32 << n; } at++; n += 8; }
+        e = z.dist.fast[(bits & 1023) as i32]; var d = 0;
+        if e != 0 { d = e >> 4; e &= 15; bits >>= e; n -= e; }
+        else { z.bits = bits; z.n = n; d = _slow(z, &z.dist); bits = z.bits; n = z.n; }
+        if d < 0 || d > 29 { out.len = p - out.data; z.at = at; return false; }
+        let dx = d < 4 ? 0 : (d >> 1) - 1;
+        while n <= 24 { if at < src.len { bits |= src.ptr[at] as u32 << n; } at++; n += 8; }
+        let dist = _DIST_BASE[d] as i32 + (bits & ((1 << dx) - 1) as u32) as i32;
+        bits >>= dx; n -= dx;
+        if dist > p - out.data - z.base { out.len = p - out.data; z.at = at; return false; }
+        if dist >= len { memcopy(p, p - dist, len); } else if dist == 1 { memfill(p, *(p - 1), len); } else { for k in 0..len { p[k] = p[k - dist]; } }
+        p += len; room -= len;
+    }
+}

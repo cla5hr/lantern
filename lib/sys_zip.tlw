@@ -1,0 +1,281 @@
+// Compression (deflate) and archives in the zip format, which every other computer reads too.
+//
+//   var z: ZipOut;                                   var z: ZipIn; var e: ZipEntry;
+//   zip_begin(&z, put, handle);                      if zip_open(bytes, &z) {
+//   zip_add(&z, "notes/a.txt", bytes, time);             while zip_next(&z, &e) { … zip_data(&z, &e, &out) … }
+//   let r = zip_end(&z);                             }
+//
+// Names use "/", folders end with it. Input may be damaged or hostile: everything is checked,
+// and zip_safe tells whether a name stays inside the folder it is unpacked to.
+import "lib/inflate.tlw";
+
+// ---- deflate ----------------------------------------------------------------------------------
+const _WIN = 32768;
+const _BLOCK = 32768;                                      // tokens in a block
+struct _Def {
+    o: *Vec<u8>, acc: u32, n: i32,
+    head: *i32, prev: *i32, tok: *u32, k: i32,             // tokens: a byte, or 1 << 31 | length << 16 | distance
+    lf: [288]i32, df: [32]i32, ll: [288]u8, dl: [32]u8, lc: [288]u16, dc: [32]u16,
+    slot: [259]u8                                          // length -> its code - 257
+}
+fn _dput(z: *_Def, v: i32, n: i32) { z.acc |= (v as u32) << z.n; z.n += n; while z.n >= 8 { z.o.push(z.acc); z.acc >>= 8; z.n -= 8; } }
+fn _dslot(d: i32) -> i32 { var a = 0; var b = 30; while b - a > 1 { let m = (a + b) / 2; if _DBASE[m] as i32 <= d { a = m; } else { b = m; } } return a; }
+const _LBASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const _LEX: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const _DBASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const _CORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// Lengths of the best codes for symbols that occur freq[i] times, none longer than most.
+fn _code_lengths(freq: []i32, lens: []u8, most: i32) {
+    let n = freq.len;
+    var up: [640]i32; var w: [640]i32; var live: [320]i32; var m = 0;
+    for i in 0..n { lens[i] = 0; if freq[i] > 0 { w[i] = freq[i]; live[m] = i; m++; } }
+    for var i = 0; m < 2; i++ { if freq[i] == 0 { w[i] = 1; live[m] = i; m++; } }          // a table needs two codes
+    var used: [320]i32; let count = m;
+    for i in 0..m { used[i] = live[i]; }
+    var next = n;
+    // the rarest two become one, again and again; live is kept as a heap by weight
+    for var i = m / 2 - 1; i >= 0; i-- { _sink(&live, &w, m, i); }
+    while m > 1 {
+        let a = live[0]; m--; live[0] = live[m]; _sink(&live, &w, m, 0);
+        let b = live[0];
+        w[next] = w[a] + w[b]; up[a] = next; up[b] = next;
+        live[0] = next; _sink(&live, &w, m, 0);
+        next++;
+    }
+    var have: [64]i32; var over = 0;
+    up[next - 1] = 0; w[next - 1] = 0;                      // from here on w is the depth
+    for var i = next - 2; i >= n; i-- { w[i] = w[up[i]] + 1; }
+    for i in 0..count { let d = w[up[used[i]]] + 1; if d > most { over++; } have[min(d, most)]++; }
+    if over > 0 {                                           // too deep: make room higher up, until it is a tree again
+        var sum = 0;
+        for d in 1..=most { sum += have[d] << (most - d); }
+        while sum > 1 << most { var d = most - 1; while have[d] == 0 { d--; } have[d]--; have[d + 1] += 2; have[most]--; sum--; }
+    }
+    for i in 0..count { live[i] = used[i]; w[used[i]] = max(freq[used[i]], 1); }          // the rarest get the longest codes
+    for var i = count / 2 - 1; i >= 0; i-- { _sink(&live, &w, count, i); }
+    var left = count;
+    for var d = most; d > 0; d-- { for j in 0..have[d] { lens[live[0]] = d; left--; live[0] = live[left]; _sink(&live, &w, left, 0); } }
+}
+fn _sink(h: *[320]i32, w: *[640]i32, n: i32, at: i32) {
+    var i = at;
+    loop {
+        var c = 2 * i + 1;
+        if c >= n { return; }
+        if c + 1 < n && (*w)[(*h)[c + 1]] < (*w)[(*h)[c]] { c++; }
+        if (*w)[(*h)[i]] <= (*w)[(*h)[c]] { return; }
+        let t = (*h)[i]; (*h)[i] = (*h)[c]; (*h)[c] = t;
+        i = c;
+    }
+}
+fn _codes_of(lens: []u8, codes: []u16) {                    // the codes that belong to lengths, top bit first in the stream
+    var count: [16]i32; var next: [16]i32; var c = 0;
+    for l in lens { count[l]++; }
+    count[0] = 0;
+    for i in 1..16 { c = (c + count[i - 1]) << 1; next[i] = c; }
+    for i in 0..lens.len { let l = lens[i] as i32; var v = next[l]; next[l]++; var r = 0; for k in 0..l { r = r << 1 | (v & 1); v >>= 1; } codes[i] = r; }
+}
+fn _block_out(z: *_Def, raw: []u8, last: bool) {
+    z.lf[256] = 1;
+    _code_lengths(z.lf[..286], z.ll[..286], 15);
+    _code_lengths(z.df[..30], z.dl[..30], 15);
+    var nl = 286; while nl > 257 && z.ll[nl - 1] == 0 { nl--; }
+    var nd = 30; while nd > 1 && z.dl[nd - 1] == 0 { nd--; }
+    // both lists of lengths in one, with repeats
+    var all: [320]u8; var run: [640]u8; var rn = 0; var cf: [19]i32; var cl: [19]u8; var cc: [19]u16;
+    for i in 0..nl { all[i] = z.ll[i]; }
+    for i in 0..nd { all[nl + i] = z.dl[i]; }
+    var i = 0;
+    while i < nl + nd {
+        let v = all[i]; var k = 1;
+        while i + k < nl + nd && all[i + k] == v { k++; }
+        i += k;
+        if v == 0 { while k >= 3 { let t = min(k, 138); run[rn] = t > 10 ? 18 : 17; run[rn + 1] = t > 10 ? t - 11 : t - 3; rn += 2; cf[t > 10 ? 18 : 17]++; k -= t; } }
+        else { run[rn] = v; rn += 2; cf[v]++; k--; while k >= 3 { let t = min(k, 6); run[rn] = 16; run[rn + 1] = t - 3; rn += 2; cf[16]++; k -= t; } }
+        while k > 0 { run[rn] = v; run[rn + 1] = 0; rn += 2; cf[v]++; k--; }
+    }
+    _code_lengths(cf[..], cl[..], 7);
+    _codes_of(cl[..], cc[..]);
+    var nc = 19; while nc > 4 && cl[_CORDER[nc - 1]] == 0 { nc--; }
+    var bits = 14 + nc * 3;
+    for j in 0..19 { bits += cf[j] * (cl[j] as i32 + (j == 16 ? 2 : j == 17 ? 3 : j == 18 ? 7 : 0)); }
+    for j in 0..286 { if z.lf[j] > 0 { bits += z.lf[j] * (z.ll[j] as i32 + (j > 256 ? _LEX[j - 257] as i32 : 0)); } }
+    for j in 0..30 { if z.df[j] > 0 { bits += z.df[j] * (z.dl[j] as i32 + max(0, j / 2 - 1)); } }
+    if bits / 8 >= raw.len + raw.len / 65535 * 5 + 5 {      // it doesn't get smaller: as it is
+        var at = 0;
+        loop {
+            let n = min(65535, raw.len - at); let end = at + n == raw.len;
+            _dput(z, last && end ? 1 : 0, 3);
+            if z.n > 0 { _dput(z, 0, 8 - z.n); }
+            _dput(z, n, 16); _dput(z, ~n & 0xFFFF, 16);
+            let o = z.o; o.reserve(o.len + n); memcopy(o.data + o.len, raw.ptr + at, n); o.len += n;
+            at += n;
+            if end { break; }
+        }
+    } else {
+        _codes_of(z.ll[..286], z.lc[..286]); _codes_of(z.dl[..30], z.dc[..30]);
+        _dput(z, last ? 1 : 0, 1); _dput(z, 2, 2); _dput(z, nl - 257, 5); _dput(z, nd - 1, 5); _dput(z, nc - 4, 4);
+        for j in 0..nc { _dput(z, cl[_CORDER[j]], 3); }
+        for var j = 0; j < rn; j += 2 { let v = run[j]; _dput(z, cc[v], cl[v]); if v >= 16 { _dput(z, run[j + 1], v == 16 ? 2 : v == 17 ? 3 : 7); } }
+        for j in 0..z.k {
+            let t = z.tok[j];
+            if t < 256 { _dput(z, z.lc[t as i32], z.ll[t as i32]); continue; }
+            let len = (t >> 16) as i32 & 511; let dist = (t & 0xFFFF) as i32 + 1;
+            let s = z.slot[len] as i32; let d = _dslot(dist);
+            _dput(z, z.lc[257 + s], z.ll[257 + s]); _dput(z, len - _LBASE[s], _LEX[s]);
+            _dput(z, z.dc[d], z.dl[d]); _dput(z, dist - _DBASE[d], max(0, d / 2 - 1));
+        }
+        _dput(z, z.lc[256], z.ll[256]);
+    }
+    z.k = 0;
+    for &f in z.lf { *f = 0; }
+    for &f in z.df { *f = 0; }
+}
+fn _mix3(d: []u8, i: i32) -> i32 { return (((d.ptr[i] as u32 | d.ptr[i + 1] as u32 << 8 | d.ptr[i + 2] as u32 << 16) * 0x9E3779B1) >> 17) as i32; }
+// The longest earlier copy of what is at i: length << 16 | distance, 0 if there is none.
+fn _match(z: *_Def, d: []u8, i: i32, least: i32) -> i32 {
+    let most = min(258, d.len - i);
+    var best = least; var from = -1;
+    var p = z.head[_mix3(d, i)] - 1; var tries = 48;
+    while p >= 0 && i - p <= _WIN && tries > 0 && best < most {
+        if d.ptr[p + best] == d.ptr[i + best] {
+            var n = 0;
+            while n < most && d.ptr[p + n] == d.ptr[i + n] { n++; }
+            if n > best { best = n; from = p; }
+        }
+        let q = z.prev[p & (_WIN - 1)] - 1;
+        if q >= p { break; }                                // that place was used again since
+        p = q; tries--;
+    }
+    return from < 0 ? 0 : best << 16 | (i - from);
+}
+fn _enter_at(z: *_Def, d: []u8, i: i32) { let h = _mix3(d, i); z.prev[i & (_WIN - 1)] = z.head[h]; z.head[h] = i + 1; }
+// Appends d, compressed, to o (the raw format, as in zip files).
+fn deflate(d: []u8, o: *Vec<u8>) {
+    let z = new _Def { o: o };
+    let head = new [32768]i32; let prev = new [_WIN]i32; let tok = new [_BLOCK + 2]u32;
+    z.head = head.ptr; z.prev = prev.ptr; z.tok = tok.ptr;
+    var s = 0;
+    for l in 3..259 { while s < 28 && _LBASE[s + 1] as i32 <= l { s++; } z.slot[l] = s; }
+    let last = d.len - 3;                                   // the last place with three bytes to compare
+    var i = 0; var from = 0; var kept = 0;
+    while i < d.len {
+        var m = kept; kept = 0;
+        if m == 0 && i < last { m = _match(z, d, i, 3); }
+        if i < last { _enter_at(z, d, i); }
+        if m != 0 && m >> 16 < 32 && i + 1 < last {         // perhaps the next place has a longer one
+            let q = _match(z, d, i + 1, m >> 16);
+            if q != 0 { kept = q; m = 0; }
+        }
+        if m == 0 { let c = d.ptr[i] as i32; z.tok[z.k] = c as u32; z.lf[c]++; i++; }
+        else {
+            let len = m >> 16; let dist = m & 0xFFFF;
+            z.tok[z.k] = 0x80000000 | (len << 16) as u32 | (dist - 1) as u32;
+            z.lf[257 + z.slot[len]]++; z.df[_dslot(dist)]++;
+            for j in i + 1..min(i + len, last) { _enter_at(z, d, j); }
+            i += len;
+        }
+        z.k++;
+        if z.k == _BLOCK && kept == 0 { _block_out(z, d[from..i], i >= d.len); from = i; if i >= d.len { from = -1; } }
+        else if z.k > _BLOCK { _block_out(z, d[from..i], i >= d.len); from = i; if i >= d.len { from = -1; } }
+    }
+    if from >= 0 { _block_out(z, d[from..], true); }
+    if z.n > 0 { _dput(z, 0, 8 - z.n); }
+    free(head); free(prev); free(tok); free(z);
+}
+
+// ---- writing an archive ---------------------------------------------------------------------------
+struct ZipOut { put: fn(i32, []u8) -> i32, to: i32, dir: Vec<u8>, n: i32, at: i32, err: i32 }
+fn zip_put_file(h: i32, d: []u8) -> i32 { return write_all(h, d); }           // for `put`: to a file, or to the computer around us
+fn zip_put_host(h: i32, d: []u8) -> i32 { return host_give(1, d); }
+fn zip_begin(z: *ZipOut, put: fn(i32, []u8) -> i32, to: i32) { *z = ZipOut { put: put, to: to }; }
+fn _zemit(z: *ZipOut, d: []u8) { if z.err == 0 && d.len > 0 { let r = (z.put)(z.to, d); if r < 0 { z.err = r; } } z.at += d.len; }
+fn _z16(o: *Vec<u8>, v: i32) { o.push(v); o.push(v >> 8); }
+fn _z32(o: *Vec<u8>, v: i32) { _z16(o, v); _z16(o, v >> 16); }
+// time: seconds since 1970 in local time. A name that ends with "/" is a folder.
+fn zip_add(z: *ZipOut, name: str, data: []u8, time: i32) -> i32 {
+    var small: Vec<u8>;
+    if data.len > 20 { deflate(data, &small); }
+    let packed = small.len > 0 && small.len < data.len;
+    let body = packed ? small.items() : data;
+    let days = time / 86400;
+    let zz = days + 719468; let era = zz / 146097; let doe = zz - era * 146097;       // days to a date
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153;
+    let m = mp < 10 ? mp + 3 : mp - 9; let y = yoe + era * 400 + (m < 3 ? 1 : 0);
+    let date = max(0, y - 1980) << 9 | m << 5 | (doy - (153 * mp + 2) / 5 + 1);
+    let hour = time % 86400 / 3600 << 11 | time % 3600 / 60 << 5 | time % 60 / 2;
+    var h: Vec<u8>;
+    let at = z.at;
+    for part in 0..2 {                                      // before the file, and again in the directory at the end
+        let o = part == 0 ? &h : &z.dir;
+        _z32(o, part == 0 ? 0x04034B50 : 0x02014B50);
+        if part == 1 { _z16(o, 20); }
+        _z16(o, 20); _z16(o, 0x0800); _z16(o, packed ? 8 : 0); _z16(o, hour); _z16(o, date);
+        _z32(o, crc32(0, data) as i32); _z32(o, body.len); _z32(o, data.len);
+        _z16(o, name.len); _z16(o, 0);
+        if part == 1 { _z16(o, 0); _z16(o, 0); _z16(o, 0); _z32(o, name.len > 0 && name[name.len - 1] == '/' ? 16 : 0); _z32(o, at); }
+        for c in name { o.push(c); }
+    }
+    _zemit(z, h.items()); _zemit(z, body);
+    h.free(); small.free();
+    z.n++;
+    return z.err;
+}
+fn zip_end(z: *ZipOut) -> i32 {                             // 0 or the first error
+    let at = z.at; let n = z.dir.len; let o = &z.dir;
+    _z32(o, 0x06054B50); _z32(o, 0); _z16(o, z.n); _z16(o, z.n); _z32(o, n); _z32(o, at); _z16(o, 0);
+    _zemit(z, o.items());
+    o.free();
+    return z.err;
+}
+
+// ---- reading one -------------------------------------------------------------------------------------
+struct ZipIn { d: []u8, at: i32, left: i32, n: i32 }
+struct ZipEntry { name: str, dir: bool, size: i32, packed: i32, way: i32, crc: u32, at: i32, time: i32 }   // name points into the archive
+fn _g16(d: []u8, i: i32) -> i32 { return d[i] as i32 | d[i + 1] as i32 << 8; }
+fn _g32(d: []u8, i: i32) -> i32 { return _g16(d, i) | _g16(d, i + 2) << 16; }
+fn zip_open(d: []u8, z: *ZipIn) -> bool {
+    var i = d.len - 22;
+    while i >= 0 && i >= d.len - 66000 {
+        if _g32(d, i) == 0x06054B50 {
+            let at = _g32(d, i + 16); let n = _g16(d, i + 10);
+            if at < 0 || at > i { return false; }
+            *z = ZipIn { d: d, at: at, left: n, n: n };
+            return true;
+        }
+        i--;
+    }
+    return false;
+}
+fn zip_next(z: *ZipIn, e: *ZipEntry) -> bool {
+    let d = z.d; let i = z.at;
+    if z.left <= 0 || i + 46 > d.len || _g32(d, i) != 0x02014B50 { return false; }
+    let nl = _g16(d, i + 28);
+    if i + 46 + nl > d.len { return false; }
+    let name = d[i + 46..i + 46 + nl]; let t = _g16(d, i + 12); let dt = _g16(d, i + 14);
+    let y = 1980 + (dt >> 9); let m = max(1, min(dt >> 5 & 15, 12)); let yy = m < 3 ? y - 1 : y; let era = yy / 400; let yoe = yy - era * 400;
+    let doy = (153 * (m < 3 ? m + 9 : m - 3) + 2) / 5 + max(dt & 31, 1) - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    *e = ZipEntry { name: name, dir: nl > 0 && name[nl - 1] == '/', way: (_g16(d, i + 8) & 1) != 0 ? -1 : _g16(d, i + 10), crc: _g32(d, i + 16) as u32, packed: _g32(d, i + 20), size: _g32(d, i + 24), at: _g32(d, i + 42), time: days * 86400 + (t >> 11) * 3600 + (t >> 5 & 63) * 60 + (t & 31) * 2 };
+    z.at = i + 46 + nl + _g16(d, i + 30) + _g16(d, i + 32);
+    z.left--;
+    return true;
+}
+// Appends the contents to out. false: damaged, or packed in a way we don't know (e.way other than 0 and 8; -1: with a password).
+fn zip_data(z: *ZipIn, e: *ZipEntry, out: *Vec<u8>) -> bool {
+    let d = z.d; let i = e.at;
+    if i < 0 || i > d.len - 30 || _g32(d, i) != 0x04034B50 || e.packed < 0 || e.size < 0 { return false; }
+    let a = i + 30 + _g16(d, i + 26) + _g16(d, i + 28);
+    if a > d.len || e.packed > d.len - a { return false; }
+    let from = out.len; let body = d[a..a + e.packed];
+    if e.way == 0 { out.reserve(from + body.len); memcopy(out.data + from, body.ptr, body.len); out.len += body.len; }
+    else if e.way == 8 { if !inflate_limit(body, Zf.Raw, out, e.size) { return false; } }
+    else { return false; }
+    return out.len - from == e.size && crc32(0, out.items()[from..]) == e.crc;
+}
+fn zip_safe(name: str) -> bool {                            // neither absolute nor with ".."
+    if name.len == 0 || name[0] == '/' || str_find_char(name, '\\', 0) >= 0 || str_find_char(name, 0, 0) >= 0 { return false; }
+    var a = 0;
+    for i in 0..=name.len { if i == name.len || name[i] == '/' { if name[a..i] == ".." { return false; } a = i + 1; } }
+    return true;
+}

@@ -1,0 +1,396 @@
+// Core library: strings, containers, formatting. Works in the kernel and in programs;
+// whoever imports it provides rt_alloc, rt_free, rt_out, rt_out_done and rt_panic_*.
+import "lib/num.tlw";
+
+// ---- memory helpers -----------------------------------------------------------------
+fn rt_alloc_array(n: i32, size: i32) -> *u8 {
+    if n < 0 || (size > 0 && n > 0x7fffffff / size) { panic("bad array size ", n); }
+    if n == 0 || size == 0 { return null; }
+    return rt_alloc(n * size);
+}
+
+// ---- strings ------------------------------------------------------------------------
+fn rt_same(a: *u8, b: *u8, n: i32) -> bool {
+    var i = 0;
+    while i + 4 <= n {
+        if *((a + i) as *u32) != *((b + i) as *u32) { return false; }
+        i += 4;
+    }
+    while i < n { if a[i] != b[i] { return false; } i++; }
+    return true;
+}
+fn str_eq(a: str, b: str) -> bool { return a.len == b.len && (a.ptr == b.ptr || rt_same(a.ptr, b.ptr, a.len)); }
+fn str_hash(s: str) -> u32 {
+    var h: u32 = 0x811C9DC5;
+    let p = s.ptr;
+    for i in 0..s.len { h = (h ^ p[i]) * 0x01000193; }
+    return h ^ (h >> 15);
+}
+// <0, 0 or >0 by byte order
+fn str_cmp(a: str, b: str) -> i32 {
+    let n = min(a.len, b.len);
+    for i in 0..n { if a[i] != b[i] { return a[i] as i32 - b[i] as i32; } }
+    return a.len - b.len;
+}
+fn str_starts(s: str, p: str) -> bool { return s.len >= p.len && rt_same(s.ptr, p.ptr, p.len); }
+fn str_ends(s: str, p: str) -> bool { return s.len >= p.len && rt_same(s.ptr + (s.len - p.len), p.ptr, p.len); }
+// Position of p in s at or after `from`, or -1.
+fn str_find(s: str, p: str, from: i32) -> i32 {
+    if p.len == 0 { return from <= s.len ? max(from, 0) : -1; }
+    let c = p[0];
+    var i = max(from, 0);
+    while i + p.len <= s.len {
+        if s.ptr[i] == c && rt_same(s.ptr + i, p.ptr, p.len) { return i; }
+        i++;
+    }
+    return -1;
+}
+fn str_find_char(s: str, c: i32, from: i32) -> i32 {
+    for i in max(from, 0)..s.len { if s[i] == c { return i; } }
+    return -1;
+}
+fn str_rfind_char(s: str, c: i32) -> i32 {
+    for var i = s.len - 1; i >= 0; i-- { if s[i] == c { return i; } }
+    return -1;
+}
+fn str_dup(s: str) -> str {
+    let r = new [s.len]u8;
+    memcopy(r, s, s.len);
+    return r;
+}
+fn str_cat(a: str, b: str) -> str {
+    let r = new [a.len + b.len]u8;
+    memcopy(r, a, a.len);
+    memcopy(r.ptr + a.len, b, b.len);
+    return r;
+}
+fn is_space(c: i32) -> bool { return c == ' ' || (c >= 9 && c <= 13); }
+fn is_digit(c: i32) -> bool { return c >= '0' && c <= '9'; }
+fn is_alpha(c: i32) -> bool { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+fn is_alnum(c: i32) -> bool { return is_alpha(c) || is_digit(c); }
+fn to_lower(c: i32) -> i32 { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+fn to_upper(c: i32) -> i32 { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+fn hex_digit(c: i32) -> i32 { // -1 if it isn't one
+    if is_digit(c) { return c - '0'; }
+    let d = (c | 32) - 'a';
+    return d >= 0 && d < 6 ? d + 10 : -1;
+}
+fn str_trim(s: str) -> str {
+    var a = 0;
+    var b = s.len;
+    while a < b && is_space(s[a]) { a++; }
+    while b > a && is_space(s[b - 1]) { b--; }
+    return s[a..b];
+}
+// Compares ignoring ASCII case.
+fn str_eq_fold(a: str, b: str) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len { if to_lower(a[i]) != to_lower(b[i]) { return false; } }
+    return true;
+}
+// Decimal integer with optional sign, the nearest one there is if it is too large; *ok (may be null) says
+// whether all of s was used.
+fn parse_int(s: str, ok: *bool) -> i32 {
+    var i = 0;
+    var neg = false;
+    var v = 0;                                 // below zero, where there is room for one more
+    let least = 1 << 31;
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') { neg = s[0] == '-'; i = 1; }
+    var good = i < s.len;
+    while i < s.len {
+        if !is_digit(s[i]) { good = false; break; }
+        let d = s[i] as i32 - '0';
+        v = v < least / 10 || (v == least / 10 && d > 8) ? least : v * 10 - d;
+        i++;
+    }
+    if ok != null { *ok = good; }
+    return neg ? v : v == least ? 0x7FFFFFFF : -v;
+}
+// Decodes one UTF-8 character at s[*i] and advances *i. Bad bytes give U+FFFD.
+fn utf8_next(s: str, i: *i32) -> i32 {
+    let p = *i;
+    let c = s[p] as i32;
+    if c < 0x80 { *i = p + 1; return c; }
+    var n = 0;
+    var v = 0;
+    if c >= 0xC2 && c < 0xE0 { n = 1; v = c & 31; }
+    else if c >= 0xE0 && c < 0xF0 { n = 2; v = c & 15; }
+    else if c >= 0xF0 && c < 0xF5 { n = 3; v = c & 7; }
+    else { *i = p + 1; return 0xFFFD; }
+    var k = 1;
+    while k <= n {
+        if p + k >= s.len || (s[p + k] & 0xC0) != 0x80 { *i = p + k; return 0xFFFD; }
+        v = (v << 6) | (s[p + k] & 63);
+        k++;
+    }
+    *i = p + n + 1;
+    if (n == 2 && (v < 0x800 || (v >= 0xD800 && v < 0xE000))) || (n == 3 && (v < 0x10000 || v > 0x10FFFF)) { return 0xFFFD; }
+    return v;
+}
+fn utf8_len(s: str) -> i32 { // characters in s
+    var n = 0;
+    for c in s { if (c & 0xC0) != 0x80 { n++; } }
+    return n;
+}
+fn utf8_put(p: *u8, c: i32) -> i32 { // writes 1-4 bytes, returns how many
+    if c < 0x80 { p[0] = c; return 1; }
+    if c < 0x800 { p[0] = 0xC0 | (c >> 6); p[1] = 0x80 | (c & 63); return 2; }
+    if c < 0x10000 { p[0] = 0xE0 | (c >> 12); p[1] = 0x80 | ((c >> 6) & 63); p[2] = 0x80 | (c & 63); return 3; }
+    p[0] = 0xF0 | (c >> 18); p[1] = 0x80 | ((c >> 12) & 63); p[2] = 0x80 | ((c >> 6) & 63); p[3] = 0x80 | (c & 63);
+    return 4;
+}
+
+// ---- growable string ----------------------------------------------------------------
+struct StrBuf { data: *u8, len: i32, cap: i32 }
+impl StrBuf {
+    fn reserve(self, extra: i32) {
+        if self.len + extra <= self.cap { return; }
+        let cap = max(self.cap * 2, max(self.len + extra, 24));
+        let p = rt_alloc(cap);
+        memcopy(p, self.data, self.len);
+        if self.data != null { rt_free(self.data); }
+        self.data = p;
+        self.cap = cap;
+    }
+    fn add(self, s: str) {
+        if self.len + s.len > self.cap { self.reserve(s.len); }
+        memcopy(self.data + self.len, s, s.len);
+        self.len += s.len;
+    }
+    fn add_byte(self, b: i32) {
+        if self.len == self.cap { self.reserve(1); }
+        self.data[self.len] = b;
+        self.len++;
+    }
+    fn add_char(self, c: i32) {
+        if c < 0x80 { self.add_byte(c); return; }
+        self.reserve(4);
+        self.len += utf8_put(self.data + self.len, c);
+    }
+    fn add_int(self, v: i32) { fmt_int(self, v); }
+    fn str(self) -> str { return slice_of(self.data, self.len); }  // valid until the next change
+    fn clear(self) { self.len = 0; }
+    fn copy(self) -> str { return str_dup(self.str()); }            // caller frees
+    fn free(self) { if self.data != null { rt_free(self.data); } self.data = null; self.len = 0; self.cap = 0; }
+}
+
+// ---- formatting ---------------------------------------------------------------------
+fn fmt_str(sb: *StrBuf, s: str) { sb.add(s); }
+fn fmt_char(sb: *StrBuf, c: u32) { sb.add_char(c); }
+fn fmt_bool(sb: *StrBuf, b: bool) { sb.add(b ? "true" : "false"); }
+fn fmt_uint(sb: *StrBuf, v: u32) {
+    var tmp: [10]u8;
+    var i = 10;
+    var n = v;
+    loop { i--; tmp[i] = '0' + (n % 10); n /= 10; if n == 0 { break; } }
+    sb.add(tmp[i..]);
+}
+fn fmt_int(sb: *StrBuf, v: i32) {
+    if v < 0 { sb.add_byte('-'); fmt_uint(sb, (0 - v) as u32); } else { fmt_uint(sb, v as u32); }
+}
+fn fmt_hex(sb: *StrBuf, v: u32) {
+    for i in 0..8 { let d = (v >> (28 - i * 4)) & 15; sb.add_byte(d < 10 ? '0' + d : 'a' + d - 10); }
+}
+fn fmt_f64(sb: *StrBuf, v: f64) {
+    var tmp: [32]u8;
+    sb.add(tmp[..f64_to_str(v, &tmp[0])]);
+}
+// Pads an integer on the left to at least `width` characters.
+fn fmt_pad(sb: *StrBuf, v: i32, width: i32, fill: i32) {
+    let at = sb.len;
+    fmt_int(sb, v);
+    let used = sb.len - at;
+    if used >= width { return; }
+    let k = width - used;
+    sb.reserve(k);
+    memcopy(sb.data + at + k, sb.data + at, used);
+    memfill(sb.data + at, fill, k);
+    sb.len += k;
+}
+
+// ---- vector -------------------------------------------------------------------------
+struct Vec<T> { data: *T, len: i32, cap: i32 }
+impl Vec<T> {
+    fn reserve(self, cap: i32) {
+        if cap <= self.cap { return; }
+        let n = max(cap, max(self.cap * 2, 4));
+        let p = rt_alloc_array(n, sizeof(T)) as *T;
+        memcopy(p, self.data, self.len * sizeof(T));
+        if self.data != null { free(self.data); }
+        self.data = p;
+        self.cap = n;
+    }
+    fn push(self, x: T) {
+        if self.len == self.cap { self.reserve(self.len + 1); }
+        self.data[self.len] = x;
+        self.len++;
+    }
+    fn add(self) -> *T {                       // appends a zeroed element
+        if self.len == self.cap { self.reserve(self.len + 1); }
+        let p = self.data + self.len;
+        memfill(p, 0, sizeof(T));
+        self.len++;
+        return p;
+    }
+    fn pop(self) -> T {
+        if self.len == 0 { panic("pop from an empty Vec"); }
+        self.len--;
+        return self.data[self.len];
+    }
+    fn at(self, i: i32) -> *T {
+        if i as u32 >= self.len as u32 { panic("Vec index ", i, " out of range, length ", self.len); }
+        return self.data + i;
+    }
+    fn get(self, i: i32) -> T { return *self.at(i); }
+    fn set(self, i: i32, x: T) { *self.at(i) = x; }
+    fn last(self) -> *T { return self.at(self.len - 1); }
+    fn items(self) -> []T { return slice_of(self.data, self.len); }   // valid until the next change
+    fn insert(self, i: i32, x: T) {
+        if i < 0 || i > self.len { panic("Vec insert at ", i, ", length ", self.len); }
+        self.reserve(self.len + 1);
+        memcopy(self.data + i + 1, self.data + i, (self.len - i) * sizeof(T));
+        self.data[i] = x;
+        self.len++;
+    }
+    fn remove(self, i: i32) -> T {
+        let x = *self.at(i);
+        memcopy(self.data + i, self.data + i + 1, (self.len - i - 1) * sizeof(T));
+        self.len--;
+        return x;
+    }
+    fn resize(self, n: i32) {                  // new elements are zeroed
+        if n < 0 { panic("bad array size ", n); }
+        self.reserve(n);
+        if n > self.len { memfill(self.data + self.len, 0, (n - self.len) * sizeof(T)); }
+        self.len = n;
+    }
+    fn clear(self) { self.len = 0; }
+    fn free(self) { if self.data != null { free(self.data); } self.data = null; self.len = 0; self.cap = 0; }
+}
+// Sorts in place (merge sort: stable). less(a, b) says whether a goes before b.
+fn sort<T>(xs: []T, less: fn(*T, *T) -> bool) {
+    if xs.len < 2 { return; }
+    let tmp = new [xs.len]T;
+    _merge_sort(xs, tmp, less);
+    free(tmp);
+}
+fn _merge_sort<T>(xs: []T, tmp: []T, less: fn(*T, *T) -> bool) {
+    if xs.len <= 8 {
+        for i in 1..xs.len {
+            let x = xs[i];
+            var j = i;
+            while j > 0 && less(&x, &xs[j - 1]) { xs[j] = xs[j - 1]; j--; }
+            xs[j] = x;
+        }
+        return;
+    }
+    let m = xs.len / 2;
+    _merge_sort(xs[..m], tmp[..m], less);
+    _merge_sort(xs[m..], tmp[m..], less);
+    memcopy(tmp, xs, xs.len * sizeof(T));
+    var a = 0;
+    var b = m;
+    for k in 0..xs.len {
+        if a < m && (b >= xs.len || !less(&tmp[b], &tmp[a])) { xs[k] = tmp[a]; a++; } else { xs[k] = tmp[b]; b++; }
+    }
+}
+fn str_less(a: *str, b: *str) -> bool { return str_cmp(*a, *b) < 0; }
+
+// ---- hash map -----------------------------------------------------------------------
+// Open addressing; keeps insertion order. Keys: integers, enums, pointers, str (the map
+// does not copy str keys: they must outlive it). Iterate with
+//   for &e in m.entries() { if e.used { ... e.key, e.val ... } }
+struct MapEntry<K, V> { key: K, val: V, hash: u32, used: bool }
+struct Map<K, V> { ents: Vec<MapEntry<K, V>>, index: []i32, len: i32 }
+impl Map<K, V> {
+    fn _find(self, k: K, h: u32) -> i32 {     // slot in index holding k, or -1
+        if self.index.len == 0 { return -1; }
+        let mask = self.index.len - 1;
+        var i = h as i32 & mask;
+        loop {
+            let e = self.index.ptr[i];
+            if e == 0 { return -1; }
+            if e > 0 { let p = self.ents.data + (e - 1); if p.hash == h && p.key == k { return i; } }
+            i = (i + 1) & mask;
+        }
+    }
+    fn _rebuild(self, size: i32) {
+        if self.index.len != size {            // the new one first: without memory `new` may never come back, and the map must stay whole
+            let x = new [size]i32;
+            if self.index.len > 0 { free(self.index); }
+            self.index = x;
+        } else { memfill32(self.index, 0, size); }
+        var n = 0;                             // squeeze out removed entries
+        for i in 0..self.ents.len { let p = self.ents.data + i; if p.used { if n != i { self.ents.data[n] = *p; } n++; } }
+        self.ents.len = n;
+        for i in 0..n {
+            var j = self.ents.data[i].hash as i32 & (size - 1);
+            while self.index.ptr[j] != 0 { j = (j + 1) & (size - 1); }
+            self.index.ptr[j] = i + 1;
+        }
+    }
+    fn get(self, k: K) -> *V {                 // null if absent; valid until the next put
+        let i = self._find(k, hash_of(k));
+        return i < 0 ? null : &self.ents.data[self.index.ptr[i] - 1].val;
+    }
+    fn has(self, k: K) -> bool { return self._find(k, hash_of(k)) >= 0; }
+    fn find(self, k: K, other: V) -> V { let p = self.get(k); if p == null { return other; } return *p; }
+    fn slot(self, k: K) -> *V {                // finds or creates (zeroed)
+        let h = hash_of(k);
+        let i = self._find(k, h);
+        if i >= 0 { return &self.ents.data[self.index.ptr[i] - 1].val; }
+        if (self.ents.len + 1) * 4 > self.index.len * 3 { self._rebuild(max(8, self.len * 2 >= self.index.len ? self.index.len * 2 : self.index.len)); }
+        let mask = self.index.len - 1;
+        var j = h as i32 & mask;
+        while self.index.ptr[j] > 0 { j = (j + 1) & mask; }
+        let e = self.ents.add();
+        e.key = k; e.hash = h; e.used = true;
+        self.index.ptr[j] = self.ents.len;
+        self.len++;
+        return &e.val;
+    }
+    fn put(self, k: K, v: V) { *self.slot(k) = v; }
+    fn remove(self, k: K) -> bool {
+        let i = self._find(k, hash_of(k));
+        if i < 0 { return false; }
+        self.ents.data[self.index.ptr[i] - 1].used = false;
+        self.index.ptr[i] = -1;
+        self.len--;
+        return true;
+    }
+    fn entries(self) -> []MapEntry<K, V> { return self.ents.items(); }
+    fn clear(self) { self.ents.len = 0; self.len = 0; if self.index.len > 0 { memfill32(self.index, 0, self.index.len); } }
+    fn free(self) { self.ents.free(); if self.index.len > 0 { free(self.index); } self.index = null; self.len = 0; }
+}
+
+// ---- arena --------------------------------------------------------------------------
+// Bump allocation for things that die together. Memory is zeroed.
+struct ArenaBlock { next: *ArenaBlock, size: i32 }
+struct Arena { head: *ArenaBlock, at: *u8, left: i32, total: i32 }
+impl Arena {
+    fn alloc(self, n: i32) -> *u8 {
+        let need = (n + 7) & -8;
+        if need as u32 > self.left as u32 {
+            if n < 0 || need < 0 { panic("bad size ", n); }
+            let size = max(need + 8, self.total < 1 << 20 ? 32760 : 131064);      // together with the heap's header whole pages, which go back to the system
+            let b = rt_alloc(size) as *ArenaBlock;
+            b.next = self.head; b.size = size;
+            self.head = b; self.at = b as *u8 + 8; self.left = size - 8; self.total += size;
+        }
+        let p = self.at;
+        self.at = p + need;
+        self.left -= need;
+        return p;
+    }
+    fn dup(self, s: str) -> str { let p = self.alloc(s.len); memcopy(p, s, s.len); return slice_of(p, s.len); }
+    fn free(self) {
+        var b = self.head;
+        while b != null { let n = b.next; free(b); b = n; }
+        self.head = null; self.left = 0; self.total = 0;
+    }
+}
+fn arena_new<T>(a: *Arena, like: *T) -> *T { return a.alloc(sizeof(T)) as *T; }       // arena_new(a, null as *Node)
+fn arena_array<T>(a: *Arena, like: *T, n: i32) -> []T {
+    if n < 0 || n > 0x7fffffff / sizeof(T) { panic("bad array size ", n); }
+    return slice_of(a.alloc(n * sizeof(T)) as *T, n);
+}

@@ -1,0 +1,173 @@
+// System calls and the run-time support every program needs. Numbers: spec/os.md.
+import "lib/core.tlw";
+import "lib/heap.tlw";
+import "lib/sys_types.tlw";
+
+
+fn sys_exit(code: i32) { sys(1, code); }
+fn sys_write(h: i32, s: str) -> i32 { return sys(2, h, s); }
+fn sys_read(h: i32, buf: []u8) -> i32 { return sys(3, h, buf); }
+// A pipe may take less than everything at once; 0 or an error.
+fn write_all(h: i32, s: str) -> i32 {
+    var n = 0;
+    while n < s.len { let k = sys_write(h, s[n..]); if k <= 0 { return k < 0 ? k : Err.NoSpace; } n += k; }
+    return 0;
+}
+fn time_ms() -> i32 { return sys(6); }
+fn time_us() -> i32 { return sys(7); }
+fn clock(out: *[2]i32) { sys(8, out); }
+fn sleep(ms: i32) { sys(9, ms); }
+fn yield() { sys(10); }
+fn random() -> u32 { return sys(11) as u32; }
+fn log(s: str) { sys(13, s); }
+
+fn file_open(path: str, mode: i32) -> i32 { return sys(20, path, mode); }
+fn file_close(h: i32) { sys(21, h); }
+fn file_seek(h: i32, pos: i32, whence: i32) -> i32 { return sys(22, h, pos, whence); }
+fn file_stat(path: str, out: *Stat) -> i32 { return sys(23, path, out); }
+fn file_mkdir(path: str) -> i32 { return sys(24, path); }
+fn file_remove(path: str) -> i32 { return sys(25, path); }
+fn file_rename(from: str, to: str) -> i32 { return sys(26, from, to); }
+fn file_sync() { sys(28); }
+fn chdir(path: str) -> i32 { return sys(37, path); }
+fn getcwd(buf: []u8) -> str { return buf[..max(sys(38, buf), 0)]; }
+fn file_exists(path: str) -> bool { var st: Stat; return file_stat(path, &st) >= 0; }
+
+// Whole file, or an empty slice with *err < 0. The caller frees the result.
+fn file_read(path: str, err: *i32) -> []u8 {
+    var st: Stat;
+    var r = file_stat(path, &st);
+    var buf: []u8;
+    if r >= 0 && st.kind != 1 { r = Err.IsDir; }
+    if r >= 0 {
+        let h = file_open(path, 1);
+        if h < 0 { r = h; } else {
+            buf = new [st.size]u8;
+            var n = 0;
+            while n < buf.len { let k = sys_read(h, buf[n..]); if k <= 0 { break; } n += k; }
+            buf = buf[..n];
+            file_close(h);
+            r = 0;
+        }
+    }
+    if err != null { *err = r; }
+    return buf;
+}
+// Replaces the file; 0 or an error. An old one is lost only once the new one is complete, whatever happens
+// (a full disk, no power): it is written beside it first and then takes its place in one step.
+fn file_write(path: str, data: []u8) -> i32 {
+    var st: Stat;
+    let there = file_stat(path, &st) >= 0;
+    if there && st.kind == 1 && st.size > 0 {
+        var tmp: StrBuf;
+        format(&tmp, path[..str_rfind_char(path, '/') + 1], ".saving-", sys(35));
+        var r = _file_put(tmp.str(), data);
+        if r >= 0 { r = file_rename(tmp.str(), path); }
+        if r < 0 { file_remove(tmp.str()); }
+        tmp.free();
+        // Else somebody has it open, or there are as many files as there can be but room for these bytes.
+        var d: DiskInfo;
+        if r >= 0 || (r == Err.NoSpace && (disk_info(path, &d) < 0 || d.free_kb < data.len / 1024 + 64)) { return r; }
+    }
+    let r = _file_put(path, data);
+    if r < 0 && !there { file_remove(path); }
+    return r;
+}
+fn _file_put(path: str, data: []u8) -> i32 {
+    let h = file_open(path, 2);
+    if h < 0 { return h; }
+    var n = 0;
+    while n < data.len { let k = sys_write(h, data[n..]); if k <= 0 { file_close(h); return k < 0 ? k : Err.NoSpace; } n += k; }
+    file_close(h);
+    return 0;
+}
+struct DirEntry { name: str, dir: bool }
+// Names in a directory, sorted, directories first. Free with dir_free.
+fn dir_list(path: str, out: *Vec<DirEntry>) -> i32 {
+    var need = sys(27, path, 0, 0);
+    if need < 0 { return need; }
+    var buf: []u8;
+    loop {
+        buf = new [need + 256]u8;
+        need = sys(27, path, buf);
+        if need <= buf.len { break; }
+        free(buf);                                           // more names came meanwhile
+    }
+    var i = 0;
+    while i < need && i < buf.len {
+        var j = i + 1;
+        while buf[j] != 0 { j++; }
+        out.push(DirEntry { name: str_dup(buf[i + 1..j]), dir: buf[i] == 2 });
+        i = j + 1;
+    }
+    free(buf);
+    sort(out.items(), _dir_less);
+    return 0;
+}
+fn _dir_less(a: *DirEntry, b: *DirEntry) -> bool { return a.dir != b.dir ? a.dir : str_cmp(a.name, b.name) < 0; }
+fn dir_free(v: *Vec<DirEntry>) { for &e in v.items() { free(e.name); } v.free(); }
+
+fn proc_spawn(path: str, args: []str, stdin: i32, stdout: i32) -> i32 { return sys(30, path, args, stdin, stdout); }
+fn proc_wait(pid: i32) -> i32 { return sys(31, pid); }
+fn proc_kill(pid: i32) -> i32 { return sys(32, pid); }
+fn pipe(out: *[2]i32) -> i32 { return sys(33, out); }
+fn pipe_ready(h: i32) -> i32 { return sys(36, h); }                          // bytes that can be read now; Err.Closed at the end
+fn proc_job(pid: i32, what: i32) -> i32 { return sys(39, pid, what); }        // Job.*, see spec/os.md
+fn proc_list(out: []ProcInfo) -> i32 { return min(sys(34, out.ptr, out.len), out.len); }
+fn disk_info(path: str, out: *DiskInfo) -> i32 { return sys(29, path, out); }
+fn sys_info(out: *SysInfo) { sys(56, out); }
+// A terminal marks its pipes with its size: columns | rows << 16. 0 = not a terminal.
+fn handle_copy(from: i32, to: i32) -> i32 { return sys(58, from, to); }        // `to` becomes the same as `from` (-1: is closed)
+fn pipe_mark(h: i32, value: i32) -> i32 { return sys(57, h, value); }
+
+// ---- the computer around this one, see spec/os.md ----
+// Files that were dropped on a window or chosen after host_ask. The name may be a path ("folder/a.txt"; a folder
+// ends with "/"). While drop_next returns 0 and left + coming is not 0, there is more on its way.
+fn drop_next(name: []u8, out: *DropInfo) -> i32 { return sys(14, name, out); }
+fn drop_read(at: i32, buf: []u8) -> i32 { return sys(15, at, buf); }
+fn drop_done() { sys(16); }
+fn host_ask(kind: i32) -> i32 { return sys(17, kind); }                        // the user chooses: 1 files, 2 a folder, 3 one file
+// Hands a file to the user: first its name (0), then its bytes in any number of parts (1), then the end (2; 3 = never mind).
+fn host_give(what: i32, data: []u8) -> i32 { return sys(18, what, data); }
+fn host_screen(what: i32) -> i32 { return sys(19, what); }                     // HostDo.* or -1; -> HostIs bits
+
+// ---- the desktop ----
+fn notify(text: str) -> i32 { return sys(65, text); }                          // "title\nmore\npath to open on a click"
+fn note_take(buf: []u8) -> i32 { return sys(66, buf); }
+fn screen_copy(x: i32, y: i32, w: i32, h: i32, to: *u32) -> i32 { return sys(67, x, y, w, h, to); }
+fn file_watch(slot: i32, path: str) -> i32 { return sys(68, slot, path); }     // Ev.Files (x: slot) when something in this directory changes
+fn desk_set(n: i32, win: i32) -> i32 { return sys(69, n, win); }                   // -1: which one is shown | how many << 8; n, 0: show n; n, win: bring win there
+fn win_zone(win: i32, zone: i32) -> i32 { return sys(72, win, zone); }         // WinZone.*
+fn win_rect(win: i32, out: *[4]i32) -> i32 { return sys(73, win, out); }       // x, y, width, height with its frame
+// A page that the browser outside shows, seen through a hole in a window. Err.NotFound: there is none
+fn win_hole(win: i32, x: i32, y: i32, w: i32, h: i32) -> i32 { return sys(74, win, x, y, w, h); }     // w = 0: closes it
+fn outside_name(buf: []u8) -> i32 { return sys(75, buf.ptr, buf.len); }        // the name of that page: its length, 0 = none
+fn code_mem(what: i32, a: i32, b: i32) -> i32 { return sys(59, what, a, b); }  // memory for instructions made at run time
+
+// ---- standard output ------------------------------------------------------------------
+var _out: StrBuf;
+fn rt_out() -> *StrBuf { return &_out; }
+fn rt_out_done() { write_all(1, _out.str()); _out.clear(); }
+// Must work without memory: the message goes to a fixed buffer, which looks like a heap block
+// (8 bytes of header) in case a very long message makes it grow.
+var _last_words: [260]u32;
+var _dying: bool;
+fn rt_panic_begin(at: str) -> *StrBuf {
+    if _dying { sys(12, "ran into trouble while reporting trouble"); }
+    _dying = true;
+    _out = StrBuf { data: (&_last_words[2]) as *u8, cap: 1024 };
+    _out.add(at);
+    return &_out;
+}
+fn rt_panic_end() { sys(12, _out.str()); loop { sys_exit(101); } }
+
+fn rt_pages(bytes: i32) -> *u8 { return sys(4, bytes) as *u8; }
+fn rt_pages_free(p: *u8) { sys(5, p); }
+
+// Upper end of this program's stack (a conservative collector scans up to here).
+asm fn stack_top() -> i32 {
+    lw a0, 4(tp)
+    ret
+}
+
+fn rt_start(args: []str) { sys_exit(main(args)); }

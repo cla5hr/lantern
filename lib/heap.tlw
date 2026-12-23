@@ -1,0 +1,72 @@
+// The heap, shared by programs and the kernel. The importer supplies rt_pages (zeroed
+// page blocks from the layer below, null if none) and rt_pages_free.
+// Size classes with free lists. Each block has an 8-byte header holding its class (or,
+// for big blocks, 255). Everything handed out is zeroed.
+struct _Free { mark: i32, next: *_Free }             // mark -1 is no class: freeing it again is noticed
+var _bins: [48]*_Free;
+var _chunk: *u8;
+var _chunk_left: i32;
+var heap_bytes: i32;             // in use, for curiosity
+// Asked for n bytes when the memory is full. true: some was given back, try once more. It may also never return.
+var rt_full: fn(i32) -> bool;
+
+fn _class(n: i32) -> i32 {       // 16-byte steps to 256, then 4 steps per doubling to 64K
+    if n <= 256 { return (n - 1) >> 4; }
+    let b = 31 - clz(n - 1);
+    return 16 + (b - 8) * 4 + (((n - 1) >> (b - 2)) & 3);
+}
+fn _class_size(c: i32) -> i32 {
+    if c < 16 { return (c + 1) << 4; }
+    let b = 8 + (c - 16) / 4;
+    return (5 + (c - 16) % 4) << (b - 2);
+}
+fn rt_alloc(n: i32) -> *u8 {
+    let need = n + 8;
+    if need as u32 > 65536 {                          // or a size that ran over or is negative: there is no memory for that
+        var p = rt_pages(need);
+        if p == null && rt_full != null && rt_full(n) { p = rt_pages(need); }
+        if p == null { panic("out of memory (", n, " bytes)"); }
+        mem_hint(p, 0, 3);
+        *(p as *i32) = 255; *(p as *i32 + 1) = need;
+        mem_hint(p, 0, 4);
+        heap_bytes += need;
+        mem_hint(p + 8, n, 1);
+        return p + 8;
+    }
+    mem_hint(null, 0, 3);
+    let c = _class(need);
+    let size = _class_size(c);
+    var p = _bins[c] as *u8;
+    if p != null { _bins[c] = (p as *_Free).next; }
+    else {
+        if _chunk_left < size {
+            var q = rt_pages(262144);
+            if q == null && rt_full != null { mem_hint(null, 0, 4); if rt_full(n) { q = rt_pages(262144); } mem_hint(null, 0, 3); }
+            if q == null { panic("out of memory (", n, " bytes)"); }
+            _chunk = q;
+            _chunk_left = 262144;
+        }
+        p = _chunk;
+        _chunk += size;
+        _chunk_left -= size;
+    }
+    *(p as *i32) = c; *(p as *i32 + 1) = n;
+    memfill(p + 8, 0, size - 8);
+    heap_bytes += size;
+    mem_hint(null, 0, 4);
+    mem_hint(p + 8, n, 1);
+    return p + 8;
+}
+fn rt_free(p: *u8) {
+    if p == null { return; }
+    mem_hint(p, 0, 2);
+    mem_hint(null, 0, 3);
+    let h = p - 8;
+    let c = *(h as *i32);
+    if c == 255 { heap_bytes -= *(h as *i32 + 1); mem_hint(null, 0, 4); rt_pages_free(h); return; }
+    if c < 0 || c >= 48 { panic("free of a bad pointer ", p); }
+    heap_bytes -= _class_size(c);
+    *(h as *_Free) = _Free { mark: -1, next: _bins[c] };
+    _bins[c] = h as *_Free;
+    mem_hint(null, 0, 4);
+}

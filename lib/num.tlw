@@ -1,0 +1,322 @@
+// Exact conversion between f64 and decimal text, using small big-integers.
+// f64_to_str prints the shortest digits that read back as the same number, laid out as
+// JavaScript does. str_to_f64 rounds correctly for any input length.
+
+struct _Big { n: i32, w: [84]u32 }          // little endian, enough for about 2690 bits
+
+fn _big_set(b: *_Big, v: u32) { b.n = v != 0 ? 1 : 0; b.w[0] = v; }
+fn _big_mul(b: *_Big, m: u32, add: u32) {   // b = b*m + add
+    var c = add;
+    let p = &b.w[0];
+    for i in 0..b.n {
+        let lo = p[i] * m;
+        let hi = mulhu(p[i], m);
+        let s = lo + c;
+        p[i] = s;
+        c = hi + (s < lo ? 1 : 0);
+    }
+    if c != 0 { b.w[b.n] = c; b.n++; }
+}
+fn _big_shl(b: *_Big, k: i32) {
+    if b.n == 0 { return; }
+    let ws = k >> 5;
+    let bs = k & 31;
+    if bs != 0 {
+        var c: u32 = 0;
+        for i in 0..b.n { let v = b.w[i]; b.w[i] = (v << bs) | c; c = v >> (32 - bs); }
+        if c != 0 { b.w[b.n] = c; b.n++; }
+    }
+    if ws != 0 {
+        for var i = b.n - 1; i >= 0; i-- { b.w[i + ws] = b.w[i]; }
+        for i in 0..ws { b.w[i] = 0; }
+        b.n += ws;
+    }
+}
+fn _big_cmp(a: *_Big, b: *_Big) -> i32 {
+    if a.n != b.n { return a.n - b.n; }
+    for var i = a.n - 1; i >= 0; i-- { if a.w[i] != b.w[i] { return a.w[i] < b.w[i] ? -1 : 1; } }
+    return 0;
+}
+fn _big_sub(a: *_Big, b: *_Big) {           // a -= b, a >= b
+    var br: u32 = 0;
+    for i in 0..a.n {
+        let x = a.w[i];
+        let y: u32 = i < b.n ? b.w[i] : 0;
+        let d = x - y;
+        let e = d - br;
+        br = (x < y ? 1 : 0) + (d < br ? 1 : 0);
+        a.w[i] = e;
+    }
+    while a.n > 0 && a.w[a.n - 1] == 0 { a.n--; }
+}
+fn _big_add(r: *_Big, a: *_Big, b: *_Big) { // r = a + b
+    let n = max(a.n, b.n);
+    var c: u32 = 0;
+    for i in 0..n {
+        let x: u32 = i < a.n ? a.w[i] : 0;
+        let y: u32 = i < b.n ? b.w[i] : 0;
+        let s = x + y;
+        let t = s + c;
+        c = (s < x ? 1 : 0) + (t < s ? 1 : 0);
+        r.w[i] = t;
+    }
+    r.n = n;
+    if c != 0 { r.w[n] = c; r.n = n + 1; }
+}
+fn _big_pow10(b: *_Big, e: i32) {           // b *= 10^e
+    var k = e;
+    while k >= 9 { _big_mul(b, 1000000000, 0); k -= 9; }
+    while k > 0 { _big_mul(b, 10, 0); k--; }
+}
+fn _big_copy(d: *_Big, s: *_Big) { d.n = s.n; memcopy(&d.w[0], &s.w[0], s.n * 4); }
+
+const _POW10: [23]f64 = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+// Shortest digits of v > 0 (finite) into out (at least 17 bytes).
+// Returns the count; *point = position of the decimal point relative to the digits.
+fn f64_digits(v: f64, out: *u8, point: *i32) -> i32 {
+    if v < 4294967296.0 && floor(v) == v {  // small integers need no big numbers
+        var t: [10]u8;
+        var n = 0;
+        var x = v as u32;
+        while x != 0 { t[n] = '0' + x % 10; x /= 10; n++; }
+        *point = n;
+        var z = 0;
+        while t[z] == '0' { z++; }
+        for i in z..n { out[n - 1 - i] = t[i]; }
+        return n - z;
+    }
+    if v >= 1e-5 && v < 1e15 {              // few digits: some small power of ten makes it a whole number
+        for i in 1..20 {
+            let w = rint(v * _POW10[i]);
+            if w > 1e15 { break; }
+            if w / _POW10[i] == v { let n = _digits_of(w, out); *point = n - i; var k = n; while out[k - 1] == '0' { k--; } return k; }
+        }
+    }
+    let hi = f64_hi(v);
+    let lo = f64_lo(v);
+    var e = (hi >> 20 & 0x7ff) as i32;
+    var mh = hi & 0xfffff;
+    if e == 0 { e = 1; } else { mh |= 0x100000; }
+    e -= 1075;                              // v = m * 2^e
+    let even = (lo & 1) == 0;
+    let edge = lo == 0 && mh == 0x100000 && e > -1074;    // gap below is half as wide
+    var r: _Big; var s: _Big; var mp: _Big; var mm: _Big; var t: _Big;
+    r.n = 2; r.w[0] = lo; r.w[1] = mh; while r.n > 0 && r.w[r.n - 1] == 0 { r.n--; }
+    _big_set(&s, 1); _big_set(&mp, 1); _big_set(&mm, 1);
+    let x = edge ? 2 : 1;
+    if e >= 0 { _big_shl(&r, e + x); _big_shl(&s, x); _big_shl(&mp, e + x - 1); _big_shl(&mm, e); }
+    else { _big_shl(&r, x); _big_shl(&s, x - e); _big_shl(&mp, x - 1); }
+    // estimate k = ceil(log10(v)); fix it up below if it is one too small
+    let bits = (mh != 0 ? 64 - clz(mh) : 32 - clz(lo)) + e;
+    var k = ceil((bits - 1) * 0.30102999566398114 - 1e-9) as i32;
+    if k >= 0 { _big_pow10(&s, k); } else { _big_pow10(&r, -k); _big_pow10(&mp, -k); _big_pow10(&mm, -k); }
+    _big_add(&t, &r, &mp);
+    let c = _big_cmp(&t, &s);
+    if c > 0 || (c == 0 && even) { k++; } else { _big_mul(&r, 10, 0); _big_mul(&mp, 10, 0); _big_mul(&mm, 10, 0); }
+    *point = k;
+    var n = 0;
+    loop {
+        var d = 0;
+        while _big_cmp(&r, &s) >= 0 { _big_sub(&r, &s); d++; }
+        let a = _big_cmp(&r, &mm);
+        let low = a < 0 || (a == 0 && even);
+        _big_add(&t, &r, &mp);
+        let b = _big_cmp(&t, &s);
+        let high = b > 0 || (b == 0 && even);
+        if !low && !high {
+            out[n] = '0' + d; n++;
+            _big_mul(&r, 10, 0); _big_mul(&mp, 10, 0); _big_mul(&mm, 10, 0);
+            continue;
+        }
+        if low && high { _big_shl(&r, 1); let h = _big_cmp(&r, &s); if h > 0 || (h == 0 && (d & 1) == 1) { d++; } }
+        else if high { d++; }
+        out[n] = '0' + d; n++;
+        break;
+    }
+    // a final digit of 10 can carry
+    var i = n - 1;
+    while i > 0 && out[i] > '9' { out[i] = '0'; out[i - 1] += 1; i--; }
+    if out[0] > '9' { out[0] = '1'; *point = k + 1; n = 1; }
+    while n > 1 && out[n - 1] == '0' { n--; }
+    return n;
+}
+
+fn _digits_of(w: f64, out: *u8) -> i32 {     // decimal digits of a whole number, 0 < w < 2^53
+    var t: [16]u8;
+    var k = 16;
+    var hi = floor(w / 1e8) as u32;
+    var lo = (w - hi as f64 * 1e8) as u32;
+    while hi != 0 && k > 8 { k--; t[k] = '0' + lo % 10; lo /= 10; }
+    if hi != 0 { lo = hi; }
+    while lo != 0 { k--; t[k] = '0' + lo % 10; lo /= 10; }
+    memcopy(out, &t[0] + k, 16 - k);
+    return 16 - k;
+}
+// Exact digits of v > 0, rounded half up: n significant ones, or (fixed) those down to n places
+// after the point. Returns the count, which may be 0; *point as above. out: n + 23 bytes.
+fn f64_exact(v: f64, fixed: bool, n: i32, out: *u8, point: *i32) -> i32 {
+    if fixed && n <= 15 {                   // the product is close enough unless it lies near a tie
+        let p = v * _POW10[n];
+        if p < 4503599627370496.0 {
+            let q = floor(p);
+            let d = p - q - 0.5;
+            if abs(d) > p * 2.3e-16 + 1e-300 {
+                let w = d > 0.0 ? q + 1.0 : q;
+                if w == 0.0 { *point = -n; return 0; }
+                let k = _digits_of(w, out);
+                *point = k - n;
+                return k;
+            }
+        }
+    }
+    let hi = f64_hi(v);
+    let lo = f64_lo(v);
+    var e = (hi >> 20 & 0x7ff) as i32;
+    var mh = hi & 0xfffff;
+    if e == 0 { e = 1; } else { mh |= 0x100000; }
+    e -= 1075;
+    var r: _Big; var s: _Big;
+    r.n = 2; r.w[0] = lo; r.w[1] = mh; while r.n > 0 && r.w[r.n - 1] == 0 { r.n--; }
+    _big_set(&s, 1);
+    if e >= 0 { _big_shl(&r, e); } else { _big_shl(&s, -e); }
+    let bits = (mh != 0 ? 64 - clz(mh) : 32 - clz(lo)) + e;
+    var k = ceil((bits - 1) * 0.30102999566398114 - 1e-9) as i32;
+    if k >= 0 { _big_pow10(&s, k); } else { _big_pow10(&r, -k); }
+    if _big_cmp(&r, &s) >= 0 { k++; _big_mul(&s, 10, 0); }         // now 0.1 <= r / s < 1
+    let cnt = fixed ? k + n : n;
+    *point = k;
+    if cnt < 0 { return 0; }
+    for i in 0..cnt {
+        _big_mul(&r, 10, 0);
+        var d = 0;
+        while _big_cmp(&r, &s) >= 0 { _big_sub(&r, &s); d++; }
+        out[i] = '0' + d;
+    }
+    _big_shl(&r, 1);
+    if _big_cmp(&r, &s) < 0 { return cnt; }
+    var i = cnt - 1;
+    while i >= 0 && out[i] == '9' { out[i] = '0'; i--; }
+    if i >= 0 { out[i] += 1; return cnt; }
+    *point = k + 1;                         // 99…9 became 100…0
+    out[0] = '1';
+    for j in 1..cnt { out[j] = '0'; }
+    if fixed { if cnt > 0 { out[cnt] = '0'; } return cnt + 1; }
+    return cnt;
+}
+
+// Writes at most 25 bytes, returns the length.
+fn f64_to_str(v: f64, out: *u8) -> i32 {
+    var p = 0;
+    if v != v { out[0] = 'N'; out[1] = 'a'; out[2] = 'N'; return 3; }
+    var x = v;
+    if x < 0.0 { out[0] = '-'; p = 1; x = -x; }
+    if x == 0.0 { out[0] = '0'; return 1; }
+    if x > 1.7976931348623157e308 { memcopy(out + p, "Infinity", 8); return p + 8; }
+    var d: [20]u8;
+    var pt = 0;
+    let n = f64_digits(x, &d[0], &pt);
+    if pt > 21 || pt < -5 {
+        out[p] = d[0]; p++;
+        if n > 1 { out[p] = '.'; p++; for i in 1..n { out[p] = d[i]; p++; } }
+        out[p] = 'e'; p++;
+        var e = pt - 1;
+        out[p] = e < 0 ? '-' : '+'; p++;
+        e = abs(e);
+        if e >= 100 { out[p] = '0' + e / 100; p++; }
+        if e >= 10 { out[p] = '0' + e / 10 % 10; p++; }
+        out[p] = '0' + e % 10; p++;
+        return p;
+    }
+    if pt <= 0 { out[p] = '0'; out[p + 1] = '.'; p += 2; for i in pt..0 { out[p] = '0'; p++; } }
+    for i in 0..n { if i == pt && i > 0 { out[p] = '.'; p++; } out[p] = d[i]; p++; }
+    for i in n..pt { out[p] = '0'; p++; }
+    return p;
+}
+
+// Reads a decimal number at the start of s: digits, optional fraction and exponent, no
+// sign. *used gets the number of bytes consumed (0 = not a number).
+fn str_to_f64(s: []u8, used: *i32) -> f64 {
+    var i = 0;
+    var big: _Big;
+    var nd = 0;          // significant digits kept
+    var drop = 0;        // digits dropped before the point
+    var frac = 0;        // digits kept after the point
+    var any = false;
+    var sticky = false;
+    var small = 0.0;
+    var dot = false;
+    var acc: u32 = 0; var cnt = 0;
+    while i < s.len {
+        let c = s[i];
+        if c == '.' && !dot { dot = true; i++; continue; }
+        if c < '0' || c > '9' { break; }
+        any = true;
+        i++;
+        if nd == 0 && c == '0' { if dot { frac++; } continue; }
+        if nd >= 780 { if c != '0' { sticky = true; } if !dot { drop++; } continue; }
+        nd++;
+        if nd <= 15 { small = small * 10.0 + (c - '0'); }
+        acc = acc * 10 + (c - '0'); cnt++;
+        if cnt == 9 { _big_mul(&big, 1000000000, acc); acc = 0; cnt = 0; }
+        if dot { frac++; }
+    }
+    if !any { *used = 0; return 0.0; }
+    var ex = 0;
+    if i < s.len && (s[i] | 32) == 'e' {
+        var j = i + 1;
+        var neg = false;
+        if j < s.len && (s[j] == '+' || s[j] == '-') { neg = s[j] == '-'; j++; }
+        if j < s.len && s[j] >= '0' && s[j] <= '9' {
+            while j < s.len && s[j] >= '0' && s[j] <= '9' { if ex < 100000 { ex = ex * 10 + (s[j] - '0'); } j++; }
+            if neg { ex = -ex; }
+            i = j;
+        }
+    }
+    *used = i;
+    if nd == 0 { return 0.0; }
+    let e10 = ex - frac + drop;
+    if nd <= 15 && abs(e10) <= 22 { return e10 >= 0 ? small * _POW10[e10] : small / _POW10[-e10]; }
+    if nd + e10 > 310 { return 1.0 / 0.0; }
+    if nd + e10 < -326 { return 0.0; }
+    var m: u32 = 1;
+    for k in 0..cnt { m *= 10; }
+    if cnt > 0 { _big_mul(&big, m, acc); }
+    // value = big * 10^e10 = num / den; find 64 quotient bits
+    var den: _Big;
+    _big_set(&den, 1);
+    if e10 >= 0 { _big_pow10(&big, e10); } else { _big_pow10(&den, -e10); }
+    let bn = big.n * 32 - clz(big.w[big.n - 1]);
+    let bd = den.n * 32 - clz(den.w[den.n - 1]);
+    var sh = 64 - (bn - bd);                // quotient gets 64 or 65 bits
+    if sh >= 0 { _big_shl(&big, sh); } else { _big_shl(&den, -sh); }
+    // long division, one 32-bit digit at a time by shift and subtract
+    var qh: u32 = 0; var ql: u32 = 0; var over = false;
+    _big_shl(&den, 64);
+    for b in 0..65 {
+        let one = _big_cmp(&big, &den) >= 0;
+        if one { _big_sub(&big, &den); }
+        if (qh >> 31) != 0 { over = true; }
+        qh = (qh << 1) | (ql >> 31);
+        ql = (ql << 1) | (one ? 1 : 0);
+        _big_shl(&big, 1);
+    }
+    if big.n > 0 { sticky = true; }
+    var e2 = -sh;                           // value = q * 2^e2
+    if over { if (ql & 1) != 0 { sticky = true; } ql = (ql >> 1) | (qh << 31); qh = (qh >> 1) | 0x80000000; e2++; }
+    // q now has its top bit at 63 or below
+    while (qh >> 31) == 0 { qh = (qh << 1) | (ql >> 31); ql <<= 1; e2--; }
+    // keep 53 bits, fewer for subnormals
+    var cut = 11;
+    let top = e2 + 63;                      // exponent of the leading bit
+    if top < -1022 { cut += -1022 - top; }
+    if cut > 64 { return 0.0; }
+    var half = false; var rest = sticky;
+    for k in 0..cut { if half { rest = true; } half = (ql & 1) != 0; ql = (ql >> 1) | (qh << 31); qh >>= 1; }
+    if half && (rest || (ql & 1) != 0) { ql++; if ql == 0 { qh++; } }
+    var be = top < -1022 ? 0 : top + 1023;
+    if be == 0 { if qh >= 0x100000 { be = 1; } }
+    else if qh >= 0x200000 { qh >>= 1; be++; }
+    if be >= 2047 { return 1.0 / 0.0; }
+    return f64_make(ql, (qh & 0xfffff) | ((be as u32) << 20));
+}
