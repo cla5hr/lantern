@@ -115,7 +115,7 @@ Sound.prototype.set = function (i, wave, vol, hz16) {
   v.gain.gain.setTargetAtTime(vol / 255 * (wave === 1 || wave === 4 ? 1 : 0.5), t, 0.004);
 };
 
-// cfg: {outside: {url, name} of a page to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
+// cfg: {outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
 function start(cfg) {
   var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
   var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer; unit: display pixels to one of ours
@@ -146,7 +146,7 @@ function start(cfg) {
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
       onPower: function (mode) { if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
       onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
-      onWake: wake, outside: cfg.outside ? cfg.outside.name : null, onHole: onHole, onFile: files ? offer : null, onAsk: files ? choose : null, onScreen: screen
+      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files ? offer : null, onAsk: files ? choose : null, onScreen: screen
     };
     machine = null;
     while (!machine) { // first without the translator, then with less and less memory
@@ -161,24 +161,21 @@ function start(cfg) {
     api.machine = machine; api.store = store; unsaved = false; look();
     wake();
   }
-  // A page of the browser outside in one of our windows (cfg.outside, from the helper in relay/). It lies on the canvas and
+  // A page of the browser outside in one of our windows (one of cfg.outside, from the helper in relay/). It lies on the canvas and
   // is cut to the parts that no window of ours covers, so there the pointer goes to it by itself, and elsewhere to us.
   // (The other way round, a hole cut into the canvas above it, looks the same, but browsers then keep the clicks from it.)
   var hole = null;
   function onHole(h) {
     var r, k, f, p, i;
-    if (!h) {
-      if (hole) { document.body.removeChild(hole.frame); hole = null; home(); }
-      return;
-    }
-    if (!cfg.outside) return;
+    if (hole && (!h || h.page !== hole.page)) { document.body.removeChild(hole.frame); hole = null; home(); }
+    if (!h || !cfg.outside || !cfg.outside[h.page]) return;
     if (!hole) {
       f = document.createElement('iframe');
-      f.title = cfg.outside.name; f.allow = 'autoplay; fullscreen; gamepad; cross-origin-isolated';
+      f.title = cfg.outside[h.page].name; f.allow = 'autoplay; fullscreen; gamepad; cross-origin-isolated';
       f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock allow-downloads'); // it can't lead the page around it away
       f.style.cssText = 'position: fixed; border: 0; background: #000';
-      hole = { frame: f, has: false, ready: false, back: 0, kept: false }; // kept: the user took the keyboard back with Ctrl+Alt+L
-      f.src = cfg.outside.url;
+      hole = { frame: f, page: h.page, has: false, ready: false, back: 0, kept: false }; // kept: the user took the keyboard back with Ctrl+Alt+L
+      f.src = cfg.outside[h.page].url;
       f.addEventListener('load', function () { if (!hole) return; hole.ready = true; there(); });
       document.body.appendChild(f);
     }
@@ -195,7 +192,7 @@ function start(cfg) {
   function there() {
     setTimeout(function () {
       if (!hole || !hole.has || hole.kept || hole.frame.style.visibility === 'hidden') return;
-      hole.frame.focus(); if (hole.ready) hole.frame.contentWindow.postMessage('lantern: yours', new URL(cfg.outside.url).origin);
+      hole.frame.focus(); if (hole.ready) hole.frame.contentWindow.postMessage('lantern: yours', new URL(cfg.outside[hole.page].url).origin);
     }, 120);
   }
   function home() { if (hole) { hole.back = now(); if (document.activeElement === hole.frame) hole.frame.blur(); } if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); } // the keyboard comes back to us

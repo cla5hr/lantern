@@ -1,10 +1,10 @@
 # Status
 
-Updated 2026-12-23.
+Updated 2026-12-24.
 
 ## In short
-- Everything in the README works and was seen in a real browser. Last complete run, 23 December 18:28: `node tests/run.js`, 99 of 99 test programs in 328 s.
-- Not tried: sound by ear, a real phone, Safari and Firefox, a real game in the window Porthole.
+- Everything in the README works and was seen in a real browser. Last complete run, 24 December 12:05: `node tests/run.js`, 99 of 99 test programs in 208 s.
+- Not tried: sound by ear, a real phone, Safari and Firefox.
 
 ## Joined (23 December, morning)
 - All nine parts are joined into one page of 3.6 MB (the system disk is packed with deflate, `host/inflate.js`).
@@ -51,8 +51,17 @@ Updated 2026-12-23.
   clicks from a page of another process); it has an origin of its own on the next port of 127.0.0.1 (not `localhost`: that would be a foreign site, whose storage browsers limit); it is
   shown unchanged, inside a small page of ours that listens for Ctrl+Alt+L and stands in for `showDirectoryPicker`, which browsers refuse in frames.
 - Seen in a real browser with a stand-in of our own (`tests/host/porthole`): graphics card, threads' shared memory, keys, clicks, holding the pointer, choosing a folder, moving, covering,
-  putting away, closing with a question. Never tried with a real game: the user has one on another computer.
+  putting away, closing with a question.
 - Repaired on the way: a "resize" message without a new size wiped the screen; games did not pause when another browser tab was in front.
+
+## A shelf for the window (24 December)
+- Porthole shows a list: `node relay/relay.js --shelf FOLDER`, every folder in it is one thing. `--game FOLDER` is still there for a single one. `win_hole` and `outside_name` carry the number of
+  the page (no new system calls), port 0x92 chooses it.
+- Decisions: one open at a time, going back to the list closes it; a port for each, remembered in `ports.json` on the shelf, because what browsers save hangs on it, and so that nothing
+  new inherits the saves of something old; a port that is taken leaves its thing out instead of moving it; Chrome and Firefox get `credentialless` instead of `require-corp` for the shelf's pages.
+- A real, big game was played in it in Chrome (`CLAUDE.md`, last section).
+- Repaired on the way: a name of more than 64 bytes (21 letters of some alphabets) ended Porthole with an error.
+- The book was not changed: it describes the window with a single game, which still works.
 
 ## If the work is interrupted
 - `build/lantern.html` is built from the present sources; `build/lantern-milestone-3.html` is the version before the review.

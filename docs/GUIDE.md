@@ -68,20 +68,24 @@ nor Lantern.
 
 Because the address differs from the file's, Lantern has another, empty disk there.
 
-## A game of your own, in a window
+## Your own games and programs, in a window
 
-The helper can also show something Lantern can't run itself: a game made for browsers that lies in a folder of your computer.
+The helper can also show something Lantern can't run itself: games and other programs made for browsers that lie in folders of your computer.
 
 ```
-node relay/relay.js --game FOLDER
+node relay/relay.js --shelf FOLDER
 ```
 
-`FOLDER` holds `host.html` or `index.html` and everything that belongs to it (another first page: `--start PAGE.html`); the window is
-called like the folder, or as `--name` or the file `name.txt` in it say. Open Lantern at the address the helper prints, start "Porthole" and press
-Open. The browser around Lantern runs the game, with the graphics card, and lays it into the window. Click into the picture to
-play; Ctrl+Alt+L gives the mouse and the keyboard back. The files stay where they are and are only read. The game gets an address of
-its own (the next port), so it can't touch Lantern or its files, and nobody but this computer can reach it. What it does with
-the internet is its own affair. No game comes with Lantern.
+`FOLDER` is a shelf: every folder in it holds one such thing, `index.html` or `host.html` and everything that belongs to it. It is called like
+its folder, or as the first line of a file `name.txt` in it says. Open Lantern at the address the helper prints, start "Porthole" and choose from
+the list. The browser around Lantern runs it, with the graphics card, and lays it into the window. Click into the picture to use it; Ctrl+Alt+L
+gives the mouse and the keyboard back, and the X of the window leads back to the list. One is open at a time. New folders are found when the helper starts.
+
+The files stay where they are and are only read. Each thing gets an address of its own (a port, kept in `ports.json` on the shelf), so it can touch
+neither Lantern nor the others, and nobody but this computer can reach it. What browsers save for it hangs on that address: leave `ports.json` where it is.
+What it does with the internet is its own affair; in Chrome and Firefox, fonts, scripts and pictures from there work. Nothing comes with Lantern: a new shelf is empty.
+
+For a single one, `node relay/relay.js --game FOLDER` with its own folder (another first page: `--start PAGE.html`, another name: `--name`).
 
 ## How the layers fit
 

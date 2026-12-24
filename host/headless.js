@@ -9,7 +9,7 @@ function Headless(img, opts) {
   var self = this; opts = opts || {}; this.opts = opts;
   var k = img.kernel, code = new Int32Array(k.bin.buffer.slice(k.bin.byteOffset, k.bin.byteOffset + k.codeBytes));
   this.skip = 0; this.output = []; this.symbols = {}; this.presented = 0; this.sounds = []; this.halted = null; this.power = null; this.cursor = 0; this.clip = null;
-  this.user = opts.user || new Store(131072); this.hole = null; // where a page of the browser outside would show, with opts.outside = its name
+  this.user = opts.user || new Store(131072); this.hole = null; // where a page of the browser outside would show, with opts.outside = the names of such pages
   function now() { return performance.now() + self.skip; }
   this.now = now;
   this.m = new Machine({

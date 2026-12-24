@@ -39,8 +39,9 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x61 | W | wave: 0 square, 1 triangle, 2 saw, 3 noise, 4 sine |
 | 0x62 | W | volume 0–255 (0 stops) |
 | 0x63 | W | frequency in 1/16 Hz; takes effect immediately |
-| 0x90 | R, W | a page that the browser outside can show in a window of ours (started by the helper in `relay/`): length of its name, 0 = none; writing an address copies the name there |
-| 0x91 | W | address of six numbers and a list: bits (1 it is open, 2 its window has the keyboard), x, y, width, height on our screen, then how many rectangles follow (up to 24) that no window covers, each x, y, width, height. The browser lays the page over our screen, cut to these |
+| 0x90 | R, W | one of the pages that the browser outside can show in a window of ours (started by the helper in `relay/`), chosen with 0x92: length of its name, 0 = none; writing an address copies the name there |
+| 0x92 | R, W | how many such pages there are; writing a number, from 0, chooses the one for 0x90 |
+| 0x91 | W | address of six numbers and a list: bits (1 it is open, 2 its window has the keyboard, from bit 8 the number of the page), x, y, width, height on our screen, then how many rectangles follow (up to 24) that no window covers, each x, y, width, height. The browser lays the page over our screen, cut to these |
 
 **Input events**: type 1 key down, 2 key up: a = key code, b = character code point (0 if
 none), c = modifiers (1 shift, 2 ctrl, 4 alt, 8 meta, 16 auto-repeat). Type 3 mouse move,
@@ -163,8 +164,8 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 71 | `power(mode)` | 0 off, 1 restart, 2 erase the user's disk and restart |
 | 72 | `win_zone(id, zone)` | puts a window at 1 left, 2 right half, 5, 6, 9, 10 a quarter (one of those + 4 above, + 8 below), 15 everything, 0 where it was, 16 closes it |
 | 73 | `win_rect(id, out: *[4]i32)` | x, y, width, height with its frame |
-| 74 | `win_hole(id, x, y, w, h)` | shows a page of the browser outside in that part of the window (w = 0: closes it). One at a time; -1 = there is no such page |
-| 75 | `outside_name(buf, max)` | the name of that page → its length, 0 = there is none |
+| 74 | `win_hole(id, x, y, w, h, page)` | shows a page of the browser outside, by its number, in that part of the window (w = 0: closes it). One at a time; -1 = there is no such page |
+| 75 | `outside_name(page, buf, max)` | the name of such a page, numbered from 0 → its length, 0 = there are no more |
 
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended

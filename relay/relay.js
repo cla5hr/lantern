@@ -5,6 +5,7 @@
 //   node relay/relay.js [--port 8930] [--page build/lantern.html]
 //   node relay/relay.js --game FOLDER [--start PAGE.html] [--name NAME]     a game for browsers in a window of Lantern (outside.js);
 //                                                                           its name may also stand in FOLDER/name.txt
+//   node relay/relay.js --shelf FOLDER     the same for many: every folder in FOLDER holds one, and the window shows a list
 // It listens on 127.0.0.1 only, serves the page with a random key inside, and carries byte
 // streams for whoever shows that key. Safeguards:
 //   * Host and Origin must be exactly ours (other web sites in the same browser cannot use it,
@@ -18,9 +19,9 @@ var addresses = require('./addresses.js');
 var LIMIT = { lines: 24, perMinute: 900, hello: 10000, connect: 10000, idle: 60000, up: 32 << 20, down: 128 << 20, ahead: 1 << 20, message: 1 << 20 };
 
 function same(a, b) { a = crypto.createHash('sha256').update(String(a)).digest(); b = crypto.createHash('sha256').update(String(b)).digest(); return crypto.timingSafeEqual(a, b); }
-// Puts {relay: {token}} into the page's info block, where host/main.js finds it, and {outside: {url, name}} if there is a game.
+// Puts {relay: {token}} into the page's info block, where host/main.js finds it, and {outside: [{url, name}]} if there is something for the Porthole.
 function withToken(html, token, outside) {
-  var done = false, out = html.replace(/(<script type="application\/json" id="info">)([^<]*)(<\/script>)/, function (m, a, info, b) { info = JSON.parse(info); info.relay = { token: token }; if (outside) info.outside = outside; done = true; return a + JSON.stringify(info).replace(/</g, '\\u003c') + b; });
+  var done = false, out = html.replace(/(<script type="application\/json" id="info">)([^<]*)(<\/script>)/, function (m, a, info, b) { info = JSON.parse(info); info.relay = { token: token }; if (outside && outside.length) info.outside = outside; done = true; return a + JSON.stringify(info).replace(/</g, '\\u003c') + b; });
   if (!done) throw new Error('this page has no info block');
   return out;
 }
@@ -159,7 +160,7 @@ Line.prototype.close = function () { this.stop(); };
 // ---- the server -------------------------------------------------------------------------------------------
 // opts: {port, html}. For tests also: lookup, refuse, nets, ports, ca. done(relay) with {port, token, url, close()}.
 function start(opts, done) {
-  var token = crypto.randomBytes(24).toString('hex'), page = Buffer.from(withToken(opts.html, token, opts.outside)), beside = opts.outside ? new URL(opts.outside.url).origin : null, lines = new Set(), socks = new Set(), recent = [], me = '', nets = null, asked = 0, o = {
+  var token = crypto.randomBytes(24).toString('hex'), page = Buffer.from(withToken(opts.html, token, opts.outside)), beside = (opts.outside || []).map(function (o) { return new URL(o.url).origin; }).join(' '), lines = new Set(), socks = new Set(), recent = [], me = '', nets = null, asked = 0, o = {
     lookup: opts.lookup || dns.lookup, refuse: opts.refuse || function (a) { return addresses.refuse(a) || addresses.own(a, mine()); }, ports: opts.ports || [80, 443], ca: opts.ca
   };
   function mine() { // the networks this computer is part of; asking takes a while, so the answer is kept for ten seconds
@@ -213,25 +214,28 @@ function start(opts, done) {
 module.exports = { start: start, withToken: withToken, badName: badName, frame: frame, LIMIT: LIMIT };
 
 if (require.main === module) {
-  var argv = process.argv.slice(2), file = path.join(__dirname, '../build/lantern.html'), port = 8930, game = null, first = '', name = '', a, bad;
-  function help(code) { console.log('node relay/relay.js [--port 8930] [--page build/lantern.html]\n                    [--game FOLDER [--start PAGE.html] [--name NAME]]\n\n--game: a game for browsers that lies in FOLDER, for the window "Porthole" in Lantern.'); process.exit(code); }
+  var argv = process.argv.slice(2), file = path.join(__dirname, '../build/lantern.html'), port = 8930, game = null, shelf = null, first = '', name = '', a, bad;
+  function help(code) { console.log('node relay/relay.js [--port 8930] [--page build/lantern.html]\n                    [--shelf FOLDER | --game FOLDER [--start PAGE.html] [--name NAME]]\n\n--shelf: games and other programs for browsers, each in a folder of its own in FOLDER, for the window "Porthole" in Lantern.\n--game: only one, which lies in FOLDER itself.'); process.exit(code); }
   function whole(n) { return n > 0 && n < 65535 && n % 1 === 0; }
   while (argv.length) {
     a = argv.shift();
     if (a === '--help') help(0);
     if (!argv.length) help(2);
     if (a === '--port') { port = +argv.shift(); if (!whole(port)) help(2); } else if (a === '--page') file = path.resolve(argv.shift());
-    else if (a === '--game') game = path.resolve(argv.shift()); else if (a === '--start') first = argv.shift(); else if (a === '--name') name = argv.shift(); else help(2);
+    else if (a === '--game') game = path.resolve(argv.shift()); else if (a === '--shelf') shelf = path.resolve(argv.shift()); else if (a === '--start') first = argv.shift(); else if (a === '--name') name = argv.shift(); else help(2);
   }
+  if (shelf && (game || first || name)) help(2);
   if (!fs.existsSync(file)) { console.error('There is no ' + file + ' yet. Build it first: node tools/build.js'); process.exit(1); }
-  if (game && (bad = require('./outside.js').wrong(game, first))) { console.error(bad); process.exit(1); }
+  if (bad = game ? require('./outside.js').wrong(game, first) : shelf ? require('./outside.js').noShelf(shelf) : null) { console.error(bad); process.exit(1); }
   function trouble(port) { return function (e) { console.error(e.code === 'EADDRINUSE' ? 'Port ' + port + ' is taken. Try --port with another number.' : e.message); process.exit(1); }; }
   function run(outside) {
     start({ port: port, html: fs.readFileSync(file, 'utf8'), outside: outside }, function (r) {
-      console.log('Lantern is waiting at ' + r.url + '\nMoth can reach live web sites as long as this window is open.' + (outside ? '\n"' + outside.name + '" is in the window Porthole, from ' + game + '.' : '') + ' Stop with Ctrl+C.');
+      console.log('Lantern is waiting at ' + r.url + '\nMoth can reach live web sites as long as this window is open.' + (outside.length ? '\nIn the window Porthole, from ' + (game || shelf) + ': ' + outside.map(function (o) { return o.name; }).join(', ') + '.' : shelf ? '\nThere is nothing on the shelf ' + shelf + ' yet.' : '') + ' Stop with Ctrl+C.');
     }).on('error', trouble(port));
   }
-  function called() { try { return fs.readFileSync(path.join(game, 'name.txt'), 'utf8').split('\n')[0].trim(); } catch (e) { return ''; } }
-  if (!game) run(null); // the game gets the next port and only this one page around it
-  else require('./outside.js').start({ folder: game, first: first, port: port + 1, page: 'http://127.0.0.1:' + port }, function (o) { run({ url: o.url, name: (name || called() || path.basename(game)).slice(0, 40) }); }).on('error', trouble(port + 1));
+  // what the window shows gets the next ports, and only this one page around it
+  var O = require('./outside.js'), page = 'http://127.0.0.1:' + port;
+  if (game) O.start({ folder: game, first: first, port: port + 1, page: page }, function (o) { run([{ url: o.url, name: (name || O.called(game)).slice(0, 40) }]); }).on('error', trouble(port + 1));
+  else if (shelf) O.startShelf({ folder: shelf, port: port + 1, page: page }, function (list, notes) { notes.forEach(function (t) { console.log(t); }); run(list.map(function (o) { return { url: o.url, name: o.name }; })); });
+  else run([]);
 }

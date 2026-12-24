@@ -65,7 +65,7 @@ A web page can't open network connections, so a small helper does it. It needs [
 
 ```
 node relay/relay.js                     # Moth can now open real web sites
-node relay/relay.js --game FOLDER       # shows a browser game you have, in a window of Lantern
+node relay/relay.js --shelf FOLDER      # browser games and programs you have, each in a folder in FOLDER, in a window of Lantern
 ```
 
 It listens on your own computer only, and refuses to reach into your home network. More in the [guide](docs/GUIDE.md).

@@ -8,7 +8,7 @@ function inside(h, x, y) { return h.parts.some(function (p) { return x >= p[0] &
 B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   if (err) { console.log(err.message); process.exit(1); }
   function open(h, name) { h.click(60, h.m.height - 22); h.wait(300); h.type(name); h.wait(200); h.key('Enter'); h.wait(900); }
-  var h = new H(img, { log: null, outside: 'Lighthouse', width: 1400, height: 900 }), a;
+  var h = new H(img, { log: null, outside: ['Lighthouse'], width: 1400, height: 900 }), a;
   h.wait(2500); h.key('Escape'); h.wait(200); open(h, 'porthole');
   ok(h.hole === null, 'nothing is shown before the user says so');
   h.key('Enter'); h.wait(300); a = h.hole;
@@ -36,6 +36,21 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   // a program that is ended takes its page with it
   open(h, 'porthole'); h.key('Enter'); h.wait(300); ok(h.hole, 'open again'); open(h, 'terminal'); h.type('kill porthole\n'); h.wait(800); ok(h.hole === null, 'killed');
   ok(!h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).length, h.output.join('\n'));
+  // a shelf: a list to choose from
+  h = new H(img, { log: null, outside: ['Alpha', 'Bridge', 'Chess'], width: 1400, height: 900 }); h.wait(2500); h.key('Escape'); h.wait(200); open(h, 'porthole');
+  ok(h.hole === null, 'a list first'); h.key('Enter'); h.wait(300); ok(h.hole && h.hole.page === 0 && h.hole.has, 'Enter opens the first: ' + JSON.stringify(h.hole)); a = h.hole;
+  h.key('F4', 4); h.wait(400); ok(!h.hole.parts.length, 'the question again'); h.key('Enter'); h.wait(400); ok(h.hole === null, 'back to the list: the page is gone');
+  h.key('ArrowDown'); h.wait(100); h.key('Enter'); h.wait(300); ok(h.hole && h.hole.page === 1 && area(h.hole) === a.w * a.h, 'the second, in the same window: ' + JSON.stringify(h.hole));
+  h.key('F4', 4); h.wait(400); h.key('Escape'); h.wait(400); ok(h.hole && h.hole.page === 1 && area(h.hole) === a.w * a.h, 'go on');
+  h.key('F4', 4); h.wait(400); h.key('Enter'); h.wait(400); h.key('End'); h.wait(100); h.key('Enter'); h.wait(300); ok(h.hole && h.hole.page === 2, 'the last'); h.key('F4', 4); h.wait(400); h.key('Enter'); h.wait(400);
+  h.key('ArrowUp'); h.wait(100); h.key('ArrowUp'); h.wait(100); h.key('ArrowUp'); h.wait(100); h.key('ArrowDown'); h.wait(100); h.key('Enter'); h.wait(300); ok(h.hole && h.hole.page === 1, 'no further up than the first: ' + JSON.stringify(h.hole)); h.key('F4', 4); h.wait(400); h.key('Enter'); h.wait(400);
+  h.type('c'); h.wait(100); h.key('Enter'); h.wait(300); ok(h.hole && h.hole.page === 2, 'a letter goes to the name: ' + JSON.stringify(h.hole)); h.key('F4', 4); h.wait(400); h.key('Enter'); h.wait(400);
+  for (var found = {}, y = a.y + 6; y < a.y + a.h; y += 14) { h.click(a.x + a.w / 2, y); h.wait(200); if (h.hole) { found[h.hole.page] = true; h.key('F4', 4); h.wait(300); h.key('Enter'); h.wait(300); } } ok(found[0] && found[1] && found[2] && Object.keys(found).length === 3, 'a click opens each: ' + JSON.stringify(found));
+  h.key('F4', 4); h.wait(400); h.key('Enter'); h.wait(200); ok(h.hole === null, 'closing the list asks nothing');
+  // many, with names of all kinds: 40 letters that need three bytes each
+  var many = []; for (i = 0; i < 24; i++) many.push(i === 1 ? '7' : (i === 0 ? '\u0935' : 'n').repeat(40) + i); h = new H(img, { log: null, outside: many, width: 800, height: 600 }); h.wait(2500); h.key('Escape'); h.wait(200); open(h, 'porthole'); h.key('End'); h.wait(100); h.key('Enter'); h.wait(300);
+  ok(h.hole && h.hole.page === 23, 'the last of many: ' + JSON.stringify(h.hole)); ok(!h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).length, h.output.join('\n'));
+  h = new H(img, { log: null, outside: ['\u0935'.repeat(40)], width: 800, height: 600 }); h.wait(2500); h.key('Escape'); h.wait(200); open(h, 'porthole'); h.key('Enter'); h.wait(300); ok(h.hole && !h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).length, 'one long foreign name: ' + h.output.join('\n'));
   // without a helper: an explanation, and no hole for anybody
   h = new H(img, { log: null }); h.wait(2500); h.key('Escape'); h.wait(200); var bare = h.pixel(500, 200); open(h, 'porthole'); ok(h.pixel(500, 200) !== bare, 'says what is missing'); h.key('Enter'); h.wait(300); ok(h.hole === null && h.pixel(500, 200) === bare, 'and closes');
   console.log('porthole: ' + (n - bad) + ' of ' + n + ' checks passed'); process.exit(bad ? 1 : 0);

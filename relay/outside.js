@@ -1,6 +1,7 @@
 'use strict';
-// A folder of this computer as a small web site of its own, for the window "Porthole" in Lantern: a game the user has,
-// made for browsers. relay.js starts it with --game FOLDER. Only for this computer, and only to be read:
+// A folder of this computer as a small web site of its own, for the window "Porthole" in Lantern: a game or another program
+// the user has, made for browsers. relay.js starts it with --game FOLDER, or with --shelf FOLDER for many: there every folder
+// in FOLDER is such a thing and gets a site of its own. Only for this computer, and only to be read:
 //   * It listens on 127.0.0.1 only, on a port of its own. That is another origin than Lantern's, so what runs there can touch
 //     neither Lantern's page nor its files. (Not "localhost": browsers take that for a foreign site and may forget its saves.)
 //   * Only Lantern's page may show it in a frame; other sites in the same browser get nothing.
@@ -10,7 +11,7 @@
 // browsers refuse showDirectoryPicker() to pages in a frame, but not the older <input webkitdirectory>, which does the same.
 var http = require('http'), fs = require('fs'), path = require('path');
 var TYPES = { html: 'text/html; charset=utf-8', htm: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', json: 'application/json', wasm: 'application/wasm', txt: 'text/plain; charset=utf-8', list: 'text/plain; charset=utf-8', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm', woff2: 'font/woff2', ttf: 'font/ttf' };
-var FIRST = ['host.html', 'index.html', 'index.htm'];
+var FIRST = ['host.html', 'index.html', 'index.htm'], MOST = 24, PORTS = 'ports.json'; // so many things on a shelf; where it keeps their addresses
 
 function around(first, page) { // our page around the first one of the folder
   return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Porthole</title>\n<style>html, body { margin: 0; height: 100%; overflow: hidden; background: #000 } iframe { display: block; width: 100%; height: 100%; border: 0 }</style>\n</head>\n<body>\n'
@@ -68,8 +69,11 @@ function wrong(folder, first) {
 // opts: {folder, first, port, page: Lantern's origin}. done({url, port, close()})
 function start(opts, done) {
   var root = fs.realpathSync(opts.folder), first = opts.first || FIRST.filter(function (f) { return fs.existsSync(path.join(root, f)); })[0], me = '', shell = null;
-  var COMMON = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Origin-Agent-Cluster': '?1', 'Content-Security-Policy': 'frame-ancestors \'self\' ' + opts.page };
-  function send(res, code, head, body) { res.writeHead(code, Object.assign({ 'Cache-Control': 'no-cache' }, COMMON, head)); res.end(body); }
+  var COMMON = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Origin-Agent-Cluster': '?1', 'Content-Security-Policy': 'frame-ancestors \'self\' ' + opts.page };
+  // Threads need a page that lets nothing in from other sites unasked. Chrome and Firefox can also let it in without cookies, so
+  // that fonts, scripts and pictures from the internet work; the others only know the strict kind, and would show nothing at all.
+  function open(res, code, head) { var a = String(res.req.headers['user-agent']); res.writeHead(code, Object.assign({ 'Cache-Control': 'no-cache', 'Cross-Origin-Embedder-Policy': /Chrome\/|Firefox\//.test(a) ? 'credentialless' : 'require-corp' }, COMMON, head)); }
+  function send(res, code, head, body) { open(res, code, head); res.end(body); }
   function no(res, code, text) { send(res, code, { 'Content-Type': 'text/plain; charset=utf-8' }, text + '\n'); }
   var server = http.createServer({ maxHeaderSize: 16384 }, function (req, res) {
     var h = req.headers, site = h['sec-fetch-site'], ours = req.url === '/~lantern/', name, file, st, m, from, to, tag;
@@ -93,7 +97,7 @@ function start(opts, done) {
       head['Content-Range'] = 'bytes ' + from + '-' + to + '/' + st.size;
     } else m = null;
     head['Content-Length'] = to - from + 1;
-    res.writeHead(m ? 206 : 200, Object.assign({ 'Cache-Control': 'no-cache' }, COMMON, head));
+    open(res, m ? 206 : 200, head);
     if (req.method === 'HEAD' || st.size === 0) return res.end();
     var s = fs.createReadStream(file, { start: from, end: to });
     s.on('error', function () { res.destroy(); }); res.on('close', function () { s.destroy(); });
@@ -108,4 +112,50 @@ function start(opts, done) {
   });
   return server;
 }
-module.exports = { start: start, wrong: wrong };
+// The name of the thing in a folder: the first line of its name.txt, or how the folder is called
+function called(folder) { var s = ''; try { s = fs.readFileSync(path.join(folder, 'name.txt'), 'utf8').replace(/^\ufeff/, '').split('\n')[0].trim(); } catch (e) { } return (s || path.basename(folder)).slice(0, 40); }
+
+// What browsers keep for a page hangs on its address. So a shelf remembers in ports.json who has which, also for things that are
+// away at the moment: nobody loses his saves when something is added, and nothing new gets to see the saves of something old.
+function remembered(folder) { // Map of folder name → port; an error if the file is damaged
+  var file = path.join(folder, PORTS), o, m = new Map(), used = new Set(); if (!fs.existsSync(file)) return m;
+  o = JSON.parse(fs.readFileSync(file, 'utf8')); if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('it is no list of names and numbers');
+  Object.keys(o).forEach(function (k) { var n = o[k]; if (!(n >= 1024 && n < 65536 && n % 1 === 0)) throw new Error('"' + k + '" has no number from 1024 to 65535'); if (used.has(n)) throw new Error(n + ' is there twice'); used.add(n); m.set(k, n); });
+  return m;
+}
+// What is wrong with a shelf, as a sentence, or null. An empty one is all right
+function noShelf(folder) {
+  var st; try { st = fs.statSync(folder); } catch (e) { return 'There is no folder ' + folder; }
+  if (!st.isDirectory()) return folder + ' is not a folder';
+  try { remembered(folder); } catch (e) { return path.join(folder, PORTS) + ' is damaged: ' + e.message + '. Repair it, or delete it; but what things have saved in the browser hangs on these numbers.'; }
+  return null;
+}
+// opts: {folder, port: the first number for new things, page: Lantern's origin}. done([{key, name, url, port, close()}], [sentences about what is left out])
+function startShelf(opts, done) {
+  var known = remembered(opts.folder), used = new Set(known.values()), notes = [], list = [], next = opts.port, changed = false, things = [];
+  fs.readdirSync(opts.folder).map(function (k) { return [called(path.join(opts.folder, k)).toLowerCase(), k]; }).sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : 1; }).forEach(function (e) {
+    var k = e[1], f = path.join(opts.folder, k), bad; if (k[0] === '.') return;
+    try { if (!fs.statSync(f).isDirectory()) return; } catch (e) { return; }
+    bad = wrong(f) || (things.length === MOST ? 'More than ' + MOST + ' do not fit on the shelf: ' + k : null); if (bad) notes.push(bad); else things.push(k);
+  });
+  function step() {
+    var k = things.shift(), f, old;
+    if (k === undefined) {
+      if (changed) try { f = path.join(opts.folder, PORTS); fs.writeFileSync(f + '.new', JSON.stringify(Object.fromEntries(known), null, 2) + '\n'); fs.renameSync(f + '.new', f); } catch (e) { notes.push('The addresses could not be kept in ' + f + ' (' + e.code + '). What new things save may be gone next time.'); }
+      return done(list, notes);
+    }
+    f = path.join(opts.folder, k); old = known.get(k);
+    (function attempt(port) {
+      if (port > 65535) { notes.push('No free port for ' + called(f)); return step(); }
+      start({ folder: f, port: port, page: opts.page }, function (o) {
+        if (!old) { known.set(k, port); used.add(port); changed = true; }
+        list.push({ key: k, name: called(f), url: o.url, port: port, close: o.close }); step();
+      }).on('error', function (e) {
+        if (old) { notes.push(called(f) + ' is left out: its port ' + port + ' is taken (' + e.code + ').'); step(); } else attempt(fresh());
+      });
+    })(old || fresh());
+  }
+  function fresh() { while (used.has(next)) next++; return next++; }
+  step();
+}
+module.exports = { start: start, wrong: wrong, called: called, noShelf: noShelf, startShelf: startShelf };

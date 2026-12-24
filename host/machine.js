@@ -6,8 +6,8 @@
 //   onPresent(x, y, w, h), onCursor(n), onPower(mode, status), onSound(voice, wave, vol, hz16),
 //   onConsole(text), onClip(text bytes), net {open(host, port, flags, news) -> conn},
 //   onFile(name, [parts]) = hand a file to the user, onAsk(kind) = let the user choose files, onScreen(what)
-//   outside: name of a page that the browser outside can show in a hole of our screen, or null;
-//   onHole(null or {has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, has: it has the keyboard
+//   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
+//   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
 var isa = require('./isa.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
 
@@ -30,7 +30,7 @@ Store.prototype.flush = function () { var d = this.dirty; this.dirty = {}; if (t
 
 function Machine(opts) {
   var self = this;
-  this.o = opts; this.name = opts.outside ? new TextEncoder().encode(String(opts.outside).slice(0, 60)) : null;
+  this.o = opts; this.names = (opts.outside || []).map(function (s) { return new TextEncoder().encode(String(s).slice(0, 60)); }); this.name = null;
   this.cpu = new opts.Cpu({ ram: opts.ram, jit: opts.Jit || null, portIn: function (p) { return self.portIn(p); }, portOut: function (p, v) { self.portOut(p, v); } });
   this.t0 = opts.now();
   this.width = opts.width; this.height = opts.height;
@@ -86,6 +86,7 @@ P.portIn = function (p) {
     case 0x89: return this.o.onFile ? 1 : 0;
     case 0x8a: return this.o.onAsk ? 1 : 0;
     case 0x90: return this.name ? this.name.length : 0;
+    case 0x92: return this.names.length;
   }
   return 0;
 };
@@ -145,10 +146,11 @@ P.portOut = function (p, v) {
     case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
     case 0x8a: if (this.o.onAsk) this.o.onAsk(v); return;
     case 0x90: if (this.name) this.put(v, this.name); return;
+    case 0x92: this.name = this.names[v >>> 0] || null; return;
     case 0x91:
-      if (!this.o.onHole || !this.name) return;
+      if (!this.o.onHole || !this.names.length) return;
       a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }
-      c = { has: (d[a] & 2) !== 0, x: d[a + 1], y: d[a + 2], w: d[a + 3], h: d[a + 4], parts: [] };
+      c = { page: d[a] >> 8, has: (d[a] & 2) !== 0, x: d[a + 1], y: d[a + 2], w: d[a + 3], h: d[a + 4], parts: [] };
       for (v = 0; v < d[a + 5] && v < 24; v++) c.parts.push([d[a + 6 + v * 4], d[a + 7 + v * 4], d[a + 8 + v * 4], d[a + 9 + v * 4]]);
       this.o.onHole(c); return;
   }
