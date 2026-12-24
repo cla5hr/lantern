@@ -11,7 +11,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 ## Try it
 
-Download [`build/lantern.html`](build/lantern.html) and open it with a double click. That's all. It works without the internet, and nothing gets installed.
+Download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That's all. It works without the internet, and nothing gets installed.
 
 Then:
 
@@ -68,6 +68,8 @@ node relay/relay.js                     # Moth can now open real web sites
 node relay/relay.js --shelf FOLDER      # browser games and programs you have, each in a folder in FOLDER, in a window of Lantern
 ```
 
+The release has all of this ready to use: unpack `lantern-to-go.zip` and start `lantern.cmd` (on a Mac or Linux: `sh lantern.sh`).
+
 It listens on your own computer only, and refuses to reach into your home network. More in the [guide](docs/GUIDE.md).
 
 ## Build and test
@@ -97,3 +99,7 @@ has the honest list.
 
 `host/` processor and devices · `toolchain/` and `tlw/` the two compilers · `os/` the system · `lib/` libraries and letters · `apps/` programs and games ·
 `moth/` the browser · `flit/` the JavaScript engine · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
+
+## License
+
+[MIT](LICENSE): use it, change it, pass it on, as long as the notice stays with it.

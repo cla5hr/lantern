@@ -24,6 +24,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 * Files in `host/` also run inside Lantern's own browser: plain, conservative JavaScript there.
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.
+* A release has three files, made from the tagged commit: `lantern.html`, `lantern-to-go.zip` (from `tools/togo.js`, with forward slashes in it) and `lantern-book.pdf`.
 * No names, mail addresses or folder names of a person in any file.
 
 ---
@@ -31,7 +32,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 # Porthole: the owner's games and programs in a window of Lantern
 
 Porthole is for anything made for browsers: games, tools, whatever the owner of a computer has. Lantern brings none of it, and nothing in the repository may depend on a certain
-one. A new computer starts with an empty shelf. The last section is an example of one that took work.
+one. A new computer starts with an empty shelf.
 
 ## How it works
 
@@ -86,26 +87,5 @@ pointer, and the helper refuses a page of the shelf to a tab that an extension o
 
 ## Keep out of the repository
 
-Games, ports, converted data. `.gitignore` covers `shelf/`, `game/`, `vc/` and `vc-assets/`, but look at `git status` before every commit. Don't put them on a public server: the helper is
+Games, ports, converted data, and notes about a certain game. `.gitignore` covers `shelf/` and some other names, but look at `git status` before every commit. Don't put them on a public server: the helper is
 made so that only this computer can reach them.
-
-## Example: GTA: Vice City on one laptop
-
-Only for an owner who has the game and asks for it. On the laptop where this was done everything is in `~/vc`, and `~/vc/lantern.cmd` starts it. From the beginning:
-
-1. **What is needed**: the original game files of the owner; Node.js; Docker, or Python and ffmpeg; and revcDOS by the DOS.Zone Team. The repository `Carter54git/revcdos` on GitHub has the
-   converter, and its release `v9` has `vc-sky-9.zip` (2.6 MB). The publisher has had this code taken down before, so whether to use it is the owner's decision; leave the download to them.
-2. Unpack the zip into `~/vc/port`. Convert the data into `~/vc/shelf/vice-city/vc-assets/local`: with the port's Docker image (its README), or with `~/vc/tools/convert.py GAME OUT`, which
-   does the same without Docker. An `.adf` is an mp3 with every byte XOR 0x22; name the encoder (`libmp3lame`), or ffmpeg may take one that refuses 12 kHz.
-3. Make `audio/sound.cache`, the length of every track. The port's converter forgets it, and the game stops with "remainder by zero". The engine writes a right one itself if
-   all files of `audio/` are in its memory at the start, once.
-4. Make our page: `node ~/vc/tools/make-page.js ~/vc/port ~/vc/shelf/vice-city`. The port's own `host.html` can't work in Porthole: `game.js` asks `window.top` for its files, and
-   `index.html` leaves for dos.zone unless its address begins with `localhost`. Ours fetches the files from `vc-assets` through the helper, so nobody has to choose a folder.
-
-Played in Chrome on 24 December 2026: new game, cutscenes, walking, driving, police, saving at the hotel, loading after a reload, a maximised window. Sound comes out of the engine; nobody
-has judged it by ear. Not tried: real full screen (Chrome refused it to a remote-controlled tab), cloud saves, a gamepad.
-
-* Its port is 8931 in `ports.json`: the saves hang on it.
-* The mouse turns the camera in cars only with `FreeCam=1` in the settings (`vcsky.revc.ini` in localStorage). `make-page.js` switches it on. Mods for the Windows game (.asi) can't work here.
-* Without graphics acceleration 78 frames a second in the small window, 22 maximised.
-* The authors want three things kept: credit with a link to dos.zone/revcdos, cloud saving switched on, their logo in the menu.

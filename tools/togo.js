@@ -6,6 +6,7 @@ var fs = require('fs'), path = require('path'), ROOT = path.join(__dirname, '..'
 function put(name, text, mode) { fs.mkdirSync(path.dirname(path.join(out, name)), { recursive: true }); fs.writeFileSync(path.join(out, name), text, { mode: mode || 0o644 }); }
 fs.rmSync(out, { recursive: true, force: true }); fs.mkdirSync(out, { recursive: true });
 fs.copyFileSync(path.join(ROOT, 'build/lantern.html'), path.join(out, 'lantern.html'));
+fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(out, 'LICENSE.txt'));
 fs.mkdirSync(path.join(out, 'helper')); ['relay.js', 'outside.js', 'addresses.js'].forEach(function (f) { fs.copyFileSync(path.join(ROOT, 'relay', f), path.join(out, 'helper', f)); });
 put('lantern.cmd', ['@echo off', 'title Lantern', 'cd /d "%~dp0"', 'where node >nul 2>nul', 'if errorlevel 1 goto nonode', 'if not exist shelf mkdir shelf',
   'start "" /min cmd /c "ping -n 3 127.0.0.1 >nul & start http://127.0.0.1:8930/"', 'node helper\\relay.js --page lantern.html --shelf shelf', 'pause', 'exit /b', '',

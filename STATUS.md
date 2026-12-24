@@ -59,9 +59,12 @@ Updated 2026-12-24.
   the page (no new system calls), port 0x92 chooses it.
 - Decisions: one open at a time, going back to the list closes it; a port for each, remembered in `ports.json` on the shelf, because what browsers save hangs on it, and so that nothing
   new inherits the saves of something old; a port that is taken leaves its thing out instead of moving it; Chrome and Firefox get `credentialless` instead of `require-corp` for the shelf's pages.
-- A real, big game was played in it in Chrome (`CLAUDE.md`, last section).
+- A real, big game was played in it in Chrome: new game, driving, saving, loading after a reload.
 - Repaired on the way: a name of more than 64 bytes (21 letters of some alphabets) ended Porthole with an error.
 - The book was not changed: it describes the window with a single game, which still works.
+
+## Version 1.0 (24 December)
+- MIT license, notes about a certain game taken out, and a release with `lantern.html`, `lantern-to-go.zip` and the book.
 
 ## If the work is interrupted
 - `build/lantern.html` is built from the present sources; `build/lantern-milestone-3.html` is the version before the review.
