@@ -92,7 +92,9 @@ function build(opts, done) {
     done(null, img, all);
   });
 }
-module.exports = { build: build, programs: programs, ROOT: ROOT };
+// One program, compiled only if something of it has changed -> its name without .bin and .json
+function single(src) { var p = programs().filter(function (q) { return q.src === src; })[0]; if (!fresh(p, toolStamp())) one(p); return p.base; }
+module.exports = { build: build, programs: programs, single: single, ROOT: ROOT };
 if (require.main === module) {
   var argv = process.argv.slice(2);
   if (argv[0] === '--one') { try { one(programs().filter(function (p) { return p.src === argv[1]; })[0]); } catch (e) { console.error(e.name === 'CompileError' || /^(link|asm|.*: )/.test(e.message) ? e.message : e.stack); process.exit(1); } }

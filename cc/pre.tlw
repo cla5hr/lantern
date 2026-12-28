@@ -1,0 +1,682 @@
+// The preprocessor: files in files, macros, conditions. The parser takes one token after the other from pp_next.
+//
+// What is read stands in a pile of lists: files, bodies of macros with their arguments put in, and
+// arguments that are being replaced themselves. A macro is `busy` while its list is on the pile, so that it
+// doesn't replace itself; a name met meanwhile is marked with CFl.Still for ever.
+import "cc/literal.tlw";
+
+struct CMacro { body: []CTok, n: i32, dots: bool, busy: bool, pastes: bool, special: u8, own: bool }     // n: how many parameters, -1 = no ( )
+struct _List { p: *CTok, end: *CTok, macro: *CMacro, at: u32, col: u16, wall: bool, file: *CFile, conds: i32 }   // wall: at its end there is nothing more
+struct _Cond { pos: u32, col: i32, taken: bool, last: bool }             // taken: one of its parts was for us; last: #else has been
+var _pile: Vec<_List>;
+var _top: *_List;
+var _conds: Vec<_Cond>;
+var _defined: Vec<*CName>;                           // everything that has been a macro, for the next file
+var _work: Pool;                                     // lists of tokens; empty again when only files are on the pile
+var _nest: i32;
+var _args: Vec<CTok>;                                // both are used as piles
+var _out: Vec<CTok>;
+var _counter: i32;
+var c_dirs: Vec<str>;                                // -I
+var c_home: str;                                     // the directory with include/ and lib/, ends in /
+
+fn _bad_at(t: *CTok) { c_fail(t.pos, t.col); }
+fn _push(toks: []CTok, m: *CMacro, t: *CTok) -> *_List {
+    if _pile.len > 4000 { said().add("macros or files go into each other without end"); _bad_at(t); }
+    let x = _pile.add();
+    x.p = toks.ptr; x.end = toks.ptr + toks.len; x.macro = m; x.at = t.pos; x.col = t.col;
+    if m != null { m.busy = true; }
+    _top = x;
+    return x;
+}
+fn _pop() {
+    if _top.macro != null { _top.macro.busy = false; }
+    _pile.len--;
+    _top = _pile.len > 0 ? _pile.data + (_pile.len - 1) : null;
+    if _nest == 0 && _top != null && _top.file != null && _work.cur != null { _work.reset(); }
+}
+fn _raw(t: *CTok) {                                  // the next token, as it stands there
+    loop {
+        let c = _top;
+        if c == null { memfill(t, 0, sizeof(CTok)); return; }
+        if c.p == c.end {
+            if c.wall { memfill(t, 0, sizeof(CTok)); t.pos = c.at; t.col = c.col; return; }
+            _pop();
+            continue;
+        }
+        *t = *c.p;
+        c.p += 1;
+        if c.file == null { t.pos = c.at; t.col = c.col; return; }
+        if (t.fl & CFl.First) != 0 {
+            if t.kind == CT.Hash { _directive(c.p - 1); continue; }
+            if t.kind == CT.Eof {
+                if _conds.len > c.conds { let x = _conds.last(); said().add("this condition has no #endif"); c_fail(x.pos, x.col); }
+                if _pile.len == 1 { c.p -= 1; return; }          // the end of everything
+                _pop();
+                continue;
+            }
+        }
+        return;
+    }
+}
+fn pp_next(t: *CTok) {                               // the next one with all macros replaced
+    loop {
+        _raw(t);
+        if t.kind != CT.Id { return; }
+        let m = t.name().macro;
+        if m == null || (t.fl & CFl.Still) != 0 { return; }
+        if m.busy { t.fl |= CFl.Still; return; }
+        if !_replace(t, m) { return; }
+    }
+}
+
+// ---- macros -----------------------------------------------------------------------------
+fn _kept(v: *Vec<CTok>, from: i32) -> []CTok {       // takes the end of v away as a list of its own
+    let n = v.len - from;
+    let r = many::<CTok>(&_work, n);
+    memcopy(r, v.data + from, n * sizeof(CTok));
+    v.len = from;
+    return r;
+}
+fn _replace(t: *CTok, m: *CMacro) -> bool {          // false: it stays, because no ( follows
+    if m.special != 0 { _special(t, m.special); return true; }
+    if m.n < 0 {
+        if m.body.len == 0 { return true; }
+        let list = m.pastes ? _filled(m, null, t) : m.body;
+        _push(list, m, t);
+        return true;
+    }
+    var u: CTok;
+    _raw(&u);
+    if u.kind != CT.LParen {
+        if u.kind != CT.Eof { let one = many::<CTok>(&_work, 1); one[0] = u; _push(one, null, &u); }
+        return false;
+    }
+    // the arguments
+    let base = _args.len;
+    var starts: [128]i32;
+    var n = 0;
+    var deep = 0;
+    starts[0] = base;
+    loop {
+        _raw(&u);
+        match u.kind {
+            CT.Eof => { format(said(), "the arguments of ", t.name().s, " have no )"); _bad_at(t); }
+            CT.LParen => { deep++; }
+            CT.RParen => { if deep == 0 { break; } deep--; }
+            CT.Comma => {
+                if deep == 0 && !(m.dots && n == m.n - 1) {
+                    n++;
+                    if n == 127 { format(said(), t.name().s, " has too many arguments"); _bad_at(t); }
+                    starts[n] = _args.len;
+                    continue;
+                }
+            }
+            CT.Id => { let q = u.name().macro; if q != null && q.busy { u.fl |= CFl.Still; } }
+        }
+        if (u.fl & CFl.First) != 0 { u.fl = u.fl & ~CFl.First | CFl.Space; }
+        _args.push(u);
+    }
+    if !(m.n == 0 && n == 0 && _args.len == base) { n++; }
+    starts[n] = _args.len;
+    if m.dots && n == m.n - 1 { n++; starts[n] = _args.len; }
+    if n != m.n { format(said(), "the macro ", t.name().s, " takes ", m.n, m.n == 1 ? " argument" : " arguments", m.dots ? " or more" : "", ", not ", n); _bad_at(t); }
+    _nest++;
+    let args = many::<[]CTok>(&_work, n);
+    for var i = n - 1; i >= 0; i-- { args[i] = _kept(&_args, starts[i]); }
+    let list = _filled(m, args, t);
+    _nest--;
+    _push(list, m, t);
+    return true;
+}
+fn _filled(m: *CMacro, args: [][]CTok, t: *CTok) -> []CTok {        // the body with the arguments in it
+    let base = _out.len;
+    let done = many::<[]CTok>(&_work, args.len);     // arguments with their own macros replaced; .ptr null = not yet
+    var before = false;                              // ## stands before this one,
+    var left = false;                                // and there is something on its left
+    _nest++;
+    for i, &b in m.body {
+        let from = _out.len;
+        var glue = before;
+        if b.kind != CT.Param { _out.push(*b); }
+        else {
+            let a = args[b.len];
+            if (b.fl & CFl.Text) != 0 { _text_of(a, t); }
+            else if before && m.dots && b.len == m.n - 1 && from > base && _out.data[from - 1].kind == CT.Comma {      // , ## __VA_ARGS__: no comma if there are none
+                glue = false;
+                if a.len == 0 { _out.len--; } else { _add_all(_expanded(a, t)); }
+            }
+            else if before || (b.fl & CFl.Paste) != 0 { _add_all(a); }
+            else { if done[b.len].ptr == null && a.len > 0 { done[b.len] = _expanded(a, t); } _add_all(done[b.len]); }
+            if _out.len > from { let f = _out.data + from; f.fl = f.fl & ~CFl.Space | b.fl & CFl.Space; }
+        }
+        let some = _out.len > from;
+        if glue && left && some {
+            _glue(_out.data + from - 1, _out.data + from);
+            _out.remove(from);
+        }
+        left = glue ? left || some : some;
+        before = (b.fl & CFl.Paste) != 0;
+        if some && b.kind != CT.Param { _out.last().fl &= ~CFl.Paste; }
+    }
+    _nest--;
+    return _kept(&_out, base);
+}
+fn _add_all(a: []CTok) { let n = _out.len; _out.reserve(n + a.len); memcopy(_out.data + n, a, a.len * sizeof(CTok)); _out.len = n + a.len; }
+fn _expanded(a: []CTok, t: *CTok) -> []CTok {
+    var some = false;
+    for &x in a { if x.kind == CT.Id && x.name().macro != null { some = true; } }
+    if !some { return a; }
+    let base = _out.len;
+    _nest++;
+    _push(a, null, t).wall = true;
+    loop { var u: CTok; pp_next(&u); if u.kind == CT.Eof { break; } _out.push(u); }
+    _pop();
+    _nest--;
+    return _kept(&_out, base);
+}
+fn _token(kind: i32, s: str, t: *CTok) { _out.push(CTok { kind: kind, p: s.ptr, len: s.len, pos: t.pos, col: t.col }); }
+fn _text_of(a: []CTok, t: *CTok) {                   // #x
+    var sb: StrBuf;
+    sb.add_byte('"');
+    for i, &x in a {
+        if i > 0 && (x.fl & CFl.Space) != 0 { sb.add_byte(' '); }
+        let s = x.text();
+        if x.kind == CT.Str || x.kind == CT.Chr { for c in s { if c == '"' || c == '\\' { sb.add_byte('\\'); } sb.add_byte(c as i32); } } else { sb.add(s); }
+    }
+    sb.add_byte('"');
+    _token(CT.Str, keep.dup(sb.str()), t);
+    sb.free();
+}
+fn _with_end(sb: *StrBuf) -> str {                   // kept, with four zeros behind it for the lexer
+    let p = keep.get(sb.len + 4);
+    memcopy(p, sb.data, sb.len);
+    return slice_of(p, sb.len);
+}
+fn _glue(a: *CTok, b: *CTok) {                       // a ## b, into a
+    var sb: StrBuf;
+    sb.add(a.text()); sb.add(b.text());
+    let s = _with_end(&sb);
+    sb.free();
+    var x = c_lexer(s, a.pos);
+    var r = CTok { fl: a.fl & ~CFl.Still };
+    x.next(&r);
+    if x.p != x.end || r.kind == CT.Eof { format(said(), "'", a.text(), "' and '", b.text(), "' together are no token"); _bad_at(a); }
+    r.pos = a.pos; r.col = a.col;
+    *a = r;
+}
+
+enum _Sp { Line = 1, File, Counter, Date, Time, Pragma, Level }
+const _SPECIAL: []str = ["", "__LINE__", "__FILE__", "__COUNTER__", "__DATE__", "__TIME__", "_Pragma", "__INCLUDE_LEVEL__"];
+fn _special(t: *CTok, k: i32) {
+    var sb: StrBuf;
+    var line = 0;
+    var kind = CT.Str;
+    if k == _Sp.Pragma {
+        var u: CTok;
+        _raw(&u);
+        while u.kind != CT.RParen && u.kind != CT.Eof { _raw(&u); }
+        return;
+    }
+    if k == _Sp.Line { c_place(t.pos, &line); sb.add_int(line); kind = CT.Num; }
+    else if k == _Sp.File { sb.add_byte('"'); for c in c_place(t.pos, &line) { if c == '\\' || c == '"' { sb.add_byte('\\'); } sb.add_byte(c as i32); } sb.add_byte('"'); }
+    else if k == _Sp.Counter { sb.add_int(_counter); _counter++; kind = CT.Num; }
+    else if k == _Sp.Level { var n = -1; for &x in _pile.items() { if x.file != null { n++; } } sb.add_int(n); kind = CT.Num; }
+    else { _now(&sb, k == _Sp.Date); }
+    let one = many::<CTok>(&_work, 1);
+    let s = _with_end(&sb);
+    one[0] = CTok { kind: kind, p: s.ptr, len: s.len, fl: t.fl };
+    sb.free();
+    _push(one, null, t);
+}
+fn _now(sb: *StrBuf, date: bool) {
+    var c: [2]i32;
+    clock(&c);
+    let s = c[0] + c[1] * 60;
+    let days = s / 86400;
+    let z = s % 86400;
+    if !date { sb.add_byte('"'); fmt_pad(sb, z / 3600, 2, '0'); sb.add(":"); fmt_pad(sb, z / 60 % 60, 2, '0'); sb.add(":"); fmt_pad(sb, z % 60, 2, '0'); sb.add_byte('"'); return; }
+    // from days to a date, in years that begin in March
+    let d = days + 719468;
+    let era = d / 146097;
+    let doe = d % 146097;
+    let y = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * y + y / 4 - y / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp < 10 ? mp + 2 : mp - 10;
+    format(sb, "\"", "JanFebMarAprMayJunJulAugSepOctNovDec"[m * 3..m * 3 + 3], " ");
+    fmt_pad(sb, doy - (153 * mp + 2) / 5 + 1, 2, ' ');
+    format(sb, " ", y + era * 400 + (m < 2 ? 1 : 0), "\"");
+}
+
+// ---- directives -------------------------------------------------------------------------
+fn _rest(c: *_List) { while (c.p.fl & CFl.First) == 0 { c.p += 1; } }
+fn _more(c: *_List) -> bool { return (c.p.fl & CFl.First) == 0; }       // is there something left on this line?
+fn _macro_name(c: *_List, what: str) -> *CName {
+    if !_more(c) || c.p.kind != CT.Id { format(said(), what, " needs a name"); _bad_at(_more(c) ? c.p : c.p - 1); }
+    c.p += 1;
+    return (c.p - 1).name();
+}
+fn _directive(hash: *CTok) {
+    let c = _top;
+    let d = c.p;
+    if !_more(c) { return; }
+    c.p += 1;
+    if d.kind == CT.Num { c.p -= 1; _line(c); _rest(c); return; }
+    if d.kind != CT.Id { said().add("this is not a directive"); _bad_at(d); }
+    match d.name().s {
+        "define" => _define(c, hash),
+        "include", "include_next", "import" => { _include(c, hash); return; }
+        "ifdef" => _if(c, d, _macro_name(c, "#ifdef").macro != null),
+        "ifndef" => _if(c, d, _macro_name(c, "#ifndef").macro == null),
+        "if" => _if(c, d, _condition(c, d)),
+        "elif", "else" => {
+            if _conds.len == c.conds { format(said(), "#", d.name().s, " without #if"); _bad_at(d); }
+            c.p = hash;                              // the part before it was for us, so the rest isn't
+            _skip(c);
+        }
+        "endif" => { if _conds.len == c.conds { said().add("#endif without #if"); _bad_at(d); } _conds.len--; }
+        "undef" => { _macro_name(c, "#undef").macro = null; }
+        "line" => _line(c),
+        "pragma" => _pragma(c),
+        "error", "warning" => {
+            let sb = said();
+            let hard = d.name().s == "error";
+            while _more(c) { sb.add(c.p.text()); if (c.p[1].fl & CFl.Space) != 0 { sb.add(" "); } c.p += 1; }
+            if hard { _bad_at(d); }
+            c_warn(d.pos, d.col);
+        }
+        "ident", "sccs" => {}
+        else => { format(said(), "there is no directive #", d.name().s); _bad_at(d); }
+    }
+    _rest(c);
+}
+struct _Pushed { name: *CName, macro: *CMacro }
+var _pushed: Vec<_Pushed>;
+var _packs: Vec<i32>;
+fn _pragma(c: *_List) {                              // others mean nothing here
+    if !_more(c) || c.p.kind != CT.Id { return; }
+    let what = c.p.name().s;
+    c.p += 1;
+    if what == "once" { c.file.once = true; return; }
+    if !_more(c) || c.p.kind != CT.LParen { return; }
+    c.p += 1;
+    if (what == "push_macro" || what == "pop_macro") && _more(c) && c.p.kind == CT.Str && c.p.len > 2 {
+        let n = c_name(keep.dup(c.p.text()[1..c.p.len - 1]));
+        if what == "push_macro" { _pushed.push(_Pushed { name: n, macro: n.macro }); return; }
+        for var i = _pushed.len - 1; i >= 0; i-- { if _pushed.data[i].name == n { if n.macro == null { _defined.push(n); } n.macro = _pushed.data[i].macro; _pushed.remove(i); return; } }
+    }
+    if what == "pack" {                              // pack(push, 1), pack(1), pack(pop), pack()
+        var n = 0;
+        while _more(c) && c.p.kind != CT.RParen {
+            if c.p.kind == CT.Id { let s = c.p.name().s; if s == "push" { _packs.push(c_pack); n = c_pack; } else if s == "pop" && _packs.len > 0 { n = _packs.pop(); } }
+            else if c.p.kind == CT.Num { var v: CNum; v = c_number(c.p); n = v.v.lo as i32; }
+            c.p += 1;
+        }
+        c_pack = n;
+    }
+}
+fn _define(c: *_List, hash: *CTok) {
+    let n = _macro_name(c, "#define");
+    if hash.p != null {                              // read before: this file is included again
+        _set(n, hash.p as *CMacro, c.p - 1);
+        c.p = hash + hash.len;
+        return;
+    }
+    let at = c.p - 1;
+    let m = made::<CMacro>(&keep);
+    var ps: Vec<*CName>;
+    if n.s == "defined" { said().add("'defined' can't be a macro"); _bad_at(at); }
+    m.n = -1;
+    if _more(c) && c.p.kind == CT.LParen && (c.p.fl & CFl.Space) == 0 {
+        c.p += 1;
+        loop {
+            if !_more(c) { said().add("the parameters of this macro have no )"); _bad_at(at); }
+            if c.p.kind == CT.RParen && ps.len == 0 { break; }
+            if c.p.kind == CT.Dots { ps.push(c_name("__VA_ARGS__")); m.dots = true; }
+            else if c.p.kind == CT.Id { ps.push(c.p.name()); if c.p[1].kind == CT.Dots && (c.p[1].fl & CFl.First) == 0 { m.dots = true; c.p += 1; } }
+            else { said().add("expected the name of a parameter"); _bad_at(c.p); }
+            c.p += 1;
+            if _more(c) && c.p.kind == CT.RParen { break; }
+            if !_more(c) || c.p.kind != CT.Comma || m.dots { said().add("the parameters of this macro have no )"); _bad_at(at); }
+            c.p += 1;
+        }
+        c.p += 1;
+        m.n = ps.len;
+    }
+    let from = c.p;
+    _rest(c);
+    let to = c.p;
+    var body: Vec<CTok>;
+    for var p = from; p != to; p += 1 {
+        var t = *p;
+        if t.kind == CT.Paste {
+            if body.len == 0 || p + 1 == to { said().add("## needs something on both sides"); _bad_at(p); }
+            body.last().fl |= CFl.Paste;
+            m.pastes = true;
+            continue;
+        }
+        if t.kind == CT.Hash && m.n >= 0 {
+            p += 1;
+            let k = p != to && p.kind == CT.Id ? _param(&ps, p.name()) : -1;
+            if k < 0 { said().add("# needs a parameter of the macro behind it"); _bad_at(p - 1); }
+            body.push(CTok { kind: CT.Param, len: k, fl: t.fl | CFl.Text });
+            continue;
+        }
+        if t.kind == CT.Id { let k = _param(&ps, t.name()); if k >= 0 { t = CTok { kind: CT.Param, len: k, fl: t.fl }; } }
+        body.push(t);
+    }
+    if body.len > 0 { body.data[0].fl &= ~CFl.Space; }
+    m.body = many::<CTok>(&keep, body.len);
+    memcopy(m.body, body.data, body.len * sizeof(CTok));
+    body.free(); ps.free();
+    hash.p = m as *u8;
+    hash.len = to - hash;
+    _set(n, m, at);
+}
+fn _param(ps: *Vec<*CName>, n: *CName) -> i32 { for i, p in ps.items() { if p == n { return i; } } return -1; }
+fn _set(n: *CName, m: *CMacro, at: *CTok) {
+    let old = n.macro;
+    if old != null && old != m && !_same_macro(old, m) && !c_file(at.pos).lib { format(said(), n.s, " is defined again, and differently"); c_warn(at.pos, at.col); }
+    if old == null { _defined.push(n); }
+    n.macro = m;
+}
+fn _same_macro(a: *CMacro, b: *CMacro) -> bool {
+    if a.n != b.n || a.body.len != b.body.len || a.special != 0 { return false; }
+    for i, &x in a.body {
+        let y = &b.body[i];
+        if x.kind != y.kind || x.fl != y.fl || (x.kind == CT.Param ? x.len != y.len : x.text() != y.text()) { return false; }
+    }
+    return true;
+}
+fn _line(c: *_List) {                                // #line 12 "name"
+    let at = c.p;
+    let list = _line_tokens(c);
+    if list.len == 0 || list[0].kind != CT.Num { said().add("#line needs a number"); _bad_at(at); }
+    let n = c_number(&list[0]);
+    let line = c_line(at.pos) + 1;
+    let f = c.file;
+    var was = 0;
+    var path = c_place(at.pos, &was);
+    if list.len > 1 && list[1].kind == CT.Str { var sb: StrBuf; c_string(&list[1], 1, &sb); path = keep.dup(sb.str()); sb.free(); }
+    if f.marks.len == 0 || f.marks.last().line < line { f.marks.push(CMark { line: line, as_: n.v.lo as i32, path: path }); }
+}
+fn _line_tokens(c: *_List) -> []CTok {               // the rest of this line with all macros replaced; to be used at once
+    let from = c.p;
+    _rest(c);
+    let n = c.p - from;
+    let base = _out.len;
+    _nest++;
+    let l = _push(slice_of(from, n), null, from - 1);
+    l.wall = true;
+    loop { var u: CTok; pp_next(&u); if u.kind == CT.Eof { break; } _out.push(u); }
+    _pop();
+    let r = _kept(&_out, base);
+    _nest--;
+    return r;
+}
+
+// ---- conditions -------------------------------------------------------------------------
+fn _if(c: *_List, d: *CTok, yes: bool) {
+    _conds.push(_Cond { pos: d.pos, col: d.col, taken: yes });
+    if !yes { _rest(c); _skip(c); }
+}
+// Goes on behind the next #elif or #else that is for us, or the #endif. c.p begins a line.
+fn _skip(c: *_List) {
+    var deep = 0;
+    var p = c.p;
+    loop {
+        if (p.fl & CFl.First) == 0 { p += 1; continue; }
+        if p.kind == CT.Eof { c.p = p; return; }
+        if p.kind != CT.Hash || p[1].kind != CT.Id || (p[1].fl & CFl.First) != 0 { p += 1; continue; }
+        let d = p + 1;
+        p += 2;
+        let s = d.name().s;
+        if s == "if" || s == "ifdef" || s == "ifndef" { deep++; continue; }
+        if s == "endif" { if deep > 0 { deep--; continue; } _conds.len--; c.p = p; return; }
+        if deep > 0 || s != "else" && s != "elif" { continue; }
+        let x = _conds.last();
+        if x.last { format(said(), "#", s, " after #else"); _bad_at(d); }
+        if s == "else" { x.last = true; }
+        c.p = p;
+        if !x.taken && (s == "else" || _condition(c, d)) { x.taken = true; return; }
+        p = c.p;
+    }
+}
+
+struct _Expr { list: []CTok, at: i32, d: *CTok }
+struct _Num { v: Wide, uns: bool }
+var _x: _Expr;
+fn _condition(c: *_List, d: *CTok) -> bool {         // the value of the expression on the rest of the line
+    if _more(c) && c.p.kind == CT.Num && (c.p[1].fl & CFl.First) != 0 { let n = c_number(c.p); c.p += 1; return !w_zero(n.v); }
+    // `defined` first, for its name must not be replaced
+    let base = _out.len;
+    while _more(c) {
+        var t = *c.p;
+        c.p += 1;
+        if t.kind == CT.Id && t.name().s == "defined" {
+            let paren = _more(c) && c.p.kind == CT.LParen;
+            if paren { c.p += 1; }
+            let yes = _macro_name(c, "'defined'").macro != null;
+            if paren { if !_more(c) || c.p.kind != CT.RParen { said().add("'defined' has no )"); _bad_at(&t); } c.p += 1; }
+            t.kind = CT.Num; t.p = yes ? "1".ptr : "0".ptr; t.len = 1;
+        }
+        _out.push(t);
+    }
+    _nest++;
+    let list = _kept(&_out, base);
+    _push(list, null, d).wall = true;
+    loop { var u: CTok; pp_next(&u); if u.kind == CT.Eof { break; } _out.push(u); }
+    _pop();
+    _x.list = _kept(&_out, base); _x.at = 0; _x.d = d;
+    if _x.list.len == 0 { format(said(), "#", d.name().s, " needs a condition"); _bad_at(d); }
+    let r = _choice(true);
+    if _x.at < _x.list.len { said().add("this doesn't belong to the condition"); _bad_at(&_x.list[_x.at]); }
+    _nest--;
+    return !w_zero(r.v);
+}
+fn _seen(k: i32) -> bool { if _x.at < _x.list.len && _x.list[_x.at].kind == k { _x.at++; return true; } return false; }
+fn _choice(live: bool) -> _Num {                     // live: false if the value is not needed, so that it may divide by zero
+    let a = _binary(1, live);
+    if !_seen(CT.Quest) { return a; }
+    let yes = !w_zero(a.v);
+    var b = _choice(live && yes);
+    if !_seen(CT.Colon) { said().add("? without :"); _bad_at(_x.d); }
+    var c = _choice(live && !yes);
+    let uns = b.uns || c.uns;
+    b.uns = uns; c.uns = uns;
+    return yes ? b : c;
+}
+fn c_prec(k: i32) -> i32 {                           // how tightly an operator binds; 0: it is none
+    match k {
+        CT.Star, CT.Slash, CT.Percent => return 10, CT.Plus, CT.Minus => return 9, CT.Shl, CT.Shr => return 8,
+        CT.Less, CT.More, CT.LessEq, CT.MoreEq => return 7, CT.EqEq, CT.NotEq => return 6,
+        CT.And => return 5, CT.Xor => return 4, CT.Or => return 3, CT.AndAnd => return 2, CT.OrOr => return 1,
+    }
+    return 0;
+}
+fn _binary(least: i32, live: bool) -> _Num {
+    var a = _unary(live);
+    loop {
+        let k = _x.at < _x.list.len ? _x.list[_x.at].kind as i32 : 0;
+        let p = c_prec(k);
+        if p < least || p == 0 { return a; }
+        let t = &_x.list[_x.at];
+        _x.at++;
+        let need = live && (k == CT.AndAnd ? !w_zero(a.v) : k == CT.OrOr ? w_zero(a.v) : true);
+        let b = _binary(p + 1, need);
+        let uns = a.uns || b.uns;
+        var yes = false;
+        match k {
+            CT.AndAnd => { yes = !w_zero(a.v) && !w_zero(b.v); }
+            CT.OrOr => { yes = !w_zero(a.v) || !w_zero(b.v); }
+            CT.EqEq => { yes = w_same(a.v, b.v); } CT.NotEq => { yes = !w_same(a.v, b.v); }
+            CT.Less => { yes = w_less(a.v, b.v, !uns); } CT.More => { yes = w_less(b.v, a.v, !uns); }
+            CT.LessEq => { yes = !w_less(b.v, a.v, !uns); } CT.MoreEq => { yes = !w_less(a.v, b.v, !uns); }
+            else => {
+                match k {
+                    CT.Plus => { a.v = w_add(a.v, b.v); } CT.Minus => { a.v = w_sub(a.v, b.v); } CT.Star => { a.v = w_mul(a.v, b.v); }
+                    CT.And => { a.v = Wide { lo: a.v.lo & b.v.lo, hi: a.v.hi & b.v.hi }; } CT.Or => { a.v = Wide { lo: a.v.lo | b.v.lo, hi: a.v.hi | b.v.hi }; }
+                    CT.Xor => { a.v = Wide { lo: a.v.lo ^ b.v.lo, hi: a.v.hi ^ b.v.hi }; }
+                    CT.Shl => { a.v = w_shl(a.v, b.v.lo as i32); continue; } CT.Shr => { a.v = w_shr(a.v, b.v.lo as i32, !a.uns); continue; }
+                    else => {
+                        if w_zero(b.v) { if live { said().add("division by zero"); _bad_at(t); } continue; }
+                        var r: Wide;
+                        let q = w_divide(a.v, b.v, !uns, &r);
+                        a.v = k == CT.Slash ? q : r;
+                    }
+                }
+                a.uns = uns;
+                continue;
+            }
+        }
+        a = _Num { v: w_of(yes ? 1 : 0) };
+    }
+}
+fn _unary(live: bool) -> _Num {
+    if _seen(CT.Not) { let a = _unary(live); return _Num { v: w_of(w_zero(a.v) ? 1 : 0) }; }
+    if _seen(CT.Minus) { var a = _unary(live); a.v = w_neg(a.v); return a; }
+    if _seen(CT.Plus) { return _unary(live); }
+    if _seen(CT.Tilde) { var a = _unary(live); a.v = Wide { lo: ~a.v.lo, hi: ~a.v.hi }; return a; }
+    if _seen(CT.LParen) { let a = _choice(live); if !_seen(CT.RParen) { said().add("( without )"); _bad_at(_x.d); } return a; }
+    if _x.at == _x.list.len { said().add("the condition ends too early"); _bad_at(_x.d); }
+    let t = &_x.list[_x.at];
+    _x.at++;
+    if t.kind == CT.Num { let n = c_number(t); if n.float != 0 { said().add("#if works with whole numbers only"); _bad_at(t); } return _Num { v: n.v, uns: n.uns || !n.ten && n.v.hi >> 31 != 0 }; }
+    if t.kind == CT.Chr { var w = 0; return _Num { v: w_of(c_char(t, &w)) }; }
+    if t.kind != CT.Id { said().add("#if can't work with this"); _bad_at(t); }
+    return _Num {};
+}
+
+// ---- files ------------------------------------------------------------------------------
+var _loaded: Map<str, *CFile>;                       // by path; null: there is no such file
+fn c_load(path: str) -> *CFile {                     // path must live on
+    let known = _loaded.get(path);
+    if known != null { return *known; }
+    var st: Stat;
+    var f: *CFile = null;
+    if file_stat(path, &st) >= 0 && st.kind == 1 {
+        let h = file_open(path, 1);
+        if h >= 0 {
+            var s = slice_of(keep.get(st.size + 4), st.size);
+            var n = 0;
+            while n < s.len { let k = sys_read(h, s[n..]); if k <= 0 { break; } n += k; }
+            file_close(h);
+            s = s[..n];
+            if n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { s = s[3..]; }
+            f = c_source(path, s);
+        }
+    }
+    _loaded.put(path, f);
+    return f;
+}
+fn c_source(path: str, s: str) -> *CFile {           // s has four zeros behind it
+    let f = made::<CFile>(&keep);
+    f.f = made::<File>(&keep);
+    f.f.path = path; f.f.src = s;
+    files.push(f.f);
+    f.f.no = files.len;
+    c_files.push(f);
+    if files.len > 4000 { said().add("too many files"); c_fail(0, 0); }
+    c_lex(f);
+    f.guard = _guard(f.toks);
+    return f;
+}
+// The X of a file that stands completely between #ifndef X and #endif: if X is known, there is no need to look at it.
+fn _guard(t: []CTok) -> *CName {
+    if t.len < 6 || t[0].kind != CT.Hash || t[1].kind != CT.Id || t[1].name().s != "ifndef" || t[2].kind != CT.Id { return null; }
+    var deep = 0;
+    var i = 0;
+    loop {
+        while (t.ptr[i].fl & CFl.First) == 0 || t.ptr[i].kind != CT.Hash { if t.ptr[i].kind == CT.Eof { return null; } i++; }
+        if t[i + 1].kind == CT.Id {
+            let s = t[i + 1].name().s;
+            if str_starts(s, "if") { deep++; }
+            else if s == "endif" { deep--; if deep == 0 { return i + 3 == t.len ? t[2].name() : null; } }
+            else if deep == 1 && str_starts(s, "el") { return null; }
+        }
+        i++;
+    }
+}
+fn _path(a: str, b: str) -> *CFile {
+    var sb: StrBuf;
+    if b[0] != '/' { sb.add(a); }
+    sb.add(b);
+    let known = _loaded.get(sb.str());
+    if known != null { sb.free(); return *known; }
+    let s = keep.dup(sb.str());
+    sb.free();
+    return c_load(s);
+}
+fn _find(name: str, quoted: bool, from: *CFile, skip: *CFile) -> *CFile {        // skip: for include_next
+    if quoted && skip == null { let f = _path(dir_part(from.f.path), name); if f != null { return f; } }
+    var on = skip == null;
+    for d in c_dirs.items() { let f = _path(d, name); if f != null { if on { return f; } if f == skip { on = true; } } }
+    var sb: StrBuf;
+    format(&sb, c_home, "include/");
+    let f = _path(sb.str(), name);
+    sb.free();
+    if f != null { f.lib = true; }
+    return f == skip ? null : f;
+}
+fn _include(c: *_List, hash: *CTok) {
+    var f = hash.p as *CFile;
+    let d = hash + 1;
+    if f != null { c.p = hash + hash.len; }
+    else {
+        if !_more(c) { said().add("#include needs a file name"); _bad_at(d); }
+        var t = *c.p;
+        var fixed = true;
+        c.p += 1;
+        if t.kind != CT.Header && t.kind != CT.Str {
+            c.p -= 1;
+            let list = _line_tokens(c);
+            fixed = false;
+            if list.len > 0 && list[0].kind == CT.Str { t = list[0]; }
+            else if list.len > 2 && list[0].kind == CT.Less {
+                var sb: StrBuf;
+                for i, &x in list { if i > 0 && x.kind != CT.More && (x.fl & CFl.Space) != 0 { sb.add_byte(' '); } sb.add(x.text()); if x.kind == CT.More { break; } }
+                let s = _with_end(&sb);
+                sb.free();
+                t.kind = CT.Header; t.p = s.ptr; t.len = s.len;
+            }
+            else { said().add("#include needs \"a file\" or <a file>"); _bad_at(&t); }
+        }
+        let name = slice_of(t.p + 1, t.len - 2);
+        if name.len == 0 { said().add("#include needs a file name"); _bad_at(&t); }
+        f = _find(name, t.kind == CT.Str, c.file, d.name().s == "include_next" ? c.file : null);
+        if f == null { format(said(), "cannot find ", t.text()); _bad_at(&t); }
+        _rest(c);
+        if fixed { hash.p = f as *u8; hash.len = c.p - hash; }
+    }
+    if f.once && _once_seen(f) || f.guard != null && f.guard.macro != null { return; }
+    if f.once { _once.push(f); }
+    if _pile.len > 200 { said().add("files include each other without end"); _bad_at(d); }
+    _open(f, hash);
+}
+var _once: Vec<*CFile>;                              // files with #pragma once that this one has already
+fn _once_seen(f: *CFile) -> bool { for x in _once.items() { if x == f { return true; } } return false; }
+fn _open(f: *CFile, t: *CTok) { let l = _push(f.toks, null, t); l.file = f; l.conds = _conds.len; }
+
+// ---- beginning --------------------------------------------------------------------------
+var _given: StrBuf;                                  // the #defines from the command line
+var _given_file: *CFile;
+fn c_define(s: str) {                                // NAME or NAME=TEXT
+    let k = str_find_char(s, '=', 0);
+    if k < 0 { format(&_given, "#define ", s, " 1\n"); } else { format(&_given, "#define ", s[..k], " ", s[k + 1..], "\n"); }
+}
+fn c_undefine(s: str) { format(&_given, "#undef ", s, "\n"); }
+fn pp_begin(f: *CFile) {                             // from now on pp_next reads f
+    if _given_file == null {
+        for i in 1.._SPECIAL.len { let m = made::<CMacro>(&keep); m.n = -1; m.special = i; c_name(_SPECIAL[i]).macro = m; }
+        _given_file = c_source("command line", _with_end(&_given));
+        _given_file.lib = true;
+    }
+    for n in _defined.items() { n.macro = null; }
+    _defined.clear(); _once.clear(); _conds.clear(); _pile.clear(); _pushed.clear(); _packs.clear(); c_pack = 0;
+    _pile.reserve(4096);                             // it must not move: _top and others point into it
+    _counter = 0; _nest = 0;
+    var t: CTok;
+    _open(f, &t);
+    _open(_given_file, &t);
+}

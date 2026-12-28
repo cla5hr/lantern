@@ -1,0 +1,223 @@
+// The types of C, their sizes and what goes together.
+import "cc/pre.tlw";
+import "tlw/ir.tlw";
+import "tlw/lower.tlw";                              // only because tlw/types.tlw speaks of it; nothing of it gets into the program
+
+enum CK { Void, Bool, Char, SChar, UChar, Short, UShort, Int, UInt, Long, ULong, LLong, ULLong, Enum, Float, Double, LDouble, Ptr, Array, Func, Struct, Union }
+const _NAMES: []str = ["void", "_Bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long",
+    "enum", "float", "double", "long double"];
+enum CQ { Const = 1, Volatile = 2 }
+
+// width: of a bit field, else -1. Then off is where the unit of its type lies, and bit how far from its lowest bit it begins.
+struct CField { name: *CName, t: *CType, off: i32, bit: i32, width: i32 }
+struct CType {
+    k: u8, q: u8, uns: bool, done: bool,             // done: its size is known
+    dots: bool, old: bool, whole: bool,              // of a function: takes more arguments (...), says nothing about its parameters; whole: a struct that ends in an array without a length
+    size: i32, align: i32,
+    to: *CType,                                      // what a pointer or an array is made of, the result of a function
+    n: i32,                                          // length of an array
+    params: []*CType, fields: []CField, tag: *CName,
+    count: *CSym,                                    // of an array whose length is known only when the program runs: the variable with its size in bytes
+    un: *CType,                                      // the same type without const and volatile; what is found out later is there
+    versions: [4]*CType, ptr: *CType, arrays: *CType, next: *CType
+}
+struct CTag { t: *CType, depth: i32, up: *CTag, link: *CTag, name: *CName }
+enum CS { Var, Func, Type, Const }
+struct CSym {
+    name: *CName, k: u8, fun: u8, taken: bool, defined: bool, inline: bool, used: bool, param: bool, static_: bool,
+    t: *CType, pos: u32, col: i32, v: i32, ir: *Sym, // v: value of a constant; ir: it lives in the memory of the program
+    depth: i32, up: *CSym, link: *CSym,              // up: what the name meant outside of this scope
+    reg: i32, hi: i32, slot: i32                     // of a local variable: its registers, or its place on the stack
+}
+
+fn c_new_type(k: i32, size: i32, align: i32) -> *CType { let t = made::<CType>(&keep); t.k = k; t.size = size; t.align = align; t.done = size >= 0; t.un = t; return t; }
+var c_prim: [CK.Ptr]*CType;
+var CVOID: *CType; var CINT: *CType; var CUINT: *CType; var CLONG: *CType; var CULONG: *CType; var CCHAR: *CType; var CDOUBLE: *CType; var CFLOAT: *CType; var CBOOL: *CType; var CLL: *CType; var CULL: *CType; var CVALIST: *CType;
+fn c_types_init() {
+    let sizes: [17]i32 = [1, 1, 1, 1, 1, 2, 2, 4, 4, 4, 4, 8, 8, 4, 4, 8, 8];
+    for k in 0..CK.Ptr {
+        let t = c_new_type(k, sizes[k], sizes[k]);
+        t.uns = k == CK.Bool || k == CK.UChar || k == CK.UShort || k == CK.UInt || k == CK.ULong || k == CK.ULLong;
+        c_prim[k] = t;
+    }
+    CVOID = c_prim[CK.Void]; CVOID.done = false; CINT = c_prim[CK.Int]; CUINT = c_prim[CK.UInt]; CLONG = c_prim[CK.Long]; CULONG = c_prim[CK.ULong]; CCHAR = c_prim[CK.Char];
+    CDOUBLE = c_prim[CK.Double]; CFLOAT = c_prim[CK.Float]; CBOOL = c_prim[CK.Bool]; CLL = c_prim[CK.LLong]; CULL = c_prim[CK.ULLong];
+    CVALIST = c_ptr(CVOID);
+}
+fn c_ptr(t: *CType) -> *CType { if t.ptr == null { t.ptr = c_new_type(CK.Ptr, 4, 4); t.ptr.to = t; t.ptr.uns = true; } return t.ptr; }
+fn c_array(t: *CType, n: i32) -> *CType {            // n -1: not known yet
+    var a = t.arrays;
+    while a != null { if a.n == n { return a; } a = a.next; }
+    a = c_new_type(CK.Array, -1, t.align);
+    a.to = t; a.n = n; a.next = t.arrays;
+    t.arrays = a;
+    return a;
+}
+fn c_array_by(t: *CType, count: *CSym) -> *CType { let a = c_new_type(CK.Array, -1, t.align); a.to = t; a.n = -2; a.count = count; return a; }
+fn c_func(ret: *CType, params: []*CType, dots: bool, old: bool) -> *CType { let t = c_new_type(CK.Func, 1, 1); t.to = ret; t.params = params; t.dots = dots; t.old = old; return t; }
+fn c_qual(t: *CType, q: i32) -> *CType {             // t with const and volatile added
+    if q == 0 || (t.q & q) == q || t.k == CK.Func { return t; }
+    if t.k == CK.Array { if t.n == -2 { return c_array_by(c_qual(t.to, q), t.count); } return c_array(c_qual(t.to, q), t.n); }
+    let u = t.un;
+    let want = t.q as i32 | q;
+    if u.versions[want] == null {
+        let v = made::<CType>(&keep);
+        *v = *u;
+        v.q = want; v.ptr = null; v.arrays = null;
+        for &x in v.versions { *x = null; }
+        u.versions[want] = v;
+    }
+    return u.versions[want];
+}
+
+fn c_int(t: *CType) -> bool { return t.k >= CK.Bool && t.k <= CK.Enum; }
+fn c_float(t: *CType) -> bool { return t.k >= CK.Float && t.k <= CK.LDouble; }
+fn c_arith(t: *CType) -> bool { return t.k >= CK.Bool && t.k <= CK.LDouble; }
+fn c_wide(t: *CType) -> bool { return t.k == CK.LLong || t.k == CK.ULLong; }
+fn c_scalar(t: *CType) -> bool { return t.k >= CK.Bool && t.k <= CK.Ptr; }
+fn c_struct(t: *CType) -> bool { return t.k >= CK.Struct; }
+fn c_agg(t: *CType) -> bool { return t.k >= CK.Struct || t.k == CK.Array; }
+fn c_uns(t: *CType) -> bool { return t.un.uns; }
+fn c_vla(t: *CType) -> bool { return t.k == CK.Array && (t.n == -2 || c_vla(t.to)); }
+fn c_size(t: *CType) -> i32 {                        // -1: not known
+    let u = t.un;
+    if u.done { return u.size; }
+    if u.k == CK.Array && u.n >= 0 {
+        let s = c_size(u.to);
+        if s < 0 { return -1; }
+        if s as f64 * u.n > 1073741824.0 { said().add("this array is larger than any memory"); c_fail(c_now.pos, c_now.col); }
+        u.size = s * u.n; u.done = true;
+        return u.size;
+    }
+    return -1;
+}
+fn c_align(t: *CType) -> i32 { return t.k == CK.Array ? c_align(t.to) : t.un.align; }
+var c_now: CTok;                                     // the token the parser looks at
+
+fn c_same(a: *CType, b: *CType) -> bool {            // may they stand for each other?
+    let x = a.un;
+    let y = b.un;
+    if x == y { return true; }
+    if x.k != y.k { return x.k == CK.Enum && (y.k == CK.Int || y.k == CK.UInt) || y.k == CK.Enum && (x.k == CK.Int || x.k == CK.UInt); }
+    match x.k {
+        CK.Ptr => return a.to.q == b.to.q && c_same(x.to, y.to),
+        CK.Array => return (x.n < 0 || y.n < 0 || x.n == y.n) && c_same(x.to, y.to),
+        CK.Func => {
+            if !c_same(x.to, y.to) { return false; }
+            if x.old || y.old { return true; }
+            if x.params.len != y.params.len || x.dots != y.dots { return false; }
+            for i, p in x.params { if !c_same(p, y.params[i]) { return false; } }
+            return true;
+        }
+    }
+    return false;
+}
+// What two declarations of the same thing say together.
+fn c_both(a: *CType, b: *CType) -> *CType {
+    if a.k == CK.Array && a.n < 0 { return b; }
+    if a.k == CK.Func && a.old && !b.old { return b; }
+    return a;
+}
+fn c_promote(t: *CType) -> *CType {
+    let u = t.un;
+    if u.k == CK.Enum { return u.uns ? CUINT : CINT; }
+    return u.k < CK.Int ? CINT : u;
+}
+fn c_usual(a: *CType, b: *CType) -> *CType {         // the usual arithmetic conversions
+    if c_float(a) || c_float(b) {
+        let k = max(c_float(a) ? a.k as i32 : 0, c_float(b) ? b.k as i32 : 0);
+        return c_prim[k];
+    }
+    let x = c_promote(a);
+    let y = c_promote(b);
+    if x == y { return x; }
+    if x.uns == y.uns { return x.k > y.k ? x : y; }
+    let u = x.uns ? x : y;
+    let s = x.uns ? y : x;
+    if u.k > s.k { return u; }                       // ranks: the unsigned one follows its partner
+    if s.size > u.size { return s; }
+    return c_prim[s.k + 1];
+}
+
+// ---- structs ----------------------------------------------------------------------------
+var c_pack: i32;                                     // #pragma pack: no alignment is larger, 0 = as usual
+struct CLayout { t: *CType, bits: i32, align: i32, packed: bool, fields: Vec<CField> }
+impl CLayout {
+    fn _to(self, unit: i32) { self.bits = (self.bits + unit - 1) & -unit; }
+    fn add(self, name: *CName, t: *CType, width: i32, align: i32) {       // align: at least that much, 0 = as usual
+        let size = c_size(t);
+        var al = self.packed ? 1 : c_align(t);
+        if c_pack > 0 { al = min(al, c_pack); }
+        al = max(al, align);
+        let s = self.t.k == CK.Union;
+        if s { self.bits = 0; }
+        var f = CField { name: name, t: t, width: width };
+        if width >= 0 {
+            let unit = size * 8;
+            if width == 0 { self._to(unit); }
+            else {
+                if !self.packed && (self.bits & (unit - 1)) + width > unit { self._to(unit); }
+                if self.packed { f.off = self.bits >> 3; f.bit = self.bits & 7; } else { f.off = self.bits / unit * size; f.bit = self.bits & (unit - 1); }
+                self.bits += width;
+                if name != null { self.align = max(self.align, al); }
+            }
+            if name != null { self.fields.push(f); }
+        }
+        else {
+            self._to(al * 8);
+            f.off = self.bits >> 3;
+            if size as f64 + f.off > 200000000.0 { said().add("this struct is larger than any memory"); c_fail(c_now.pos, c_now.col); }
+            self.bits += size * 8;
+            self.align = max(self.align, al);
+            self.fields.push(f);
+        }
+        if s { self.t.size = max(self.t.size, (self.bits + 7) >> 3); }
+    }
+    fn close(self) {
+        let t = self.t;
+        t.align = max(self.align, 1);
+        let n = t.k == CK.Union ? t.size : (self.bits + 7) >> 3;
+        t.size = (n + t.align - 1) & -t.align;
+        t.fields = many::<CField>(&keep, self.fields.len);
+        memcopy(t.fields, self.fields.data, self.fields.len * sizeof(CField));
+        self.fields.free();
+        t.done = true;
+    }
+}
+// Looks for a field, also in structs without a name inside this one. *off: how far those are from the beginning.
+fn c_field(t: *CType, n: *CName, off: *i32) -> *CField {
+    for &f in t.un.fields {
+        if f.name == n && n != null { return f; }
+        if f.name == null && c_struct(f.t) { let r = c_field(f.t, n, off); if r != null { *off += f.off; return r; } }
+    }
+    return null;
+}
+
+// ---- types as text ------------------------------------------------------------------------
+fn _text(sb: *StrBuf, t: *CType, inner: str) {       // inner: what stands where the name would be
+    var s: StrBuf;
+    defer s.free();
+    match t.k {
+        CK.Ptr => {
+            let deep = t.to.k == CK.Array || t.to.k == CK.Func;
+            format(&s, deep ? "(*" : "*", (t.q & CQ.Const) != 0 ? "const " : "", inner, deep ? ")" : "");
+            _text(sb, t.to, s.str());
+        }
+        CK.Array => { s.add(inner); s.add("["); if t.n >= 0 { s.add_int(t.n); } s.add("]"); _text(sb, t.to, s.str()); }
+        CK.Func => {
+            s.add(inner); s.add("(");
+            for i, p in t.params { if i > 0 { s.add(", "); } _text(&s, p, ""); }
+            if t.dots { s.add(", ..."); } else if t.params.len == 0 && !t.old { s.add("void"); }
+            s.add(")");
+            _text(sb, t.to, s.str());
+        }
+        else => {
+            if (t.q & CQ.Const) != 0 { sb.add("const "); }
+            if (t.q & CQ.Volatile) != 0 { sb.add("volatile "); }
+            if t.k >= CK.Struct || t.k == CK.Enum { format(sb, t.k == CK.Struct ? "struct " : t.k == CK.Union ? "union " : "enum ", t.un.tag != null ? t.un.tag.s : "without a name"); }
+            else { sb.add(_NAMES[t.k]); }
+            if inner.len > 0 { sb.add(" "); sb.add(inner); }
+        }
+    }
+}
+fn c_say_type(t: *CType) { let sb = &said_buf; sb.add("'"); _text(sb, t, ""); sb.add("'"); }

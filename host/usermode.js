@@ -6,7 +6,7 @@ var CODE = 0x11000, DATA = 0x810000, STACK = 1 << 20;
 var KEYS = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, Delete: 127, ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Home: 260, End: 261, PageUp: 262, PageDown: 263, Insert: 264, Shift: 265, Control: 266, Alt: 267, Meta: 268, PrintScreen: 269, ContextMenu: 270 };
 for (var i = 1; i <= 12; i++) KEYS['F' + i] = 270 + i;
 
-// opts: {args, root, interp, check, events, shot, stdin, out(bytes), log(bytes), net, frames, limit}
+// opts: {args, root (the host's folder for /) or path (a function: path here -> path there) and cwd, interp, check, events, shot, stdin, out(bytes), log(bytes), net, frames, limit}
 function run(img, opts) {
   opts = opts || {};
   var relocate = require('../toolchain/backend.js').relocate, Symbols = require('./trace.js').Symbols, Cpu, cpu, shadow = null;
@@ -33,13 +33,13 @@ function run(img, opts) {
     if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192) return 0; p = heapAt; heapAt += n; }
     sizes.set(p, n); if (shadow) shadow.pages(p - B, n, 0xFF); return p;
   }
-  function file(p) { p = path.resolve(root, '.' + path.posix.resolve(cwd, p)); return p; }
+  function file(p) { p = path.posix.resolve(cwd, p); return opts.path ? opts.path(p) : path.resolve(root, '.' + p); }
   function err(e) { return { ENOENT: -1, EEXIST: -3, EISDIR: -5, ENOTDIR: -6, ENOTEMPTY: -7, EPERM: -12, EACCES: -12 }[e.code] || -2; }
   // arguments
   var args = opts.args || [], ap = get(args.length * 8 + 8), ax = [];
   args.forEach(function (a, i) { var b = Buffer.from(a), q = get(b.length + 8); U8.set(b, q - B); M[(ap - B >> 2) + i * 2] = q; M[(ap - B >> 2) + i * 2 + 1] = b.length; });
   if (shadow) shadow.map.fill(0);
-  var cwd = '/', handles = [null, null, null], wins = [], stdin = opts.stdin ? Buffer.from(opts.stdin) : Buffer.alloc(0), events = (opts.events || []).slice(), queue = [], timers = 0, frames = opts.frames === undefined ? 60 : opts.frames, clip = Buffer.alloc(0), shots = 0, simTime = 0, conns = [];
+  var cwd = opts.cwd || '/', handles = [null, null, null], wins = [], stdin = opts.stdin ? Buffer.from(opts.stdin) : Buffer.alloc(0), events = (opts.events || []).slice(), queue = [], timers = 0, frames = opts.frames === undefined ? 60 : opts.frames, clip = Buffer.alloc(0), shots = 0, simTime = 0, conns = [];
   function writeOut(b, log) { b = Buffer.from(b); if (log) { if (opts.log) opts.log(b); else process.stderr.write(b); } else if (opts.out) opts.out(b); else { result.out += b.toString('latin1'); if (opts.echo) process.stdout.write(b); } }
   function shot(name) { var w = wins.filter(Boolean).pop(); if (!w) return; fs.writeFileSync(name, require('./png.js').png(U8.subarray(w.px - B, w.px - B + w.w * w.h * 4), w.w, w.h)); shots++; }
   function nextEvent(out, wait) {

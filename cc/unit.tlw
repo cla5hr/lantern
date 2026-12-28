@@ -1,0 +1,105 @@
+// The whole program: its files, and from the library what they need.
+import "cc/parse.tlw";
+import "tlw/link.tlw";
+
+// share/c/lib/index says which file of the library has which function: "file.c: name name ...".
+struct _From { file: str, read: bool }
+var _index: Map<str, *_From>;
+fn _read_index() {
+    var err = 0;
+    var path: StrBuf;
+    format(&path, c_home, "lib/index");
+    let text = file_read(path.str(), &err);
+    path.free();
+    if err < 0 { format(said(), "the library is not there: ", c_home); c_fail(0, 0); }
+    var at = 0;
+    while at < text.len {
+        var end = str_find_char(text, 10, at);
+        if end < 0 { end = text.len; }
+        let line = str_trim(text[at..end]);
+        at = end + 1;
+        let k = str_find_char(line, ':', 0);
+        if k < 0 { continue; }
+        let f = made::<_From>(&keep);
+        f.file = line[..k];
+        var i = k + 1;
+        while i < line.len {
+            while i < line.len && line[i] == 32 { i++; }
+            let from = i;
+            while i < line.len && line[i] != 32 { i++; }
+            if i > from { _index.put(line[from..i], f); }
+        }
+    }
+}
+fn c_unit(path: str) {
+    let f = c_load(path);
+    if f == null { format(said(), "cannot find '", path, "'"); c_fail(0, 0); }
+    cp.unit(f);
+}
+fn _library(s: *Sym, by: *Func) {                    // s is used, but nobody has made it yet
+    let from = _index.get(s.name);
+    if from == null || (*from).read { _missing(s, by); }
+    (*from).read = true;
+    var path: StrBuf;
+    format(&path, c_home, "lib/", (*from).file);
+    let quiet = c_quiet;
+    c_unit(keep.dup(path.str()));
+    c_quiet = quiet;
+    path.free();
+    if s.func == null && s.data == null { _missing(s, by); }
+}
+fn _missing(s: *Sym, by: *Func) {
+    var pos: u32 = 0;
+    if by != null && !by.is_asm {
+        for b in by.blocks.items() { for &x in b.ins.items() { if x.sym == s && pos == 0 { pos = ((x.file != 0 ? x.file as i32 : by.file.no) - 1) as u32 << C_LINE | x.line as u32; } } }
+    }
+    if s.name == "main" { said().add("the program has no function 'main'"); pos = 0; }
+    else { format(said(), "'", s.name, "' is used, but it is nowhere in the program or the library"); }
+    c_fail(pos, 0);
+}
+// Looks for everything that can be reached from `entry` and brings the parts of the library that have it.
+fn _reach(entry: *Sym) {
+    var work: Vec<*Sym>;
+    var by: Vec<*Func>;                              // who uses it
+    var seen: Map<*Sym, bool>;
+    work.push(entry); by.push(null);
+    seen.put(entry, true);
+    while work.len > 0 {
+        let s = work.pop();
+        let who = by.pop();
+        if s.func == null && s.data == null { _library(s, who); }
+        if s.func != null {
+            if s.func.is_asm { for &x in s.func.steps { if x.sym != null && !seen.has(x.sym) { seen.put(x.sym, true); work.push(x.sym); by.push(s.func); } } continue; }
+            for b in s.func.blocks.items() { for &x in b.ins.items() { if x.sym != null && !seen.has(x.sym) { seen.put(x.sym, true); work.push(x.sym); by.push(s.func); } } }
+        }
+        else { for &r in s.data.relocs.items() { if !seen.has(r.sym) { seen.put(r.sym, true); work.push(r.sym); by.push(null); } } }
+    }
+    work.free(); by.free(); seen.free();
+}
+fn _asm_constant(t: *AsmText, x: str) -> *i32 { return null; }
+fn _asm_symbol(t: *AsmText, s: str) -> *Sym { return c_helper(s).ir; }
+
+fn c_init() {
+    c_lex_init(); c_types_init(); c_funs_init(); ops_init();
+    asm_constant = _asm_constant; asm_symbol = _asm_symbol;
+    for s in ["__STDC__=1", "__STDC_VERSION__=201112L", "__STDC_HOSTED__=1", "__STDC_NO_ATOMICS__=1", "__STDC_NO_THREADS__=1", "__STDC_NO_COMPLEX__=1",
+        "__lantern__=1", "__hearth__=1", "__wick__=1", "__ILP32__=1", "__CHAR_BIT__=8", "__SIZEOF_INT__=4", "__SIZEOF_LONG__=4", "__SIZEOF_LONG_LONG__=8", "__SIZEOF_POINTER__=4", "__SIZEOF_SHORT__=2",
+        "__SIZEOF_FLOAT__=4", "__SIZEOF_DOUBLE__=8", "__SIZEOF_SIZE_T__=4", "__SIZE_TYPE__=unsigned long", "__PTRDIFF_TYPE__=long", "__WCHAR_TYPE__=int", "__INT_MAX__=2147483647",
+        "__ORDER_LITTLE_ENDIAN__=1234", "__ORDER_BIG_ENDIAN__=4321", "__BYTE_ORDER__=__ORDER_LITTLE_ENDIAN__", "__LITTLE_ENDIAN__=1", "_Pragma(x)="] { c_define(s); }
+}
+// Compiles and joins; the program file goes to out.
+fn c_program(paths: []str, name: str, stack: i32, out: *StrBuf) -> Made {
+    for p in paths { c_unit(p); }
+    _read_index();
+    let start = c_helper("__start").ir;
+    // the name of the program, for argv[0]
+    var d = CDecl { name: c_name("__program_name"), t: c_array(CCHAR, name.len + 1) };
+    var sb: StrBuf;
+    sb.add(name); sb.add_byte(0);
+    let e = c_helper("__program_name");
+    e.ir.data = made::<Data>(&keep);
+    e.ir.data.bytes = keep.dup(sb.str()); e.ir.data.filled = true; e.ir.data.size = sb.len; e.ir.data.align = 1;
+    sb.free();
+    _reach(start);
+    return link(start, stack, out);
+}

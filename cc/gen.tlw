@@ -1,0 +1,877 @@
+// From the tree to intermediate code (tlw/ir.tlw): expressions. Statements are in cc/gen_s.tlw.
+//
+// A whole number of 32 bits or less lives in one register, always continued to 32 bits as its type
+// says. One of 64 bits lives in two: a function that gives back its value gives back the lower half,
+// the upper one is in `h`. A float is a double that was rounded. Structs and arrays lie in memory.
+import "cc/parse.tlw";
+import "cc/gen_s.tlw";
+import "tlw/link.tlw";
+
+// Where something is: in registers r (and h), or in memory at base + off + (x << sh). width: a bit field, else -1.
+struct CLoc { reg: bool, base: u8, sh: u8, r: i32, h: i32, sym: *Sym, off: i32, x: i32, bit: i32, width: i32 }
+
+struct CGen {
+    f: *Func, file: i32, line: i32, at_file: i32, cur: *Block, code: Vec<Ins>, started: i32, h: i32,
+    ret: *CType, ret_to: i32, rest: *CSym, mark: i32,        // ret_to: address for a struct that is given back; mark: for __vla_drop, 0 = not needed
+    brk: *Block, cont: *Block, late: Vec<Ins>
+}
+var cg: CGen;
+var _nowhere: Ins;                                   // instructions that can never run go here
+var cg_dead: Block;
+
+impl CGen {
+    fn new_reg(self, float: bool) -> i32 { self.f.cls.push(float as i32); return self.f.cls.len - 1; }
+    fn block(self) -> *Block { let b = block_new(); self.f.blocks.push(b); return b; }
+    fn emit(self, op: i32, a: i32, b: i32, c: i32) -> *Ins {
+        if !self.cur.live { return &_nowhere; }
+        if self.code.len == self.code.cap { self.code.reserve(self.code.len + 64); }
+        let x = self.code.data + self.code.len;
+        self.code.len++;
+        *x = Ins { op: op, line: self.line, file: self.at_file, a: a, b: b, c: c };
+        return x;
+    }
+    fn op3(self, op: i32, b: i32, c: i32) -> i32 { let a = self.new_reg(OPS[op].def == 2); self.emit(op, a, b, c); return a; }
+    fn op2(self, op: i32, b: i32) -> i32 { let a = self.new_reg(OPS[op].def == 2); self.emit(op, a, b, 0); return a; }
+    fn opi(self, op: i32, b: i32, imm: i32) -> i32 { let a = self.new_reg(false); self.emit(op, a, b, 0).imm = imm; return a; }
+    fn sel(self, c: i32, yes: i32, no: i32) -> i32 { let a = self.new_reg(false); self.emit(Op.Sel, a, c, yes).d = no; return a; }
+    fn li(self, v: i32) -> i32 { if v == 0 { return 0; } let a = self.new_reg(false); self.emit(Op.Li, a, 0, 0).imm = v; return a; }
+    fn li_sym(self, s: *Sym, add: i32) -> i32 { let a = self.new_reg(false); let x = self.emit(Op.Li, a, 0, 0); x.base = Base.Sym; x.sym = s; x.imm = add; return a; }
+    fn float(self, v: f64) -> i32 { let a = self.new_reg(true); self.emit(Op.Fconst, a, 0, 0).set_float(v); return a; }
+    fn slot(self, size: i32, align: i32) -> i32 { self.f.slots.push(Slot { size: (max(4, size) + 3) & -4, align: max(4, min(align, 8)) }); return self.f.slots.len - 1; }
+    fn start(self, b: *Block) { self.started++; b.order = self.started; b.live = true; self.cur = b; }     // somebody may jump here later: alive in any case
+    fn _end(self) -> *Term {
+        let b = self.cur;
+        let n = self.code.len;
+        if n > 0 { b.ins.reserve(n); memcopy(b.ins.data, self.code.data, n * sizeof(Ins)); b.ins.len = n; self.code.len = 0; }
+        b.term = Term { line: self.line, f: -1 };
+        return &b.term;
+    }
+    fn jmp(self, to: *Block) { if self.cur.live { let t = self._end(); t.op = End.Jmp; t.yes = to; } self.cur = &cg_dead; }
+    fn br(self, cc: i32, a: i32, b: i32, yes: *Block, no: *Block) {
+        if self.cur.live { let t = self._end(); t.op = End.Br; t.cc = cc; t.a = a; t.b = b; t.yes = yes; t.no = no; }
+        self.cur = &cg_dead;
+    }
+    fn at(self, pos: u32) { if pos != 0 { self.line = c_line(pos); let f = (pos >> C_LINE) as i32 + 1; self.at_file = f == self.file ? 0 : f; } }
+
+    // ---- places ----
+    fn mem(self, r: i32) -> CLoc { return CLoc { base: Base.Reg, r: r, width: -1 }; }
+    fn in_slot(self, size: i32, align: i32) -> CLoc { return CLoc { base: Base.Slot, r: self.slot(size, align), width: -1 }; }
+    fn in_sym(self, s: *Sym) -> CLoc { return CLoc { base: Base.Sym, sym: s, width: -1 }; }
+    fn temp_for(self, t: *CType) -> CLoc { return self.in_slot(c_size(t), c_align(t)); }
+    fn address(self, m: *CLoc) -> i32 {              // in a register
+        if m.x != 0 {
+            var b = *m;
+            b.x = 0;
+            let i = m.sh != 0 ? self.opi(Op.Shli, m.x, m.sh) : m.x;
+            return self.op3(Op.Add, self.address(&b), i);
+        }
+        if m.base == Base.Slot { let a = self.new_reg(false); let x = self.emit(Op.Addr, a, m.r, 0); x.base = Base.Slot; x.imm = m.off; return a; }
+        if m.base == Base.Sym { return self.li_sym(m.sym, m.off); }
+        if !fits14(m.off) { return m.r == 0 ? self.li(m.off) : self.op3(Op.Add, m.r, self.li(m.off)); }
+        return m.off != 0 ? self.opi(Op.Addi, m.r, m.off) : m.r;
+    }
+    fn _access(self, op: i32, r: i32, m: *CLoc, extra: i32) {
+        if m.x != 0 {
+            if m.sh as i32 == op_shift(op) && extra == 0 {
+                var b = *m;
+                b.x = 0;
+                let base = b.base != Base.Reg || b.off != 0 ? self.address(&b) : b.r;
+                self.emit(op + INDEXED, r, base, m.x);
+                return;
+            }
+            var b = *m;
+            b.off = 0;
+            let a = self.address(&b);
+            self.emit(op, r, a, 0).imm = m.off + extra;
+            return;
+        }
+        let x = self.emit(op, r, m.r, 0);
+        x.base = m.base; x.sym = m.sym; x.imm = m.off + extra;
+    }
+    fn _one(self, m: *CLoc) { if m.x != 0 { let a = self.address(m); *m = CLoc { base: Base.Reg, r: a, width: m.width, bit: m.bit }; } }     // for several accesses
+    fn load(self, m: *CLoc, t: *CType) -> i32 {
+        if m.reg { self.h = m.h; return m.r; }
+        if m.width >= 0 { return self._load_bits(m, t); }
+        if c_wide(t) {
+            var p = *m;
+            self._one(&p);
+            let lo = self.new_reg(false);
+            let hi = self.new_reg(false);
+            self._access(Op.Lw, lo, &p, 0); self._access(Op.Lw, hi, &p, 4);
+            self.h = hi;
+            return lo;
+        }
+        let r = self.new_reg(c_float(t));
+        self._access(_load_op(t), r, m, 0);
+        return r;
+    }
+    fn store(self, m: *CLoc, t: *CType, r: i32, h: i32) {
+        if m.reg {
+            if c_float(t) { self.emit(Op.Fmov, m.r, r, 0); return; }
+            if c_wide(t) && h == m.r { let k = self.op2(Op.Mov, h); self.emit(Op.Mov, m.r, r, 0); self.emit(Op.Mov, m.h, k, 0); return; }
+            self.emit(Op.Mov, m.r, r, 0);
+            if c_wide(t) { self.emit(Op.Mov, m.h, h, 0); }
+            return;
+        }
+        if m.width >= 0 { self._store_bits(m, t, r, h); return; }
+        if c_wide(t) {
+            var p = *m;
+            self._one(&p);
+            self._access(Op.Sw, r, &p, 0); self._access(Op.Sw, h, &p, 4);
+            return;
+        }
+        self._access(_store_op(t), r, m, 0);
+    }
+    fn _load_bits(self, m: *CLoc, t: *CType) -> i32 {
+        var p = *m;
+        p.width = -1;
+        let s = !c_uns(t);
+        let end = m.bit + m.width;
+        if end > 32 {                                // two words
+            self._one(&p);
+            let lo = self.load(&p, CULL);
+            let up = self._shift64(CX.Shl, lo, self.h, 64 - end, false);
+            return self._shift64(CX.Shr, up, self.h, 64 - m.width, s);
+        }
+        let u = end <= 8 ? c_prim[CK.UChar] : end <= 16 ? c_prim[CK.UShort] : CUINT;
+        var r = self.load(&p, u);
+        if s {
+            if end < 32 { r = self.opi(Op.Shli, r, 32 - end); }
+            if m.width < 32 { r = self.opi(Op.Sari, r, 32 - m.width); }
+        }
+        else {
+            if m.bit > 0 { r = self.opi(Op.Shri, r, m.bit); }
+            if end < c_size(u) * 8 { r = m.width < 14 ? self.opi(Op.Andi, r, (1 << m.width) - 1) : self.op3(Op.And, r, self.li(((1 as u32 << m.width) - 1) as i32)); }
+        }
+        if c_wide(t) { self.h = s ? self.opi(Op.Sari, r, 31) : 0; }
+        return r;
+    }
+    fn _store_bits(self, m: *CLoc, t: *CType, r: i32, h: i32) {
+        var p = *m;
+        p.width = -1;
+        self._one(&p);
+        let end = m.bit + m.width;
+        if end > 32 {
+            let mask = m.width == 64 ? w_make(0xFFFFFFFF, 0xFFFFFFFF) : w_sub(w_shl(w_of(1), m.width), w_of(1));
+            let hole = w_shl(mask, m.bit);
+            let lo = self.op3(Op.And, r, self.li(mask.lo as i32));
+            let hi = self.op3(Op.And, c_wide(t) ? h : 0, self.li(mask.hi as i32));
+            let a = self._shift64(CX.Shl, lo, hi, m.bit, false);
+            let b = self.h;
+            let old = self.load(&p, CULL);
+            let up = self.h;
+            let x = self.op3(Op.Or, self.op3(Op.And, old, self.li(~hole.lo as i32)), a);
+            let y = self.op3(Op.Or, self.op3(Op.And, up, self.li(~hole.hi as i32)), b);
+            self.store(&p, CULL, x, y);
+            return;
+        }
+        let u = end <= 8 ? c_prim[CK.UChar] : end <= 16 ? c_prim[CK.UShort] : CUINT;
+        if m.width == c_size(u) * 8 { self.store(&p, u, r, 0); return; }
+        let mask = ((1 as u32 << m.width) - 1) as i32;
+        var v = self.op3(Op.And, r, self.li(mask));
+        if m.bit > 0 { v = self.opi(Op.Shli, v, m.bit); }
+        let old = self.load(&p, u);
+        self.store(&p, u, self.op3(Op.Or, self.op3(Op.And, old, self.li(~(mask << m.bit))), v), 0);
+    }
+    fn copy(self, to: *CLoc, from: *CLoc, n: i32) {  // n bytes; both may be the same place
+        if n == 0 { return; }
+        if n <= 40 {
+            var d = *to;
+            var s = *from;
+            self._one(&d); self._one(&s);
+            var rs: [12]i32;
+            var i = 0;
+            var k = 0;
+            while i < n { let op = n - i >= 4 ? Op.Lw : n - i >= 2 ? Op.Lhu : Op.Lbu; rs[k] = self.new_reg(false); self._access(op, rs[k], &s, i); k++; i += n - i >= 4 ? 4 : n - i >= 2 ? 2 : 1; }
+            i = 0; k = 0;
+            while i < n { let op = n - i >= 4 ? Op.Sw : n - i >= 2 ? Op.Sh : Op.Sb; self._access(op, rs[k], &d, i); k++; i += n - i >= 4 ? 4 : n - i >= 2 ? 2 : 1; }
+            return;
+        }
+        let a = self.address(to);
+        let b = self.address(from);
+        self.emit(Op.Mcpy, a, b, self.li(n));
+    }
+    fn zero(self, to: *CLoc, n: i32) {
+        if n <= 40 {
+            var d = *to;
+            self._one(&d);
+            var i = 0;
+            while i < n { let op = n - i >= 4 ? Op.Sw : n - i >= 2 ? Op.Sh : Op.Sb; self._access(op, 0, &d, i); i += n - i >= 4 ? 4 : n - i >= 2 ? 2 : 1; }
+            return;
+        }
+        let a = self.address(to);
+        self.emit(Op.Mset, a, 0, self.li(n));
+    }
+    fn local(self, y: *CSym) {                       // gives a variable its place
+        if y.taken || c_agg(y.t) {
+            if c_vla(y.t) { y.reg = self.new_reg(false); y.slot = -2; return; }
+            y.slot = self.slot(c_size(y.t), max(c_align(y.t), y.v));
+            return;
+        }
+        y.reg = self.new_reg(c_float(y.t));
+        if c_wide(y.t) { y.hi = self.new_reg(false); }
+    }
+    fn var_(self, y: *CSym) -> CLoc {
+        if y.ir != null { return self.in_sym(y.ir); }
+        if y.reg == 0 && y.slot == -1 { self.local(y); }
+        if y.slot >= 0 { return CLoc { base: Base.Slot, r: y.slot, width: -1 }; }
+        if y.slot == -2 { return self.mem(y.reg); }          // reg holds the address
+        return CLoc { reg: true, r: y.reg, h: y.hi, width: -1 };
+    }
+    // The place that n stands for; of a value that is a struct the place where it lies for now.
+    fn place(self, n: *CNode) -> CLoc {
+        match n.k {
+            CX.Var => return self.var_(n.sym),
+            CX.Data => return self.in_sym(n.ir),
+            CX.Deref => return self.behind(n.a),
+            CX.Field => {
+                var m = self.place(n.a);
+                m.off += n.size; m.bit = n.field.bit; m.width = n.field.width;
+                return m;
+            }
+            CX.Made => { let m = self.var_(n.sym); self.fill(&m, n.t, n.inits); return m; }
+            CX.Call => { let m = self.temp_for(n.t); self.call(n, &m); return m; }
+            CX.Assign => {
+                let b = self.place(n.b);
+                let a = self.place(n.a);
+                self.copy(&a, &b, c_size(n.t));
+                return a;
+            }
+            CX.Comma => { self.drop(n.a); return self.place(n.b); }
+            CX.Cond => {
+                let m = self.temp_for(n.t);
+                let y = self.block(); let z = self.block(); let e = self.block();
+                self.cond(n.a, y, z);
+                self.start(y); { let p = self.place(n.b); self.copy(&m, &p, c_size(n.t)); } self.jmp(e);
+                self.start(z); { let p = self.place(n.c); self.copy(&m, &p, c_size(n.t)); } self.jmp(e);
+                self.start(e);
+                return m;
+            }
+            CX.Cast => return self.place(n.a),
+            CX.VaArg => return self._next_arg(n),
+            CX.Block => { self.stmt(n.body); if n.a == null { break_value(n); } return self.place(n.a); }
+        }
+        said().add("the compiler lost its way: no place"); x_fail(n);
+        return self.mem(0);
+    }
+    fn behind(self, p: *CNode) -> CLoc {             // *p
+        match p.k {
+            CX.Addr => return self.place(p.a),
+            CX.Num => { var m = self.mem(0); m.off = p.v.lo as i32; return m; }
+            CX.Cast => { if p.a.t.k == CK.Ptr { return self.behind(p.a); } }
+            CX.PtrAdd => {
+                var m = self.behind(p.a);
+                if m.reg { m = self.mem(self.address(&m)); }
+                m.width = -1; m.bit = 0;
+                if p.b.k == CX.Num { m.off += p.b.v.lo as i32 * p.size; return m; }
+                if m.x != 0 { m = self.mem(self.address(&m)); }
+                // the index may bring a constant along: a[i + 1]
+                var i = p.b;
+                if i.k == CX.Add && i.b.k == CX.Num && !c_wide(i.t) { m.off += i.b.v.lo as i32 * p.size; i = i.a; }
+                else if i.k == CX.Sub && i.b.k == CX.Num && !c_wide(i.t) { m.off -= i.b.v.lo as i32 * p.size; i = i.a; }
+                let r = self.ex(i);
+                let s = p.size;
+                if s == 1 || s == 2 || s == 4 || s == 8 { m.x = r; m.sh = ctz(s); }
+                else { m.x = self.scale(r, s); m.sh = 0; }
+                if m.x == 0 { m.sh = 0; }
+                return m;
+            }
+        }
+        return self.mem(self.ex(p));
+    }
+    fn scale(self, r: i32, n: i32) -> i32 {
+        if n == 1 { return r; }
+        if n == 0 { return 0; }
+        if n > 0 && (n & (n - 1)) == 0 { return self.opi(Op.Shli, r, 31 - clz(n)); }
+        return fits14(n) ? self.opi(Op.Muli, r, n) : self.op3(Op.Mul, r, self.li(n));
+    }
+    fn _next_arg(self, n: *CNode) -> CLoc {
+        let l = self.place(n.a);
+        var p = self.load(&l, CVALIST);
+        if c_align(n.t) > 4 { p = self.opi(Op.Andi, self.opi(Op.Addi, p, 7), -8); }
+        self.store(&l, CVALIST, self._plus(p, (c_size(n.t) + 3) & -4), 0);
+        return self.mem(p);
+    }
+    fn _plus(self, r: i32, n: i32) -> i32 { return n == 0 ? r : fits14(n) ? self.opi(Op.Addi, r, n) : self.op3(Op.Add, r, self.li(n)); }
+
+    // ---- conversions ----
+    fn narrow(self, r: i32, t: *CType) -> i32 {      // the lower bits of r as a number of type t
+        match t.k {
+            CK.Char, CK.SChar => return self.op2(Op.Sxb, r), CK.UChar => return self.opi(Op.Andi, r, 255),
+            CK.Short => return self.op2(Op.Sxh, r), CK.UShort => return self.op2(Op.Zxh, r),
+        }
+        return r;
+    }
+    fn convert(self, r: i32, from: *CType, to: *CType) -> i32 {      // the upper half of a wide one is in h, before and after
+        let f = from.un;
+        let t = to.un;
+        if f == t { return r; }
+        if t.k == CK.Bool {
+            if c_float(f) { return self.opi(Op.Xori, self.op3(Op.Feq, r, self.float(0.0)), 1); }
+            if f.k == CK.Bool { return r; }
+            return self.opi(Op.Snei, c_wide(f) ? self.op3(Op.Or, r, self.h) : r, 0);
+        }
+        if c_float(t) {
+            if c_float(f) { return t.k == CK.Float && f.k != CK.Float ? self.op2(Op.Fsgl, r) : r; }
+            if c_wide(f) {
+                if t.k == CK.Float { return self._help(f.uns ? "__ull_float" : "__ll_float", CFLOAT, r, self.h); }
+                let hi = self.op2(f.uns ? Op.Futod : Op.Fitod, self.h);
+                return self.op3(Op.Fadd, self.op3(Op.Fmul, hi, self.float(4294967296.0)), self.op2(Op.Futod, r));
+            }
+            let x = self.op2(f.uns && f.size == 4 ? Op.Futod : Op.Fitod, r);
+            return t.k == CK.Float && f.size == 4 ? self.op2(Op.Fsgl, x) : x;
+        }
+        if c_float(f) {
+            if c_wide(t) { return self._help(t.uns ? "__double_ull" : "__double_ll", t, r, -1); }
+            return self.narrow(self.op2(t.uns && t.size == 4 ? Op.Fdtou : Op.Fdtoi, r), t);
+        }
+        if c_wide(t) {
+            if !c_wide(f) { self.h = f.uns ? 0 : self.opi(Op.Sari, r, 31); }
+            return r;
+        }
+        if t.size >= 4 { return r; }
+        if !c_wide(f) && f.k != CK.Ptr && (f.size < t.size && (f.uns || !t.uns) || f.size == t.size && f.uns == t.uns) { return r; }
+        return self.narrow(r, t);
+    }
+    fn _help(self, name: str, t: *CType, a: i32, b: i32) -> i32 {     // calls a function of the library; a float if b < 0
+        var c = CallInfo { r0: -1, r1: -1, rf: -1, target: -1, sys: -1 };
+        if b < 0 { c.nf = 1; c.regs[0] = a; } else { c.ni = 2; c.regs[0] = a; c.regs[1] = b; }
+        return self._called(&c, t, c_helper(name).ir);
+    }
+    fn _called(self, c: *CallInfo, t: *CType, s: *Sym) -> i32 {
+        var r = 0;
+        if c_float(t) { c.rf = self.new_reg(true); r = c.rf; }
+        else if c_scalar(t) { c.r0 = self.new_reg(false); r = c.r0; if c_wide(t) { c.r1 = self.new_reg(false); } }
+        self.emit_call(c, s);
+        self.h = c.r1;
+        return r;
+    }
+    fn emit_call(self, c: *CallInfo, s: *Sym) {
+        if !self.cur.live { return; }
+        let n = sizeof(CallInfo) - 64 + (c.ni + c.nf) * 4;
+        let k = keep.get(n) as *CallInfo;
+        memcopy(k, c, n);
+        let x = self.emit(Op.Call, 0, 0, 0);
+        x.sym = s; x.d = k as i32;
+    }
+
+    // ---- numbers of 64 bits ----
+    fn _shift64(self, k: i32, lo: i32, hi: i32, n: i32, signed: bool) -> i32 {     // by a constant
+        let sr = signed ? Op.Sari : Op.Shri;
+        if n == 0 { self.h = hi; return lo; }
+        if k == CX.Shl {
+            if n >= 32 { self.h = n == 32 ? lo : self.opi(Op.Shli, lo, n - 32); return 0; }
+            let a = self.opi(Op.Shli, lo, n);
+            self.h = self.op3(Op.Or, self.opi(Op.Shli, hi, n), self.opi(Op.Shri, lo, 32 - n));
+            return a;
+        }
+        if n >= 32 {
+            let a = n == 32 ? hi : self.opi(sr, hi, n - 32);
+            self.h = signed ? self.opi(Op.Sari, hi, 31) : 0;
+            return a;
+        }
+        let a = self.op3(Op.Or, self.opi(Op.Shri, lo, n), self.opi(Op.Shli, hi, 32 - n));
+        self.h = self.opi(sr, hi, n);
+        return a;
+    }
+    fn _shift_by(self, k: i32, lo: i32, hi: i32, n: i32, signed: bool) -> i32 {    // by what is in register n
+        let big = self.opi(Op.Andi, n, 32);
+        let rest = self.opi(Op.Xori, n, -1);         // 31 - n, in the bits that count
+        if k == CX.Shl {
+            let a = self.op3(Op.Shl, lo, n);
+            let b = self.op3(Op.Or, self.op3(Op.Shl, hi, n), self.op3(Op.Shr, self.opi(Op.Shri, lo, 1), rest));
+            self.h = self.sel(big, a, b);
+            return self.sel(big, 0, a);
+        }
+        let b = self.op3(signed ? Op.Sar : Op.Shr, hi, n);
+        let a = self.op3(Op.Or, self.op3(Op.Shr, lo, n), self.op3(Op.Shl, self.opi(Op.Shli, hi, 1), rest));
+        self.h = self.sel(big, signed ? self.opi(Op.Sari, hi, 31) : 0, b);
+        return self.sel(big, b, a);
+    }
+    fn _from32(self, n: *CNode) -> i32 {             // 1 or 2 if a wide number is really a signed or unsigned one of 32 bits, else 0
+        if n.k == CX.Cast && c_int(n.a.t) && !c_wide(n.a.t) { return c_uns(n.a.t) ? 2 : 1; }
+        if n.k == CX.Num { if n.v.hi as i32 == n.v.lo as i32 >> 31 { return 1; } if n.v.hi == 0 { return 2; } }
+        return 0;
+    }
+    fn _low(self, n: *CNode) -> i32 { return n.k == CX.Cast ? self.ex(n.a) : self.li(n.v.lo as i32); }      // of such a one
+    fn calc64(self, n: *CNode) -> i32 {
+        let k = n.k as i32;
+        if k == CX.Shl || k == CX.Shr {
+            let lo = self.ex(n.a);
+            let hi = self.h;
+            if n.b.k == CX.Num { return self._shift64(k, lo, hi, n.b.v.lo as i32 & 63, !c_uns(n.t)); }
+            return self._shift_by(k, lo, hi, self.ex(n.b), !c_uns(n.t));
+        }
+        if k == CX.Mul {
+            let x = self._from32(n.a);
+            let y = self._from32(n.b);
+            if x != 0 && (x == y || y != 0 && (n.a.k == CX.Num && n.a.v.lo as i32 >= 0 || n.b.k == CX.Num && n.b.v.lo as i32 >= 0)) {     // 32 x 32 bits
+                let u = n.a.k == CX.Num && n.a.v.lo as i32 >= 0 ? y == 2 : x == 2;
+                let a = self._low(n.a);
+                let b = self._low(n.b);
+                let lo = self.op3(Op.Mul, a, b);
+                self.h = self.op3(u ? Op.Mulhu : Op.Mulh, a, b);
+                return lo;
+            }
+        }
+        let al = self.ex(n.a);
+        let ah = self.h;
+        let bl = self.ex(n.b);
+        let bh = self.h;
+        return self.math64(k, al, ah, bl, bh, c_uns(n.t));
+    }
+    fn math64(self, k: i32, al: i32, ah: i32, bl: i32, bh: i32, uns: bool) -> i32 {
+        match k {
+            CX.Add => { let lo = self.op3(Op.Add, al, bl); self.h = self.op3(Op.Add, self.op3(Op.Add, ah, bh), self.op3(Op.Sltu, lo, bl)); return lo; }
+            CX.Sub => { let lo = self.op3(Op.Sub, al, bl); self.h = self.op3(Op.Sub, self.op3(Op.Sub, ah, bh), self.op3(Op.Sltu, al, bl)); return lo; }
+            CX.And, CX.Or, CX.Xor => { let op = k == CX.And ? Op.And : k == CX.Or ? Op.Or : Op.Xor; let lo = self.op3(op, al, bl); self.h = self.op3(op, ah, bh); return lo; }
+            CX.Mul => {
+                let lo = self.op3(Op.Mul, al, bl);
+                self.h = self.op3(Op.Add, self.op3(Op.Add, self.op3(Op.Mulhu, al, bl), self.op3(Op.Mul, al, bh)), self.op3(Op.Mul, ah, bl));
+                return lo;
+            }
+        }
+        var c = CallInfo { ni: 4, r0: -1, r1: -1, rf: -1, target: -1, sys: -1 };
+        c.regs[0] = al; c.regs[1] = ah; c.regs[2] = bl; c.regs[3] = bh;
+        return self._called(&c, CLL, c_helper(k == CX.Div ? (uns ? "__udiv64" : "__div64") : uns ? "__urem64" : "__rem64").ir);
+    }
+    fn compare64(self, k: i32, n: *CNode) -> i32 {   // 1 or 0
+        let zero = n.b.k == CX.Num && w_zero(n.b.v);
+        let al = self.ex(n.a);
+        let ah = self.h;
+        let u = c_uns(n.a.t);
+        if zero && !u && (k == CX.Less || k == CX.MoreEq) { let r = self.opi(Op.Shri, ah, 31); return k == CX.Less ? r : self.opi(Op.Xori, r, 1); }
+        let bl = self.ex(n.b);
+        let bh = self.h;
+        if k == CX.Eq || k == CX.Ne { return self.opi(k == CX.Eq ? Op.Seqi : Op.Snei, zero ? self.op3(Op.Or, al, ah) : self.op3(Op.Or, self.op3(Op.Xor, al, bl), self.op3(Op.Xor, ah, bh)), 0); }
+        let turn = k == CX.More || k == CX.LessEq;   // a > b is b < a, a <= b is not b < a
+        let less = self.op3(Op.Sltu, turn ? bl : al, turn ? al : bl);
+        let high = self.op3(u ? Op.Sltu : Op.Slt, turn ? bh : ah, turn ? ah : bh);
+        let r = self.sel(self.op3(Op.Seq, ah, bh), less, high);
+        return k == CX.LessEq || k == CX.MoreEq ? self.opi(Op.Xori, r, 1) : r;
+    }
+
+    // ---- values ----
+    fn drop(self, n: *CNode) {                       // only for what it does
+        match n.k {
+            CX.Assign => { if !c_struct(n.t) { self._assign(n, false); return; } self.place(n); return; }
+            CX.Change, CX.After => { self._change(n, false); return; }
+            CX.Cast => { if !(n.a.k == CX.Var && (n.a.t.q & CQ.Volatile) != 0) { self.drop(n.a); return; } }
+            CX.Comma => { self.drop(n.a); self.drop(n.b); return; }
+            CX.Num, CX.Flt, CX.Data => return,
+            CX.Var => { if (n.t.q & CQ.Volatile) == 0 { return; } }
+            CX.Call => { if c_struct(n.t) { self.place(n); return; } self.at(n.pos); self.call(n, null); return; }
+            CX.AndAnd, CX.OrOr => {
+                let y = self.block(); let e = self.block();
+                if n.k == CX.AndAnd { self.cond(n.a, y, e); } else { self.cond(n.a, e, y); }
+                self.start(y); self.drop(n.b); self.jmp(e);
+                self.start(e);
+                return;
+            }
+            CX.Cond => {
+                let y = self.block(); let z = self.block(); let e = self.block();
+                self.cond(n.a, y, z);
+                self.start(y); self.drop(n.b); self.jmp(e);
+                self.start(z); self.drop(n.c); self.jmp(e);
+                self.start(e);
+                return;
+            }
+            CX.Block => { self.stmt(n.body); if n.a != null { self.drop(n.a); } return; }
+        }
+        if c_agg(n.t) || n.t.k == CK.Func { self.place(n); return; }
+        self.ex(n);
+    }
+    // The register with something of which only the lower `size` bytes will be stored.
+    fn _raw(self, x: *CNode, size: i32) -> i32 {
+        var n = x;
+        loop {
+            if n.k == CX.Cast && c_int(n.t) && n.t.k != CK.Bool && n.t.un.size >= size && c_int(n.a.t) && n.a.t.un.size >= size { n = n.a; }
+            else if n.k == CX.And && n.b.k == CX.Num && size < 4 && !c_wide(n.t) && (n.b.v.lo & (size == 1 ? 255 : 0xFFFF)) == (size == 1 ? 255 : 0xFFFF) { n = n.a; }
+            else { return self.ex(n); }
+        }
+    }
+    fn _single(self, n: *CNode) -> i32 { return n.t.k == CK.Float && _rounds(n) ? self._math(n) : self.ex(n); }      // a float that is stored right away: that rounds it
+    fn _assign(self, n: *CNode, want: bool) -> i32 {
+        let a = n.a;
+        // straight into a register: x = f(...)
+        if a.k == CX.Var && a.sym.ir == null && !a.sym.taken {
+            let r = self.ex(n.b);
+            let h = self.h;
+            let m = self.var_(a.sym);
+            self.at(n.pos);
+            self.store(&m, n.t, r, h);
+            self.h = m.h;
+            return m.r;
+        }
+        var m = self.place(a);
+        let r = want ? self.ex(n.b) : c_int(n.t) && !c_wide(n.t) && m.width < 0 ? self._raw(n.b, n.t.un.size) : self._single(n.b);
+        let h = self.h;
+        self.at(n.pos);
+        self.store(&m, n.t, r, h);
+        if want && m.width >= 0 { return self._as_bits(r, h, &m, n.t); }
+        self.h = h;
+        return r;
+    }
+    fn _as_bits(self, r: i32, h: i32, m: *CLoc, t: *CType) -> i32 {      // the value that a bit field has after r was stored
+        let s = !c_uns(t);
+        if c_wide(t) { let lo = self._shift64(CX.Shl, r, h, 64 - m.width, false); return self._shift64(CX.Shr, lo, self.h, 64 - m.width, s); }
+        if m.width == 32 || t.k == CK.Bool { return r; }
+        return self.opi(s ? Op.Sari : Op.Shri, self.opi(Op.Shli, r, 32 - m.width), 32 - m.width);
+    }
+    fn _change(self, n: *CNode, want: bool) -> i32 { // a op= b, ++, --
+        var m = self.place(n.a);
+        let t = n.t;
+        if !m.reg { self._one(&m); }
+        let k = n.op as i32;
+        let after = n.k == CX.After && want;
+        if n.b.k == CX.Num && t.k != CK.Bool && !c_float(n.t2) && !c_wide(n.t2) && !c_wide(t) && (k == CX.Add || k == CX.Sub) && m.width < 0 {       // i++, p += 2
+            var old = self.load(&m, t);
+            if after && m.reg { old = self.op2(Op.Mov, old); }
+            let by = n.b.v.lo as i32 * (t.k == CK.Ptr ? n.size : 1);
+            self.at(n.pos);
+            var r = self._plus(old, k == CX.Add ? by : -by);
+            if m.reg || want && !after { r = self.narrow(r, t); }
+            self.store(&m, t, r, 0);
+            return after ? old : m.reg ? m.r : r;
+        }
+        var b = 0;
+        var bh = 0;
+        if n.b.k != CX.Num { b = self.ex(n.b); bh = self.h; }
+        var old = self.load(&m, t);
+        var oh = self.h;
+        if after && m.reg { old = self.op2(c_float(t) ? Op.Fmov : Op.Mov, old); if c_wide(t) { oh = self.op2(Op.Mov, oh); } self.h = oh; }
+        self.at(n.pos);
+        var r = 0;
+        if t.k == CK.Ptr { b = self.scale(n.b.k == CX.Num ? self.li(n.b.v.lo as i32) : b, n.size); r = self.op3(k == CX.Add ? Op.Add : Op.Sub, old, b); }
+        else {
+            let c = n.t2;
+            let x = self.convert(old, t, c);
+            let xh = self.h;
+            if c_wide(c) {
+                if k == CX.Shl || k == CX.Shr { r = n.b.k == CX.Num ? self._shift64(k, x, xh, n.b.v.lo as i32 & 63, !c_uns(c)) : self._shift_by(k, x, xh, b, !c_uns(c)); }
+                else { if n.b.k == CX.Num { b = self.li(n.b.v.lo as i32); bh = self.li(n.b.v.hi as i32); } r = self.math64(k, x, xh, b, bh, c_uns(c)); }
+            }
+            else if c_float(c) { r = self.op3(_float_op(k), x, b); if c.k == CK.Float { r = self.op2(Op.Fsgl, r); } }
+            else { r = n.b.k == CX.Num ? self._with(k, x, n.b.v.lo as i32, c_uns(c)) : self.op3(_int_op(k, c_uns(c)), x, b); }
+            r = self.convert(r, c, t);
+        }
+        let h = self.h;
+        self.store(&m, t, r, h);
+        if after { self.h = oh; return old; }
+        if want && m.width >= 0 { return self._as_bits(r, h, &m, t); }
+        self.h = h;
+        return r;
+    }
+    fn _with(self, k: i32, a: i32, v: i32, uns: bool) -> i32 {       // a op v
+        match k {
+            CX.Add => return self._plus(a, v), CX.Sub => return self._plus(a, -v),
+            CX.Mul => return self.scale(a, v),
+            CX.Shl => return self.opi(Op.Shli, a, v & 31), CX.Shr => return self.opi(uns ? Op.Shri : Op.Sari, a, v & 31),
+            CX.And => { if fits14(v) { return self.opi(Op.Andi, a, v); } if v == 0xFFFF { return self.op2(Op.Zxh, a); } }
+            CX.Or => { if fits14(v) { return self.opi(Op.Ori, a, v); } } CX.Xor => { if fits14(v) { return self.opi(Op.Xori, a, v); } }
+            CX.Div, CX.Rem => {
+                let bits = v != 0 && (v & (v - 1)) == 0 ? ctz(v) : -1;       // v is this power of two
+                if uns && bits >= 0 { return k == CX.Div ? (bits == 0 ? a : self.opi(Op.Shri, a, bits)) : self._with(CX.And, a, v - 1, true); }
+                if v > 0 && bits >= 0 {
+                    if bits == 0 { return k == CX.Div ? a : 0; }
+                    let bias = self.opi(Op.Shri, bits == 1 ? a : self.opi(Op.Sari, a, 31), bits == 1 ? 31 : 32 - bits);      // rounds towards zero
+                    let q = self.opi(Op.Sari, self.op3(Op.Add, a, bias), bits);
+                    return k == CX.Div ? q : self.op3(Op.Sub, a, self.opi(Op.Shli, q, bits));
+                }
+            }
+        }
+        return self.op3(_int_op(k, uns), a, self.li(v));
+    }
+    fn _math(self, n: *CNode) -> i32 {               // of floats, without rounding to `float`
+        if n.k == CX.Cast { return self.convert(self.ex(n.a), n.a.t, CDOUBLE); }
+        if n.k == CX.Fun { return self.known(n); }
+        let a = self.ex(n.a);
+        let b = self.ex(n.b);
+        self.at(n.pos);
+        return self.op3(_float_op(n.k), a, b);
+    }
+    fn ex(self, n: *CNode) -> i32 {                  // the value of n in a register; the upper half in h
+        let t = n.t;
+        match n.k {
+            CX.Num => { if c_wide(t) { self.h = self.li(n.v.hi as i32); } return self.li(n.v.lo as i32); }
+            CX.Flt => return self.float(x_f64(n)),
+            CX.Var, CX.Data, CX.Deref, CX.Field, CX.Made => {
+                if c_agg(t) || t.k == CK.Func { let m = self.place(n); return self.address(&m); }
+                let m = self.place(n);
+                self.at(n.pos);
+                return self.load(&m, t);
+            }
+            CX.VaArg => { let m = self.place(n); return self.load(&m, t); }
+            CX.Addr => { let m = self.place(n.a); return self.address(&m); }
+            CX.Cast => {
+                if t.un == CVOID { self.drop(n.a); return 0; }
+                if t.k == CK.Float && c_float(n.a.t) && n.a.k == CX.Flt { return self.ex(n.a); }
+                if c_wide(n.a.t) && c_int(t) && !c_wide(t) && t.k != CK.Bool && n.a.k == CX.Shr && n.a.b.k == CX.Num && n.a.a.k != CX.Num { return self._part_of(n); }
+                let r = self.ex(n.a);
+                return self.convert(r, n.a.t, t);
+            }
+            CX.Neg => {
+                let r = self.ex(n.a);
+                if c_float(t) { return self.op2(Op.Fneg, r); }
+                if c_wide(t) { let h = self.h; self.h = self.op3(Op.Sub, self.op3(Op.Sub, 0, h), self.opi(Op.Snei, r, 0)); return self.op3(Op.Sub, 0, r); }
+                return self.op3(Op.Sub, 0, r);
+            }
+            CX.BitNot => { let r = self.ex(n.a); if c_wide(t) { self.h = self.opi(Op.Xori, self.h, -1); } return self.opi(Op.Xori, r, -1); }
+            CX.Not => {
+                if n.a.k == CX.Not || n.a.k >= CX.Less && n.a.k <= CX.Ne || n.a.k == CX.AndAnd || n.a.k == CX.OrOr { return self.opi(Op.Xori, self.ex(n.a), 1); }
+                let r = self.ex(n.a);
+                if c_float(n.a.t) { return self.op3(Op.Feq, r, self.float(0.0)); }
+                return self.opi(Op.Seqi, c_wide(n.a.t) ? self.op3(Op.Or, r, self.h) : r, 0);
+            }
+            CX.Mul, CX.Div, CX.Rem, CX.Add, CX.Sub, CX.Shl, CX.Shr, CX.And, CX.Xor, CX.Or => {
+                if c_float(t) { let r = self._math(n); return t.k == CK.Float ? self.op2(Op.Fsgl, r) : r; }
+                if c_wide(t) { return self.calc64(n); }
+                let a = self.ex(n.a);
+                if n.b.k == CX.Num { self.at(n.pos); return self._with(n.k, a, n.b.v.lo as i32, c_uns(t)); }
+                let b = self.ex(n.b);
+                self.at(n.pos);
+                return self.op3(_int_op(n.k, c_uns(t)), a, b);
+            }
+            CX.Less, CX.More, CX.LessEq, CX.MoreEq, CX.Eq, CX.Ne => {
+                if c_wide(n.a.t) { return self.compare64(n.k, n); }
+                let a = self.ex(n.a);
+                let b = self.ex(n.b);
+                self.at(n.pos);
+                let k = n.k as i32;
+                if c_float(n.a.t) { let r = self._float_compare(k, a, b); return k == CX.Ne ? self.opi(Op.Xori, r, 1) : r; }
+                let u = c_uns(n.a.t);
+                match k {
+                    CX.Eq => return self.op3(Op.Seq, a, b), CX.Ne => return self.op3(Op.Sne, a, b),
+                    CX.Less => return self.op3(u ? Op.Sltu : Op.Slt, a, b), CX.LessEq => return self.op3(u ? Op.Sleu : Op.Sle, a, b),
+                    CX.More => return self.op3(u ? Op.Sltu : Op.Slt, b, a), else => return self.op3(u ? Op.Sleu : Op.Sle, b, a),
+                }
+            }
+            CX.PtrAdd => { let m = self.behind(n); return self.address(&m); }
+            CX.PtrSub => {
+                let a = self.ex(n.a);
+                let r = self.op3(Op.Sub, a, self.ex(n.b));
+                let s = n.size;
+                return s <= 1 ? r : (s & (s - 1)) == 0 ? self.opi(Op.Sari, r, ctz(s)) : self.op3(Op.Div, r, self.li(s));
+            }
+            CX.AndAnd, CX.OrOr => {
+                let y = self.block(); let z = self.block(); let e = self.block();
+                let r = self.new_reg(false);
+                self.cond(n, y, z);
+                self.start(y); self.emit(Op.Li, r, 0, 0).imm = 1; self.jmp(e);
+                self.start(z); self.emit(Op.Mov, r, 0, 0); self.jmp(e);
+                self.start(e);
+                return r;
+            }
+            CX.Cond => {
+                if t.un == CVOID { self.drop(n); return 0; }
+                let y = self.block(); let z = self.block(); let e = self.block();
+                let r = self.new_reg(c_float(t));
+                let h = c_wide(t) ? self.new_reg(false) : 0;
+                let m = CLoc { reg: true, r: r, h: h, width: -1 };
+                self.cond(n.a, y, z);
+                self.start(y); { let v = self.ex(n.b); self.store(&m, t, v, self.h); } self.jmp(e);
+                self.start(z); { let v = self.ex(n.c); self.store(&m, t, v, self.h); } self.jmp(e);
+                self.start(e);
+                self.h = h;
+                return r;
+            }
+            CX.Comma => { self.drop(n.a); return self.ex(n.b); }
+            CX.Assign => return self._assign(n, true),
+            CX.Change, CX.After => return self._change(n, true),
+            CX.Call => { self.at(n.pos); return self.call(n, null); }
+            CX.Fun => { let r = self.known(n); return t.k == CK.Float && n.fun == CF.Sqrtf ? self.op2(Op.Fsgl, r) : r; }
+            CX.Block => { self.stmt(n.body); return n.a != null ? self.ex(n.a) : 0; }
+        }
+        said().add("the compiler lost its way: no value"); x_fail(n);
+        return 0;
+    }
+    fn _part_of(self, n: *CNode) -> i32 {            // (int)(wide >> k): the upper half of the result isn't needed
+        let s = n.a;
+        let lo = self.ex(s.a);
+        let hi = self.h;
+        let k = s.b.v.lo as i32 & 63;
+        let r = k == 0 ? lo : k == 32 ? hi : k > 32 ? self.opi(c_uns(s.t) ? Op.Shri : Op.Sari, hi, k - 32) : self.op3(Op.Or, self.opi(Op.Shri, lo, k), self.opi(Op.Shli, hi, 32 - k));
+        return n.t.un.size < 4 ? self.narrow(r, n.t) : r;
+    }
+    fn _float_compare(self, k: i32, a: i32, b: i32) -> i32 {     // for Ne the opposite
+        match k {
+            CX.Less => return self.op3(Op.Flt, a, b), CX.LessEq => return self.op3(Op.Fle, a, b),
+            CX.More => return self.op3(Op.Flt, b, a), CX.MoreEq => return self.op3(Op.Fle, b, a),
+        }
+        return self.op3(Op.Feq, a, b);
+    }
+    fn cond(self, n: *CNode, yes: *Block, no: *Block) {      // goes to one of the two blocks
+        let v = x_truth(n);
+        if v >= 0 { self.jmp(v != 0 ? yes : no); return; }
+        match n.k {
+            CX.AndAnd, CX.OrOr => {
+                let m = self.block();
+                if n.k == CX.AndAnd { self.cond(n.a, m, no); } else { self.cond(n.a, yes, m); }
+                self.start(m);
+                self.cond(n.b, yes, no);
+                return;
+            }
+            CX.Not => { self.cond(n.a, no, yes); return; }
+            CX.Less, CX.More, CX.LessEq, CX.MoreEq, CX.Eq, CX.Ne => {
+                let k = n.k as i32;
+                if c_wide(n.a.t) { let r = self.compare64(k, n); self.at(n.pos); self.br(Op.Bne, r, 0, yes, no); return; }
+                let a = self.ex(n.a);
+                let b = self.ex(n.b);
+                self.at(n.pos);
+                if c_float(n.a.t) { self.br(k == CX.Ne ? Op.Beq : Op.Bne, self._float_compare(k, a, b), 0, yes, no); return; }
+                let u = c_uns(n.a.t);
+                match k {
+                    CX.Eq => self.br(Op.Beq, a, b, yes, no), CX.Ne => self.br(Op.Bne, a, b, yes, no),
+                    CX.Less => self.br(u ? Op.Bltu : Op.Blt, a, b, yes, no), CX.MoreEq => self.br(u ? Op.Bgeu : Op.Bge, a, b, yes, no),
+                    CX.More => self.br(u ? Op.Bltu : Op.Blt, b, a, yes, no), else => self.br(u ? Op.Bgeu : Op.Bge, b, a, yes, no),
+                }
+                return;
+            }
+            CX.Comma => { self.drop(n.a); self.cond(n.b, yes, no); return; }
+            CX.Cast => { if n.t.k == CK.Bool { self.cond(n.a, yes, no); return; } if c_int(n.t) && c_int(n.a.t) && c_size(n.t) >= c_size(n.a.t) { self.cond(n.a, yes, no); return; } }
+        }
+        let r = self.ex(n);
+        let h = self.h;
+        self.at(n.pos);
+        if c_float(n.t) { self.br(Op.Beq, self.op3(Op.Feq, r, self.float(0.0)), 0, yes, no); return; }
+        self.br(Op.Bne, c_wide(n.t) ? self.op3(Op.Or, r, h) : r, 0, yes, no);
+    }
+
+    // ---- calls ----
+    // Whole numbers, pointers and halves of wide numbers take the next of eight registers, floats the next of eight others,
+    // the rest goes to the stack. A struct is handed over as the address of a copy, and given back at an address
+    // that comes as the first argument. What stands at the place of "..." lies in memory one after the other, and its
+    // address is the last argument.
+    fn _pass(self, c: *CallInfo, r: i32, off: *i32) {
+        if c.ni < 8 { c.regs[c.ni] = r; c.ni += 1; return; }
+        self.late.push(Ins { op: Op.Sw, a: r, imm: *off });
+        *off += 4;
+    }
+    fn call(self, n: *CNode, dest: *CLoc) -> i32 {
+        let ft = n.t2;
+        var c = CallInfo { r0: -1, r1: -1, rf: -1, target: -1, sys: -1 };
+        var fs: [8]i32;
+        var off = 0;
+        let base = self.late.len;
+        var s: *Sym = null;
+        if n.a.k == CX.Var && n.a.t.k == CK.Func { s = n.a.sym.ir; }
+        else if n.a.k == CX.Addr && n.a.a.k == CX.Var && n.a.a.t.k == CK.Func { s = n.a.a.sym.ir; }
+        else { if n.a.t.k == CK.Func { let m = self.place(n.a); c.target = self.address(&m); } else { c.target = self.ex(n.a); } }
+        if dest != null { self._pass(&c, self.address(dest), &off); }
+        var a = n.list;
+        var i = 0;
+        while a != null && (ft.old || i < ft.params.len) {
+            let t = a.t.un;
+            if c_struct(t) {
+                let from = self.place(a);
+                let to = self.temp_for(t);
+                self.copy(&to, &from, c_size(t));
+                self._pass(&c, self.address(&to), &off);
+            }
+            else {
+                let r = self.ex(a);
+                let h = self.h;
+                if c_float(t) {
+                    if c.nf < 8 { fs[c.nf] = r; c.nf += 1; }
+                    else { off = (off + 7) & -8; self.late.push(Ins { op: Op.Fst, a: r, imm: off }); off += 8; }
+                }
+                else { self._pass(&c, r, &off); if c_wide(t) { self._pass(&c, h, &off); } }
+            }
+            a = a.next; i++;
+        }
+        if ft.dots {
+            var size = 0;
+            var b = a;
+            while b != null { let al = max(4, c_align(b.t)); size = ((size + al - 1) & -al) + ((c_size(b.t) + 3) & -4); b = b.next; }
+            if size == 0 { self._pass(&c, 0, &off); }
+            else {
+                var m = self.in_slot(size, 8);
+                while a != null {
+                    let al = max(4, c_align(a.t));
+                    m.off = (m.off + al - 1) & -al;
+                    if c_struct(a.t) { let from = self.place(a); self.copy(&m, &from, c_size(a.t)); }
+                    else { let r = self.ex(a); self.store(&m, a.t, r, self.h); }
+                    m.off += (c_size(a.t) + 3) & -4;
+                    a = a.next;
+                }
+                m.off = 0;
+                self._pass(&c, self.address(&m), &off);
+            }
+        }
+        self.at(n.pos);
+        for k in base..self.late.len { let l = self.late.data[k]; let x = self.emit(l.op, l.a, 0, 0); x.base = Base.Out; x.imm = l.imm; }
+        self.late.len = base;
+        self.f.out = max(self.f.out, (off + 7) & -8);
+        for k in 0..c.nf { c.regs[c.ni + k] = fs[k]; }
+        return self._called(&c, n.t.un, s);
+    }
+    fn known(self, n: *CNode) -> i32 {               // functions that are one instruction or a few
+        var a = n.list;
+        if n.fun == CF.Syscall {
+            var c = CallInfo { r1: -1, rf: -1, target: -1 };
+            c.sys = n.size;
+            while a != null { let r = self.ex(a); c.regs[c.ni] = r; c.ni += 1; if c_wide(a.t) { c.regs[c.ni] = self.h; c.ni += 1; } a = a.next; }
+            self.at(n.pos);
+            c.r0 = self.new_reg(false);
+            self.emit_call(&c, null);
+            return c.r0;
+        }
+        if n.fun == CF.Memcpy || n.fun == CF.Memmove || n.fun == CF.Memset {
+            let len = a.next.next;
+            if n.fun != CF.Memset && len.k == CX.Num && len.v.lo <= 32 {
+                let r = self.ex(a);
+                let q = self.behind(a.next);
+                let to = self.mem(r);
+                self.at(n.pos);
+                self.copy(&to, &q, len.v.lo as i32);
+                return r;
+            }
+            let r = self.ex(a);
+            if n.fun == CF.Memset && len.k == CX.Num && len.v.lo <= 32 && a.next.k == CX.Num && (a.next.v.lo & 255) == 0 { let to = self.mem(r); self.zero(&to, len.v.lo as i32); return r; }
+            let b = self.ex(a.next);
+            let c = self.ex(len);
+            self.at(n.pos);
+            self.emit(n.fun == CF.Memset ? Op.Mset : Op.Mcpy, r, b, c);
+            return r;
+        }
+        if n.fun == CF.Trap || n.fun == CF.Unreachable { if self.cur.live { self._end().op = End.Trap; } self.cur = &cg_dead; return 0; }
+        if n.fun == CF.StackPointer { let r = self.new_reg(false); self.emit(Op.Getsp, r, 0, 0); return r; }
+        let x = self.ex(a);
+        let y = a.next != null ? self.ex(a.next) : 0;
+        self.at(n.pos);
+        match n.fun {
+            CF.Fabs, CF.Fabsf => return self.op2(Op.Fabs, x), CF.Sqrt, CF.Sqrtf => return self.op2(Op.Fsqrt, x),
+            CF.Floor, CF.Floorf => return self.op2(Op.Ffloor, x), CF.Ceil, CF.Ceilf => return self.op2(Op.Fceil, x),
+            CF.Trunc, CF.Truncf => return self.op2(Op.Ftrunc, x), CF.Rint, CF.Rintf => return self.op2(Op.Frint, x),
+            CF.Abs => return self.op3(Op.Max, x, self.op3(Op.Sub, 0, x)),
+            CF.Clz, CF.Clzl => return self.op2(Op.Clz, x), CF.Ctz, CF.Ctzl => return self.op2(Op.Ctz, x), CF.Popcount => return self.op2(Op.Popc, x),
+            CF.Mulh => return self.op3(Op.Mulh, x, y), CF.Mulhu => return self.op3(Op.Mulhu, x, y),
+            CF.F64Lo => return self.op2(Op.Fgetlo, x), CF.F64Hi => return self.op2(Op.Fgethi, x), CF.F64Make => return self.op3(Op.Fmake, x, y),
+            CF.Fmin => return self.op3(Op.Fmin, x, y), CF.Fmax => return self.op3(Op.Fmax, x, y),
+            CF.Bswap16 => return self.op3(Op.Or, self.opi(Op.Shli, self.opi(Op.Andi, x, 255), 8), self.opi(Op.Andi, self.opi(Op.Shri, x, 8), 255)),
+            CF.Bswap32 => {
+                let m = self.li(0xFF00FF);
+                let u = self.op3(Op.Rotl, self.op3(Op.And, x, m), self.li(24));
+                return self.op3(Op.Or, u, self.op3(Op.And, self.op3(Op.Rotl, x, self.li(8)), m));
+            }
+        }
+        return 0;
+    }
+}
+fn break_value(n: *CNode) { said().add("this block has no value"); x_fail(n); }
+fn _rounds(n: *CNode) -> bool { return n.k >= CX.Mul && n.k <= CX.Sub && n.k != CX.Rem || n.k == CX.Fun && n.fun == CF.Sqrtf || n.k == CX.Cast && (c_float(n.a.t) || c_int(n.a.t) && !c_wide(n.a.t)); }
+fn _load_op(t: *CType) -> i32 {
+    if t.k == CK.Float { return Op.Flw; }
+    let s = t.un.size;
+    if c_float(t) { return Op.Fld; }
+    return s == 4 ? Op.Lw : s == 2 ? (c_uns(t) ? Op.Lhu : Op.Lh) : c_uns(t) ? Op.Lbu : Op.Lb;
+}
+fn _store_op(t: *CType) -> i32 { let s = t.un.size; return t.k == CK.Float ? Op.Fsw : c_float(t) ? Op.Fst : s == 4 ? Op.Sw : s == 2 ? Op.Sh : Op.Sb; }
+fn _float_op(k: i32) -> i32 { return k == CX.Mul ? Op.Fmul : k == CX.Div ? Op.Fdiv : k == CX.Add ? Op.Fadd : Op.Fsub; }
+fn _int_op(k: i32, uns: bool) -> i32 {
+    match k {
+        CX.Mul => return Op.Mul, CX.Div => return uns ? Op.Divu : Op.Div, CX.Rem => return uns ? Op.Remu : Op.Rem, CX.Add => return Op.Add, CX.Sub => return Op.Sub,
+        CX.Shl => return Op.Shl, CX.Shr => return uns ? Op.Shr : Op.Sar, CX.And => return Op.And, CX.Xor => return Op.Xor,
+    }
+    return Op.Or;
+}

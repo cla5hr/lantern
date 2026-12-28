@@ -1,0 +1,278 @@
+// What stands behind = : values for the parts of a variable, in the order in which they are written.
+import "cc/parse.tlw";
+
+struct CFill { first: *CInit, last: *CInit, count: i32, fixed: bool }      // count: elements of an array whose length is not given; fixed: for the memory of the program
+impl CFill {
+    fn add(self, off: i32, t: *CType, f: *CField) -> *CInit {
+        let i = made::<CInit>(&tree);
+        i.off = off; i.t = t.un; i.width = f != null ? f.width : -1; i.bit = f != null ? f.bit : 0;
+        if self.last == null { self.first = i; } else { self.last.next = i; }
+        self.last = i;
+        return i;
+    }
+    // The memory of a variable of the program with these values in it.
+    fn store(self, y: *CSym, align: i32) {
+        var size = c_size(y.t);
+        if size < 0 { said().add("the size of "); c_say_type(y.t); said_buf.add(" is not known here"); c_fail(y.pos, y.col); }
+        var i = self.first;
+        while i != null { size = max(size, i.off + (i.e == null ? i.text.len : c_size(i.t))); i = i.next; }     // an array without a length at the end of a struct
+        if y.ir.data == null { y.ir.data = made::<Data>(&keep); }
+        let d = y.ir.data;
+        d.size = size;
+        d.align = max(max(align, c_align(y.t)), size >= 4 ? 4 : 1);
+        d.bytes = many::<u8>(&keep, size);
+        d.filled = true;
+        i = self.first;
+        while i != null { c_put(d, i); i = i.next; }
+    }
+}
+fn _chars(t: *CType) -> i32 {                        // size of the characters if t is an array of such
+    if t.k != CK.Array || !c_int(t.to) || t.to.k == CK.Bool { return 0; }
+    return t.to.un.size;
+}
+impl CParser {
+    fn value_for(self, t: *CType, f: *CFill) -> *CType {     // after the =; gives back the type, whose length may be known only now
+        let at = self.tok;
+        self._value(t, 0, f, null);
+        if t.k == CK.Array && t.n == -1 {
+            if t.to.k != CK.Array || c_size(t.to) >= 0 { return c_array(t.to, f.count); }
+        }
+        return t;
+    }
+    fn _value(self, t: *CType, off: i32, f: *CFill, bits: *CField) {
+        if self.had == null {
+            let unit = _chars(t);
+            if unit != 0 {
+                let brace = self.is(CT.LBrace) && self.peek().kind == CT.Str;
+                if brace { self.next(); }
+                if self.is(CT.Str) {
+                    let at = self.tok;
+                    var u = 1;
+                    var s = self.text(&u);
+                    if u != unit { said().add("these characters are of another size than the array"); c_fail(at.pos, at.col); }
+                    if t.n >= 0 && s.len > t.n * unit { if s.len - unit > t.n * unit { said().add("this string is longer than the array"); c_warn(at.pos, at.col); } s = s[..t.n * unit]; }
+                    if t.n < 0 { f.count = max(f.count, s.len / unit); }
+                    f.add(off, c_array(t.to, s.len / unit), null).text = s;
+                    if brace { self.eat(CT.Comma); self.need(CT.RBrace); }
+                    return;
+                }
+                if brace { self.expected("a string"); }
+            }
+            if self.is(CT.LBrace) {
+                let at = self.tok;
+                self.next();
+                if c_agg(t) { self._list(t, off, f, true, 0); }
+                else if !self.is(CT.RBrace) { self._value(t, off, f, bits); self.eat(CT.Comma); }
+                if !self.is(CT.RBrace) && c_agg(t) == false { said().add("there is more here than one value"); self.fail(); }
+                self.need(CT.RBrace);
+                return;
+            }
+        }
+        var e = self.had;
+        self.had = null;
+        if e == null { e = self.assign(); }
+        else if e.k == CX.Data && _chars(t) != 0 && _chars(e.t) == _chars(t) {      // a string for the first array of something without { }
+            let s = e.ir.data.bytes;
+            f.add(off, t, null).text = t.n >= 0 && s.len > t.n * _chars(t) ? s[..t.n * _chars(t)] : s;
+            return;
+        }
+        if !c_agg(t) { f.add(off, t, bits).e = x_given(e, t, "this value"); return; }
+        if c_struct(t) && e.t.un == t.un { f.add(off, t, null).e = e; return; }
+        if t.k == CK.Array && e.t.k == CK.Array && (e.k == CX.Made || e.k == CX.Data) && c_same(e.t.to.un, t.to.un) {      // int a[] = (int[]){ 1, 2 };
+            if t.n < 0 { f.count = max(f.count, e.t.n); }
+            f.add(off, c_array(t.to, t.n < 0 ? e.t.n : t.n), null).e = e;
+            return;
+        }
+        self.had = e;                                // the first value of something whose { } were left out
+        self._list(t, off, f, false, 0);
+    }
+    fn _designated(self) -> bool { return self.is(CT.Dot) || self.is(CT.LBrack); }
+    // The parts of a struct or an array from number `from` on. brace: up to its }, else as many as it has.
+    fn _list(self, t: *CType, off: i32, f: *CFill, brace: bool, from: i32) {
+        var i = from;
+        let array = t.k == CK.Array;
+        let u = t.un;
+        if c_size(t) < 0 && !(array && t.n == -1) { said().add("the size of "); c_say_type(t); said_buf.add(" is not known here"); self.fail(); }
+        if array && c_size(t.to) < 0 { c_size(t); }
+        let es = array ? c_size(t.to) : 0;
+        let n = array ? (t.n < 0 ? 0x7FFFFFFF : t.n) : u.fields.len;
+        var chosen = false;                          // of a union: one is enough
+        loop {
+            if brace && self.is(CT.RBrace) { return; }
+            var last = -1;                           // [a ... b]
+            if self.had == null && self._designated() {
+                if self.eat(CT.Dot) {
+                    let at = self.tok;
+                    let name = self._field_name();
+                    if array { said().add("an array has no '.'"); c_fail(at.pos, at.col); }
+                    i = _path_to(u, name);
+                    if i < 0 { said(); c_say_type(t); format(&said_buf, " has no '", name.s, "'"); c_fail(at.pos, at.col); }
+                    if u.fields[i].name != name {     // inside of a struct without a name
+                        self.ahead_name(&at);
+                        self._part(u.fields[i].t, off + u.fields[i].off, f, null, true);
+                        i++;
+                        if !self._more_values(brace, i < n && t.k != CK.Union) { return; }
+                        continue;
+                    }
+                }
+                else {
+                    let at = self.tok;
+                    self.next();
+                    if !array { said().add("a struct has no '['"); c_fail(at.pos, at.col); }
+                    i = self.int_const("the number in [ ]");
+                    if self.eat(CT.Dots) { last = self.int_const("the number in [ ]"); }
+                    if i < 0 || i >= n || last >= n || last >= 0 && last < i { said().add("this is outside of the array"); c_fail(at.pos, at.col); }
+                    self.need(CT.RBrack);
+                }
+                let deeper = self._designated();
+                if !deeper { self.need(CT.Eq); }
+                let et = array ? t.to : u.fields[i].t;
+                let at = off + (array ? i * es : u.fields[i].off);
+                let before = f.last;
+                self._part(et, at, f, array ? null : &u.fields[i], deeper);
+                if last > i { _again(f, before, last - i, es); i = last; }
+                i++;
+                if array && t.n < 0 { f.count = max(f.count, i); }
+                chosen = true;
+                if !self._more_values(brace, i < n && t.k != CK.Union) { return; }
+                continue;
+            }
+            if !array { while i < n && u.fields[i].name == null && !c_struct(u.fields[i].t) { i++; } }
+            if i >= n || chosen && t.k == CK.Union {
+                if !brace { return; }
+                if self.had != null || !self.is(CT.RBrace) { said().add(n == 0 ? "there is no place for a value here" : "there are more values than places"); if self.had != null { x_fail(self.had); } self.fail(); }
+                return;
+            }
+            self._part(array ? t.to : u.fields[i].t, off + (array ? i * es : u.fields[i].off), f, array ? null : &u.fields[i], false);
+            i++;
+            chosen = true;
+            if array && t.n < 0 { f.count = max(f.count, i); }
+            if !self._more_values(brace, i < n && t.k != CK.Union) { return; }
+        }
+    }
+    fn ahead_name(self, name: *CTok) {               // gives back `.name`, so that somebody else reads it
+        // the token now is what follows the name: = . or [
+        let after = self.tok;
+        self.kept = after; self.has_kept = true;
+        self.ahead = *name; self.has_ahead = true;
+        self.tok = *name;
+        self.tok.kind = CT.Dot;
+    }
+    fn _part(self, t0: *CType, off: i32, f: *CFill, field: *CField, deeper: bool) {
+        if field != null && t0.k == CK.Array && t0.n == 0 && f.fixed {      // the array without a length at the end of a struct: as long as its values
+            let n = f.count;
+            self._part(c_array(t0.to, -1), off, f, null, deeper);
+            f.count = n;
+            return;
+        }
+        let t = t0;
+        if !deeper { self._value(t, off, f, field); return; }
+        if !c_agg(t) { said().add("this has no parts"); self.fail(); }
+        self._list(t, off, f, false, 0);
+    }
+    // After a value: is there another one for the same { }? Without braces of its own a list ends when it is full.
+    fn _more_values(self, brace: bool, room: bool) -> bool {
+        if brace { return self.eat(CT.Comma); }
+        if !room || !self.is(CT.Comma) { return false; }
+        let k = self.peek().kind;
+        if k == CT.RBrace || k == CT.Dot || k == CT.LBrack { return false; }
+        self.next();
+        return true;
+    }
+}
+fn _path_to(u: *CType, n: *CName) -> i32 {
+    for i, &f in u.fields { if f.name == n { return i; } }
+    for i, &f in u.fields { var off = 0; if f.name == null && c_struct(f.t) && c_field(f.t, n, &off) != null { return i; } }
+    return -1;
+}
+fn _again(f: *CFill, before: *CInit, times: i32, es: i32) {      // the same values for the following elements
+    let from = before == null ? f.first : before.next;
+    let end = f.last;
+    for k in 1..=times {
+        var i = from;
+        loop {
+            let c = f.add(i.off + k * es, i.t, null);
+            c.bit = i.bit; c.width = i.width; c.e = i.e; c.text = i.text;
+            if i == end { break; }
+            i = i.next;
+        }
+    }
+}
+
+// ---- constants with an address ------------------------------------------------------------
+struct CFixed { sym: *Sym, off: i32 }                // the address of sym + off, or just a number
+fn c_fixed_place(n: *CNode, f: *CFixed) -> bool {    // the address of the place n
+    match n.k {
+        CX.Var => { if n.sym.ir == null { return false; } f.sym = n.sym.ir; f.off = 0; return true; }
+        CX.Data => { f.sym = n.ir; f.off = 0; return true; }
+        CX.Field => { if !c_fixed_place(n.a, f) { return false; } f.off += n.size; return true; }
+        CX.Deref => return c_fixed(n.a, f),
+    }
+    return false;
+}
+fn c_fixed(n: *CNode, f: *CFixed) -> bool {
+    match n.k {
+        CX.Num => { f.sym = null; f.off = n.v.lo as i32; return true; }
+        CX.Addr => return c_fixed_place(n.a, f),
+        CX.Cast => { if n.t.k != CK.Ptr && !(c_int(n.t) && n.t.un.size >= 4) || !(n.a.t.k == CK.Ptr || c_int(n.a.t) && n.a.t.un.size == 4) { return false; } return c_fixed(n.a, f) && (!c_wide(n.t) || f.sym == null); }
+        CX.PtrAdd => { if n.b.k != CX.Num || !c_fixed(n.a, f) { return false; } f.off += n.b.v.lo as i32 * n.size; return true; }
+        CX.Add, CX.Sub => {
+            var g: CFixed;
+            if c_wide(n.t) || !c_fixed(n.a, f) || !c_fixed(n.b, &g) { return false; }
+            if n.k == CX.Sub && g.sym == f.sym { f.sym = null; f.off -= g.off; return true; }
+            if n.k == CX.Sub { if g.sym != null { return false; } f.off -= g.off; return true; }
+            if g.sym != null { if f.sym != null { return false; } f.sym = g.sym; }
+            f.off += g.off;
+            return true;
+        }
+        CX.PtrSub => { var g: CFixed; if !c_fixed(n.a, f) || !c_fixed(n.b, &g) || g.sym != f.sym || n.size == 0 { return false; } f.sym = null; f.off = (f.off - g.off) / n.size; return true; }
+    }
+    return false;
+}
+fn _put(d: *Data, off: i32, v: Wide, n: i32) { for k in 0..n { d.bytes[off + k] = (k < 4 ? v.lo >> (k * 8) : v.hi >> (k * 8 - 32)) as u8; } }
+fn c_put(d: *Data, i: *CInit) {                      // one value into the memory of the program
+    if i.e == null { memcopy(d.bytes.ptr + i.off, i.text, i.text.len); return; }
+    let e = i.e;
+    let size = c_size(i.t);
+    if d.relocs.len > 0 { for var k = d.relocs.len - 1; k >= 0; k-- { let at = d.relocs.data[k].at; if at + 4 > i.off && at < i.off + size { d.relocs.remove(k); } } }        // the later value counts
+    if i.width >= 0 {
+        if e.k != CX.Num { _not_constant(e); }
+        let mask = i.width == 64 ? Wide { lo: 0xFFFFFFFF, hi: 0xFFFFFFFF } : w_sub(w_shl(Wide { lo: 1 }, i.width), Wide { lo: 1 });
+        let v = w_shl(Wide { lo: e.v.lo & mask.lo, hi: e.v.hi & mask.hi }, i.bit);
+        let m = w_shl(mask, i.bit);
+        for k in 0..size {
+            let s = k * 8;
+            let mb = k < 4 ? m.lo >> s : m.hi >> (s - 32);
+            let vb = k < 4 ? v.lo >> s : v.hi >> (s - 32);
+            d.bytes[i.off + k] = d.bytes[i.off + k] as u32 & ~mb | vb & mb;
+        }
+        return;
+    }
+    if c_agg(i.t) {                                  // a (struct x){...}
+        if e.k == CX.Data && e.ir.data != null && e.ir.data.filled { let from = e.ir.data; memcopy(d.bytes.ptr + i.off, from.bytes, min(size, from.size)); for &r in from.relocs.items() { d.relocs.push(Reloc { at: r.at + i.off, sym: r.sym, add: r.add }); } return; }
+        _not_constant(e);
+    }
+    if e.k == CX.Num { _put(d, i.off, e.v, size); return; }
+    if e.k == CX.Flt {
+        if i.t.k == CK.Float { var one: [1]f32; one[0] = x_f64(e); memcopy(d.bytes.ptr + i.off, one, 4); return; }
+        _put(d, i.off, e.v, 8);
+        return;
+    }
+    var f: CFixed;
+    if size != 4 || !c_fixed(e, &f) { _not_constant(e); }
+    if f.sym == null { _put(d, i.off, w_of(f.off), 4); return; }
+    d.relocs.push(Reloc { at: i.off, sym: f.sym, add: f.off });
+}
+fn _not_constant(e: *CNode) { said().add("this value must be known before the program runs"); x_fail(e); }
+
+struct _Text { s: str, unit: i32, next: *_Text, ir: *Sym }
+var _texts: Map<str, *Sym>;                          // the same string is there only once
+fn c_string_sym(s: str, unit: i32) -> *Sym {         // s must live on
+    if unit == 1 { let known = _texts.get(s); if known != null { return *known; } }
+    let y = made::<Sym>(&keep);
+    y.data = made::<Data>(&keep);
+    y.data.bytes = s; y.data.filled = true; y.data.size = s.len; y.data.align = unit;
+    y.name = "";
+    if unit == 1 { _texts.put(s, y); }
+    return y;
+}
