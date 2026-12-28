@@ -70,11 +70,31 @@ node chip/boot.js script.js                       and with somebody at the mouse
 node tests/run.js chip/                           all tests
 ```
 
-The simulation does about @SPEED@ ticks per second on an ordinary computer, the real chip would do 40 million. So the desktop takes a few minutes.
+The simulation does about one million ticks per second on an ordinary computer; the real chip would do 40 million. So the desktop takes a few minutes. The picture
+above is what the pretended screen shows after 147 million ticks, 3.7 seconds of the chip's time. And these two came a while later. For the first the script said
+`h.until_ms(7000); h.click(581, 15); h.wait(700); h.double(155, 222); h.wait(1500); h.type('12*34'); h.key('Enter'); h.wait(700); h.shot('calculator.png');`. In the second, Flit,
+the JavaScript engine of Lantern, adds two numbers on the chip, with the same famous mistake as every other one.
+
+![The calculator says that 12 times 34 is 408](calculator.png)
+
+![The terminal lists the programs, and says that 0.1 + 0.2 is 0.30000000000000004](terminal.png)
 
 ## What was tested
 
-@TESTS@
+Always beside the *reference*, the processor in `host/cpu.js`: after every single instruction the place in the program, the register it wrote and the trap it
+caused have to be the same, at the end all registers and the memory.
+
+* every instruction, with the values that are most likely to go wrong, at every address within a line of the cache, and all words that are no instructions;
+* thousands of random programs, such as a compiler writes and such as nobody writes, with interrupts at any moment and a memory that answers after 0 to 20 ticks;
+* numbers with a point: millions of hard cases against JavaScript's own;
+* traps, user mode, interrupts, sleeping, instructions that write instructions;
+* real programs in Tallow, compiled by the project's compiler: what they say and the pictures they draw;
+* the real system from the card to the desktop and the calculator: 122 million instructions beside the reference, and at the end all 31 MB of its memory the same. The run with the terminal was made
+  without the reference;
+* our simulator against the one of Yosys, on this same chip;
+* for a few small parts there is a proof that they are right for all inputs. Numbers and proofs: [synth.md](synth.md).
+
+`node tests/run.js chip/` does a shorter form of all this in about a minute.
 
 ## What was not tested, or is missing
 
@@ -83,11 +103,12 @@ The simulation does about @SPEED@ ticks per second on an ordinary computer, the 
   the list of pins (`ulx3s.lpf`), which has to be compared with the one that comes with the board.
 * **No USB keyboard or mouse.** Speaking USB is a project of its own. The six buttons of the board work as a mouse, and events can come from a PC through the
   serial line (`board/input.v` says how they look), but the little program for the PC is not there.
-* **No sound, no network, no clipboard.** These ports answer 0, as the system expects of a machine without them. Moth shows only what is built in where no network is needed.
+* **No sound, no network, no clipboard.** These ports answer 0, as the system expects of a machine without them. The internet that Lantern has built in is played
+  by the web page, not by the machine, so Moth, the browser, finds nothing here.
 * **No clock that goes on without power.** After switching on it is always the same day.
 * The screen is always 640 x 480 with 65536 colours.
 * 32 MB of memory are enough for the desktop and a few programs, not for all of them at once.
-* Traps in the web page's fast translator are not exact (spec/cpu.md); the chip is always exact, like the reference.
+* Of the programs only the desktop, the welcome window, the calculator, the terminal, `ls` and `flit` were tried on the whole computer.
 
 ## What one would have to buy
 

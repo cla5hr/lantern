@@ -2,7 +2,7 @@
 //
 // An instruction goes through five rooms, one tick in each, and while one is in the second room, the next one is already in the first:
 //
-//   F  fetch     the word at the address `pc` comes out of the instruction cache
+//   F  fetch     the word at the address `pc` comes out of the instruction cache. If the next room is taken, it waits in between
 //   D  decode    what is it, which registers does it read? The values are taken from the registers, or from a room further on
 //   X  execute   the sum, the comparison, the address. Slow things (dividing, floats) stay here for a while and stop what is behind them
 //   M  memory    loading and storing, and everything that can go wrong: here an instruction either counts or it doesn't
@@ -10,8 +10,8 @@
 //
 // So up to five are under way at the same time, and at best one is finished per tick. Three things spoil that:
 //   - an instruction needs the result of the one before, and that comes from memory only at the end of M: D waits;
-//   - a jump: what F and D hold already is wrong. Jumps with a fixed target and branches backwards are guessed in D (one tick lost); the
-//     truth is known in X (two ticks lost if the guess was wrong);
+//   - a jump: what was fetched after it is wrong. Jumps with a fixed target are known in D and branches backwards are guessed there (one tick
+//     lost); the truth is known in X (two ticks lost if the guess was wrong);
 //   - a cache doesn't have what is wanted: that room waits, and everybody behind it.
 // Nothing changes a register or the memory before M is sure that all instructions before it were fine. So a trap is always exact.
 module wick (

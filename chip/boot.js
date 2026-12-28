@@ -6,7 +6,7 @@
 //     --shot    a picture of the pretended screen at the end
 //     --beside  runs the reference (host/cpu.js) beside it and stops at the first difference
 //     --dark    no screen: faster. Pictures then come from the memory from which the screen would read
-//     --other   not our own simulator but the one of Yosys, made by chip/build.js: node chip/build.js desk --tools FOLDER
+//     --other   not our own simulator but the one of Yosys. It is made by node chip/compare.js desk 1, and is slower
 //   The script sees h: h.wait(ms) h.click(x, y) h.type('text\n') h.key('Enter') h.shot('F.png') h.until(function () { … }, ms) h.output
 var fs = require('fs'), path = require('path'), C = require('./chip.js'), sim = require('./sim.js'), isa = require('../host/isa.js'), KEYS = require('../host/usermode.js').KEYS, make = require('./card.js').make;
 var SHOWN = 496 * 65536, W = 640, H = 480;     // as in system.v
