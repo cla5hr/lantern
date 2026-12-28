@@ -124,7 +124,10 @@ static void two(double a, double b, double *h, double *l) { double s = a + b, t 
 double fma(double a, double b, double c)            /* a * b in two parts, then all together, rounded only at the end */
 {
     double p = a * b, e, t, ah, al, bh, bl, uh, ul, vh, vl, z, r;
-    if (!(fabs(p) < 0x1p1000) || !(fabs(a) < 0x1p990) || !(fabs(b) < 0x1p990) || !(fabs(c) < 0x1p1000)) return p + c;
+    if (!(fabs(a) < HUGE_VAL) || !(fabs(b) < HUGE_VAL) || !(fabs(c) < HUGE_VAL)) return fabs(c) == HUGE_VAL && fabs(a) < HUGE_VAL && fabs(b) < HUGE_VAL ? c : p + c;
+    if (fabs(a) > 0x1p990) return ldexp(fma(a * 0x1p-100, b, c * 0x1p-100), 100);
+    if (fabs(b) > 0x1p990) return ldexp(fma(a, b * 0x1p-100, c * 0x1p-100), 100);
+    if (!(fabs(p) < 0x1p1000) || fabs(c) > 0x1p1000) return ldexp(fma(a * 0x1p-60, b * 0x1p-60, c * 0x1p-120), 120);
     t = 134217729.0 * a; ah = t - (t - a); al = a - ah;
     t = 134217729.0 * b; bh = t - (t - b); bl = b - bh;
     e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
@@ -197,20 +200,15 @@ double tgamma(double x)
     if (x > 171.7) return HUGE_VAL;
     if (x < 0.5) { if (x < -184) return 0 * sin_pi(x); v = tgamma(1 - x); return fabs(v) == HUGE_VAL ? M_PI / sin_pi(x) / tgamma(-x) / -x : M_PI / (sin_pi(x) * v); }
     if (x == floor(x) && x < 24) { for (v = 2; v < x; v++) p *= v; return p; }
-    if (x < 13) {                                    /* near 1 to 2 all factors are exact enough */
-        while (x < 12) p *= x, x++;
-        return pow(x / M_E, x - 0.5) * 1.5203469010662807 * exp(stirling(x)) / p;
-    }
+    while (x < 12) p *= x, x++;
     v = pow(x, x * 0.5 - 0.25);
-    return v * exp(-x) * v * 2.5066282746310002 * (1 + expm1(stirling(x)));
+    return v * exp(-x) * v * 2.5066282746310002 * (1 + expm1(stirling(x))) / p;
 }
 double lgamma(double x)
 {
-    double p = 1;
     if (x != x) return x;
     if (fabs(x) == HUGE_VAL || x <= 0 && x == floor(x)) return HUGE_VAL;
     if (x < 0.5) return log(M_PI / fabs(sin_pi(x))) - lgamma(1 - x);
-    if (x == 1 || x == 2) return 0;
-    if (x < 12) { double y = x; while (y < 12) p *= y, y++; return ((y - 0.5) * log(y) - y + 0.91893853320467274178 + stirling(y)) - log(p); }
+    if (x < 20) return log(tgamma(x));
     return (x - 0.5) * (log(x) - 1) + (0.41893853320467274178 + stirling(x));
 }

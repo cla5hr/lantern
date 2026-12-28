@@ -63,6 +63,7 @@ double __strtod(const char *s, char **end, int bits, int least, double most)
     if (*p == '0' && (p[1] | 32) == 'x') {
         const char *q = p + 2;
         v = hex(&q, bits, least);
+        if (v == 0 && q[-1] != 'x' && q[-1] != 'X') { const char *z = p + 2; while (*z == '0' || *z == '.') z++; if (isxdigit((unsigned char)*z)) errno = ERANGE; }
         p = q == p + 2 ? p + 1 : q;
         if (v > most) { v = HUGE_VAL; errno = ERANGE; }
         goto done;
@@ -111,7 +112,7 @@ double __strtod(const char *s, char **end, int bits, int least, double most)
         while (d.lo < d.hi && !d.d[d.lo]) d.lo++;
         v = __dec_double(&d, bits, least);
         if (v > most) { v = HUGE_VAL; errno = ERANGE; }
-        else if (v == 0 || v < ldexp(1, least + bits - 1)) errno = ERANGE;
+        else if (v == 0) errno = ERANGE;
     }
 done:
     if (end) *end = (char *)p;

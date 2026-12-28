@@ -34,6 +34,7 @@ void *__vla_get(size_t n)
 }
 void __vla_drop(char *mark)
 {
+    if (!mark) return;                               /* the array was not there yet */
     while (piece && (mark < (char *)(piece + 1) || mark > piece->end)) {
         struct piece *q = piece;
         piece = q->before;
