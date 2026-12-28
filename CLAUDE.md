@@ -13,14 +13,20 @@ node book/make.js                        # the book: book/text/*.md -> book/lant
 node relay/relay.js                      # helper for real web sites; prints the address to open
 node relay/relay.js --shelf FOLDER       # the same, and lists the browser games and programs in FOLDER in the window "Porthole"
 node tools/togo.js                      # build/lantern-to-go/: a folder for another computer, with an empty shelf
+node tools/cc.js run FILE.c             # a C program without the operating system; `cc` in Lantern's terminal is the same compiler
+node tools/doom.js --fetch              # gets Doom's source and Freedoom, makes the two files to drop onto Lantern (doom/README.md)
+node chip/boot.js --ms 5000 --shot d.png   # the processor as a chip, simulated: starts the real system, takes minutes (chip/README.md)
 ```
 
 Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetch-suites.js` first (it downloads about 280 MB); without it they fail, and that is all right.
 
 ## Rules
 
-* Nothing from outside goes into the page: no libraries, fonts, pictures or copied code. `lantern.html` makes no requests.
+* Nothing from outside goes into the page: no libraries, fonts, pictures or copied code. `lantern.html` makes no requests by itself. The one exception is the user's own choice in Tin Can to join somebody in another network.
 * `toolchain/` and `tlw/` are the same compiler twice. Change both in one step; the `lang/self` tests compare their bytes.
+* What comes in a link or over the wire is a stranger's: check every length, name and number, and never touch the visitor's own disk before they press Keep.
+* The processor exists three times: `host/cpu.js` (the reference), `host/jit.js`, `chip/`. A new instruction goes into all three and into `spec/cpu.md`.
+* `doom/` holds only our own few hundred lines between Doom and Lantern. Doom's text and data are fetched into `vendor/` and never committed.
 * Files in `host/` also run inside Lantern's own browser: plain, conservative JavaScript there.
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.
