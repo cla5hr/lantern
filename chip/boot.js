@@ -2,7 +2,7 @@
 'use strict';
 // Switches the chip on, in simulation: the whole computer of system.v with memory, card and screen (desk.v). It needs only Node.
 //   node chip/boot.js [--ms 6000] [--shot F.png] [--beside] [--dark] [--mhz 40] [-e "code" | script.js]
-//     --ms      milliseconds of the chip's own time; the desktop stands after about 5000, which takes some minutes to simulate
+//     --ms      milliseconds of the chip's own time; the desktop stands after about 3700, which takes some minutes to simulate
 //     --shot    a picture of the pretended screen at the end
 //     --beside  runs the reference (host/cpu.js) beside it and stops at the first difference
 //     --dark    no screen: faster. Pictures then come from the memory from which the screen would read

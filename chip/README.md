@@ -107,7 +107,8 @@ caused have to be the same, at the end all registers and the memory.
   by the web page, not by the machine, so Moth, the browser, finds nothing here.
 * **No clock that goes on without power.** After switching on it is always the same day.
 * The screen is always 640 x 480 with 65536 colours.
-* 32 MB of memory are enough for the desktop and a few programs, not for all of them at once.
+* 32 MB of memory are enough for the desktop and a few programs, not for all of them at once. Less is not: with 24 MB the desktop stands, but the welcome window finds no room,
+  with 20 it breaks off, with 16 it does not start.
 * Of the programs only the desktop, the welcome window, the calculator, the terminal, `ls` and `flit` were tried on the whole computer.
 
 ## What one would have to buy
