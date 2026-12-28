@@ -142,9 +142,8 @@ module wick_div (
   wire [32:0] r2 = {s1, low[30]},    t2 = r2 - {1'b0, by};
   wire [31:0] s2 = t2[32] ? r2[31:0] : t2[31:0];
   always @(posedge clk) begin
-    if (reset || !go || taken) step <= 2'd0;
-    else case (step)
-      2'd0: begin
+    case (step)
+      2'd0: begin                // even if nobody asks: then it is simply done again in the next tick
         low  <= is_signed && a[31] ? -a : a;
         by   <= is_signed && b[31] ? -b : b;
         rest <= 32'd0; left <= 5'd15; step <= 2'd1;
@@ -156,6 +155,7 @@ module wick_div (
       end
       default: ;
     endcase
+    if (reset || !go || taken) step <= 2'd0;
   end
   wire [31:0] raw = want_rest ? rest : low;
   assign y = neg_y ? -raw : raw;

@@ -6,6 +6,7 @@
 //                                                             to tests/chip: so our simulator can be tested without any tools
 //                                node chip/compare.js core [MILLIONS] [SEED]    the processor with random programs and interrupts:
 //                                                             every register of the chip, for part of the time in every tick
+//                                node chip/compare.js desk [MS]        the whole computer while it starts the real system
 var fs = require('fs'), path = require('path'), B = require('./build.js'), Sim = require('./sim.js');
 var s = 1;
 function rnd(n) { s = (Math.imul(s, 1103515245) + 12345) >>> 0; var x = s; x ^= x >>> 15; x = Math.imul(x, 0x2c1b3c6d); x ^= x >>> 12; return (x >>> 0) % n; }
@@ -96,6 +97,21 @@ function compareCore(millions, seed) {
   console.log('core ' + seed + ': ' + (differs ? 'DIFFERENT' : 'equal') + ' after ' + programs + ' programs with ' + ticks + ' ticks; ' + regs.length + ' of ' + (regs.length + unknown) + ' registers compared ' + looks + ' times, and ' + mems.length + ' memories');
   return !differs;
 }
+// The whole computer (desk.v) with the real system on its card, in both simulators.
+function compareDesk(ms, done) {
+  var C = require('./chip.js'), files = C.files(['system.v', 'screen.v', 'desk.v', 'board/sdram.v']), Desk = require('./boot.js').Desk;
+  var ours = Sim.load(files, { top: 'desk', stop: 'stop', params: { MHZ: 40 }, keep: true }), theirs = new B.Other(new B.Tools(null).cxx(files, 'desk', { MHZ: 40 }), { stop: 'stop' });
+  require('../tools/build.js').build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
+    if (err) throw err; var card = require('./card.js').make(img), a = new Desk({ image: card, sim: ours }), b = new Desk({ image: card, sim: theirs }), bad = '', looks = 0;
+    var regs = ours.made.regs.map(function (g) { return g.name; }).filter(function (n) { try { theirs.find(n); return true; } catch (e) { return false; } }), mems = ours.net.mems.map(function (m) { return m.name; }).filter(function (n) { try { theirs.find(n); return true; } catch (e) { return false; } });
+    for (var t = 1; t <= ms && !bad; t++) {
+      a.until_ms(t); b.until_ms(t); looks++; if (a.ticks !== b.ticks) bad = 'ticks';
+      regs.forEach(function (n) { if (!bad && ours.get(n) !== theirs.get(n)) bad = n; });
+      if (t % 10 === 0 || t === ms) mems.forEach(function (n) { var x = ours.memory(n), y = theirs.memory(n), i = 0; while (i < x.length && x[i] === y[i]) i++; if (!bad && i < x.length) bad = 'memory ' + n; });
+    }
+    console.log('desk: ' + (bad ? 'DIFFERENT after ' + t + ' ms: ' + bad : 'equal') + ' in ' + a.ticks + ' ticks, ' + ours.get('finished') + ' instructions; ' + regs.length + ' registers compared ' + looks + ' times, ' + mems.length + ' memories every 10 ms; the system said: ' + a.output.join(' / ')); done(!bad);
+  });
+}
 function keep() { // for tests/chip/simulator.test.js
   var n = 100, dir = path.join(__dirname, '../tests/chip'), text = words(n), file = path.join(B.OUT, 'words.v'), out = []; fs.mkdirSync(B.OUT, { recursive: true }); fs.writeFileSync(file, text);
   var b = new B.Other(new B.Tools(null).cxx([file], 'words')), ins = inputs(text); s = 78;
@@ -110,6 +126,7 @@ if (require.main === module) {
   var cmd = process.argv[2], more = process.argv.slice(3).map(Number);
   if (cmd === 'words') process.exitCode = compareWords(more[0] || 1) ? 0 : 1;
   else if (cmd === 'core') process.exitCode = compareCore(more[0] || 2, more[1] || 1) ? 0 : 1;
+  else if (cmd === 'desk') compareDesk(more[0] || 130, function (ok) { process.exitCode = ok ? 0 : 1; });
   else if (cmd === 'keep') { s = 77; keep(); }
   else { console.log('words, keep or core; see the top of the file'); process.exitCode = 2; }
 }

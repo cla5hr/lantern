@@ -277,7 +277,7 @@ module wick (
   wire        is_eret = m_priv && m_op == 8'h92, is_wfi = m_priv && m_op == 8'h93, is_in = m_priv && m_op == 8'h94, is_out = m_priv && m_op == 8'h95;
   wire        is_rds = m_priv && m_op == 8'h96, is_wrs = m_priv && m_op == 8'h97, is_fence = m_priv && m_op == 8'h98;
   wire        d_done, d_empty;
-  assign      port_req = m_act && plain && (is_in || is_out) && d_empty && !m_first;
+  assign      port_req = m_act && !m_bad && !forbidden && (is_in || is_out) && d_empty && !m_first;
   assign      port_write = is_out;
   assign      port = m_ea;
   assign      port_out = m_data[31:0];

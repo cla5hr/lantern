@@ -149,9 +149,8 @@ module wick_float (
     p00 <= a0 * b0; p01 <= a0 * b1; p02 <= a0 * b2; p10 <= a1 * b0; p11 <= a1 * b1; p12 <= a1 * b2; p20 <= a2 * b0; p21 <= a2 * b1; p22 <= a2 * b2;
     row0 <= {p02, p00} + {18'd0, p01, 18'd0}; row1 <= {p12, p10} + {18'd0, p11, 18'd0}; row2 <= {p22, p20} + {18'd0, p21, 18'd0};
     by <= far[12:7] != 6'd0 ? 7'd127 : far[6:0];
-    if (reset || !go || taken) step <= OPEN;
-    else case (step)
-      OPEN: if (slow) begin
+    case (step)
+      OPEN: begin                // even if nobody asks
         kept <= easy_y; rest <= 1'b0; half <= 1'b0;
         s <= is_from ? op == 8'h73 && ia[31] : is_add ? (a_less ? sb : sa) : is_mul || is_div ? sa ^ sb : sa;
         minus <= sa != sb;
@@ -192,6 +191,7 @@ module wick_float (
       end
       default: ;                                                // EASY and WHOLE are done
     endcase
+    if (reset || !go || taken || (step == OPEN && !slow)) step <= OPEN;
   end
   assign done = !slow || step == EASY || step == WHOLE || (step == ROUND && !too_small);
 
