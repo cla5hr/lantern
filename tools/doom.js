@@ -63,7 +63,12 @@ function gameData(p) {
 // Every .c file but those that are for other systems.
 function sources(dir) { return fs.readdirSync(dir).filter(function (f) { return /\.c$/.test(f) && !/^(doomgeneric_|i_sdl|i_allegro)/.test(f); }).sort().map(function (f) { return cc.here(path.join(dir, f)); }); }
 function compile(dir, ours, options, out) {
-  var b = cc.build(['-w', '-I', cc.here(path.join(ROOT, 'doom')), '-I', cc.here(dir)].concat(DEFINES, options, sources(dir), ours.map(function (f) { return cc.here(path.join(ROOT, 'doom', f)); }), out ? ['-o', cc.here(out)] : []));
+  var list = sources(dir), work = path.join(ROOT, 'build/doom-work/settings');
+  if (out) { // the one file that is to see something else than the others, see doom/settings.h
+    fs.mkdirSync(work, { recursive: true }); fs.copyFileSync(path.join(dir, 'm_config.c'), path.join(work, 'm_config.c')); fs.copyFileSync(path.join(ROOT, 'doom/settings.h'), path.join(work, 'config.h'));
+    list = list.map(function (f) { return /\/m_config\.c$/.test(f) ? cc.here(path.join(work, 'm_config.c')) : f; });
+  }
+  var b = cc.build(['-w', '-I', cc.here(path.join(ROOT, 'doom')), '-I', cc.here(dir)].concat(DEFINES, options, list, ours.map(function (f) { return cc.here(path.join(ROOT, 'doom', f)); }), out ? ['-o', cc.here(out)] : []));
   if (!b.img) throw new Error('the compiler says\n' + b.log);
   return b;
 }

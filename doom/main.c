@@ -16,9 +16,11 @@ enum { OUR_ENTER = KEY_ENTER, OUR_TAB = KEY_TAB, OUR_ESCAPE = KEY_ESCAPE, OUR_BA
 #include "d_event.h"
 #include "i_system.h"
 #include "i_video.h"
+#include "m_controls.h"
 #include "sound.h"
 
 static int win = -1, whole;                             /* whole: it covers the screen */
+static char title[80] = "Doom";
 static struct picture pic;
 static uint32_t shade[256];                             /* the 256 colours, as pixels */
 static unsigned lost;                                   /* milliseconds that passed while the game stood still */
@@ -32,7 +34,7 @@ static void open_window(void)
     screen_size(&w, &h);
     k = (w - 40) / 320 < (h - 60) / 200 ? (w - 40) / 320 : (h - 60) / 200;
     k = k < 1 ? 1 : k > 3 ? 3 : k;
-    win = win_open(320 * k, 200 * k, "Doom", whole ? WIN_WHOLE_SCREEN : WIN_RESIZABLE | WIN_CENTRED);
+    win = win_open(320 * k, 200 * k, title, whole ? WIN_WHOLE_SCREEN : WIN_RESIZABLE | WIN_CENTRED);
     if (win < 0) {
         fprintf(stderr, "Doom can't open a window\n");
         exit(1);
@@ -86,7 +88,11 @@ void DG_DrawFrame(void)
     if (now != pointer) win_pointer(win, pointer = now);
 }
 
-void DG_SetWindowTitle(const char *title) { win_title(win, title); }
+void DG_SetWindowTitle(const char *name)
+{
+    snprintf(title, sizeof title, "%s", name);
+    win_title(win, title);
+}
 
 static void whole_screen(void)
 {
@@ -110,7 +116,13 @@ static void press(int key, int down)
     queue[put % 128].key = key;
     queue[put++ % 128].down = down;
 }
-static void let_go(void) { int i; for (i = 1; i < 256; i++) if (held[i]) press(i, 0); }
+static void walk(int key, int down);
+static void let_go(void)
+{
+    int i;
+    for (i = 1; i < 256; i++) if (held[i]) press(i, 0);
+    for (i = 0; i < 4; i++) walk("wsad"[i], 0);
+}
 
 static int doom_key(int k)
 {
@@ -121,8 +133,7 @@ static int doom_key(int k)
     case KEY_RIGHT: return KEY_RIGHTARROW;
     case KEY_UP: return KEY_UPARROW;
     case KEY_DOWN: return KEY_DOWNARROW;
-    case KEY_CTRL: return KEY_FIRE;
-    case ' ': return menuactive ? ' ' : KEY_USE;        /* in the name of a saved game it is a blank */
+    case KEY_CTRL: return KEY_RCTRL;
     case KEY_SHIFT: return KEY_RSHIFT;
     case KEY_ALT: return KEY_LALT;
     case OUR_BACKSPACE: return KEY_BACKSPACE;
@@ -135,8 +146,21 @@ static int doom_key(int k)
     }
     return k < 128 ? k : 0;
 }
-/* While you play, W A S D walk as well. The letters themselves still arrive: the cheats need them. */
-static int walk_key(int k) { return k == 'w' ? KEY_UPARROW : k == 's' ? KEY_DOWNARROW : k == 'a' ? KEY_STRAFE_L : k == 'd' ? KEY_STRAFE_R : 0; }
+/* While you play, W A S D walk as well. For Doom that is a joystick: as keys they would get between the letters of the
+   cheats. */
+static int up, back, left, right;
+static void walk(int key, int down)
+{
+    int *which = key == 'w' ? &up : key == 's' ? &back : key == 'a' ? &left : key == 'd' ? &right : NULL;
+    event_t e;
+    if (!which || *which == down || (down && !playing())) return;
+    *which = down;
+    memset(&e, 0, sizeof e);
+    e.type = ev_joystick;
+    e.data3 = back - up;
+    e.data4 = right - left;
+    D_PostEvent(&e);
+}
 
 static void take(struct event *e)
 {
@@ -148,21 +172,19 @@ static void take(struct event *e)
         k = doom_key(e->key);
         if ((e->mods & MOD_REPEAT) && (!menuactive || k == KEY_RSHIFT)) return;
         press(k, 1);
-        if (playing()) press(walk_key(e->key), 1);
+        walk(e->key, 1);
         break;
     case EV_KEY_UP:
         k = doom_key(e->key);
         if (held[k]) press(k, 0);
-        if (e->key == ' ' && held[KEY_USE]) press(KEY_USE, 0);
-        k = walk_key(e->key);
-        if (held[k]) press(k, 0);
+        walk(e->key, 0);
         break;
     case EV_MOUSE_DOWN:
         if (time_ms() - awake_since < 200) break;       /* that click only woke the window */
-        if (e->button == 2) press(KEY_USE, 1); else buttons |= 1;
+        if (e->button == 2) press(' ', 1); else buttons = 1;
         break;
     case EV_MOUSE_UP:
-        if (e->button == 2) { if (held[KEY_USE]) press(KEY_USE, 0); } else buttons = 0;
+        if (e->button != 2) buttons = 0; else if (held[' ']) press(' ', 0);
         break;
     case EV_MOUSE_MOVE: {
         static int x;
@@ -332,6 +354,10 @@ int main(int argc, char **argv)
     }
     args[n++] = "-iwad";
     args[n++] = wad;
+    key_fire = KEY_RCTRL;                               /* keys as in the first Doom: its file with settings knows no others */
+    key_use = ' ';
+    key_strafeleft = ',';
+    key_straferight = '.';
     go_to_saves(wad);
     doomgeneric_Create(n, args);
     for (;;) doomgeneric_Tick();
