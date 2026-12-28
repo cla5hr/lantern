@@ -15,7 +15,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 ## Try it
 
-Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 5 MB; nothing gets installed, and what you save stays in your browser.
+Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 6 MB; nothing gets installed, and what you save stays in your browser.
 
 To keep it, download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That works without the internet too.
 
