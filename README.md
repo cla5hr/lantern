@@ -5,7 +5,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><img src="book/img/lantern.gif" width="768" alt="Lantern: the desktop, a terminal, two games and the web browser"></p>
 
-<p align="center"><code>0 dependencies</code> &nbsp; <code>84,000 lines in its own language</code> &nbsp; <code>99 of 99 test programs pass</code> &nbsp; <code>1 HTML file, 7 MB</code></p>
+<p align="center"><code>0 dependencies</code> &nbsp; <code>90,000 lines in its own language</code> &nbsp; <code>125 of 125 test programs pass</code> &nbsp; <code>1 HTML file, 8 MB</code></p>
 
 <p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
 
@@ -23,6 +23,7 @@ Then:
 
 - Click the lantern at the bottom left and start something.
 - Open the terminal, type `tlw new party`, open `party.tlw` in the editor and press <kbd>F5</kbd>. You have just compiled a program **on** the machine, with a compiler that is written in the machine's own language.
+- Write a small program, choose *Share as a link* in the editor's File menu, and send it to a friend. The whole program is in the link; it opens in a Lantern of its own, away from your friend's files.
 - Open the browser and go to `lantern.example`. Press the button. A second Lantern starts **inside** the first one.
 
 <p align="center"><img src="book/img/finale.png" width="720" alt="Lantern running inside its own web browser"><br><i>The computer, running in its own browser, running in your browser.</i></p>
@@ -33,12 +34,14 @@ Then:
 |---|---|---|
 | 🔥 Processor | **Wick** | An original 32-bit instruction set. One engine interprets it, a second one translates it to WebAssembly while it runs |
 | 🕯️ Language | **Tallow** | A typed systems language. The compiler exists twice: in JavaScript, and in Tallow itself. Both make the same bytes |
+| 🧰 C | **cc** | A compiler for C with its library. It runs on the machine, and it compiles Doom |
 | 🏠 System | **Hearth** | Programs side by side, memory, windows, and a file system that survives a power cut |
 | 🦋 Browser | **Moth** | HTML, CSS, flexbox, grid, SVG, tabs, forms, frames, animations |
 | ⚡ JavaScript | **Flit** | Classes, modules, generators, garbage collection, and a translator of its own for hot code |
+| 🔌 Chip | | The processor once more as real hardware, in Verilog. So far it runs only in simulation |
 | 🌍 Internet | | Fourteen small sites made for it, and real ones through a small helper |
 
-Nothing here is a port. No library is used, no font, no icon set, no sound file.
+Nothing in the page is a port. No library is used, no font, no icon set, no sound file.
 
 ## A look around
 
@@ -58,9 +61,37 @@ Nothing here is a port. No library is used, no font, no icon set, no sound file.
 
 ...and **Lariat**: a spark that never stops, and loops of light.
 
+## Does it run Doom?
+
+<p align="center"><img src="book/img/doom.png" width="640" alt="Doom in a window of Lantern"><br><i>Compiled by Lantern's compiler, running on Lantern's processor. Levels and pictures: <a href="https://freedoom.github.io/">Freedoom</a>, <a href="book/img/doom-LICENSE.txt">BSD license</a>.</i></p>
+
+Yes, at 35 pictures a second, with sound and music. Doom isn't part of this project. This command gets its public source and the free levels of Freedoom, and compiles them:
+
+```
+node tools/doom.js --fetch
+```
+
+Drop the two files it makes onto Lantern's desktop and double-click `doom`. [doom/README.md](doom/README.md) explains every step.
+
+For C programs of your own, write `hello.c` in the editor and press <kbd>F5</kbd>. An example to start with: `cc run /sys/share/c/examples/pond.c` in the terminal.
+
+## Two Lanterns on a string
+
+<p align="center"><img src="book/img/wire2.png" width="760" alt="One game in two browsers"></p>
+
+**Tin Can** connects two Lanterns, from browser to browser: chat, files, and a match of Bluster. You send your friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
+network, your browser asks two public servers how its address looks from outside, and only then. Some networks don't let two computers talk directly; Tin Can says so if that happens.
+
+## The processor as a chip
+
+<p align="center"><img src="chip/calculator.png" width="480" alt="The calculator, drawn by the simulated chip"><br><i>This picture went through the wires of the simulated chip.</i></p>
+
+[`chip/`](chip/README.md) describes the processor in Verilog, with memory, card and screen around it, and brings its own simulator. It starts the same system and is compared with the processor in the page after every
+instruction. By the numbers it fits into an FPGA that hobbyists can buy. Nobody has tried it on a real board yet.
+
 ## Read the book
 
-[**The Lantern Book**](book/lantern-book.pdf) (PDF, 133 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
+[**The Lantern Book**](book/lantern-book.pdf) (PDF, 148 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
 what a number is to a machine, what a processor does, how a language becomes instructions, how windows, files and web pages work, and how all of this was built and tested.
 
 <p align="center"><a href="book/lantern-book.pdf"><img src="book/img/pages.png" alt="Six pages of the book"></a></p>
@@ -82,7 +113,7 @@ It listens on your own computer only, and refuses to reach into your home networ
 
 ```
 node tools/build.js                     # everything into build/lantern.html, about 13 seconds
-node tests/run.js                       # all tests, about 6 minutes
+node tests/run.js                       # all tests, about 7 minutes
 ```
 
 The tests run both processors against each other, both compilers against each other, the file system with the power cut at random moments, the
@@ -93,8 +124,9 @@ JavaScript engine against Node, and the browser against parts of the public web 
 | JavaScript (test262, every 12th file) | 3,519 of 3,520 |
 | HTML parsing | 1,967 of 1,967 |
 | Page layout | 888 of 905 |
+| C (c-testsuite) | 220 of 220 |
 
-These suites aren't part of the repository: `node tools/fetch-suites.js` gets them. Without them, the three test programs that need them fail.
+These suites aren't part of the repository: `node tools/fetch-suites.js` gets them. Without them, three test programs fail, and the one for C has nothing to check.
 
 ## What it can't do
 
@@ -104,7 +136,7 @@ has the honest list.
 ## Where to look
 
 `host/` processor and devices · `toolchain/` and `tlw/` the two compilers · `os/` the system · `lib/` libraries and letters · `apps/` programs and games ·
-`moth/` the browser · `flit/` the JavaScript engine · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
+`moth/` the browser · `flit/` the JavaScript engine · `cc/` the C compiler · `chip/` the processor as a chip · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
 
 ## License
 

@@ -17,7 +17,7 @@ function inline(s) {
     .replace(/ -- /g, ' – ').replace(/(\d)x(\d)/g, '$1×$2').replace(/'/g, '’').replace(/(^|[\s(\[])&quot;|(^|[\s(\[–])"/g, '$1$2“').replace(/"/g, '”');
   return s.replace(/\u0001(\d+)\u0002/g, function (m, i) { return keep[i]; });
 }
-var KEY = { tallow: 'import struct enum impl fn let var const if else for in while loop return match defer new as null true false break continue self type asm embed', js: 'var let const function return if else for while do switch case break continue new class extends this null true false undefined typeof of in async await' };
+var KEY = { c: 'int char void return for while if else static struct const unsigned', tallow: 'import struct enum impl fn let var const if else for in while loop return match defer new as null true false break continue self type asm embed', js: 'var let const function return if else for while do switch case break continue new class extends this null true false undefined typeof of in async await' };
 function code(lang, lines) {
   var t = esc(lines.join('\n'));
   if (KEY[lang]) {

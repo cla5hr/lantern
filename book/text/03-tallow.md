@@ -24,7 +24,7 @@ Mine is called **Tallow**. (Tallow is the fat that candles used to be made of. T
 
 **But with a net.** Languages close to the machine are famous for silent disasters: reading behind the end of a list, using a pointer that points nowhere. In Tallow each access to a list is checked, "nobody" is noticed when you use it, and everything starts out as zero instead of as rubbish.
 
-**Small.** I had to write the compiler, twice. Every feature costs. Tallow has what 84,000 lines of real programs turned out to need, and little else.
+**Small.** I had to write the compiler, twice. Every feature costs. Tallow has what 90,000 lines of real programs turned out to need, and little else.
 
 If you know C, Rust or Go you'll recognise bits of each. If not, that's fine: the next chapter starts at the beginning.
 

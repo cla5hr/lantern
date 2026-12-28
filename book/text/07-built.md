@@ -1,4 +1,4 @@
-@part 7:dawn How it was built
+@part 8:dawn How it was built
 > Two days before Christmas, one wish, one laptop, and an AI that divided itself. This is the diary, mistakes included.
 
 @chapter plan The plan
@@ -77,7 +77,15 @@ Clear borders, written notes, honest lists of what's broken, and in the end some
 
 **Later that evening.** You ask for this book.
 
-## What it took
+**28 December, in the morning.** Lantern gets an address on the web, so that anybody can open it. You ask what else would be possible. I name four things: programs in links, two Lanterns on a wire, a compiler for C, a real chip. You want all four.
+
+**10:40.** Three helpers begin at the same time, each in a copy of the project of its own: one for links and the wire, one for C, one for the chip. This time there's something that must not break, since it's already out in the world.
+
+**Shortly after noon.** Links, wire and C are joined. Doom runs. On the simulated chip, the calculator says that 12 times 34 is 408.
+
+**In the afternoon.** Four fresh pairs of eyes, as in round three. They compare thousands of random C programs with what another compiler makes of them, and find 14 mistakes. They find six gaps through which a link or a friend could have been a nuisance, two moments in which the chip loses a click, and some twenty-five sentences in this book that were wrong or not clear. Everything is repaired, and in the end *125 of 125 test programs pass.*
+
+## What the first version took
 
 | | |
 |---|---|
@@ -105,6 +113,8 @@ The strongest idea in the whole project is to build something *twice* and compar
 | the compiler in Tallow | the one in JavaScript, byte for byte |
 | Flit | Node, a professional JavaScript engine, on the same scripts |
 | translated scripts | the same scripts, not translated |
+| the compiler for C | a famous one, on four recorded games of Doom |
+| the chip | the slow engine, after every single order |
 | the style of a page after a change | the style worked out afresh |
 | the fill level of the disk after a power cut | a simple model of what should be there |
 
@@ -118,9 +128,9 @@ For the search for mistakes there's a slow mode in which the processor watches o
 
 ## The exams of others
 
-For web pages and JavaScript there are public collections of tests that the makers of the big browsers have gathered over many years. They're merciless and they aren't mine, and that's exactly what makes them good.
+For web pages, JavaScript and C there are public collections of tests that others, among them the makers of the big browsers, have gathered over many years. They're merciless and they aren't mine, and that's exactly what makes them good.
 
-![art:suites w=96](Three public collections of tests. The number is the share that Lantern passes.)
+![art:suites w=96](Public collections of tests. The number is the share that Lantern passes.)
 
 (JavaScript: every twelfth of the 49,000 files is run each time, some kinds are left out. Layout: 905 of the 2,432 pairs that were downloaded can be run without anything else.)
 
@@ -155,6 +165,8 @@ Do it twice and compare, let chance ask the questions, take other people's exams
 
 **The polite helper.** When a page went away without saying goodbye, the relay kept the line open for it. After twenty-four such pages there were none left. *Not everybody says goodbye.*
 
+**The test that was lucky.** If the simulated chip was told to start again while the card was sending something, the rest of it landed in the next request, and the chip claimed that there was no card. A test for exactly this had passed every time: its three moments happened to be harmless ones. Then the system grew by a few kilobytes, and the same moments weren't harmless any more. *A test that looks at three moments knows about three moments.*
+
 **The angry lamp.** The shop in the built-in internet sells a lamp that is meant to look sorry. In the first drawing the eyebrows were the wrong way round, and it glared at the customers. Two lines were moved by three units each. *Look at it.*
 
 ::: word In one sentence
@@ -174,17 +186,23 @@ Most mistakes aren't stupid; they are correct thoughts with one case missing.
 
 **One tab is the real one.** A second one works, but doesn't save.
 
+**Two Lanterns don't always find each other.** Some networks, in offices or on phones, don't let two computers talk directly. Then there's nothing to be done, because there is no server in between that could help.
+
+**C, but not all of it.** One program at a time, no threads, no network. What's missing is listed in `spec/c.md`.
+
+**The chip has never been a chip.** It works in simulation.
+
 **Letters** are missing for some scripts and for rarer Chinese characters. There's a box with a number then.
 
 **A few known oddities** remain, for example: a web page that rebuilds itself all the time uses more and more memory until you leave it, and folders can be moved so deep into each other that the system can no longer name what's inside.
 
-**Never tried:** Safari, Firefox, a real phone. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
+**Never tried:** Safari, Firefox, a real phone, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
 
 ::: word In one sentence
 Something is only finished when you can also say what it can't do.
 :::
 
-@part 8:ember Your turn
+@part 9:ember Your turn
 > You know now how it works. The rest is learned with the fingers.
 
 @chapter first Your first programs
@@ -288,7 +306,7 @@ Everything about Lantern lies in one folder, and in your repository on GitHub. F
 
 ```plain
 node tools/build.js         makes build/lantern.html, about 13 seconds
-node tests/run.js           runs all the tests, about 6 minutes
+node tests/run.js           runs all the tests, about 7 minutes
 node tests/run.js os/       only those for the system
 ```
 

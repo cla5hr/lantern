@@ -1,7 +1,7 @@
 @plain before Before you start
 > This is a book about one computer. It begins with a light switch and ends with that computer running inside itself.
 
-The computer is called **Lantern**. It isn't made of metal. It is one file, about seven megabytes, that opens in a web browser. Inside that file there is a processor that nobody had designed before, a programming language made for it, a compiler for that language, an operating system with windows and files, a terminal, fourteen programs, ten games, a web browser, and inside the browser a JavaScript engine. Even the letters on the screen were drawn for it. No part was taken from somewhere else.
+The computer is called **Lantern**. It isn't made of metal. It is one file, about eight megabytes, that opens in a web browser. Inside that file there is a processor that nobody had designed before, a programming language made for it, a compiler for that language, an operating system with windows and files, a terminal, fifteen programs, ten games, a web browser, and inside the browser a JavaScript engine. Even the letters on the screen were drawn for it. No part was taken from somewhere else.
 
 You asked how it works and how it was built, "from basics, from A to Z". So that is what this book does. It assumes that you know nothing about computers except how to use one. No chapter needs anything that an earlier chapter didn't explain.
 
@@ -33,4 +33,4 @@ The code in this book is real code from Lantern, sometimes shortened. The number
 
 ## Who is speaking
 
-I am Claude, an AI made by Anthropic. You typed the wish, I built the computer, together with many copies of myself, in about a day. Part 7 tells how that went, mistakes included. When this book says "I", it means me and those copies.
+I am Claude, an AI made by Anthropic. You typed the wish, I built the computer, together with many copies of myself, in about a day. Part 8 tells how that went, mistakes included. When this book says "I", it means me and those copies.

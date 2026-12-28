@@ -51,6 +51,7 @@ var shots = {
   glim: [{}, function (h) { open(h, 'glim'); h.key('Enter'); h.wait(700); }],
   neap: [{}, function (h) { open(h, 'neap'); h.key('Enter'); h.wait(700); h.m.send(1, 257, 0, 0); h.wait(1300); h.m.send(2, 257, 0, 0); h.wait(100); }],
   bluster: [{}, function (h) { open(h, 'bluster'); h.key('Enter'); h.wait(6000); }],
+  pond: [{ front: [482, 352] }, function (h) { open(h, 'terminal'); h.type('cc build /sys/share/c/examples/pond.c -o /tmp/pond.lx; /tmp/pond.lx & exit\n'); h.wait(2500); [[560, 330], [760, 440], [650, 380]].forEach(function (p) { h.click(p[0], p[1]); h.wait(260); }); }],
   holm: [{}, function (h) { open(h, 'holm'); h.key('Enter'); h.wait(700); }],
   laurels: [{}, function (h) { open(h, 'laurels'); h.wait(500); }],
   porthole: [{}, function (h) { open(h, 'porthole'); h.wait(300); }],
@@ -67,6 +68,6 @@ B.build({ programs: true, quiet: true }, function (err, img) {
     var o = shots[n][0], h, bare, t = Date.now(), sys = Buffer.from(img.system || []);
     h = new H(img, { log: null, width: o.w || 1280, height: o.h || 800, net: require('../host/net.js').create({ system: img.system, storage: null, page: o.page ? function () { return fs.readFileSync(path.join(__dirname, '../build/lantern.html'), 'utf8'); } : null }), outside: o.outside });
     h.wait(2500); if (!o.keep) { h.key('Escape'); h.wait(400); h.move(700, 5); h.wait(100); } bare = grab(h); shots[n][1](h); if (!o.keep) { h.move(3, 3); h.wait(200); }
-    save(h, n, o.full ? [0, 0, h.m.width, h.m.height] : box(h, bare)); console.log(n, Date.now() - t, 'ms', h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).join(' '));
+    var f = o.front && title(h); save(h, n, f ? [f[0], f[1], f[0] + o.front[0], f[1] + o.front[1]] : o.full ? [0, 0, h.m.width, h.m.height] : box(h, bare)); console.log(n, Date.now() - t, 'ms', h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).join(' '));
   });
 });

@@ -115,4 +115,4 @@ function bars(rows, o) { // plain magnitude, one colour, the number beside its b
 }
 D.speed = function () { return bars([['playing order by order', 183, '180 million'], ['translated', 8200, '8,200 million']], { x: 196, room: 124 }); };
 module.exports = { D: D, C: C, T: T, TT: TT, R: R, B: B, P: P, A: A, O: O, IMG: IMG, S: S, mono: mono, each: each, brace: brace, bars: bars, pixels: pixels,
-  draw: function (n, o) { if (!D[n]) { ['art2.js', 'art3.js'].forEach(function (f) { if (fs.existsSync(path.join(__dirname, f))) require('./' + f); }); } if (!D[n]) { if (process.env.DRAFT) return S(60, B(0, 0, 720, 56, 'drawing ' + n)); throw new Error('no drawing called ' + n); } return D[n](o || {}); } };
+  draw: function (n, o) { if (!D[n]) { ['art2.js', 'art3.js', 'art4.js'].forEach(function (f) { if (fs.existsSync(path.join(__dirname, f))) require('./' + f); }); } if (!D[n]) { if (process.env.DRAFT) return S(60, B(0, 0, 720, 56, 'drawing ' + n)); throw new Error('no drawing called ' + n); } return D[n](o || {}); } };

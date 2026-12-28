@@ -1,0 +1,254 @@
+@part 7:dusk Four more ideas
+> The computer was finished. Then came the question that always comes: what else could it do?
+
+@chapter link A program in a link
+> You can send somebody a whole program without a server, an account or an upload. It travels inside the address.
+
+Say you've written a small program and want to show it to a friend. Normally you'd put it somewhere: a shop for apps, a cloud, a server that costs money and knows who you are. Lantern has none of these. But it has something every web page has, an address.
+
+An address may end in a `#` and something behind it. That was once meant for jumping to a chapter of a long page, and it has a lovely property: **browsers never send that part.** They ask the server for the page and keep the rest to themselves. So whatever stands behind the `#` reaches the page on your friend's computer, and the server never sees it. Only whoever carries your message could read it, as with any mail.
+
+![art:link](A whole program as an address. The server only ever sees the grey part.)
+
+So Lantern puts the entire file there. In four steps:
+
+1. The name and the text go into one row of bytes.
+2. The row is packed, like a zip file: what repeats is said only once. The 695 bytes of `party.tlw` become 387.
+3. A check sum is worked out over all of it, a number that changes if a single letter changes.
+4. The bytes are written with 64 harmless characters: A to Z, a to z, 0 to 9, `-` and `_`. Six bits fit into each. Now it's text, and text can be sent anywhere.
+
+In front of it stands the address of Lantern's own page on the web, also if you opened Lantern as a file. So your friend needs nothing but a browser. The result has 567 letters. That's one long line in a mail. It holds the program, all of it, and as long as somebody keeps that line, the program exists.
+
+::: try Try it
+In the terminal: `tlw new party`, then `share party.tlw`. The link is on your clipboard. Send it to yourself and open it, on another computer if you have one.
+:::
+
+## The stranger's parcel
+
+And now turn it around. Somebody sends *you* such a link. You click. It would be easy to let the program start in your Lantern, right beside your files. And it would be stupid.
+
+Remember the confession on {page:pages}: the programs of Lantern share one memory and trust each other. That's fine for programs that you made or that came with it. It isn't fine for something out of an e-mail. Such a program could read your diary, or delete it.
+
+There are two ways out. You could teach the machine to lock up a single program. That means rebuilding the foundation of a finished house. Or you give the stranger a house of their own.
+
+![visit w=80](Somebody has sent a program. The strip at the top doesn't belong to Lantern, but to the page around it.)
+
+If the address holds a file, the page starts a *different* Lantern: an empty one. Its disk is empty and is never saved; what your browser has stored isn't even opened. It has no helper, no other pages, no wire to anybody. A program in there may rage as it likes. It owns everything, and there's nothing.
+
+Notice the strip at the top. It is painted by the page, not by the machine, and the machine can't reach it. That matters, because of the button on it: *Keep the file*. If that button were a window in Lantern, the stranger's program could press it by itself. So it lies outside, and only a real click counts, one made by you. And even then the visited machine doesn't hand over a file. The page takes the text of the link once more, the very letters that you clicked, and gives those to your own Lantern. Whatever happened during the visit stays there, with one exception: like every web page, it may put a text on your clipboard when you click.
+
+In your own Lantern the file then lies in Downloads. It isn't started. Before you do that, read it. You can, now.
+
+::: code In the real code
+`lib/link.tlw` packs, `host/link.js` unpacks and trusts nothing. `host/visit.js` is the strip. The test `tests/host/visit.test.js` lets a hostile program try every door of the machine, over and over, with values made up at random.
+:::
+
+::: word In one sentence
+The safest thing to do with a stranger's program isn't to check it but to give it a world in which there is nothing to break.
+:::
+
+@chapter wire Two tins and a string
+> Two Lanterns can talk to each other, straight from browser to browser. The hard part is saying hello.
+
+![tincan w=62](The program Tin Can. The file was offered, and taken.)
+
+Children tie a string between two tins and whisper into them. That's how the program **Tin Can** works. You write to a friend, send files, and play Bluster against each other, and all of it goes straight from one browser to the other.
+
+Browsers can do that. The technique is called *WebRTC*, and it's what video calls use. It has one catch.
+
+## How do you find somebody who has no address?
+
+Your computer at home isn't in any phone book. It sits behind a router, together with the television and the phones, and the router lets nobody in who wasn't asked for. Your friend's computer sits behind another one. Each could write to the other if it knew the way. But for telling each other the way, they'd have to be able to write to each other.
+
+Usually a server solves this: both report to it, and it introduces them. Lantern has no such server. But it has you.
+
+![art:wire](The two texts travel by mail or chat, carried by people. After that the two browsers talk without help.)
+
+Open Tin Can from the launcher. It asks where your friend is: in the same house, or somewhere else. You choose, and your browser writes down how it can be found: some addresses, a password for knocking, and a mark by which the other browser can be sure that it's really yours. (What the two say later is encrypted, as on {page:network}.) Tin Can makes a link out of it. You send that to your friend, any way you like. Your friend's browser does the same and makes a code. It comes back to you the same way, you paste it, and at that moment each of the two knows where the other is. They knock at the same time, from inside, and both routers let the answer through, because somebody in the house was expecting one.
+
+One thing your browser can't know by itself: what your address looks like from outside, in front of the router. So if your friend lives somewhere else, it asks two public servers, one of Google and one of Cloudflare. They see your address, and nothing of what you write. In the same house, nobody is asked.
+
+What browsers write about themselves for this is some twenty lines of signs and numbers. Nobody wants that in a chat. But nearly all of it is the same every time. If you leave out everything that the other side can add by itself, 80 to 100 bytes remain: a link of about 150 letters and a code of about 120.
+
+## Only the keys
+
+And how do you play together? The obvious way: one of the two computers runs the game and sends the picture sixty times a second. That's a lot of data, and the other one always sees the past.
+
+There's a better way, and it rests on a simple fact. A program that starts with the same numbers and gets the same input does *exactly* the same. So Bluster runs in both Lanterns, complete. Both begin with the same number, the *seed*, from which all chance in the game is calculated. Over the string go only the keys: "in step 412 my left arrow was down." The keys of one step fit into a single byte. Both machines work out the same wind, the same boats, the same score.
+
+It has a price. A step may only happen when the keys of *both* are known. So each of your keys counts a few steps later than you press it, just long enough to be over there in time. If the line stutters, both wait. And once a second the two compare a sum of everything, positions, speeds, points. If it ever differed, one of the two would be seeing a different game, and they'd stop and say so.
+
+![wire2 w=100](One match in two browsers. Each worked out its own picture; only keys travelled between them.)
+
+## The other end is a stranger too
+
+Over the string comes what the other side sends, and the other side could be anybody, with a Lantern they've changed. So everything that arrives is treated the way Moth treats web pages. Is the message as long as it says? Does it name a channel that exists? Is it more than we allowed? A text is freed of letters that can't be seen or that reverse the direction of writing. A file name can't contain a path. A file is written only after you've said "Take", and is never opened. Whoever breaks the rules is cut off.
+
+::: story What went wrong
+Your friend's browser starts looking as soon as the code is made. But you haven't pasted the code yet; you're still looking for the window with the chat. Browsers aren't patient: after some seconds without an answer they give up. So Tin Can keeps the friend's browser awake by telling it again and again about an address it might try, each time a slightly different one, for up to a quarter of an hour. If a browser gives up all the same, there's a fresh code, and your friend has to send you that one.
+:::
+
+Not every pair of networks can be joined. In offices and on mobile phones, routers are often so strict that only a server in the middle would help. Lantern has none, so after forty seconds it says that it didn't work, and what the reason may be.
+
+::: word In one sentence
+Two computers can talk directly; they only need two people to introduce them, and sometimes somebody outside who tells them their own address.
+:::
+
+@chapter cc The other language
+> Most of the world's programs were never written for Lantern, and never will be. But a great many are written in C.
+
+C is from 1972, and it's the Latin of computers. Windows, Linux, the inside of your phone, the browsers, the program inside your washing machine: C, or children of C. Its rules are old and full of corners. If Lantern understood C, it could run programs that were written before anybody thought of it.
+
+So there's a second compiler on Lantern. Or rather, a second *half*.
+
+## One and a half compilers
+
+Remember the seven steps that begin on {page:compiler}. Words, grammar and meaning come first, and they depend on the language. Then come orders with too many pockets, tidying up, dealing out the pockets, putting it together. *These* steps no longer know what language the program was written in. They only see `v6 = v1 + v5`.
+
+![art:twofronts](Two languages, one workshop. Only the left part was new.)
+
+So only the front half had to be written. Look at what becomes of the same little function:
+
+```c
+int area(int a, int b, int c) { return a + b * 2 + c; }
+```
+
+(`int` is C's word for `i32`.) It becomes this:
+
+```plain
+shli  t0, a1, 1
+add   t0, a0, t0
+add   a0, t0, a2
+ret
+```
+
+Those are, letter by letter, the four orders that came from Tallow on {page:codegen}. This is why most large compilers are built from halves. If you have five languages and four kinds of processor, you don't need twenty compilers but nine halves.
+
+## What's hard about C
+
+It looks like Tallow, or rather the other way round. The trouble is in the corners. Three of them:
+
+**The text is changed before it's read.** A line like `#define TWICE(x) x + x` says: wherever `TWICE(…)` stands from now on, put this text there. Only then does the compiler begin. But `TWICE(3) * 2` then means `3 + 3 * 2`, and that's 9 and not 12. Programs from forty years rely on every quirk of this, so every quirk has to be right.
+
+**You read it from the inside out.** What is `int (*f[3])(char *)`? Start at the name: `f` is a list (C says *array*) of 3 pointers to functions that take a pointer to letters and return a whole number. The rule is elegant. The people who use it aren't always happy.
+
+**Much is "undefined".** The rules of C say for many things: whatever happens then is fine. Reading beyond the end of an array, for example. Good programs don't do it. Real programs do, by mistake, and for thirty years nobody notices, because on the computers of that time nothing bad came of it.
+
+And a language isn't enough. Every C program expects a few hundred little helpers to be there: `printf` for printing, `malloc` for memory, `sin` and `cos`. That's the *library*, and it had to be written as well, in C, as it should be: about 450 names.
+
+::: try Try it
+`cc run /sys/share/c/examples/pond.c` in the terminal. Pull the mouse over the water, click, press R for rain. The file is 129 lines long, and you can open it in the editor and start it with F5, as you do with Tallow.
+:::
+
+![pond w=42](The pond. A wave is a number for the height of each point; every point is pulled towards the middle of its four neighbours.)
+
+::: word In one sentence
+A new language only needs a new front half; whoever keeps the halves apart gets the rest for nothing.
+:::
+
+@chapter doom The traditional test
+> There's a custom among people who build computers. Once it can add and show a picture, somebody asks: does it run Doom?
+
+In 1993 a handful of people in Texas made a game in which you run through dark halls and shoot at demons. Few people had seen anything like it on an ordinary computer. It was called *Doom*. A few years later they gave its text away for everybody to read. Since then it has been a sport to bring it to everything that has a screen: cash machines, cameras, a tractor. It's a good test, too. 57,000 lines of C that other people wrote, over twenty years, for other machines. Nothing in it is polite to a young compiler.
+
+![doom w=72](Doom, compiled by Lantern's compiler, on Lantern's processor, in a Lantern window. The levels and pictures are from Freedoom, a free set made by volunteers.)
+
+## What it takes
+
+Very little, because others have done the hard part. Doom's authors kept the game apart from the machine it ran on. Later somebody made a version of it, *doomgeneric*, that asks for only five things from outside: show this picture, what time is it, wait a moment, was a key pressed, what's the title. If you can answer these five questions, you have Doom. The answers for Lantern fit into 375 lines.
+
+Sound took longer. Lantern's four voices are enough for a tune but not for a growl. For that, you need the real thing: a recorded sound, eleven thousand numbers or more for each second. So the machine got a new device, sixteen queues into which a program pours such numbers. And the music isn't recorded at all. Doom's songs are lists of notes for a chip that sat in the sound cards of 1993. It made its tones by letting one wave shake another. The chip no longer exists here, so there's a program that calculates what it would have done.
+
+## How do you know that it's right?
+
+You could play and see whether anything looks odd. But there's something much better, and once again it's the trick of {page:wire}.
+
+Doom can record a game, and not as a film. It only writes down what the player did in each step: forwards, turn, shoot. To play it back, it runs the *real* game again and does the same. In four such recordings, one and a half to three and a half minutes long, monsters are met, doors opened, shots fired, dice rolled. If a single calculation is off by a hair, a shot misses that should have hit. The monster lives, and turns the corner, and from there on everything is different. After a minute it's another game.
+
+So the same text was compiled twice, once by Lantern's compiler and once by a famous one that hundreds of people have worked on for almost twenty years. Both played all four recordings without a window. After every hundred pictures, each printed one sum over all the dots so far, and one over the place, the speed and the health of everything that lives there.
+
+| Recording | Steps of the game | Times compared | Different |
+|---|---|---|---|
+| 1 | 7,117 | 71 | 0 |
+| 2 | 7,089 | 71 | 0 |
+| 3 | 6,042 | 60 | 0 |
+| 4 | 3,136 | 31 | 0 |
+
+Twenty-three thousand steps, more than a billion dots, and not one of them different.
+
+::: story What went wrong
+On the first attempt the *games* were the same, but in some pictures a few dots had another colour. A mistake in our compiler? The search led to Doom itself. Now and then it reads a little way past the end of a wall picture. That's one of those "undefined" things. What it finds there depends on what happens to lie behind it in memory. With another compiler, something else lies there. Most players never notice, since it's one dot, for a moment. For the comparison both versions now get their memory in exactly the same places. Then even the wrong dots are the same.
+:::
+
+It runs at 35 pictures a second, on the whole screen as well. That's the speed the makers intended. And Lantern can do it alone: give it the folder with Doom's text, type one line, and less than a second later the game is there, compiled on the machine it runs on.
+
+Doom isn't part of Lantern. It belongs to others and has its own licence. To get it, you type in the terminal of your real computer this time, not in Lantern's. You need the project's folder and a free program called Node.js. Then `node tools/doom.js --fetch` gets the text of the game and a free set of levels, and makes two files that you drop onto the page. `doom/README.md` shows how, step by step.
+
+::: word In one sentence
+The best test for something new is something old that never heard of it.
+:::
+
+@chapter chip A processor made of wires
+> Everything so far was a program that pretends to be a processor. Can Wick become a real one?
+
+In Part 1 you met switches that work switches, and an adder made of them. Then the book took a short cut. Wick, it turned out, is a program: 360 lines of JavaScript that read an order, look up what to do, and do it. Nobody ever soldered anything.
+
+So here comes the other way. In the folder `chip`, Wick is described once more, and this time not as a list of steps. It is described as a *thing*: these wires, those switches, here a row of memory cells.
+
+## A chip you can fill in
+
+Having a chip of your own made in a factory usually costs more than a house. But there are chips that aren't anything yet. An **FPGA** contains many thousand tiny tables of the kind you know from {page:switches}: "if these four wires are like this, the fifth is 1." Between them lies a net of wires with switches at every crossing. A file tells each table what it should say, and each switch how it should stand. Load the file, and the chip *is* a processor. Load another, and it is a clock.
+
+Nobody writes such a file by hand. You describe what you want in a language made for it, called Verilog, and other programs turn it into tables. This is a counter:
+
+```plain
+always @(posedge clk)
+    if (reset) n <= 0;
+    else       n <= n + 1;
+```
+
+It looks like a program, but nothing here happens one after the other. It says: there's an adder, it always adds 1 to `n`, and at every tick of the clock the memory cells called `n` take over what the adder shows. A thousand such sentences in one file are a thousand things that all work at the same moment.
+
+## Five rooms
+
+An order takes a while: it has to be fetched, understood, worked out, perhaps memory is needed, and in the end the result must be put away. If the clock waited for all that, it would have to tick slowly. So the way is cut into five rooms, with one tick in each. And as soon as an order leaves the first room, the next one enters.
+
+![art:rooms](Five orders on their way. Each takes five ticks, and yet one is finished at every tick.)
+
+It's how laundry works. While the first load is in the dryer, the second is already in the machine.
+
+But orders aren't laundry. If the second needs the result of the first, that result isn't put away yet. So there are wires that carry it back directly from a later room. And after a jump, the orders that followed it have already come in through the door, and they are the wrong ones. They have to be thrown out before they do any harm. That's where nearly all the work went. The adder is one line.
+
+In practice Wick needs 2.6 ticks for each order on average. The rest is waiting: for memory, for the right order after a jump, and for slow work such as dividing.
+
+## Did it work?
+
+A wrong chip can't be searched for mistakes with `println`. So it's tried out before it exists: a program calculates for every tick what each wire would do. That's called a *simulation*, and since nothing in Lantern comes from outside, the simulator is written for it as well.
+
+Beside the chip runs the old Wick, the one from {page:instructions}. After *every single order*, the two are compared. Did both write the same number into the same pocket? Are they at the same place? Real programs were run like that, and thousands of random ones, with interrupts at the worst moments and a memory that answers sometimes at once and sometimes after twenty ticks.
+
+And in the end came the real thing. A card with Hearth on it, the chip, a screen that exists only as a list of numbers. Switch on.
+
+![chipdesk w=62](This picture went through the wires. Every dot was calculated, stored and sent to the screen by the simulated chip.)
+
+It took 147 million ticks until the picture was complete. The simulation needs two to three minutes for that. A real chip with 40 million ticks a second would need less than four seconds.
+
+::: story What went wrong
+The first version was correct and too slow. The programs that lay out the chip also measure how long the slowest signal is on its way, and it was too long for 40 million ticks a second. The culprit: whether the first room may take in a new order depended on whether the *second* had a place, which depended on the third, which depended on whether the memory had an answer. One question had to run through the whole house and back within one tick.
+
+The solution was a chair. Between the first room and the second there's now a place where exactly one order can wait. The first room doesn't have to ask any more. It just puts the order on the chair.
+:::
+
+## What it isn't
+
+It's not a chip yet. Nobody has loaded it into a real one. The programs that would do that have accepted it, found a place for everything, and say that it is fast enough and fills not quite a quarter of a chip that can be bought on a board for hobbyists. The parts that speak to that board's memory, card and screen were written from the rules for those parts, but tried only against imitations. If a rule was misunderstood, the imitation misunderstands it in the same way.
+
+There's an old saying among people who make hardware: it works in simulation. It is never meant as praise. But it's as far as one can get without a soldering iron, and `chip/README.md` says what one would have to buy to go further.
+
+::: code In the real code
+`chip/wick.v` is the processor, and its first lines describe the five rooms. `alu.v` adds, `float.v` handles numbers with a point, `cache.v` keeps quick copies of the memory, `system.v` is the computer around it. Start it with `node chip/boot.js --ms 5000 --shot desk.png`, and be a little patient.
+:::
+
+::: word In one sentence
+A chip isn't told what to do; it's told what it is, and then everything in it happens at once.
+:::

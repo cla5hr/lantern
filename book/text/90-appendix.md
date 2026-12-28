@@ -70,7 +70,7 @@ The left column is the number of the order in hex; it stands in the lowest eight
 @html </div>
 
 @plain app-hearth All requests to the kernel
-> Seventy-five numbered requests. This is everything a program on Lantern can ask of the world.
+> Ninety-one numbered requests. This is everything a program on Lantern can ask of the world.
 
 A program puts the number into the order `sys`, and what the kernel needs to know into the registers `a0`, `a1` and so on. Afterwards the answer is in `a0`. If it is negative, something went wrong: −1 means "not found", −3 "exists already", −4 "no space", −12 "not allowed". The exact form of each request is in `spec/os.md`.
 
@@ -148,18 +148,23 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | 50, 51 | `clip_set clip_get` | copy and paste |
 | 65, 66 | `notify note_take` | a message in the corner; the desktop fetches it |
 | 70 | `sound` | this voice, this tone, this loud |
+| 90–94 | `pcm_open` and four more | recorded sound: a queue of numbers, how loud, from which side |
 | 60 | `net_open` | a connection to another computer |
 | 61, 62 | `net_send net_recv` | send; has something arrived? |
 | 63, 64 | `net_status net_close` | how is the connection? Hang up |
 | 14–16 | `drop_next drop_read drop_done` | files that you dropped onto the window |
 | 17, 18 | `host_ask host_give` | let the user choose a file outside; hand a file out |
 | 19 | `host_screen` | full screen on and off |
+| 76–78 | `link_info link_read link_ask` | the file in the address of the page; ask whether to keep it |
+| 80–82 | `wire_state wire_do wire_text` | the other Lantern: is there one? Invite, join, hang up |
+| 83, 84 | `wire_open wire_close` | a channel to a program over there |
+| 85–87 | `wire_send wire_recv wire_peer` | send and receive; is anybody listening? |
 | 13 | `log` | a line for whoever is looking for a mistake |
 
 @html </div>
 
 @plain app-shell All commands of the terminal
-> Fifty-four little programs, and what the shell can do by itself. `help NAME` tells more about each.
+> Fifty-six little programs, and what the shell can do by itself. `help NAME` tells more about each.
 
 @html <div class="cols">
 
@@ -186,6 +191,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `unpack` | takes them out again |
 | `bring` | gets files from your own computer |
 | `give` | saves files on your own computer |
+| `share` | puts a file into a link and the link on the clipboard |
 | `df` | how full are the disks? |
 | `grep` | finds lines |
 | `sort` | sorts lines (-n by number) |
@@ -210,6 +216,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `clear` | empties the screen |
 | `sh` | runs a script |
 | `tlw` | compiles and runs Tallow programs |
+| `cc` | compiles and runs C programs |
 | `flit` | runs JavaScript |
 | `help` | shows these pages |
 | `shell` | how commands work together |

@@ -97,7 +97,7 @@ The kernel lets programs run in tiny turns and swaps their registers in between,
 
 A program runs in the position "user" ({page:traps}). It can't reach the devices, not even the screen. If it wants to read a file, it goes to the counter: it puts the number of its request into the order `sys`, and the details into the registers. That causes a trap, and the kernel is there. It checks the request, does it, puts the answer into `a0` and lets the program go on. This is a **system call**.
 
-Hearth knows 75 of them. That's the complete list of what a program on Lantern can ask of the world, and you find it in the appendix, {page:app-hearth}. A few examples:
+Hearth knows 91 of them. That's the complete list of what a program on Lantern can ask of the world, and you find it in the appendix, {page:app-hearth}. A few examples:
 
 | Number | Request |
 |---|---|
@@ -133,7 +133,7 @@ Open the terminal and type the line above. Then try `ls /sys/bin | wc -l`, which
 :::
 
 ::: word In one sentence
-Programs may only calculate; for everything else there is a counter with 75 numbered requests, and the kernel checks each one.
+Programs may only calculate; for everything else there is a counter with 91 numbered requests, and the kernel checks each one.
 :::
 
 @chapter pages Who owns which piece of memory?
@@ -251,7 +251,7 @@ fn main(args: []str) -> i32 {
 }
 ```
 
-`ui.button` paints a button into this rectangle, darker if the mouse is over it, and says `true` if it was clicked just now. That's a complete program with a window. All fourteen programs in Lantern are made this way.
+`ui.button` paints a button into this rectangle, darker if the mouse is over it, and says `true` if it was clicked just now. That's a complete program with a window. All fifteen programs in Lantern are made this way.
 
 ::: try Try it
 Type this program in the editor and press F5. Then add a second button that sets `n` back to 0.
@@ -304,7 +304,7 @@ Chinese characters are put together from parts. In the file, 明 ("bright") is w
 Round things are made by dots that are partly coloured, and Lantern's letters are paths of a pen from which the machine makes every size and thickness.
 :::
 
-@chapter programs The fourteen programs
+@chapter programs The fifteen programs
 > A computer is what you can do with it. A walk through everything on the desktop, and what is clever inside.
 
 **The desktop** itself is a program like any other. It paints the wallpaper, keeps the icons and the bar at the bottom, and opens the launcher. If you type `12*(3+4)` in the launcher, it shows the result, because it uses the same arithmetic as the calculator.
@@ -321,7 +321,7 @@ You go through folders, copy, move, rename and delete (it asks first). If you dr
 
 ![editor w=78](The editor has run a program with F5. Below is what it printed.)
 
-Texts in tabs, colours for Tallow, JavaScript, web pages and shell scripts, search and replace, undo. You'd expect a clever structure behind a text editor so that inserting a letter at the front of a long text is quick. This one keeps the text as one long row of bytes and moves everything behind the cursor by one place. Moving a megabyte takes well under a millisecond. The simplest solution that's fast enough is the best one.
+Texts in tabs, colours for Tallow, C, JavaScript, web pages and shell scripts, search and replace, undo. You'd expect a clever structure behind a text editor so that inserting a letter at the front of a long text is quick. This one keeps the text as one long row of bytes and moves everything behind the cursor by one place. Moving a megabyte takes well under a millisecond. The simplest solution that's fast enough is the best one.
 
 ## Calculator, Tally, Daybook
 
@@ -351,7 +351,7 @@ For **undo**, Paint keeps for each step only the piece of the picture that was c
 ![monitor w=46](The Monitor: what is running, and what it costs.)
 ![settings w=48](Settings. The seven skies are painted by the machine, not stored.)
 
-**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper and the clock and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6.
+**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper and the clock and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with a friend; you'll find it in Part 7.
 
 ::: word In one sentence
 Each of these programs is a loop: wait for an event, change something, paint the window.

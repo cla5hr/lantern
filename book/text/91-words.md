@@ -94,6 +94,7 @@ if p != null { p.wings = 4; }
 - **File system.** What makes files and folders out of a row of blocks.
 - **Floating point.** The way numbers with a fraction are stored.
 - **Focus.** Whoever has it gets the keys.
+- **FPGA.** A chip that is nothing in particular until you load a file into it. Then it is the circuit in that file.
 - **Function.** A piece of program with a name that can be called.
 - **Garbage collector.** Finds memory nobody can reach any more, and frees it.
 - **Gate.** A few switches that calculate something with bits.
@@ -123,6 +124,7 @@ if p != null { p.wings = 4; }
 - **Page.** 4,096 bytes of memory; also a web page.
 - **Parser.** Finds the grammar in a row of words and makes a tree of it.
 - **Pipe.** A connection through which one program feeds the next.
+- **Pipeline.** Several orders in the processor at the same time, each in another room.
 - **Pixel.** One dot of the screen.
 - **Pointer.** A number that is an address.
 - **Port.** A numbered door, to a device or to a program on another computer.
@@ -133,6 +135,7 @@ if p != null { p.wings = 4; }
 - **Relay.** Lantern's helper for real web sites.
 - **Shape.** What objects that are built alike have in common, in a JavaScript engine.
 - **Shell.** The program that understands what you type in a terminal.
+- **Simulation.** A program works out what a thing would do that doesn't exist yet.
 - **Slice.** An address together with a length.
 - **Source code.** The text a person writes.
 - **Stack.** The pile of notes about which function called which.
@@ -146,8 +149,10 @@ if p != null { p.wings = 4; }
 - **Tree.** A shape in which everything has one parent and any number of children.
 - **Type.** What kind of thing a value is.
 - **Unicode, UTF-8.** The numbers of all letters of the world; how they are stored in bytes.
+- **Verilog.** A language in which one writes down what a chip is, not what it does step by step.
 - **Virtual machine.** A computer that exists only as a program.
 - **WebAssembly.** A compact language that browsers run at nearly full speed.
+- **WebRTC.** The way in which two browsers can talk directly to each other.
 - **Window manager.** Decides which window lies on top and who gets the click.
 
 @plain app-size Lantern in numbers
@@ -160,14 +165,14 @@ if p != null { p.wings = 4; }
 | Orders the processor knows | 123 |
 | Registers | 32 for whole numbers, 16 for fractions |
 | Memory | 256 MB, of which 8 MB for programs |
-| System calls | 75 |
+| System calls | 91 |
 | Programs that may run at once | 64 |
 | Your disk | 64 MB, at most 2,048 files and folders |
-| Programs, games, commands | 14, 10 (and Laurels), 54 |
+| Programs, games, commands | 15, 10 (and Laurels), 56 |
 | Sites in the built-in internet | 14 |
 | Chinese characters drawn | 1,771 |
 | Orders in the browser Moth | about 675,000 |
 | Functions in it | about 5,700 |
-| Size of the page | 7.3 MB; unpacked, the system disk alone has 12.6 MB |
+| Size of the page | 8 MB; unpacked, the system disk alone has 13.9 MB |
 | From switching on to the greeting | about a quarter of a second on the machine itself |
-| Test programs | 99 |
+| Test programs | 125 |
