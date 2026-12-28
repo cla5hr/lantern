@@ -2,7 +2,8 @@
 'use strict';
 // Our own simulator (sim.js) against the one of Yosys: the same Verilog in both, the same random inputs, everything has to be equal in every tick.
 // Needs the tools of build.js.   node chip/compare.js words [SEED]      random expressions of all kinds and sizes
-//                                node chip/compare.js core [TICKS]      the processor with random programs
+//                                node chip/compare.js core [MILLIONS] [SEED]    the processor with random programs and interrupts:
+//                                                             every register of the chip, for part of the time in every tick
 var fs = require('fs'), path = require('path'), B = require('./build.js'), Sim = require('./sim.js');
 var s = 1;
 function rnd(n) { s = (Math.imul(s, 1103515245) + 12345) >>> 0; var x = s; x ^= x >>> 15; x = Math.imul(x, 0x2c1b3c6d); x ^= x >>> 12; return (x >>> 0) % n; }
@@ -56,5 +57,44 @@ function compareWords(seed) {
   console.log('words ' + seed + ': ' + (n - Object.keys(bad).length) + ' of ' + n + ' expressions equal in all ticks, ' + count + ' values');
   return Object.keys(bad).length === 0;
 }
-var cmd = process.argv[2];
-if (cmd === 'words') process.exit(compareWords(+process.argv[3] || 1) ? 0 : 1);
+// The whole processor with its memory (bench.v): random programs as in tests/chip/lockstep.test.js, on two boards that differ only in the simulator.
+function compareCore(millions, seed) {
+  var C = require('./chip.js'), W = require('../tests/cpu/programs.js').wild(), files = C.files(['bench.v']), size = 1 << 22, params = { WORDS: size };
+  var ours = Sim.load(files, { top: 'bench', stop: 'stop', params: params, keep: true }), theirs = new B.Other(new B.Tools(null).cxx(files, 'bench', params), { stop: 'stop' });
+  function board(sim) { var b = new C.Board({ ram: size * 4, sim: sim, portIn: function (p) { if (p === 0x12) b.pending = 0; return p * 77 + b.ticks; } }); return b; }
+  var a = board(ours), b = board(theirs), regs = [], unknown = 0, ticks = 0, looks = 0, programs = 0, differs = false, n, i, ends = {};
+  ours.made.regs.forEach(function (g) { try { if (theirs.find(g.name).w !== g.w) throw 0; regs.push(g.name); } catch (e) { unknown++; } });
+  var mems = ours.net.mems.map(function (m) { return m.name; }).filter(function (n) { try { return theirs.find(n).depth === ours.memory(n).length; } catch (e) { return false; } });
+  function both(f) { f(a); f(b); }
+  function look(what) {
+    looks++;
+    for (var i = 0; i < regs.length; i++) { var x = ours.get(regs[i]), y = theirs.get(regs[i]); if (x !== y) { console.log('program ' + programs + ', tick ' + a.ticks + what + ': ' + regs[i] + ' is ' + x.toString(16) + ', in the other simulator ' + y.toString(16)); differs = true; return; } }
+  }
+  function lookAll() {
+    mems.forEach(function (n) { if (differs) return; var x = ours.memory(n), y = theirs.memory(n), i = 0; while (i < x.length && x[i] === y[i]) i++; if (i < x.length) { console.log('after program ' + programs + ' the memory ' + n + ' differs'); differs = true; } });
+  }
+  W.seed(seed);
+  while (ticks < millions * 1e6 && !differs) {
+    var words = W.program(true), init = [], often = W.rnd(2), slow = W.rnd(12), rough = W.rnd(2), user = W.rnd(4) === 0 ? 2 : 0; programs++;
+    for (i = 0; i < 700; i++) init.push(i >= 630 ? 0 : W.rnd(2) ? W.pick(W.EDGE) : W.word());
+    var begin = [0x2C | 28 << 8 | (1 + user) << 13, 0x97 | 28 << 8 | 1 << 13, 0x2D | 28 << 8, W.CODE, 0x97 | 28 << 8 | 2 << 13, 0x2D | 28 << 8, often ? W.HANDLER : 0, 0x97 | 28 << 8 | 6 << 13, 0x92], floats = init.slice(630).map(function () { return W.pick(W.FLOATS) || 0; });
+    both(function (o) {
+      o.M32.set(words, (W.CODE - 65536) >> 2); o.M32.set(init.slice(0, 600), (W.DATA - 65536) >> 2); o.M32.set(W.handler, (W.HANDLER - 65536) >> 2); o.M32.set(begin, 0x6E0000 >> 2);
+      for (i = 1; i < 32; i++) o.R[i] = i < 24 ? init[600 + i] : i === 24 ? W.DATA : i === 25 ? 0x600000 : i < 28 ? 4 : 0; for (i = 0; i < 16; i++) o.F[i] = floats[i];
+      o.pending = 0; o.sim.set('slow', slow); o.sim.set('rough', rough); o.sim.set('writing', 0); o.reset(0x6F0000);
+    });
+    for (n = 0; n < 700 && !differs; n++) {
+      var step = n < 400 ? 1 : 97, irq = often && W.rnd(200) === 0 ? 1 << W.rnd(4) : 0; both(function (o) { o.pending |= irq; });
+      var x = a.run(step), y = b.run(step); if (x !== y || a.ticks !== b.ticks) { console.log('program ' + programs + ' ends with ' + x + ' and with ' + y); differs = true; } look(''); if (x !== 'ticks' && x !== 'idle') { ends[x] = (ends[x] || 0) + 1; break; }
+      if (x === 'idle' && !often) break;
+    }
+    ticks += a.ticks; if (programs % 50 === 0) lookAll();
+  }
+  if (!differs) lookAll();
+  console.log('core ' + seed + ': ' + (differs ? 'DIFFERENT' : 'equal') + ' after ' + programs + ' programs with ' + ticks + ' ticks; ' + regs.length + ' of ' + (regs.length + unknown) + ' registers compared ' + looks + ' times, and ' + mems.length + ' memories');
+  return !differs;
+}
+var cmd = process.argv[2], more = process.argv.slice(3).map(Number);
+if (cmd === 'words') process.exitCode = compareWords(more[0] || 1) ? 0 : 1;
+else if (cmd === 'core') process.exitCode = compareCore(more[0] || 2, more[1] || 1) ? 0 : 1;
+else { console.log('words or core; see the top of the file'); process.exitCode = 2; }
