@@ -59,5 +59,5 @@ void nap(int ms);
 void notify(const char *text);                          /* a message in the corner: a title, a new line, more */
 const char *program_path(void);                         /* where the file lies that runs now */
 enum { SCREEN_IS_WHOLE = 1, SCREEN_CAN_BE_WHOLE = 4 };
-int  host_screen(int whole);                            /* asks the browser around us for the whole screen (1) or not (0); -1 only asks. SCREEN_... */
+int  host_screen(int whole);                            /* asks the browser around us for the whole screen (1) or not (0); 4: something is not saved, ask before the page is closed; 5: all is saved; -1 only asks. SCREEN_... */
 #endif

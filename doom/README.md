@@ -58,6 +58,9 @@ The files stay in Lantern: the next time only the last step is needed. You find 
 | F2, F3 | save, load |
 | Alt+Enter | whole screen and back |
 
+**Ctrl and W together** close a tab in every browser, and no page can prevent that. Your browser asks first while a game is on: choose to stay. Better walk with the arrow keys or shoot
+with the mouse. On the whole screen (Alt+Enter), Chrome and Edge leave all keys to the game.
+
 On a Mac, Ctrl with an arrow changes the desktop: shoot with the mouse there. Click into another window and the game waits for you.
 There is sound after the first click or key, as on every web page.
 

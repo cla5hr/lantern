@@ -76,11 +76,20 @@ static void draw(void)
 
 static int playing(void) { return gamestate == GS_LEVEL && !menuactive && !paused && !demoplayback; }
 
+/* While a game is on, the browser asks before it closes the page: Ctrl shoots and W walks, and Ctrl+W closes a tab. */
+static void tell_browser(void)
+{
+    static int told;
+    int on = usergame && !demoplayback && gamestate == GS_LEVEL;
+    if (on != told) host_screen((told = on) ? 4 : 5);
+}
+
 void DG_DrawFrame(void)
 {
     static uint8_t before[320 * 200];
     static int pointer = -1;
     int i, now = playing() ? POINTER_NONE : POINTER_ARROW;
+    tell_browser();
     if (palette_changed || memcmp(before, DG_ScreenBuffer, sizeof before)) {      /* Doom gives many pictures twice */
         if (palette_changed) for (i = 0; i < 256; i++) shade[i] = RGB(colors[i].r, colors[i].g, colors[i].b);
         palette_changed = false;

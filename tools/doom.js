@@ -9,7 +9,10 @@
 var fs = require('fs'), path = require('path'), zlib = require('zlib'), crypto = require('crypto');
 var cc = require('./cc.js'), placeFor = require('./fetch-suites.js').placeFor, ROOT = path.join(__dirname, '..');
 var SOURCE = 'https://github.com/ozkl/doomgeneric', DATA = 'https://github.com/freedoom/freedoom', MB = 1 << 20;
-var PLACES = [['doomgeneric.zip', 'https://codeload.github.com/ozkl/doomgeneric/zip/refs/heads/master', 40 * MB], ['freedoom-0.13.0.zip', 'https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip', 60 * MB]];
+// The very versions that were tested: [file, address, at most, what it must be]
+var COMMIT = 'e257a09527062bfb986b6e5e0780839b6cbd5b71', PLACES = [
+  ['doomgeneric-' + COMMIT.slice(0, 8) + '.zip', 'https://codeload.github.com/ozkl/doomgeneric/zip/' + COMMIT, 40 * MB, function (b) { return b.subarray(-40).toString('latin1') === COMMIT; }],      // GitHub writes the version at the end of the file
+  ['freedoom-0.13.0.zip', 'https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip', 60 * MB, function (b) { return crypto.createHash('sha256').update(b).digest('hex') === '3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59'; }]];
 var DEFINES = ['-DCMAP256', '-DDOOMGENERIC_RESX=320', '-DDOOMGENERIC_RESY=200'];
 var SAME_MEMORY = ['-Dmalloc=same_malloc', '-Dcalloc=same_calloc', '-Drealloc=same_realloc', '-Dfree=same_free'];      // see doom/check.c
 
@@ -108,7 +111,8 @@ async function fetchAll(dir) {
     var r = await fetch(p[1], { headers: { 'user-agent': 'doom-fetcher' }, signal: AbortSignal.timeout(600000) }), parts = [], n = 0;
     if (r.status !== 200) throw new Error('HTTP ' + r.status + ' for ' + p[1]);
     for await (var c of r.body) { n += c.length; if (n > p[2]) throw new Error('larger than expected: ' + p[1]); parts.push(c); }
-    fs.writeFileSync(file, Buffer.concat(parts));
+    parts = Buffer.concat(parts); if (!p[3](parts)) throw new Error('that is not the file that was expected: ' + p[1]);
+    fs.writeFileSync(file, parts);
   }
   return PLACES.map(function (p) { return path.join(dir, p[0]); });
 }
