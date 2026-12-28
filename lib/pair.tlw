@@ -1,0 +1,94 @@
+// Two players in step: the same game runs in two Lanterns, and over the wire (lib/wire.tlw) go only the keys. Every step of the game takes the keys
+// of both sides, so both see the same as long as the game depends on nothing else: no clock, no random numbers but those of the common
+// seed. A key counts some steps later than it is pressed (`delay`), so that it can be on the other side in time. When the other's keys are late, the
+// game waits. Now and then both compare a number made from the whole state of the game.
+//
+//   pair_open(&p, "bluster", side);                  // side 0 decides when a round begins, and its seed
+//   each frame: pair_listen(&p);  if p.fresh { p.fresh = false; begin the game with p.seed }
+//   for each step that is due: if !pair_turn(&p, my_keys, &a, &b) { wait } else { step(a, b); if p.step % PAIR_CHECK == 0 { pair_check(&p, sum) } }
+//   pair_flush(&p);                                  // after the steps of a frame
+// The other side may send anything: what doesn't fit ends the match (p.gone).
+import "lib/wire.tlw";
+const PAIR_CHECK = 60;                                    // steps between two comparisons
+const _RING = 256; const _VERSION = 1; const _AHEAD = 120;
+enum PairGone { No, Left, Rules, Apart, Version }         // Left: there is nobody any more; Apart: the two games no longer agree
+struct Pair {
+    ch: i32, side: i32, here: bool, on: bool, fresh: bool, gone: PairGone,       // here: the other one has the game open; on: a round runs; fresh: it has just begun
+    round: i32, seed: u32, delay: i32, step: i32,         // step: the next one
+    paused: bool, theirs_paused: bool, again: bool, theirs_again: bool,
+    _mine: [256]u8, _theirs: [256]u8, _mine_to: i32, _theirs_to: i32, _sent_to: i32,
+    _sum: [8]u32, _sum_at: [8]i32, _their_sum: [8]u32, _their_at: [8]i32, _buf: []u8
+}
+enum _Pm { Hello = 1, Start, Keys, Sum, Pause, Again }
+fn pair_open(p: *Pair, name: str, side: i32) -> bool { memfill(p, 0, sizeof(Pair)); p.side = side; p.ch = wire_open(name); p._buf = new [WIRE_MOST]u8; return p.ch >= 0; }
+fn _pair_say(p: *Pair, m: *Vec<u8>) { if wire_send(p.ch, m.items()) == Err.Closed { _pair_end(p, PairGone.Left); } m.free(); }
+fn _pair_end(p: *Pair, why: PairGone) { if p.gone != PairGone.No { return; } p.gone = why; p.on = false; wire_close(p.ch); }
+fn _pair_begin(p: *Pair, round: i32, seed: u32, delay: i32) {
+    p.round = round; p.seed = seed; p.delay = delay; p.step = 0; p.on = true; p.fresh = true; p.again = false; p.theirs_again = false; p.paused = false; p.theirs_paused = false;
+    memfill(&p._mine, 0, 256); memfill(&p._theirs, 0, 256); p._mine_to = delay; p._sent_to = delay; p._theirs_to = delay;      // nobody can have pressed anything yet
+    for i in 0..8 { p._sum_at[i] = -1; p._their_at[i] = -1; }
+}
+// Side 0: another round. rtt: ms there and back, from wire_state.
+fn pair_start(p: *Pair, seed: u32, rtt: i32) {
+    if p.gone != PairGone.No || p.side != 0 { return; }
+    let delay = max(3, min(18, (rtt / 2 + 20) * 60 / 1000 + 3)); var m: Vec<u8>;
+    _pair_begin(p, p.round + 1 & 255, seed, delay);
+    m.push(_Pm.Start); m.push(p.round); m.push(delay); wire_put32(&m, seed as i32); _pair_say(p, &m);
+}
+fn pair_pause(p: *Pair, yes: bool) { if p.paused == yes || p.gone != PairGone.No { return; } p.paused = yes; var m: Vec<u8>; m.push(_Pm.Pause); m.push(yes ? 1 : 0); _pair_say(p, &m); }
+fn pair_again(p: *Pair) { if p.again || p.gone != PairGone.No { return; } p.again = true; var m: Vec<u8>; m.push(_Pm.Again); m.push(p.round); _pair_say(p, &m); }
+fn _pair_heard(p: *Pair, d: []u8) {
+    var m = WireMsg { d: d };
+    match m.u8() {
+        _Pm.Hello => { if m.u8() != _VERSION { _pair_end(p, PairGone.Version); } }
+        _Pm.Start => {
+            let round = m.u8(); let delay = m.u8(); let seed = m.u32() as u32;
+            if m.bad || p.side == 0 || p.on || delay < 1 || delay > 60 { _pair_end(p, PairGone.Rules); return; }
+            _pair_begin(p, round, seed, delay);
+        }
+        _Pm.Keys => {
+            let round = m.u8(); let from = m.u32(); let n = m.left();
+            if round != p.round || !p.on { return; }      // from a round that has ended here
+            if m.bad || from != p._theirs_to || p._theirs_to + n > p.step + _AHEAD { _pair_end(p, PairGone.Rules); return; }
+            for k in m.rest() { p._theirs[p._theirs_to & (_RING - 1)] = k; p._theirs_to++; }
+        }
+        _Pm.Sum => {
+            let round = m.u8(); let at = m.u32(); let sum = m.u32() as u32;
+            if round != p.round || !p.on { return; }
+            if m.bad || at < 0 || at % PAIR_CHECK != 0 || at > p.step + _AHEAD { _pair_end(p, PairGone.Rules); return; }
+            let i = at / PAIR_CHECK & 7; p._their_sum[i] = sum; p._their_at[i] = at; _pair_same(p, i);
+        }
+        _Pm.Pause => p.theirs_paused = m.u8() != 0,
+        _Pm.Again => { if m.u8() == p.round { p.theirs_again = true; } }
+        else => {}
+    }
+}
+fn _pair_same(p: *Pair, i: i32) { if p._sum_at[i] >= 0 && p._sum_at[i] == p._their_at[i] && p._sum[i] != p._their_sum[i] { _pair_end(p, PairGone.Apart); } }
+fn pair_listen(p: *Pair) {
+    for i in 0..200 { if p.gone != PairGone.No { return; } let n = wire_recv(p.ch, p._buf); if n < 0 { break; } _pair_heard(p, p._buf[..n]); }
+    if p.gone != PairGone.No { return; }
+    let here = wire_peer(p.ch) == 1;
+    if here && !p.here { p.here = true; var m: Vec<u8>; m.push(_Pm.Hello); m.push(_VERSION); _pair_say(p, &m); }
+    if !here && p.here { _pair_end(p, PairGone.Left); }
+}
+// Takes the keys that are down now, and gives those that count in this step. false: the other's have not come yet.
+fn pair_turn(p: *Pair, keys: i32, a: *i32, b: *i32) -> bool {
+    if !p.on || p.paused || p.theirs_paused { return false; }
+    if p._mine_to <= p.step + p.delay { p._mine[p._mine_to & (_RING - 1)] = keys; p._mine_to++; }
+    if p.step >= p._theirs_to { return false; }
+    let i = p.step & (_RING - 1); let me = p._mine[i] as i32; let you = p._theirs[i] as i32;
+    *a = p.side == 0 ? me : you; *b = p.side == 0 ? you : me; p.step++;
+    return true;
+}
+fn pair_flush(p: *Pair) {
+    if p.gone != PairGone.No || p._sent_to == p._mine_to { return; }
+    var m: Vec<u8>; m.push(_Pm.Keys); m.push(p.round); wire_put32(&m, p._sent_to);
+    while p._sent_to < p._mine_to { m.push(p._mine[p._sent_to & (_RING - 1)]); p._sent_to++; }
+    _pair_say(p, &m);
+}
+fn pair_check(p: *Pair, sum: u32) {
+    let i = p.step / PAIR_CHECK & 7; p._sum[i] = sum; p._sum_at[i] = p.step;
+    var m: Vec<u8>; m.push(_Pm.Sum); m.push(p.round); wire_put32(&m, p.step); wire_put32(&m, sum as i32); _pair_say(p, &m); _pair_same(p, i);
+}
+fn pair_over(p: *Pair) { p.on = false; }                  // the round has come to its end, on both sides in the same step
+fn pair_sum(sum: u32, v: f64) -> u32 { let w = slice_of((&v) as *u32, 2); return ((sum ^ w[0]) * 16777619 ^ w[1]) * 16777619; }
