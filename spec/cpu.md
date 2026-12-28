@@ -11,7 +11,8 @@ around three ideas:
   translator never has to preserve dead temporaries across a call.
 
 The machine is implemented twice: `host/cpu.js` (plain JavaScript, the reference)
-and `host/jit.js` (translates Wick to WebAssembly). `tests/cpu` compares them.
+and `host/jit.js` (translates Wick to WebAssembly). `tests/cpu` compares them. A third time it is a
+description of a chip, in Verilog: `chip/`, compared with the reference by `tests/chip`.
 
 ## Registers
 
@@ -92,7 +93,7 @@ Branch, jump and call offsets are signed **word** offsets from the instruction i
 | 58 | `callr a` | indirect call |
 | 59 | `jr a` | indirect jump (preserves all registers) |
 | 5A | `ret` | jump to `ra`, temporaries become undefined |
-| 5B | `switch a,n` | followed by n words of byte offsets from this instruction; if `a <u n` jump to entry a, else continue after the table |
+| 5B | `switch a,n` | followed by n words of byte offsets from this instruction; if `a <u n` jump to entry a, else continue after the table. If the chosen entry lies outside the memory, the jump goes to address 0 |
 | 60–65 | `fadd/fsub/fmul/fdiv/fmin/fmax a,b,c` | `fmin`, `fmax`: NaN if either is NaN; -0 is less than 0 |
 | 66–6E | `fsqrt/fneg/fabs/ffloor/fceil/ftrunc/frint/fmov/fsgl a,b` | `frint` ties to even; `fsgl` rounds to 32-bit |
 | 70–72 | `feq/flt/fle a,b,c` | integer result; false on NaN |
@@ -114,7 +115,7 @@ Branch, jump and call offsets are signed **word** offsets from the instruction i
 | 98 | `fencei a,b` | *priv.* forget translations of code in [a, a+b) |
 | 99 | `hint a,b,n` | no effect; debugging tools use it (see below) |
 
-NaN payloads are not preserved by float registers. Never keep non-float bit patterns
+NaN payloads are not preserved by float registers, and which NaN an operation makes is not defined. Never keep non-float bit patterns
 in them; canonicalise a NaN before taking its raw bits.
 
 `hint` codes: 1 = block of R[b] bytes at R[a] allocated, 2 = block at R[a] freed, 3 = stop checking (allocator
@@ -123,10 +124,12 @@ internals), 4 = resume checking.
 ## Traps and interrupts
 
 System registers: 0 STATUS (bit0 IE interrupts enabled, bit1 U user mode), 1 ESTATUS,
-2 EPC, 3 CAUSE, 4 EINFO, 5 EINFO2, 6 EVEC, 7–10 SCRATCH0–3, 11 PENDING (read only).
+2 EPC, 3 CAUSE, 4 EINFO, 5 EINFO2, 6 EVEC, 7–10 SCRATCH0–3, 11 PENDING (read only). 12–15 don't exist:
+don't use them.
 
 On a trap: `ESTATUS=STATUS; STATUS=0; EPC, CAUSE, EINFO, EINFO2` are set; `pc=EVEC`.
 `eret`: `STATUS=ESTATUS; pc=EPC`. If EVEC is 0, or the handler's first instruction traps itself, the machine stops and reports the trap.
+(That is seen by EPC = EVEC while STATUS is 0. So no `sys` right in front of the handler: its EPC is the next instruction.)
 
 | Cause | |
 |---|---|
@@ -140,5 +143,6 @@ On a trap: `ESTATUS=STATUS; STATUS=0; EPC, CAUSE, EINFO, EINFO2` are set; `pc=EV
 | 16+k | interrupt line k: 0 timer, 1 input, 2 disk, 3 network |
 
 Interrupts are taken only when IE=1, and only at calls, returns, jumps through a register, backward branches and after
-privileged instructions (other straight-line code is never interrupted, but don't rely on it for atomicity). Lines
+privileged instructions (other straight-line code is never interrupted, but don't rely on it for atomicity; nor is an
+interrupt certain at any one of these places, the chip takes none right after `in` and `rds`). Lines
 are level-triggered: they stay pending until the device is acknowledged.
