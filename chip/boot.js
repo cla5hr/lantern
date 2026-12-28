@@ -19,7 +19,7 @@ Card.prototype.write = function (n, d) { this.fresh.set(n, Uint8Array.from(d)); 
 // opts: mhz, dark, hurry, beside, log(line), image {data} of the card
 function Desk(opts) {
   this.o = opts; this.mhz = opts.mhz || 40; this.sim = opts.sim || sim.load(C.files(['system.v', 'screen.v', 'desk.v', 'board/sdram.v']), { top: 'desk', stop: 'stop', params: { MHZ: this.mhz }, keep: opts.keep || ['box.base0', 'box.base1', 'box.ms', 'box.us', 'box.fb'] });
-  var s = this.sim, m = s.memory('ram'); this.ram = 496 << 16; this.M32 = new Int32Array(m.buffer, m.byteOffset, m.length); this.U8 = new Uint8Array(m.buffer, m.byteOffset, m.length * 4);
+  var s = this.sim, m = s.memory('chips.ram'); this.ram = 496 << 16; this.M32 = new Int32Array(m.buffer, m.byteOffset, m.length); this.U8 = new Uint8Array(m.buffer, m.byteOffset, m.length * 4);
   this.box = s.memory('sector'); this.card = new Card(opts.image.data); this.sectors = [0, 0];
   var r = s.memory('box.cpu.regs'), f = s.memory('box.cpu.fregs'); this.R = new Int32Array(r.buffer, r.byteOffset, r.length); this.F = new Float64Array(f.buffer, f.byteOffset, f.length);
   this.output = []; this.line = ''; this.ticks = 0; this.on = true; this.halted = null; this.t0 = Date.now();

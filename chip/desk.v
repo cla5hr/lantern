@@ -18,7 +18,7 @@ module desk #(parameter MHZ = 40) (
   output reg  [31:0] wrong,      // and how many had not exactly 640 x 480 points
   output reg  [31:0] finished,   // instructions
   output reg  [31:0] mem_ticks,  // ticks in which the memory was busy
-  output reg  [31:0] rudeness,   // times the memory chip was treated against its rules
+  output wire [31:0] rudeness,   // times the memory chip was treated against its rules
   input  wire        writing, input wire rewind, output reg [12:0] entries,     // the diary, as in bench.v
   output wire        stop
 );
@@ -44,50 +44,18 @@ module desk #(parameter MHZ = 40) (
     .unix(unix), .zone(zone), .hurry(hurry), .halted(halted), .halt_why(halt_why), .asleep(asleep),
     .seen(seen), .seen_trap(seen_trap), .seen_irq(seen_irq), .seen_pc(seen_pc), .seen_why(seen_why), .seen_int(seen_int), .seen_float(seen_float), .seen_reg(seen_reg), .seen_y(seen_y), .seen_fy(seen_fy));
 
-  // ---- memory: the controller for the real board, and at its other end a memory chip that does what its book says, and complains ----
+  // ---- memory: the controller for the real board, and at its other end a pretended memory chip ----
   wire [2:0]  cmd;
   wire [1:0]  bank;
   wire [12:0] a;
   wire [31:0] mem_q;
   wire [3:0]  mask;
   wire        drive;
-  reg  [31:0] mem_d, mem_d1, mem_d2;
+  wire [31:0] mem_d;
   wick_sdram #(.MHZ(MHZ)) memory (.clk(clk), .reset(reset), .req(req), .write(write), .addr(addr), .more(more), .wdata(wdata), .wstrb(wstrb), .ack(ack), .rdata(rdata),
     .cmd(cmd), .bank(bank), .a(a), .q(mem_q), .mask(mask), .drive(drive), .d(mem_d));
-  reg  [31:0] ram [0:WORDS-1];   // address: row, case, column
-  reg  [12:0] row [0:3];
-  reg  [3:0]  open;
-  reg  [31:0] now, at_open, at_close, at_write, at_fresh;       // ticks: when was the last time?
-  reg         set;                                             // it was told how to work
-  reg  [3:0]  freshed;
-  wire [22:0] place = {row[bank], bank, a[8:1]};
-  wire        is_open = cmd == 3'b011, is_read = cmd == 3'b101, is_write = cmd == 3'b100, is_close = cmd == 3'b010, is_fresh = cmd == 3'b001, is_mode = cmd == 3'b000;
-  // rules in ticks of 1000 / MHZ ns: 20 ns from opening to reading, 45 to closing, 20 from closing to opening, 15 after writing, 66 for a refresh
-  wire        rude = (is_open && (open[bank] || !set || (now - at_close) * 1000 < 20 * MHZ || (now - at_fresh) * 1000 < 66 * MHZ)) ||
-                     ((is_read || is_write) && (!open[bank] || (now - at_open) * 1000 < 20 * MHZ)) || (is_write && !drive) || (is_read && drive) ||
-                     (is_close && open != 4'd0 && ((now - at_open) * 1000 < 45 * MHZ || (now - at_write) * 1000 < 28 * MHZ)) ||
-                     (is_fresh && (open != 4'd0 || (now - at_close) * 1000 < 20 * MHZ || (now - at_fresh) * 1000 < 66 * MHZ)) ||
-                     (is_mode && (freshed != 4'd8 || a != 13'h021)) || (set && now - at_fresh > 20 * MHZ);
-  always @(posedge clk) begin
-    now <= reset ? 32'd1000 : now + 32'd1;
-    if (reset) begin open <= 4'd0; set <= 1'b0; freshed <= 4'd0; at_open <= 32'd0; at_close <= 32'd0; at_write <= 32'd0; at_fresh <= 32'd0; rudeness <= 32'd0; end
-    else begin
-      if (rude) rudeness <= rudeness + 32'd1;
-      if (is_open) begin open[bank] <= 1'b1; row[bank] <= a; at_open <= now; end
-      if (is_close) begin if (a[10]) open <= 4'd0; else open[bank] <= 1'b0; at_close <= now; end
-      if (is_fresh) begin at_fresh <= now; if (freshed != 4'd8) freshed <= freshed + 4'd1; end
-      if (is_mode) set <= 1'b1;
-      if (is_write) begin
-        at_write <= now;
-        if (!mask[0]) ram[place][7:0]   <= mem_q[7:0];
-        if (!mask[1]) ram[place][15:8]  <= mem_q[15:8];
-        if (!mask[2]) ram[place][23:16] <= mem_q[23:16];
-        if (!mask[3]) ram[place][31:24] <= mem_q[31:24];
-      end
-    end
-    mem_d2 <= is_read ? ram[place] : 32'hDEAD_BEEF; mem_d1 <= mem_d2; mem_d <= mem_d1;
-    if (reset) mem_ticks <= 32'd0; else if (req) mem_ticks <= mem_ticks + 32'd1;
-  end
+  pretended_memory #(.WORDS(WORDS), .MHZ(MHZ)) chips (.clk(clk), .reset(reset), .cmd(cmd), .bank(bank), .a(a), .q(mem_q), .mask(mask), .drive(drive), .d(mem_d), .rudeness(rudeness));
+  always @(posedge clk) if (reset) mem_ticks <= 32'd0; else if (req) mem_ticks <= mem_ticks + 32'd1;
 
   // ---- the card: a word every eighth tick, 20 MB in a second at 40 MHz ----
   reg [31:0] sector [0:127];
@@ -143,4 +111,45 @@ module desk #(parameter MHZ = 40) (
     end
   end
   assign stop = (card_wish && !card_ok) || text_new || halted || off || entries >= 13'd4000;
+endmodule
+
+// A memory chip as board/sdram.v sees it. It does what its book says, and counts how often it was treated against the rules.
+module pretended_memory #(parameter WORDS = 8388608, parameter MHZ = 40) (
+  input wire clk, input wire reset, input wire [2:0] cmd, input wire [1:0] bank, input wire [12:0] a, input wire [31:0] q, input wire [3:0] mask, input wire drive,
+  output reg [31:0] d, output reg [31:0] rudeness
+);
+  reg  [31:0] d1, d2;
+  reg  [31:0] ram [0:WORDS-1];   // address: row, case, column
+  reg  [12:0] row [0:3];
+  reg  [3:0]  open;
+  reg  [31:0] now, at_open, at_close, at_write, at_fresh;       // ticks: when was the last time?
+  reg         set;                                             // it was told how to work
+  reg  [3:0]  freshed;
+  wire [22:0] place = {row[bank], bank, a[8:1]};
+  wire        is_open = cmd == 3'b011, is_read = cmd == 3'b101, is_write = cmd == 3'b100, is_close = cmd == 3'b010, is_fresh = cmd == 3'b001, is_mode = cmd == 3'b000;
+  // rules in ticks of 1000 / MHZ ns: 20 ns from opening to reading, 45 to closing, 20 from closing to opening, 15 after writing, 66 for a refresh
+  wire        rude = (is_open && (open[bank] || !set || (now - at_close) * 1000 < 20 * MHZ || (now - at_fresh) * 1000 < 66 * MHZ)) ||
+                     ((is_read || is_write) && (!open[bank] || (now - at_open) * 1000 < 20 * MHZ)) || (is_write && !drive) || (is_read && drive) ||
+                     (is_close && open != 4'd0 && ((now - at_open) * 1000 < 45 * MHZ || (now - at_write) * 1000 < 28 * MHZ)) ||
+                     (is_fresh && (open != 4'd0 || (now - at_close) * 1000 < 20 * MHZ || (now - at_fresh) * 1000 < 66 * MHZ)) ||
+                     (is_mode && (freshed != 4'd8 || a != 13'h021)) || (set && now - at_fresh > 20 * MHZ);
+  always @(posedge clk) begin
+    now <= reset ? 32'd1000 : now + 32'd1;
+    if (reset) begin open <= 4'd0; set <= 1'b0; freshed <= 4'd0; at_open <= 32'd0; at_close <= 32'd0; at_write <= 32'd0; at_fresh <= 32'd0; rudeness <= 32'd0; end
+    else begin
+      if (rude) rudeness <= rudeness + 32'd1;
+      if (is_open) begin open[bank] <= 1'b1; row[bank] <= a; at_open <= now; end
+      if (is_close) begin if (a[10]) open <= 4'd0; else open[bank] <= 1'b0; at_close <= now; end
+      if (is_fresh) begin at_fresh <= now; if (freshed != 4'd8) freshed <= freshed + 4'd1; end
+      if (is_mode) set <= 1'b1;
+      if (is_write) begin
+        at_write <= now;
+        if (!mask[0]) ram[place][7:0]   <= q[7:0];
+        if (!mask[1]) ram[place][15:8]  <= q[15:8];
+        if (!mask[2]) ram[place][23:16] <= q[23:16];
+        if (!mask[3]) ram[place][31:24] <= q[31:24];
+      end
+    end
+    d2 <= is_read ? ram[place] : 32'hDEAD_BEEF; d1 <= d2; d <= d1;
+  end
 endmodule
