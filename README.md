@@ -9,11 +9,15 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
 
+<h3 align="center"><a href="https://cla5hr.github.io/lantern/">Try it now, in your browser</a></h3>
+
 ---
 
 ## Try it
 
-Download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That's all. It works without the internet, and nothing gets installed.
+Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 5 MB; nothing gets installed, and what you save stays in your browser.
+
+To keep it, download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That works without the internet too.
 
 Then:
 

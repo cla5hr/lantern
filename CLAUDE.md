@@ -25,6 +25,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.
 * A release has three files, made from the tagged commit: `lantern.html`, `lantern-to-go.zip` (from `tools/togo.js`, with forward slashes in it) and `lantern-book.pdf`.
+* The web address https://cla5hr.github.io/lantern/ shows the branch `gh-pages`: only `index.html`, which is `build/lantern.html` of the release, and an empty `.nojekyll`. Renew it with every release.
 * No names, mail addresses or folder names of a person in any file.
 
 ---
