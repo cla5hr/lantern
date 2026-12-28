@@ -78,13 +78,15 @@ static int playing(void) { return gamestate == GS_LEVEL && !menuactive && !pause
 
 void DG_DrawFrame(void)
 {
+    static uint8_t before[320 * 200];
     static int pointer = -1;
     int i, now = playing() ? POINTER_NONE : POINTER_ARROW;
-    if (palette_changed) {
-        for (i = 0; i < 256; i++) shade[i] = RGB(colors[i].r, colors[i].g, colors[i].b);
+    if (palette_changed || memcmp(before, DG_ScreenBuffer, sizeof before)) {      /* Doom gives many pictures twice */
+        if (palette_changed) for (i = 0; i < 256; i++) shade[i] = RGB(colors[i].r, colors[i].g, colors[i].b);
         palette_changed = false;
+        memcpy(before, DG_ScreenBuffer, sizeof before);
+        draw();
     }
-    draw();
     if (now != pointer) win_pointer(win, pointer = now);
 }
 
