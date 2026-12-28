@@ -7,8 +7,8 @@ FPGA **LFE5U-85F**, the slowest of its three speeds (6), as on the board ULX3S. 
 
 | | Processor alone | Everything for the board | There are | |
 |---|---|---|---|---|
-| Tables with 4 inputs, those in adders and small memories included | 14533 | 19611 | 83640 | 23 % |
-| Flip-flops (memory cells of one bit that change with the clock) | 3200 | 4838 | 83640 | 6 % |
+| Tables with 4 inputs, those in adders and small memories included | 15084 | 20400 | 83640 | 24 % |
+| Flip-flops (memory cells of one bit that change with the clock) | 3200 | 4839 | 83640 | 6 % |
 | Block RAMs of 18 Kbit | 18 | 23 | 208 | 11 % |
 | Multipliers of 18 x 18 bits | 13 | 13 | 156 | 8 % |
 
@@ -22,12 +22,12 @@ the result differs a little from run to run:
 
 | Seed | Computer (asked: 40) | Memory chip, twice as fast (80) | Points of the screen (25) | Bits of the screen (125) |
 |---|---|---|---|---|
-| 11 | **44.9 MHz** | 170 | 77 | 262 |
-| 13 | 40.3 | 267 | 61 | 268 |
-| 12 | 40.1 | 240 | 62 | 227 |
-| 14 | 39.1, a little too slow | 209 | 73 | 259 |
+| 14 | **46.2 MHz** | 210 | 70 | 225 |
+| 13 | 41.8 | 238 | 74 | 282 |
+| 11 | 41.3 | 273 | 67 | 288 |
+| 12 | 39.8, a little too slow | 226 | 64 | 260 |
 
-So one takes seed 11. The processor alone, with nothing around it: 42.3, 39.4 and 39.9 MHz with three seeds. The file for the board has 626 KB.
+So one takes seed 14. The processor alone, with nothing around it: 42.6, 40.4 and 38.0 MHz with three seeds. The file for the board has 0.6 MB.
 
 The longest way decides whether an instruction may leave the room M: the label of the data cache comes out of its block RAM (that alone takes 5.6 ns of 22), is
 compared, and the answer has to reach every room behind. To make that faster, a loaded value would have to come a tick later, and programs would lose ticks instead.
@@ -40,7 +40,8 @@ What was done to get here, each step with all tests again:
 | A waiting room between fetching and decoding: the instruction cache needn't know in the same tick whether the data cache has what it wants | the same: 43.6 |
 | Floats: how far to shift is known one step earlier | the same: 44.0 |
 | Divider and float unit no longer clear themselves with the last signal of a tick | whole computer, four seeds: 38.7, 42.6, 39.7, 37.3 (before that one try: 38.9) |
-| Addresses outside the memory are noticed earlier | whole computer, four other seeds: 44.9, 40.1, 40.3, 39.1 |
+| Addresses outside the memory are noticed earlier | whole computer, seeds 11 to 14: 44.9, 40.1, 40.3, 39.1 |
+| No event gets lost, a fence waits for the last store, and starting again waits for the card | the same seeds: 41.3, 39.8, 41.8, 46.2 |
 
 Differences of two or three MHz are chance as much as merit. Only the first step was a large one.
 
@@ -87,8 +88,8 @@ The rest is only tested, not proven. A proof for the float unit or the multiplie
 
 ```
 node chip/build.js synth --what board --tools FOLDER
-node chip/build.js place --what board --seed 12 --tools FOLDER
-node chip/build.js pack --seed 12 --tools FOLDER
+node chip/build.js place --what board --seed 14 --tools FOLDER
+node chip/build.js pack --seed 14 --tools FOLDER
 ```
 
 FOLDER is where `yowasp-yosys`, `yowasp-nextpnr-ecp5` and `yowasp-ecppack` are. They are free and can be installed with Python's `pip`. Placing takes some minutes.
