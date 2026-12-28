@@ -4,12 +4,9 @@
 // as a compiler writes, and wild ones, half of them with interrupts at any moment. The memory answers after 0 to 20 ticks.
 //   node tests/chip/lockstep.test.js [programs] [seed] [number of one program: only this one, and show it]
 var isa = require('../../host/isa.js'), Follow = require('../../chip/chip.js').Follow, P = require('../cpu/programs.js');
-var N = +process.argv[2] || 700, seed = +process.argv[3] || 1, only = +process.argv[4] || 0, nofloat = process.env.NOFLOAT;
+var N = +process.argv[2] || 700, seed = +process.argv[3] || 1, only = +process.argv[4] || 0;
 var pending = false, f = new Follow({ ram: 16 << 20, portIn: function (p) { if (p === 0x12) { f.board.pending = 0; return 0; } return p * 77; } });
 var B = f.board, ends = {}, long = 0, touched = 0, irqs = 0, instructions = 0, ticks = 0, good = 0, s = isa.ST.SREG >> 2;
-function both(put) { put(B.M32, B.R, B.F); put(f.cpu.M32, f.cpu.M32, null); }
-function strip(words) { return nofloat ? words.map(function (w) { var o = w & 255; return (o >= 0x38 && o < 0x3C) || (o >= 0x44 && o < 0x48) || (o >= 0x60 && o < 0x7B) ? 0x20 : w; }) : words; }
-function at(a) { return (a - isa.BASE) >> 2; }
 function finish(n, kind, limit, words, base, from, to, often, dice) {
   var end = null, turns = 0;
   try {
@@ -34,7 +31,7 @@ var G = P.compiled(), i, n;
 for (n = 0; n < N; n++) {
   if (n % 2 || (only && only !== seed + n)) continue;
   G.seed(Math.imul(seed + n, 2654435761));
-  var words = strip(G.link(G.program()).map(function (w) { return w | 0; })), init = [];
+  var words = G.link(G.program()).map(function (w) { return w | 0; }), init = [];
   for (i = 0; i < 2000; i++) init.push(G.rnd(3) === 0 ? G.pick(G.CONST) : (G.rnd(65536) << 16 | G.rnd(65536)));
   for (i = 0; i < words.length; i++) words[i] |= 0;
   B.M32.fill(0, 0, 1024); f.cpu.M32.fill(0, 0, 1024); f.load(isa.RAM_START, words); f.load(G.DATA, init.slice(0, G.DLEN / 4 + 600));
@@ -50,12 +47,12 @@ var W = P.wild();
 for (n = 0; n < N; n++) {
   if (n % 2 === 0 || (only && only !== seed + n)) continue;
   W.seed(Math.imul(seed + n, 2654435761));
-  words = strip(W.program(W.rnd(3) > 0)); var user = W.rnd(4) === 0 ? 2 : 0, often = W.rnd(2) === 0; init = [];
+  words = W.program(W.rnd(3) > 0); var user = W.rnd(4) === 0 ? 2 : 0, often = W.rnd(2) === 0; init = [];
   for (i = 0; i < 700; i++) init.push(i >= 630 ? W.pick(W.FLOATS) || 0 : W.rnd(2) ? W.pick(W.EDGE) : W.word());
   // interrupts give an eret something to return to, and the handler would be entered for a trap as well
   if (often) words = words.map(function (w) { return (w & 255) === 0x92 ? 0x91 : w; });
   B.M32.fill(0, 0, 1024); f.cpu.M32.fill(0, 0, 1024);
-  f.load(W.CODE, words); f.load(W.DATA, init.slice(0, 600)); f.load(W.HANDLER, strip(W.handler)); f.load(W.TOP - 64, new Array(16).fill(0));
+  f.load(W.CODE, words); f.load(W.DATA, init.slice(0, 600)); f.load(W.HANDLER, W.handler); f.load(W.TOP - 64, new Array(16).fill(0));
   // first the system registers, then the program, in its mode
   var begin = [0x2C | 28 << 8 | (1 + user) << 13, 0x97 | 28 << 8 | 1 << 13, 0x2D | 28 << 8, W.CODE, 0x97 | 28 << 8 | 2 << 13, 0x2D | 28 << 8, often ? W.HANDLER : 0, 0x97 | 28 << 8 | 6 << 13, 0x92];
   f.load(0x6F0000, begin);

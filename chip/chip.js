@@ -6,12 +6,12 @@ var fs = require('fs'), path = require('path'), Module = require('module'), sim 
 var CORE = ['wick.v', 'alu.v', 'cache.v', 'block.v', 'float.v', 'rules.v'], made = {};
 function files(more) { return CORE.concat(more).map(function (f) { return path.join(__dirname, f); }); }
 
-// opts: ram (bytes), portIn, portOut, slow (ticks until the memory answers), rough (irregular memory), sim (another simulation of bench.v)
+// opts: ram (bytes), portIn, portOut, slow (ticks until the memory answers), rough (irregular memory), sim (another simulation of bench.v), keep (names of wires that one wants to see)
 function Board(opts) {
   opts = opts || {};
   var words = (opts.ram || 16 << 20) >> 2;
   this.ram = words * 4;
-  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: process.env.ALL ? true : [] }));
+  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: opts.keep || [] }));
   var m = this.sim.memory('ram'), b = m.buffer, at = m.byteOffset, r = this.sim.memory('cpu.regs'), f = this.sim.memory('cpu.fregs');
   this.M32 = new Int32Array(b, at, words); this.U8 = new Uint8Array(b, at, this.ram); this.F64 = new Float64Array(b, at, this.ram >> 3); this.F32 = new Float32Array(b, at, words);
   this.R = new Int32Array(r.buffer, r.byteOffset, 32); this.F = new Float64Array(f.buffer, f.byteOffset, 16); this.FB = new BigUint64Array(f.buffer, f.byteOffset, 16);
@@ -67,7 +67,9 @@ function Follow(opts) {
     if (o[2]) o[2] = [o[2][0], self.board.U8.slice(o[2][0] - isa.BASE, o[2][0] - isa.BASE + o[2][1])];
   } }));
   this.outs = [];
-  this.cpu = new (single())({ ram: this.board.ram, portIn: opts.board ? function () { return self.value; } : function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: opts.board ? opts.portOut : function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
+  this.cpu = new (single())({ ram: this.board.ram, portIn: opts.board ? function () { return self.value; } : function () {
+    if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift();
+  }, portOut: opts.board ? opts.portOut : function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
   function seen(ea) { if (ea < 4096) self.touched = true; }
   this.cpu.shadow = { rd: seen, wr: seen, hint: function () { } };
   this.touched = false;            // from here on the two may differ

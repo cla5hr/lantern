@@ -5,7 +5,7 @@
 //     cxx FILE.v... --top NAME       the same chip through Yosys' own simulator: build/chip/NAME.wasm, see cxx() and Other below
 //     synth [--what core|board]      how large it is on an ECP5-85F: the processor alone, or everything for the board ULX3S
 //     place [--what core|board] [--seed N] [--freq MHZ]     and how fast; takes many minutes. After synth
-//     pack                           board.bit for the board, after place
+//     pack [--seed N]                board.bit for the board, after place with this seed
 //     prove [NAME]                   proofs about small parts, see proofs.v
 // Everything it makes goes to build/chip.
 var fs = require('fs'), path = require('path'), cp = require('child_process'), crypto = require('crypto'), ROOT = path.join(__dirname, '..'), OUT = path.join(ROOT, 'build/chip');
@@ -89,13 +89,13 @@ T.synth = function (what) {
   var size = {}, line = /^ +(\d+) +(LUT4|TRELLIS_FF|CCU2C|DP16KD|MULT18X18D|TRELLIS_DPR16X4)$/, m; fs.readFileSync(path.join(OUT, what + '-size.txt'), 'utf8').split('\n').forEach(function (l) { if ((m = line.exec(l.replace(/\r/g, '')))) size[m[2]] = +m[1]; });
   return what + ': ' + size.LUT4 + ' tables of 4 inputs, ' + size.CCU2C + ' pairs of adder bits, ' + size.TRELLIS_FF + ' flip-flops, ' + (size.TRELLIS_DPR16X4 || 0) + ' small memories of 16 x 4 bits, ' + size.DP16KD + ' block RAMs of 18 Kbit, ' + size.MULT18X18D + ' multipliers' + (/Warning/.test(text) ? '\n' + text : '');
 };
-T.place = function (what, seed, freq) {
-  var args = ['--85k', '--package', 'CABGA381', '--speed', '6', '--json', what + '.json', '--seed', String(seed || 1), '--timing-allow-fail', '--report', what + '-place.json', '--textcfg', what + '.config'];
+T.place = function (what, seed, freq) { // the seed is where the search for good places begins; another one, another result
+  seed = seed || 1; var name = what + '-' + seed, args = ['--85k', '--package', 'CABGA381', '--speed', '6', '--json', what + '.json', '--seed', String(seed), '--timing-allow-fail', '--report', name + '.json', '--textcfg', name + '.config'];
   if (freq) args.push('--freq', String(freq)); if (what === 'board') args.push('--lpf', slash(path.relative(OUT, path.join(__dirname, 'board/ulx3s.lpf')))); else args.push('--out-of-context');
-  this.run('yowasp-nextpnr-ecp5', args, what + '-place.log'); var j = JSON.parse(fs.readFileSync(path.join(OUT, what + '-place.json'), 'utf8')), u = j.utilization;
-  return what + ', seed ' + (seed || 1) + ': ' + Object.keys(j.fmax).map(function (c) { return c.replace(/^\$glbnet\$/, '') + ' ' + j.fmax[c].achieved.toFixed(1) + ' MHz'; }).join(', ') + '; ' + ['TRELLIS_COMB', 'TRELLIS_FF', 'DP16KD', 'MULT18X18D'].map(function (n) { return n + ' ' + u[n].used + ' of ' + u[n].available; }).join(', ');
+  this.run('yowasp-nextpnr-ecp5', args, name + '-place.log'); var j = JSON.parse(fs.readFileSync(path.join(OUT, name + '.json'), 'utf8')), u = j.utilization;
+  return what + ', seed ' + seed + ': ' + Object.keys(j.fmax).map(function (c) { return c.replace(/^\$glbnet\$/, '') + ' ' + j.fmax[c].achieved.toFixed(1) + ' MHz'; }).join(', ') + '; ' + ['TRELLIS_COMB', 'TRELLIS_FF', 'DP16KD', 'MULT18X18D'].map(function (n) { return n + ' ' + u[n].used + ' of ' + u[n].available; }).join(', ');
 };
-T.pack = function () { this.run('yowasp-ecppack', ['--compress', 'board.config', 'board.bit'], 'board-pack.log'); return 'build/chip/board.bit, ' + fs.statSync(path.join(OUT, 'board.bit')).size + ' bytes'; };
+T.pack = function (seed) { this.run('yowasp-ecppack', ['--compress', 'board-' + (seed || 1) + '.config', 'board.bit'], 'board-pack.log'); return 'build/chip/board.bit, ' + fs.statSync(path.join(OUT, 'board.bit')).size + ' bytes'; };
 
 // ---- proofs ----
 var PROOFS = { proof_alu: 0, proof_count: 0, proof_widen: 0, proof_tmds: 3, proof_fetch_bus: 1 };       // 0: no memory of earlier ticks; n: induction over n ticks and more
@@ -114,7 +114,7 @@ if (require.main === module) {
   if (cmd === 'cxx') console.log(tools.cxx(o.files, o.top));
   else if (cmd === 'synth') console.log(tools.synth(o.what || 'core'));
   else if (cmd === 'place') console.log(tools.place(o.what || 'core', o.seed, o.freq));
-  else if (cmd === 'pack') console.log(tools.pack());
+  else if (cmd === 'pack') console.log(tools.pack(o.seed));
   else if (cmd === 'prove') (o.files.length ? o.files : Object.keys(PROOFS)).forEach(function (n) { console.log(tools.prove(n)); });
   else { console.log('cxx, synth, place, pack or prove; see the top of the file'); process.exit(2); }
 }
