@@ -90,8 +90,8 @@ T.synth = function (what) {
   return what + ': ' + size.LUT4 + ' tables of 4 inputs, ' + size.CCU2C + ' pairs of adder bits, ' + size.TRELLIS_FF + ' flip-flops, ' + (size.TRELLIS_DPR16X4 || 0) + ' small memories of 16 x 4 bits, ' + size.DP16KD + ' block RAMs of 18 Kbit, ' + size.MULT18X18D + ' multipliers' + (/Warning/.test(text) ? '\n' + text : '');
 };
 T.place = function (what, seed, freq) { // the seed is where the search for good places begins; another one, another result
-  seed = seed || 1; var name = what + '-' + seed, args = ['--85k', '--package', 'CABGA381', '--speed', '6', '--json', what + '.json', '--seed', String(seed), '--timing-allow-fail', '--report', name + '.json', '--textcfg', name + '.config'];
-  if (freq) args.push('--freq', String(freq)); if (what === 'board') args.push('--lpf', slash(path.relative(OUT, path.join(__dirname, 'board/ulx3s.lpf')))); else args.push('--out-of-context');
+  seed = seed || 1; var name = what + '-' + seed, args = ['--85k', '--package', 'CABGA381', '--speed', '6', '--json', what + '.json', '--seed', String(seed), '--timing-allow-fail', '--report', name + '.json'];
+  if (freq) args.push('--freq', String(freq)); if (what === 'board') args.push('--textcfg', name + '.config', '--lpf', slash(path.relative(OUT, path.join(__dirname, 'board/ulx3s.lpf')))); else args.push('--out-of-context');
   this.run('yowasp-nextpnr-ecp5', args, name + '-place.log'); var j = JSON.parse(fs.readFileSync(path.join(OUT, name + '.json'), 'utf8')), u = j.utilization;
   return what + ', seed ' + seed + ': ' + Object.keys(j.fmax).map(function (c) { return c.replace(/^\$glbnet\$/, '') + ' ' + j.fmax[c].achieved.toFixed(1) + ' MHz'; }).join(', ') + '; ' + ['TRELLIS_COMB', 'TRELLIS_FF', 'DP16KD', 'MULT18X18D'].map(function (n) { return n + ' ' + u[n].used + ' of ' + u[n].available; }).join(', ');
 };

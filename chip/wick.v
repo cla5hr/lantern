@@ -265,10 +265,10 @@ module wick (
   wire        take_irq = window && status[0] && irq != 4'd0 && (!m_valid || m_first) && !trapping;
   wire        m_act = m_valid && !take_irq;
   wire        forbidden = m_priv && status[1];
-  // is the address in the memory? The last bytes need a closer look
-  wire [15:0] m_page = m_ea[31:16] - 16'd1;
+  // Is the address in the memory? What takes long was found out in X already: is the page outside, or are these the last 8 bytes? Those need a closer look
+  reg         m_outside, m_brink;
   wire [3:0]  m_last = {1'b0, m_ea[2:0]} + (4'd1 << m_size);
-  wire        nowhere = (m_load || m_store) && (m_page >= ram_pages || (m_page == ram_pages - 16'd1 && m_ea[15:3] == 13'h1FFF && m_last > 4'd8));
+  wire        nowhere = (m_load || m_store) && (m_outside || (m_brink && m_last > 4'd8));
   wire        block_done, block_bad;
   wire [31:0] block_at;
   wire        plain = !m_bad && !forbidden && !nowhere;
@@ -365,6 +365,7 @@ module wick (
     // X -> M
     if (m_free) begin
       m_pc <= x_pc; m_ir <= x_ir; m_next <= x_next; m_y <= x_y; m_ea <= x_block || x_count ? x_1 : ea; m_size <= x_size; m_extend <= x_extend; m_single <= x_single;
+      m_outside <= ea[31:16] == 16'd0 || ea[31:16] > ram_pages; m_brink <= ea[31:3] == {ram_pages, 13'h1FFF};
       m_data <= x_float ? x_fy : x_fstore ? x_f1 : {x_2, x_3};
       m_rd <= x_rd; m_wi <= x_wi; m_wf <= x_wf; m_late <= x_late; m_load <= x_load || inside; m_store <= x_store; m_mul <= x_mul; m_count <= x_count;
       m_switch <= inside; m_block <= x_block; m_priv <= x_priv; m_bad <= x_bad; m_astray <= astray; m_cause <= x_cause;
