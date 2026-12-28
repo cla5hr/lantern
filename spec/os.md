@@ -74,6 +74,11 @@ could not be read. 0x85 W address of `{ptr, position, len}`: copy a part of it. 
 it over (the browser saves it as a download), 0 forgets it; 0x89 R: 1 if somebody takes files. 0x8A W asks the user to choose:
 1 files, 2 a folder, 3 one file.
 
+**A file in the address of the page** (section 7). 0xA0 R: 0 none, 1 there is one and this is a visit, 2 the link was cut off, 3 it was
+changed on the way, 4 it needs a newer page, 5 it holds too much; 9: this is no visit, but the file that waits at 0x82 was kept in one.
+0xA1 W chooses: 0 the file, 1 its name, 2 the address that links begin with; 0xA1 R: how many bytes that is. 0xA2 W address of
+`{ptr, position, len}`: copy a part of it. 0xA3 W 1 asks the user, outside of the machine, whether to keep the file; 0xA3 R: 1 if somebody can be asked.
+
 ## 2. Program files (`.lx`)
 
 Header of eight u32: magic `WCK1` (0x314B4357), code bytes, data bytes, bss bytes, entry offset in
@@ -166,6 +171,9 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 73 | `win_rect(id, out: *[4]i32)` | x, y, width, height with its frame |
 | 74 | `win_hole(id, x, y, w, h, page)` | shows a page of the browser outside, by its number, in that part of the window (w = 0: closes it). One at a time; -1 = there is no such page |
 | 75 | `outside_name(page, buf, max)` | the name of such a page, numbered from 0 → its length, 0 = there are no more |
+| 76 | `link_info(out: *LinkInfo)` | the file in the address of the page, `{state, size, bytes of its name}` → `LinkIs` (port 0xA0) |
+| 77 | `link_read(what, at, buf, len)` | 0 that file, 1 its name, 2 the address for links, from byte `at` → bytes |
+| 78 | `link_ask()` | asks the user whether to keep that file; the answer never comes in here. -12: this is no visit |
 
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
@@ -230,3 +238,21 @@ off-screen. Options: `--interp` slow exact engine, `--check` additionally verifi
 overruns, use after free, reads of undefined registers), `--shot FILE.png` saves the last window
 presented, `--events FILE.json` feeds input, `--time` prints statistics. A crash prints a stack
 trace with source lines.
+
+## 7. A file in a link
+
+`share FILE`, and "Share as a link…" in the Editor and in Files, put a whole file into the part of an address that browsers keep to themselves:
+
+    https://…/lantern/#p=1 and then, in base64url (without =):
+    check sum of all that follows (crc32, 4 bytes) | length packed (3) | length unpacked (3) | packed: length of the name (1), name, bytes of the file
+
+Numbers begin with their lowest byte, packed is raw deflate. A file may have 256 KB, and 48,000 bytes packed: a link of 64,000 letters. Blanks and line
+ends in it say nothing, and what follows the end is ignored. `lib/link.tlw` writes this, `host/link.js` reads it.
+
+Who opens such an address is a **visitor**. All programs share one memory (section 4), so what a stranger sent could take over the machine
+it runs on; that machine therefore has nothing to take. Its user disk is empty and in memory only, and what the browser has stored is not even opened. It has no
+helper, no pages around it, can't save files outside or ask for any, and may write to the clipboard only right after a click or a key. Nothing starts by itself.
+These rules are in `host/visit.js`, `host/main.js` and `host/shell.js`, outside of the machine, and so are the strip above the screen that says that this is a visit, and "Keep the
+file". That needs a real click there. It hands over the text of the link, nothing the machine made: to a Lantern that is open in another tab, or
+through the page's `sessionStorage` to the one that starts next. There the link is checked again, its name is cleaned (no path, no invisible letters, not hidden,
+at most 55 bytes, never `.lx`), and it goes to `/home/Downloads` beside what is there. It is not started. `tests/host/visit.test.js` lets a ROM try all ports of a visit.

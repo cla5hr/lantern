@@ -29,6 +29,10 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
+* **Send a program to a friend:** "Share as a link…" in the Editor (menu File) or in Files (right click), or `share party.tlw` in the terminal. The link is then
+  on the clipboard. The whole file is inside it, so nothing is uploaded and nobody needs an account; for the same reason it can't be taken back. Texts, pictures and tunes work as well.
+* **Open such a link,** and you are a visitor: a strip at the top of the page says so. The Lantern below it is an empty one, not yours. You can read what was sent, run it, and
+  "Keep the file" puts it into Downloads in your own Lantern. Nothing is started unless you say so.
 * Moth starts at Wickfinder, the search page of the built-in internet. Alt+T, Alt+W and Alt+N open and close tabs and windows:
   the usual Ctrl+T, Ctrl+W and Ctrl+N belong to the browser around it, and Ctrl+W closes the whole computer.
 * **The computer inside the computer:** open `lantern.example` in Moth and press "Switch on the one inside". Moth loads the page
@@ -119,6 +123,10 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
 * **Programs share one address space.** The language's checks and the kernel keep them apart, not the processor. A program written
   to attack the others on the same machine could do so. None of them can leave the page: the translated code can only touch
   the machine's own memory.
+* **Links hold one small file:** up to 256 KB, and 48 KB packed; long pictures and most tunes from outside are too large. Up to about 2,000 letters get
+  through nearly every chat program, the example programs take 300 to 2,200. Beyond 8,000 many programs cut them; Lantern says how long a link is, and says so when one arrives cut. A
+  program that imports files of your own does not run at a friend's.
+* **A visit protects your Lantern, a kept program does not.** What you keep and then start in your own Lantern can reach all files there, like every program. Read it first, or know whom it comes from.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are

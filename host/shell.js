@@ -115,7 +115,7 @@ Sound.prototype.set = function (i, wave, vol, hz16) {
   v.gain.gain.setTargetAtTime(vol / 255 * (wave === 1 || wave === 4 ? 1 : 0.5), t, 0.004);
 };
 
-// cfg: {outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
+// cfg: {visit: from host/visit.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
 function start(cfg) {
   var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
   var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer; unit: display pixels to one of ours
@@ -123,10 +123,10 @@ function start(cfg) {
   // One of our pixels is always a whole number of the display's pixels, so letters stay sharp at any scaling or zoom.
   // On a phone that number is as large as leaves room for the desktop, and the on-screen keyboard makes the screen lower.
   function fit() {
-    var d = window.devicePixelRatio || 1, vw = window.innerWidth, vh = window.innerHeight, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
+    var d = window.devicePixelRatio || 1, vw = window.innerWidth, top = cfg.visit ? cfg.visit.height() : 0, vh = window.innerHeight - top, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
     if (vw === lastWidth && touched && unit) k = unit; else while (k > 1 && Math.min(vw, vh) * d / k < 480) k--;
     unit = k; lastWidth = vw; u = k / d;
-    if (touched && view && view.height > 0) vh = Math.min(vh, view.height);
+    if (touched && view && view.height > 0) vh = Math.min(vh, view.height - top);
     w = Math.max(480, Math.floor(vw / u + 0.01)); h = Math.max(320, Math.floor(vh / u + 0.01));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } // setting it wipes the picture, even to the same size
     canvas.style.width = w * u + 'px'; canvas.style.height = h * u + 'px'; canvas.style.imageRendering = u * d > 1 ? 'pixelated' : 'auto';
@@ -146,7 +146,7 @@ function start(cfg) {
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
       onPower: function (mode) { if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
       onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
-      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files ? offer : null, onAsk: files ? choose : null, onScreen: screen
+      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link
     };
     machine = null;
     while (!machine) { // first without the translator, then with less and less memory
@@ -212,6 +212,7 @@ function start(cfg) {
   // Text for the clipboard around us. Where a page may not write to it (an address without https, older browsers, a refusal),
   // the old way still works while a key or a click is fresh: a field with the text, and the command "copy".
   function copyOut(t) {
+    if (cfg.visit && now() - used > 3000) return;      // in a visit only right after a click or a key
     function field() {
       var f, was = document.activeElement;
       if (!document.execCommand) return;
@@ -300,9 +301,10 @@ function start(cfg) {
   // ---- the page itself ----
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement;
-  function look() { if (machine) machine.look = (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
+  function look() { if (machine) machine.look = (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
   function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved
     var r = null;
+    if (cfg.visit && what !== 2 && what !== 3) return; // a visit asks for nothing but the keyboard
     if (what === 1 && root.requestFullscreen) r = root.requestFullscreen();
     else if (what === 0 && document.fullscreenElement) r = document.exitFullscreen();
     else if (what === 2 && cfg.keys) { cfg.keys.blur(); cfg.keys.focus({ preventScroll: true }); }
@@ -380,7 +382,7 @@ function start(cfg) {
     }
     if (t === 1) { sound.unlock(); if (off) { off(); e.preventDefault(); return; } }
     if (k === 'F12') return;                                  // the browser's own
-    if (k === 'F11' && root.requestFullscreen) { if (t === 1 && !e.repeat) screen(document.fullscreenElement ? 0 : 1); e.preventDefault(); return; }
+    if (k === 'F11' && root.requestFullscreen && !cfg.visit) { if (t === 1 && !e.repeat) screen(document.fullscreenElement ? 0 : 1); e.preventDefault(); return; }
     if (code === 269) { if (t === 2) { send(1, code, 0, m); send(2, code, 0, m); } return; } // some systems tell only that it was let go
     if (t === 1) down[code] = true; else delete down[code];
     send(t, code, t === 1 ? ch : 0, m);
@@ -438,10 +440,15 @@ function start(cfg) {
   }
   if (cfg.Jit && window.matchMedia) watchScale();
   var api = { machine: null, store: null, wake: wake };
-  var first = true;
+  var first = true, used = -10000;
+  if (cfg.visit) { // an empty disk in memory; what is stored in the browser is not even opened
+    ['mousedown', 'mouseup', 'keydown', 'touchend'].forEach(function (n) { window.addEventListener(n, function (e) { if (e.isTrusted !== false) used = now(); }, true); });
+    begin(new Store(131072));
+    return api;
+  }
   claim(cfg.disk, function (mine) {
     first = mine;
-    openStore(cfg.disk, 131072, function (store) { if (!mine) { store.persistent = false; store.onFlush = null; } begin(store); });
+    openStore(cfg.disk, 131072, function (store) { if (!mine) { store.persistent = false; store.onFlush = null; } begin(store); if (cfg.begun) cfg.begun(api, mine && store.persistent); });
   });
   return api;
 }

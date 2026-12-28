@@ -1,9 +1,10 @@
 'use strict';
 // Entry point of the built page.
-var shell = require('./shell.js'), canvas = document.getElementById('screen'), note = document.getElementById('note');
+var shell = require('./shell.js'), link = require('./link.js'), guest = require('./visit.js'), canvas = document.getElementById('screen'), note = document.getElementById('note');
 function status(t) { note.textContent = t; note.style.display = t ? 'block' : 'none'; }
 function store() { try { return window.localStorage; } catch (e) { return null; } } // what the built-in internet remembers (guest book, orders)
-var infoText = document.getElementById('info').textContent, info = JSON.parse(infoText), query = window.location.search + window.location.hash;
+var infoText = document.getElementById('info').textContent, info = JSON.parse(infoText), hash = String(window.location.hash || ''), query = window.location.search + (/^#[pm]=/.test(hash) ? '' : hash);
+var file = link.parse(hash), visit = null;             // a file in the address: then this is a visit (host/visit.js), and nothing of the user's own is touched
 var Jit = null, ours = [], i;
 for (i = 0; i < document.head.children.length; i++) ours.push(document.head.children[i]);
 var heads = ours.length;
@@ -26,10 +27,23 @@ function source() {
   }
   return out + '</body>\n</html>\n';
 }
+if (file) visit = guest.begin(file);
 var k = data('kernel'), system = require('./inflate.js').inflate(data('system'), info.systemBytes);
+// One's own Lantern has started: what was kept in a visit arrives in it. `saves`: it is the one whose disk is stored.
+function arrive(api, saves) {
+  function take(p) { if (!api.machine || !api.machine.on) return false; api.machine.give(new TextEncoder().encode(p.name), p.data, -2, -2, true); api.wake(); return true; }
+  var p = guest.waiting();
+  if (p && take(p) && saves) guest.forget();
+  if (saves) guest.listen(take);
+}
+window.addEventListener('hashchange', function () { // another address in the same tab
+  var now = String(window.location.hash || '');
+  if (visit ? now !== hash : now.slice(0, 3) === '#p=') window.location.reload();
+});
 window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
-  system: system, net: require('./net.js').create({ relay: info.relay || null, system: system, storage: store(), page: source, log: function (l) { console.log(l); } }),
-  outside: info.outside || null, log: function (l) { console.log(l); }
+  system: system, net: require('./net.js').create({ relay: !visit && info.relay || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
+  outside: !visit && info.outside || null, visit: visit, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null },
+  begun: visit ? null : arrive, log: function (l) { console.log(l); }
 });

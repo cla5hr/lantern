@@ -7,6 +7,7 @@
 //   onConsole(text), onClip(text bytes), net {open(host, port, flags, news) -> conn},
 //   onFile(name, [parts]) = hand a file to the user, onAsk(kind) = let the user choose files, onScreen(what)
 //   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
+//   link {base: address for links, file: from link.js or null, ask(what)} = the file in the page's address
 //   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
 var isa = require('./isa.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
@@ -87,6 +88,7 @@ P.portIn = function (p) {
     case 0x8a: return this.o.onAsk ? 1 : 0;
     case 0x90: return this.name ? this.name.length : 0;
     case 0x92: return this.names.length;
+    case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
   }
   return 0;
 };
@@ -147,6 +149,7 @@ P.portOut = function (p, v) {
     case 0x8a: if (this.o.onAsk) this.o.onAsk(v); return;
     case 0x90: if (this.name) this.put(v, this.name); return;
     case 0x92: this.name = this.names[v >>> 0] || null; return;
+    case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0x91:
       if (!this.o.onHole || !this.names.length) return;
       a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }
@@ -164,7 +167,24 @@ P.send = function (t, a, b, c) { // input event; moves are merged
 P.block = function (v) { var a = (v - B) >> 2; return new Uint8Array(this.bytes(this.cpu.M32[a], this.cpu.M32[a + 1])); }; // a copy of what {ptr, len} at v names
 // A file from outside: name in UTF-8 ("folder/a.txt"; a folder ends with /), data or null if it could not be
 // read, the place where it was dropped or -1, -1.
-P.give = function (name, data, x, y) { this.hatch.push({ name: name, data: data }); this.send(9, x, y, 0); };
+P.give = function (name, data, x, y, link) { this.hatch.push({ name: name, data: data, link: link === true }); this.send(9, x, y, 0); }; // -2, -2: for the desktop; link: it was kept in a visit
+// The file in the page's address, and the address for links (host/link.js, lib/link.tlw).
+P.linkWhat = function () { // the bytes that port 0xA1 chose: 0 the file, 1 its name, 2 the address
+  var l = this.o.link, f = l && l.file, k = this.linkPart;
+  if (k === 2) return new TextEncoder().encode(l && l.base || require('./link.js').HOME);
+  return !f || f.state !== 1 ? new Uint8Array(0) : k === 1 ? new TextEncoder().encode(f.name) : f.data;
+};
+P.linkIn = function (p) {
+  var l = this.o.link;
+  if (p === 0xa0) return l && l.file ? l.file.state : this.hatch.length && this.hatch[0].link ? 9 : 0;
+  return p === 0xa1 ? this.linkWhat().length : l && l.ask ? 1 : 0;
+};
+P.linkOut = function (p, v) {
+  var a = (v - B) >> 2, d = this.cpu.M32, b;
+  if (p === 0xa1) this.linkPart = v;
+  else if (p === 0xa3) { if (this.o.link && this.o.link.ask) this.o.link.ask(v); }
+  else { b = this.linkWhat(); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
+};
 P.setClip = function (bytes) { this.clip = bytes; this.send(7, 0, 0, 0); };
 P.resize = function (w, h) { this.width = w; this.height = h; this.send(8, w, h, 0); };
 // Runs for about `ms`; returns how long the machine can be left alone (0 = call again soon,

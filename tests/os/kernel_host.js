@@ -26,12 +26,15 @@ function archive(files) {
   Buffer.concat(names).copy(head, 16 + ents.length * 32);
   return Buffer.concat(parts);
 }
+function image(programs, more, syms) { // {kernel, system} as tools/build.js makes them
+  var k = compile('os/kernel.tlw', 'k_start'), r = C.relocate(k, 0x11000, 0x810000), files = {}, p; if (syms) syms.kernel = k;
+  for (p in programs) { files[p] = Buffer.from(C.toFile(compile(programs[p]))); if (syms) syms[p.replace(/[\/.]/g, '_')] = compile(programs[p]); }
+  for (p in more) files[p] = Buffer.from(more[p]);
+  return { kernel: { bin: Buffer.concat([Buffer.from(r.code.buffer, r.code.byteOffset, r.code.byteLength), Buffer.from(r.data)]), codeBytes: r.code.byteLength, bss: k.bss, entry: k.entry }, system: archive(files) };
+}
 function machine(programs, opts) {
   opts = opts || {};
-  var k = compile('os/kernel.tlw', 'k_start'), r = C.relocate(k, 0x11000, 0x810000), files = {}, syms = { kernel: k }, p;
-  for (p in programs) { files[p] = Buffer.from(C.toFile(compile(programs[p]))); syms[p.replace(/[\/.]/g, '_')] = compile(programs[p]); }
-  for (p in opts.files) files[p] = Buffer.from(opts.files[p]);
-  var h = new H.Headless({ kernel: { bin: Buffer.concat([Buffer.from(r.code.buffer, r.code.byteOffset, r.code.byteLength), Buffer.from(r.data)]), codeBytes: r.code.byteLength, bss: k.bss, entry: k.entry }, system: archive(files) }, opts);
+  var syms = {}, h = new H.Headless(image(programs, opts.files, syms), opts);
   h.sym = function (name, base) { return syms[name] ? new Symbols(syms[name], base) : null; };
   return h;
 }
@@ -44,4 +47,4 @@ function tally(h, expect) {
   if (expect && ok + bad !== expect) { bad++; console.log('expected ' + expect + ' checks, saw ' + (ok + bad)); }
   return [ok, bad];
 }
-module.exports = { machine: machine, Store: H.Store, tally: tally, compile: compile };
+module.exports = { machine: machine, image: image, Store: H.Store, tally: tally, compile: compile };

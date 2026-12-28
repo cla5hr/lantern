@@ -45,9 +45,10 @@ function inflate(src, size) {
       var x = lit[hold & lm], y = x & 15, sym = x >> 4; if (y === 0) throw new Error('damaged data'); hold >>>= y; have -= y;
       if (sym < 256) { if (at === size) throw new Error('damaged data'); out[at++] = sym; continue; }
       if (sym === 256) break;
+      if (sym > 285) throw new Error('damaged data');         // not a length: such a block could go on for ever
       var len = LENS[sym - 257] + (LEXT[sym - 257] ? bits(LEXT[sym - 257]) : 0);
       while (have < 15) { hold |= src[p++] << have; have += 8; }
-      x = dis[hold & dm]; y = x & 15; if (y === 0) throw new Error('damaged data'); hold >>>= y; have -= y; sym = x >> 4;
+      x = dis[hold & dm]; y = x & 15; if (y === 0) throw new Error('damaged data'); hold >>>= y; have -= y; sym = x >> 4; if (sym > 29) throw new Error('damaged data');
       var ext = sym < 4 ? 0 : (sym >> 1) - 1, from = at - DIST[sym] - (ext ? bits(ext) : 0);
       if (from < 0 || at + len > size) throw new Error('damaged data');
       while (len-- > 0) out[at++] = out[from++];
