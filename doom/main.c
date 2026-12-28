@@ -122,7 +122,7 @@ static int doom_key(int k)
     case KEY_UP: return KEY_UPARROW;
     case KEY_DOWN: return KEY_DOWNARROW;
     case KEY_CTRL: return KEY_FIRE;
-    case ' ': return KEY_USE;
+    case ' ': return menuactive ? ' ' : KEY_USE;        /* in the name of a saved game it is a blank */
     case KEY_SHIFT: return KEY_RSHIFT;
     case KEY_ALT: return KEY_LALT;
     case OUR_BACKSPACE: return KEY_BACKSPACE;
@@ -153,6 +153,7 @@ static void take(struct event *e)
     case EV_KEY_UP:
         k = doom_key(e->key);
         if (held[k]) press(k, 0);
+        if (e->key == ' ' && held[KEY_USE]) press(KEY_USE, 0);
         k = walk_key(e->key);
         if (held[k]) press(k, 0);
         break;

@@ -88,7 +88,7 @@ static void set_half(struct half *h, const byte *p, double hz, int quieter)
     i = p[4] >> 6;
     h->level = (p[5] & 63) * 4 + quieter + (i == 0 ? 0 : i == 1 ? (int)away >> 1 : i == 2 ? (int)away >> 2 : (int)away);
 }
-static double hz_of(struct voice *v) { return 440 * pow(2, (v->pitch + channel[v->chan].bend / 4096.0 - 69) / 12); }
+static double hz_of(struct voice *v) { return 440 * pow(2, (v->pitch + channel[v->chan].bend / 4096.0 - 57) / 12); }    /* the instruments are made for a player that was an octave high */
 static int fall(int v) { return v <= 0 ? QUIET : lrint(40 * log10(127.0 / v) * 16 / 3); }    /* how much quieter 0 to 127 is */
 static int quieter(struct voice *v) { struct channel *c = channel + v->chan; int q = fall(v->loud) + fall(c->volume) + fall(c->expression); return q > QUIET ? QUIET : q; }
 static const byte *data_of(struct voice *v)             /* 16 bytes: the first half 6, how it bends itself, the second half 6, -, two for the pitch */
@@ -373,6 +373,7 @@ static void poll(void)
 {
     static int mix[BLOCK * 2];
     static short out[BLOCK * 16 * 2];
+    static int middle[2];
     int i, k;
     if (!current || paused_ || stream < 0) return;
     while (pcm_left(stream) < RATE / 4) {
@@ -381,7 +382,9 @@ static void poll(void)
             memset(mix, 0, sizeof mix);
             render(mix);
             for (i = 0; i < BLOCK * 2; i++) {
-                int x = mix[i] / 40;                    /* loud places are rounded off instead of cut */
+                int x = mix[i] - (middle[i & 1] >> 10); /* some waves only go up: what is always there is taken away */
+                middle[i & 1] += x;
+                x /= 40;                                /* loud places are rounded off instead of cut */
                 if (x > 20000) x = 20000 + (x - 20000) / 4; else if (x < -20000) x = -20000 + (x + 20000) / 4;
                 out[k * BLOCK * 2 + i] = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
             }
