@@ -67,6 +67,7 @@ module lantern #(
 
   // ======== the processor ========
   reg         again;             // the system wants to start anew
+  wire        c_open;            // the processor is in the middle of a transfer. It has to finish it, or somebody else would get its words
   wire        c_req, c_write, c_ack, port_req, port_write, port_ack, stale;
   wire [31:2] c_addr;
   wire [5:0]  c_more;
@@ -74,7 +75,7 @@ module lantern #(
   reg  [31:0] port_in;
   wire [3:0]  c_wstrb;
   wire        timer_due, input_due;
-  wire        stopped = reset || again || off;
+  wire        stopped = reset || ((again || off) && !c_open);
   wick cpu (.clk(clk), .reset(stopped), .start(32'h0001_0000), .ram_pages(pages[15:0]), .req(c_req), .write(c_write), .addr(c_addr), .more(c_more), .wdata(c_wdata), .wstrb(c_wstrb), .ack(c_ack), .rdata(c_rdata),
     .port_req(port_req), .port_write(port_write), .port(port), .port_out(port_out), .port_ack(port_ack), .port_in(port_in), .port_stale(stale), .irq({2'b00, input_due, timer_due}), .asleep(asleep),
     .halted(halted), .halt_cause(halt_why[127:96]), .halt_pc(halt_why[95:64]), .halt_info(halt_why[63:32]), .halt_info2(halt_why[31:0]),
@@ -124,7 +125,7 @@ module lantern #(
     if (put && p == 8'h06) code_end <= port_out;
     if (put && p == 8'h07) data_end <= port_out;
     if (put && p == 8'h25) pointer <= port_out[3:0];
-    again <= put && p == 8'h01 && port_out == 32'd1;
+    again <= (put && p == 8'h01 && port_out == 32'd1) || (again && !stopped);
     if (put && p == 8'h01 && port_out != 32'd1) off <= 1'b1;
     if (reset) begin
       parts <= 7'd0; thousand <= 10'd0; us <= 32'd0; ms <= 32'd0; second <= 10'd0; seconds <= unix; timer_on <= 1'b0; timer_ring <= 1'b0; chance <= 32'h1ACE_B00C ^ unix;
@@ -329,7 +330,8 @@ module lantern #(
   // The screen can't wait, the devices make the processor wait, the processor comes last. A transfer that began is finished first.
   reg         locked;
   reg  [1:0]  owner;
-  wire        cpu_req = c_req && !in_rom, paint_req = paint != P_WAIT;
+  assign      c_open = locked && owner == 2'd3;
+  wire        cpu_req = c_req && !in_rom && (c_open || !(again || off)), paint_req = paint != P_WAIT;
   wire [1:0]  turn = locked ? owner : l_busy ? 2'd0 : paint_req ? 2'd1 : d_req ? 2'd2 : 2'd3;
   wire [31:0] l_place = l_from + {21'd0, l_at, 2'd0}, p_place = paint == P_READ ? p_from + {20'd0, px, pn, 2'd0} : p_to + {21'd0, px, pn[2:0], 2'd0};
   assign req   = turn == 2'd0 ? l_busy : turn == 2'd1 ? paint_req : turn == 2'd2 ? d_req : cpu_req;
