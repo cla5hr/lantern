@@ -75,7 +75,8 @@ module lantern #(
   reg  [31:0] port_in;
   wire [3:0]  c_wstrb;
   wire        timer_due, input_due;
-  wire        stopped = reset || ((again || off) && !c_open);
+  wire        at_rest;           // no work for the card or the picture is under way: it is finished first too, or its rest would mix with what is asked next
+  wire        stopped = reset || ((again || off) && !c_open && at_rest);
   wick cpu (.clk(clk), .reset(stopped), .start(32'h0001_0000), .ram_pages(pages[15:0]), .req(c_req), .write(c_write), .addr(c_addr), .more(c_more), .wdata(c_wdata), .wstrb(c_wstrb), .ack(c_ack), .rdata(c_rdata),
     .port_req(port_req), .port_write(port_write), .port(port), .port_out(port_out), .port_ack(port_ack), .port_in(port_in), .port_stale(stale), .irq({2'b00, input_due, timer_due}), .asleep(asleep),
     .halted(halted), .halt_cause(halt_why[127:96]), .halt_pc(halt_why[95:64]), .halt_info(halt_why[63:32]), .halt_info2(halt_why[31:0]),
@@ -192,6 +193,7 @@ module lantern #(
   wire [5:0]  d_more = d_rest < {5'd0, d_room} ? d_rest[5:0] : {3'd0, d_room};
   wire        d_ack;
   wire        d_write = port_out == 32'd2;
+  assign at_rest = job == IDLE;
   assign card_go = job == CARD;
   assign card_write = d_write;
   assign card_sector = d_base + sector;
