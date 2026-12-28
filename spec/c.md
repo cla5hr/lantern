@@ -34,6 +34,9 @@ lowest 5 (or 6) bits of the distance. `>>` keeps the sign. Memory may be read at
 **Not there:** `_Complex`; functions inside functions; addresses of labels (`&&x`); `__int128`; `asm` except as the whole body of a `naked` function;
 threads (`_Atomic` and `_Thread_local` are accepted and mean nothing). `__GNUC__` is not defined, `__lantern__` and `__wick__` are.
 
+Known differences: in `{ [0 ... 3] = f() }` the function is called for every element; `case 1 ... 5` works up to 32 bits; if one `{ }` gives values to two members of a union without a
+name, bytes of the first stay; with `, ## __VA_ARGS__` a macro that stands in its own arguments is replaced there too.
+
 ## The library
 
 `stdio stdlib string strings ctype math time setjmp stdarg stdint inttypes limits float errno assert signal locale wchar wctype getopt`, and of POSIX

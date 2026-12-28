@@ -1,10 +1,10 @@
 # Status
 
-Updated 2026-12-24.
+Updated 2026-12-28.
 
 ## In short
-- Everything in the README works and was seen in a real browser. Last complete run, 24 December 12:05: `node tests/run.js`, 99 of 99 test programs in 208 s.
-- Not tried: sound by ear, a real phone, Safari and Firefox.
+- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 28 December: `node tests/run.js`, 125 of 125 test programs in 411 s.
+- Not tried: sound by ear, a real phone, Safari and Firefox, two Lanterns in two different networks, the chip on a board.
 
 ## Joined (23 December, morning)
 - All nine parts are joined into one page of 3.6 MB (the system disk is packed with deflate, `host/inflate.js`).
@@ -66,6 +66,24 @@ Updated 2026-12-24.
 ## Version 1.0 (24 December)
 - MIT license, notes about a certain game taken out, and a release with `lantern.html`, `lantern-to-go.zip` and the book.
 
+## Version 1.1 (28 December): links, a wire, C, a chip
+- **Links** (`share`, *Share as a link*, `host/link.js`, `host/visit.js`): a file in the address after `#p=`. It opens in a visit: a Lantern without a disk, relay or wire, which can't press the page's own button "Keep the file".
+- **The wire** (`host/wire.js`, `lib/wire.tlw`, `lib/pair.tlw`, Tin Can): two Lanterns joined by WebRTC with a link and a code that people carry; chat, files, Bluster in lockstep with a check sum every second. STUN
+  servers are asked only after the user chooses "Somewhere else".
+- **C** (`cc/`, `bin/cc.tlw`, `share/c/`): a second front half for the Tallow compiler, with a library. c-testsuite: 220 of 220. New device for recorded sound (`host/samples.js`, system calls 90 to 94).
+- **Doom** (`doom/`, `tools/doom.js`): our layer only; source and data are downloaded in fixed versions. Its four recorded games give the same check sums as a build with clang: every 100 pictures one over all dots, one over
+  everything that moves. In Chrome 35 pictures a second in the window and at 1920 x 1080, with sound; saved games survive a reload.
+- **The chip** (`chip/`): Wick in Verilog with a computer around it and our own simulator, compared with `host/cpu.js` after every instruction, up to the desktop, the calculator and the terminal. `chip/synth.md` has size and speed
+  according to the tools for real chips. Never on a board.
+- Seen in real Chrome: a link made, opened, kept, also with the own Lantern open in another tab, and a cut link; invitation, code, chat, a file of 221 KB, a whole match with the same result on both sides, hanging up; all on one computer.
+- Four reviews by fresh eyes, everything found was proved with a case and fixed:
+  - C: about 3,200 random programs beside clang, 29 ordinary ones, 3,091 broken ones. 14 mistakes, nearly all in rare corners (values given twice, packed bit fields, unions).
+  - Links and the wire: no way to a visitor's own files without "Keep". A program from a link could hold the tab or fill its memory; a page lying loose in Downloads could read its neighbours; half a file could stay behind.
+  - The chip: about 46,000 random programs and 33 million floats beside the reference without a wrong result; two moments in which an event got lost, a fence that relied on quick memory, a restart that disturbed the card.
+  - The book: about 25 sentences.
+- Left open in C: `[0 ... 3] = f()` calls `f` four times; two members given for a union without a name keep bytes of the first. `spec/c.md` has the rest.
+- Left open elsewhere: whoever carries both the link and the code of an invitation could exchange them and sit in between (`docs/GUIDE.md`); on the chip a double click on an icon behind an open window comes too slowly.
+
 ## If the work is interrupted
 - `build/lantern.html` is built from the present sources; `build/lantern-milestone-3.html` is the version before the review.
 - Check with `node tools/tlw.js check build/all.tlw` and `node tests/run.js`.
@@ -78,4 +96,5 @@ Plain data, for testing only: never in the page, and test code runs only inside 
 - HTML trees (web platform tests): 1,967 of 1,967; HTML tokens (html5lib): 7,042 of 7,042; 10 could not be run. `node tests/suites/html.js`.
 - Layout pairs that must look the same (web platform tests): 888 of 905, chosen from 2,432; the others need files outside the folders
   downloaded, scripts, pictures or a special font. `node tests/suites/layout.js`.
+- C (c-testsuite): 220 of 220. `node tests/suites/c.js`.
 - The suites' tests that check through scripts in a page (testharness.js) are not run: that file is not among those downloaded.
