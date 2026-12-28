@@ -32,7 +32,7 @@ var count = 0;
 function build(args, opts) {
   fs.mkdirSync(TMP, { recursive: true });
   var base = path.join(TMP, 'x' + process.pid + '_' + count++), named = args.indexOf('-o');
-  var r = cc(['build'].concat(args, named < 0 ? ['-o', here(base + '.lx')] : [], ['--map', here(base + '.map')]), opts), out = named < 0 ? base + '.lx' : args[named + 1], img = null, bytes = 0;
+  var r = cc(['build'].concat(args, named < 0 ? ['-o', here(base + '.lx')] : [], ['--map', here(base + '.map')]), opts), out = named < 0 ? base + '.lx' : there(args[named + 1]), img = null, bytes = 0;
   if (!r.code) { var b = fs.readFileSync(out); bytes = b.length; img = readImage(b, JSON.parse(fs.readFileSync(base + '.map', 'utf8'))); }
   [base + '.lx', base + '.map'].forEach(function (f) { if (fs.existsSync(f)) fs.unlinkSync(f); });
   return { img: img, log: r.log, ms: r.ms, bytes: bytes, out: r.out, jit: r.jit };
