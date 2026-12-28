@@ -7,6 +7,7 @@ var fs = require('fs'), path = require('path'), os = require('os'), B = require(
 var WIN = path.sep === '\\', TMP = path.join(os.tmpdir(), 'lantern-cc');
 function here(p) { p = path.resolve(p).replace(/\\/g, '/'); return WIN ? '/' + p : p; }          // a path of the host as programs see it
 function there(p) {                                  // and back
+  p = p.replace(/\0/g, '?');
   if (WIN) p = p.replace(/^.+\/([a-z]:(\/|$))/i, '/$1');           // C:/x after the current folder: programs here don't know that it is absolute
   if (/^\/sys\/share\/c(\/|$)/.test(p)) return path.join(B.ROOT, 'share', 'c', p.slice(12));
   if (/^\/tmp\//.test(p)) { fs.mkdirSync(TMP, { recursive: true }); return path.join(TMP, p.slice(5)); }

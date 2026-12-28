@@ -69,7 +69,7 @@ if you clear the browser's data for this page, they are gone.
 * **"Doom needs its data"**: the `.wad` file is missing. It has to be in the same folder as `doom.lx`.
 * **Nothing happens when you drop the files**: wait a moment, 28 MB take a second or two. Lantern's disk has 64 MB; if it is full, delete something.
 * **"there is no doomgeneric.h"**: the folder after `--source` is not the right one. It has to be the one from the address above.
-* **It stutters**: close other tabs. Without WebAssembly (`?interp` in the address) it is too slow to play.
+* **It stutters**: close other tabs. Without WebAssembly (`?interp` in the address) it is thirty times slower.
 
 ## Making it on Lantern itself
 
