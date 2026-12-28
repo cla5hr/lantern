@@ -1,0 +1,347 @@
+// Tin Can: two tins and a string. Joins this Lantern with a friend's, browser to browser, and is what one does with that:
+// writing, sending files, beginning a game together. The connection itself is made by host/wire.js; here are the words for it.
+// Channels: "chat" (what kind, then the rest: Say.*) and "files" (0, number, bytes / 1, number, check sum). Whatever comes from the other side is
+// checked and cleaned before it is shown (lib/wire.tlw); a file is written only after a yes, to Downloads, and never opened.
+import "lib/ui_files.tlw";
+import "lib/icons.tlw";
+import "lib/inflate.tlw";
+import "lib/wire.tlw";
+
+const LINES = 500; const TEXT_MOST = 2000; const NAME_MOST = 24; const FILE_MOST = 16777216; const CHUNK = 16000;
+enum Say { Name = 1, Text, Offer, Take, No, Stop, Play, Yes, NotNow, Have, Broken }
+enum Go { Asked, Going, Done, No, Broken }                 // how far a file has come
+enum Kind { News, Mine, Theirs, FileOut, FileIn, Play }
+struct Line { kind: Kind, text: str, h: i32, w: i32, id: i32, size: i32, done: i32, go: Go, path: str }      // h: its height at the width w
+struct Sending { line: *Line, h: i32, crc: u32 }           // one file each way at a time
+var _ui: *Ui; var _is: WireInfo; var _chat: i32; var _files: i32; var _friend: str; var _here: bool; var _was: i32;      // _here: Tin Can is open over there, too
+var _lines: Vec<*Line>; var _pos: i32; var _low: bool; var _all: i32;      // _pos: scrolled to; _low: the newest is in sight; _all: height of everything
+var _said: TextField; var _paste: TextField; var _me: TextField; var _hint: str; var _copied: i32; var _next: i32;
+var _out: Sending; var _in: Sending; var _part: str; var _then: i32;      // _then: 1 hang up, 2 a file, 3 take the file: when the picture is complete, as these ask something
+var _buf: []u8; var _game: *Line; var _told: i32; var _host: bool;      // _game: a match that waits for an answer, id 1: we asked; _host: the invitation was ours
+
+// ---- lines ------------------------------------------------------------------------------------------------------
+fn line_new(kind: Kind, text: str) -> *Line {             // takes over the text
+    if _lines.len >= LINES {
+        for i in 0..LINES { let l = _lines.get(i); if l == _out.line || l == _in.line || l == _game { continue; } _lines.remove(i); free(l.text); if l.path.len > 0 { free(l.path); } free(l); break; }
+    }
+    let l = new Line; l.kind = kind; l.text = text; _lines.push(l); _ui.again = true;
+    return l;
+}
+fn news(s: str) { line_new(Kind.News, str_dup(s)); }
+fn friend() -> str { return _friend.len > 0 ? _friend : "Your friend"; }
+fn news_of(s: str) { line_new(Kind.News, str_cat(friend(), s)); }
+// A message in the corner while the window isn't in front; not more often than every four seconds.
+fn call(s: str) {
+    let t = time_ms(); if _ui.focused || (_told != 0 && t - _told < 4000) { return; }
+    _told = t; var sb: StrBuf; format(&sb, "Tin Can: ", friend(), "\n", s[..min(s.len, 120)]); notify(sb.str()); sb.free();
+}
+fn say(kind: Say, a: str) -> bool { var m: Vec<u8>; m.push(kind); for c in a { m.push(c); } let r = wire_send(_chat, m.items()); m.free(); return r >= 0; }
+fn say_id(kind: Say, id: i32) { let b: [2]u8 = [kind, id]; wire_send(_chat, b[..]); }
+
+// ---- files ------------------------------------------------------------------------------------------------------
+fn out_end(go: Go) { if _out.line == null { return; } file_close(_out.h); _out.line.go = go; _out.line = null; _ui.again = true; }
+fn in_end(go: Go) { if _in.line == null { return; } if _in.line.go == Go.Going { file_close(_in.h); file_remove(_part); free(_part); } _in.line.go = go; _in.line = null; _ui.again = true; }
+fn send_file(path: str) {
+    var st: Stat; let r = file_stat(path, &st);
+    if r < 0 || st.kind == 2 { ui_tell(_ui, "It can't be sent", r < 0 ? ui_error(r) : "This is a folder. Pack it into a zip file first (in the menu of Files)."); return; }
+    if st.size > FILE_MOST { ui_tell(_ui, "It can't be sent", "One file may have 16 MB."); return; }
+    if _out.line != null { ui_tell(_ui, "One after the other", "Another file is still on its way."); return; }
+    let h = file_open(path, 1); if h < 0 { ui_tell(_ui, "It can't be sent", ui_error(h)); return; }
+    _next = _next % 250 + 1;
+    let l = line_new(Kind.FileOut, str_dup(ui_path_name(path))); l.id = _next; l.size = st.size; _out = Sending { line: l, h: h };
+    var m: Vec<u8>; m.push(Say.Offer); m.push(l.id); wire_put32(&m, l.size); for c in l.text { m.push(c); }
+    if wire_send(_chat, m.items()) < 0 { out_end(Go.Broken); } m.free(); _low = true;
+}
+fn offered(m: *WireMsg) {
+    let id = m.u8(); let size = m.u32(); let name = wire_file_name(m.rest());
+    if m.bad || size < 0 || size > FILE_MOST || _in.line != null { say_id(Say.No, id); free(name); return; }
+    let l = line_new(Kind.FileIn, name); l.id = id; l.size = size; _in.line = l; call("would like to send you a file");
+}
+fn take_file() {
+    let l = _in.line; var d: DiskInfo; disk_info("/home", &d);
+    if d.free_kb < l.size / 1024 + 1024 { ui_tell(_ui, "There is no room for it", "Your disk is nearly full. Delete something first."); return; }
+    file_mkdir("/home/Downloads"); _part = ui_beside("/home/Downloads/x");
+    let h = file_open(_part, 2); if h < 0 { free(_part); ui_tell(_ui, "It can't be saved", ui_error(h)); return; }
+    _in.h = h; _in.crc = 0; l.go = Go.Going; l.done = 0; say_id(Say.Take, l.id);
+}
+fn piece(d: []u8) {                                       // of the file that comes in
+    let l = _in.line; if l == null || l.go != Go.Going || d.len < 2 || d[1] != l.id { return; }      // it was called off here meanwhile
+    if d[0] == 0 {
+        let b = d[2..]; if b.len == 0 || b.len > l.size - l.done { say_id(Say.Broken, l.id); in_end(Go.Broken); return; }
+        let e = write_all(_in.h, b); if e < 0 { say_id(Say.Broken, l.id); in_end(Go.Broken); news("Your disk is full."); return; }
+        _in.crc = crc32(_in.crc, b); l.done += b.len; return;
+    }
+    var m = WireMsg { d: d[2..] };
+    if m.u32() != _in.crc as i32 || m.bad || l.done != l.size { say_id(Say.Broken, l.id); in_end(Go.Broken); return; }
+    file_close(_in.h);
+    let p = ui_path_free("/home/Downloads", l.text); let e = file_rename(_part, p);
+    if e < 0 { file_remove(_part); free(p); } else { l.path = p; free(l.text); l.text = str_dup(ui_path_name(p)); }
+    free(_part); l.go = e < 0 ? Go.Broken : Go.Done; _in.line = null; say_id(e < 0 ? Say.Broken : Say.Have, l.id); _ui.again = true;
+}
+fn pump() {                                               // some pieces of the file that goes out; more when there is room for them
+    let l = _out.line; if l == null || l.go != Go.Going { return; }
+    for i in 0..8 {
+        if l.done == l.size {
+            var m: Vec<u8>; m.push(1); m.push(l.id); wire_put32(&m, _out.crc as i32); let r = wire_send(_files, m.items()); m.free();
+            if r == Err.Again { return; }
+            l.done++; return;                             // now the other side has the word
+        }
+        if l.done > l.size { return; }
+        let k = min(CHUNK, l.size - l.done); let b = _buf[2..2 + k];
+        if file_seek(_out.h, l.done, 0) < 0 || sys_read(_out.h, b) != k { say_id(Say.Stop, l.id); out_end(Go.Broken); return; }      // it changed meanwhile
+        _buf[0] = 0; _buf[1] = l.id;
+        let r = wire_send(_files, _buf[..k + 2]);
+        if r == Err.Again { return; }
+        if r < 0 { out_end(Go.Broken); return; }
+        _out.crc = crc32(_out.crc, b); l.done += k; _ui.again = true;
+    }
+    _ui.soon(0);
+}
+
+// ---- what comes in ----------------------------------------------------------------------------------------------
+fn heard(d: []u8) {
+    var m = WireMsg { d: d }; let kind = m.u8();
+    match kind {
+        Say.Name => { let s = wire_clean(m.rest(), NAME_MOST); if s != _friend { if _friend.len > 0 { free(_friend); } _friend = s; } else { free(s); } }
+        Say.Text => { let s = wire_clean(m.rest(), TEXT_MOST); if s.len == 0 { free(s); return; } line_new(Kind.Theirs, s); call(s); }
+        Say.Offer => offered(&m),
+        Say.Take => { let l = _out.line; if l != null && l.id == m.u8() && l.go == Go.Asked { l.go = Go.Going; l.done = 0; _out.crc = 0; pump(); } }
+        Say.No => { let l = _out.line; if l != null && l.id == m.u8() { out_end(Go.No); } }
+        Say.Have => { let l = _out.line; if l != null && l.id == m.u8() && l.done > l.size { out_end(Go.Done); } }
+        Say.Broken => { let l = _out.line; if l != null && l.id == m.u8() { out_end(Go.Broken); } }
+        Say.Stop => { let id = m.u8(); let l = _in.line; if m.bad { return; } if id == 0 { if _game != null && _game.id == 0 { game_end(Go.No); } } else if l != null && l.id == id { in_end(Go.No); } }
+        Say.Play => { if _game != null && _game.id == 1 { play(_host ? 0 : 1); } else if _game == null { _game = line_new(Kind.Play, str_dup("")); call("would like to play Bluster with you"); } }      // the first: both asked in the same moment
+        Say.Yes => { if _game != null && _game.id == 1 { play(0); } }
+        Say.NotNow => { if _game != null && _game.id == 1 { game_end(Go.No); } }
+        else => {}                                        // from a newer Tin Can
+    }
+}
+fn game_end(go: Go) { if _game != null { _game.go = go; _game = null; _ui.again = true; } }
+fn play(side: i32) { let a: [3]str = ["wire", side == 0 ? "left" : "right", friend()]; if proc_spawn("/sys/apps/bluster.lx", a[..], -1, -1) < 0 { news("Bluster can't be started."); } game_end(Go.Done); }
+fn hello() { say(Say.Name, str_trim(_me.text())); }
+// Everything that happened on the wire since the last time.
+fn look() {
+    wire_state(&_is);
+    if _is.flags & WireFlag.Spoiled { wire_do(WireDo.Forget); if _is.state != WireIs.Absent { _hint = "The link you opened is not whole, or made by a newer Lantern. Ask for a new one."; } _ui.again = true; }
+    let here = _is.state == WireIs.Joined && wire_peer(_chat) == 1;
+    if _is.state != _was {
+        if _is.state == WireIs.Invited { _host = true; } else if _is.state == WireIs.Answered { _host = false; }
+        if _is.state == WireIs.Joined { _hint = ""; _paste.set(""); news("You are joined. What you write goes straight to your friend's browser."); _ui.focus = (&_said) as i32; }
+        if _was == WireIs.Joined { out_end(Go.Broken); in_end(Go.Broken); game_end(Go.No); if _friend.len > 0 { free(_friend); _friend = ""; } }
+        if _is.state == WireIs.Invited || _is.state == WireIs.Answered { _hint = ""; _paste.set(""); _copied = 0; copy(); if _is.state == WireIs.Invited { _ui.focus = (&_paste) as i32; } }
+        _was = _is.state;
+    } else if _is.state == WireIs.Answered && _copied != (_is.flags & WireFlag.Fresh) + 1 { copy(); }      // the code was made anew
+    if here && !_here { hello(); }
+    if !here && _here && _is.state == WireIs.Joined { out_end(Go.Broken); in_end(Go.Broken); game_end(Go.No); news_of(" has closed Tin Can."); }
+    _here = here;
+    for i in 0..40 { let n = wire_recv(_chat, _buf); if n < 0 { break; } heard(_buf[..n]); _ui.again = true; if i == 39 { _ui.soon(0); } }
+    for i in 0..12 { let n = wire_recv(_files, _buf); if n < 0 { break; } piece(_buf[..n]); _ui.again = true; if i == 11 { _ui.soon(0); } }
+    pump();
+}
+fn event(e: *Event) { if e.kind == Ev.Wire { _ui.soon(0); } }
+fn idle() -> i32 { look(); return 60; }      // while a question is open the rest goes on
+fn copy() {
+    var sb: StrBuf; words(&sb); if sb.len > 0 { clip_set(sb.str()); } sb.free(); _copied = (_is.flags & WireFlag.Fresh) + 1;
+}
+fn words(sb: *StrBuf) { let b = new [max(1, _is.text)]u8; let n = wire_text(0, b); sb.add(b[..max(0, n)]); free(b); }      // the link or the code
+
+// ---- the picture: two tins, and the string between them -----------------------------------------------------------
+fn tin(g: *Gfx, x: f64, y: f64, k: f64, right: bool) {
+    let d = right ? -1.0 : 1.0; let a = right ? x - 30 * k : x;
+    g.round(a as i32, (y - 21 * k) as i32, (30 * k) as i32, (42 * k) as i32, (4 * k) as i32, hexc(0x6E7F8D)); g.round((a + 2 * k) as i32, (y - 21 * k) as i32, (26 * k) as i32, (42 * k) as i32, (4 * k) as i32, hexc(0xA9B8C2));
+    g.fill(a as i32, (y - 12 * k) as i32, (30 * k) as i32, (24 * k) as i32, hexc(right ? 0xB5486B : 0xD9772B)); g.fill(a as i32, (y - 12 * k) as i32, (30 * k) as i32, max(1, (2.5 * k) as i32), hexc(0xF6E3BC)); g.fill(a as i32, (y + 9.5 * k) as i32, (30 * k) as i32, max(1, (2.5 * k) as i32), hexc(0xF6E3BC));
+    g.disc(a + 15 * k, y, 6 * k, hexc(0xF6E3BC)); g.disc(a + 15 * k, y, 3.2 * k, hexc(right ? 0xB5486B : 0xD9772B));
+    g.disc(x + d * 30 * k, y, 2.2 * k, hexc(0x3C4A58));
+}
+fn picture(g: *Gfx, w: i32, h: i32) {
+    for y in 0..h { g.fill(0, y, w, 1, mix(hexc(0x2B2450), hexc(0xE58A5B), y * 255 / h)); }
+    for i in 0..26 { let r = (i * 2654435 + 977) % 1000; g.fill((i * 379 + 61) % w, r * h / 1900, 1, 1, with_alpha(0xFFFFFFFF, 90 + r % 120)); }
+    let y = h * 0.52; let k = h / 96.0; let a = min(w * 0.16, 90.0); let b = w - a; let tight = _is.state == WireIs.Joined; let half = _is.state >= WireIs.Making && _is.state <= WireIs.Joining;
+    let sag = tight ? 0.0 : half ? 9.0 * k : 30.0 * k; let x0 = a + 30 * k; let x1 = b - 30 * k; var px = x0; var py = y;
+    for i in 1..41 { let t = i / 40.0; let x = x0 + (x1 - x0) * t; let q = y + sag * 4 * t * (1 - t); g.line(px, py, x, q, 1.8 * k, hexc(0xF6E3BC)); px = x; py = q; }
+    tin(g, a, y, k, false); tin(g, b, y, k, true);
+}
+
+// ---- before there is a connection -------------------------------------------------------------------------------
+fn pasted() {
+    let s = _paste.text(); if s.len == 0 { return; }
+    let r = wire_take(s); _paste.set("");
+    _hint = r > 0 ? "" : r == WireTook.Nothing ? "There is no link and no code from Lantern in that." : r == WireTook.Damaged ? "It is not whole. Copy it again, all of it." : r == WireTook.Newer ? "It was made by a newer Lantern. Load the page again, on both sides."
+        : r == WireTook.Own ? "That is your own. Your friend needs it, and sends you a code back." : r == WireTook.Other ? "That code belongs to another invitation. Send your friend the link you see here." : _is.state == WireIs.Idle || _is.state == WireIs.Ended ? "That is a code. It belongs into the Lantern that made the invitation, while it still waits." : "Not now.";
+    _ui.again = true;
+}
+fn choice(y: i32, w: i32, head: str, text: str) -> bool { // a button with an explanation
+    let ui = _ui; let th = ui_para_height(w - 32, text, ui.fnt); let r = rect(24, y, w, th + 40); let id = 700 + y; let over = ui.zone(id, r);
+    ui.g.round(r.x, r.y, r.w, r.h, 8, over ? C_HOVER : C_FIELD); ui.g.round_frame(r.x, r.y, r.w, r.h, 8, over ? C_ACCENT : C_LINE);
+    ui.label_in(rect(40, y + 7, w - 32, 22), head, ui.bold, C_INK, 0); ui.para(40, y + 30, w - 32, text, ui.fnt, C_DIM);
+    if over { ui.cursor(Cursor.Hand); }
+    return ui.clicked(id, over);
+}
+fn step(y: i32, w: i32, n: str, s: str) -> i32 { _ui.g.disc(36, y + 9.0, 11, C_ACCENT); _ui.label_in(rect(25, y - 2, 22, 22), n, _ui.bold, 0xFFFFFFFF, 1); return max(_ui.para(58, y, w - 34, s, _ui.fnt, C_INK), y + 22) + 6; }
+fn text_box(y: i32, w: i32) {                              // the link or the code, and a button to copy it
+    let ui = _ui; var sb: StrBuf; words(&sb); let b = _is.state == WireIs.Invited ? "Copy the link" : "Copy the code"; let bw = ui.fnt.width(b) + 28;
+    ui.g.round(58, y, w - 34 - bw - 8, 30, 6, C_PANEL); ui.g.text_fit(68, y + 20, sb.str(), w - 34 - bw - 28, ui.mono, C_INK); sb.free();
+    if ui.button_is(rect(24 + w - bw, y, bw, 30), b, true, true) { copy(); _hint = "It is on your clipboard."; ui.again = true; }
+}
+const WHERE = "Your browser asks two public servers, one of Google and one of Cloudflare, how your address looks from outside. They learn nothing else, and what you write does not go there.";
+fn your_name(y: i32, w: i32) { _ui.label_in(rect(24, y, 90, 30), "Your name", _ui.fnt, C_INK, 0); _ui.field(rect(114, y, min(220, w - 90), 30), &_me, "what your friend sees"); }
+fn before(w: i32) -> i32 {                                // returns how high it is
+    let ui = _ui; let state = _is.state; var y = 18; let head = font(21, Face.Bold);
+    let title = _is.flags & WireFlag.Waits ? "Somebody invites you" : state == WireIs.Making || state == WireIs.Answering ? "One moment…" : state == WireIs.Invited ? "The invitation is ready" : state == WireIs.Answered ? "Now your friend needs this code" : state == WireIs.Joining ? "Looking for each other…" : state == WireIs.Absent ? "No string here" : "A line to a friend";
+    ui.g.text_fit(24, y + head.ascent, title, w, head, C_INK); y += 34;
+    if _is.flags & WireFlag.Waits {
+        y = ui.para(24, y, w, "The link you opened joins two Lanterns directly, yours and that of the one who sent it. Say yes only to somebody you know: each browser learns the other's address. Your friend can write to you and offer you files, which you can refuse, and can't reach anything else here.", ui.fnt, C_INK) + 10;
+        if _is.flags & WireFlag.WaitsWorld { y = ui.para(24, y, w, WHERE, ui.fnt, C_DIM) + 10; }
+        your_name(y, w); y += 44;
+        if ui.button_is(rect(24, y, 120, 32), "Join", true, true) { begin(WireDo.Accept); }
+        if ui.button(rect(152, y, 100, 32), "No") { wire_do(WireDo.Forget); ui.again = true; }
+        return y + 44;
+    }
+    if state == WireIs.Absent {
+        var li: LinkInfo; let l = link_info(&li);
+        return ui.para(24, y, w, l > LinkIs.None && l < LinkIs.Kept ? "A visit has no way to other Lanterns. Go to your own first, with the button at the top of the page." : "Two Lanterns are joined by a part of the browser called WebRTC. This one doesn't have it, or it is switched off.", ui.fnt, C_INK) + 20;
+    }
+    if state == WireIs.Idle || state == WireIs.Ended {
+        if state == WireIs.Ended {
+            let why = _is.why == WireWhy.HungUp ? "You have hung up." : _is.why == WireWhy.Left ? "Your friend has hung up." : _is.why == WireWhy.Lost ? "The line broke. Perhaps one of you closed the page, or the network went away. Begin again with a new invitation."
+                : _is.why == WireWhy.NoWay ? "Your browsers did not find a way to each other. Many company and mobile networks don't let such lines through, and nothing can be done about that from here. In the same house, make sure that you are both on the same Wi-Fi; otherwise try \"somewhere else\", or another network."
+                : _is.why == WireWhy.Browser ? "This browser didn't manage it. Perhaps a setting or an extension forbids such lines." : _is.why == WireWhy.Version ? "Your two Lanterns are of different ages. Load the page again on both sides." : "The other side sent something that makes no sense, so the line was cut.";
+            y = ui.para(24, y, w, why, ui.bold, _is.why <= WireWhy.Left ? C_ACCENT_DARK : C_BAD) + 10;
+        } else { y = ui.para(24, y, w, "Write to each other, send files, play together. Your two browsers are joined directly: nobody is in between, there is no account, and nothing is kept anywhere.", ui.fnt, C_INK) + 10; }
+        your_name(y, w); y += 40;
+        if choice(y, w, "Invite somebody in the same house", "You are both on the same Wi-Fi. Nobody outside is asked anything.") { begin(WireDo.House); }
+        y += ui_para_height(w - 32, "You are both on the same Wi-Fi. Nobody outside is asked anything.", ui.fnt) + 48;
+        if choice(y, w, "Invite somebody somewhere else", WHERE) { begin(WireDo.World); }
+        y += ui_para_height(w - 32, WHERE, ui.fnt) + 50;
+        ui.label_in(rect(24, y, w, 20), "Has somebody sent you a link? Open it, or paste it here:", ui.fnt, C_INK, 0); y += 24;
+        if ui.field(rect(24, y, w, 30), &_paste, "Click here and press Ctrl+V") || _paste.buf.len > 20 { pasted(); }
+        y += 36;
+    }
+    if state == WireIs.Making || state == WireIs.Answering { y = ui.para(24, y, w, "Your browser is finding out how it can be reached.", ui.fnt, C_INK) + 10; }
+    if state == WireIs.Joining { y = ui.para(24, y, w, "The two browsers are trying to reach each other. This takes some seconds; after forty Tin Can gives up and says so.", ui.fnt, C_INK) + 10; }
+    if state == WireIs.Invited {
+        if (_is.flags & (WireFlag.World | WireFlag.Seen)) == WireFlag.World { y = ui.para(24, y, w, "Your browser couldn't find out its address from outside. This will probably work only in the same house.", ui.bold, C_BAD) + 8; }
+        y = step(y, w, "1", "Send this link to your friend, by mail or in a chat. It should be on your clipboard already. It holds the address of your browser, so give it to nobody else."); text_box(y, w); y += 42;
+        y = step(y, w, "2", "Your friend opens it, says yes, and gets a code to send back to you.");
+        y = step(y, w, "3", "Paste the code here:");
+        if ui.field(rect(58, y, w - 34, 30), &_paste, "Click here and press Ctrl+V") || _paste.buf.len > 20 { pasted(); }
+        y += 38;
+    }
+    if state == WireIs.Answered {
+        if _is.flags & WireFlag.Fresh { y = ui.para(24, y, w, "Your browser did not want to wait any longer, so the code from before is no longer good. Please send this new one.", ui.bold, C_BAD) + 8; }
+        y = step(y, w, "1", "Send this code back to your friend, the same way the link came. It should be on your clipboard already."); text_box(y, w); y += 42;
+        y = step(y, w, "2", "When your friend has pasted it, you are joined by yourselves. Don't let that wait too long, and leave this page open and in front.");
+    }
+    if _hint.len > 0 { y = ui.para(24, y, w, _hint, ui.bold, C_ACCENT_DARK) + 8; }
+    if state >= WireIs.Making && state <= WireIs.Joining { if ui.button(rect(24, y + 4, 100, 30), "Call it off") { wire_do(WireDo.HangUp); ui.again = true; } y += 44; }
+    return y + 4;
+}
+fn begin(how: WireDo) { let s = str_trim(_me.text()); let old = setting_get("tincan", ""); if s != old { setting_put("tincan", s); } free(old); _hint = ""; wire_do(how); _ui.again = true; }
+
+// ---- the conversation -------------------------------------------------------------------------------------------
+fn bubble_w(l: *Line, w: i32) -> i32 { let most = min(w * 3 / 4, 520); return min(most, _ui.fnt.width(l.text) + 26); }
+fn height(l: *Line, w: i32) -> i32 {
+    if l.w == w { return l.h; }
+    l.w = w; l.h = l.kind == Kind.News ? ui_para_height(w - 40, l.text, _ui.fnt) + 14 : l.kind == Kind.Mine || l.kind == Kind.Theirs ? ui_para_height(bubble_w(l, w) - 24, l.text, _ui.fnt) + 22 : 74;
+    return l.h;
+}
+fn card(l: *Line, y: i32, w: i32) {                       // a file or a game
+    let ui = _ui; let g = &ui.g; let mine = l.kind == Kind.FileOut || (l.kind == Kind.Play && l.id == 1); let cw = min(w - 20, 380); let x = mine ? w - cw - 10 : 10; var sb: StrBuf;
+    g.round(x, y, cw, 66, 9, C_FIELD); g.round_frame(x, y, cw, 66, 9, C_LINE);
+    icon(g, l.kind == Kind.Play ? "bluster" : ui_file_icon(l.text, false), x + 10, y + 13, 40);
+    let tx = x + 60; var right = x + cw - 10;
+    if l.go == Go.Asked && !mine {
+        if ui.button(rect(right - 56, y + 18, 56, 30), "No") { if l.kind == Kind.Play { say_id(Say.NotNow, 0); game_end(Go.No); } else { say_id(Say.No, l.id); in_end(Go.No); } }
+        else if ui.button_is(rect(right - 126, y + 18, 64, 30), l.kind == Kind.Play ? "Play" : "Take", true, true) { if l.kind == Kind.Play { say_id(Say.Yes, 0); play(1); } else { _then = 3; } }
+        right -= 134;
+    } else if l.kind == Kind.FileIn && l.go == Go.Done { if ui.button(rect(right - 108, y + 18, 108, 30), "Show me") { ui_run("files", "/home/Downloads"); } right -= 116; }
+    else if l.go <= Go.Going { if ui.button(rect(right - 64, y + 18, 64, 30), "Stop") { if l.kind == Kind.Play { say_id(Say.Stop, 0); game_end(Go.No); } else if mine { say_id(Say.Stop, l.id); out_end(Go.No); } else { say_id(Say.No, l.id); in_end(Go.No); } } right -= 72; }
+    g.text_fit(tx, y + 27, l.kind == Kind.Play ? "Bluster" : l.text, right - tx, ui.bold, C_INK);
+    if l.go == Go.Going && l.size > 0 {
+        let k = min(l.done, l.size); g.round(tx, y + 42, right - tx, 8, 4, C_PANEL); g.round(tx, y + 42, max(8, ((right - tx) as f64 * k / l.size) as i32), 8, 4, C_ACCENT);
+    } else {
+        if l.kind == Kind.Play { sb.add(l.go == Go.Asked ? mine ? "You asked for a match" : "asks for a match" : l.go == Go.Done ? "The match is on" : "No match this time"); }
+        else { ui_size(&sb, l.size); sb.add(l.go == Go.Asked ? mine ? ", waits for a yes" : "" : l.go == Go.Done ? mine ? ", arrived" : ", is in Downloads" : l.go == Go.No ? ", not sent" : ", did not arrive"); }
+        g.text_fit(tx, y + 47, sb.str(), right - tx, ui.fnt, C_DIM);
+    }
+    sb.free();
+}
+fn talk() {
+    let ui = _ui; let g = &ui.g; let w = ui.w; var sb: StrBuf; let foot = 46;
+    g.fill(0, 0, w, 44, C_PANEL); g.fill(0, 43, w, 1, C_LINE);
+    icon(g, "tincan", 10, 8, 28);
+    var x = w - 10; let on = _here;
+    x -= 84; if ui.button(rect(x, 7, 84, 30), "Hang up") { _then = 1; }
+    x -= 66; if ui.button_is(rect(x, 7, 60, 30), "Play", false, on && _game == null) { if say(Say.Play, "") { _game = line_new(Kind.Play, str_dup("")); _game.id = 1; _low = true; } }
+    x -= 66; if ui.button_is(rect(x, 7, 60, 30), "File…", false, on) { _then = 2; }
+    g.text_fit(46, 21, friend(), x - 56, ui.bold, C_INK);
+    if _is.flags & WireFlag.Weak { sb.add("silent for a moment…"); } else if !on { sb.add("is not in Tin Can"); } else if _is.rtt > 0 { format(&sb, "joined, ", _is.rtt, " ms there and back"); } else { sb.add("joined"); }
+    g.text_fit(46, 37, sb.str(), x - 56, ui.fnt, on && !(_is.flags & WireFlag.Weak) ? C_GOOD : C_BAD); sb.free();
+    let r = rect(0, 44, w, ui.h - 44 - foot); var all = 8; for l in _lines.items() { all += height(l, w - 12) + 6; }
+    if all != _all && _low { _pos = max(0, all - r.h); } _all = all;
+    let old = ui.scroll_begin(r, all, &_pos); var y = 8; let iw = w - 12;
+    for l in _lines.items() {
+        let h = height(l, iw);
+        if y + h > _pos && y < _pos + r.h {
+            if l.kind == Kind.News { ui.para(max(20, (iw - ui.fnt.width(l.text)) / 2), y + 4, iw - 40, l.text, ui.fnt, C_DIM); }
+            else if l.kind == Kind.Mine || l.kind == Kind.Theirs {
+                let mine = l.kind == Kind.Mine; let bw = bubble_w(l, iw); let bx = mine ? iw - bw - 8 : 8;
+                g.round(bx, y, bw, h - 6, 10, mine ? 0xFFBFE0FA : C_FIELD); g.round_frame(bx, y, bw, h - 6, 10, mine ? 0xFF9CC9EE : C_LINE); ui.para(bx + 12, y + 8, bw - 24, l.text, ui.fnt, C_INK);
+            } else { card(l, y, iw); }
+        }
+        y += h + 6;
+    }
+    ui.scroll_end(old); _low = _pos >= all - r.h - 4;
+    g.fill(0, ui.h - foot, w, foot, C_PANEL); g.fill(0, ui.h - foot, w, 1, C_LINE);
+    let go = ui.field(rect(10, ui.h - 38, w - 100, 30), &_said, on ? "Write something" : "Nobody would hear it"); let press = ui.button_is(rect(w - 82, ui.h - 38, 72, 30), "Send", true, on);
+    if (go || press) && on {
+        let s = wire_clean(_said.text(), TEXT_MOST);
+        if s.len == 0 { free(s); } else if say(Say.Text, s) { line_new(Kind.Mine, s); _said.set(""); _low = true; } else { free(s); news("The line is busy. Try again in a moment."); }
+        ui.focus = (&_said) as i32;
+    }
+}
+
+fn afterwards() {
+    let what = _then; _then = 0; if what == 0 { return; }
+    _ui.eat(); _ui.press = false; _ui.release = false;
+    if what == 1 && ui_ask(_ui, "Hang up?", "The line ends for both of you. For another one you need a new invitation.", "Hang up|Go on") == 0 { wire_do(WireDo.HangUp); }
+    if what == 2 { let p = ui_open_file(_ui, "Send a file", "/home", ""); if p.len > 0 { if _here { send_file(p); } free(p); } }
+    if what == 3 && _in.line != null && _in.line.go == Go.Asked { take_file(); }
+    _ui.again = true;
+}
+
+// ---- the window --------------------------------------------------------------------------------------------------
+fn to_front() -> i32 {                                    // there is one already: its window comes to the front
+    var w: [64]WinInfo; let n = min(sys(52, &w, 64), 64);
+    for i in 0..n { if str_starts(w[i].title[..], "Tin Can") { sys(53, w[i].id); } }
+    return 0;
+}
+fn main(args: []str) -> i32 {
+    _chat = wire_open("chat");
+    if _chat == Err.Exists { return to_front(); }
+    if _chat >= 0 { _files = wire_open("files"); }
+    var room: [2]i32; sys(48, &room);
+    let ui = ui_open("Tin Can", min(560, room[0] - 4), min(560, room[1] - 34), WinFlag.Centred | WinFlag.Resizable);
+    _ui = ui; ui.other = event; ui.idle = idle; ui.keep_open = true; _buf = new [WIRE_MOST]u8; _low = true;
+    let me = setting_get("tincan", ""); _me.set(me); free(me);
+    var top = 0; var high = 0;
+    loop {
+        if !ui.next() { break; }
+        if ui.ev.kind == Ev.Close {
+            if _is.state != WireIs.Joined || ui_ask(ui, "Hang up?", "The line to your friend ends when Tin Can is closed.", "Hang up|Go on") == 0 { break; }
+            ui.again = true; continue;
+        }
+        look();
+        ui.clear();
+        if _is.state == WireIs.Joined { talk(); ui.done(); afterwards(); continue; }
+        let band = ui.h < 400 ? 0 : 96; let r = rect(0, band, ui.w, ui.h - band); let g = &ui.g;
+        if band > 0 { let old = g.push_clip(rect(0, 0, ui.w, band)); picture(g, ui.w, band); g.clip = old; }
+        let old = ui.scroll_begin(r, high, &top); let was = high;
+        high = before(ui.w - 48 - (high > r.h ? 10 : 0)); ui.scroll_end(old);
+        if high != was { ui.again = true; }
+        ui.done();
+    }
+    out_end(Go.Broken); in_end(Go.Broken);
+    if _is.state > WireIs.Idle && _is.state < WireIs.Ended { wire_do(WireDo.HangUp); }
+    return 0;
+}
