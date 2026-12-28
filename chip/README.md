@@ -72,7 +72,7 @@ node tests/run.js chip/                           all tests
 
 The simulation does about one million ticks per second on an ordinary computer; the real chip would do 40 million. So the desktop takes a few minutes. The picture
 above is what the pretended screen shows after 147 million ticks, 3.7 seconds of the chip's time. And these two came a while later. For the first the script said
-`h.until_ms(7000); h.click(581, 15); h.wait(700); h.double(155, 222); h.wait(1500); h.type('12*34'); h.key('Enter'); h.wait(700); h.shot('calculator.png');`. In the second, Flit,
+`h.until_ms(7000); h.click(581, 15); h.wait(700); h.double(155, 222); h.wait(1500); h.type('12*34'); h.key('Enter'); h.wait(1500); h.shot('calculator.png');`. In the second, Flit,
 the JavaScript engine of Lantern, adds two numbers on the chip, with the same famous mistake as every other one.
 
 ![The calculator says that 12 times 34 is 408](calculator.png)
@@ -89,7 +89,7 @@ caused have to be the same, and when a program comes to its end, all registers a
 * numbers with a point: millions of hard cases, against JavaScript's own instead of the reference;
 * traps, user mode, interrupts, sleeping, instructions that write instructions;
 * real programs in Tallow, compiled by the project's compiler. Here only what they say and the pictures they draw are checked;
-* the real system from the card to the desktop and the calculator: 122 million instructions beside the reference, and at the end all 31 MB of its memory the same. The run with the terminal was made
+* the real system from the card to the desktop and the calculator: 106 million instructions beside the reference, and at the end all 31 MB of its memory the same. The run with the terminal was made
   without the reference;
 * our simulator against the one of Yosys, on this same chip;
 * for a few small parts there is a proof that they are right for all inputs. Numbers and proofs: [synth.md](synth.md).
