@@ -58,14 +58,16 @@ function single() { // host/cpu.js, but it stops before every instruction when `
 }
 var SREG = isa.ST.SREG >> 2, BUDGET = isa.ST.BUDGET >> 2;
 // opts as for Board. After start(pc), run(n) as for Board; it throws at the first difference. The two have separate memories: fill both with load().
+// With opts.board, something that has a diary (boot.js), only check() and compare() are used: what a device answers is then taken from the diary, and
+// opts.portOut does what devices do to the memory of the reference.
 function Follow(opts) {
   var self = this, answers = this.answers = [], given = opts.portIn || function () { return 0; };
-  this.board = new Board(Object.assign({}, opts, { portIn: function (p) { var v = given(p) | 0; answers.push(v); return v; }, portOut: function (p, v) {
+  this.board = opts.board || new Board(Object.assign({}, opts, { portIn: function (p) { var v = given(p) | 0; answers.push(v); return v; }, portOut: function (p, v) {
     var o = [p, v, null]; self.outs.push(o); if (opts.portOut) o[2] = opts.portOut(p, v);     // [address, bytes] if the device wrote into the memory
     if (o[2]) o[2] = [o[2][0], self.board.U8.slice(o[2][0] - isa.BASE, o[2][0] - isa.BASE + o[2][1])];
   } }));
   this.outs = [];
-  this.cpu = new (single())({ ram: this.board.ram, portIn: function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
+  this.cpu = new (single())({ ram: this.board.ram, portIn: opts.board ? function () { return self.value; } : function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: opts.board ? opts.portOut : function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
   function seen(ea) { if (ea < 4096) self.touched = true; }
   this.cpu.shadow = { rd: seen, wr: seen, hint: function () { } };
   this.touched = false;            // from here on the two may differ
@@ -87,12 +89,12 @@ function same(a, b) { return a === b || (a !== a && b !== b); }
 var f64 = new Float64Array(1), u64 = new BigUint64Array(f64.buffer);
 F.check = function () { // the diary since the last time
   var s = this.board.sim, n = s.get('entries'), c = this.cpu, M = c.M32, pcs = s.memory('log_pc'), ys = s.memory('log_y'), fys = s.memory('log_fy'), w0 = s.memory('log_why0'), w1 = s.memory('log_why1'), what = s.memory('log_what'), i, k, r;
-  for (i = 0; i < n; i++) {
+  for (i = this.skip | 0, this.skip = 0; i < n; i++) {
     k = what[i];
     if (pcs[i] !== c.pc >>> 0) throw this.differ('the reference is at ' + isa.hex(c.pc) + ', the chip at ' + isa.hex(pcs[i]) + (k & 256 ? ' (interrupt)' : ''));
     if (k & 256) { r = Number(w1[i] >> 32n) - 16; this.irqs++; if (!(M[SREG] & 1)) throw this.differ('an interrupt while they are off'); c.waiting = false; c.trap(16 + r, c.pc, 0, 0); continue; }
     this.last.push(c.pc); if (this.last.length > 100) this.last.splice(0, 80);
-    M[BUDGET] = 1e9; c.steps = 1; c.waiting = false; r = M[0]; var at = c.pc, w = M[(at - isa.BASE) >> 2];
+    this.value = ys[i] | 0; M[BUDGET] = 1e9; c.steps = 1; c.waiting = false; r = M[0]; var at = c.pc, w = M[(at - isa.BASE) >> 2];
     if ((w & 255) === 0x96 && w >> 13 === isa.SR.PENDING) c.pending = ys[i]; else c.pending = 1;
     c.interp(false); this.count++; if (this.touched) return;
     if (((w & 255) === 0x3B || (w & 255) === 0x47) && !(k & 128)) this.plain(w);
