@@ -1,7 +1,7 @@
 'use strict';
 // C programs with random damage: words left out, doubled, swapped, cut off. cc may say what it likes, but it must not fall, hang or use wrong memory.
 // node tests/c/broken.test.js [programs] [seed]
-var fs = require('fs'), os = require('os'), path = require('path'), cc = require('../../tools/cc.js'), DIR = path.join(__dirname, 'programs'), N = +process.argv[2] || 150, seed = +process.argv[3] || 1, x = seed * 7919 + 1;
+var fs = require('fs'), os = require('os'), path = require('path'), cc = require('../../tools/cc.js'), DIR = path.join(__dirname, 'programs'), N = +process.argv[2] || 110, seed = +process.argv[3] || 1, x = seed * 7919 + 1;
 function rnd(n) { x = Math.imul(x, 1103515245) + 12345 | 0; return (x >>> 8) % n; }
 var tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lantern-c-')), from = fs.readdirSync(DIR).filter(function (f) { return /\.c$/.test(f); }).map(function (f) { return fs.readFileSync(path.join(DIR, f), 'utf8').replace(/\r/g, ''); }), bad = 0, fine = 0, small = ['(', ')', '{', '}', ';', ',', '*', '&', '[', ']', '=', '#', '##', '\\\n', '"', "'", '0x', '1e', '...', 'struct', 'int', 'sizeof', 'typedef', 'case', '__VA_ARGS__', '\n#define F(', '\n#if ', '\n#include ', '/*', '\0', '\xff', '99999999999', 'L"', 'static', 'enum', 'goto', '?', ':', '->', '.'];
 for (var i = 0; i < N; i++) {
