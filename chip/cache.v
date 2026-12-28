@@ -139,7 +139,7 @@ module wick_data (
     3'd6: turned = {q[47:0], q[63:48]};
     default: turned = {q[55:0], q[63:56]};
   endcase
-  integer i;
+  integer i, j, k;
   reg [63:0] all;                // in the second round the first bytes are those of the first
   always @* begin
     for (i = 0; i < 8; i = i + 1) all[8 * i +: 8] = second && i + {29'd0, off} < 8 ? kept[8 * i +: 8] : turned[8 * i +: 8];
@@ -193,7 +193,7 @@ module wick_data (
   wire       rush = want_empty || state == DRAIN || held > 3'd1 || age == 3'd7;
   always @(posedge clk) begin
     if (push) begin
-      for (i = 0; i < 8; i = i + 1) if (strb[i]) qd[slot][8 * i +: 8] <= out[8 * i +: 8];
+      for (j = 0; j < 8; j = j + 1) if (strb[j]) qd[slot][8 * j +: 8] <= out[8 * j +: 8];
       qa[slot] <= here; qs[slot] <= same ? tail_s | strb : strb;
       tail_a <= here; tail_s <= same ? tail_s | strb : strb; tail <= slot;
     end
@@ -220,9 +220,9 @@ module wick_data (
   always @(posedge clk) begin
     q <= {odd[at[13:3]], even[at[13:3]]};
     label_q <= label[at[13:5]];
-    for (i = 0; i < 4; i = i + 1) begin
-      if (we0[i]) even[wa][8 * i +: 8] <= wd0[8 * i +: 8];
-      if (we1[i]) odd[wa][8 * i +: 8] <= wd1[8 * i +: 8];
+    for (k = 0; k < 4; k = k + 1) begin
+      if (we0[k]) even[wa][8 * k +: 8] <= wd0[8 * k +: 8];
+      if (we1[k]) odd[wa][8 * k +: 8] <= wd1[8 * k +: 8];
     end
     if (last || drop || state == CLEAR) label[state == CLEAR ? count : drop ? drop_line : here[13:5]] <= last ? {1'b1, here[31:14]} : 19'd0;
     if (go_on && !second) begin kept <= turned; ea2 <= ea[31:3] + 29'd1; end

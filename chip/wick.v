@@ -334,7 +334,6 @@ module wick (
   reg        turning;            // a switch has its number and has to add it up
   reg [31:0] turn_pc, turn_by;
   wire [31:0] turn_to = turn_pc + turn_by;
-  integer i;
   always @(posedge clk) begin
     // F -> D
     if (d_free) begin d_pc <= f_pc; d_ir <= f_word; end
