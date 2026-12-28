@@ -211,9 +211,9 @@ function build(modules, topName, params) {
         var w = widthOf(a.range), g = signal(prefix + id + '.' + a.n, w, a.s, 'temp');
         pre.push({ s: 'set', sig: g, lo: 0, w: w, e: SLICE(given[i], 0, w), late: false }); given[i] = g;
       });
-      ast.args.forEach(function (a, i) { put(a.n, { t: 'sig', sig: given[i], w: given[i].w, s: a.s }); });
-      ast.locals.forEach(function (l) { if (l.loop) return put(l.n, { t: 'loop' }); var g = signal(prefix + id + '.' + l.n, widthOf(l.range), l.s, 'temp'); put(l.n, { t: 'sig', sig: g, w: g.w, s: l.s }); });
-      put(e.n, { t: 'sig', sig: sig, w: sig.w, s: ast.s, ast: ast });
+      ast.args.forEach(function (a, i) { put(a.n, { t: 'sig', sig: given[i], w: given[i].w, s: a.s, from: lowest(a.range) }); });
+      ast.locals.forEach(function (l) { if (l.loop) return put(l.n, { t: 'loop' }); var g = signal(prefix + id + '.' + l.n, widthOf(l.range), l.s, 'temp'); put(l.n, { t: 'sig', sig: g, w: g.w, s: l.s, from: lowest(l.range) }); });
+      put(e.n, { t: 'sig', sig: sig, w: sig.w, s: ast.s, ast: ast, from: lowest(ast.range) });
       statement(ast.body, pre);
       while (keep.length) { var x = keep.pop(); names[x[0]] = x[1]; }
       return REF(sig);
