@@ -13,6 +13,16 @@ for (var i = 0; i < N; i++) {
   if (r.code === 0) fine++;
   if (r.error || (r.code !== 0 && !/error: /.test(r.out + r.log))) { bad++; fs.writeFileSync(path.join(__dirname, '../../build/broken' + i + '.c'), t.join(''), 'latin1'); console.log('program ' + i + ' (build/broken' + i + '.c): code ' + r.code + ' ' + (r.out + r.log).slice(0, 700)); }
 }
+// far too much of everything: an answer with a place, not a full stack or memory
+function R(s, n) { return s.repeat(n); }
+var K = 20000, deep = [R('(', K) + '1' + R(')', K), R('-(', K) + 'a' + R(')', K), 'a' + R('+a', K * 2), R('a=', K) + '0', R('f(', K) + '0' + R(')', K), R('p[', K) + '0' + R(']', K), R('({', K) + '1;' + R('})', K)].map(function (e) { return 'int f(int a) { int *p = &a; return ' + e + '; }'; }).concat([
+  'void f(int a) {' + R('switch (a) { case 1:', K) + R('}', K) + '}', 'int ' + R('(', K * 2) + 'x' + R(')', K * 2) + ';', R('struct {', K * 2) + 'int a; ' + R('} x;', K * 2), '#if ' + R('(', K) + '1' + R(')', K) + '\n#endif\nint x;', '#define F(x) x\nint x = ' + R('F(', K) + '1' + R(')', K) + ';',
+  '#define A0 1+1\n' + Array.from({ length: 40 }, function (x, i) { return '#define A' + (i + 1) + ' A' + i + '+A' + i + '\n'; }).join('') + 'int x = A40;', 'int a[100000000] = { [0 ... 99999999] = 1 };']), answered = 0;
+deep.forEach(function (t, i) {
+  var file = path.join(tmp, 'e.c'); fs.writeFileSync(file, t + '\n');
+  var r = cc.cc(['check', cc.here(file)], { ram: 256 << 20, limit: 20000, cwd: cc.here(tmp) }), s = r.out + r.log;
+  if (!r.error && (r.code === 0 || /:\d+:\d+: error: this /.test(s))) answered++; else { bad++; console.log('deep program ' + i + ': code ' + r.code + ' ' + s.slice(0, 300)); }
+});
 fs.rmSync(tmp, { recursive: true });
-console.log('damaged C programs: ' + (N - bad) + ' of ' + N + ' were answered properly (' + fine + ' had no mistake)');
+console.log('damaged C programs: ' + (N + deep.length - bad) + ' of ' + (N + deep.length) + ' were answered properly (' + fine + ' had no mistake, ' + answered + ' were nested deeply)');
 process.exitCode = bad ? 1 : 0;

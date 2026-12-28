@@ -1,14 +1,35 @@
 // What stands behind = : values for the parts of a variable, in the order in which they are written.
 import "cc/parse.tlw";
 
-struct CFill { first: *CInit, last: *CInit, count: i32, fixed: bool }      // count: elements of an array whose length is not given; fixed: for the memory of the program
+struct CFill { first: *CInit, last: *CInit, count: i32, end: i32, fixed: bool }        // count: elements of an array whose length is not given; end: of what has values; fixed: for the memory of the program
 impl CFill {
     fn add(self, off: i32, t: *CType, f: *CField) -> *CInit {
         let i = made::<CInit>(&tree);
         i.off = off; i.t = t.un; i.width = f != null ? f.width : -1; i.bit = f != null ? f.bit : 0;
         if self.last == null { self.first = i; } else { self.last.next = i; }
         self.last = i;
+        self.end = max(self.end, off + c_size(t));
         return i;
+    }
+    // A place gets its value a second time, { [1] = { 1, 2 }, [1] = { 3 } }: nothing of the first one is left.
+    fn forget(self, off: i32, size: i32, t: *CType, f: *CField) {
+        if off >= self.end || size <= 0 { return; }
+        let bits = f != null && f.width >= 0;
+        var i = self.first;
+        var inside = false;                          // it is a part of something that has a value as a whole
+        self.first = null; self.last = null;
+        while i != null {
+            let next = i.next;
+            let end = i.off + c_size(i.t);
+            if !(bits ? i.off == off && i.bit == f.bit && i.width == f.width : i.off >= off && end <= off + size) {
+                if i.off <= off && end >= off + size { inside = true; }
+                i.next = null;
+                if self.last == null { self.first = i; } else { self.last.next = i; }
+                self.last = i;
+            }
+            i = next;
+        }
+        if inside && c_agg(t) { self.add(off, c_array(CCHAR, size), null).text = many::<u8>(&keep, size); }
     }
     // The memory of a variable of the program with these values in it.
     fn store(self, y: *CSym, align: i32) {
@@ -40,6 +61,7 @@ impl CParser {
         return t;
     }
     fn _value(self, t: *CType, off: i32, f: *CFill, bits: *CField) {
+        c_deep(self.tok.pos, self.tok.col);
         if self.had == null {
             let unit = _chars(t);
             if unit != 0 {
@@ -105,7 +127,9 @@ impl CParser {
                     let at = self.tok;
                     let name = self._field_name();
                     if array { said().add("an array has no '.'"); c_fail(at.pos, at.col); }
+                    let was = i - 1;
                     i = _path_to(u, name);
+                    if chosen && t.k == CK.Union && i != was { f.forget(off, c_size(t), t, null); }
                     if i < 0 { said(); c_say_type(t); format(&said_buf, " has no '", name.s, "'"); c_fail(at.pos, at.col); }
                     if u.fields[i].name != name {     // inside of a struct without a name
                         self.ahead_name(&at);
@@ -121,6 +145,7 @@ impl CParser {
                     if !array { said().add("a struct has no '['"); c_fail(at.pos, at.col); }
                     i = self.int_const("the number in [ ]");
                     if self.eat(CT.Dots) { last = self.int_const("the number in [ ]"); }
+                    if last - i > 1000000 { said().add("this range is too long"); c_fail(at.pos, at.col); }
                     if i < 0 || i >= n || last >= n || last >= 0 && last < i { said().add("this is outside of the array"); c_fail(at.pos, at.col); }
                     self.need(CT.RBrack);
                 }
@@ -128,6 +153,7 @@ impl CParser {
                 if !deeper { self.need(CT.Eq); }
                 let et = array ? t.to : u.fields[i].t;
                 let at = off + (array ? i * es : u.fields[i].off);
+                if !deeper { f.forget(at, last > i ? (last - i + 1) * c_size(et) : c_size(et), et, array ? null : &u.fields[i]); }
                 let before = f.last;
                 self._part(et, at, f, array ? null : &u.fields[i], deeper);
                 if last > i { _again(f, before, last - i, es); i = last; }
@@ -143,7 +169,11 @@ impl CParser {
                 if self.had != null || !self.is(CT.RBrace) { said().add(n == 0 ? "there is no place for a value here" : "there are more values than places"); if self.had != null { x_fail(self.had); } self.fail(); }
                 return;
             }
-            self._part(array ? t.to : u.fields[i].t, off + (array ? i * es : u.fields[i].off), f, array ? null : &u.fields[i], false);
+            let et = array ? t.to : u.fields[i].t;
+            let at = off + (array ? i * es : u.fields[i].off);
+            let field = array ? null : &u.fields[i];
+            f.forget(at, c_size(et), et, field);
+            self._part(et, at, f, field, false);
             i++;
             chosen = true;
             if array && t.n < 0 { f.count = max(f.count, i); }
@@ -234,18 +264,21 @@ fn c_put(d: *Data, i: *CInit) {                      // one value into the memor
     if i.e == null { memcopy(d.bytes.ptr + i.off, i.text, i.text.len); return; }
     let e = i.e;
     let size = c_size(i.t);
-    if d.relocs.len > 0 { for var k = d.relocs.len - 1; k >= 0; k-- { let at = d.relocs.data[k].at; if at + 4 > i.off && at < i.off + size { d.relocs.remove(k); } } }        // the later value counts
+    let from = i.off + (i.width >= 0 ? i.bit >> 3 : 0);
+    let to = i.width >= 0 ? i.off + ((i.bit + i.width + 7) >> 3) : i.off + size;
+    if d.relocs.len > 0 { for var k = d.relocs.len - 1; k >= 0; k-- { let at = d.relocs.data[k].at; if at + 4 > from && at < to { d.relocs.remove(k); } } }        // the later value counts
     if i.width >= 0 {
         if e.k != CX.Num { _not_constant(e); }
         let mask = i.width == 64 ? Wide { lo: 0xFFFFFFFF, hi: 0xFFFFFFFF } : w_sub(w_shl(Wide { lo: 1 }, i.width), Wide { lo: 1 });
         let v = w_shl(Wide { lo: e.v.lo & mask.lo, hi: e.v.hi & mask.hi }, i.bit);
         let m = w_shl(mask, i.bit);
-        for k in 0..size {
+        for k in 0..min(to - i.off, 8) {
             let s = k * 8;
             let mb = k < 4 ? m.lo >> s : m.hi >> (s - 32);
             let vb = k < 4 ? v.lo >> s : v.hi >> (s - 32);
             d.bytes[i.off + k] = d.bytes[i.off + k] as u32 & ~mb | vb & mb;
         }
+        if i.bit + i.width > 64 { let up = 32 - i.bit; d.bytes[i.off + 8] = d.bytes[i.off + 8] as u32 & ~(mask.hi >> up) | (e.v.hi & mask.hi) >> up; }
         return;
     }
     if c_agg(i.t) {                                  // a (struct x){...}

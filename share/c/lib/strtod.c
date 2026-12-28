@@ -79,7 +79,7 @@ double __strtod(const char *s, char **end, int bits, int least, double most)
         n++;
         if (!point) exp++;
     }
-    if (!some) { p = s; goto done; }
+    if (!some) { p = s; minus = 0; goto done; }
     from = p;
     if ((*p | 32) == 'e') {
         const char *q = p + 1;
