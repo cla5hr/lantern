@@ -69,7 +69,7 @@ function run(img, opts) {
     if (wait === 0) return idle++ > 100000 ? finish(0) : 0;
     return finish(0); // nothing will ever happen: end of the script
   }
-  var idle = 0;
+  var idle = 0, pcm = opts.samples || new (require('./samples.js').Samples)(function () { return us() / 1000 + simTime; }), pcmOwned = pcm.s.map(function () { return false; });
   function finish(code) { if (result.code === null) result.code = code; cpu.stop = true; return 0; }
   cpu.onSys = function (n) {
     var a = M[1], b = M[2], c = M[3], d = M[4], e = M[5], v = 0, h, p, st;
@@ -109,6 +109,11 @@ function run(img, opts) {
         case 34: v = 0; break; case 35: v = 1; break; case 36: v = a === 0 ? (stdin.length || -10) : -2; break;
         case 37: p = file(text(a, b)); if (!fs.existsSync(p)) v = -1; else if (!fs.statSync(p).isDirectory()) v = -6; else cwd = path.posix.resolve(cwd, text(a, b)); break;
         case 38: p = Buffer.from(cwd).subarray(0, b); copy(p, a); v = p.length; break;
+        case 90: v = pcmOwned.indexOf(false); if (v >= 0) { pcmOwned[v] = true; pcm.open(v, a, b); } break;
+        case 91: v = pcm.write(a, bytes(b, c)); break;
+        case 92: pcm.level(a, b, c); break;
+        case 93: v = pcm.left(a); break;
+        case 94: pcm.drop(a); if (b) pcmOwned[a] = false; break;
         case 40: h = { w: a, h: b, title: text(c, d), px: get(a * b * 4) }; if (shadow) shadow.pages(h.px - B, (a * b * 4 + 7) & -8, 0); wins.push(h); v = wins.length - 1; queue.push([9, v, 0, 0, 0, 0, 0, 0], [13, v, 0, 0, 0, 0, 0, 0]); break;
         case 41: wins[a] = null; if (opts.shot && !shots) shots = 0; break;
         case 42: h = wins[a]; p = b - B >> 2; M[p] = h.px; M[p + 1] = h.w; M[p + 2] = h.h; M[p + 3] = h.w; break;
