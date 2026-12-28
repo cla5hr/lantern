@@ -7,6 +7,8 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><code>0 dependencies</code> &nbsp; <code>84,000 lines in its own language</code> &nbsp; <code>99 of 99 test programs pass</code> &nbsp; <code>1 HTML file, 7 MB</code></p>
 
+<p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
+
 ---
 
 ## Try it
