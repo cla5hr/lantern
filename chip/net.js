@@ -90,7 +90,10 @@ function build(modules, topName, params) {
     function find(x) { var f = names[x.n]; if (!f) fail(x, 'unknown name ' + x.n); return f; }
     function constant(e) { var v = value(e, null); if (!isK(v)) fail(e, 'this has to be a constant'); return isSigned(e) ? BigInt.asIntN(v.w, v.v) : v.v; }
     function int(e) { return Number(constant(e)); }
-    function widthOf(range) { if (!range) return 1; if (int(range.lo) !== 0) fail(range.hi, 'ranges have to end at 0'); return int(range.hi) + 1; }
+    function widthOf(range) { if (!range) return 1; return int(range.hi) - int(range.lo) + 1; }
+    function lowest(range) { return range ? int(range.lo) : 0; }   // [31:2]: the number of the last bit
+    function origin(e) { return (e.k === 'id' && find(e).from) || 0; }
+    function minus(n, k) { return k ? BIN('sub', n.w < 32 ? WIDEN(n, 32, false) : n, K(Math.max(n.w, 32), k)) : n; }
 
     // ---- how wide and whether signed something is by itself ----
     function size(e) {
@@ -136,12 +139,12 @@ function build(modules, topName, params) {
         case 'id': f = find(e); if (f.t === 'const') return WIDEN(K(f.w, f.v), w, s); if (f.t !== 'sig') fail(e, 'a whole memory can not be used'); return WIDEN(REF(f.sig), w, s);
         case 'at':
           if (e.a.k === 'id' && find(e.a).t === 'mem') { f = find(e.a).mem; return WIDEN({ op: 'rd', w: f.w, mem: f, a: value(e.i, pre) }, w, false); }
-          a = base(e.a, pre); n = value(e.i, pre);
+          a = base(e.a, pre); n = minus(value(e.i, pre), origin(e.a));
           if (isK(n)) return WIDEN(n.v < BigInt(a.w) ? SLICE(a, Number(n.v), 1) : K(1, 0), w, false);
           return WIDEN(SLICE(SHIFT('shr', a, n), 0, 1), w, false);
-        case 'part': a = base(e.a, pre); return WIDEN(SLICE(a, int(e.lo), int(e.hi) - int(e.lo) + 1), w, false);
+        case 'part': a = base(e.a, pre); return WIDEN(SLICE(a, int(e.lo) - origin(e.a), int(e.hi) - int(e.lo) + 1), w, false);
         case 'plus':
-          a = base(e.a, pre); b = int(e.w); n = value(e.lo, pre);
+          a = base(e.a, pre); b = int(e.w); n = minus(value(e.lo, pre), origin(e.a));
           if (isK(n)) return WIDEN(SLICE(a, Number(n.v), b), w, false);
           return WIDEN(SLICE(SHIFT('shr', a, n), 0, b), w, false);
         case 'cat': return WIDEN(CAT(e.list.map(function (x) { return value(x, pre); }).reverse()), w, false);
@@ -228,6 +231,7 @@ function build(modules, topName, params) {
         out.push({ s: 'write', mem: find(inner.a).mem, a: value(inner.i, out), lo: Number(lo.v), e: e }); return;
       }
       if (inner.k !== 'id') fail(to, 'too many [ ] on the left');
+      lo = minus(lo, origin(inner));
       sig = find(inner).sig;
       if (isK(lo)) { n = Number(lo.v); if (n + w > sig.w) fail(to, 'outside of ' + inner.n); out.push({ s: 'set', sig: sig, lo: n, w: w, e: e, late: late, line: to.line }); return; }
       mask = NOT(SHIFT('shl', WIDEN(K(w, -1), sig.w, false), lo));
@@ -275,7 +279,7 @@ function build(modules, topName, params) {
     function param(p, v) { var w = p.range ? widthOf(p.range) : v.w; define(p.n, { t: 'const', v: BigInt.asUintN(w, v.v), w: w, s: p.range ? p.s : v.s }, p); }
     m.params.forEach(function (p) { param(p, given[p.n] || { v: value(p.e, null).v, w: size(p.e), s: isSigned(p.e) }); });
     Object.keys(given).forEach(function (n) { if (!m.params.some(function (p) { return p.n === n; })) fail(null, m.name + ' has no parameter ' + n); });
-    m.ports.forEach(function (p) { var w = widthOf(p.range), g = signal(prefix + p.n, w, p.s, prefix === '' && p.dir === 'input' ? 'input' : 'wire'); define(p.n, { t: 'sig', sig: g, w: w, s: p.s, dir: p.dir }); if (prefix === '') net[p.dir + 's'].push(g); });
+    m.ports.forEach(function (p) { var w = widthOf(p.range), g = signal(prefix + p.n, w, p.s, prefix === '' && p.dir === 'input' ? 'input' : 'wire'); define(p.n, { t: 'sig', sig: g, w: w, s: p.s, dir: p.dir, from: lowest(p.range) }); if (prefix === '') net[p.dir + 's'].push(g); });
     items.forEach(function (x) { if (x.k === 'function') define(x.n, { t: 'fn', ast: x }, x); if (x.k === 'integer') define(x.n, { t: 'loop' }, x); });
     items.forEach(function (x) {
       if (x.k === 'localparam') param(x, { v: value(x.e, null).v, w: size(x.e), s: isSigned(x.e) });
@@ -286,7 +290,7 @@ function build(modules, topName, params) {
         g = { id: net.mems.length, name: prefix + x.n, w: w, depth: hi + 1, init: null }; net.mems.push(g); net.names[g.name] = g; define(x.n, { t: 'mem', mem: g }, x); return;
       }
       g = signal(prefix + x.n, w, x.s, 'wire'); if (x.init) g.init = SLICE(sized(x.init, Math.max(w, size(x.init)), isSigned(x.init), null), 0, w).v;
-      define(x.n, { t: 'sig', sig: g, w: w, s: x.s }, x);
+      define(x.n, { t: 'sig', sig: g, w: w, s: x.s, from: lowest(x.range) }, x);
     });
     items.forEach(function (x) {
       var body = [];
