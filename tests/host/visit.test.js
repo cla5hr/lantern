@@ -35,13 +35,15 @@ async function hostile() {
   check('hostile: a click made by a script keeps nothing', t.touched.length === 0 && !t.gone, t.touched);
   t.fire(t.button(/^Not now/), 'click');
   check('hostile: not now', /^You are visiting/.test(t.text()), t.text());
+  // when they ask again, a click comes in the very moment in which the buttons move, however busy this computer is
+  var bar = t.el('visit'), early = false; Object.defineProperty(bar, 'title', { set: function () { if (bar.asking && !early) { early = true; t.fire(t.button(/^Keep/), 'click'); } } });
   await H.wait(1200); check('hostile: and quiet for a while', /^You are visiting/.test(t.text()), t.text());
   check('hostile: the strip stays', !!t.el('visit') && t.doc.body.children[0] === t.el('visit') && t.el('screen').height <= 764, t.el('screen').height);
   // after a real click the clipboard may be written, like on any page; nothing else opens up
   t.fire(t.el('screen'), 'mousedown', { clientX: 100, clientY: 300 }); await H.wait(300);
   s = t.touched.filter(function (x) { return !/^clipboard /.test(x); }); check('hostile: a click opens nothing but the clipboard', s.length === 0 && t.touched.length > 0, s);
   await H.wait(3300); i = t.touched.length; await H.wait(500); check('hostile: and that only for a moment', t.touched.length === i);
-  await H.until(function () { return /^Keep/.test(t.text()); }, 6000); t.fire(t.button(/^Keep/), 'click'); check('hostile: a click just when the buttons move does not count', !t.gone && t.button(/^Keep/));
+  await H.until(function () { return early; }, 6000); check('hostile: a click just when the buttons move does not count', early && !t.gone && t.button(/^Keep/));
   await H.wait(600); t.fire(t.button(/^Keep/), 'click'); await H.until(function () { return t.gone; }, 4000);
   kept = Object.keys(t.session);
   check('hostile: keeping hands over the link itself, once', kept.length === 1 && t.session[kept[0]] === LINK, t.session);
