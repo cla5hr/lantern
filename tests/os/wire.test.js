@@ -8,7 +8,7 @@ var P = {}, files = {}; ['desktop', 'tincan', 'files', 'notice', 'editor'].forEa
 function check(what, ok, more) { if (ok) good++; else bad++; if (!ok || verbose) console.log((ok ? 'ok   ' : 'FAIL ') + what + (ok || more === undefined ? '' : ': ' + JSON.stringify(more).slice(0, 400))); }
 var air = new F.Air({ latency: 45 }), a = boot('a', 'chrome'), b = boot('b', 'firefox'), all = [a, b];
 function boot(name, style, wire) { var h = K.machine(P, { files: files, user: new K.Store(32768), wire: wire || W.create(air.cfg(style)), limit: 100000 }); h.name = name; h.wire = h.opts.wire; return h; }
-async function pass(ms) { for (var n = Math.ceil(ms / 5); n > 0; n--) { a.wait(5); b.wait(5); await air.pass(5); } }
+async function pass(ms) { for (var n = Math.ceil(ms / 5); n > 0; n--) { for (var h of all) h.wait(5); await air.pass(5); } }
 function shot(n) { shots++; if (dir) all.forEach(function (h) { h.shot(path.join(dir, 'wire-' + String(shots).padStart(2, '0') + '-' + n + '-' + h.name + '.png')); }); }
 function disk(h) { var s = h.user, d = Buffer.alloc(s.sectors * 512); s.chunks.forEach(function (c, i) { if (c) Buffer.from(c).copy(d, i * 65536); }); return mount(d, s.sectors / 8); }
 function slot(h) { for (var i = 0; i < 8; i++) if (h.wire.name(i) === 'bluster') return i; return -1; }
@@ -61,6 +61,10 @@ async function open(h, name) { h.key('Meta'); await pass(400); h.type(name); awa
 
   // ---- the end ----
   air.peers[0].cut(); await pass(8000); shot('silent'); check('a gap: still joined', a.wire.state() === 7); await pass(22000); shot('lost'); check('a gap that stays: said so', a.wire.state() === 8 && a.wire.why() === 3 && b.wire.state() === 8, [a.wire.state(), a.wire.why()]);
+  // ---- somebody whose first sight of Lantern is an invitation ----
+  a.wire.act(1); await pass(3500); var guest = W.create(air.cfg('chrome')), c; guest.invited(a.wire.text()); P['apps/welcome.lx'] = 'apps/welcome.tlw'; c = K.machine(P, { files: files, user: new K.Store(32768), wire: guest, limit: 100000 }); c.name = 'c'; all.push(c);
+  c.wait(3000); shot('first'); check('the first sight: Tin Can asks, and the tour does not cover it', await seek(c, 84, 250, 420, function () { return guest.state() > 1; }), guest.state());
+
   all.forEach(function (h) { check(h.name + ': nothing crashed', !h.halted && !h.output.some(function (l) { return /^crash|HALTED/.test(l); }), h.output.slice(-6)); check(h.name + ': disk in order', disk(h).problems.length === 0, disk(h).problems.slice(0, 3)); });
   console.log('two Lanterns: ' + good + ' of ' + (good + bad) + ' checks passed'); process.exitCode = bad ? 1 : 0;
 })().catch(function (e) { console.log('FAIL ' + e.stack); process.exitCode = 1; });

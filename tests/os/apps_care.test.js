@@ -79,5 +79,5 @@ t.check('it is off', t.h.power, [0, 0]); t.check('what the Daybook had not writt
 fs.readdirSync(path.join(__dirname, '../../apps')).concat('taper').forEach(function (n) { n = n.replace(/\.tlw$/, ''); if (!P['apps/' + n + '.lx'] && n !== 'desktop' && n !== 'notice') P['apps/' + n + '.lx'] = 'apps/calc.tlw'; });
 function ink(x, y, w, h) { for (var n = 0, j = y; j < y + h; j++) for (var i = x; i < x + w; i++) if ((t.h.pixel(i, j) & 0xFFFFFF) === 0x20242B) n++; return n; }
 t.start({ programs: P, width: 1280, height: 800 }); t.key('Escape'); t.h.click(58, 778); t.wait(500); t.shot('launcher-1280'); t.check('the last name at 1280 x 800', ink(18, 661, 86, 22) > 20, true);
-t.start({ programs: P, width: 800, height: 600 }); t.key('Escape'); t.h.click(58, 578); t.wait(500); t.shot('launcher-800'); t.check('and at 800 x 600', ink(288, 458, 86, 22) > 20, true);
+t.start({ programs: P, width: 800, height: 600 }); t.key('Escape'); t.h.click(58, 578); t.wait(500); t.shot('launcher-800'); t.check('and at 800 x 600', ink(198, 458, 86, 22) > 20, true);
 t.done();
