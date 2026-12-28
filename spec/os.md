@@ -39,6 +39,11 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x61 | W | wave: 0 square, 1 triangle, 2 saw, 3 noise, 4 sine |
 | 0x62 | W | volume 0–255 (0 stops) |
 | 0x63 | W | frequency in 1/16 Hz; takes effect immediately |
+| 0x64 | R, W | sound from samples: how many streams there are (16); writing chooses the one for the next five |
+| 0x65 | W | opens it: rate in Hz (1000–96000) \| kind << 24; kind 0 bytes (128 = silence), 1 sixteen bits, 2 sixteen bits, left and right. What waited is forgotten |
+| 0x66 | W | volume 0–255 \| place << 8 (0 left, 128 middle, 255 right); at once, for what is waiting too |
+| 0x67 | W, R | address of `{ptr, bytes}`: these samples are played after those that wait already. Then reading tells how many bytes were taken: all, or 0 when 30 seconds are waiting |
+| 0x68 | R, W | how many samples (pairs for kind 2) still wait; writing anything forgets them |
 | 0x90 | R, W | one of the pages that the browser outside can show in a window of ours (started by the helper in `relay/`), chosen with 0x92: length of its name, 0 = none; writing an address copies the name there |
 | 0x92 | R, W | how many such pages there are; writing a number, from 0, chooses the one for 0x90 |
 | 0x91 | W | address of six numbers and a list: bits (1 it is open, 2 its window has the keyboard, from bit 8 the number of the page), x, y, width, height on our screen, then how many rectangles follow (up to 24) that no window covers, each x, y, width, height. The browser lays the page over our screen, cut to these |
@@ -173,6 +178,11 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 68 | `file_watch(slot, path, len)` | FILES comes when something in this directory changes; four slots |
 | 69 | `desk_set(n, win)` | workspaces 0–2: n -1 asks → the shown one \| their number << 8; n, 0 shows it; n, win takes a window there |
 | 70 | `sound(voice, wave, volume, freq16)` | |
+| 90 | `pcm_open(rate, kind)` | → a stream of samples (port 0x65), -9 = all are taken. It ends with the program |
+| 91 | `pcm_write(stream, ptr, bytes)` | plays them after what waits already → bytes taken, all or 0 |
+| 92 | `pcm_level(stream, volume, place)` | 0–255 each, 128 = middle |
+| 93 | `pcm_left(stream)` | how many samples still wait |
+| 94 | `pcm_stop(stream, close)` | forgets what waits; close 1 also gives the stream back |
 | 71 | `power(mode)` | 0 off, 1 restart, 2 erase the user's disk and restart |
 | 72 | `win_zone(id, zone)` | puts a window at 1 left, 2 right half, 5, 6, 9, 10 a quarter (one of those + 4 above, + 8 below), 15 everything, 0 where it was, 16 closes it |
 | 73 | `win_rect(id, out: *[4]i32)` | x, y, width, height with its frame |

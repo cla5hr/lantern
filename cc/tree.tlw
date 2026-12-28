@@ -1,0 +1,382 @@
+// The tree of an expression. Every node has its type, and all conversions stand in it as nodes of
+// their own. What is constant is worked out right here, when the node is made.
+import "cc/types.tlw";
+
+enum CX {
+    Num,        // v
+    Flt,        // v: the bits of a double
+    Var,        // sym
+    Data,       // ir: something without a name in the memory of the program (a string)
+    Made,       // sym, list: a (struct x){...}: Inits that fill it, every time
+    Deref,      // *a
+    Field,      // a.field
+    Addr,       // &a, also an array or function that became a pointer
+    Cast,       // a as t
+    Neg, BitNot, Not,      // a
+    Mul, Div, Rem, Add, Sub, Shl, Shr, And, Xor, Or, Less, More, LessEq, MoreEq, Eq, Ne,     // a, b of one type (but for shifts)
+    PtrAdd,     // a + b * size, b: an int
+    PtrSub,     // (a - b) / size
+    AndAnd, OrOr,          // a, b
+    Cond,       // a ? b : c
+    Comma,      // a, b
+    Assign,     // a = b
+    Change,     // a = (a as t2) op b: op=, ++ and -- before
+    After,      // the same, but the value is the old one: ++ and -- behind
+    Call,       // a: a function or a pointer to one, list: arguments
+    Fun,        // fun: a function the compiler knows, list
+    VaArg,      // a: the place of the list
+    Block       // body: ({ ... }), a: its last expression
+}
+struct CNode {
+    k: u8, op: u8, fun: u8, t: *CType, pos: u32, col: i32,
+    a: *CNode, b: *CNode, c: *CNode,
+    v: Wide, size: i32, t2: *CType,
+    sym: *CSym, ir: *Sym, field: *CField, list: *CNode, next: *CNode, inits: *CInit, body: *CStmt
+}
+// One value for one place in something that is being filled.
+struct CInit { off: i32, t: *CType, bit: i32, width: i32, e: *CNode, text: str, next: *CInit }     // text: characters, if e is null
+
+fn x_node(k: i32, t: *CType, at: *CNode) -> *CNode { let n = made::<CNode>(&tree); n.k = k; n.t = t; if at != null { n.pos = at.pos; n.col = at.col; } return n; }
+fn x_at(k: i32, t: *CType, at: *CTok) -> *CNode { let n = made::<CNode>(&tree); n.k = k; n.t = t; n.pos = at.pos; n.col = at.col; return n; }
+fn x_fail(n: *CNode) { c_fail(n.pos, n.col); }
+fn _two(k: i32, t: *CType, a: *CNode, b: *CNode, at: *CNode) -> *CNode { let n = x_node(k, t, at); n.a = a; n.b = b; return n; }
+
+// ---- numbers --------------------------------------------------------------------------------
+fn c_fit(v: Wide, t: *CType) -> Wide {               // v as the type holds it, continued to 64 bits
+    match t.k {
+        CK.LLong, CK.ULLong => return v,
+        CK.Bool => return w_of(w_zero(v) ? 0 : 1),
+        CK.Char, CK.SChar => return w_of(v.lo as i8), CK.UChar => return Wide { lo: v.lo & 255 },
+        CK.Short => return w_of(v.lo as i16), CK.UShort => return Wide { lo: v.lo & 0xFFFF },
+    }
+    return c_uns(t) ? Wide { lo: v.lo } : w_of(v.lo as i32);
+}
+fn x_num(v: Wide, t: *CType, at: *CNode) -> *CNode { let n = x_node(CX.Num, t, at); n.v = c_fit(v, t); return n; }
+fn x_int(v: i32, at: *CNode) -> *CNode { return x_num(w_of(v), CINT, at); }
+fn x_flt(v: f64, t: *CType, at: *CNode) -> *CNode { let n = x_node(CX.Flt, t, at); let x = t.k == CK.Float ? (v as f32) as f64 : v; n.v = Wide { lo: f64_lo(x), hi: f64_hi(x) }; return n; }
+fn x_f64(n: *CNode) -> f64 { return f64_make(n.v.lo, n.v.hi); }
+fn _const(n: *CNode) -> bool { return n.k <= CX.Flt; }
+fn x_is_num(n: *CNode, v: i32) -> bool { return n.k == CX.Num && n.v.lo as i32 == v && n.v.hi as i32 == v >> 31; }
+fn _null(n: *CNode) -> bool {                        // a null pointer: 0 or (void *)0
+    if n.k == CX.Num && w_zero(n.v) { return c_int(n.t) || n.t.k == CK.Ptr && n.t.to == CVOID; }
+    return false;
+}
+
+// ---- values -------------------------------------------------------------------------------
+fn x_is_place(n: *CNode) -> bool {
+    match n.k {
+        CX.Var, CX.Data, CX.Made, CX.Deref => return true,
+        CX.Field => return x_is_place(n.a),
+    }
+    return false;
+}
+fn x_take(n: *CNode) {                               // its address is needed, so it can't live in a register
+    var x = n;
+    while x.k == CX.Field { x = x.a; }
+    if x.k == CX.Var || x.k == CX.Made { x.sym.taken = true; }
+}
+fn x_addr(n: *CNode, t: *CType) -> *CNode {          // the address of the place n
+    if n.k == CX.Deref { let r = x_node(CX.Cast, t, n); r.a = n.a; return n.a.t == t ? n.a : _fold_cast(r); }
+    x_take(n);
+    let r = x_node(CX.Addr, t, n);
+    r.a = n;
+    return r;
+}
+fn x_value(n: *CNode) -> *CNode {                    // arrays and functions become pointers
+    if n.t.k == CK.Array { return x_addr(n, c_ptr(n.t.to)); }
+    if n.t.k == CK.Func { return x_addr(n, c_ptr(n.t)); }
+    return x_promoted(n);
+}
+fn _fold_cast(n: *CNode) -> *CNode {
+    let a = n.a;
+    let t = n.t;
+    if a.k == CX.Num {
+        if c_float(t) { return x_flt(w_float(t.k == CK.Float ? w_sticky(a.v, !c_uns(a.t)) : a.v, !c_uns(a.t)), t, n); }
+        if c_int(t) || t.k == CK.Ptr { let r = x_num(a.v, t, n); return r; }
+    }
+    if a.k == CX.Flt {
+        if c_float(t) { return x_flt(x_f64(a), t, n); }
+        if t.k == CK.Bool { return x_num(w_of(x_f64(a) != 0.0 ? 1 : 0), t, n); }
+        if c_int(t) { return x_num(c_wide(t) || c_uns(t) && t.size == 4 ? w_from(x_f64(a), !c_uns(t)) : w_of(x_f64(a) as i32), t, n); }
+    }
+    return n;
+}
+fn x_as(a: *CNode, t: *CType) -> *CNode {            // a converted to t, no questions asked
+    let u = t.un;
+    if a.t.un == u { return a; }
+    let r = x_node(CX.Cast, u, a);
+    r.a = a;
+    return _fold_cast(r);
+}
+fn _numbers(a: *CNode, b: *CNode, op: str, at: *CNode) {
+    if !c_arith(a.t) || !c_arith(b.t) { said(); _pair_text(a, b, op); x_fail(at); }
+}
+fn _pair_text(a: *CNode, b: *CNode, op: str) { format(&said_buf, "'", op, "' doesn't work on "); c_say_type(a.t); said_buf.add(" and "); c_say_type(b.t); }
+const _OPS: []str = ["*", "/", "%", "+", "-", "<<", ">>", "&", "^", "|", "<", ">", "<=", ">=", "==", "!="];
+fn _compares(k: i32) -> bool { return k >= CX.Less && k <= CX.Ne; }
+
+// a op b for numbers. Both have the same type already (shifts: only the left one counts).
+fn _fold(k: i32, a: *CNode, b: *CNode, t: *CType, at: *CNode) -> *CNode {
+    if a.k == CX.Num && b.k == CX.Num {
+        let s = !c_uns(a.t);
+        let x = a.v;
+        let y = b.v;
+        var v: Wide;
+        var yes = false;
+        match k {
+            CX.Mul => { v = w_mul(x, y); } CX.Add => { v = w_add(x, y); } CX.Sub => { v = w_sub(x, y); }
+            CX.Shl => { v = w_shl(x, y.lo as i32); }
+            CX.Shr => { v = w_shr(x, c_wide(a.t) ? y.lo as i32 : (y.lo & 31) as i32, s); }
+            CX.And => { v = Wide { lo: x.lo & y.lo, hi: x.hi & y.hi }; } CX.Or => { v = Wide { lo: x.lo | y.lo, hi: x.hi | y.hi }; } CX.Xor => { v = Wide { lo: x.lo ^ y.lo, hi: x.hi ^ y.hi }; }
+            CX.Div, CX.Rem => {
+                if w_zero(y) { return null; }        // it stops the program, if it gets there
+                var r: Wide;
+                v = w_divide(x, y, s, &r);
+                if k == CX.Rem { v = r; }
+            }
+            CX.Less => { yes = w_less(x, y, s); } CX.More => { yes = w_less(y, x, s); } CX.LessEq => { yes = !w_less(y, x, s); } CX.MoreEq => { yes = !w_less(x, y, s); }
+            CX.Eq => { yes = w_same(x, y); } else => { yes = !w_same(x, y); }
+        }
+        if _compares(k) { v = w_of(yes ? 1 : 0); }
+        return x_num(v, t, at);
+    }
+    if a.k == CX.Flt && b.k == CX.Flt {
+        let x = x_f64(a);
+        let y = x_f64(b);
+        match k {
+            CX.Mul => return x_flt(x * y, t, at), CX.Div => return x_flt(x / y, t, at), CX.Add => return x_flt(x + y, t, at), CX.Sub => return x_flt(x - y, t, at),
+            CX.Less => return x_int(x < y ? 1 : 0, at), CX.More => return x_int(x > y ? 1 : 0, at), CX.LessEq => return x_int(x <= y ? 1 : 0, at),
+            CX.MoreEq => return x_int(x >= y ? 1 : 0, at), CX.Eq => return x_int(x == y ? 1 : 0, at), CX.Ne => return x_int(x != y ? 1 : 0, at),
+        }
+    }
+    return null;
+}
+fn _calc(k: i32, a: *CNode, b: *CNode, t: *CType, at: *CNode) -> *CNode {
+    let r = _fold(k, a, b, t, at);
+    if r != null { return r; }
+    if b.k == CX.Num {
+        if w_zero(b.v) && (k == CX.Add || k == CX.Sub || k == CX.Shl || k == CX.Shr || k == CX.Or || k == CX.Xor) { return a.t == t ? a : _two(k, t, a, b, at); }
+        if (k == CX.Div || k == CX.Rem) && w_zero(b.v) { said().add("division by zero"); c_warn(at.pos, at.col); }
+    }
+    // the constant to the right, and constants together: (a + 1) + 2
+    if a.k == CX.Num && (k == CX.Add || k == CX.Mul || k == CX.And || k == CX.Or || k == CX.Xor || k == CX.Eq || k == CX.Ne) { return _calc(k, b, a, t, at); }
+    if b.k == CX.Num && a.k == k && a.b.k == CX.Num && (k == CX.Add || k == CX.Mul || k == CX.And || k == CX.Or || k == CX.Xor) { return _calc(k, a.a, _fold(k, a.b, b, t, at), t, at); }
+    return _two(k, t, a, b, at);
+}
+fn _size_of(t: *CType, at: *CNode) -> i32 {          // for arithmetic with pointers
+    if t.k == CK.Void || t.k == CK.Func { return 1; }
+    let s = c_size(t);
+    if s < 0 && !c_vla(t) { said().add("the size of "); c_say_type(t); said_buf.add(" is not known here"); x_fail(at); }
+    return s;
+}
+fn x_size(t: *CType, at: *CNode) -> *CNode {         // sizeof, as a number or something worked out when the program runs
+    if !c_vla(t) { return x_num(w_of(_size_of(t, at)), CULONG, at); }
+    if t.n == -2 { let n = x_node(CX.Var, CULONG, at); n.sym = t.count; return n; }
+    return x_binary(CX.Mul, x_num(w_of(t.n), CULONG, at), x_size(t.to, at), at);
+}
+fn x_ptr_add(p: *CNode, i: *CNode, neg: bool, at: *CNode) -> *CNode {
+    let to = p.t.to;
+    var n = x_as(i, c_wide(i.t) ? CLONG : c_promote(i.t));
+    if neg { n = x_unary(CX.Neg, n, at); }
+    if c_vla(to) { let r = _two(CX.PtrAdd, p.t.un, p, x_binary(CX.Mul, n, x_as(x_size(to, at), CLONG), at), at); r.size = 1; return r; }
+    let size = _size_of(to, at);
+    if n.k == CX.Num {
+        if n.v.lo == 0 { return p; }
+        if p.k == CX.Num { return x_num(w_add(p.v, w_of(n.v.lo as i32 * size)), p.t.un, at); }
+        if p.k == CX.PtrAdd && p.b.k == CX.Num && p.t == p.t.un { let r = _two(CX.PtrAdd, p.t, p.a, x_int((p.b.v.lo as i32) * p.size + n.v.lo as i32 * size, at), at); r.size = 1; return r; }
+    }
+    let r = _two(CX.PtrAdd, p.t.un, p, n, at);
+    r.size = size;
+    return r;
+}
+fn x_binary(k: i32, x: *CNode, y: *CNode, at: *CNode) -> *CNode {       // everything but && || , = ?:
+    let a = x_value(x);
+    let b = x_value(y);
+    let op = _OPS[k - CX.Mul];
+    let pa = a.t.k == CK.Ptr;
+    let pb = b.t.k == CK.Ptr;
+    if pa || pb {
+        if k == CX.Add && pa && c_int(b.t) { return x_ptr_add(a, b, false, at); }
+        if k == CX.Add && pb && c_int(a.t) { return x_ptr_add(b, a, false, at); }
+        if k == CX.Sub && pa && c_int(b.t) { return x_ptr_add(a, b, true, at); }
+        if k == CX.Sub && pa && pb {
+            if !c_same(a.t.to, b.t.to) { said(); _pair_text(a, b, op); c_warn(at.pos, at.col); }
+            if c_vla(a.t.to) { return x_binary(CX.Div, x_as(_two(CX.Sub, CLONG, x_as(a, CLONG), x_as(b, CLONG), at), CLONG), x_as(x_size(a.t.to, at), CLONG), at); }
+            let r = _two(CX.PtrSub, CLONG, a, b, at);
+            r.size = _size_of(a.t.to, at);
+            if a.k == CX.Num && b.k == CX.Num && r.size > 0 { return x_num(w_of((a.v.lo - b.v.lo) as i32 / r.size), CLONG, at); }
+            return r;
+        }
+        if _compares(k) {
+            if pa && pb { if !_null(a) && !_null(b) && a.t.to.un != CVOID && b.t.to.un != CVOID && !c_same(a.t.to.un, b.t.to.un) { said().add("this compares different pointers: "); c_say_type(a.t); said_buf.add(" and "); c_say_type(b.t); c_warn(at.pos, at.col); } }
+            else if !c_int(pa ? b.t : a.t) { said(); _pair_text(a, b, op); x_fail(at); }
+            else if !_null(pa ? b : a) { said().add("this compares a pointer with a number"); c_warn(at.pos, at.col); }
+            return _calc(k, x_as(a, CULONG), x_as(b, CULONG), CINT, at);
+        }
+        said(); _pair_text(a, b, op); x_fail(at);
+    }
+    _numbers(a, b, op, at);
+    if k == CX.Rem || k >= CX.Shl && k <= CX.Or { if !c_int(a.t) || !c_int(b.t) { said(); _pair_text(a, b, op); x_fail(at); } }
+    if k == CX.Shl || k == CX.Shr {
+        let t = c_promote(a.t);
+        if b.k == CX.Num && b.v.lo >= (t.size * 8) as u32 { format(said(), "this shifts by ", b.v.lo as i32, " bits, but the number has only ", t.size * 8); c_warn(at.pos, at.col); }
+        return _calc(k, x_as(a, t), x_as(b, CINT), t, at);
+    }
+    let t = c_usual(a.t, b.t);
+    return _calc(k, x_as(a, t), x_as(b, t), _compares(k) ? CINT : t, at);
+}
+fn x_unary(k: i32, x: *CNode, at: *CNode) -> *CNode {    // Neg, BitNot, Not
+    let a = x_value(x);
+    if k == CX.Not {
+        if !c_scalar(a.t) { said().add("'!' doesn't work on "); c_say_type(a.t); x_fail(at); }
+        return x_not(a, at);
+    }
+    if !(k == CX.Neg ? c_arith(a.t) : c_int(a.t)) { format(said(), "'", k == CX.Neg ? "-" : "~", "' doesn't work on "); c_say_type(a.t); x_fail(at); }
+    let t = c_float(a.t) ? a.t.un : c_promote(a.t);
+    let b = x_as(a, t);
+    if b.k == CX.Num { return x_num(k == CX.Neg ? w_neg(b.v) : Wide { lo: ~b.v.lo, hi: ~b.v.hi }, t, at); }
+    if b.k == CX.Flt { return x_flt(-x_f64(b), t, at); }
+    let r = x_node(k, t, at);
+    r.a = b;
+    return r;
+}
+fn x_not(a: *CNode, at: *CNode) -> *CNode {
+    if a.k == CX.Num { return x_int(w_zero(a.v) ? 1 : 0, at); }
+    if a.k == CX.Flt { return x_int(x_f64(a) == 0.0 ? 1 : 0, at); }
+    let r = x_node(CX.Not, CINT, at);
+    r.a = a;
+    return r;
+}
+fn x_truth(n: *CNode) -> i32 { return n.k == CX.Num ? (w_zero(n.v) ? 0 : 1) : n.k == CX.Flt ? (x_f64(n) == 0.0 ? 0 : 1) : -1; }      // -1: not known yet
+fn x_test(x: *CNode, what: str) -> *CNode {          // something for if, while, &&, ?:
+    let a = x_value(x);
+    if !c_scalar(a.t) { format(said(), what, " needs a number or a pointer, not "); c_say_type(a.t); x_fail(x); }
+    return a;
+}
+fn x_logic(and: bool, x: *CNode, y: *CNode, at: *CNode) -> *CNode {
+    let a = x_test(x, and ? "'&&'" : "'||'");
+    let b = x_test(y, and ? "'&&'" : "'||'");
+    let v = x_truth(a);
+    if v >= 0 {
+        if (v == 0) == and { return x_int(v, at); }
+        let w = x_truth(b);
+        if w >= 0 { return x_int(w, at); }
+    }
+    return _two(and ? CX.AndAnd : CX.OrOr, CINT, a, b, at);
+}
+fn x_cond(x: *CNode, y: *CNode, z: *CNode, at: *CNode) -> *CNode {
+    let a = x_test(x, "'?'");
+    var b = x_value(y);
+    var c = x_value(z);
+    var t: *CType;
+    if c_arith(b.t) && c_arith(c.t) { t = c_usual(b.t, c.t); }
+    else if c_struct(b.t) && b.t.un == c.t.un { t = b.t.un; }
+    else if b.t.un == CVOID || c.t.un == CVOID { t = CVOID; }
+    else if b.t.k == CK.Ptr && _null(c) { t = b.t.un; }
+    else if c.t.k == CK.Ptr && _null(b) { t = c.t.un; }
+    else if b.t.k == CK.Ptr && c.t.k == CK.Ptr {
+        let q = b.t.to.q | c.t.to.q;
+        if b.t.to.un == CVOID || c.t.to.un == CVOID { t = c_ptr(c_qual(CVOID, q)); }
+        else {
+            if !c_same(b.t.to.un, c.t.to.un) { said().add("the two sides of ':' are different pointers: "); c_say_type(b.t); said_buf.add(" and "); c_say_type(c.t); c_warn(at.pos, at.col); }
+            t = c_ptr(c_qual(c_both(b.t.to, c.t.to), q));
+        }
+    }
+    else if b.t.k == CK.Ptr && c_int(c.t) || c.t.k == CK.Ptr && c_int(b.t) { said().add("a pointer on one side of ':' and a number on the other"); c_warn(at.pos, at.col); t = b.t.k == CK.Ptr ? b.t.un : c.t.un; }
+    else { said().add("the two sides of ':' don't fit together: "); c_say_type(b.t); said_buf.add(" and "); c_say_type(c.t); x_fail(at); }
+    if t != CVOID && !c_struct(t) { b = x_as(b, t); c = x_as(c, t); }
+    let v = x_truth(a);
+    if v >= 0 && t != CVOID { return v != 0 ? b : c; }
+    let r = _two(CX.Cond, t, a, b, at);
+    r.c = c;
+    return r;
+}
+// a as the value for something of type t: an argument, an assignment, a result.
+fn x_given(x: *CNode, t: *CType, what: str) -> *CNode {
+    let a = x_value(x);
+    let u = t.un;
+    if a.t.un == u && u.k != CK.Void { return a; }
+    if c_arith(u) && c_arith(a.t) { return x_as(a, u); }
+    if u.k == CK.Bool && a.t.k == CK.Ptr { return x_as(a, u); }
+    if u.k == CK.Ptr && a.t.k == CK.Ptr {
+        let p = u.to;
+        let q = a.t.to;
+        if _null(a) { return x_as(a, u); }
+        if (q.q & ~p.q & CQ.Const) != 0 && p.k != CK.Func { format(said(), what, " loses 'const': "); c_say_type(a.t); said_buf.add(" to "); c_say_type(t); c_warn(x.pos, x.col); }
+        else if p.un != CVOID && q.un != CVOID && !c_same(p.un, q.un) && !(c_int(p) && c_int(q) && p.un.size == 1 && q.un.size == 1) { format(said(), what, " mixes pointers: "); c_say_type(a.t); said_buf.add(" to "); c_say_type(t); c_warn(x.pos, x.col); }
+        return x_as(a, u);
+    }
+    if u.k == CK.Ptr && c_int(a.t) { if !_null(a) { format(said(), what, " makes a pointer from a number without a cast"); c_warn(x.pos, x.col); } return x_as(a, u); }
+    if c_int(u) && a.t.k == CK.Ptr { format(said(), what, " makes a number from a pointer without a cast"); c_warn(x.pos, x.col); return x_as(a, u); }
+    if c_struct(u) && c_struct(a.t) && c_same(u, a.t) { return a; }
+    format(said(), what, " needs "); c_say_type(t); said_buf.add(", not "); c_say_type(a.t); x_fail(x);
+    return null;
+}
+fn x_cast(x: *CNode, t: *CType, at: *CNode) -> *CNode {  // (t)x
+    let a = x_value(x);
+    let u = t.un;
+    var r: *CNode;
+    if u == CVOID { r = x_node(CX.Cast, CVOID, at); r.a = a; return r; }
+    if c_struct(u) && a.t.un == u { return a; }
+    if !c_scalar(u) || !c_scalar(a.t) || u.k == CK.Ptr && c_float(a.t) || c_float(u) && a.t.k == CK.Ptr { said().add("cannot make "); c_say_type(t); said_buf.add(" of "); c_say_type(a.t); x_fail(at); }
+    if a.t.un == u && x_is_place(a) { r = x_node(CX.Cast, u, at); r.a = a; return r; }        // no place any more
+    return x_as(a, u);
+}
+fn _writable(a: *CNode, at: *CNode) {
+    if !x_is_place(a) || a.t.k == CK.Func { said().add("this can't be changed: it is only a value"); x_fail(at); }
+    if (a.t.q & CQ.Const) != 0 { said().add("this can't be changed: it is const"); x_fail(at); }
+    if a.t.k == CK.Array { said().add("an array can't be assigned as a whole"); x_fail(at); }
+}
+fn x_assign(a: *CNode, b: *CNode, at: *CNode) -> *CNode {
+    _writable(a, at);
+    return _two(CX.Assign, a.t.un, a, x_given(b, a.t, "this assignment"), at);
+}
+fn x_change(k: i32, a: *CNode, y: *CNode, after: bool, at: *CNode) -> *CNode {      // a op= b, ++a, a++
+    _writable(a, at);
+    let b = x_value(y);
+    let r = _two(after ? CX.After : CX.Change, a.t.un, a, b, at);
+    r.op = k;
+    if a.t.k == CK.Ptr {
+        if !c_int(b.t) || k != CX.Add && k != CX.Sub { said(); _pair_text(a, b, _OPS[k - CX.Mul]); x_fail(at); }
+        r.b = x_as(b, c_wide(b.t) ? CLONG : c_promote(b.t));
+        r.t2 = a.t.un;
+        if c_vla(a.t.to) { r.b = x_binary(CX.Mul, r.b, x_as(x_size(a.t.to, at), CLONG), at); r.size = 1; }
+        else { r.size = _size_of(a.t.to, at); }
+        return r;
+    }
+    _numbers(a, b, _OPS[k - CX.Mul], at);
+    if (k == CX.Rem || k >= CX.Shl) && (!c_int(a.t) || !c_int(b.t)) { said(); _pair_text(a, b, _OPS[k - CX.Mul]); x_fail(at); }
+    let own = x_promoted(a).t;                       // a narrow bit field counts as an int
+    r.t2 = k == CX.Shl || k == CX.Shr ? c_promote(own) : c_usual(own, b.t);
+    r.b = x_as(b, k == CX.Shl || k == CX.Shr ? CINT : r.t2);
+    return r;
+}
+fn x_deref(x: *CNode, at: *CNode) -> *CNode {
+    let a = x_value(x);
+    if a.t.k != CK.Ptr { said().add("'*' needs a pointer, not "); c_say_type(a.t); x_fail(at); }
+    if a.k == CX.Addr && a.a.t == a.t.to { return a.a; }
+    let r = x_node(CX.Deref, a.t.to, at);
+    r.a = a;
+    return r;
+}
+fn x_field(a: *CNode, n: *CName, at: *CNode) -> *CNode {
+    if !c_struct(a.t) { format(said(), "'", n.s, "' is asked of something that is no struct but "); c_say_type(a.t); x_fail(at); }
+    if !a.t.un.done { c_say_nothing(a.t); x_fail(at); }
+    var off = 0;
+    let f = c_field(a.t, n, &off);
+    if f == null { said(); c_say_type(a.t); format(&said_buf, " has no '", n.s, "'"); x_fail(at); }
+    let r = x_node(CX.Field, c_qual(f.t, a.t.q), at);
+    r.a = a; r.field = f; r.size = off + f.off;
+    return r;
+}
+fn c_say_nothing(t: *CType) { said().add("what is in "); c_say_type(t); said_buf.add(" was never said"); }
+fn x_bits(n: *CNode) -> bool { return n.k == CX.Field && n.field.width >= 0; }
+// The promoted type of a bit field depends on how wide it is.
+fn x_promoted(n: *CNode) -> *CNode {
+    if x_bits(n) && c_int(n.t) {
+        let w = n.field.width;
+        if w < 32 || w == 32 && !c_uns(n.t) { return x_as(n, CINT); }
+        if w == 32 && !c_wide(n.t) { return x_as(n, CUINT); }
+    }
+    return n;
+}

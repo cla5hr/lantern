@@ -1,0 +1,187 @@
+// cc: the compiler for C, in Tallow. The compiler itself is in cc/, what is behind it in tlw/, its library in share/c.
+import "lib/cli.tlw";
+import "cc/unit.tlw";
+import "tlw/crash.tlw";
+
+const _USAGE = `usage: cc run FILE.c... [args...]        compile and start a program
+       cc build FILE.c... [-o OUT.lx]    make a program file
+       cc check FILE.c...                only look for mistakes
+       cc pre FILE.c                     show the text after the preprocessor
+       cc asm FILE.c... FUNCTION         show the instructions of a function
+options: -I DIR, -D NAME or -D NAME=VALUE, -U NAME, -o FILE,
+       -w (no warnings), --time, --stack BYTES, --plain (messages in the output),
+       --home DIR (the library, if not /sys/share/c)
+The library: /sys/share/c/include. Windows, sound: lantern.h, with an
+example in /sys/share/c/examples.
+`;
+
+var _cmd: str;
+var _files: Vec<str>;
+var _rest: []str;                                    // what follows the files
+var _out: str;
+var _map: str;
+var _stack: i32 = 1048576;
+var _time: bool;
+var _plain: bool;
+
+fn _say(a: str, b: str) { var sb: StrBuf; format(&sb, "cc: ", a, b, "\n"); if fail_out == 1 { print(sb.str()); } else { sys_write(2, sb.str()); } }
+fn _usage() { write_all(1, _USAGE); sys_exit(2); }
+fn _unknown(what: str, name: str) { var sb: StrBuf; format(&sb, "cc: there is no ", what, " \"", name, "\". Alone, cc tells what it can do.\n"); write_all(2, sb.str()); sys_exit(2); }
+fn _is_source(a: str) -> bool { return str_ends(a, ".c") || str_ends(a, ".C") || str_ends(a, ".i"); }
+fn _dir(d: str) { c_dirs.push(str_ends(d, "/") ? d : str_cat(d, "/")); }
+fn _options(args: []str) {
+    var i = 0;
+    while i < args.len {
+        let a = args[i];
+        i++;
+        if a.len > 1 && a[0] == '-' {
+            var v = a[2..];
+            let c = a[1];
+            let own = c == 'I' || c == 'D' || c == 'U' || (c == 'o' && a.len == 2) || a == "--stack" || a == "--home" || a == "--map";
+            if own && (a.len == 2 || c == '-') { if i == args.len { _usage(); } v = args[i]; i++; }
+            if a == "--" { _rest = args[i..]; return; }
+            if a == "--plain" { _plain = true; }
+            else if a == "--time" { _time = true; }
+            else if a == "--stack" { var ok = true; _stack = parse_int(v, &ok); if !ok || _stack < 4096 { _usage(); } }
+            else if a == "--home" { c_home = str_ends(v, "/") ? v : str_cat(v, "/"); }
+            else if a == "--map" { _map = v; }
+            else if a == "--noinline" { no_inline = true; }
+            else if c == 'I' { _dir(v); } else if c == 'D' { c_define(v); } else if c == 'U' { c_undefine(v); }
+            else if c == 'o' { _out = v; }
+            else if a == "-w" { c_quiet = true; }
+            else if a == "-E" { _cmd = "pre"; }
+            else if c == 'O' || c == 'W' || c == 'g' || c == 'l' || c == 'f' || c == 'm' || str_starts(a, "-std=") || a == "-pedantic" || a == "-ansi" || a == "-pipe" {}      // means nothing here
+            else if a == "-c" { _say("-c: there are no object files here. Give all .c files at once: cc build a.c b.c -o x.lx", ""); sys_exit(2); }
+            else { _unknown("option", a); }
+            continue;
+        }
+        if _is_source(a) { _files.push(a); if _cmd.len == 0 { _cmd = "run"; } continue; }
+        if _cmd.len == 0 { _cmd = a; continue; }
+        if _files.len > 0 && (_cmd == "run" || _cmd == "asm") { _rest = args[i - 1..]; return; }
+        _files.push(a);
+    }
+}
+fn _program_name() -> str {
+    var n = path_name(_out.len > 0 ? _out : _files.data[0]);
+    let k = str_rfind_char(n, '.');
+    return k > 0 ? n[..k] : n;
+}
+fn _compile(out: *StrBuf) -> Made {
+    let t0 = time_ms();
+    c_init();
+    let m = c_program(_files.items(), _program_name(), _stack, out);
+    if _time { var sb: StrBuf; format(&sb, files.len, " files, ", funcs.len, " functions, ", time_ms() - t0, " ms\n"); sys_write(2, sb.str()); }
+    return m;
+}
+fn _build() {
+    var data: StrBuf;
+    want_places = _map.len > 0;
+    let m = _compile(&data);
+    if _out.len == 0 { _out = str_cat(_program_name(), ".lx"); }
+    let e = file_write(_out, data.str());
+    if e < 0 { var sb: StrBuf; format(&sb, _out, ": "); _say(sb.str(), err_text(e)); sys_exit(1); }
+    if _map.len > 0 { _write_map(); }
+    println(_out, ": ", m.code, " bytes code, ", m.data, " data, ", m.bss, " bss");
+}
+fn _run() {
+    var data: StrBuf;
+    want_places = true;
+    _compile(&data);
+    var path: StrBuf;
+    format(&path, "/tmp/", _program_name(), ".lx");
+    var e = file_write(path.str(), data.str());
+    if e >= 0 { data.free(); keep.free(); tree.free(); e = proc_spawn(path.str(), _rest, 0, 1); }
+    if e < 0 { var sb: StrBuf; format(&sb, path.str(), ": "); _say(sb.str(), err_text(e)); sys_exit(1); }
+    let code = proc_wait(e);
+    if code == 101 { crash_lib = c_home; crash_where(e, path.str()); }
+    sys_exit(code);
+}
+fn _write_map() {                                    // functions and lines, for tools/cc.js
+    var sb: StrBuf;
+    sb.add("[");
+    var k = 0;
+    for i, &r in routines.items() {
+        format(&sb, i > 0 ? ",\n" : "", "{\"name\":\"", r.name, "\",\"off\":", r.at, ",\"size\":", r.size, ",\"frame\":", r.frame, ",\"ra\":", r.ra, ",\"lines\":[");
+        var some = false;
+        while k < lines_at.len && lines_at.data[k].at < r.at + r.size {
+            let l = &lines_at.data[k];
+            format(&sb, some ? "," : "", "[", l.at - r.at, ",\"", place_files[l.file], "\",", l.line, "]");
+            some = true;
+            k++;
+        }
+        sb.add("]}");
+    }
+    sb.add("]");
+    file_write(_map, sb.str());
+}
+fn _preprocess() {
+    c_init();
+    let f = c_load(_files.data[0]);
+    if f == null { format(said(), "cannot find '", _files.data[0], "'"); c_fail(0, 0); }
+    pp_begin(f);
+    var o: StrBuf;
+    var t: CTok;
+    var line = 0;
+    loop {
+        pp_next(&t);
+        if t.kind == CT.Eof { break; }
+        if c_line(t.pos) != line { o.add("\n"); line = c_line(t.pos); } else if (t.fl & (CFl.Space | CFl.First)) != 0 || o.len > 0 && o.data[o.len - 1] != ' ' { o.add(" "); }
+        o.add(t.text());
+        if o.len > 60000 { write_all(1, o.str()); o.clear(); }
+    }
+    o.add("\n");
+    write_all(1, o.str());
+}
+
+fn _work() {
+    match _cmd {
+        "build" => _build(),
+        "run" => _run(),
+        "check" => { c_init(); c_look(_files.items()); if !_plain { println(_files.data[0], _files.len > 1 ? " and the others are fine" : " is fine"); } }
+        "pre" => _preprocess(),
+        "names" => {                                 // what a file has for others: tools/cindex.js makes the index of the library with it
+            c_init();
+            c_unit(_files.data[0], true);
+            for y in c_outside.items() { if y.ir.func != null || y.ir.data != null { print(" ", y.name.s); } }
+            println();
+        }
+        "asm" => {
+            if _rest.len == 0 { _usage(); }
+            shown = _rest[0];
+            var data: StrBuf;
+            _compile(&data);
+            if !shown_any { _say(shown, " is not in the program: unknown, never called, or built into its callers (--noinline keeps them apart)"); sys_exit(1); }
+        }
+        else => _usage(),
+    }
+}
+// Calls f with a stack of its own, from low to high: expressions and statements may go deep.
+asm fn _on_stack(low: i32, high: i32, f: fn()) {
+    lw t0, 0(tp)
+    sw sp, -4(a1)
+    sw ra, -8(a1)
+    sw t0, -12(a1)
+    addi sp, a1, -16
+    sw a0, 0(tp)
+    callr a2
+    lw t0, 4(sp)
+    sw t0, 0(tp)
+    lw ra, 8(sp)
+    lw sp, 12(sp)
+    ret
+}
+const _DEEP = 4194304;
+fn main(args: []str) -> i32 {
+    _options(args);
+    if _cmd.len == 0 || _cmd == "help" { _usage(); }
+    match _cmd { "run", "build", "check", "asm", "pre", "names" => {} else => _unknown("command", _cmd), }
+    if _files.len == 0 { _usage(); }
+    if c_home.len == 0 { c_home = file_exists("share/c/lib/index") && file_exists("os/kernel.tlw") ? "share/c/" : "/sys/share/c/"; }
+    if _plain || _cmd == "check" { fail_out = 1; }
+    fail_tint = !_plain && sys(35) != 1 && pipe_mark(fail_out, -1) > 0;      // process 1: tools/cc.js, which has no pipes
+    let p = rt_pages(_DEEP);
+    if p == null { _work(); return 0; }
+    mem_hint(p, _DEEP, 1);
+    _on_stack(p as i32 + 4096, p as i32 + _DEEP, _work);
+    return 0;
+}

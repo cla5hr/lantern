@@ -1,7 +1,7 @@
 'use strict';
 // The page around the machine: canvas, input, sound, persistence. Conservative JavaScript:
 // it has to run in Moth too.
-var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, Cpu = require('./cpu.js').Cpu;
+var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, Cpu = require('./cpu.js').Cpu, Samples = require('./samples.js').Samples;
 var CURSORS = ['default', 'text', 'pointer', 'move', 'nwse-resize', 'wait', 'ew-resize', 'ns-resize', 'none', 'nesw-resize'];
 var CODES = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, Delete: 127, ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Home: 260, End: 261, PageUp: 262, PageDown: 263, Insert: 264, Shift: 265, Control: 266, Alt: 267, Meta: 268, PrintScreen: 269, ContextMenu: 270 };
 for (var fk = 1; fk <= 12; fk++) CODES['F' + fk] = 270 + fk;
@@ -92,8 +92,9 @@ function openStore(name, sectors, ready) {
   };
 }
 
-function Sound() { this.ctx = null; this.v = []; }
+function Sound() { this.ctx = null; this.v = []; this.samples = new Samples(function () { return performance.now(); }); }
 Sound.prototype.unlock = function () {
+  this.samples.unlock(window.AudioContext || window.webkitAudioContext);
   if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
   var A = window.AudioContext || window.webkitAudioContext; if (!A) return;
   try { this.ctx = new A(); } catch (e) { return; }
@@ -141,7 +142,7 @@ function start(cfg) {
       onFrameBuffer: function (addr, w, h) { image = new ImageData(new Uint8ClampedArray(machine ? machine.cpu.buffer : mem, addr - 65536, w * h * 4), w, h); },
       onPresent: function (x, y, w, h) { if (!seen && image && !plain()) { seen = true; cfg.status(''); } if (image) ctx.putImageData(image, 0, 0, x, y, w, h); },
       onCursor: function (n) { shape = n; canvas.style.cursor = CURSORS[n] || 'default'; },
-      onSound: function (v, w, a, f) { sound.set(v, w, a, f); },
+      onSound: function (v, w, a, f) { sound.set(v, w, a, f); }, samples: sound.samples,
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
       onPower: function (mode) { if (mode !== 1 && cfg.wire) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
@@ -331,7 +332,7 @@ function start(cfg) {
   var down = {}; // keys held: let go of them when the page loses the keyboard, nobody tells us later
   window.addEventListener('blur', function () { for (var c in down) send(2, +c, 0, 0); down = {}; });
   // Another tab is in front: games pause and fall silent as if their window had lost the keyboard.
-  document.addEventListener('visibilitychange', function () { send(10, document.hidden ? 1 : 0, 0, 0); });
+  document.addEventListener('visibilitychange', function () { sound.samples.sleep(document.hidden); send(10, document.hidden ? 1 : 0, 0, 0); });
   // A finger is a mouse: a tap clicks, holding it still is the right button, moving drags, two fingers scroll.
   var finger = null, tapped = [0, 0, 0];
   function middle(l) { var p = pos(l[0]), q = l.length > 1 ? pos(l[1]) : p; return [(p[0] + q[0]) >> 1, (p[1] + q[1]) >> 1]; }

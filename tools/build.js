@@ -72,7 +72,9 @@ function load(all) { // what a host needs to start the machine
   var files = all.slice(1).map(function (p) { return { path: p.dest, data: fs.readFileSync(p.base + '.bin') }; });
   walk(abs('web'), 'web/', files); walk(abs('share'), 'share/', files);
   walk(abs('lib'), 'share/tallow/lib/', files); walk(abs('tlw'), 'share/tallow/tlw/', files); // the sources, for the compiler on the machine
-  if (fs.existsSync(abs('bin/tlw.tlw'))) files.push({ path: 'share/tallow/bin/tlw.tlw', data: fs.readFileSync(abs('bin/tlw.tlw')) });
+  walk(abs('cc'), 'share/tallow/cc/', files);
+  ['tlw', 'cc'].forEach(function (n) { var f = abs('bin/' + n + '.tlw'); if (fs.existsSync(f)) files.push({ path: 'share/tallow/bin/' + n + '.tlw', data: fs.readFileSync(f) }); });
+  walk(abs('doom'), 'share/doom/', []).forEach(function (f) { if (!/check\.c$/.test(f.path)) files.push(f); });      // our part of Doom, to build it on the machine
   if (fs.existsSync(abs('share/tallow/tutorial.html'))) files.push({ path: 'web/almanac.example/tutorial.html', data: fs.readFileSync(abs('share/tallow/tutorial.html')) });
   return { kernel: { bin: bin, codeBytes: m.codeBytes, bss: m.bss, entry: m.entry }, system: systemImage(files) };
 }
@@ -92,7 +94,9 @@ function build(opts, done) {
     done(null, img, all);
   });
 }
-module.exports = { build: build, programs: programs, ROOT: ROOT };
+// One program, compiled only if something of it has changed -> its name without .bin and .json
+function single(src) { var p = programs().filter(function (q) { return q.src === src; })[0]; if (!fresh(p, toolStamp())) one(p); return p.base; }
+module.exports = { build: build, programs: programs, single: single, ROOT: ROOT };
 if (require.main === module) {
   var argv = process.argv.slice(2);
   if (argv[0] === '--one') { try { one(programs().filter(function (p) { return p.src === argv[1]; })[0]); } catch (e) { console.error(e.name === 'CompileError' || /^(link|asm|.*: )/.test(e.message) ? e.message : e.stack); process.exit(1); } }

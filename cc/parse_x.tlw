@@ -1,0 +1,435 @@
+// The grammar of C: expressions.
+import "cc/parse.tlw";
+
+// Functions the compiler makes itself. From Clz on they exist only as __builtin_...
+enum CF { None, Memcpy, Memmove, Memset, Fabs, Fabsf, Sqrt, Sqrtf, Floor, Floorf, Ceil, Ceilf, Trunc, Truncf, Rint, Rintf, Abs,
+    Clz, Clzl, Ctz, Ctzl, Popcount, Mulh, Mulhu, F64Lo, F64Hi, F64Make, Trap, Unreachable, Bswap32, Bswap16, Fmin, Fmax, StackPointer, Syscall }
+const _FUNS: []str = ["", "memcpy", "memmove", "memset", "fabs", "fabsf", "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "rint", "rintf", "abs",
+    "clz", "clzl", "ctz", "ctzl", "popcount", "__mulh", "__mulhu", "__f64_lo", "__f64_hi", "__f64_make", "trap", "unreachable", "bswap32", "bswap16", "__fmin", "__fmax", "__stack_pointer"];
+// For each: the result and the arguments. v nothing, p void *, q const void *, i int, u unsigned, z size_t, d double, f float
+const _KINDS: []str = ["", "ppqz", "ppqz", "ppiz", "dd", "ff", "dd", "ff", "dd", "ff", "dd", "ff", "dd", "ff", "dd", "ff", "ii",
+    "iu", "iz", "iu", "iz", "iu", "iii", "uuu", "ud", "ud", "duu", "v", "v", "uu", "uu", "ddd", "ddd", "u"];
+fn _kind(c: i32) -> *CType {
+    match c { 'v' => return CVOID, 'p' => return c_ptr(CVOID), 'q' => return c_ptr(c_qual(CVOID, CQ.Const)), 'i' => return CINT, 'u' => return CUINT, 'z' => return CULONG, 'd' => return CDOUBLE, }
+    return CFLOAT;
+}
+fn c_funs_init() {
+    var sb: StrBuf;
+    for i in 1.._FUNS.len {
+        if i < CF.Clz { c_name(_FUNS[i]).fun = i; }
+        sb.clear();
+        if _FUNS[i][0] != '_' { sb.add("__builtin_"); }
+        sb.add(_FUNS[i]);
+        let n = c_name(keep.dup(sb.str()));
+        n.fun = i;
+    }
+}
+fn _builtin(t: *CTok) -> i32 {                       // number of a function that needs no declaration
+    let n = t.name();
+    return n.fun != 0 && n.sym == null && str_starts(n.s, "__") ? n.fun : 0;
+}
+
+impl CParser {
+    fn int_const(self, what: str) -> i32 { let e = self.const_expr(what); if e.v.hi as i32 != e.v.lo as i32 >> 31 { format(said(), what, " is far too large"); x_fail(e); } return e.v.lo as i32; }
+    fn const_expr(self, what: str) -> *CNode {       // a whole number that is known now
+        let e = x_value(self.cond());
+        if e.k != CX.Num || !c_int(e.t) { format(said(), what, " must be a constant whole number"); x_fail(e); }
+        return e;
+    }
+    fn expr(self) -> *CNode {
+        var a = self.assign();
+        while self.is(CT.Comma) {
+            let at = self.tok;
+            self.next();
+            let b = x_value(self.assign());
+            let r = x_at(CX.Comma, b.t, &at);
+            r.a = a; r.b = b;
+            a = r;
+        }
+        return a;
+    }
+    fn assign(self) -> *CNode {
+        let a = self.cond();
+        let k = self.tok.kind as i32;
+        if k < CT.Eq || k > CT.OrEq { return a; }
+        let at = x_at(CX.Num, CINT, &self.tok);
+        self.next();
+        let b = self.assign();
+        if k == CT.Eq { return x_assign(a, b, at); }
+        return x_change(k - CT.MulEq + CX.Mul, a, b, false, at);
+    }
+    fn cond(self) -> *CNode {
+        let a = self.binary(1);
+        if !self.is(CT.Quest) { return a; }
+        let at = x_at(CX.Num, CINT, &self.tok);
+        self.next();
+        if self.eat(CT.Colon) {                      // a ?: b
+            let y = self.hidden(x_value(a).t.un);
+            let v = x_at(CX.Var, y.t, &self.tok);
+            v.sym = y;
+            let first = x_assign(v, a, at);
+            return x_cond(first, v, self.cond(), at);
+        }
+        let b = self.expr();
+        self.need(CT.Colon);
+        return x_cond(a, b, self.cond(), at);
+    }
+    fn binary(self, least: i32) -> *CNode {
+        var a = self.unary();
+        loop {
+            let k = self.tok.kind as i32;
+            let p = c_prec(k);
+            if p < least || p == 0 { return a; }
+            let at = x_at(CX.Num, CINT, &self.tok);
+            self.next();
+            let b = self.binary(p + 1);
+            if k == CT.AndAnd || k == CT.OrOr { a = x_logic(k == CT.AndAnd, a, b, at); }
+            else { a = x_binary(k - CT.Star + CX.Mul, a, b, at); }
+        }
+    }
+    fn unary(self) -> *CNode {
+        let k = self.tok.kind as i32;
+        let at = x_at(CX.Num, CINT, &self.tok);
+        match k {
+            CT.Inc, CT.Dec => { self.next(); return x_change(k == CT.Inc ? CX.Add : CX.Sub, self.unary(), x_int(1, at), false, at); }
+            CT.And => {
+                self.next();
+                let a = self.unary();
+                if a.t.k == CK.Func { return x_value(a); }
+                if !x_is_place(a) { said().add("'&' needs something that lies in memory, not a value"); x_fail(at); }
+                if x_bits(a) { said().add("a bit field has no address"); x_fail(at); }
+                return x_addr(a, c_ptr(a.t));
+            }
+            CT.Star => { self.next(); return x_deref(self.unary(), at); }
+            CT.Plus => { self.next(); let a = x_value(self.unary()); if !c_arith(a.t) { said().add("'+' doesn't work on "); c_say_type(a.t); x_fail(at); } return x_as(a, c_float(a.t) ? a.t.un : c_promote(a.t)); }
+            CT.Minus => { self.next(); return x_unary(CX.Neg, self.unary(), at); }
+            CT.Tilde => { self.next(); return x_unary(CX.BitNot, self.unary(), at); }
+            CT.Not => { self.next(); return x_unary(CX.Not, self.unary(), at); }
+            CT.Extension => { self.next(); return self.unary(); }
+            CT.Sizeof, CT.Alignof => {
+                self.next();
+                var t: *CType;
+                if self.is(CT.LParen) && self.is_type(self.peek()) {
+                    self.next();
+                    t = self.type_name();
+                    self.need(CT.RParen);
+                    if self.is(CT.LBrace) { t = self.postfix(self.compound(t, at)).t; }
+                }
+                else { let e = self.unary(); if x_bits(e) { said().add("a bit field has no size of its own"); x_fail(at); } t = e.t; }
+                if k == CT.Alignof { return x_num(w_of(c_align(t)), CULONG, at); }
+                return x_size(t, at);
+            }
+            CT.LParen => {
+                if self.is_type(self.peek()) {
+                    self.next();
+                    let t = self.type_name();
+                    self.need(CT.RParen);
+                    if self.is(CT.LBrace) { return self.postfix(self.compound(t, at)); }
+                    return x_cast(self.unary(), t, at);
+                }
+            }
+            CT.AndAnd => { said().add("addresses of labels are not supported"); self.fail(); }
+        }
+        return self.postfix(self.primary());
+    }
+    fn compound(self, t: *CType, at: *CNode) -> *CNode {     // (struct x){ 1, 2 }
+        let n = x_node(CX.Made, t, at);
+        let y = self.hidden(t);
+        var f = CFill { fixed: self.depth == 0 };
+        y.t = self.value_for(t, &f);
+        y.pos = at.pos;
+        n.t = y.t; n.sym = y;
+        if self.depth == 0 { y.ir = made::<Sym>(&keep); y.ir.name = "(...){...}"; f.store(y, 0); n.k = CX.Data; n.ir = y.ir; }
+        else { y.taken = true; n.inits = f.first; }
+        return n;
+    }
+    fn postfix(self, x: *CNode) -> *CNode {
+        var a = x;
+        loop {
+            let at = x_at(CX.Num, CINT, &self.tok);
+            match self.tok.kind {
+                CT.LBrack => {
+                    self.next();
+                    let i = self.expr();
+                    self.need(CT.RBrack);
+                    let s = x_binary(CX.Add, a, i, at);
+                    if s.t.k != CK.Ptr { said().add("'[' needs an array or a pointer, not "); c_say_type(a.t); x_fail(at); }
+                    a = x_deref(s, at);
+                }
+                CT.Dot => { self.next(); at.col = self.tok.col; a = x_field(a, self._field_name(), at); }
+                CT.Arrow => {
+                    self.next();
+                    let p = x_value(a);
+                    if p.t.k != CK.Ptr { said().add("'->' needs a pointer to a struct, not "); c_say_type(p.t); x_fail(at); }
+                    at.col = self.tok.col;
+                    a = x_field(x_deref(p, at), self._field_name(), at);
+                }
+                CT.LParen => { self.next(); a = self.call(a, at); }
+                CT.Inc => { self.next(); a = x_change(CX.Add, a, x_int(1, at), true, at); }
+                CT.Dec => { self.next(); a = x_change(CX.Sub, a, x_int(1, at), true, at); }
+                else => return a,
+            }
+        }
+    }
+    fn _field_name(self) -> *CName { if self.tok.kind != CT.Id { self.expected("the name of a field"); } return self.name(); }
+    fn call(self, f: *CNode, at: *CNode) -> *CNode { // after the (
+        var t = f.t;
+        if t.k == CK.Ptr { t = t.to; }
+        if t.k != CK.Func { said().add("only functions can be called, not "); c_say_type(f.t); x_fail(at); }
+        let r = x_node(CX.Call, t.to, at);
+        r.a = f; r.t2 = t;
+        let n = self._args(r, t.old ? t.params[..0] : t.params, t.dots || t.old, f.k == CX.Var ? f.sym.name.s : "this function");
+        if f.k == CX.Var && f.sym.fun != 0 && n == _KINDS[f.sym.fun].len - 1 { r.k = CX.Fun; r.fun = f.sym.fun; }
+        else if t.to != CVOID && c_size(t.to) < 0 { c_say_nothing(t.to); x_fail(at); }
+        return r;
+    }
+    fn _args(self, r: *CNode, types: []*CType, more: bool, name: str) -> i32 {        // up to the ); -> how many
+        var last: *CNode = null;
+        var n = 0;
+        if !self.is(CT.RParen) {
+            loop {
+                let x = self.assign();
+                var a = x;
+                if n < types.len { a = x_given(x, types[n], "this argument"); }
+                else {
+                    if !more { format(said(), "'", name, "' takes ", types.len, types.len == 1 ? " argument" : " arguments", ", not more"); x_fail(x); }
+                    a = x_value(x);
+                    if a.t.k == CK.Float { a = x_as(a, CDOUBLE); } else if c_int(a.t) { a = x_as(a, c_promote(a.t)); }
+                    if a.t.un == CVOID { said().add("an argument can't be void"); x_fail(x); }
+                }
+                n++;
+                if last == null { r.list = a; } else { last.next = a; }
+                last = a;
+                if !self.eat(CT.Comma) { break; }
+            }
+        }
+        if n < types.len { format(said(), "'", name, "' takes ", types.len, types.len == 1 ? " argument" : " arguments", more ? " or more" : "", ", not ", n); self.fail(); }
+        self.need(CT.RParen);
+        return n;
+    }
+    fn _known(self, k: i32, at: *CNode) -> *CNode {  // a call of a function the compiler knows, after its name
+        let kinds = _KINDS[k];
+        let ts = many::<*CType>(&tree, kinds.len);
+        for i, c in kinds { ts[i] = _kind(c); }
+        let r = x_node(CX.Fun, ts[0], at);
+        r.fun = k;
+        self.need(CT.LParen);
+        self._args(r, ts[1..], false, _FUNS[k]);
+        return r;
+    }
+    fn string(self) -> *CNode {                      // one or more strings, as something in memory
+        let at = self.tok;
+        var unit = 1;
+        let text = self.text(&unit);
+        let n = x_at(CX.Data, c_array(unit == 1 ? CCHAR : unit == 2 ? c_prim[CK.UShort] : CINT, text.len / unit), &at);
+        n.ir = c_string_sym(text, unit);
+        return n;
+    }
+    fn text(self, unit: *i32) -> str {               // their characters with the zero at the end
+        var sb: StrBuf;
+        var from = 0;
+        var list: Vec<CTok>;
+        *unit = 1;
+        while self.is(CT.Str) { *unit = max(*unit, [1, 1, 2, 2, 4, 4][c_prefix(&self.tok, &from)]); list.push(self.tok); self.next(); }
+        for &t in list.items() { c_string(t, *unit, &sb); }
+        for k in 0..*unit { sb.add_byte(0); }
+        let r = keep.dup(sb.str());
+        sb.free(); list.free();
+        return r;
+    }
+    fn primary(self) -> *CNode {
+        let at = x_at(CX.Num, CINT, &self.tok);
+        match self.tok.kind {
+            CT.Num => {
+                let v = c_number(&self.tok);
+                self.next();
+                if v.float != 0 { return x_flt(v.f, v.float == 1 ? CDOUBLE : v.float == 2 ? CFLOAT : c_prim[CK.LDouble], at); }
+                // the first type that is large enough
+                var k = v.long == 2 ? CK.LLong : v.long == 1 ? CK.Long : CK.Int;
+                if k != CK.LLong && v.v.hi != 0 { k = CK.LLong; }
+                var uns = v.uns;
+                if !uns {
+                    if k == CK.LLong { uns = v.v.hi >> 31 != 0; }
+                    else if v.v.lo >> 31 != 0 { if v.ten { k = CK.LLong; } else { uns = true; } }
+                }
+                return x_num(v.v, c_prim[k + (uns ? 1 : 0)], at);
+            }
+            CT.Chr => { var w = 0; let v = c_char(&self.tok, &w); self.next(); return x_num(w == 0 || w == 4 ? w_of(v) : Wide { lo: v as u32 }, w == 2 ? c_prim[CK.UShort] : w == 5 ? CUINT : w == 1 ? c_prim[CK.UChar] : CINT, at); }
+            CT.Str => return self.string(),
+            CT.Func => {
+                let n = self.fn_ != null ? self.fn_.name.s : "";
+                self.next();
+                let r = x_node(CX.Data, c_array(c_qual(CCHAR, CQ.Const), n.len + 1), at);
+                var sb: StrBuf;
+                sb.add(n); sb.add_byte(0);
+                r.ir = c_string_sym(keep.dup(sb.str()), 1);
+                sb.free();
+                return r;
+            }
+            CT.LParen => {
+                self.next();
+                if self.is(CT.LBrace) { let r = self._block_value(at); self.need(CT.RParen); return r; }
+                let e = self.expr();
+                self.need(CT.RParen);
+                return e;
+            }
+            CT.Id => return self._name(at),
+            CT.Generic => return self._generic(at),
+            CT.VaStart => {
+                self.next(); self.need(CT.LParen);
+                let l = self._list_place();
+                if self.eat(CT.Comma) { self.assign(); }
+                self.need(CT.RParen);
+                if self.fn_ == null || !self.fn_.t.dots { said().add("this function has no '...'"); x_fail(at); }
+                let v = x_node(CX.Var, CVALIST, at);
+                v.sym = self.rest;
+                return x_as(x_assign(l, v, at), CVOID);
+            }
+            CT.VaEnd => { self.next(); self.need(CT.LParen); self._list_place(); self.need(CT.RParen); let r = x_node(CX.Cast, CVOID, at); r.a = at; return r; }
+            CT.VaCopy => { self.next(); self.need(CT.LParen); let a = self._list_place(); self.need(CT.Comma); let b = self.assign(); self.need(CT.RParen); return x_as(x_assign(a, b, at), CVOID); }
+            CT.VaArg => {
+                self.next(); self.need(CT.LParen);
+                let l = self._list_place();
+                self.need(CT.Comma);
+                let t = self.type_name();
+                self.need(CT.RParen);
+                if t.k == CK.Float || c_int(t) && c_size(t) < 4 { said().add("an argument behind '...' never is "); c_say_type(t); said_buf.add(t.k == CK.Float ? " but double" : " but int"); x_fail(at); }
+                if c_size(t) < 0 { c_say_nothing(t); x_fail(at); }
+                x_take(l);
+                let r = x_node(CX.VaArg, t.un, at);
+                r.a = l;
+                return r;
+            }
+            CT.Offsetof => {
+                self.next(); self.need(CT.LParen);
+                let t = self.type_name();
+                self.need(CT.Comma);
+                var p = x_deref(x_num(w_of(0), c_ptr(t), at), at);
+                p = x_field(p, self._field_name(), at);
+                loop {
+                    if self.eat(CT.Dot) { p = x_field(p, self._field_name(), at); }
+                    else if self.eat(CT.LBrack) { p = x_deref(x_binary(CX.Add, p, self.expr(), at), at); self.need(CT.RBrack); }
+                    else { break; }
+                }
+                self.need(CT.RParen);
+                if x_bits(p) { said().add("a bit field has no address"); x_fail(at); }
+                var f: CFixed;
+                if !c_fixed_place(p, &f) || f.sym != null { said().add("this place is not constant"); x_fail(at); }
+                return x_num(w_of(f.off), CULONG, at);
+            }
+            CT.Syscall => {                          // __syscall(number, ...)
+                self.next(); self.need(CT.LParen);
+                let n = self.int_const("the number of a system call");
+                let r = x_node(CX.Fun, CINT, at);
+                r.fun = CF.Syscall; r.size = n;
+                if self.eat(CT.Comma) { if self._args(r, null, true, "") > 8 { said().add("too many arguments for a system call"); x_fail(at); } } else { self.need(CT.RParen); }
+                return r;
+            }
+        }
+        self.expected("an expression");
+        return null;
+    }
+    fn _list_place(self) -> *CNode {                 // a va_list
+        let l = self.assign();
+        if l.t.un != CVALIST || !x_is_place(l) { said().add("this needs a va_list, not "); c_say_type(l.t); x_fail(l); }
+        return l;
+    }
+    fn _block_value(self, at: *CNode) -> *CNode {    // ({ ... })
+        if self.depth == 0 { said().add("({ }) works only in functions"); x_fail(at); }
+        let r = x_node(CX.Block, CVOID, at);
+        let old = self.before;                       // what comes inside stays inside
+        self.before = null;
+        r.body = self.block(true);
+        self.before = old;
+        var s = r.body.s;
+        var last: *CStmt = null;
+        while s != null && s.next != null { last = s; s = s.next; }
+        if s != null && s.k == CSt.Expr && s.a.t.un != CVOID {
+            r.a = s.a; r.t = s.a.t.un;
+            if last != null { last.next = null; } else { r.body.s = null; }
+        }
+        return r;
+    }
+    fn _name(self, at: *CNode) -> *CNode {
+        let n = self.tok.name();
+        let t = self.tok;
+        let y = n.sym;
+        if y == null {
+            let k = _builtin(&t);
+            if k != 0 { self.next(); return self._known(k, at); }
+            self.next();
+            let more = self._more_builtins(n.s, at);
+            if more != null { return more; }
+            if !self.is(CT.LParen) { format(said(), "unknown name '", n.s, "'"); x_fail(at); }
+            // called without a declaration
+            var d = CDecl { name: n, at: t };
+            d.t = c_known_type(n.s);
+            if !c_file(t.pos).lib { format(said(), "'", n.s, "' is not declared (is an #include missing?)"); c_warn(t.pos, t.col); }
+            self.global(&d, 0, false);
+            let r = x_node(CX.Var, d.t, at);
+            r.sym = n.sym;
+            return r;
+        }
+        self.next();
+        if y.k == CS.Const { return x_num(c_uns(y.t) ? Wide { lo: y.v as u32 } : w_of(y.v), y.t, at); }
+        if y.k == CS.Type { format(said(), "'", n.s, "' is a type, not a value"); x_fail(at); }
+        let r = x_node(CX.Var, y.t, at);
+        r.sym = y;
+        y.used = true;
+        return r;
+    }
+    fn _more_builtins(self, s: str, at: *CNode) -> *CNode {
+        match s {
+            "__builtin_expect" => { self.need(CT.LParen); let a = x_as(x_value(self.assign()), CLONG); self.need(CT.Comma); self.assign(); self.need(CT.RParen); return a; }
+            "__builtin_constant_p" => { self.need(CT.LParen); let a = x_value(self.assign()); self.need(CT.RParen); return x_int(a.k <= CX.Flt ? 1 : 0, at); }
+            "__builtin_inf", "__builtin_huge_val", "__builtin_inff", "__builtin_huge_valf" => { self.need(CT.LParen); self.need(CT.RParen); return x_flt(f64_make(0, 0x7FF00000), str_ends(s, "f") && s != "__builtin_inf" ? CFLOAT : CDOUBLE, at); }
+            "__builtin_nan", "__builtin_nanf" => { self.need(CT.LParen); self.assign(); self.need(CT.RParen); return x_flt(f64_make(0, 0x7FF80000), str_ends(s, "f") ? CFLOAT : CDOUBLE, at); }
+            "__builtin_types_compatible_p" => { self.need(CT.LParen); let a = self.type_name(); self.need(CT.Comma); let b = self.type_name(); self.need(CT.RParen); return x_int(c_same(a.un, b.un) ? 1 : 0, at); }
+            "__builtin_alloca" => {
+                self.need(CT.LParen);
+                let r = x_node(CX.Call, c_ptr(CVOID), at);
+                let f = x_node(CX.Var, c_func(c_ptr(CVOID), many::<*CType>(&keep, 1), false, false), at);
+                f.t.params[0] = CULONG;
+                f.sym = c_helper("__vla_get");
+                r.a = f; r.t2 = f.t;
+                self._args(r, f.t.params, false, "alloca");
+                self.vlas = true;
+                return r;
+            }
+        }
+        return null;
+    }
+    fn _generic(self, at: *CNode) -> *CNode {
+        self.next(); self.need(CT.LParen);
+        let x = x_value(self.assign());
+        let t = x.t.un;
+        var other: *CNode = null;
+        var found: *CNode = null;
+        while self.eat(CT.Comma) {
+            if self.eat(CT.Default) { self.need(CT.Colon); other = self.assign(); continue; }
+            let u = self.type_name();
+            self.need(CT.Colon);
+            let e = self.assign();
+            if found == null && u.q == 0 && (u.un == t || u.k == t.k && u.k != CK.Enum && c_same(u, t)) { found = e; }
+        }
+        self.need(CT.RParen);
+        if found == null { found = other; }
+        if found == null { said().add("_Generic has nothing for "); c_say_type(t); x_fail(at); }
+        return found;
+    }
+}
+// Functions that programs from old times call without a declaration although they take "...".
+fn c_known_type(s: str) -> *CType {
+    var n = 0;
+    match s { "printf", "scanf" => { n = 1; } "fprintf", "sprintf", "fscanf", "sscanf" => { n = 2; } "snprintf" => { n = 3; } }
+    if n == 0 { return c_func(CINT, null, false, true); }
+    let ps = many::<*CType>(&keep, n);
+    let text = c_ptr(c_qual(CCHAR, CQ.Const));
+    for i in 0..n { ps[i] = i == n - 1 ? text : s == "sscanf" ? text : n == 3 && i == 1 ? CULONG : s[0] == 'f' ? c_ptr(CVOID) : c_ptr(CCHAR); }
+    return c_func(CINT, ps, true, false);
+}
+fn c_helper(s: str) -> *CSym {                       // a function of the library that the compiler calls by itself
+    let n = c_name(s);
+    if n.ext == null { let e = made::<CSym>(&keep); e.name = n; e.k = CS.Func; e.ir = made::<Sym>(&keep); e.ir.name = s; e.t = c_func(CVOID, null, false, true); n.ext = e; }
+    return n.ext;
+}

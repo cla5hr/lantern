@@ -1,0 +1,240 @@
+// The grammar of C: statements.
+import "cc/parse.tlw";
+
+enum CSt {
+    Expr,       // a
+    Block,      // s: the first one inside
+    If,         // a, s, s2: else
+    While, Do,  // a, s
+    For,        // s2: before, a or null, b: step or null, s
+    Switch,     // a, s, cases
+    Case,       // lo..hi, s
+    Default,    // s
+    Break, Continue,
+    Return,     // a or null
+    Goto, Label,           // label; s
+    Var         // sym, inits: a variable begins; an array whose length is worked out gets its memory
+}
+struct CStmt {
+    k: u8, fall: bool, pos: u32, col: i32, a: *CNode, b: *CNode, s: *CStmt, s2: *CStmt, next: *CStmt,
+    lo: Wide, hi: Wide, cases: *CStmt, more: *CStmt, label: *CLabel, sym: *CSym, inits: *CInit,
+    to: *Block                                       // where a case begins
+}
+struct CLabel { name: *CName, there: bool, pos: u32, col: i32, to: *Block, next: *CLabel }
+
+impl CParser {
+    fn stmt_new(self, k: i32) -> *CStmt { let s = made::<CStmt>(&tree); s.k = k; s.pos = self.tok.pos; s.col = self.tok.col; return s; }
+    fn block(self, scope: bool) -> *CStmt {
+        let b = self.stmt_new(CSt.Block);
+        self.need(CT.LBrace);
+        if scope { self.enter(); }
+        var last: *CStmt = null;
+        while !self.is(CT.RBrace) {
+            if self.is(CT.Eof) { said().add("this '{' has no '}'"); c_fail(b.pos, b.col); }
+            let s = self.item();
+            if s == null { continue; }
+            if last == null { b.s = s; } else { last.next = s; }
+            last = s;
+            while last.next != null { last = last.next; }
+        }
+        b.lo.lo = self.tok.pos;                      // where it ends
+        self.next();
+        if scope { self.leave(); }
+        return b;
+    }
+    fn item(self) -> *CStmt {                        // a statement or a declaration; may be several, or null
+        if self.is(CT.StaticAssert) { self.static_assert(); return null; }
+        if self.is_type(&self.tok) && !(self.is(CT.Id) && self.peek().kind == CT.Colon) && !(self.is(CT.Extension) && !self.is_type(self.peek())) { return self.declaration(); }
+        return self.stmt();
+    }
+    fn declaration(self) -> *CStmt {                 // with its ;
+        var s: CSpec;
+        let save = self.later;
+        self.later = null;
+        self.specs(&s);
+        if !self.eat(CT.Semi) {
+            loop {
+                var d: CDecl;
+                self.declarator(s.t, &d, 1);
+                if self.is(CT.LBrace) && d.t.k == CK.Func { said().add("a function can't stand inside a function"); self.fail(); }
+                d.attr.align = max(d.attr.align, s.attr.align);
+                self.declare(&s, &d);
+                if !self.eat(CT.Comma) { break; }
+            }
+            self.need(CT.Semi);
+        }
+        if self.before != null { self.add_later(self.stmt_new(CSt.Block)); }
+        let r = self.later;
+        self.later = save;
+        return r;
+    }
+    fn _with_before(self, s: *CStmt) -> *CStmt {
+        if self.before == null { return s; }
+        let b = self.stmt_new(CSt.Block);
+        b.s = self.before;
+        self.before_end.next = s;
+        self.before = null;
+        return b;
+    }
+    fn stmt(self) -> *CStmt {
+        let old = self.before;
+        let old_end = self.before_end;
+        self.before = null;
+        let s = self._with_before(self._stmt());
+        self.before = old; self.before_end = old_end;
+        return s;
+    }
+    fn _label(self, n: *CName, t: *CTok) -> *CLabel {
+        if n.label != null && n.label_in == self.fn_no { return n.label; }
+        let l = made::<CLabel>(&tree);
+        l.name = n; l.pos = t.pos; l.col = t.col; l.next = self.labels;
+        self.labels = l;
+        n.label = l; n.label_in = self.fn_no;
+        return l;
+    }
+    fn _paren(self, what: str) -> *CNode { self.need(CT.LParen); let a = x_test(self.expr(), what); self.need(CT.RParen); return a; }
+    fn _body(self) -> *CStmt { return self.stmt(); }
+    fn _stmt(self) -> *CStmt {
+        let s = self.stmt_new(CSt.Expr);
+        let at = self.tok;
+        match self.tok.kind {
+            CT.LBrace => return self.block(true),
+            CT.Semi => { self.next(); s.k = CSt.Block; return s; }
+            CT.If => {
+                self.next();
+                s.k = CSt.If;
+                s.a = self._paren("'if'");
+                s.s = self.stmt();
+                if self.eat(CT.Else) { s.s2 = self.stmt(); }
+                return s;
+            }
+            CT.While => {
+                self.next();
+                s.k = CSt.While;
+                s.a = self._paren("'while'");
+                self.loops++; s.s = self.stmt(); self.loops--;
+                return s;
+            }
+            CT.Do => {
+                self.next();
+                s.k = CSt.Do;
+                self.loops++; s.s = self.stmt(); self.loops--;
+                self.need(CT.While);
+                s.a = self._paren("'while'");
+                self.need(CT.Semi);
+                return s;
+            }
+            CT.For => {
+                self.next();
+                s.k = CSt.For;
+                self.need(CT.LParen);
+                self.enter();
+                if self.is_type(&self.tok) { let b = self.stmt_new(CSt.Block); b.s = self.declaration(); s.s2 = b; }
+                else if !self.eat(CT.Semi) { let e = self.stmt_new(CSt.Expr); e.a = self.expr(); s.s2 = e; self.need(CT.Semi); }
+                if !self.is(CT.Semi) { s.a = x_test(self.expr(), "'for'"); }
+                self.need(CT.Semi);
+                if !self.is(CT.RParen) { s.b = self.expr(); }
+                self.need(CT.RParen);
+                self.loops++; s.s = self.stmt(); self.loops--;
+                self.leave();
+                return s;
+            }
+            CT.Switch => {
+                self.next();
+                s.k = CSt.Switch;
+                self.need(CT.LParen);
+                let a = x_value(self.expr());
+                if !c_int(a.t) { said().add("'switch' needs a whole number, not "); c_say_type(a.t); x_fail(a); }
+                s.a = x_as(a, c_promote(a.t));
+                self.need(CT.RParen);
+                let save = self.switch_;
+                self.switch_ = s;
+                s.s = self.stmt();
+                self.switch_ = save;
+                return s;
+            }
+            CT.Case, CT.Default => {
+                let w = self.switch_;
+                if w == null { format(said(), "'", self.tok.text(), "' without 'switch'"); self.fail(); }
+                if self.eat(CT.Default) {
+                    s.k = CSt.Default;
+                    var c = w.cases;
+                    while c != null { if c.k == CSt.Default { said().add("a second 'default'"); c_fail(at.pos, at.col); } c = c.more; }
+                }
+                else {
+                    self.next();
+                    s.k = CSt.Case;
+                    s.lo = c_fit(self.const_expr("what follows 'case'").v, w.a.t);
+                    s.hi = s.lo;
+                    if self.eat(CT.Dots) {
+                        s.hi = c_fit(self.const_expr("what follows 'case'").v, w.a.t);
+                        if w_less(s.hi, s.lo, !c_uns(w.a.t)) { said().add("there is nothing in this range"); c_fail(at.pos, at.col); }
+                    }
+                }
+                self.need(CT.Colon);
+                s.more = w.cases;
+                w.cases = s;
+                s.s = self._after_label();
+                return s;
+            }
+            CT.Break => {
+                self.next();
+                s.k = CSt.Break;
+                if self.loops == 0 && self.switch_ == null { said().add("'break' stands in no loop and no switch"); c_fail(at.pos, at.col); }
+                self.need(CT.Semi);
+                return s;
+            }
+            CT.Continue => {
+                self.next();
+                s.k = CSt.Continue;
+                if self.loops == 0 { said().add("'continue' stands in no loop"); c_fail(at.pos, at.col); }
+                self.need(CT.Semi);
+                return s;
+            }
+            CT.Return => {
+                self.next();
+                s.k = CSt.Return;
+                if !self.is(CT.Semi) {
+                    let a = self.expr();
+                    if self.ret.un == CVOID { if a.t.un != CVOID { said().add("this function gives nothing back"); x_fail(a); } s.a = a; }
+                    else { s.a = x_given(a, self.ret, "this 'return'"); }
+                }
+                else if self.ret.un != CVOID && !self.fn_.t.old { said().add("this 'return' should give back "); c_say_type(self.ret); c_warn(at.pos, at.col); }
+                self.need(CT.Semi);
+                return s;
+            }
+            CT.Goto => {
+                self.next();
+                s.k = CSt.Goto;
+                let t = self.tok;
+                if self.is(CT.Star) { said().add("'goto *' is not supported"); self.fail(); }
+                s.label = self._label(self.name(), &t);
+                self.need(CT.Semi);
+                return s;
+            }
+            CT.Asm => { said().add("instructions stand only in functions with __attribute__((naked))"); self.fail(); }
+            CT.Else => { said().add("'else' without 'if'"); self.fail(); }
+            CT.Attribute => { self.attrs(null); if self.eat(CT.Semi) { s.k = CSt.Block; s.fall = true; return s; } return self._stmt(); }
+            CT.Id => {
+                if self.peek().kind == CT.Colon {
+                    s.k = CSt.Label;
+                    s.label = self._label(self.name(), &at);
+                    if s.label.there { format(said(), "the label '", s.label.name.s, "' is there already"); c_fail(at.pos, at.col); }
+                    s.label.there = true;
+                    self.next();
+                    s.s = self._after_label();
+                    return s;
+                }
+            }
+        }
+        s.a = self.expr();
+        self.need(CT.Semi);
+        return s;
+    }
+    fn _after_label(self) -> *CStmt {                // a label may also stand at the end of a block or before a declaration
+        self.attrs(null);
+        if self.is(CT.RBrace) { return null; }
+        if self.is_type(&self.tok) && !(self.is(CT.Id) && self.peek().kind == CT.Colon) { return self.declaration(); }
+        return self.stmt();
+    }
+}

@@ -1,0 +1,72 @@
+// Where did a program crash? For tlw run and cc run, which have compiled it with want_places set.
+import "tlw/link.tlw";
+
+var crash_lib: str = "lib/";                         // lines in here are not the user's own
+
+struct Crash { pc: i32, ra: i32, code: i32, n: i32, stack: [252]i32 }      // from job(pid, 10): offsets in the code; the stack from sp up
+fn _routine(at: i32) -> *Routine {
+    for &r in routines.items() { if at >= r.at && at < r.at + r.size { return r; } }
+    return null;
+}
+fn _line(at: i32) -> *LineAt {
+    var best: *LineAt = null;
+    for &l in lines_at.items() { if l.at <= at { best = l; } }
+    return best;
+}
+// The function whose text the line belongs to: r, or one that was built into it.
+fn _named(r: *Routine, l: *LineAt) -> str {
+    let k = str_find(r.name, ".tlw:", 0);
+    let own = k < 0 ? r.name : r.name[k + 5..];      // private names carry their file
+    var bare: StrBuf;                                // without <types>
+    defer bare.free();
+    var deep = 0;
+    for c in own { if c == '<' { deep++; } else if c == '>' { deep--; } else if deep == 0 { bare.add_byte(c as i32); } }
+    var other = own;
+    for &w in written.items() {
+        if w.file != l.file || l.line < w.line || l.line > w.end { continue; }
+        if w.name == bare.str() { return own; }
+        other = w.name;
+    }
+    return other;
+}
+fn _is_return(at: i32, text: []u8) -> bool {         // is the instruction before it a call?
+    if (at & 3) != 0 || at < 4 || at + 32 > text.len { return false; }
+    let op = text[32 + at - 4];
+    return op == Op.Call || op == Op.Callr;
+}
+// The program pid, which came from the file path and was compiled by us, has crashed: names the lines that
+// led to the place, the innermost first.
+fn crash_where(pid: i32, path: str) {
+    var crash: Crash;
+    let c = &crash;
+    if sys(39, pid, 10, c) < 0 || c.code == 0 { return; }
+    var err = 0;
+    let text = file_read(path, &err);
+    if err < 0 { return; }
+    var sb: StrBuf;
+    var at = c.pc;
+    var sp = 0;                                      // counts words of c.stack
+    var shown_line = false;
+    for depth in 0..12 {
+        let r = _routine(at);
+        if r != null && !str_starts(r.name, "rt_") {
+            let l = _line(at);
+            if l != null {
+                let file = place_files[l.file];
+                format(&sb, file, ":", l.line, depth == 0 ? ": stopped in " : ": in ", _named(r, l), "\n");
+                if !shown_line && !str_starts(file, crash_lib) {      // the first line that is not the library's
+                    shown_line = true;
+                    var src: str;
+                    if read_any(file, &src) { let f = File { src: src }; sb.add("    "); sb.add(str_trim(source_line(&f, l.line))); sb.add("\n"); }
+                }
+            }
+        }
+        // to the caller: its address was saved on the stack, or is still in ra if this one calls nobody
+        var next = -1;
+        if r != null && r.ra >= 0 && sp + r.ra / 4 < c.n { next = c.stack[sp + r.ra / 4] - c.code; sp += r.frame / 4; }
+        if !_is_return(next, text) { if depth > 0 { break; } next = c.ra; if r != null && r.ra < 0 { sp += r.frame / 4; } }
+        if !_is_return(next, text) { break; }
+        at = next - 4;
+    }
+    if fail_out == 1 { print(sb.str()); } else { sys_write(2, sb.str()); }
+}

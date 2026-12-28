@@ -1,5 +1,5 @@
 'use strict';
-// Fetches the public test suites at fixed versions: node tools/fetch-suites.js test262|html5lib|wpt|all
+// Fetches the public test suites at fixed versions: node tools/fetch-suites.js test262|html5lib|wpt|c|all
 // They are used only for testing and never go into the Lantern page. Each goes into its own new folder
 // under vendor/, as plain data: nothing in them is run by this program, links are skipped, and paths
 // that would leave the folder stop the fetch. What was fetched is recorded in tests/suites/versions.json.
@@ -8,6 +8,7 @@ var ROOT = path.join(__dirname, '..'), VENDOR = path.join(ROOT, 'vendor'), RECOR
 var MB = 1 << 20;
 var SUITES = {
   test262: { repo: 'tc39/test262', commit: '3bdf15a6e251c469fea90cc613486b84272785a7', dir: 'test262', max: 200 * MB },
+  c: { repo: 'c-testsuite/c-testsuite', commit: null, dir: 'c-testsuite', max: 20 * MB }, // null: the newest; which one it was stands in versions.json
   html5lib: { repo: 'html5lib/html5lib-tests', commit: 'c5495c539ca8a79c3c5107f5f14010bcff9a35d5', dir: 'html5lib-tests', max: 10 * MB },
   wpt: { repo: 'web-platform-tests/wpt', commit: 'dd602e516016b921138b6e2f21b95d5a5cf3f9c5', dir: 'wpt', max: 20 * MB, only: [
     ['html/syntax/parsing/resources', /\.dat$/], ['css/css-flexbox', /\.html$/], ['css/css-syntax', /\.html$/], ['css/selectors', /\.html$/],
@@ -61,8 +62,8 @@ async function get(url, max) {
 
 // Whole repository as one archive, without the outer folder GitHub adds.
 async function whole(s) {
-  var tar = readTar(zlib.gunzipSync(await get('https://codeload.github.com/' + s.repo + '/tar.gz/' + s.commit, s.max), { maxOutputLength: 4 * s.max }));
-  if (!tar.commit || tar.commit.indexOf(s.commit) !== 0) throw new Error('the archive is not version ' + s.commit);
+  var tar = readTar(zlib.gunzipSync(await get('https://codeload.github.com/' + s.repo + '/tar.gz/' + (s.commit || 'refs/heads/master'), s.max), { maxOutputLength: 4 * s.max }));
+  if (!tar.commit || (s.commit && tar.commit.indexOf(s.commit) !== 0)) throw new Error('the archive is not version ' + s.commit);
   tar.files.forEach(function (f) { f.name = f.name.slice(f.name.indexOf('/') + 1); });
   return tar;
 }

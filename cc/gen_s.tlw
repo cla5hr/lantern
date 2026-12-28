@@ -1,0 +1,307 @@
+// From the tree to intermediate code: statements, values for whole variables, functions.
+import "cc/gen.tlw";
+
+struct _Choice { lo: u32, hi: u32, to: *Block, at: *CStmt }      // for a switch; signed numbers are moved by 1 << 31, so that all compare as unsigned ones
+
+impl CGen {
+    fn stmts(self, first: *CStmt) { var s = first; while s != null { self.stmt(s); s = s.next; } }
+    fn stmt(self, s: *CStmt) {
+        self.at(s.pos);
+        match s.k {
+            CSt.Expr => self.drop(s.a),
+            CSt.Block => self.stmts(s.s),
+            CSt.If => {
+                let y = self.block();
+                let e = self.block();
+                let n = s.s2 != null ? self.block() : e;
+                self.cond(s.a, y, n);
+                self.start(y); self.stmt(s.s); self.jmp(e);
+                if s.s2 != null { self.start(n); self.stmt(s.s2); self.jmp(e); }
+                self.start(e);
+            }
+            CSt.While, CSt.Do, CSt.For => self._loop(s),
+            CSt.Switch => self._switch(s),
+            CSt.Case, CSt.Default => { self.jmp(s.to); self.start(s.to); if s.s != null { self.stmts(s.s); } }
+            CSt.Label => { let b = self._label(s.label); self.jmp(b); self.start(b); if s.s != null { self.stmts(s.s); } }
+            CSt.Goto => self.jmp(self._label(s.label)),
+            CSt.Break => self.jmp(self.brk),
+            CSt.Continue => self.jmp(self.cont),
+            CSt.Return => self._return(s),
+            CSt.Var => {
+                let y = s.sym;
+                if c_vla(y.t) {
+                    let v = self.var_(y);
+                    self._forget(y.hi);
+                    let n = self.ex(x_size(y.t, _place_node(s)));
+                    self.at(s.pos);
+                    self.emit(Op.Mov, y.reg, self._get(n), 0);
+                    self.emit(Op.Mov, y.hi, y.reg, 0);
+                    return;
+                }
+                let m = self.var_(y);
+                self.fill(&m, y.t, s.inits);
+            }
+        }
+    }
+    fn _label(self, l: *CLabel) -> *Block { if l.to == null { l.to = self.block(); } return l.to; }
+    fn _loop(self, s: *CStmt) {
+        let brk = self.brk;
+        let cont = self.cont;
+        let end = self.block();
+        let test = self.block();
+        let body = self.block();
+        if s.s2 != null { self.stmt(s.s2); }
+        let step = s.k == CSt.For && s.b != null ? self.block() : test;
+        self.brk = end; self.cont = step;
+        if s.k == CSt.Do {
+            self.jmp(body);
+            self.start(body); self.stmt(s.s); self.jmp(test);
+            self.start(test); self.cond(s.a, body, end);
+        }
+        else {
+            self.jmp(test);
+            self.start(test);
+            if s.a != null { self.cond(s.a, body, end); } else { self.jmp(body); }
+            self.start(body); self.stmt(s.s); self.jmp(step);
+            if step != test { self.start(step); self.drop(s.b); self.jmp(test); }
+        }
+        self.brk = brk; self.cont = cont;
+        self.start(end);
+    }
+    fn _switch(self, s: *CStmt) {
+        let brk = self.brk;
+        let end = self.block();
+        var def = end;
+        var cs: Vec<_Choice>;
+        defer cs.free();
+        var c = s.cases;
+        while c != null { c.to = self.block(); if c.k == CSt.Default { def = c.to; } c = c.more; }
+        let r = self.ex(s.a);
+        let h = self.h;
+        let sign: u32 = c_uns(s.a.t) ? 0 : 0x80000000;
+        c = s.cases;
+        if c_wide(s.a.t) {                           // one after the other
+            while c != null {
+                if c.k == CSt.Case {
+                    let next = self.block();
+                    let hit = self.block();
+                    let a = self.op3(Op.Xor, r, self.li(c.lo.lo as i32));
+                    if w_same(c.lo, c.hi) { self.br(Op.Beq, self.op3(Op.Or, a, self.op3(Op.Xor, h, self.li(c.lo.hi as i32))), 0, c.to, next); }
+                    else { said().add("ranges of 'long long' are not supported here"); c_fail(c.pos, c.col); }
+                    self.start(next);
+                }
+                c = c.more;
+            }
+            self.jmp(def);
+        }
+        else {
+            while c != null { if c.k == CSt.Case { cs.push(_Choice { lo: c.lo.lo ^ sign, hi: c.hi.lo ^ sign, to: c.to, at: c }); } c = c.more; }
+            sort(cs.items(), _lower);
+            for i in 1..cs.len { let b = &cs.data[i]; if b.lo <= cs.data[i - 1].hi { said().add("this value has a 'case' already"); c_fail(b.at.pos, b.at.col); } }
+            self._choose(r, cs.items(), def, sign, 0, 0xFFFFFFFF);
+        }
+        self.brk = end;
+        self.stmt(s.s);
+        self.jmp(end);
+        self.brk = brk;
+        self.start(end);
+    }
+    fn _choose(self, r: i32, cs: []_Choice, def: *Block, sign: u32, least: u32, most: u32) {     // r is known to lie between least and most
+        if cs.len == 0 || !self.cur.live { self.jmp(def); return; }
+        let lo = cs[0].lo;
+        let hi = cs[cs.len - 1].hi;
+        if cs.len >= 4 && hi - lo < min(4000, cs.len * 6 + 16) as u32 {
+            let table = many::<*Block>(&keep, (hi - lo) as i32 + 1);
+            for &t in table { *t = def; }
+            for &c in cs { for k in 0..=(c.hi - c.lo) as i32 { table[(c.lo - lo) as i32 + k] = c.to; } }
+            let x = self._plus(r, 0 - (lo ^ sign) as i32);
+            let t = self._end();
+            t.op = End.Switch; t.a = x; t.table = table; t.no = def;
+            self.cur = &cg_dead;
+            return;
+        }
+        if cs.len <= 3 {
+            for i, &c in cs {
+                let next = i == cs.len - 1 ? def : self.block();
+                if c.lo == c.hi { self.br(Op.Beq, r, self.li((c.lo ^ sign) as i32), c.to, next); }
+                else { self.br(Op.Bgeu, self.li((c.hi - c.lo) as i32), self._plus(r, 0 - (c.lo ^ sign) as i32), c.to, next); }
+                if next != def { self.start(next); }
+            }
+            return;
+        }
+        let m = cs.len / 2;
+        let a = self.block();
+        let b = self.block();
+        let v = cs[m].lo;
+        self.br(sign != 0 ? Op.Blt : Op.Bltu, r, self.li((v ^ sign) as i32), a, b);
+        self.start(a); self._choose(r, cs[..m], def, sign, least, v - 1);
+        self.start(b); self._choose(r, cs[m..], def, sign, v, most);
+    }
+    fn _return(self, s: *CStmt) {
+        var n = 0;
+        var a = 0;
+        var b = 0;
+        var f = -1;
+        let t = self.ret.un;
+        if s.a != null {
+            if t == CVOID { self.drop(s.a); }
+            else if c_struct(t) { let from = self.place(s.a); let to = self.mem(self.ret_to); self.copy(&to, &from, c_size(t)); }
+            else {
+                let r = self.ex(s.a);
+                if c_float(t) { f = r; } else { n = 1; a = r; if c_wide(t) { n = 2; b = self.h; } }
+            }
+        }
+        self.at(s.pos);
+        self._leave(n, a, b, f);
+    }
+    fn _leave(self, n: i32, a: i32, b: i32, f: i32) {
+        self._forget(self.mark);
+        if self.cur.live { let t = self._end(); t.op = End.Ret; t.n = n; t.a = a; t.b = b; t.f = f; }
+        self.cur = &cg_dead;
+    }
+    // Arrays whose length is worked out lie on a pile of their own, see share/c/lib/vla.c.
+    fn _get(self, n: i32) -> i32 { var c = CallInfo { ni: 1, r0: self.new_reg(false), r1: -1, rf: -1, target: -1, sys: -1 }; c.regs[0] = n; self.emit_call(&c, c_helper("__vla_get").ir); return c.r0; }
+    fn _forget(self, r: i32) { if r == 0 { return; } var c = CallInfo { ni: 1, r0: -1, r1: -1, rf: -1, target: -1, sys: -1 }; c.regs[0] = r; self.emit_call(&c, c_helper("__vla_drop").ir); }
+
+    // ---- values for whole variables ----
+    fn fill(self, m: *CLoc, t: *CType, inits: *CInit) {
+        if !c_agg(t) || inits != null && inits.next == null && inits.e != null && c_agg(inits.t) && inits.off == 0 && c_size(inits.t) == c_size(t) { if inits != null { self._put(m, inits, false); } return; }
+        // is every byte written, and once?
+        var end = 0;
+        var whole = true;
+        var fixed = 0;                               // how many are constant and not zero
+        var n = 0;
+        var i = inits;
+        while i != null {
+            if i.off != end || i.width >= 0 { whole = false; }
+            end = i.off + (i.e == null ? i.text.len : c_size(i.t));
+            if i.e == null ? i.text.len > 16 : i.e.k == CX.Flt || i.e.k == CX.Num && !w_zero(i.e.v) || i.e.k == CX.Addr && i.width < 0 { fixed += i.e == null ? 8 : 1; }
+            n++;
+            i = i.next;
+        }
+        let size = c_size(t);
+        if end != size { whole = false; }
+        if fixed >= 8 || n > 40 && fixed > 3 {       // a copy of a finished one, then what is not constant
+            var f: CFill;
+            var y: CSym;
+            i = inits;
+            while i != null {
+                var at: CFixed;
+                if i.e == null || i.e.k <= CX.Flt || i.width < 0 && c_size(i.t) == 4 && !c_agg(i.t) && c_fixed(i.e, &at) { let c = f.add(i.off, i.t, null); c.bit = i.bit; c.width = i.width; c.e = i.e; c.text = i.text; }
+                i = i.next;
+            }
+            y.t = t; y.ir = made::<Sym>(&keep); y.ir.name = "";
+            f.store(&y, 0);
+            let from = self.in_sym(y.ir);
+            self.copy(m, &from, size);
+            i = inits;
+            while i != null {
+                var at: CFixed;
+                if !(i.e == null || i.e.k <= CX.Flt || i.width < 0 && c_size(i.t) == 4 && !c_agg(i.t) && c_fixed(i.e, &at)) { self._put(m, i, false); }
+                i = i.next;
+            }
+            return;
+        }
+        if !whole { self.zero(m, size); }
+        i = inits;
+        while i != null { self._put(m, i, !whole); i = i.next; }
+    }
+    fn _put(self, to: *CLoc, i: *CInit, zeroed: bool) {
+        var m = *to;
+        if !m.reg { m.off += i.off; m.width = i.width; m.bit = i.bit; }
+        if i.e == null {                             // characters
+            let s = i.text;
+            if s.len > 32 { let from = self.in_sym(c_string_sym(s, 1)); self.copy(&m, &from, s.len); return; }
+            self._one(&m);
+            var k = 0;
+            while k < s.len {
+                let n = s.len - k >= 4 ? 4 : s.len - k >= 2 ? 2 : 1;
+                var v = 0;
+                for j in 0..n { v |= s[k + j] as i32 << (j * 8); }
+                if v != 0 || !zeroed { self._access(n == 4 ? Op.Sw : n == 2 ? Op.Sh : Op.Sb, self.li(v), &m, k); }
+                k += n;
+            }
+            return;
+        }
+        if c_agg(i.t) {
+            if i.e.k == CX.Call && !zeroed && to.base == Base.Slot && i.e.t.un == i.t.un { self.at(i.e.pos); self.call(i.e, &m); return; }      // straight to its place
+            let from = self.place(i.e);
+            self.copy(&m, &from, min(c_size(i.t), c_size(i.e.t)));
+            return;
+        }
+        if zeroed && i.e.k == CX.Num && w_zero(i.e.v) { return; }
+        if m.reg || c_wide(i.t) || m.width >= 0 { let r = self.ex(i.e); self.store(&m, i.t, r, self.h); return; }
+        let r = c_int(i.t) ? self._raw(i.e, i.t.un.size) : self._single(i.e);
+        self.store(&m, i.t, r, 0);
+    }
+
+    // ---- a function ----
+    fn _int_param(self, ni: *i32, off: *i32) -> i32 {
+        let r = self.new_reg(false);
+        if *ni < 8 { self.emit(Op.Param, r, 0, 0).imm = *ni; *ni += 1; }
+        else { let x = self.emit(Op.Lw, r, 0, 0); x.base = Base.In; x.imm = *off; *off += 4; }
+        return r;
+    }
+    fn run(self, y: *CSym, d: *CDecl, body: *CStmt) {
+        let t = d.t;
+        self.cur = self.block();
+        self.cur.live = true;
+        var ni = 0;
+        var nf = 0;
+        var off = 0;
+        self.ret_to = 0;
+        if c_struct(self.ret) { self.ret_to = self._int_param(&ni, &off); }
+        let rs = many::<i32>(&temp, d.params.len * 2);
+        for k, p in d.params {
+            if c_struct(p.t) { p.reg = self._int_param(&ni, &off); p.slot = -2; continue; }
+            if c_float(p.t) {
+                let r = self.new_reg(true);
+                if nf < 8 { let x = self.emit(Op.Param, r, 0, 0); x.d = 1; x.imm = nf; nf++; }
+                else { off = (off + 7) & -8; let x = self.emit(Op.Fld, r, 0, 0); x.base = Base.In; x.imm = off; off += 8; }
+                rs[k * 2] = r;
+            }
+            else { rs[k * 2] = self._int_param(&ni, &off); if c_wide(p.t) { rs[k * 2 + 1] = self._int_param(&ni, &off); } }
+        }
+        if t.dots { self.rest.reg = self._int_param(&ni, &off); }
+        for k, p in d.params {
+            if c_struct(p.t) { continue; }
+            var r = rs[k * 2];
+            if t.old { if p.t.k == CK.Float { r = self.op2(Op.Fsgl, r); } else if c_int(p.t) && !c_wide(p.t) { r = p.t.k == CK.Bool ? self.opi(Op.Snei, r, 0) : self.narrow(r, p.t); } }
+            let m = self.var_(p);
+            self.store(&m, p.t, r, rs[k * 2 + 1]);
+        }
+        self.mark = 0;
+        if cp.vlas {
+            self.mark = self._get(0);
+            var s = cp.vla;
+            while s != null { s.sym.hi = self.new_reg(false); self.emit(Op.Mov, s.sym.hi, 0, 0); s = s.more; }
+        }
+        self.stmt(body);
+        self.at(body.lo.lo);
+        if self.cur.live { let v = self.ret.un == CVOID || c_struct(self.ret); let fl = c_float(self.ret); self._leave(v || fl ? 0 : c_wide(self.ret) ? 2 : 1, 0, 0, fl ? self.float(0.0) : -1); }
+        // blocks in the order in which their code was made
+        let bs = &self.f.blocks;
+        var n = 0;
+        for b in bs.items() { if b.live { bs.data[n] = b; n++; } }
+        bs.len = n;
+        sort(bs.items(), _earlier);
+    }
+}
+fn _lower(a: *_Choice, b: *_Choice) -> bool { return a.lo < b.lo; }
+fn _earlier(a: **Block, b: **Block) -> bool { return (*a).order < (*b).order; }
+fn _place_node(s: *CStmt) -> *CNode { let n = made::<CNode>(&tree); n.pos = s.pos; n.col = s.col; return n; }
+
+fn g_function(y: *CSym, d: *CDecl, body: *CStmt, again: bool) {
+    let f = made::<Func>(&keep);
+    let g = &cg;
+    f.sym = y.ir; f.file = c_file(d.at.pos).f; f.line = c_line(d.at.pos);
+    f.cls.push(0);
+    g.f = f; g.file = f.file.no; g.line = f.line; g.at_file = 0; g.started = 0; g.code.len = 0; g.late.len = 0;
+    g.ret = d.t.to; g.rest = cp.rest; g.brk = null; g.cont = null;
+    g.run(y, d, body);
+    temp.reset();
+    if again { return; }
+    y.ir.func = f;
+    funcs.push(f);
+    if want_places { written.push(Written { file: f.file.no - 1, line: f.line, end: c_line(body.lo.lo), name: y.name.s }); }
+}

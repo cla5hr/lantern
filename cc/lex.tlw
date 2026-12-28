@@ -1,0 +1,228 @@
+// Text to tokens. A file is read once, however often it is included: the preprocessor
+// (cc/pre.tlw) works on the finished list.
+import "cc/text.tlw";
+
+enum CT {
+    Eof, Id, Num, Str, Chr, Header, Other,
+    Param,                                           // in the body of a macro: its parameter number `len`
+    LParen, RParen, LBrace, RBrace, LBrack, RBrack, Comma, Semi, Colon, Quest, Dot, Arrow, Dots, Hash, Paste,
+    Eq, MulEq, DivEq, RemEq, AddEq, SubEq, ShlEq, ShrEq, AndEq, XorEq, OrEq,       // as Star ... Or
+    Star, Slash, Percent, Plus, Minus, Shl, Shr, And, Xor, Or, Less, More, LessEq, MoreEq, EqEq, NotEq, AndAnd, OrOr,
+    Not, Tilde, Inc, Dec,
+    // keywords; types and what stands before them first
+    Void, Char, Short, Int, Long, Float, Double, Signed, Unsigned, Bool, Struct, Union, Enum, Typeof, VaList,
+    Const, Volatile, Restrict, Inline, Noreturn, Alignas, Attribute, Extension, Typedef, Extern, Static, Auto, Register, ThreadLocal, Atomic, Complex,
+    If, Else, While, Do, For, Switch, Case, Default, Break, Continue, Return, Goto, Sizeof, Alignof, StaticAssert, Generic, Asm,
+    VaStart, VaArg, VaEnd, VaCopy, Offsetof, Syscall, Func
+}
+const C_TOKEN: []str = ["end of file", "name", "number", "string", "character", "file name", "", "",
+    "(", ")", "{", "}", "[", "]", ",", ";", ":", "?", ".", "->", "...", "#", "##",
+    "=", "*=", "/=", "%=", "+=", "-=", "<<=", ">>=", "&=", "^=", "|=",
+    "*", "/", "%", "+", "-", "<<", ">>", "&", "^", "|", "<", ">", "<=", ">=", "==", "!=", "&&", "||",
+    "!", "~", "++", "--",
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "struct", "union", "enum", "typeof", "__builtin_va_list",
+    "const", "volatile", "restrict", "inline", "_Noreturn", "_Alignas", "__attribute__", "__extension__", "typedef", "extern", "static", "auto", "register", "_Thread_local", "_Atomic", "_Complex",
+    "if", "else", "while", "do", "for", "switch", "case", "default", "break", "continue", "return", "goto", "sizeof", "_Alignof", "_Static_assert", "_Generic", "__asm__",
+    "__builtin_va_start", "__builtin_va_arg", "__builtin_va_end", "__builtin_va_copy", "__builtin_offsetof", "__syscall", "__func__"];
+const _MORE: []str = ["__inline", "inline", "__inline__", "inline", "__volatile__", "volatile", "__volatile", "volatile", "__const", "const", "__const__", "const", "__signed__", "signed", "__signed", "signed",
+    "__restrict", "restrict", "__restrict__", "restrict", "__attribute", "__attribute__", "__typeof__", "typeof", "__typeof", "typeof", "__alignof__", "_Alignof", "__alignof", "_Alignof",
+    "asm", "__asm__", "__asm", "__asm__", "__FUNCTION__", "__func__", "__PRETTY_FUNCTION__", "__func__", "__thread", "_Thread_local"];
+
+// first: the first of its line. space: something stands before it. still: this name is not to be replaced any more.
+// text: in the body of a macro, #parameter. paste: there, ## follows. cut: a string or character without its end.
+enum CFl { First = 1, Space = 2, Still = 4, Text = 8, Paste = 16, Cut = 32 }
+struct CTok { kind: u8, fl: u8, col: u16, pos: u32, p: *u8, len: i32 }       // p: its text, or a *CName
+impl CTok {
+    fn name(self) -> *CName { return self.p as *CName; }
+    fn text(self) -> str {
+        if self.kind == CT.Id { return self.name().s; }
+        if self.kind >= CT.LParen || self.kind == CT.Eof { return C_TOKEN[self.kind]; }
+        return slice_of(self.p, self.len);
+    }
+    fn is(self, k: i32) -> bool { return self.kind == k; }
+}
+
+enum _Is { Other, Space, Line, Word, Digit }
+var _class: [256]u8;
+fn c_lex_init() {
+    for i in 0..256 {
+        _class[i] = is_alpha(i) || i == '_' || i == '$' || i >= 128 ? _Is.Word : is_digit(i) ? _Is.Digit
+            : i == 32 || i == 9 || i == 12 || i == 11 || i == 13 ? _Is.Space : i == 10 ? _Is.Line : _Is.Other;
+    }
+    for k in CT.Void..=CT.Func { c_name(C_TOKEN[k]).kw = k; }
+    for var i = 0; i < _MORE.len; i += 2 { c_name(_MORE[i]).kw = c_name(_MORE[i + 1]).kw; }
+}
+
+struct CLexer { p: *u8, end: *u8, line: i32, start: *u8, file: u32, dir: i32, whole: bool }   // dir: 1 after a # that begins a line, 2 after #include
+impl CLexer {
+    fn _joined(self, q: *u8) -> bool { return q[0] == '\\' && (q[1] == 10 || q[1] == 13 && q[2] == 10); }     // a line that goes on in the next one
+    // The text from `from` to self.p without the \ at the ends of lines.
+    fn _plain(self, from: *u8) -> str {
+        var sb: StrBuf;
+        var q = from;
+        while q as u32 < self.p as u32 {
+            if self._joined(q) { q = q + (q[1] == 13 ? 3 : 2); continue; }
+            sb.add_byte(*q); q += 1;
+        }
+        let r = keep.dup(sb.str());
+        sb.free();
+        return r;
+    }
+    fn _next_line(self) { self.p = self.p + (self.p[1] == 13 ? 3 : 2); self.line++; self.start = self.p; }
+    fn _word(self, t: *CTok) {
+        let from = self.p;
+        var q = from;
+        var h: u32 = 0;
+        while _class[*q] >= _Is.Word { h = h * 31 + *q; q += 1; }
+        self.p = q;
+        if *q == '\\' && self._joined(q) {
+            while _class[*self.p] >= _Is.Word || self._joined(self.p) { if *self.p == '\\' { self._next_line(); } else { self.p += 1; } }
+            let s = self._plain(from);
+            t.p = c_name(s) as *u8;
+        }
+        else { t.p = c_name_at(from, q - from, h) as *u8; }
+        t.kind = CT.Id;
+        if (*self.p == '"' || *self.p == '\'') && self.p - from <= 2 {         // L"..." u8"..."
+            let c = from[0];
+            let n = self.p - from;
+            if c == 'L' && n == 1 || c == 'u' && (n == 1 || from[1] == '8') || c == 'U' && n == 1 { self._quoted(t, from); }
+        }
+    }
+    fn _number(self, t: *CTok) {
+        let from = self.p;
+        var odd = false;
+        loop {
+            let c = *self.p;
+            if _class[c] >= _Is.Word || c == '.' {
+                self.p += 1;
+                let e = c | 32;
+                if (e == 'e' || e == 'p') && (*self.p == '+' || *self.p == '-') && !(e == 'e' && from[0] == '0' && (from[1] | 32) == 'x') { self.p += 1; }
+            }
+            else if self._joined(self.p) { odd = true; self._next_line(); }
+            else { break; }
+        }
+        t.kind = CT.Num; t.p = from; t.len = self.p - from;
+        if odd { let s = self._plain(from); t.p = s.ptr; t.len = s.len; }
+    }
+    fn _quoted(self, t: *CTok, from: *u8) {          // self.p is at the quote; the text keeps its quotes
+        let q = *self.p;
+        var odd = false;
+        self.p += 1;
+        loop {
+            let c = *self.p;
+            if c == q { self.p += 1; break; }
+            if c == 10 || self.p as u32 >= self.end as u32 { t.fl |= CFl.Cut; break; }
+            if c == '\\' { if self._joined(self.p) { odd = true; self._next_line(); continue; } self.p += 1; if *self.p == 10 || self.p as u32 >= self.end as u32 { continue; } }
+            self.p += 1;
+        }
+        t.kind = q == '"' ? CT.Str : CT.Chr; t.p = from; t.len = self.p - from;
+        if odd { let s = self._plain(from); t.p = s.ptr; t.len = s.len; }
+    }
+    fn _comment(self) {
+        let line = self.line;
+        let col = self.p - self.start + 1;
+        self.p += 2;
+        loop {
+            let c = *self.p;
+            if c == '*' && self.p[1] == '/' { self.p += 2; return; }
+            if c == 10 { self.line++; self.start = self.p + 1; }
+            else if self.p as u32 >= self.end as u32 { said().add("this comment has no end"); c_fail(self.file | line as u32, col); }
+            self.p += 1;
+        }
+    }
+    fn next(self, t: *CTok) {                        // t.fl says what stood before it
+        loop {
+            let c = *self.p;
+            let k = _class[c];
+            if k == _Is.Space { self.p += 1; t.fl |= CFl.Space; }
+            else if k == _Is.Line { self.p += 1; self.line++; self.start = self.p; t.fl = CFl.First; self.dir = 0; }
+            else if c == '/' && self.p[1] == '/' {
+                while *self.p != 10 && self.p as u32 < self.end as u32 { if self._joined(self.p) { self._next_line(); } else { self.p += 1; } }
+                t.fl |= CFl.Space;
+            }
+            else if c == '/' && self.p[1] == '*' { self._comment(); t.fl |= CFl.Space; }
+            else if c == '\\' && self._joined(self.p) { self._next_line(); }
+            else { break; }
+        }
+        t.pos = self.file | self.line as u32;
+        t.col = min(self.p - self.start + 1, 65535);
+        let c = *self.p as i32;
+        let k = _class[c];
+        if k == _Is.Word {
+            self._word(t);
+            if self.dir == 1 && t.kind == CT.Id { let s = t.name().s; self.dir = s == "include" || s == "include_next" ? 2 : 0; }
+            else if self.dir != 0 { self.dir = 0; }
+            return;
+        }
+        if k == _Is.Digit || c == '.' && is_digit(self.p[1]) { self._number(t); return; }
+        if c == '"' || c == '\'' { self._quoted(t, self.p); return; }
+        if self.p as u32 >= self.end as u32 { t.kind = CT.Eof; t.fl |= CFl.First; return; }
+        if c == '<' && self.dir == 2 {
+            let from = self.p;
+            while *self.p != '>' && *self.p != 10 && self.p as u32 < self.end as u32 { self.p += 1; }
+            if *self.p == '>' { self.p += 1; t.kind = CT.Header; t.p = from; t.len = self.p - from; self.dir = 0; return; }
+            self.p = from;
+        }
+        self.dir = 0;
+        var n = 1;
+        let kind = _punct(c, self.p[1], self.p[2], &n);
+        t.kind = kind;
+        if kind == CT.Other { t.p = self.p; t.len = 1; self.p += 1; return; }
+        if n == 2 && c == '%' && self.p[2] == '%' && self.p[3] == ':' { t.kind = CT.Paste; n = 4; }
+        self.p += n;
+        if kind == CT.Hash && (t.fl & CFl.First) != 0 { self.dir = 1; }
+    }
+}
+fn _punct(c: i32, d: i32, e: i32, n: *i32) -> i32 {  // the longest one that c, d, e begin with, n: its length
+    var k = CT.Other;
+    match c {
+        '(' => return CT.LParen, ')' => return CT.RParen, '{' => return CT.LBrace, '}' => return CT.RBrace, '[' => return CT.LBrack, ']' => return CT.RBrack,
+        ',' => return CT.Comma, ';' => return CT.Semi, '?' => return CT.Quest, '~' => return CT.Tilde,
+        ':' => { if d == '>' { k = CT.RBrack; } else { return CT.Colon; } }
+        '.' => { if d == '.' && e == '.' { *n = 3; return CT.Dots; } return CT.Dot; }
+        '#' => { if d == '#' { k = CT.Paste; } else { return CT.Hash; } }
+        '=' => { if d == '=' { k = CT.EqEq; } else { return CT.Eq; } }
+        '!' => { if d == '=' { k = CT.NotEq; } else { return CT.Not; } }
+        '*' => { if d == '=' { k = CT.MulEq; } else { return CT.Star; } }
+        '/' => { if d == '=' { k = CT.DivEq; } else { return CT.Slash; } }
+        '%' => { if d == '=' { k = CT.RemEq; } else if d == '>' { k = CT.RBrace; } else if d == ':' { k = CT.Hash; } else { return CT.Percent; } }
+        '^' => { if d == '=' { k = CT.XorEq; } else { return CT.Xor; } }
+        '+' => { if d == '=' { k = CT.AddEq; } else if d == '+' { k = CT.Inc; } else { return CT.Plus; } }
+        '-' => { if d == '=' { k = CT.SubEq; } else if d == '-' { k = CT.Dec; } else if d == '>' { k = CT.Arrow; } else { return CT.Minus; } }
+        '&' => { if d == '=' { k = CT.AndEq; } else if d == '&' { k = CT.AndAnd; } else { return CT.And; } }
+        '|' => { if d == '=' { k = CT.OrEq; } else if d == '|' { k = CT.OrOr; } else { return CT.Or; } }
+        '<' => {
+            if d == '<' { if e == '=' { *n = 3; return CT.ShlEq; } k = CT.Shl; }
+            else if d == '=' { k = CT.LessEq; } else if d == ':' { k = CT.LBrack; } else if d == '%' { k = CT.LBrace; }
+            else { return CT.Less; }
+        }
+        '>' => {
+            if d == '>' { if e == '=' { *n = 3; return CT.ShrEq; } k = CT.Shr; }
+            else if d == '=' { k = CT.MoreEq; }
+            else { return CT.More; }
+        }
+        else => return CT.Other,
+    }
+    *n = 2;
+    return k;
+}
+
+// Text needs four zero bytes behind it.
+fn c_lexer(s: str, pos: u32) -> CLexer { return CLexer { p: s.ptr, start: s.ptr, end: s.ptr + s.len, file: pos & 0xFFF00000, line: c_line(pos) }; }
+fn c_lex(c: *CFile) {
+    var out: Vec<CTok>;
+    var x = c_lexer(c.f.src, (c.f.no - 1) as u32 << C_LINE | 1);
+    out.reserve(c.f.src.len / 5 + 16);
+    var fl = CFl.First;
+    loop {
+        let t = out.add();
+        t.fl = fl;
+        x.next(t);
+        fl = 0;
+        if t.kind == CT.Eof { break; }
+    }
+    if x.line > 0xFFFFF { said().add("this file has more than a million lines"); c_fail((c.f.no - 1) as u32 << C_LINE | 1, 0); }
+    c.toks = many::<CTok>(&keep, out.len);
+    memcopy(c.toks, out.data, out.len * sizeof(CTok));
+    out.free();
+}

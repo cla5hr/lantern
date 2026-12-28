@@ -6,7 +6,7 @@ var CODE = 0x11000, DATA = 0x810000, STACK = 1 << 20;
 var KEYS = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, Delete: 127, ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Home: 260, End: 261, PageUp: 262, PageDown: 263, Insert: 264, Shift: 265, Control: 266, Alt: 267, Meta: 268, PrintScreen: 269, ContextMenu: 270 };
 for (var i = 1; i <= 12; i++) KEYS['F' + i] = 270 + i;
 
-// opts: {args, root, interp, check, events, shot, stdin, out(bytes), log(bytes), net, frames, limit}
+// opts: {args, root (the host's folder for /) or path (a function: path here -> path there) and cwd, interp, check, events, shot, stdin, out(bytes), log(bytes), net, frames, limit}
 function run(img, opts) {
   opts = opts || {};
   var relocate = require('../toolchain/backend.js').relocate, Symbols = require('./trace.js').Symbols, Cpu, cpu, shadow = null;
@@ -33,13 +33,13 @@ function run(img, opts) {
     if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192) return 0; p = heapAt; heapAt += n; }
     sizes.set(p, n); if (shadow) shadow.pages(p - B, n, 0xFF); return p;
   }
-  function file(p) { p = path.resolve(root, '.' + path.posix.resolve(cwd, p)); return p; }
+  function file(p) { p = path.posix.resolve(cwd, p); return opts.path ? opts.path(p) : path.resolve(root, '.' + p); }
   function err(e) { return { ENOENT: -1, EEXIST: -3, EISDIR: -5, ENOTDIR: -6, ENOTEMPTY: -7, EPERM: -12, EACCES: -12 }[e.code] || -2; }
   // arguments
   var args = opts.args || [], ap = get(args.length * 8 + 8), ax = [];
   args.forEach(function (a, i) { var b = Buffer.from(a), q = get(b.length + 8); U8.set(b, q - B); M[(ap - B >> 2) + i * 2] = q; M[(ap - B >> 2) + i * 2 + 1] = b.length; });
   if (shadow) shadow.map.fill(0);
-  var cwd = '/', handles = [null, null, null], wins = [], stdin = opts.stdin ? Buffer.from(opts.stdin) : Buffer.alloc(0), events = (opts.events || []).slice(), queue = [], timers = 0, frames = opts.frames === undefined ? 60 : opts.frames, clip = Buffer.alloc(0), shots = 0, simTime = 0, conns = [];
+  var cwd = opts.cwd || '/', handles = [null, null, null], wins = [], stdin = opts.stdin ? Buffer.from(opts.stdin) : Buffer.alloc(0), events = (opts.events || []).slice(), queue = [], timers = 0, frames = opts.frames === undefined ? 60 : opts.frames, clip = Buffer.alloc(0), shots = 0, simTime = 0, conns = [];
   function writeOut(b, log) { b = Buffer.from(b); if (log) { if (opts.log) opts.log(b); else process.stderr.write(b); } else if (opts.out) opts.out(b); else { result.out += b.toString('latin1'); if (opts.echo) process.stdout.write(b); } }
   function shot(name) { var w = wins.filter(Boolean).pop(); if (!w) return; fs.writeFileSync(name, require('./png.js').png(U8.subarray(w.px - B, w.px - B + w.w * w.h * 4), w.w, w.h)); shots++; }
   function nextEvent(out, wait) {
@@ -69,7 +69,7 @@ function run(img, opts) {
     if (wait === 0) return idle++ > 100000 ? finish(0) : 0;
     return finish(0); // nothing will ever happen: end of the script
   }
-  var idle = 0;
+  var idle = 0, pcm = opts.samples || new (require('./samples.js').Samples)(function () { return us() / 1000 + simTime; }), pcmOwned = pcm.s.map(function () { return false; });
   function finish(code) { if (result.code === null) result.code = code; cpu.stop = true; return 0; }
   cpu.onSys = function (n) {
     var a = M[1], b = M[2], c = M[3], d = M[4], e = M[5], v = 0, h, p, st;
@@ -115,6 +115,11 @@ function run(img, opts) {
         case 34: v = 0; break; case 35: v = 1; break; case 36: v = a === 0 ? (stdin.length || -10) : -2; break;
         case 37: p = file(text(a, b)); if (!fs.existsSync(p)) v = -1; else if (!fs.statSync(p).isDirectory()) v = -6; else cwd = path.posix.resolve(cwd, text(a, b)); break;
         case 38: p = Buffer.from(cwd).subarray(0, b); copy(p, a); v = p.length; break;
+        case 90: v = pcmOwned.indexOf(false); if (v >= 0) { pcmOwned[v] = true; pcm.open(v, a, b); } break;
+        case 91: v = pcm.write(a, bytes(b, c)); break;
+        case 92: pcm.level(a, b, c); break;
+        case 93: v = pcm.left(a); break;
+        case 94: pcm.drop(a); if (b) pcmOwned[a] = false; break;
         case 40: h = { w: a, h: b, title: text(c, d), px: get(a * b * 4) }; if (shadow) shadow.pages(h.px - B, (a * b * 4 + 7) & -8, 0); wins.push(h); v = wins.length - 1; queue.push([9, v, 0, 0, 0, 0, 0, 0], [13, v, 0, 0, 0, 0, 0, 0]); break;
         case 41: wins[a] = null; if (opts.shot && !shots) shots = 0; break;
         case 42: h = wins[a]; p = b - B >> 2; M[p] = h.px; M[p + 1] = h.w; M[p + 2] = h.h; M[p + 3] = h.w; break;

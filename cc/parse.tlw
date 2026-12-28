@@ -1,0 +1,654 @@
+// The grammar of C: declarations. Expressions are in cc/parse_x.tlw, statements in cc/parse_s.tlw.
+import "cc/tree.tlw";
+import "cc/parse_x.tlw";
+import "cc/parse_s.tlw";
+import "cc/init.tlw";
+import "cc/gen.tlw";
+
+struct CScope { up: *CScope, syms: *CSym, tags: *CTag }
+struct CAttr { packed: bool, naked: bool, align: i32 }
+// The words before a declaration: static const int ...
+struct CSpec { t: *CType, storage: u8, inline: bool, attr: CAttr }       // storage: Typedef, Extern, Static, Auto, Register or 0
+// What a declarator does to the type before it, from the name outwards: int *a[3] is Array, Ptr.
+struct COp { k: u8, q: u8, dots: bool, old: bool, n: i32, e: *CNode, params: []*CSym, at: CTok }
+struct CDecl { name: *CName, at: CTok, t: *CType, params: []*CSym, has_params: bool, width: i32, attr: CAttr }      // width: of a bit field, else -1
+
+struct CParser {
+    tok: CTok, ahead: CTok, kept: CTok, has_ahead: bool, has_kept: bool,
+    scope: *CScope, depth: i32,
+    fn_: *CSym, ret: *CType, rest: *CSym, fn_no: i32, labels: *CLabel,        // the function we are in
+    loops: i32, switch_: *CStmt,
+    before: *CStmt, before_end: *CStmt,              // to be done before the statement in work: lengths of arrays
+    vlas: bool, vla: *CStmt,                         // this function has arrays whose length is worked out; where they begin
+    had: *CNode,                                     // an expression that an initialiser has read already
+    waiting: Vec<*CSym>,                             // variables without a value: they get their place at the end of the file
+    later: *CStmt
+}
+var cp: CParser;
+var _ops: Vec<COp>;
+
+var c_outside: Vec<*CSym>;                           // everything that other files can see
+
+impl CParser {
+    // ---- tokens ----
+    fn next(self) {
+        if self.has_ahead { self.tok = self.ahead; self.has_ahead = self.has_kept; if self.has_kept { self.ahead = self.kept; self.has_kept = false; } }
+        else { self._read(&self.tok); }
+        c_now = self.tok;
+    }
+    fn _read(self, t: *CTok) { pp_next(t); if t.kind == CT.Id { let k = t.name().kw; if k != 0 { t.kind = k; } } }
+    fn peek(self) -> *CTok { if !self.has_ahead { self._read(&self.ahead); self.has_ahead = true; } return &self.ahead; }
+    fn is(self, k: i32) -> bool { return self.tok.kind == k; }
+    fn eat(self, k: i32) -> bool { if self.tok.kind == k { self.next(); return true; } return false; }
+    fn fail(self) { c_fail(self.tok.pos, self.tok.col); }
+    fn _show(self) {
+        let t = &self.tok;
+        if t.kind == CT.Eof { said_buf.add("the end of the file"); return; }
+        said_buf.add("'"); let s = t.text(); said_buf.add(s[..min(s.len, 60)]); said_buf.add("'");
+    }
+    fn expected(self, what: str) { format(said(), "expected ", what, " but found "); self._show(); self.fail(); }
+    fn need(self, k: i32) { if self.tok.kind != k { format(said(), "expected '", C_TOKEN[k], "' but found "); self._show(); self.fail(); } self.next(); }
+    fn name(self) -> *CName { if self.tok.kind != CT.Id { self.expected("a name"); } let n = self.tok.name(); self.next(); return n; }
+
+    // ---- scopes ----
+    fn enter(self) { let s = made::<CScope>(&tree); s.up = self.scope; self.scope = s; self.depth++; }
+    fn leave(self) {
+        let s = self.scope;
+        var y = s.syms;
+        while y != null { y.name.sym = y.up; y = y.link; }
+        var t = s.tags;
+        while t != null { t.name.tag = t.up; t = t.link; }
+        self.scope = s.up;
+        self.depth--;
+    }
+    fn bind(self, y: *CSym) {                        // from now on the name means y
+        y.depth = self.depth; y.up = y.name.sym; y.link = self.scope.syms;
+        self.scope.syms = y;
+        y.name.sym = y;
+    }
+    fn sym(self, k: i32, d: *CDecl) -> *CSym {
+        let y = made::<CSym>(&keep);
+        y.k = k; y.name = d.name; y.t = d.t; y.pos = d.at.pos; y.col = d.at.col; y.slot = -1;
+        return y;
+    }
+    fn hidden(self, t: *CType) -> *CSym { let y = made::<CSym>(&keep); y.name = c_name(""); y.t = t; y.slot = -1; return y; }
+
+    // ---- types ----
+    fn is_type(self, t: *CTok) -> bool {             // does a type or declaration begin here?
+        if t.kind >= CT.Void && t.kind <= CT.Complex { return true; }
+        return t.kind == CT.Id && t.name().sym != null && t.name().sym.k == CS.Type;
+    }
+    fn attrs(self, a: *CAttr) {                      // __attribute__((...)): packed, aligned and naked mean something here
+        loop {
+            if self.is(CT.Asm) && self.peek().kind == CT.LParen && self.depth == 0 && a != null && !a.naked { self.next(); self._skip_parens(); continue; }      // another name for the linker
+            if !self.is(CT.Attribute) { return; }
+            self.next();
+            self.need(CT.LParen); self.need(CT.LParen);
+            var deep = 0;
+            while deep >= 0 {
+                if self.is(CT.Eof) { self.expected("')'"); }
+                if self.is(CT.LParen) { deep++; } else if self.is(CT.RParen) { deep--; }
+                else if deep == 0 && self.is(CT.Id) && a != null {
+                    let s = self.tok.name().s;
+                    if s == "packed" || s == "__packed__" { a.packed = true; }
+                    if s == "naked" { a.naked = true; }
+                    if s == "aligned" || s == "__aligned__" {
+                        a.align = 8;
+                        if self.peek().kind == CT.LParen { self.next(); self.next(); a.align = self.int_const("the alignment"); self.need(CT.RParen); continue; }
+                    }
+                }
+                self.next();
+            }
+            self.need(CT.RParen);
+        }
+    }
+    fn _skip_parens(self) {
+        var deep = 0;
+        loop {
+            if self.is(CT.LParen) { deep++; } else if self.is(CT.RParen) { deep--; } else if self.is(CT.Eof) { self.expected("')'"); }
+            self.next();
+            if deep == 0 { return; }
+        }
+    }
+    fn specs(self, s: *CSpec) {                      // reads them all; s.t is always set
+        var q = 0;
+        var long = 0;
+        var sign = 0;
+        var short = false;
+        var base = 0;                                // the token that names the type
+        let first = self.tok;
+        loop {
+            let k = self.tok.kind as i32;
+            match k {
+                CT.Const => { q |= CQ.Const; } CT.Volatile => { q |= CQ.Volatile; }
+                CT.Restrict, CT.Extension, CT.Noreturn, CT.ThreadLocal => {}
+                CT.Atomic => { if self.peek().kind == CT.LParen { self.next(); self.next(); s.t = self.type_name(); base = CT.Atomic; if !self.is(CT.RParen) { self.need(CT.RParen); } } }
+                CT.Complex => { said().add("complex numbers are not supported"); self.fail(); }
+                CT.Inline => { s.inline = true; }
+                CT.Typedef, CT.Extern, CT.Static, CT.Auto, CT.Register => {
+                    if s.storage != 0 && s.storage != k { format(said(), "'", C_TOKEN[s.storage], "' and '", C_TOKEN[k], "' together make no sense"); self.fail(); }
+                    s.storage = k;
+                }
+                CT.Attribute => { self.attrs(&s.attr); continue; }
+                CT.Alignas => {
+                    self.next(); self.need(CT.LParen);
+                    var a = 0;
+                    if self.is_type(&self.tok) { a = c_align(self.type_name()); } else { a = self.int_const("the alignment"); }
+                    if a < 0 || (a & (a - 1)) != 0 { said().add("an alignment is a power of two"); self.fail(); }
+                    s.attr.align = max(s.attr.align, a);
+                }
+                CT.Short => { if short { self.expected("a declaration"); } short = true; }
+                CT.Long => { long++; if long > 2 { said().add("'long long long' is too long"); self.fail(); } }
+                CT.Signed, CT.Unsigned => { if sign != 0 { self._types_clash(); } sign = k; }
+                CT.Void, CT.Char, CT.Int, CT.Float, CT.Double, CT.Bool, CT.VaList => { if base != 0 { self._types_clash(); } base = k; }
+                CT.Struct, CT.Union => { if base != 0 { self._types_clash(); } base = k; s.t = self.struct_(); continue; }
+                CT.Enum => { if base != 0 { self._types_clash(); } base = k; s.t = self.enum_(); continue; }
+                CT.Typeof => {
+                    if base != 0 { self._types_clash(); }
+                    base = k;
+                    self.next();
+                    if !self.is(CT.LParen) { self.expected("'('"); }
+                    self.next();
+                    s.t = self.is_type(&self.tok) ? self.type_name() : self.expr().t;
+                    if !self.is(CT.RParen) { self.expected("')'"); }
+                }
+                CT.Id => {
+                    let y = self.tok.name().sym;
+                    if base != 0 || long != 0 || short || sign != 0 || y == null || y.k != CS.Type { break; }
+                    base = k;
+                    s.t = y.t;
+                }
+                else => break,
+            }
+            self.next();
+        }
+        if base == 0 && long == 0 && !short && sign == 0 {
+            if self.tok.kind == CT.Id && s.storage == 0 && q == 0 && !s.inline { format(said(), "unknown type '", self.tok.name().s, "'"); self.fail(); }
+            if s.storage == 0 && q == 0 && !s.inline { self.expected("a type"); }
+            said().add("no type here, so it is an int"); c_warn(first.pos, first.col);
+            base = CT.Int;
+        }
+        let uns = sign == CT.Unsigned;
+        let plain = base == 0 || base == CT.Int;
+        if long > 0 && short || (long > 0 || short) && !plain && !(base == CT.Double && long == 1 && !short) || sign != 0 && !plain && base != CT.Char { self._types_clash(); }
+        match base {
+            0, CT.Int => { s.t = c_prim[(short ? CK.Short : long == 2 ? CK.LLong : long == 1 ? CK.Long : CK.Int) + (uns ? 1 : 0)]; }
+            CT.Void => { s.t = CVOID; } CT.Bool => { s.t = CBOOL; } CT.Float => { s.t = CFLOAT; } CT.Double => { s.t = long > 0 ? c_prim[CK.LDouble] : CDOUBLE; }
+            CT.Char => { s.t = c_prim[uns ? CK.UChar : sign != 0 ? CK.SChar : CK.Char]; }
+            CT.VaList => { s.t = CVALIST; }
+        }
+        s.t = c_qual(s.t, q);
+    }
+    fn _types_clash(self) { said().add("these types don't go together"); self.fail(); }
+    fn _tag(self, k: i32, at: *CTok, here: bool) -> *CTag {      // here: it is described in this place, so it is a new one if the scope is
+        let n = at.name();
+        let old = n.tag;
+        if old != null && (!here || old.depth == self.depth) {
+            if old.t.k != k { format(said(), "'", n.s, "' is another kind of thing already"); c_fail(at.pos, at.col); }
+            return old;
+        }
+        let g = made::<CTag>(&keep);
+        g.t = c_new_type(k, -1, k == CK.Enum ? 4 : 1);
+        g.t.tag = n;
+        g.name = n; g.depth = self.depth; g.up = n.tag; g.link = self.scope.tags;
+        self.scope.tags = g;
+        n.tag = g;
+        return g;
+    }
+    fn struct_(self) -> *CType {
+        let k = self.is(CT.Struct) ? CK.Struct : CK.Union;
+        var a: CAttr;
+        self.next();
+        self.attrs(&a);
+        let at = self.tok;
+        var t: *CType;
+        if self.eat(CT.Id) {
+            let here = self.is(CT.LBrace) || self.is(CT.Semi);
+            t = self._tag(k, &at, here).t;
+            if !self.is(CT.LBrace) { return t; }
+            if t.done { format(said(), "'", at.name().s, "' is described a second time"); c_fail(at.pos, at.col); }
+        }
+        else { if !self.is(CT.LBrace) { self.expected("a name or '{'"); } t = c_new_type(k, -1, 1); }
+        self.next();
+        var list: Vec<CDecl>;
+        while !self.is(CT.RBrace) {
+            if self.is(CT.StaticAssert) { self.static_assert(); continue; }
+            if self.eat(CT.Semi) { continue; }
+            var s: CSpec;
+            self.specs(&s);
+            if self.is(CT.Semi) && c_struct(s.t) { if s.t.un.tag == null { list.push(CDecl { t: s.t, at: self.tok, width: -1 }); } self.next(); continue; }        // without a name
+            loop {
+                var d: CDecl;
+                d.at = self.tok;
+                if self.is(CT.Colon) { d.t = s.t; } else { self.declarator(s.t, &d, 1); }
+                d.width = -1;
+                if self.eat(CT.Colon) {
+                    if !c_int(d.t) { said().add("a bit field is a whole number"); c_fail(d.at.pos, d.at.col); }
+                    let w = self.int_const("the width of a bit field");
+                    if w < 0 || w > (d.t.k == CK.Bool ? 1 : c_size(d.t) * 8) || w == 0 && d.name != null { format(said(), "a bit field of this type can't have ", w, " bits"); c_fail(d.at.pos, d.at.col); }
+                    d.width = w;
+                }
+                else if d.t.k == CK.Func { said().add("a struct can't hold a function, only a pointer to one"); c_fail(d.at.pos, d.at.col); }
+                self.attrs(&d.attr);
+                d.attr.align = max(d.attr.align, s.attr.align); d.attr.packed = d.attr.packed || s.attr.packed;
+                list.push(d);
+                if !self.eat(CT.Comma) { break; }
+            }
+            self.need(CT.Semi);
+        }
+        self.next();
+        self.attrs(&a);
+        var l = CLayout { t: t, packed: a.packed, align: a.align };
+        t.size = 0;
+        for i, &d in list.items() {
+            c_now = d.at;
+            if d.t.k == CK.Array && d.t.n == -1 && (i == list.len - 1 || k == CK.Union) { t.whole = true; d.t = c_array(d.t.to, 0); }
+            if c_size(d.t) < 0 { if c_vla(d.t) { said().add("an array in a struct needs a length that is known"); } else { said().add("the size of "); c_say_type(d.t); said_buf.add(" is not known here"); } c_fail(d.at.pos, d.at.col); }
+            if d.name != null { for &o in list.items()[..i] { if o.name == d.name { format(said(), "'", d.name.s, "' is there twice"); c_fail(d.at.pos, d.at.col); } } }
+            let was = l.packed;
+            l.packed = was || d.attr.packed;
+            l.add(d.name, d.t, d.width, d.attr.align);
+            l.packed = was;
+        }
+        c_now = self.tok;
+        list.free();
+        l.close();
+        return t;
+    }
+    fn enum_(self) -> *CType {
+        self.next();
+        self.attrs(null);
+        let at = self.tok;
+        var t: *CType;
+        if self.eat(CT.Id) {
+            t = self._tag(CK.Enum, &at, self.is(CT.LBrace)).t;
+            if !self.is(CT.LBrace) { return t; }
+            if t.done { format(said(), "'", at.name().s, "' is described a second time"); c_fail(at.pos, at.col); }
+        }
+        else { if !self.is(CT.LBrace) { self.expected("a name or '{'"); } t = c_new_type(CK.Enum, -1, 4); }
+        self.next();
+        var v = w_of(0);
+        var neg = false;
+        while !self.is(CT.RBrace) {
+            var d = CDecl { t: CINT, at: self.tok };
+            d.name = self.name();
+            self.attrs(null);
+            if self.eat(CT.Eq) { let e = self.const_expr("the value of an enum"); v = e.v; }
+            self._not_twice(&d);
+            let y = self.sym(CS.Const, &d);
+            if v.hi == 0 && v.lo as i32 < 0 { y.t = CUINT; } else if v.hi != 0 && !(v.hi == 0xFFFFFFFF && v.lo as i32 < 0) { said().add("this value doesn't fit into an int"); c_fail(d.at.pos, d.at.col); }
+            neg = neg || v.hi != 0;
+            y.v = v.lo as i32;
+            self.bind(y);
+            v = w_add(v, w_of(1));
+            if !self.eat(CT.Comma) { break; }
+        }
+        self.need(CT.RBrace);
+        self.attrs(null);
+        t.size = 4; t.uns = !neg; t.done = true;
+        return t;
+    }
+
+    // ---- declarators ----
+    // names: 0 no name allowed, 1 needed, 2 as you like
+    fn declarator(self, base: *CType, d: *CDecl, names: i32) {
+        let from = _ops.len;
+        d.at = self.tok;
+        self._declarator(d, names);
+        if names == 1 && d.name == null { self.expected("a name"); }
+        var t = base;
+        var i = _ops.len - 1;
+        while i >= from { let o = _ops.data[i]; t = self._apply(&o, t); i--; }
+        if _ops.len > from && _ops.data[from].k == CK.Func { d.params = _ops.data[from].params; d.has_params = true; }
+        _ops.len = from;
+        d.t = t;
+        self.attrs(&d.attr);
+    }
+    fn _declarator(self, d: *CDecl, names: i32) {
+        var stars: [32]u8;
+        var n = 0;
+        let at = self.tok;
+        self.attrs(&d.attr);
+        while self.eat(CT.Star) {
+            var q = 0;
+            loop {
+                if self.is(CT.Const) { q |= CQ.Const; } else if self.is(CT.Volatile) { q |= CQ.Volatile; }
+                else if self.is(CT.Attribute) { self.attrs(&d.attr); continue; }
+                else if !self.is(CT.Restrict) && !self.is(CT.Atomic) { break; }
+                self.next();
+            }
+            if n == 32 { said().add("too many '*'"); self.fail(); }
+            stars[n] = q; n++;
+        }
+        if self.is(CT.LParen) && !(names != 1 && (self.peek().kind == CT.RParen || self.is_type(self.peek()) && self.peek().kind != CT.Attribute)) {
+            self.next();
+            self._declarator(d, names);
+            self.need(CT.RParen);
+        }
+        else if self.is(CT.Id) && names != 0 { d.name = self.tok.name(); d.at = self.tok; self.next(); }
+        loop {
+            var o = COp { at: self.tok };
+            if self.eat(CT.LBrack) {
+                o.k = CK.Array; o.n = -1;
+                while self.is(CT.Static) || self.is(CT.Const) || self.is(CT.Volatile) || self.is(CT.Restrict) { self.next(); }
+                if self.is(CT.Star) && self.peek().kind == CT.RBrack { self.next(); }
+                else if !self.is(CT.RBrack) {
+                    o.e = x_value(self.assign());
+                    if !c_int(o.e.t) { said().add("the length of an array is a whole number"); x_fail(o.e); }
+                    if o.e.k == CX.Num {
+                        o.n = o.e.v.lo as i32;
+                        if o.e.v.hi != 0 || o.n < 0 { said().add("an array can't have this length"); x_fail(o.e); }
+                        o.e = null;
+                    }
+                }
+                self.need(CT.RBrack);
+            }
+            else if self.is(CT.LParen) { self.next(); o.k = CK.Func; self._params(&o); }
+            else { break; }
+            _ops.push(o);
+        }
+        for var i = n - 1; i >= 0; i-- { _ops.push(COp { k: CK.Ptr, q: stars[i], at: at }); }
+    }
+    fn _apply(self, o: *COp, t: *CType) -> *CType {
+        if o.k == CK.Ptr { return c_qual(c_ptr(t), o.q); }
+        if o.k == CK.Func {
+            if t.k == CK.Func || t.k == CK.Array { said().add(t.k == CK.Func ? "a function can't give back a function" : "a function can't give back an array"); c_fail(o.at.pos, o.at.col); }
+            let ps = many::<*CType>(&keep, o.params.len);
+            for i, p in o.params { ps[i] = p.t.un; }
+            return c_func(t.un, o.old ? null : ps, o.dots, o.old);
+        }
+        if t.k == CK.Func || t.un == CVOID || c_size(t) < 0 && !c_vla(t) { said().add("an array can't be made of "); c_say_type(t); c_fail(o.at.pos, o.at.col); }
+        if o.e == null { return c_array(t, o.n); }
+        if self.depth == 0 { said().add("the length of an array must be constant here"); x_fail(o.e); }
+        let y = self.hidden(CULONG);
+        self._first(y, x_binary(CX.Mul, x_as(o.e, CULONG), x_size(t, o.e), o.e));
+        self.vlas = true;
+        return c_array_by(t, y);
+    }
+    fn _first(self, y: *CSym, e: *CNode) {           // y = e, before what comes now
+        let s = self.stmt_new(CSt.Var);
+        s.sym = y;
+        s.inits = made::<CInit>(&tree);
+        s.inits.t = y.t.un; s.inits.width = -1; s.inits.e = e;
+        if self.before == null { self.before = s; } else { self.before_end.next = s; }
+        self.before_end = s;
+    }
+    fn _params(self, o: *COp) {                      // after the (
+        if self.eat(CT.RParen) { o.old = true; return; }
+        var list: Vec<*CSym>;
+        if self.is(CT.Id) && !self.is_type(&self.tok) {      // the old way: names only
+            o.old = true;
+            loop {
+                var d = CDecl { at: self.tok, t: CINT };
+                d.name = self.name();
+                let y = self.sym(CS.Var, &d);
+                y.param = true;
+                list.push(y);
+                if !self.eat(CT.Comma) { break; }
+            }
+        }
+        else {
+            self.enter();
+            loop {
+                if self.eat(CT.Dots) { o.dots = true; break; }
+                var s: CSpec;
+                var d: CDecl;
+                self.specs(&s);
+                self.declarator(s.t, &d, 2);
+                if d.t == CVOID && d.name == null && list.len == 0 && self.is(CT.RParen) { break; }
+                if d.t.un == CVOID { said().add("a parameter can't be void"); c_fail(d.at.pos, d.at.col); }
+                if d.t.k == CK.Array { d.t = c_ptr(d.t.to); } else if d.t.k == CK.Func { d.t = c_ptr(d.t); }
+                if d.name != null { self._not_twice(&d); }
+                let y = self.sym(CS.Var, &d);
+                y.param = true;
+                if d.name != null { self.bind(y); }
+                list.push(y);
+                if !self.eat(CT.Comma) { break; }
+            }
+            self.leave();
+        }
+        self.need(CT.RParen);
+        o.params = many::<*CSym>(&keep, list.len);
+        memcopy(o.params, list.data, list.len * 4);
+        list.free();
+    }
+    fn type_name(self) -> *CType {
+        var s: CSpec;
+        var d: CDecl;
+        self.specs(&s);
+        self.declarator(s.t, &d, 0);
+        return d.t;
+    }
+
+    // ---- declarations ----
+    fn _not_twice(self, d: *CDecl) {                 // in one scope
+        let y = d.name.sym;
+        if y != null && y.depth == self.depth { format(said(), "'", d.name.s, "' is declared already, on line "); var line = 0; c_place(y.pos, &line); said_buf.add_int(line); c_fail(d.at.pos, d.at.col); }
+    }
+    fn static_assert(self) {
+        let at = self.tok;
+        self.next();
+        self.need(CT.LParen);
+        let e = self.const_expr("the condition of _Static_assert");
+        let sb = said();
+        sb.add("this is not so");
+        if self.eat(CT.Comma) {
+            sb.clear();
+            if !self.is(CT.Str) { self.expected("a string"); }
+            while self.is(CT.Str) { c_string(&self.tok, 1, &said_buf); self.next(); }
+        }
+        if w_zero(e.v) { c_fail(at.pos, at.col); }
+        self.need(CT.RParen); self.need(CT.Semi);
+    }
+    // A function or a variable that lives in the memory of the program: finds or makes it.
+    fn global(self, d: *CDecl, storage: i32, inline: bool) -> *CSym {
+        var old = d.name.sym;
+        if old != null && old.depth == self.depth && old.ir == null { self._not_twice(d); }
+        if old != null && (old.ir == null || old.static_ && old.depth > 0) { old = null; }     // something local that is hidden from now on
+        if old != null && !c_same(old.t, d.t) {
+            if old.static_ || !c_file(old.pos).lib || c_file(d.at.pos).lib { self._other_type(old, d); }
+            else {                                   // its own "getline", when stdio.h has one too
+                format(said(), "the library has another '", d.name.s, "'; here this one counts");
+                c_warn(d.at.pos, d.at.col);
+                old = null;
+                d.name.ext = null;
+            }
+        }
+        if old != null {
+            if storage == CT.Static && !old.static_ && old.k == CS.Func { format(said(), "'", d.name.s, "' was not static before"); c_warn(d.at.pos, d.at.col); }
+            old.t = c_both(old.t, d.t);
+            old.inline = old.inline || inline;
+            if old.depth == self.depth { return old; }
+        }
+        let y = self.sym(d.t.k == CK.Func ? CS.Func : CS.Var, d);
+        y.inline = inline;
+        if old != null { y.ir = old.ir; y.static_ = old.static_; y.t = old.t; }
+        else if storage == CT.Static { y.static_ = true; y.ir = made::<Sym>(&keep); y.ir.name = d.name.s; }
+        else {
+            if d.name.ext == null { let e = made::<CSym>(&keep); e.name = d.name; e.k = y.k; e.t = d.t; e.pos = y.pos; e.ir = made::<Sym>(&keep); e.ir.name = d.name.s; d.name.ext = e; c_outside.push(e); }
+            y.ir = d.name.ext.ir;
+        }
+        y.fun = y.k == CS.Func && !y.static_ ? d.name.fun : 0;
+        self.bind(y);
+        return y;
+    }
+    fn _other_type(self, old: *CSym, d: *CDecl) {
+        var line = 0;
+        c_place(old.pos, &line);
+        format(said(), "'", d.name.s, "' was "); c_say_type(old.t); format(&said_buf, " on line ", line, ", and is "); c_say_type(d.t); said_buf.add(" here");
+        if d.t.k == CK.Func && old.t.k == CK.Func && (old.t.old || d.t.old) { c_warn(d.at.pos, d.at.col); } else { c_fail(d.at.pos, d.at.col); }
+    }
+    fn external(self) {                              // one declaration outside of functions
+        if self.eat(CT.Semi) { return; }
+        if self.is(CT.StaticAssert) { self.static_assert(); return; }
+        if self.is(CT.Asm) { said().add("instructions stand only in functions with __attribute__((naked))"); self.fail(); }
+        var s: CSpec;
+        if self.is(CT.Id) && !self.is_type(&self.tok) && (self.peek().kind == CT.LParen) { s.t = CINT; }       // main() { ... }, the old way
+        else { self.specs(&s); }
+        if self.eat(CT.Semi) { return; }
+        var first = true;
+        loop {
+            var d: CDecl;
+            self.declarator(s.t, &d, 1);
+            d.attr.align = max(d.attr.align, s.attr.align); d.attr.naked = d.attr.naked || s.attr.naked;
+            if first && d.t.k == CK.Func && d.has_params && s.storage != CT.Typedef && (self.is(CT.LBrace) || self.is_type(&self.tok)) { self._function(&s, &d); return; }
+            first = false;
+            self.declare(&s, &d);
+            if !self.eat(CT.Comma) { break; }
+        }
+        self.need(CT.Semi);
+    }
+    fn declare(self, s: *CSpec, d: *CDecl) {         // d with its value, in any scope; what is to be done goes to self.later
+        if s.storage == CT.Typedef {
+            let old = d.name.sym;
+            if old != null && old.depth == self.depth { if old.k != CS.Type || !c_same(old.t, d.t) { self._not_twice(d); } return; }
+            self.bind(self.sym(CS.Type, d));
+            return;
+        }
+        if d.t.k == CK.Func {
+            self.global(d, s.storage, s.inline);
+            return;
+        }
+        if d.t.un == CVOID { format(said(), "'", d.name.s, "' can't be void"); c_fail(d.at.pos, d.at.col); }
+        let inside = self.depth > 0 && s.storage != CT.Extern;
+        if inside && s.storage != CT.Static { self._local(d); return; }
+        var y: *CSym;
+        if inside { self._not_twice(d); y = self.sym(CS.Var, d); y.static_ = true; y.ir = made::<Sym>(&keep); y.ir.name = d.name.s; self.bind(y); }
+        else { y = self.global(d, s.storage, false); }
+        if c_vla(d.t) { said().add("the length of this array must be constant"); c_fail(d.at.pos, d.at.col); }
+        if self.is(CT.Eq) {
+            self.next();
+            if y.defined && y.ir.data != null && y.ir.data.filled { format(said(), "'", d.name.s, "' has a value already"); c_fail(d.at.pos, d.at.col); }
+            var f = CFill { fixed: true };
+            y.t = self.value_for(d.t, &f);
+            f.store(y, d.attr.align);
+            y.defined = true;
+            return;
+        }
+        if s.storage == CT.Extern { return; }
+        if !inside && s.storage != CT.Static { y.defined = true; }
+        if inside { self._room(y, d.attr.align); } else { y.v = d.attr.align; self.waiting.push(y); }
+    }
+    fn _room(self, y: *CSym, align: i32) {           // memory for a variable without a value; it is zero
+        if y.ir.data != null && (y.ir.data.filled || y.ir.data.size >= c_size(y.t)) { return; }
+        if y.t.k == CK.Array && y.t.n == -1 { y.t = c_array(y.t.to, 1); }
+        c_now.pos = y.pos; c_now.col = y.col;
+        let n = c_size(y.t);
+        if n < 0 { said().add("the size of "); c_say_type(y.t); said_buf.add(" is not known here"); c_fail(y.pos, y.col); }
+        if y.ir.data == null { y.ir.data = made::<Data>(&keep); }
+        y.ir.data.size = n;
+        y.ir.data.align = max(max(align, c_align(y.t)), n >= 4 ? 4 : 1);
+    }
+    fn _local(self, d: *CDecl) {
+        self._not_twice(d);
+        let y = self.sym(CS.Var, d);
+        if (d.t.q & CQ.Volatile) != 0 || c_agg(d.t) { y.taken = true; }
+        y.v = d.attr.align;
+        self.bind(y);
+        let s = self.stmt_new(CSt.Var);
+        s.sym = y;
+        if self.eat(CT.Eq) {
+            if c_vla(d.t) { said().add("an array whose length is worked out can't have a value here"); c_fail(d.at.pos, d.at.col); }
+            var f: CFill;
+            y.t = self.value_for(d.t, &f);
+            s.inits = f.first;
+        }
+        else if !c_vla(d.t) {
+            c_now = d.at;
+            if c_size(d.t) < 0 { said().add("the size of "); c_say_type(d.t); said_buf.add(" is not known here"); c_fail(d.at.pos, d.at.col); }
+            c_now = self.tok;
+            return;
+        }
+        else { self.vlas = true; s.more = self.vla; self.vla = s; }
+        self.add_later(s);
+    }
+    fn add_later(self, s: *CStmt) {                  // what had to be done before comes first
+        if self.before != null { self.before_end.next = s; s = self.before; self.before = null; }
+        if self.later == null { self.later = s; return; }
+        var l = self.later;
+        while l.next != null { l = l.next; }
+        l.next = s;
+    }
+
+    // ---- functions ----
+    fn _function(self, s: *CSpec, d: *CDecl) {
+        if !self.is(CT.LBrace) {                     // int f(a, b) int a; char b; { ... }
+            while !self.is(CT.LBrace) {
+                var ps: CSpec;
+                self.specs(&ps);
+                loop {
+                    var p: CDecl;
+                    self.declarator(ps.t, &p, 1);
+                    var y: *CSym = null;
+                    for q in d.params { if q.name == p.name { y = q; } }
+                    if y == null { format(said(), "'", p.name.s, "' is no parameter of '", d.name.s, "'"); c_fail(p.at.pos, p.at.col); }
+                    y.t = p.t.k == CK.Array ? c_ptr(p.t.to) : p.t.k == CK.Func ? c_ptr(p.t) : p.t;
+                    if !self.eat(CT.Comma) { break; }
+                }
+                self.need(CT.Semi);
+            }
+        }
+        let y = self.global(d, s.storage, s.inline);
+        let ir = y.ir;
+        if ir.func != null && !(y.inline || d.name.ext != null && d.name.ext.ir == ir && d.name.ext.inline) || ir.data != null { format(said(), "'", d.name.s, "' is defined already"); if d.name.ext != null && d.name.ext.ir == ir { var line = 0; let p = c_place(d.name.ext.pos, &line); format(&said_buf, ", in ", p, ":", line); } c_fail(d.at.pos, d.at.col); }
+        let again = ir.func != null && y.inline;     // an inline function from a header that another file has brought already
+        if !y.static_ && !again { d.name.ext.inline = y.inline; d.name.ext.pos = d.at.pos; }
+        if !again { y.defined = true; }
+        y.fun = 0;
+        if d.t.to != CVOID && c_size(d.t.to) < 0 { said().add("the size of "); c_say_type(d.t.to); said_buf.add(" is not known here"); c_fail(d.at.pos, d.at.col); }
+        if d.attr.naked { self._naked(y); return; }
+        self.fn_ = y; self.ret = d.t.to; self.rest = self.hidden(CVALIST); self.fn_no++; self.labels = null; self.loops = 0; self.switch_ = null; self.vlas = false; self.vla = null;
+        self.enter();
+        for p in d.params {
+            if p.name == null || p.name.s.len == 0 { continue; }
+            self.bind(p);
+            if (p.t.q & CQ.Volatile) != 0 { p.taken = true; }
+        }
+        for p in d.params { if c_size(p.t) < 0 { said().add("the size of "); c_say_type(p.t); said_buf.add(" is not known here"); c_fail(p.pos, p.col); } }
+        let first = self.before;                     // lengths of arrays in the parameters
+        let first_end = self.before_end;
+        self.before = null;
+        let b = self.block(false);
+        if first != null { first_end.next = b.s; b.s = first; }
+        self.leave();
+        var l = self.labels;
+        while l != null { if !l.there { format(said(), "there is no label '", l.name.s, "'"); c_fail(l.pos, l.col); } l = l.next; }
+        g_function(y, d, b, again);
+        self.fn_ = null;
+    }
+    fn _naked(self, y: *CSym) {                      // { __asm__("instructions"); }
+        self.need(CT.LBrace);
+        let at = self.tok;
+        self.need(CT.Asm); self.need(CT.LParen);
+        var sb: StrBuf;
+        while self.is(CT.Str) { c_string(&self.tok, 1, &sb); self.next(); }
+        self.need(CT.RParen); self.need(CT.Semi);
+        if !self.is(CT.RBrace) { self.need(CT.RBrace); }
+        self.next();
+        let f = made::<Func>(&keep);
+        f.sym = y.ir; f.file = c_file(at.pos).f; f.line = c_line(at.pos); f.is_asm = true;
+        f.steps = asm_steps(keep.dup(sb.str()), f.file, f.line, &f.nlabels);
+        sb.free();
+        y.ir.func = f;
+        funcs.push(f);
+    }
+
+    fn unit(self, f: *CFile) {                       // one file with everything it includes
+        pp_begin(f);
+        self.has_ahead = false; self.has_kept = false; self.scope = null; self.depth = -1; self.before = null; self.later = null; self.had = null;
+        self.enter();
+        self.next();
+        while !self.is(CT.Eof) { self.external(); self.before = null; _tree_reset(self); }
+        for y in self.waiting.items() { self._room(y, y.v); }
+        self.waiting.clear();
+        self.leave();
+        tree.reset();
+    }
+}
+fn _tree_reset(p: *CParser) {                        // the scope of the file lives in it too, so that is made anew
+    let s = *p.scope;
+    tree.reset();
+    let n = made::<CScope>(&tree);
+    *n = s;
+    p.scope = n;
+}

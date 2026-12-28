@@ -6,7 +6,7 @@ var fs = require('fs'), path = require('path'), cp = require('child_process'), o
 var list = [
   ['cpu lockstep A', 'cpu/lockstep.js', '2000', '1000'], ['cpu lockstep B', 'cpu/lockstep.js', '2000', '50000'],
   ['language suite', 'lang/suite.js'], ['language fuzz A', 'lang/fuzz.js', '240', '1'], ['language fuzz B', 'lang/fuzz.js', '240', '7000'], ['float conversion', 'lang/floats.js', '20000'],
-  ['public JavaScript tests', 'suites/js.js', '--jobs', '3'], ['public HTML tests', 'suites/html.js'], ['public layout tests', 'suites/layout.js', '--jobs', '3']
+  ['public JavaScript tests', 'suites/js.js', '--jobs', '3'], ['public HTML tests', 'suites/html.js'], ['public layout tests', 'suites/layout.js', '--jobs', '3'], ['public C tests', 'suites/c.js']
 ];
 (function walk(d, pre) { fs.readdirSync(d, { withFileTypes: true }).forEach(function (e) { if (e.isDirectory()) { if (e.name !== 'vendor') walk(path.join(d, e.name), pre + e.name + '/'); } else if (/\.test\.js$/.test(e.name)) list.push([pre + e.name.slice(0, -8), pre + e.name]); }); })(__dirname, '');
 var args = process.argv.slice(2), verbose = args.indexOf('-v') >= 0, words = args.filter(function (a) { return a !== '-v'; }), LIMIT = 600, failed = [];

@@ -11,10 +11,10 @@ function Headless(img, opts) {
   this.skip = 0; this.output = []; this.symbols = {}; this.presented = 0; this.sounds = []; this.halted = null; this.power = null; this.cursor = 0; this.clip = null;
   this.user = opts.user || new Store(131072); this.hole = null; // where a page of the browser outside would show, with opts.outside = the names of such pages
   function now() { return performance.now() + self.skip; }
-  this.now = now;
+  this.now = now; this.samples = new (require('./samples.js').Samples)(now); this.samples.tape = [];      // h.samples.tape: every block of samples a program played
   this.m = new Machine({
     Cpu: opts.check ? require('./check.js').checkedCpu() : Cpu, Jit: opts.interp || opts.check ? null : require('./jit.js').Jit, ram: opts.ram || 268435456, kernel: { code: code, data: k.bin.subarray(k.codeBytes), bss: k.bss, entry: k.entry }, system: img.system, user: this.user,
-    width: opts.width || 1024, height: opts.height || 700, now: now, net: opts.net || null, unix: opts.unix, zone: opts.zone,
+    width: opts.width || 1024, height: opts.height || 700, now: now, net: opts.net || null, unix: opts.unix, zone: opts.zone, samples: this.samples,
     outside: opts.outside || null, link: opts.link || null, wire: opts.wire || null, onHole: function (h) { self.hole = h; },
     onPresent: function (x, y, w, h) { self.presented += w * h; }, onCursor: function (n) { self.cursor = n; }, onSound: function (v, w, a, f) { self.sounds.push([v, w, a, f]); }, onClip: function (b) { self.clip = Buffer.from(b).toString(); },
     onPower: function (m, s) { self.power = [m, s]; }, onConsole: function (l) { self.console(Buffer.from(l, 'latin1').toString()); },
