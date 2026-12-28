@@ -11,6 +11,7 @@ requests.
 | Processor, 32 bit, original instruction set | Wick | `host/cpu.js` (interpreter), `host/jit.js` (translator to WebAssembly) | JavaScript |
 | Machine around it: screen, disk, sound, network | | `host/machine.js`, `host/shell.js`, `host/net.js` | JavaScript |
 | Language and compiler | Tallow (`.tlw`) | `toolchain/` in JavaScript; `tlw/` with `bin/tlw.tlw`, the same compiler in Tallow, which runs on the machine; libraries in `lib/` | JavaScript, Tallow |
+| Compiler for C | `cc` | `cc/`, `bin/cc.tlw`; its library in `share/c/` | Tallow, C |
 | Operating system | Hearth | `os/`, tools in `bin/` | Tallow |
 | Desktop, programs, games | | `apps/`, `lib/ui.tlw` | Tallow |
 | Web browser | Moth | `moth/`, `apps/moth/` | Tallow |
@@ -45,6 +46,7 @@ node tools/build.js          # compiles everything into build/lantern.html
 node tests/run.js            # all tests, one line each; words after it pick some, for example: node tests/run.js web/ os/fs
 node tools/boot.js --shot build/x.png -e "h.wait(2000)"      # starts the machine without a browser and takes a picture
 node tools/tlw.js run FILE.tlw                                # runs one Tallow program without the operating system
+node tools/cc.js run FILE.c                                   # the same for one C program
 node tools/togo.js                                            # makes build/lantern-to-go/, a folder to take to another computer
 ```
 
@@ -87,6 +89,15 @@ What it does with the internet is its own affair; in Chrome and Firefox, fonts, 
 
 For a single one, `node relay/relay.js --game FOLDER` with its own folder (another first page: `--start PAGE.html`, another name: `--name`).
 
+## C programs, and Doom
+
+`cc` in the terminal compiles C, on the machine itself: `cc run hello.c`, or open the file in the editor and press F5. It knows C99 and what is
+common of C11, with a complete library, windows, keys and sound (`lantern.h`; `/sys/share/c/examples/pond.c` shows how). What it can
+and can't do stands in `spec/c.md`.
+
+It is good enough for Doom. The game is not in this project; `node tools/doom.js` makes it out of its free source, and
+[doom/README.md](../doom/README.md) says step by step how to get and play it, also for somebody who has never done such a thing.
+
 ## How the layers fit
 
 1. `host/main.js` unpacks the kernel and the system disk from the page and starts a `Machine`: 256 MB of memory in one typed
@@ -101,16 +112,16 @@ For a single one, `node relay/relay.js --game FOLDER` with its own folder (anoth
 5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
    is one.
 
-The specifications are in `spec/`: `cpu.md`, `language.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 
 ## Tests
 
 `node tests/run.js` runs everything: both processors against each other on random programs; the compiler on a growing set of
-programs, wrong programs and random programs checked against a small reference; the kernel, file system (with power cuts at
+programs, wrong programs and random programs checked against a small reference; the one for C in the same way; the kernel, file system (with power cuts at
 random points), shell, programs and games by driving the real machine; Flit against Node on the same scripts; the browser's
 parts one by one and together.
 
-Parts of three public test suites are used as well. They are not included: `node tools/fetch-suites.js` downloads the exact versions
+Four public test suites are used as well, three of them in part. They are not included: `node tools/fetch-suites.js` downloads the exact versions
 named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). They are never part of the page. Results are in `STATUS.md`.
 
 ## Known limits

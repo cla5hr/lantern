@@ -2,7 +2,7 @@
 'use strict';
 // Makes Doom for Lantern: doom.lx out of Doom's own source, which is not part of this project, and our folder doom/.
 //   node tools/doom.js --source FOLDER [--wad FILE]     the source ("doomgeneric") and the game data; both may be .zip files
-//   node tools/doom.js --fetch                          gets both from their official places first (about 32 MB)
+//   node tools/doom.js --fetch                          gets both from their official places first
 //   ... --to FOLDER   where the result goes (build/doom)
 //   ... --check       also plays the demos of the data without a picture; every step must be as in tests/c/doom_demos.json
 // See doom/README.md.

@@ -68,7 +68,7 @@ sites.forEach(function (s) { check(s + ' in the directory', list.indexOf('href="
 check('the number of sites', list.indexOf('there are ' + NUMBER[sites.length] + ' of them') > 0 && page('almanac.example/network.html').toLowerCase().indexOf(NUMBER[sites.length] + ' computers') > 0);
 var articles = fs.readdirSync('web/almanac.example').filter(function (f) { return /^[a-z]\w*\.html$/.test(f) && f !== 'index.html'; }), menu = page('almanac.example/_top.html');
 check('the number of articles', page('almanac.example/index.html').toLowerCase().indexOf(NUMBER[articles.length] + ' articles') > 0, articles.length); articles.forEach(function (f) { check('article ' + f + ' in the menu', menu.indexOf('"/' + f + '"') > 0); });
-check('the number of system calls in the Almanac', page('almanac.example/hearth.html').indexOf('has seventy-five entries') > 0 === (calls.length === 75), calls.length);
+check('the number of system calls in the Almanac', page('almanac.example/hearth.html').indexOf('has eighty entries') > 0 === (calls.length === 80), calls.length);
 check('the sizes of crumbs in the Almanac', page('almanac.example/memory.html').indexOf('forty-eight sizes') > 0 === /_bins: \[48\]/.test(read('lib/heap.tlw')));
 check('more than 120 instructions', isa.byOp.filter(Boolean).length > 120);
 var lines = 0; ['apps', 'bin', 'flit', 'lib', 'moth', 'os', 'tlw'].forEach(function (d) { all(d, /\.tlw$/).forEach(function (f) { lines += read(f).split('\n').length; }); }); check('about eighty thousand lines', lines > 75000 && lines < 90000, lines);

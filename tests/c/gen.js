@@ -119,7 +119,7 @@ function program(seed, opts) {
   }
   function st(d, ret) {
     var k = rnd(22), t, x, p, op, name, a, b, c, n;
-    if (k < 4) { t = anyType(); name = 'v' + uid++; x = given(ex(3), t); p = local(t, name); vars.push(p); return { c: (rnd(6) ? '' : 'register ') + t.name + ' ' + name + ' = ' + x.c + ';', run: function () { frame[name] = x.e(); } }; }
+    if (k < 4) { t = anyType(); name = 'v' + uid++; x = given(ex(3), t); p = local(t, name); p.reg = !rnd(6); vars.push(p); return { c: (p.reg ? 'register ' : '') + t.name + ' ' + name + ' = ' + x.c + ';', run: function () { frame[name] = x.e(); } }; }
     if (k < 9 || d <= 0) {
       p = place(1); if (!p || !p.set) return st(0, ret);
       if (rnd(3)) { x = given(ex(3), p.t); return { c: p.c + ' = ' + x.c + ';', run: setAll(p, x) }; }
@@ -150,7 +150,7 @@ function program(seed, opts) {
         if (at >= 0) for (; at < parts.length; at++) { var r = parts[at].b.run(); if (r === 'break') return; if (r) return r; if (parts[at].brk) return; }
       } };
     }
-    if (k === 17) { p = pick(vars.concat(globals).filter(function (v) { return v.set && !v.bits; }).concat([null])); if (!p) return st(0, ret); x = given(ex(2), p.t); name = 'p' + uid++; return { c: '{ ' + p.t.name + ' *' + name + ' = &' + p.c + '; *' + name + ' = ' + x.c + '; }', run: function () { p.set(x.e()); }, addr: true }; }
+    if (k === 17) { p = pick(vars.concat(globals).filter(function (v) { return v.set && !v.bits && !v.reg; }).concat([null])); if (!p) return st(0, ret); x = given(ex(2), p.t); name = 'p' + uid++; return { c: '{ ' + p.t.name + ' *' + name + ' = &' + p.c + '; *' + name + ' = ' + x.c + '; }', run: function () { p.set(x.e()); }, addr: true }; }
     if (k === 18 && ret && rnd(3) === 0) { x = given(ex(3), ret); return { c: 'return ' + x.c + ';', run: function () { return { ret: x.e() }; } }; }
     if (k >= 19 && funs.length && (loops === 0 || rnd(4) === 0)) {      // calls stand alone: they change things, and C leaves the order open
       x = given(call(pick(funs), 2), t = anyType()); name = 'v' + uid++; p = local(t, name); vars.push(p);
