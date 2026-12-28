@@ -2,6 +2,8 @@
 'use strict';
 // Our own simulator (sim.js) against the one of Yosys: the same Verilog in both, the same random inputs, everything has to be equal in every tick.
 // Needs the tools of build.js.   node chip/compare.js words [SEED]      random expressions of all kinds and sizes
+//                                node chip/compare.js keep              writes 100 of them, with what comes out in the simulator of Yosys,
+//                                                             to tests/chip: so our simulator can be tested without any tools
 //                                node chip/compare.js core [MILLIONS] [SEED]    the processor with random programs and interrupts:
 //                                                             every register of the chip, for part of the time in every tick
 var fs = require('fs'), path = require('path'), B = require('./build.js'), Sim = require('./sim.js');
@@ -94,7 +96,20 @@ function compareCore(millions, seed) {
   console.log('core ' + seed + ': ' + (differs ? 'DIFFERENT' : 'equal') + ' after ' + programs + ' programs with ' + ticks + ' ticks; ' + regs.length + ' of ' + (regs.length + unknown) + ' registers compared ' + looks + ' times, and ' + mems.length + ' memories');
   return !differs;
 }
-var cmd = process.argv[2], more = process.argv.slice(3).map(Number);
-if (cmd === 'words') process.exitCode = compareWords(more[0] || 1) ? 0 : 1;
-else if (cmd === 'core') process.exitCode = compareCore(more[0] || 2, more[1] || 1) ? 0 : 1;
-else { console.log('words or core; see the top of the file'); process.exitCode = 2; }
+function keep() { // for tests/chip/simulator.test.js
+  var n = 100, dir = path.join(__dirname, '../tests/chip'), text = words(n), file = path.join(B.OUT, 'words.v'), out = []; fs.mkdirSync(B.OUT, { recursive: true }); fs.writeFileSync(file, text);
+  var b = new B.Other(new B.Tools(null).cxx([file], 'words')), ins = inputs(text); s = 78;
+  for (var t = 0; t < 400; t++) { ins.forEach(function (g) { b.set(g[0], BigInt.asUintN(g[1], wide())); }); b.run(1); for (var i = 0; i < n; i++) out[i] = hash(out[i], b.get('x' + i)); }
+  fs.writeFileSync(path.join(dir, 'words.v'), '// Made by chip/compare.js keep: random expressions. The second number in a line of words.txt is what Yosys makes of them.\n' + text);
+  fs.writeFileSync(path.join(dir, 'words.txt'), out.map(function (h, i) { return 'x' + i + ' ' + h; }).join('\n') + '\n'); console.log('tests/chip/words.v, words.txt'); return true;
+}
+function inputs(text) { var l = [], m, e = /input wire (?:signed )?\[(\d+):0\] (\w+)/g; while ((m = e.exec(text))) l.push([m[2], +m[1] + 1]); return l; }
+function hash(h, v) { v = BigInt(v); h = h === undefined ? 2166136261 : h; for (var k = 0; k < 4; k++) h = Math.imul(h ^ Number(v >> BigInt(32 * k) & 0xFFFFFFFFn), 16777619) >>> 0 ^ h >>> 15; return h >>> 0; }
+module.exports = { inputs: inputs, hash: hash, wide: wide, seed: function (n) { s = n; } };
+if (require.main === module) {
+  var cmd = process.argv[2], more = process.argv.slice(3).map(Number);
+  if (cmd === 'words') process.exitCode = compareWords(more[0] || 1) ? 0 : 1;
+  else if (cmd === 'core') process.exitCode = compareCore(more[0] || 2, more[1] || 1) ? 0 : 1;
+  else if (cmd === 'keep') { s = 77; keep(); }
+  else { console.log('words, keep or core; see the top of the file'); process.exitCode = 2; }
+}

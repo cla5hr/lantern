@@ -56,6 +56,17 @@ D.until_ms = function (ms) {
   if (this.beside) this.beside.check();
   return this.on;
 };
+// Waits for a moment in which the processor sleeps, and compares the whole memory with that of the reference: how many words are the same, or false if it never sleeps.
+D.compare = function () {
+  var s = this.sim, a = this.beside.cpu.M32, b = this.M32, n = this.ram >> 2, i, t;
+  for (t = 0; t < 4e6 && this.on; t++) {
+    this.ticks += s.run(1); this.serve(); if (!s.get('asleep')) continue;
+    for (i = 0; i < 100 && s.get('asleep'); i++) this.ticks += s.run(1); if (i < 100) continue;
+    this.beside.check(); for (i = 1024; i < n; i++) if (a[i] !== b[i]) throw this.beside.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(a[i]) + ', in the chip ' + isa.hex(b[i]));
+    return n - 1024;
+  }
+  return false;
+};
 D.serve = function () { // somebody outside has to do something
   var s = this.sim, c, n;
   if (this.beside && s.get('entries') >= 4000) this.beside.check();
@@ -99,10 +110,11 @@ if (require.main === module) {
     o.log = function (l, h) { line(h, l); }; o.progress = function (h) { if (h.ticks > said + 1e7) { said = h.ticks; line(h, '…'); } };
     if (o.other) o.sim = new (require('./build.js').Other)(path.join(__dirname, '../build/chip/desk.wasm'), { stop: 'stop' });
     var h = new Desk(o);
-    try { if (script) new Function('h', 'require', script)(h, require); else h.until_ms(ms); } catch (e) { console.log(e.differs ? e.message : e.stack); process.exitCode = 1; }
+    var equal = 0;
+    try { if (script) new Function('h', 'require', script)(h, require); else h.until_ms(ms); if (h.beside) equal = h.compare(); } catch (e) { console.log(e.differs ? e.message : e.stack); process.exitCode = 1; }
     if (shot) h.shot(shot);
     var s = h.sim, f = s.get('finished'); line(h, 'end; ' + h.sectors[0] + ' sectors read, ' + h.sectors[1] + ' written, ' + (h.ticks / f).toFixed(2) + ' ticks per instruction, memory busy ' + (100 * s.get('mem_ticks') / h.ticks).toFixed(0) + ' %, ' + s.get('pictures') + ' pictures on the screen' + (s.get('rudeness') ? ', ' + s.get('rudeness') + ' TIMES THE RULES OF THE MEMORY CHIP WERE BROKEN' : '') + (s.get('wrong') ? ', ' + s.get('wrong') + ' of wrong size' : ''));
-    if (h.beside) console.log('beside the reference: ' + h.beside.count + ' instructions, ' + h.beside.traps + ' traps and ' + h.beside.irqs + ' interrupts identical');
+    if (h.beside) console.log('beside the reference: ' + h.beside.count + ' instructions, ' + h.beside.traps + ' traps and ' + h.beside.irqs + ' interrupts identical' + (equal ? ', and all ' + equal + ' words of the memory' : equal === false ? '; the memory was not compared: it never sleeps' : ''));
     if (h.halted) process.exitCode = 1;
   });
 }

@@ -34,12 +34,34 @@ function uses(body, reads, writes, late) {
     });
   })(body);
 }
+// Which bits does it set at all, and which on every way through it? `sure` ones are Maps from the signal to its bits.
+function settled(body, any) {
+  var sure = new Map();
+  function add(m, g, bits) { m.set(g, (m.get(g) || 0n) | bits); }
+  function common(maps) { var m = new Map(); maps[0].forEach(function (bits, g) { maps.forEach(function (o) { bits &= o.get(g) || 0n; }); if (bits) m.set(g, bits); }); m.forEach(function (bits, g) { add(sure, g, bits); }); }
+  body.forEach(function (x) {
+    if (x.s === 'set') { var bits = N.ones(x.w) << BigInt(x.lo); add(any, x.sig, bits); add(sure, x.sig, bits); }
+    else if (x.s === 'if') common([settled(x.t, any), settled(x.f, any)]);
+    else if (x.s === 'case') {
+      var ways = x.arms.map(function (a) { return settled(a.do, any); }), w = x.e.w, all = w <= 10, v;
+      function meant(v) { return x.arms.some(function (a) { return a.is.some(function (l) { return (v & l.care) === (l.v & l.care); }); }); }
+      for (v = 0n; all && v < 1n << BigInt(w); v++) all = meant(v);
+      if (!all) ways.push(settled(x.other, any)); if (ways.length) common(ways);
+    }
+  });
+  return sure;
+}
 function order(net, keep) {
   var comb = [], ticks = [], by = new Map(), wanted = [];
   net.procs.forEach(function (p) {
     p.reads = new Set(); p.writes = new Set(); p.late = new Set(); uses(p.body, p.reads, p.writes, p.late);
     if (p.clocked) { ticks.push(p); p.late.forEach(function (g) { if (g.clocked && g.clocked !== p) throw new Error(g.name + ' is set in two places: ' + p.name + ', ' + g.clocked.name); g.clocked = p; }); return; }
     if (p.late.size) throw new Error(p.name + ': <= belongs into always @(posedge …)');
+    var any = new Map(), sure = settled(p.body, any);
+    any.forEach(function (bits, g) {
+      if (bits !== (sure.get(g) || 0n)) throw new Error(g.name + ' does not always get a value in ' + p.name + ': a wire can not remember');
+      if ((g.driven || 0n) & bits) throw new Error(g.name + ' is set in ' + p.name + ' and in ' + by.get(g)[0].name); g.driven = (g.driven || 0n) | bits;
+    });
     comb.push(p); p.writes.forEach(function (g) { if (!by.has(g)) by.set(g, []); by.get(g).push(p); });
   });
   ticks.forEach(function (p) {
