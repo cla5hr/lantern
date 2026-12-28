@@ -74,7 +74,11 @@ module wick (
   wire        d_turn;
   wire [31:0] d_target;
   wire        d_free, d_go;
-  wire        f_go = f_live && f_ready && d_free;
+  reg         b_valid;           // the waiting room between F and D: here a word stays if D is not free. So F needn't know at once
+  reg  [31:0] b_pc, b_ir;        // whether D is free, which is decided very late in a tick
+  wire        f_go = f_live && f_ready && !b_valid;
+  wire        n_valid = b_valid || f_go;                        // the word that comes to D next
+  wire [31:0] n_pc = b_valid ? b_pc : f_pc, n_ir = b_valid ? b_ir : f_word;
   wire        d_busy;
   wire        can_resync = resync && !f_busy && !d_busy;
   wire [31:0] look = resync ? resume : x_turn ? x_target : d_turn ? d_target : f_go ? f_pc + 32'd4 : f_pc;
@@ -85,7 +89,7 @@ module wick (
     .forget(f_forget), .busy(f_busy), .req(i_req), .addr(i_addr), .more(i_more), .ack(i_ack), .rdata(rdata));
 
   // ======== D ========
-  reg         d_valid;
+  reg         d_valid, d_turned;
   reg  [31:0] d_pc, d_ir;
   wire [7:0]  op = d_ir[7:0];
   wire [4:0]  ra = d_ir[12:8], rb = d_ir[17:13], rc = d_ir[22:18];
@@ -206,9 +210,9 @@ module wick (
   // Where jumps go. A branch backwards is taken more often than not: loops.
   wire        d_guess = k_jump || (k_branch && d_ir[31]);
   assign      d_target = d_pc + (k_switch ? 32'd4 : k_jump ? {{6{d_ir[31]}}, d_ir[31:8], 2'd0} : {{16{d_ir[31]}}, d_ir[31:18], 2'd0});
-  assign      d_go = d_valid && !d_wait && x_free && !(k_li && !(f_live && f_ready));
+  assign      d_go = d_valid && !d_wait && x_free && !(k_li && !n_valid);
   assign      d_free = !d_valid || d_go;
-  assign      d_turn = d_go && d_guess;
+  assign      d_turn = d_valid && d_guess && !d_turned;         // at once, even if the jump itself has to wait here
 
   // ======== X ========
   reg  [31:0] x_pc, x_ir, x_1, x_2, x_3, x_to;
@@ -240,7 +244,8 @@ module wick (
   reg         m_store;
   assign      x_go = x_valid && x_done && m_free && !((x_load || inside) && m_valid && m_store);   // M is just writing into the drawers
   assign      x_free = !x_valid || x_go;
-  assign      x_turn = x_go && (x_reg || (x_switch && !inside) || (x_branch && taken != x_guess));
+  reg         x_turned;
+  assign      x_turn = x_valid && !x_turned && (x_reg || (x_switch && !inside) || (x_branch && taken != x_guess));
   wire        back = $signed(x_next) <= $signed(x_pc);
 
   // ======== M ========
@@ -335,17 +340,20 @@ module wick (
   reg [31:0] turn_pc, turn_by;
   wire [31:0] turn_to = turn_pc + turn_by;
   always @(posedge clk) begin
-    // F -> D
-    if (d_free) begin d_pc <= f_pc; d_ir <= f_word; end
-    if (reset || flush || x_turn) d_valid <= 1'b0;
-    else if (d_go && (k_li || d_guess)) d_valid <= 1'b0;        // the word in F was the number, or the wrong way
-    else if (d_free) d_valid <= f_go;
+    // F -> D, or into the waiting room
+    if (d_free) begin d_pc <= n_pc; d_ir <= n_ir; end
+    if (!b_valid) begin b_pc <= f_pc; b_ir <= f_word; end
+    if (reset || flush || x_turn) begin d_valid <= 1'b0; b_valid <= 1'b0; end
+    else if (d_turn) begin d_valid <= !d_go; b_valid <= 1'b0; end                       // what came after the jump is void
+    else if (d_go && k_li) begin d_valid <= 1'b0; b_valid <= 1'b0; end                  // it was the number
+    else begin if (d_free) d_valid <= n_valid; b_valid <= n_valid && !d_free; end
+    d_turned <= !d_free && (d_turned || d_turn); x_turned <= !x_free && (x_turned || x_turn);
     if (reset || flush) f_live <= 1'b0; else if (can_resync) f_live <= 1'b1;
 
     // D -> X
     if (x_free) begin
       x_pc <= d_pc; x_ir <= d_ir; x_1 <= v1; x_3 <= v3; x_f1 <= fv1; x_f2 <= fv2; x_to <= d_target; x_guess <= d_guess;
-      x_2 <= k_li ? f_word : !number ? v2 : !wide_form ? imm14 : k_switch ? {13'd0, d_ir[31:13]} : {{13{d_ir[31]}}, d_ir[31:13]};
+      x_2 <= k_li ? n_ir : !number ? v2 : !wide_form ? imm14 : k_switch ? {13'd0, d_ir[31:13]} : {{13{d_ir[31]}}, d_ir[31:13]};
       x_fn <= fn; x_size <= size; x_scale <= k_switch ? 2'd2 : scale; x_extend <= extend; x_single <= single; x_rd <= d_rd; x_unknown <= k_illegal;
       x_wi <= wi && d_rd != 5'd0; x_wf <= wf; x_late <= k_load || k_mul || k_count || k_priv; x_flate <= k_load;
       x_fstore <= k_store && usef1; x_div <= k_div; x_mul <= k_mul; x_count <= k_count; x_float <= k_float; x_load <= k_load; x_store <= k_store; x_branch <= k_branch; x_jump <= k_jump;
