@@ -3,9 +3,10 @@
 // Things that need tools from outside (Yosys, nextpnr, a C++ compiler). Nobody has to run this to use or test the chip.
 //   node chip/build.js COMMAND --tools FOLDER       FOLDER holds yowasp-yosys and its friends; or set CHIP_TOOLS
 //     cxx FILE.v... --top NAME       the same chip through Yosys' own simulator: build/chip/NAME.wasm, see cxx() and Other below
-//     synth                          how large it is on an ECP5-85F
-//     place [--seed N] [--freq MHZ]  and how fast; takes minutes
-//     prove                          proofs about small parts
+//     synth [--what core|board]      how large it is on an ECP5-85F: the processor alone, or everything for the board ULX3S
+//     place [--what core|board] [--seed N] [--freq MHZ]     and how fast; takes many minutes. After synth
+//     pack                           board.bit for the board, after place
+//     prove [NAME]                   proofs about small parts, see proofs.v
 // Everything it makes goes to build/chip.
 var fs = require('fs'), path = require('path'), cp = require('child_process'), crypto = require('crypto'), ROOT = path.join(__dirname, '..'), OUT = path.join(ROOT, 'build/chip');
 
@@ -79,11 +80,41 @@ O.get = function (n) { var g = this.find(n), d = new DataView(this.x.memory.buff
 O.memory = function (n) { var g = this.find(n); if (g.w > 32) return new BigUint64Array(this.x.memory.buffer, g.curr, g.depth); return new Uint32Array(this.x.memory.buffer, g.curr, g.depth); };
 O.run = function (n, careful) { var k = this.x.run(n, careful ? 0 : 1); this.ticks += k; return k; };
 
+// ---- for a real chip ----
+var CORE = ['wick.v', 'alu.v', 'cache.v', 'block.v', 'float.v'], BOARD = CORE.concat(['system.v', 'screen.v', 'board/sdram.v', 'board/sdcard.v', 'board/dvi.v', 'board/input.v', 'board/ulx3s.v']);
+T.hex = function () { fs.readdirSync(__dirname).forEach(function (f) { if (/\.hex$/.test(f)) fs.copyFileSync(path.join(__dirname, f), path.join(OUT, f)); }); };
+function reading(files) { return files.map(function (f) { return 'read_verilog ' + slash(path.relative(OUT, path.join(__dirname, f))); }).join('; '); }
+T.synth = function (what) {
+  this.hex(); var text = this.yosys(reading(what === 'board' ? BOARD : CORE) + '; synth_ecp5 -top ' + (what === 'board' ? 'ulx3s' : 'wick') + ' -json ' + what + '.json; tee -o ' + what + '-size.txt stat', what + '-synth.log');
+  var size = {}, line = /^ +(\d+) +(LUT4|TRELLIS_FF|CCU2C|DP16KD|MULT18X18D|TRELLIS_DPR16X4)$/, m; fs.readFileSync(path.join(OUT, what + '-size.txt'), 'utf8').split('\n').forEach(function (l) { if ((m = line.exec(l.replace(/\r/g, '')))) size[m[2]] = +m[1]; });
+  return what + ': ' + size.LUT4 + ' tables of 4 inputs, ' + size.CCU2C + ' pairs of adder bits, ' + size.TRELLIS_FF + ' flip-flops, ' + (size.TRELLIS_DPR16X4 || 0) + ' small memories of 16 x 4 bits, ' + size.DP16KD + ' block RAMs of 18 Kbit, ' + size.MULT18X18D + ' multipliers' + (/Warning/.test(text) ? '\n' + text : '');
+};
+T.place = function (what, seed, freq) {
+  var args = ['--85k', '--package', 'CABGA381', '--speed', '6', '--json', what + '.json', '--seed', String(seed || 1), '--timing-allow-fail', '--report', what + '-place.json', '--textcfg', what + '.config'];
+  if (freq) args.push('--freq', String(freq)); if (what === 'board') args.push('--lpf', slash(path.relative(OUT, path.join(__dirname, 'board/ulx3s.lpf')))); else args.push('--out-of-context');
+  this.run('yowasp-nextpnr-ecp5', args, what + '-place.log'); var j = JSON.parse(fs.readFileSync(path.join(OUT, what + '-place.json'), 'utf8')), u = j.utilization;
+  return what + ', seed ' + (seed || 1) + ': ' + Object.keys(j.fmax).map(function (c) { return c.replace(/^\$glbnet\$/, '') + ' ' + j.fmax[c].achieved.toFixed(1) + ' MHz'; }).join(', ') + '; ' + ['TRELLIS_COMB', 'TRELLIS_FF', 'DP16KD', 'MULT18X18D'].map(function (n) { return n + ' ' + u[n].used + ' of ' + u[n].available; }).join(', ');
+};
+T.pack = function () { this.run('yowasp-ecppack', ['--compress', 'board.config', 'board.bit'], 'board-pack.log'); return 'build/chip/board.bit, ' + fs.statSync(path.join(OUT, 'board.bit')).size + ' bytes'; };
+
+// ---- proofs ----
+var PROOFS = { proof_alu: 0, proof_count: 0, proof_widen: 0, proof_tmds: 3, proof_fetch_bus: 1 };       // 0: no memory of earlier ticks; n: induction over n ticks and more
+T.prove = function (name) {
+  var n = PROOFS[name], how = n ? '-tempinduct -seq ' + n + ' -maxsteps 20' : '', t0 = Date.now();
+  var log = this.run('yowasp-yosys', ['-p', reading(CORE.slice(1)) + '; read_verilog ' + slash(path.relative(OUT, path.join(__dirname, 'board/dvi.v'))) + '; read_verilog ' + slash(path.relative(OUT, path.join(__dirname, 'rules.v'))) + '; read_verilog -sv ' + slash(path.relative(OUT, path.join(__dirname, 'proofs.v'))) +
+    '; hierarchy -check -top ' + name + '; proc; flatten; opt; memory_map; opt -full; sat -verify -show-inputs -prove ok 1 ' + how + ' ' + name], name + '.log');
+  if (!/SUCCESS|no model found|Q\.E\.D\./.test(log)) throw new Error(name + ': no answer'); return name + ': proven in ' + ((Date.now() - t0) / 1000).toFixed(0) + ' s';
+};
+
 module.exports = { Tools: Tools, Other: Other, OUT: OUT };
 if (require.main === module) {
   var args = process.argv.slice(2), cmd = args.shift(), o = { files: [] };
   while (args.length) { var a = args.shift(); if (/^--/.test(a)) o[a.slice(2)] = args.shift(); else o.files.push(a); }
   var tools = new Tools(o.tools);
   if (cmd === 'cxx') console.log(tools.cxx(o.files, o.top));
-  else { console.log('cxx, synth, place or prove; see the top of the file'); process.exit(2); }
+  else if (cmd === 'synth') console.log(tools.synth(o.what || 'core'));
+  else if (cmd === 'place') console.log(tools.place(o.what || 'core', o.seed, o.freq));
+  else if (cmd === 'pack') console.log(tools.pack());
+  else if (cmd === 'prove') (o.files.length ? o.files : Object.keys(PROOFS)).forEach(function (n) { console.log(tools.prove(n)); });
+  else { console.log('cxx, synth, place, pack or prove; see the top of the file'); process.exit(2); }
 }

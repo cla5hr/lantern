@@ -20,6 +20,7 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
   input  wire        rewind,
   output reg  [12:0] entries,
   output reg  [31:0] finished,   // instructions so far
+  output reg  [31:0] broken,     // how often a rule of the way to the memory was broken
   output wire        stop        // somebody outside has to do something
 );
   localparam BITS = $clog2(WORDS);
@@ -56,6 +57,10 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
       if (wstrb[3]) ram[addr[BITS+1:2]][31:24] <= wdata[31:24];
     end
   end
+
+  wire       ok;
+  rules #(.W(6)) watch (.clk(clk), .reset(reset), .req(req), .write(write), .addr(addr), .more(more), .ack(ack), .ok(ok));
+  always @(posedge clk) if (reset) broken <= 32'd0; else if (!ok) broken <= broken + 32'd1;
 
   // the diary
   reg [31:0] log_pc [0:4095], log_y [0:4095];

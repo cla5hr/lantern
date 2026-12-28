@@ -311,7 +311,7 @@ module lantern #(
   // ======== lines for the screen ========
   // Five pieces of 64 words. The wish comes from the part that runs with the clock of the screen, so it goes through two registers first.
   reg  [2:0]  wish;
-  reg         l_busy;
+  reg         l_busy, l_next;    // l_next: another one is wanted, after this one
   reg  [8:0]  l_at;              // word of the line, 0 to 319
   reg  [31:0] l_from;
   reg         l_half;
@@ -319,8 +319,9 @@ module lantern #(
   assign      line_write = l_ack, line_at = {l_half, l_at}, line_data = rdata;
   always @(posedge clk) begin
     wish <= {wish[1:0], line_want};
+    l_next <= !reset && (wish[2] != wish[1] || (l_next && l_busy));
     if (reset) begin l_busy <= 1'b0; wish <= 3'd0; end
-    else if (wish[2] != wish[1]) begin l_busy <= 1'b1; l_at <= 9'd0; l_half <= line_number[0]; l_from <= shown + {13'd0, line_number, 10'd0} + {15'd0, line_number, 8'd0}; end
+    else if (l_next && !l_busy) begin l_busy <= 1'b1; l_at <= 9'd0; l_half <= line_number[0]; l_from <= shown + {13'd0, line_number, 10'd0} + {15'd0, line_number, 8'd0}; end
     else if (l_ack) begin l_at <= l_at + 9'd1; if (l_at == 9'd319) l_busy <= 1'b0; end
   end
 

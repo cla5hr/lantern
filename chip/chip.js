@@ -3,7 +3,7 @@
 // host/machine.js, host/usermode.js and the tests can use either. Follow runs the reference beside it, instruction by instruction, and
 // tells the first difference.
 var fs = require('fs'), path = require('path'), Module = require('module'), sim = require('./sim.js'), isa = require('../host/isa.js');
-var CORE = ['wick.v', 'alu.v', 'cache.v', 'block.v', 'float.v'], made = {};
+var CORE = ['wick.v', 'alu.v', 'cache.v', 'block.v', 'float.v', 'rules.v'], made = {};
 function files(more) { return CORE.concat(more).map(function (f) { return path.join(__dirname, f); }); }
 
 // opts: ram (bytes), portIn, portOut, slow (ticks until the memory answers), rough (irregular memory), sim (another simulation of bench.v)
@@ -11,7 +11,7 @@ function Board(opts) {
   opts = opts || {};
   var words = (opts.ram || 16 << 20) >> 2;
   this.ram = words * 4;
-  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: process.env.ALL ? true : ['cpu.status'] }));
+  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: process.env.ALL ? true : [] }));
   var m = this.sim.memory('ram'), b = m.buffer, at = m.byteOffset, r = this.sim.memory('cpu.regs'), f = this.sim.memory('cpu.fregs');
   this.M32 = new Int32Array(b, at, words); this.U8 = new Uint8Array(b, at, this.ram); this.F64 = new Float64Array(b, at, this.ram >> 3); this.F32 = new Float32Array(b, at, words);
   this.R = new Int32Array(r.buffer, r.byteOffset, 32); this.F = new Float64Array(f.buffer, f.byteOffset, 16); this.FB = new BigUint64Array(f.buffer, f.byteOffset, 16);
@@ -121,6 +121,7 @@ F.run = function (n) {
 F.compare = function (a, b) {
   var c = this.cpu, B = this.board, i;
   for (i = 0; i < 200; i++) B.sim.run(1);                       // what still waits on its way to the memory
+  if (B.sim.get('broken')) throw this.differ('the rules of the way to the memory were broken ' + B.sim.get('broken') + ' times');
   for (i = 1; i < 32; i++) if (c.M32[i] !== B.R[i]) throw this.differ('at the end ' + isa.REGS[i] + ' is ' + c.M32[i] + ', in the chip ' + B.R[i]);
   for (i = 0; i < 16; i++) if (!Object.is(c.F64[16 + i], B.F[i])) throw this.differ('at the end f' + i + ' is ' + c.F64[16 + i] + ', in the chip ' + B.F[i]);
   for (i = (a - isa.BASE) >> 2, b = (b - isa.BASE) >> 2; i < b; i++) if (c.M32[i] !== B.M32[i]) throw this.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(c.M32[i]) + ', in the chip ' + isa.hex(B.M32[i]));

@@ -113,7 +113,7 @@ if (require.main === module) {
     var equal = 0;
     try { if (script) new Function('h', 'require', script)(h, require); else h.until_ms(ms); if (h.beside) equal = h.compare(); } catch (e) { console.log(e.differs ? e.message : e.stack); process.exitCode = 1; }
     if (shot) h.shot(shot);
-    var s = h.sim, f = s.get('finished'); line(h, 'end; ' + h.sectors[0] + ' sectors read, ' + h.sectors[1] + ' written, ' + (h.ticks / f).toFixed(2) + ' ticks per instruction, memory busy ' + (100 * s.get('mem_ticks') / h.ticks).toFixed(0) + ' %, ' + s.get('pictures') + ' pictures on the screen' + (s.get('rudeness') ? ', ' + s.get('rudeness') + ' TIMES THE RULES OF THE MEMORY CHIP WERE BROKEN' : '') + (s.get('wrong') ? ', ' + s.get('wrong') + ' of wrong size' : ''));
+    var s = h.sim, f = s.get('finished'); line(h, 'end; ' + h.sectors[0] + ' sectors read, ' + h.sectors[1] + ' written, ' + (h.ticks / f).toFixed(2) + ' ticks per instruction, memory busy ' + (100 * s.get('mem_ticks') / h.ticks).toFixed(0) + ' %, ' + s.get('pictures') + ' pictures on the screen' + (s.get('broken') ? ', ' + s.get('broken') + ' TIMES THE RULES OF THE WAY TO THE MEMORY WERE BROKEN' : '') + (s.get('rudeness') ? ', ' + s.get('rudeness') + ' TIMES THE RULES OF THE MEMORY CHIP WERE BROKEN' : '') + (s.get('wrong') ? ', ' + s.get('wrong') + ' of wrong size' : ''));
     if (h.beside) console.log('beside the reference: ' + h.beside.count + ' instructions, ' + h.beside.traps + ' traps and ' + h.beside.irqs + ' interrupts identical' + (equal ? ', and all ' + equal + ' words of the memory' : equal === false ? '; the memory was not compared: it never sleeps' : ''));
     if (h.halted) process.exitCode = 1;
   });

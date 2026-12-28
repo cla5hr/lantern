@@ -18,6 +18,7 @@ module desk #(parameter MHZ = 40) (
   output reg  [31:0] wrong,      // and how many had not exactly 640 x 480 points
   output reg  [31:0] finished,   // instructions
   output reg  [31:0] mem_ticks,  // ticks in which the memory was busy
+  output reg  [31:0] broken,     // times a rule of the way to the memory was broken
   output wire [31:0] rudeness,   // times the memory chip was treated against its rules
   input  wire        writing, input wire rewind, output reg [12:0] entries,     // the diary, as in bench.v
   output wire        stop
@@ -56,6 +57,9 @@ module desk #(parameter MHZ = 40) (
     .cmd(cmd), .bank(bank), .a(a), .q(mem_q), .mask(mask), .drive(drive), .d(mem_d));
   pretended_memory #(.WORDS(WORDS), .MHZ(MHZ)) chips (.clk(clk), .reset(reset), .cmd(cmd), .bank(bank), .a(a), .q(mem_q), .mask(mask), .drive(drive), .d(mem_d), .rudeness(rudeness));
   always @(posedge clk) if (reset) mem_ticks <= 32'd0; else if (req) mem_ticks <= mem_ticks + 32'd1;
+  wire        ok;
+  rules #(.W(6)) watch (.clk(clk), .reset(reset), .req(req), .write(write), .addr(addr), .more(more), .ack(ack), .ok(ok));
+  always @(posedge clk) if (reset) broken <= 32'd0; else if (!ok) broken <= broken + 32'd1;
 
   // ---- the card: a word every eighth tick, 20 MB in a second at 40 MHz ----
   reg [31:0] sector [0:127];
