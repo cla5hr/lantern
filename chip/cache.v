@@ -8,7 +8,7 @@
 // The way to the memory ("the bus") has one simple rule. Whoever wants something holds up `req` with the address of a word, whether
 // to write, and how many words will follow after this one (`more`). Each tick with `ack` moves one word: for reading it is on `rdata` then, for
 // writing the next one has to follow in the next tick; address and `more` go along, word by word. With the last one the wish is fulfilled.
-// Nothing crosses the border of a line.
+// Nothing crosses a border of 256 bytes, so there are never more than 64 words at once.
 
 // ---- instructions ----
 module wick_fetch (

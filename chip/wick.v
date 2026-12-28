@@ -23,7 +23,7 @@ module wick (
   output wire        req,
   output wire        write,
   output wire [31:2] addr,
-  output wire [2:0]  more,
+  output wire [5:0]  more,
   output wire [31:0] wdata,
   output wire [3:0]  wstrb,
   input  wire        ack,
@@ -291,7 +291,8 @@ module wick (
   wire [63:0] loaded;
   wire        d_req, d_ack, q_req, q_ack, q_more, b_req, b_ack, b_write, b_drop;
   wire [31:2] d_addr, q_addr, b_addr;
-  wire [2:0]  d_more, b_more;
+  wire [2:0]  d_more;
+  wire [5:0]  b_more;
   wire [31:0] q_data, b_data;
   wire [3:0]  q_strb, b_strb;
   wire [13:5] b_line;
@@ -435,12 +436,12 @@ module wick (
   assign req   = turn == 2'd0 ? q_req : turn == 2'd1 ? d_req : turn == 2'd2 ? b_req : i_req;
   assign write = turn == 2'd0 || (turn == 2'd2 && b_write);
   assign addr  = turn == 2'd0 ? q_addr : turn == 2'd1 ? d_addr : turn == 2'd2 ? b_addr : i_addr;
-  assign more  = turn == 2'd0 ? {2'd0, q_more} : turn == 2'd1 ? d_more : turn == 2'd2 ? b_more : i_more;
+  assign more  = turn == 2'd0 ? {5'd0, q_more} : turn == 2'd1 ? {3'd0, d_more} : turn == 2'd2 ? b_more : {3'd0, i_more};
   assign wdata = turn == 2'd0 ? q_data : b_data;
   assign wstrb = turn == 2'd0 ? q_strb : b_strb;
   assign q_ack = ack && turn == 2'd0;
   assign d_ack = ack && turn == 2'd1;
   assign b_ack = ack && turn == 2'd2;
   assign i_ack = ack && turn == 2'd3;
-  always @(posedge clk) begin locked <= !reset && req && !(ack && more == 3'd0); owner <= turn; end
+  always @(posedge clk) begin locked <= !reset && req && !(ack && more == 6'd0); owner <= turn; end
 endmodule

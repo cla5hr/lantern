@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // Switches the chip on, in simulation: the whole computer of system.v with memory, card and screen (desk.v). It needs only Node.
-//   node chip/boot.js [--ms 6000] [--shot F.png] [--beside] [--dark] [--slow N] [--mhz 40] [-e "code" | script.js]
+//   node chip/boot.js [--ms 6000] [--shot F.png] [--beside] [--dark] [--mhz 40] [-e "code" | script.js]
 //     --ms      milliseconds of the chip's own time; the desktop stands after about 5000, which takes some minutes to simulate
 //     --shot    a picture of the pretended screen at the end
 //     --beside  runs the reference (host/cpu.js) beside it and stops at the first difference
@@ -16,15 +16,15 @@ function Card(image) { this.image = image; this.fresh = new Map(); }
 Card.prototype.read = function (n) { return this.fresh.get(n) || this.image.subarray(n * 512, n * 512 + 512); };
 Card.prototype.write = function (n, d) { this.fresh.set(n, Uint8Array.from(d)); };
 
-// opts: mhz, slow, dark, hurry, beside, log(line), image {data} of the card
+// opts: mhz, dark, hurry, beside, log(line), image {data} of the card
 function Desk(opts) {
-  this.o = opts; this.mhz = opts.mhz || 40; this.sim = opts.sim || sim.load(C.files(['system.v', 'screen.v', 'desk.v']), { top: 'desk', stop: 'stop', params: { MHZ: this.mhz }, keep: opts.keep || ['box.base0', 'box.base1', 'box.ms', 'box.us', 'box.fb'] });
+  this.o = opts; this.mhz = opts.mhz || 40; this.sim = opts.sim || sim.load(C.files(['system.v', 'screen.v', 'desk.v', 'board/sdram.v']), { top: 'desk', stop: 'stop', params: { MHZ: this.mhz }, keep: opts.keep || ['box.base0', 'box.base1', 'box.ms', 'box.us', 'box.fb'] });
   var s = this.sim, m = s.memory('ram'); this.ram = 496 << 16; this.M32 = new Int32Array(m.buffer, m.byteOffset, m.length); this.U8 = new Uint8Array(m.buffer, m.byteOffset, m.length * 4);
   this.box = s.memory('sector'); this.card = new Card(opts.image.data); this.sectors = [0, 0];
   var r = s.memory('box.cpu.regs'), f = s.memory('box.cpu.fregs'); this.R = new Int32Array(r.buffer, r.byteOffset, r.length); this.F = new Float64Array(f.buffer, f.byteOffset, f.length);
   this.output = []; this.line = ''; this.ticks = 0; this.on = true; this.halted = null; this.t0 = Date.now();
   for (var i = 0; i < this.M32.length; i++) this.M32[i] = Math.imul(i, 0x9E3779B1);                                 // what is in a memory at power-on: anything
-  s.set('slow', opts.slow === undefined ? 6 : opts.slow); s.set('screen_on', opts.dark ? 0 : 1); s.set('hurry', opts.hurry === false ? 0 : 1); s.set('unix', opts.unix || 1767261600); s.set('zone', 0); s.set('writing', 0);
+  s.set('screen_on', opts.dark ? 0 : 1); s.set('hurry', opts.hurry === false ? 0 : 1); s.set('unix', opts.unix || 1767261600); s.set('zone', 0); s.set('writing', 0);
   s.set('card_ok', 0); s.set('event_new', 0); s.set('reset', 1); s.run(3); s.set('reset', 0); s.run(0);
   if (opts.beside) this.follow();
 }
@@ -89,7 +89,7 @@ if (require.main === module) {
   var args = process.argv.slice(2), o = { mhz: 40 }, ms = 6000, shot = null, script = null;
   while (args.length) {
     var a = args.shift();
-    if (a === '--ms') ms = +args.shift(); else if (a === '--shot') shot = args.shift(); else if (a === '--beside') o.beside = true; else if (a === '--dark') o.dark = true; else if (a === '--slow') o.slow = +args.shift(); else if (a === '--mhz') o.mhz = +args.shift();
+    if (a === '--ms') ms = +args.shift(); else if (a === '--shot') shot = args.shift(); else if (a === '--beside') o.beside = true; else if (a === '--dark') o.dark = true; else if (a === '--mhz') o.mhz = +args.shift();
     else if (a === '--other') o.other = true; else if (a === '-e') script = args.shift(); else script = fs.readFileSync(a, 'utf8');
   }
   require('../tools/build.js').build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
@@ -101,7 +101,7 @@ if (require.main === module) {
     var h = new Desk(o);
     try { if (script) new Function('h', 'require', script)(h, require); else h.until_ms(ms); } catch (e) { console.log(e.differs ? e.message : e.stack); process.exitCode = 1; }
     if (shot) h.shot(shot);
-    var s = h.sim, f = s.get('finished'); line(h, 'end; ' + h.sectors[0] + ' sectors read, ' + h.sectors[1] + ' written, ' + (h.ticks / f).toFixed(2) + ' ticks per instruction, memory busy ' + (100 * s.get('mem_ticks') / h.ticks).toFixed(0) + ' %, ' + s.get('pictures') + ' pictures on the screen' + (s.get('wrong') ? ', ' + s.get('wrong') + ' of wrong size' : ''));
+    var s = h.sim, f = s.get('finished'); line(h, 'end; ' + h.sectors[0] + ' sectors read, ' + h.sectors[1] + ' written, ' + (h.ticks / f).toFixed(2) + ' ticks per instruction, memory busy ' + (100 * s.get('mem_ticks') / h.ticks).toFixed(0) + ' %, ' + s.get('pictures') + ' pictures on the screen' + (s.get('rudeness') ? ', ' + s.get('rudeness') + ' TIMES THE RULES OF THE MEMORY CHIP WERE BROKEN' : '') + (s.get('wrong') ? ', ' + s.get('wrong') + ' of wrong size' : ''));
     if (h.beside) console.log('beside the reference: ' + h.beside.count + ' instructions, ' + h.beside.traps + ' traps and ' + h.beside.irqs + ' interrupts identical');
     if (h.halted) process.exitCode = 1;
   });

@@ -69,7 +69,7 @@ module lantern #(
   reg         again;             // the system wants to start anew
   wire        c_req, c_write, c_ack, port_req, port_write, port_ack, stale;
   wire [31:2] c_addr;
-  wire [2:0]  c_more;
+  wire [5:0]  c_more;
   wire [31:0] c_wdata, c_rdata, port, port_out;
   reg  [31:0] port_in;
   wire [3:0]  c_wstrb;
@@ -334,7 +334,7 @@ module lantern #(
   assign req   = turn == 2'd0 ? l_busy : turn == 2'd1 ? paint_req : turn == 2'd2 ? d_req : cpu_req;
   assign write = turn == 2'd1 ? paint == P_WRITE : turn == 2'd2 ? job == STORE : turn == 2'd3 && c_write;
   assign addr  = turn == 2'd0 ? l_place[31:2] : turn == 2'd1 ? p_place[31:2] : turn == 2'd2 ? d_at : c_addr;
-  assign more  = turn == 2'd0 ? ~l_at[5:0] : turn == 2'd1 ? (paint == P_READ ? 6'd15 : 6'd7) - {2'd0, pn} : turn == 2'd2 ? d_more : {3'd0, c_more};
+  assign more  = turn == 2'd0 ? ~l_at[5:0] : turn == 2'd1 ? (paint == P_READ ? 6'd15 : 6'd7) - {2'd0, pn} : turn == 2'd2 ? d_more : c_more;
   assign wdata = turn == 2'd1 ? piece[pn[2:0]] : turn == 2'd2 ? d_wdata : c_wdata;
   assign wstrb = turn == 2'd1 ? 4'hF : turn == 2'd2 ? d_wstrb : c_wstrb;
   assign l_ack = ack && turn == 2'd0, p_ack = ack && turn == 2'd1, d_ack = ack && turn == 2'd2;

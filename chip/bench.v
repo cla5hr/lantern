@@ -25,7 +25,7 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
   localparam BITS = $clog2(WORDS);
   wire        req, write, ack, seen, seen_trap, seen_irq, seen_int, seen_float;
   wire [31:2] addr;
-  wire [2:0]  more;
+  wire [5:0]  more;
   wire [31:0] wdata, rdata, seen_pc, seen_y;
   wire [3:0]  wstrb;
   wire [127:0] seen_why;
@@ -48,7 +48,7 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
     if (reset) busy <= 1'b0;
     else if (!busy) begin busy <= req; wait_for <= rough ? slow + {5'd0, dice[4:2]} : slow; end
     else if (wait_for != 8'd0) wait_for <= wait_for - 8'd1;
-    else if (ack && more == 3'd0) busy <= 1'b0;
+    else if (ack && more == 6'd0) busy <= 1'b0;
     if (ack && write && !reset) begin
       if (wstrb[0]) ram[addr[BITS+1:2]][7:0]   <= wdata[7:0];
       if (wstrb[1]) ram[addr[BITS+1:2]][15:8]  <= wdata[15:8];

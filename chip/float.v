@@ -82,8 +82,9 @@ module wick_float (
   reg  [63:0] kept;
 
   // the shifter to the right: 64 bits, then the first bit behind them, then "was there anything else"
-  wire signed [12:0] far = is_add && step == ALIGN ? ex - ey : (step == TINY ? (is_single ? 13'sd897 : 13'sd1) : is_to && ex >= 13'sd1087 ? 13'sd1107 : 13'sd1086) - ex;
-  wire [6:0]  by = far[12:7] != 6'd0 ? 7'd127 : far[6:0];
+  // How far is known one step before: `far` belongs to OPEN and to ROUND
+  wire signed [12:0] far = step == ROUND ? (is_single ? 13'sd897 : 13'sd1) - ex : is_add ? (a_less ? b_e - a_e : a_e - b_e) : (is_to && a_e >= 13'sd1087 ? 13'sd1107 : 13'sd1086) - a_e;
+  reg  [6:0]  by;
   wire [63:0] in = is_add && step == ALIGN ? n : is_to && ex >= 13'sd1087 ? {m[42:11], 32'd0} : m;
   wire [65:0] r6 = by[6] ? {64'd0, in[63], in[62:0] != 63'd0} : {in, 2'd0};
   wire [65:0] r5 = by[5] ? {32'd0, r6[65:33], r6[32:0] != 33'd0} : r6;
@@ -147,6 +148,7 @@ module wick_float (
   always @(posedge clk) begin
     p00 <= a0 * b0; p01 <= a0 * b1; p02 <= a0 * b2; p10 <= a1 * b0; p11 <= a1 * b1; p12 <= a1 * b2; p20 <= a2 * b0; p21 <= a2 * b1; p22 <= a2 * b2;
     row0 <= {p02, p00} + {18'd0, p01, 18'd0}; row1 <= {p12, p10} + {18'd0, p11, 18'd0}; row2 <= {p22, p20} + {18'd0, p21, 18'd0};
+    by <= far[12:7] != 6'd0 ? 7'd127 : far[6:0];
     if (reset || !go || taken) step <= OPEN;
     else case (step)
       OPEN: if (slow) begin
