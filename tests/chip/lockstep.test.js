@@ -2,11 +2,11 @@
 // Random programs on the chip (chip/*.v, simulated) and on the reference (host/cpu.js) side by side: after every instruction the pc, the
 // register it wrote and the trap it caused have to be the same, at the end all registers and the memory. Two kinds of programs: such
 // as a compiler writes, and wild ones, half of them with interrupts at any moment. The memory answers after 0 to 20 ticks.
-//   node tests/chip/lockstep.test.js [programs] [seed] [more = show the program]
+//   node tests/chip/lockstep.test.js [programs] [seed] [number of one program: only this one, and show it]
 var isa = require('../../host/isa.js'), Follow = require('../../chip/chip.js').Follow, P = require('../cpu/programs.js');
-var N = +process.argv[2] || 700, seed = +process.argv[3] || 1, show = process.argv[4], nofloat = process.env.NOFLOAT;
+var N = +process.argv[2] || 700, seed = +process.argv[3] || 1, only = +process.argv[4] || 0, nofloat = process.env.NOFLOAT;
 var pending = false, f = new Follow({ ram: 16 << 20, portIn: function (p) { if (p === 0x12) { f.board.pending = 0; return 0; } return p * 77; } });
-var B = f.board, ends = {}, long = 0, irqs = 0, instructions = 0, ticks = 0, good = 0, s = isa.ST.SREG >> 2;
+var B = f.board, ends = {}, long = 0, touched = 0, irqs = 0, instructions = 0, ticks = 0, good = 0, s = isa.ST.SREG >> 2;
 function both(put) { put(B.M32, B.R, B.F); put(f.cpu.M32, f.cpu.M32, null); }
 function strip(words) { return nofloat ? words.map(function (w) { var o = w & 255; return (o >= 0x38 && o < 0x3C) || (o >= 0x44 && o < 0x48) || (o >= 0x60 && o < 0x7B) ? 0x20 : w; }) : words; }
 function at(a) { return (a - isa.BASE) >> 2; }
@@ -17,12 +17,12 @@ function finish(n, kind, limit, words, base, from, to, often, dice) {
       if (often && turns++ < 2000) B.pending = 1 << dice(4); 
       end = f.run(often ? 1 + dice(300) : 20000); if (end === 'ticks') end = null; else if (end === 'idle') { if (often) { end = null; continue; } }
     }
-    if (!end) long++; else {
+    if (!end) long++; else if (end === 'touched') touched++; else {
       f.compare(from, to); good++; var c = end === 'halt' ? B.halted.cause : 0; ends[c] = (ends[c] || 0) + 1;
     }
   } catch (e) {
-    console.log('MISMATCH in ' + kind + ' program ' + n + ' ' + (e.differs ? e.message : e.stack));
-    if (show) words.forEach(function (w, i) { console.log((base + i * 4).toString(16) + '  ' + isa.disasm(w, base + i * 4, words[i + 1])); });
+    console.log('MISMATCH in ' + kind + ' program ' + n + (often ? ' with interrupts' : '') + (end ? ', which ends with ' + end : '') + ' ' + (e.differs ? e.message : e.stack));
+    if (only) words.forEach(function (w, i) { console.log((base + i * 4).toString(16) + '  ' + isa.disasm(w, base + i * 4, words[i + 1])); });
     process.exit(1);
   }
   irqs += f.irqs; instructions += f.count; ticks += B.ticks; B.pending = 0;
@@ -32,7 +32,7 @@ function memory(dice) { B.sim.set('slow', dice(3) ? dice(8) : 20); B.sim.set('ro
 // ---- such as a compiler writes (as tests/cpu/lockstep.js runs them) ----
 var G = P.compiled(), i, n;
 for (n = 0; n < N; n++) {
-  if (n % 2) continue;
+  if (n % 2 || (only && only !== seed + n)) continue;
   G.seed(Math.imul(seed + n, 2654435761));
   var words = strip(G.link(G.program()).map(function (w) { return w | 0; })), init = [];
   for (i = 0; i < 2000; i++) init.push(G.rnd(3) === 0 ? G.pick(G.CONST) : (G.rnd(65536) << 16 | G.rnd(65536)));
@@ -48,7 +48,7 @@ for (n = 0; n < N; n++) {
 // ---- such as nobody writes (as tests/cpu/wild.test.js runs them) ----
 var W = P.wild();
 for (n = 0; n < N; n++) {
-  if (n % 2 === 0) continue;
+  if (n % 2 === 0 || (only && only !== seed + n)) continue;
   W.seed(Math.imul(seed + n, 2654435761));
   words = strip(W.program(W.rnd(3) > 0)); var user = W.rnd(4) === 0 ? 2 : 0, often = W.rnd(2) === 0; init = [];
   for (i = 0; i < 700; i++) init.push(i >= 630 ? W.pick(W.FLOATS) || 0 : W.rnd(2) ? W.pick(W.EDGE) : W.word());
@@ -64,4 +64,4 @@ for (n = 0; n < N; n++) {
   memory(W.rnd); f.start(0x6F0000);
   finish(seed + n, 'a wild', 60000, words, W.CODE, W.DATA, W.DATA + 10400, often, W.rnd);
 }
-console.log('chip beside the reference: ' + good + ' of ' + N + ' random programs identical in all ' + instructions + ' instructions (' + long + ' cut off as too long); ends by cause ' + JSON.stringify(ends) + ', ' + irqs + ' interrupts; ' + ticks + ' ticks, ' + (ticks / instructions).toFixed(2) + ' per instruction');
+console.log('chip beside the reference: ' + good + ' of ' + N + ' random programs identical in all ' + instructions + ' instructions (' + long + ' cut off as too long, ' + touched + ' left out: they read the page that belongs to the machine); ends by cause ' + JSON.stringify(ends) + ', ' + irqs + ' interrupts; ' + ticks + ' ticks, ' + (ticks / instructions).toFixed(2) + ' per instruction');

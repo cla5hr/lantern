@@ -11,7 +11,7 @@ function Board(opts) {
   opts = opts || {};
   var words = (opts.ram || 16 << 20) >> 2;
   this.ram = words * 4;
-  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: ['cpu.status'] }));
+  this.sim = opts.sim || made[words] || (made[words] = sim.load(files(['bench.v']), { top: 'bench', stop: 'stop', params: { WORDS: words }, keep: process.env.ALL ? true : ['cpu.status'] }));
   var m = this.sim.memory('ram'), b = m.buffer, at = m.byteOffset, r = this.sim.memory('cpu.regs'), f = this.sim.memory('cpu.fregs');
   this.M32 = new Int32Array(b, at, words); this.U8 = new Uint8Array(b, at, this.ram); this.F64 = new Float64Array(b, at, this.ram >> 3); this.F32 = new Float32Array(b, at, words);
   this.R = new Int32Array(r.buffer, r.byteOffset, 32); this.F = new Float64Array(f.buffer, f.byteOffset, 16); this.FB = new BigUint64Array(f.buffer, f.byteOffset, 16);
@@ -51,8 +51,10 @@ function single() { // host/cpu.js, but it stops before every instruction when `
   if (Single) return Single;
   var file = path.join(__dirname, '../host/cpu.js'), src = fs.readFileSync(file, 'utf8'), from = '    w = M[(pc - 65536) >> 2] | 0;\n', m = new Module(file + '#single', module);
   if (src.replace(/\r/g, '').split(from).length !== 2) throw new Error('host/cpu.js looks different from what chip.js expects');
-  m.filename = file; m.paths = module.paths; m._compile(src.replace(/\r/g, '').replace(from, '    if (this.steps-- === 0) { this.pc = pc; return; }\n' + from), file + '#single');
-  return (Single = m.exports.Cpu);
+  m.filename = file; m.paths = module.paths; // … and its hooks for the memory checker are on: they tell when a program touches the page where the reference keeps its registers
+  m._compile(src.replace(/\r/g, '').replace(from, '    if (this.steps-- === 0) { this.pc = pc; return; }\n' + from).replace(/\/\*@|@\*\//g, ''), file + '#single');
+  Single = m.exports.Cpu; Single.prototype.poisonCall = Single.prototype.poisonRet = function () { };
+  return Single;
 }
 var SREG = isa.ST.SREG >> 2, BUDGET = isa.ST.BUDGET >> 2;
 // opts as for Board. After start(pc), run(n) as for Board; it throws at the first difference. The two have separate memories: fill both with load().
@@ -61,12 +63,15 @@ function Follow(opts) {
   this.board = new Board(Object.assign({}, opts, { portIn: function (p) { var v = given(p) | 0; answers.push(v); return v; }, portOut: function (p, v) { self.outs.push([p, v]); if (opts.portOut) opts.portOut(p, v); } }));
   this.outs = [];
   this.cpu = new (single())({ ram: this.board.ram, portIn: function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.join(' gets ') : 'nothing')); } });
+  function seen(ea) { if (ea < 4096) self.touched = true; }
+  this.cpu.shadow = { rd: seen, wr: seen, hint: function () { } };
+  this.touched = false;            // from here on the two may differ
   this.count = 0; this.irqs = 0; this.traps = 0; this.last = [];
 }
 var F = Follow.prototype;
 F.load = function (addr, words) { var i = (addr - isa.BASE) >> 2; this.board.M32.set(words, i); this.cpu.M32.set(words, i); };
 F.start = function (pc) {
-  var c = this.cpu, b = this.board; c.reset(pc); this.count = this.irqs = this.traps = 0; this.answers.length = this.outs.length = 0;
+  var c = this.cpu, b = this.board; c.reset(pc); this.count = this.irqs = this.traps = 0; this.touched = false; this.last = []; this.answers.length = this.outs.length = 0;
   for (var i = 1; i < 32; i++) c.M32[i] = b.R[i]; for (i = 0; i < 16; i++) c.F64[16 + i] = b.F[i];
   b.reset(pc); b.sim.set('writing', 1);
 };
@@ -86,9 +91,11 @@ F.check = function () { // the diary since the last time
     this.last.push(c.pc); if (this.last.length > 100) this.last.splice(0, 80);
     M[BUDGET] = 1e9; c.steps = 1; c.waiting = false; r = M[0]; var at = c.pc, w = M[(at - isa.BASE) >> 2];
     if ((w & 255) === 0x96 && w >> 13 === isa.SR.PENDING) c.pending = ys[i]; else c.pending = 1;
-    c.interp(false); this.count++;
+    c.interp(false); this.count++; if (this.touched) return;
+    if (((w & 255) === 0x3B || (w & 255) === 0x47) && !(k & 128)) this.plain(w);
     if (k & 32) { r = k & 31; if (M[r] !== (ys[i] | 0)) { c.pc = at; throw this.differ(isa.REGS[r] + ' is ' + M[r] + ' (' + isa.hex(M[r]) + '), in the chip ' + (ys[i] | 0) + ' (' + isa.hex(ys[i]) + ')'); } }
-    if (k & 64) { r = k & 15; u64[0] = fys[i]; if (!same(f64[0], c.F64[16 + r]) || (f64[0] === 0 && 1 / f64[0] !== 1 / c.F64[16 + r])) { c.pc = at; throw this.differ('f' + r + ' is ' + c.F64[16 + r] + ', in the chip ' + f64[0]); } }
+    if (k & 64) { r = k & 15; u64[0] = fys[i]; if (!same(f64[0], c.F64[16 + r]) || (f64[0] === 0 && 1 / f64[0] !== 1 / c.F64[16 + r])) { c.pc = at; throw this.differ('f' + r + ' is ' + c.F64[16 + r] + ', in the chip ' + f64[0]); }
+      if (f64[0] !== f64[0]) { M[32 + r * 2] = Number(fys[i] & 0xFFFFFFFFn); M[33 + r * 2] = Number(fys[i] >> 32n); } }   // the bits of "not a number" are free: take those of the chip
     if (k & 128) {
       this.traps++; var why = [Number(w1[i] >> 32n), Number(w1[i] & 0xFFFFFFFFn), Number(w0[i] >> 32n), Number(w0[i] & 0xFFFFFFFFn)].join(), h = c.halted;
       var ref = (h ? [h.cause, h.epc, h.info, h.info2] : [M[SREG + 3], M[SREG + 2], M[SREG + 4], M[SREG + 5]]).map(function (x) { return x >>> 0; }).join();
@@ -98,8 +105,12 @@ F.check = function () { // the diary since the last time
   s.set('rewind', 1); s.run(0); // forget the diary: takes effect with the next tick
   s.run(1); s.set('rewind', 0); s.run(0);
 };
+F.plain = function (w) { // the same for one that was stored with 32 bits
+  var M = this.cpu.M32, a = w >> 8 & 15, b = w >> 13 & 31, x = this.cpu.F64[16 + a];
+  if (x !== x) this.cpu.DV.setUint32((M[b] + ((w & 255) === 0x3B ? w >> 18 : M[w >> 18 & 31] << 2) - isa.BASE) >>> 0, 0x7FC00000, true);
+};
 F.run = function (n) {
-  for (;;) { var t = this.board.ticks, r = this.board.run(n); n -= this.board.ticks - t; this.check(); if (r !== 'full') return r; }
+  for (;;) { var t = this.board.ticks, r = this.board.run(n); n -= this.board.ticks - t; this.check(); if (this.touched) return 'touched'; if (r !== 'full') return r; }
 };
 // Everything at the end: all registers, and the memory from a to b.
 F.compare = function (a, b) {
@@ -107,9 +118,6 @@ F.compare = function (a, b) {
   for (i = 0; i < 200; i++) B.sim.run(1);                       // what still waits on its way to the memory
   for (i = 1; i < 32; i++) if (c.M32[i] !== B.R[i]) throw this.differ('at the end ' + isa.REGS[i] + ' is ' + c.M32[i] + ', in the chip ' + B.R[i]);
   for (i = 0; i < 16; i++) if (!Object.is(c.F64[16 + i], B.F[i])) throw this.differ('at the end f' + i + ' is ' + c.F64[16 + i] + ', in the chip ' + B.F[i]);
-  for (i = (a - isa.BASE) >> 2, b = (b - isa.BASE) >> 2; i < b; i++) if (c.M32[i] !== B.M32[i]) {
-    if ((c.F32[i] !== c.F32[i] && B.F32[i] !== B.F32[i]) || (c.F64[i >> 1] !== c.F64[i >> 1] && B.F64[i >> 1] !== B.F64[i >> 1])) continue;   // one NaN is as good as another
-    throw this.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(c.M32[i]) + ', in the chip ' + isa.hex(B.M32[i]));
-  }
+  for (i = (a - isa.BASE) >> 2, b = (b - isa.BASE) >> 2; i < b; i++) if (c.M32[i] !== B.M32[i]) throw this.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(c.M32[i]) + ', in the chip ' + isa.hex(B.M32[i]));
 };
 module.exports = { Board: Board, Follow: Follow, files: files };

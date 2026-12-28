@@ -44,7 +44,7 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
   assign rdata = ram[addr[BITS+1:2]];
   assign ack = busy && wait_for == 8'd0 && !(rough && dice[1:0] == 2'd0);
   always @(posedge clk) begin
-    dice <= {dice[14:0], dice[15] ^ dice[13] ^ dice[12] ^ dice[10]};
+    dice <= reset ? 16'd1 : {dice[14:0], dice[15] ^ dice[13] ^ dice[12] ^ dice[10]};
     if (reset) busy <= 1'b0;
     else if (!busy) begin busy <= req; wait_for <= rough ? slow + {5'd0, dice[4:2]} : slow; end
     else if (wait_for != 8'd0) wait_for <= wait_for - 8'd1;
@@ -72,5 +72,5 @@ module bench #(parameter WORDS = 4194304) (     // 16 MB
       log_what[line] <= {7'd0, seen_irq, seen_trap, seen_float, seen_int, seen_reg};
     end
   end
-  assign stop = (port_req && !port_ack) || halted || entries >= 13'd4000 || (asleep && irq == 4'd0);
+  assign stop = (port_req && !port_ack) || halted || entries >= 13'd4000 || (asleep && irq == 4'd0 && !seen);
 endmodule

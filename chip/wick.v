@@ -416,7 +416,7 @@ module wick (
       end
     end
     if (reset) begin
-      status <= 32'd0; evec <= 32'd0; window <= 1'b0; halted <= 1'b0; resume <= start; resync <= 1'b1;
+      status <= 32'd0; evec <= 32'd0; window <= 1'b0; halted <= 1'b0; turning <= 1'b0; trapping <= 1'b0; resume <= start; resync <= 1'b1;
     end
   end
 

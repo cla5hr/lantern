@@ -226,7 +226,7 @@ module wick_data (
     end
     if (last || drop || state == CLEAR) label[state == CLEAR ? count : drop ? drop_line : here[13:5]] <= last ? {1'b1, here[31:14]} : 19'd0;
     if (go_on && !second) begin kept <= turned; ea2 <= ea[31:3] + 29'd1; end
-    second <= !reset && go_on && !done || second && !done;
+    second <= !reset && !done && (go_on || second);
     if (reset || forget) begin state <= CLEAR; count <= 9'd0; end
     else case (state)
       LOOK:  if (load && !hit) begin state <= empty ? FILL : DRAIN; count <= 9'd0; end
