@@ -4,7 +4,7 @@ The technical side: what is where, how to build and test it, how the layers fit,
 
 A complete computer that lives in one browser tab, made from nothing: its own processor, programming language and compiler,
 operating system, programs, games, web browser and JavaScript engine. All of it is one HTML file that makes no outside
-requests.
+requests by itself.
 
 | Layer | Name | Where | Made in |
 |---|---|---|---|
@@ -25,7 +25,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 
 * The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
 * `help` in the terminal lists the commands.
-* Fourteen programs and ten games are there, and Laurels, which keeps the results of the games.
+* Fifteen programs and ten games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
@@ -33,6 +33,9 @@ address: a copy of the page opened from somewhere else starts with an empty disk
   on the clipboard. The whole file is inside it, so nothing is uploaded and nobody needs an account; for the same reason it can't be taken back. Texts, pictures and tunes work as well.
 * **Open such a link,** and you are a visitor: a strip at the top of the page says so. The Lantern below it is an empty one, not yours. You can read what was sent, run it, and
   "Keep the file" puts it into Downloads in your own Lantern. Nothing is started unless you say so.
+* **Join a friend's Lantern:** open Tin Can and choose "Invite somebody in the same house" (you share one Wi-Fi) or "somewhere else". You get a link; send it by mail or chat. Your friend
+  opens it, says "Join", and gets a code to send back to you; paste it into Tin Can, and you are joined. Now you can write, send files up to 16 MB, and press "Play" for a match of
+  Bluster. The two browsers talk directly: no account, no server in between, nothing is kept. Both pages have to stay open. If your friend has Lantern open already, the link can be pasted into Tin Can there.
 * Moth starts at Wickfinder, the search page of the built-in internet. Alt+T, Alt+W and Alt+N open and close tabs and windows:
   the usual Ctrl+T, Ctrl+W and Ctrl+N belong to the browser around it, and Ctrl+W closes the whole computer.
 * **The computer inside the computer:** open `lantern.example` in Moth and press "Switch on the one inside". Moth loads the page
@@ -127,6 +130,11 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   through nearly every chat program, the example programs take 300 to 2,200. Beyond 8,000 many programs cut them; Lantern says how long a link is, and says so when one arrives cut. A
   program that imports files of your own does not run at a friend's.
 * **A visit protects your Lantern, a kept program does not.** What you keep and then start in your own Lantern can reach all files there, like every program. Read it first, or know whom it comes from.
+* **Not every network lets two browsers join.** Many company and mobile networks don't, and Lantern has no server that could step in; after 40 seconds Tin Can says so. In the same house both have to be on the same
+  Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
+* **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks
+  from outside. Lantern asks nobody anything before you choose this. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
+* **One friend at a time,** and only Bluster can be played. A tab in the background is slowed down by the browser: files then take longer, and a match waits.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
