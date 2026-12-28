@@ -144,9 +144,9 @@ function start(cfg) {
       onSound: function (v, w, a, f) { sound.set(v, w, a, f); },
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
-      onPower: function (mode) { if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
+      onPower: function (mode) { if (mode !== 1 && cfg.wire) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
       onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
-      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link
+      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link, wire: cfg.wire || null
     };
     machine = null;
     while (!machine) { // first without the translator, then with less and less memory
@@ -299,6 +299,7 @@ function start(cfg) {
   var dragAt = null;
 
   // ---- the page itself ----
+  if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement;
   function look() { if (machine) machine.look = (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
@@ -317,14 +318,14 @@ function start(cfg) {
     if (document.fullscreenElement && k && k.lock) k.lock().catch(function () { }); else if (k && k.unlock) k.unlock();
     look();
   });
-  window.addEventListener('beforeunload', function (e) { if ((unsaved || hole) && machine && machine.on) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', function (e) { if ((unsaved || hole || cfg.wire && cfg.wire.state() > 1 && cfg.wire.state() < 8) && machine && machine.on) { e.preventDefault(); e.returnValue = ''; } });
 
   function mods(e) { return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (e.repeat ? 16 : 0); }
   function pos(e) { var r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(canvas.width - 1, Math.floor((e.clientX - r.left) * canvas.width / r.width))), Math.max(0, Math.min(canvas.height - 1, Math.floor((e.clientY - r.top) * canvas.height / r.height)))]; }
   function held(e) { return (e.buttons & 1) | (e.buttons & 4 ? 2 : 0) | (e.buttons & 2 ? 4 : 0) | mods(e) << 8; }
   window.addEventListener('mousemove', function (e) { var p = pos(e); send(3, p[0], p[1], held(e)); });
   canvas.addEventListener('mousedown', function (e) { var p = pos(e); sound.unlock(); if (touched) { touched = false; look(); } if (off) { off(); return; } send(4, p[0], p[1], e.button | mods(e) << 8); e.preventDefault(); });
-  window.addEventListener('mouseup', function (e) { var p = pos(e); send(5, p[0], p[1], e.button | mods(e) << 8); });
+  window.addEventListener('mouseup', function (e) { var p = pos(e); send(5, p[0], p[1], e.button | mods(e) << 8); if (e.button === 0 && machine) { machine.run(10); machine.run(10); } });      // what the click does to the clipboard has to happen while the browser still knows of the click
   canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   canvas.addEventListener('wheel', function (e) { var p = pos(e), d = e.deltaY || 0; if (e.deltaMode === 1) d *= 30; else if (e.deltaMode === 2) d *= 400; send(6, p[0], p[1], Math.round(d)); e.preventDefault(); }, { passive: false });
   var down = {}; // keys held: let go of them when the page loses the keyboard, nobody tells us later

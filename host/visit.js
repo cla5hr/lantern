@@ -16,23 +16,25 @@ function button(label, strong) {
   b.type = 'button'; b.textContent = label;
   return style(b, 'flex: none; height: 26px; margin: 0 0 0 8px; padding: 0 12px; border-radius: 7px; cursor: pointer; font: 600 13px system-ui, sans-serif; border: 1px solid #241c3c; ' + (strong ? 'background: #241c3c; color: #fff3dc' : 'background: transparent; color: #241c3c'));
 }
-// Asks a Lantern in another tab to take the link. then(true) if it did.
-function hand(text, then) {
+// Asks a Lantern in another tab to take a file (what: 'keep') or an invitation ('meet', host/wire.js). then(true) if it did.
+function hand(what, text, then) {
   var ch = null, id = Math.random(), over = false;
   function end(got) { if (over) return; over = true; if (ch) ch.close(); then(got); }
   if (typeof BroadcastChannel === 'undefined') { end(false); return; }
   try { ch = new BroadcastChannel(POST); } catch (e) { end(false); return; }
   ch.onmessage = function (e) { if (e.data && e.data.got === id) end(true); };
-  ch.postMessage({ keep: text, id: id });
+  id = { id: id }; id[what] = text; ch.postMessage(id); id = id.id;
   setTimeout(function () { end(false); }, 700);
 }
-// The other side: one's own Lantern, the one that saves. take(file) returns true if the machine could take it.
-function listen(take) {
-  var ch, last = 0, room = 20;                         // not too fast and not too many, whoever is talking there
+// The other side: one's own Lantern, the one that saves. take(file) and meet(text) return true if the machine could take it.
+function listen(take, meet) {
+  var ch, last = 0, met = 0, room = 20;                         // not too fast and not too many, whoever is talking there
   if (typeof BroadcastChannel === 'undefined') return;
   try { ch = new BroadcastChannel(POST); } catch (e) { return; }
   ch.onmessage = function (e) {
-    var d = e.data || {}, t = Date.now(), p = typeof d.keep === 'string' && room > 0 && t - last > 1000 ? link.parse(d.keep) : null;
+    var d = e.data || {}, t = Date.now(), p;
+    if (typeof d.meet === 'string') { if (d.meet.length < 2000 && t - met > 1000 && meet(d.meet)) { met = t; ch.postMessage({ got: d.id }); } return; }
+    p = typeof d.keep === 'string' && room > 0 && t - last > 1000 ? link.parse(d.keep) : null;
     if (p && p.state === 1 && take(p)) { room--; last = t; ch.postMessage({ got: d.id }); }
   };
 }
@@ -68,7 +70,7 @@ function begin(file) {
   keep.addEventListener('click', real(function () {
     if (done || !good || Date.now() - since < 500) return; // the buttons just moved: that click was meant for something else
     done = true; show(false);
-    hand(file.text, function (got) {
+    hand('keep', file.text, function (got) {
       if (got) { say(name + ' is in your own Lantern now, in the other tab. This visit goes on as long as you like.', name + ' is in your other tab'); return; }
       if (!store(file.text)) { say('This browser keeps nothing for this page, so ' + name + ' can’t be kept either.', 'It can’t be kept'); return; }
       leave();
@@ -81,4 +83,4 @@ function begin(file) {
   window.addEventListener('resize', fit);
   return { file: file, height: function () { return bar.offsetHeight || 36; }, ask: function (what) { if (what === 1 && good && !done && !bar.asking && Date.now() > quiet) show(true); } };
 }
-module.exports = { begin: begin, listen: listen, waiting: waiting, forget: forget, leave: leave, KEPT: KEPT, POST: POST };
+module.exports = { begin: begin, hand: hand, listen: listen, waiting: waiting, forget: forget, leave: leave, KEPT: KEPT, POST: POST };

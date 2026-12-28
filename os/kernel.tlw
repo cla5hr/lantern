@@ -34,7 +34,7 @@ struct Proc {
     ctx: [64]i32,                         // first: pc, r1..r31, then f0..f15
     pid: i32, state: i32, stopped: bool,  // state: 0 free, 1 ready, 2 waiting
     wait: i32, wake: i32, retry: bool, polled: i32,
-    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, behind: bool, unsaved: bool,
+    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, behind: bool, unsaved: bool, wire: bool,        // wire: tell it when the connection to the other Lantern changes
     code: i32, code_size: i32,
     h: [MAX_HANDLE]Handle,
     cwd: str, watch: [4]str,              // directories whose changes it wants to hear of
@@ -45,6 +45,7 @@ var _gen: i32;
 var _exits: [512]i32;                     // pid, code pairs of the last programs that ended
 var _exit_at: i32;
 var _conns: [MAX_CONN]i32;                // owner pid, 0 = free
+var _wires: [8]i32;                       // the same for the channels to another Lantern
 var _clip: str;
 var _now: i32;
 var _shell: i32;                          // pid of the desktop
@@ -407,6 +408,7 @@ fn proc_end(p: *Proc, code: i32) {
     wm_close_all(p.pid);
     for i in 0..MAX_HANDLE { _close(&p.h[i]); }
     for i in 0..MAX_CONN { if _conns[i] == p.pid { port_out(0x50, i); port_out(0x58, 0); _conns[i] = 0; } }
+    for i in 0..8 { if _wires[i] == p.pid { port_out(0xB9, i); _wires[i] = 0; } }
     _pool_put_all(&_code, p.pid);
     _pool_put_all(&_mem, p.pid);
     _exits[_exit_at] = p.pid; _exits[_exit_at + 1] = code; _exit_at = (_exit_at + 2) & 511;
@@ -490,7 +492,7 @@ fn k_event(pid: i32, e: *Event) {
             if e.kind == Ev.MouseMove && l.button == e.button { *l = *e; return; }
             if e.kind == Ev.Wheel { l.button += e.button; return; }
         }
-        if e.kind == Ev.Timer || e.kind == Ev.Resize || e.kind == Ev.Windows || e.kind == Ev.Pipe || e.kind == Ev.Net || e.kind == Ev.Paint || e.kind == Ev.DropFile || e.kind == Ev.Note || e.kind == Ev.Files {
+        if e.kind == Ev.Timer || e.kind == Ev.Resize || e.kind == Ev.Windows || e.kind == Ev.Pipe || e.kind == Ev.Net || e.kind == Ev.Wire || e.kind == Ev.Paint || e.kind == Ev.DropFile || e.kind == Ev.Note || e.kind == Ev.Files {
             for i in 0..p.ev_n { let q = &p.ev[(p.ev_at + i) & (EVENTS - 1)]; if q.kind == e.kind && q.win == e.win && (q.x == e.x || e.kind == Ev.Resize || e.kind == Ev.DropFile) { return; } }
         }
     }
@@ -868,6 +870,7 @@ fn _syscall(p: *Proc, n: i32) {
             else { port_out(0xA1, a); r = max(0, min(d, port_in(0xA1) - b)); if r > 0 { var req: [3]i32 = [c, b, r]; port_out(0xA2, (&req[0]) as i32); } }
         }
         78 => { if port_in(0xA3) == 0 { r = Err.Denied; } else { port_out(0xA3, a); } }
+        80, 81, 82, 83, 84, 85, 86, 87 => r = _wire_call(p, n, a, b, c),
         73 => { let w = win_find(a); if w == null || !_ok(b, 16) { r = Err.BadArg; } else { *(b as *Rect) = wm_frame(w); } }
         72 => { let w = win_find(a); r = w == null ? Err.BadArg : wm_zone(w, b); }
         60 => {
@@ -964,6 +967,42 @@ fn _poll_net() {
     let news = port_in(0x59);
     for i in 0..MAX_CONN { if (news >> i & 1) != 0 && _conns[i] != 0 { var e = Event { kind: Ev.Net, x: i }; k_event(_conns[i], &e); } }
 }
+// The other Lantern (lib/wire.tlw, host/wire.js): 80 to 87.
+fn _wire_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
+    var req: [3]i32;
+    if n == 80 {
+        if !_ok(a, 20) { return Err.BadArg; }
+        p.wire = true; *(a as *WireInfo) = WireInfo { state: port_in(0xB0), why: port_in(0xB1), flags: port_in(0xB2), rtt: port_in(0xB3), text: port_in(0xB4) };
+        return port_in(0xB0);
+    }
+    if n == 81 && a == 0 { if !_ok(b, c) { return Err.BadArg; } req[0] = b; req[1] = c; port_out(0xB1, (&req[0]) as i32); return port_in(0xB5); }
+    if n == 81 { port_out(0xB0, a); return port_in(0xB0); }
+    if n == 82 {
+        if a < 0 || !_ok(b, c) { return Err.BadArg; }
+        let k = max(0, min(c, port_in(0xB4) - a)); req[0] = b; req[1] = a; req[2] = k; if k > 0 { port_out(0xB4, (&req[0]) as i32); }
+        return k;
+    }
+    if n == 83 {
+        if !_ok(a, b) || b > 16 { return Err.BadArg; }
+        if port_in(0xB0) == WireIs.Absent { return Err.Denied; }
+        req[0] = a; req[1] = b; port_out(0xB5, (&req[0]) as i32); let r = port_in(0xB5);
+        if r >= 0 { _wires[r] = p.pid; return r; }
+        return r == -1 ? Err.Exists : r == -2 ? Err.BadArg : Err.TooMany;
+    }
+    if a as u32 >= 8 || _wires[a] != p.pid || (n != 84 && n != 87 && !_ok(b, c)) { return Err.BadArg; }
+    if n == 84 { port_out(0xB9, a); _wires[a] = 0; return 0; }
+    port_out(0xB6, a); req[0] = b; req[1] = c;
+    if n == 87 { return port_in(0xB8); }
+    if n == 85 { port_out(0xB8, (&req[0]) as i32); let r = port_in(0xB5); return r > 0 ? r - 1 : r == 0 ? Err.Again : r == -1 ? Err.Closed : Err.NoSpace; }
+    if port_in(0xB7) < 0 { return port_in(0xB8) == 1 ? Err.Again : Err.Closed; }
+    port_out(0xB7, (&req[0]) as i32); let r = port_in(0xB5);
+    return r < 0 ? Err.NoSpace : r;
+}
+fn _poll_wire() {
+    let news = port_in(0xB6);
+    for i in 0..8 { if (news >> i & 1) != 0 && _wires[i] != 0 { var e = Event { kind: Ev.Wire, x: i }; k_event(_wires[i], &e); } }
+    if news & 256 { for q in procs[..] { if q != null && q.wire { var e = Event { kind: Ev.Wire, x: -1 }; k_event(q.pid, &e); } } }
+}
 // Wakes sleepers; returns ms until the next deadline.
 fn _timers() -> i32 {
     var next = wm_timers(_now, NEVER);
@@ -1027,6 +1066,7 @@ fn k_main() {
             let q = sreg_read(11);
             if q & 1 { port_in(0x12); }
             if q & 8 { _poll_net(); }
+            if q & 16 { _poll_wire(); }
         }
         _poll_input();
         var next = _timers();

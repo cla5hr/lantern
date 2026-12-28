@@ -82,6 +82,10 @@ function run(img, opts) {
         case 29: case 39: case 56: case 58: case 73: case 74: v = -1; break;
         case 75: v = 0; break;
         case 17: case 18: case 67: case 78: v = -12; break;
+        case 80: for (p = 0; p < 5; p++) M[(a - B >> 2) + p] = 0; break;
+        case 81: v = a ? 0 : -6; break;
+        case 82: break;
+        case 83: case 84: case 85: case 86: case 87: v = -12; break;
         case 76: M[a - B >> 2] = 0; M[(a - B >> 2) + 1] = 0; M[(a - B >> 2) + 2] = 0; break;
         case 77: p = Buffer.from(a === 2 ? require('./link.js').HOME : '').subarray(b, b + d); copy(p, c); v = p.length; break;
         case 2: h = handles[a]; if (a === 1 || a === 2) { writeOut(bytes(b, c), a === 2); v = c; } else if (!h) v = -2; else { fs.writeSync(h.fd, bytes(b, c), 0, c, h.pos); h.pos += c; v = c; } break;

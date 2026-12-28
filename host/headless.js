@@ -15,7 +15,7 @@ function Headless(img, opts) {
   this.m = new Machine({
     Cpu: opts.check ? require('./check.js').checkedCpu() : Cpu, Jit: opts.interp || opts.check ? null : require('./jit.js').Jit, ram: opts.ram || 268435456, kernel: { code: code, data: k.bin.subarray(k.codeBytes), bss: k.bss, entry: k.entry }, system: img.system, user: this.user,
     width: opts.width || 1024, height: opts.height || 700, now: now, net: opts.net || null, unix: opts.unix, zone: opts.zone,
-    outside: opts.outside || null, link: opts.link || null, onHole: function (h) { self.hole = h; },
+    outside: opts.outside || null, link: opts.link || null, wire: opts.wire || null, onHole: function (h) { self.hole = h; },
     onPresent: function (x, y, w, h) { self.presented += w * h; }, onCursor: function (n) { self.cursor = n; }, onSound: function (v, w, a, f) { self.sounds.push([v, w, a, f]); }, onClip: function (b) { self.clip = Buffer.from(b).toString(); },
     onPower: function (m, s) { self.power = [m, s]; }, onConsole: function (l) { self.console(Buffer.from(l, 'latin1').toString()); },
     onHalt: function (t) { self.halted = t; var s = self.sym('kernel', 0x11000); self.console('MACHINE HALTED: cause ' + t.cause + ' info 0x' + (t.info >>> 0).toString(16) + '/' + t.info2); if (s) s.unwind(self.m.cpu, t.epc).forEach(function (l) { self.console('    at ' + l); }); }

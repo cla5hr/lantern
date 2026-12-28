@@ -1,8 +1,9 @@
 'use strict';
 // A visit from the outside: the page as it is built, in a stand-in browser (page_host.js) that notes what the page reaches for.
 // First with a ROM that tries every port in every way (hostile.tlw), then with the real system: somebody opens a link,
-// keeps the file, and finds it in his own Lantern.
+// keeps the file, and finds it in his own Lantern. Then an invitation to another Lantern in the address ("#m=…", host/wire.js).
 var fs = require('fs'), os = require('os'), path = require('path'), H = require('./page_host.js'), P = require('../../tools/page.js'), L = require('../../host/link.js'), K = require('../os/kernel_host.js'), C = require('../../toolchain/compile.js'), mount = require('../os/fs_format.js').mount;
+var W = require('../../host/wire.js'), F = require('./fake_rtc.js');
 var good = 0, bad = 0, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lantern-visit-'));
 function check(what, ok, more) { if (ok) good++; else { bad++; console.log('FAIL ' + what + (more === undefined ? '' : ': ' + JSON.stringify(more).slice(0, 400))); } }
 function build(img, extra) { var f = path.join(dir, 'page.html'), t; P.page(img, f, extra); t = fs.readFileSync(f, 'utf8'); fs.unlinkSync(f); return t; }
@@ -19,12 +20,12 @@ var SITE = 'https://somebody.example.org/lantern/', TEXT = 'import "lib/ui.tlw";
 
 async function hostile() {
   var b = new H.Browser(build(rom(), { relay: 'ws://127.0.0.1:8930/key', outside: [{ url: 'https://a.example.org/', name: 'A' }] })), t, i, before, s, kept;
-  b.local = { 'guest book': 'mine' }; b.disk = { 0: new Uint8Array([1, 2, 3]) };
+  b.RTC = new F.Air().cfg('chrome').RTC; b.local = { 'guest book': 'mine' }; b.disk = { 0: new Uint8Array([1, 2, 3]) };
   before = JSON.stringify([b.local, b.disk]);
   t = b.open(SITE + LINK);
   check('hostile: the strip is there', /You are visiting: somebody sent you “party\.tlw”/.test(t.text()), t.text());
   check('hostile: it tried everything', await H.until(function () { return t.log.indexOf('tried everything') >= 0; }, 25000), t.log.slice(-5));
-  ['files can be given out', 'files can be asked for', 'there are pages around', 'full screen is offered'].forEach(function (l) { check('hostile: not: ' + l, t.log.indexOf(l) < 0); });
+  ['files can be given out', 'files can be asked for', 'there are pages around', 'full screen is offered', 'there is a wire to other Lanterns'].forEach(function (l) { check('hostile: not: ' + l, t.log.indexOf(l) < 0); });
   check('hostile: nothing was reached', t.touched.length === 0, t.touched.slice(0, 10));
   check('hostile: nothing of the visitor changed', JSON.stringify([b.local, b.disk]) === before && !t.gone);
   check('hostile: the question is shown, not answered', await H.until(function () { return /^Keep “party\.tlw”\?/.test(t.text()); }, 3000), t.text());
@@ -49,10 +50,15 @@ async function hostile() {
 }
 
 var DESK = ['desktop', 'visit', 'welcome', 'notice'];
-async function story() {
-  var programs = {}, share = {}, b, own, t, again, n, f; DESK.forEach(function (a) { programs['apps/' + a + '.lx'] = 'apps/' + a + '.tlw'; });
+var page = null;
+function desk() { // the page with the real system in it
+  var programs = {}, share = {}; if (page) return page; DESK.forEach(function (a) { programs['apps/' + a + '.lx'] = 'apps/' + a + '.tlw'; });
   (function walk(d, pre) { fs.readdirSync(d, { withFileTypes: true }).forEach(function (e) { if (e.isDirectory()) walk(path.join(d, e.name), pre + e.name + '/'); else share[pre + e.name] = fs.readFileSync(path.join(d, e.name)); }); })(path.join(__dirname, '../../share'), 'share/');
-  b = new H.Browser(build(K.image(programs, share), {}));
+  return page = build(K.image(programs, share), {});
+}
+async function story() {
+  var b, own, t, again, n, f;
+  b = new H.Browser(desk());
   function ready(t) { return H.until(function () { return t.win.lantern && t.win.lantern.machine && t.win.lantern.machine.on && t.win.lantern.machine.fb; }, 20000); }
   function there(name) { return H.until(function () { try { return files(b)['/home/Downloads/' + name] !== undefined; } catch (e) { return false; } }, 12000); }
 
@@ -97,8 +103,34 @@ async function story() {
   b.without = { session: true, channels: true }; t = b.open(SITE + LINK); await ready(t); await H.wait(600); t.fire(t.button(/^Keep/), 'click'); await H.wait(100);
   check('nowhere to keep it: says so', /can’t be kept/.test(t.text()) && !t.gone, t.text()); t.close();
 }
+// An invitation in the address. The friend at the other end is host/wire.js itself; the way between them is made up (fake_rtc.js).
+async function meeting() {
+  var air = new F.Air({ latency: 10 }), going = true, b = new H.Browser(desk()), a = W.create(air.cfg('firefox')), own, t, w, link, code;
+  (async function () { while (going) { await air.pass(20); await H.wait(15); } })();
+  function reached(t) { return t.touched.filter(function (x) { return x === 'RTCPeerConnection'; }).length; }
+  function wire(t) { return t.win.lantern.machine.o.wire; }
+  function ready(t) { return H.until(function () { return t.win.lantern && t.win.lantern.machine && t.win.lantern.machine.on; }, 20000); }
+  b.RTC = air.cfg('chrome').RTC; a.act(1); await H.until(function () { return a.state() === W.IS.INVITED; }, 5000); link = a.text(); check('invited: there is a link', /#m=1/.test(link), link);
+  // Nobody has a Lantern open: this one starts, and asks
+  t = b.open(SITE + link.slice(link.indexOf('#'))); check('invited: the address is clean at once', t.loc.href === SITE, t.loc.href); await ready(t); w = wire(t);
+  check('invited: it waits for a yes', w.state() === W.IS.IDLE && (w.flags() & 8) !== 0, [w.state(), w.flags()]); check('invited: nothing has begun', reached(t) === 0, t.touched); check('invited: no strip, it is his own', t.el('visit') === null);
+  w.act(3); await H.until(function () { return w.state() === W.IS.ANSWERED; }, 5000); code = w.text(); check('invited: yes gives a code', /^a=1/.test(code), code); check('invited: one connection', reached(t) === 1);
+  a.take(code); check('invited: joined', await H.until(function () { return a.state() === W.IS.CONNECTED && w.state() === W.IS.CONNECTED; }, 5000), [a.state(), w.state()]);
+  t.fire(t.win, 'pagehide', {}); check('page closed: the friend hears of it at once', await H.until(function () { return a.state() === W.IS.ENDED && a.why() === W.WHY.LEFT; }, 2000), [a.state(), a.why()]); t.close();
+  // One's own Lantern is open in another tab: it goes there
+  own = b.open(SITE); await ready(own); await H.wait(300); a = W.create(air.cfg('safari')); a.act(1); await H.until(function () { return a.state() === W.IS.INVITED; }, 5000); link = a.text(); link = link.slice(link.indexOf('#'));
+  t = b.open(SITE + link); check('second tab: says where it is', await H.until(function () { return /in your own Lantern now, in the other tab/.test(t.el('note').textContent); }, 3000), t.el('note').textContent);
+  check('second tab: nothing starts here', !t.win.lantern && reached(t) === 0); check('second tab: it waits over there', (wire(own).flags() & 8) !== 0 && reached(own) === 0); t.close();
+  // In the tab of one's own Lantern
+  wire(own).act(4); own.loc.hash = link; own.loc.href = SITE + link; own.fire(own.win, 'hashchange'); check('address changed: it waits, and the page stays', (wire(own).flags() & 8) !== 0 && !own.gone && own.loc.href === SITE, [own.gone, own.loc.href]);
+  wire(own).act(4); own.loc.hash = link.slice(0, 40); own.fire(own.win, 'hashchange'); check('not whole: it is told', (wire(own).flags() & 40) === 32 && !own.gone, wire(own).flags()); check('and still nothing has begun', reached(own) === 0); own.close();
+  // In a visit there is no wire, and an invitation leads out of it
+  t = b.open(SITE + LINK); await ready(t); check('visit: no wire', !wire(t)); t.loc.hash = link; t.fire(t.win, 'hashchange'); check('visit: an invitation starts the page anew', !!t.gone); t.close();
+  // A browser that can't do it still starts
+  b.RTC = null; t = b.open(SITE + link); await ready(t); check('no WebRTC: it starts and can say why', wire(t).state() === W.IS.ABSENT && (wire(t).flags() & 32) !== 0, [wire(t).state(), wire(t).flags()]); t.close(); going = false;
+}
 (async function () {
-  try { await hostile(); await story(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
+  try { await hostile(); await meeting(); await story(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
   try { fs.rmdirSync(dir); } catch (e) { }
   console.log('visits: ' + good + ' of ' + (good + bad) + ' checks passed');
   process.exit(bad ? 1 : 0);

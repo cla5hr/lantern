@@ -29,21 +29,30 @@ function source() {
 }
 if (file) visit = guest.begin(file);
 var k = data('kernel'), system = require('./inflate.js').inflate(data('system'), info.systemBytes);
+// The other Lantern (host/wire.js). Not in a visit, and nothing happens before the user wants it. Browsers without WebRTC, and Moth: it says so.
+var wire = visit ? null : require('./wire.js').create({ RTC: typeof RTCPeerConnection === 'function' ? RTCPeerConnection : null, base: link.base(window.location), now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); } });
+var bare = function () { try { window.history.replaceState(null, '', window.location.href.split('#')[0]); } catch (e) { } }; // an invitation is good for once: it doesn't stay in the address
 // One's own Lantern has started: what was kept in a visit arrives in it. `saves`: it is the one whose disk is stored.
 function arrive(api, saves) {
   function take(p) { if (!api.machine || !api.machine.on) return false; api.machine.give(new TextEncoder().encode(p.name), p.data, -2, -2, true); api.wake(); return true; }
   var p = guest.waiting();
   if (p && take(p) && saves) guest.forget();
-  if (saves) guest.listen(take);
+  if (saves) guest.listen(take, function (t) { return api.machine && api.machine.on ? wire.take(t) === 1 : false; });
 }
 window.addEventListener('hashchange', function () { // another address in the same tab
   var now = String(window.location.hash || '');
   if (visit ? now !== hash : now.slice(0, 3) === '#p=') window.location.reload();
+  else if (!visit && now.slice(0, 3) === '#m=') { bare(); wire.invited(now); }
 });
-window.lantern = shell.start({
+function go() { window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
   system: system, net: require('./net.js').create({ relay: !visit && info.relay || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
-  outside: !visit && info.outside || null, visit: visit, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null },
+  outside: !visit && info.outside || null, visit: visit, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire,
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
-});
+}); }
+if (visit || hash.slice(0, 3) !== '#m=') go();
+else { // an invitation: for the Lantern in another tab, if there is one
+  bare();
+  guest.hand('meet', hash, function (got) { if (got) status('The invitation is in your own Lantern now, in the other tab. This one can be closed.'); else { wire.invited(hash); go(); } });
+}

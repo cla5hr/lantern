@@ -8,6 +8,7 @@
 //   onFile(name, [parts]) = hand a file to the user, onAsk(kind) = let the user choose files, onScreen(what)
 //   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
 //   link {base: address for links, file: from link.js or null, ask(what)} = the file in the page's address
+//   wire: from wire.js or null = the other Lantern
 //   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
 var isa = require('./isa.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
@@ -45,6 +46,8 @@ function Machine(opts) {
   this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
+  this.wireNews = 0; this.wireGot = 0; this.wireAt = 0;
+  if (opts.wire) { opts.wire.closeAll(); opts.wire.onNews = function (c) { self.wireNews |= c < 0 ? 256 : 1 << c; self.cpu.pending |= 16; if (opts.onWake) opts.onWake(); }; }
   this.cpu.reset(CODE + opts.kernel.entry);
   this.cpu.M32.set(opts.kernel.code, (CODE - B) >> 2);
   this.cpu.U8.set(opts.kernel.data, DATA - B);
@@ -89,6 +92,7 @@ P.portIn = function (p) {
     case 0x90: return this.name ? this.name.length : 0;
     case 0x92: return this.names.length;
     case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
+    case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: return this.wireIn(p);
   }
   return 0;
 };
@@ -150,6 +154,7 @@ P.portOut = function (p, v) {
     case 0x90: if (this.name) this.put(v, this.name); return;
     case 0x92: this.name = this.names[v >>> 0] || null; return;
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
+    case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: this.wireOut(p, v); return;
     case 0x91:
       if (!this.o.onHole || !this.names.length) return;
       a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }
@@ -184,6 +189,32 @@ P.linkOut = function (p, v) {
   if (p === 0xa1) this.linkPart = v;
   else if (p === 0xa3) { if (this.o.link && this.o.link.ask) this.o.link.ask(v); }
   else { b = this.linkWhat(); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
+};
+// The other Lantern (host/wire.js, lib/wire.tlw).
+P.wireIn = function (p) {
+  var w = this.o.wire, m; if (!w) return p === 0xb7 ? -1 : p === 0xb5 ? this.wireGot : 0;
+  switch (p) {
+    case 0xb0: return w.state();
+    case 0xb1: return w.why();
+    case 0xb2: return w.flags();
+    case 0xb3: return w.rtt();
+    case 0xb4: return w.text().length;
+    case 0xb5: return this.wireGot;
+    case 0xb6: m = this.wireNews; this.wireNews = 0; this.cpu.pending &= ~16; return m;
+    case 0xb7: return w.next(this.wireAt);
+  }
+  return w.peer(this.wireAt);
+};
+P.wireOut = function (p, v) {
+  var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; return; }
+  if (p === 0xb0) w.act(v);
+  else if (p === 0xb1) this.wireGot = w.take(new TextDecoder().decode(this.block(v)));
+  else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
+  else if (p === 0xb5) this.wireGot = w.open(String.fromCharCode.apply(null, this.block(v).subarray(0, 40)));
+  else if (p === 0xb6) this.wireAt = v & 7;
+  else if (p === 0xb7) { this.wireGot = -1; if (w.next(this.wireAt) >= 0 && w.next(this.wireAt) <= d[a + 1]) { b = w.recv(this.wireAt); this.put(d[a], b); this.wireGot = b.length; } }
+  else if (p === 0xb8) this.wireGot = w.send(this.wireAt, this.block(v));
+  else w.close(v & 7);
 };
 P.setClip = function (bytes) { this.clip = bytes; this.send(7, 0, 0, 0); };
 P.resize = function (w, h) { this.width = w; this.height = h; this.send(8, w, h, 0); };

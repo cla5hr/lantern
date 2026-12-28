@@ -1,0 +1,325 @@
+'use strict';
+// The wire: two Lanterns joined directly, browser to browser, by a WebRTC data channel. No server of ours is involved: the
+// two short texts that browsers need to find each other are carried by the two people, as a link and as a code.
+//   A  invite()              -> a link "…#m=1…", sent to a friend by mail or chat
+//   B  take(link), accept()  -> a code "a=1…", sent back the same way
+//   A  take(code)            -> connected
+// What a browser says about itself for this (SDP) is pages long. All that matters in it is a name and a password for finding the
+// way (ICE), the fingerprint of its key, and some addresses: about 80 bytes. The rest is written again on the other side.
+//
+// Over the one channel go several, each with a name, for programs that don't know of each other (chat, files, a game).
+// Every message arrives whole and in order. A sender may have WINDOW bytes on their way that the program over there has
+// not read yet: a slow reader slows down the sender, and nobody can fill the other's memory.
+// The other side is a stranger's browser. Whatever breaks the rules below ends the connection.
+var link = require('./link.js');
+var IS = { ABSENT: 0, IDLE: 1, MAKING: 2, INVITED: 3, ANSWERING: 4, ANSWERED: 5, CONNECTING: 6, CONNECTED: 7, ENDED: 8 };
+var WHY = { HUNG_UP: 1, LEFT: 2, LOST: 3, NO_WAY: 4, BROWSER: 5, RULES: 6, VERSION: 7 };
+var TOOK = { INVITATION: 1, ANSWER: 2, NOTHING: -1, DAMAGED: -2, NEWER: -3, OWN: -4, OTHER: -5, NOT_NOW: -6 };
+var CHANNELS = 8, MESSAGE = 16384, WINDOW = 131072, EXTRA = 8, FRAMES = 4000, VERSION = 1;      // EXTRA: what a message counts for besides its bytes; FRAMES: a second at most
+var HELLO = 0, OPEN = 1, CLOSE = 2, DATA = 3, CREDIT = 4, PING = 5, PONG = 6, BYE = 7;
+// What the browser asks how its address looks from outside. Only after the user chose "over the internet".
+var ASK = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'];
+var ICE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+// ---- codes --------------------------------------------------------------------------------------------------------------
+// Bytes: sum of the rest (3), flags (1 it is an answer, 2 over the internet, 4 the answer waits for the key exchange to be begun,
+// from 16 the number of addresses), for an answer which invitation it belongs to (2), lengths of name and password, both in 6 bits
+// a letter, the fingerprint (32), then the addresses: kind (0 IPv4, 1 IPv6, 2 a name of random digits; + 4 seen from outside), address, port.
+function sixes(s) { var out = [], acc = 0, have = 0, i, v; for (i = 0; i < s.length; i++) { v = ICE.indexOf(s.charAt(i)); if (v < 0) return null; acc = (acc << 6 | v) & 0xFFFF; have += 6; if (have >= 8) { have -= 8; out.push(acc >> have & 255); } } if (have) out.push(acc << 8 - have & 255); return out; }
+function letters(b, at, n) { var s = '', acc = 0, have = 0; while (n > 0) { if (have < 6) { acc = (acc << 8 | b[at++]) & 0xFFFF; have += 8; } have -= 6; s += ICE.charAt(acc >> have & 63); n--; } return s; }
+function hex(n) { return (n < 16 ? '0' : '') + n.toString(16); }
+function ip4(s) { var p = s.split('.'), i; if (p.length !== 4) return null; for (i = 0; i < 4; i++) { if (!/^\d{1,3}$/.test(p[i]) || +p[i] > 255) return null; p[i] = +p[i]; } return p; }
+function ip6(s) {
+  var half = s.split('::'), out = [], tail = [], i;
+  function words(t, to) { var w = t ? t.split(':') : [], i; for (i = 0; i < w.length; i++) { if (!/^[0-9a-f]{1,4}$/i.test(w[i])) return false; to.push(parseInt(w[i], 16)); } return true; }
+  if (half.length > 2 || !words(half[0], out) || !words(half[1], tail)) return null;
+  if (half.length === 1 ? out.length !== 8 : out.length + tail.length > 7) return null;
+  while (out.length + tail.length < 8) out.push(0);
+  out = out.concat(tail); tail = []; for (i = 0; i < 8; i++) tail.push(out[i] >> 8, out[i] & 255); return tail;
+}
+function address(s) { // [kind, bytes] or null
+  var m = /^([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})\.local$/i.exec(s), b, t, i;
+  if (m) { t = m.slice(1).join(''); b = []; for (i = 0; i < 32; i += 2) b.push(parseInt(t.substr(i, 2), 16)); return [2, b]; }
+  b = ip4(s); if (b) return [0, b];
+  b = ip6(s); return b ? [1, b] : null;
+}
+// sdp: what the browser wrote, with its addresses. o: {answer: number of the invitation it answers, or nothing; wide}. Gives {bytes, seen: is there an address
+// from outside, ways: how many addresses}, or null if this browser says something that has no place in a code.
+function pack(sdp, o) {
+  var name = /^a=ice-ufrag:(\S+)/m.exec(sdp), pass = /^a=ice-pwd:(\S+)/m.exec(sdp), print = /^a=fingerprint:sha-256 ([0-9A-F:]+)/im.exec(sdp), role = /^a=setup:(\w+)/m.exec(sdp), answer = o.answer !== undefined, out, a, b, ways = [], had = {}, near = 0, far = 0, i, re = /^a=candidate:(\S+) (\d+) (\w+) (\d+) (\S+) (\d+) typ (\w+)/gm, m, k;
+  if (!name || !pass || !print || !role) return null;
+  a = sixes(name[1]); b = sixes(pass[1]); print = print[1].split(':');
+  if (!a || !b || name[1].length < 4 || name[1].length > 64 || pass[1].length < 22 || pass[1].length > 64 || print.length !== 32) return null;
+  while ((m = re.exec(sdp))) {
+    if (m[2] !== '1' || m[3].toLowerCase() !== 'udp' || (m[7] !== 'host' && m[7] !== 'srflx') || +m[6] < 1 || +m[6] > 65535) continue;
+    k = address(m[5]); if (!k || had[m[5] + ' ' + m[6]]) continue; had[m[5] + ' ' + m[6]] = true;
+    if (m[7] === 'host' ? near++ >= 4 : far++ >= 3) continue;
+    ways.push([k[0] | (m[7] === 'host' ? 0 : 4)].concat(k[1], [+m[6] >> 8, +m[6] & 255]));
+  }
+  out = [(answer ? 1 : 0) | (o.wide ? 2 : 0) | (role[1] === 'passive' ? 4 : 0) | ways.length << 4];
+  if (answer) out.push(o.answer >> 8 & 255, o.answer & 255);
+  out.push(name[1].length, pass[1].length); out = out.concat(a, b);
+  for (i = 0; i < 32; i++) out.push(parseInt(print[i], 16) & 255);
+  for (i = 0; i < ways.length; i++) out = out.concat(ways[i]);
+  i = link.crc32(out); return { bytes: [i >> 16 & 255, i >> 8 & 255, i & 255].concat(out), seen: far > 0, ways: ways.length };
+}
+function numberOf(b) { return b[1] << 8 | b[2]; }      // which invitation: a part of its sum
+// The other way: {answer, wide, passive, of, name, pass, print, ways: [{host, port, far}], bytes}, or null.
+function unpack(b) {
+  var o = {}, at = 3, n, p, i, k, f, t, w;
+  if (b.length < 45) return null;
+  i = link.crc32(b, 3); if ((i >> 16 & 255) !== b[0] || (i >> 8 & 255) !== b[1] || (i & 255) !== b[2]) return null;
+  f = b[at++]; o.answer = (f & 1) !== 0; o.wide = (f & 2) !== 0; o.passive = (f & 4) !== 0; o.of = 0;
+  if (o.answer) { o.of = b[at] << 8 | b[at + 1]; at += 2; }
+  n = b[at++]; p = b[at++]; if (n < 4 || n > 64 || p < 22 || p > 64 || at + Math.ceil(n * 6 / 8) + Math.ceil(p * 6 / 8) + 32 > b.length) return null;
+  o.name = letters(b, at, n); at += Math.ceil(n * 6 / 8); o.pass = letters(b, at, p); at += Math.ceil(p * 6 / 8);
+  t = []; for (i = 0; i < 32; i++) t.push(hex(b[at++]).toUpperCase()); o.print = t.join(':'); o.ways = [];
+  for (i = f >> 4; i > 0; i--) {
+    k = b[at++]; n = (k & 3) === 0 ? 4 : 16; if (k > 6 || (k & 3) === 3 || at + n + 2 > b.length) return null;
+    w = b.slice(at, at + n); at += n; t = '';
+    if ((k & 3) === 0) t = w.join('.');
+    else for (p = 0; p < 16; p++) t += ((k & 3) === 1 ? p && p % 2 === 0 ? ':' : '' : p === 4 || p === 6 || p === 8 || p === 10 ? '-' : '') + hex(w[p]);
+    o.ways.push({ host: t + ((k & 3) === 2 ? '.local' : ''), port: b[at] << 8 | b[at + 1], far: k > 3 }); at += 2;
+    if (!o.ways[o.ways.length - 1].port) return null;
+  }
+  if (at !== b.length) return null;
+  o.bytes = b; return o;
+}
+function candidate(w, i, moved) { return 'candidate:' + (i + 1 + (moved ? 100 : 0)) + ' 1 udp ' + ((w.far ? 100 : 126) * 16777216 + (65535 - i) * 256 + 255 - (moved ? 65536 : 0)) + ' ' + w.host + ' ' + (moved ? w.port + moved & 65535 || 9 : w.port) + ' typ ' + (w.far ? 'srflx raddr 0.0.0.0 rport 0' : 'host'); }
+function describe(o, mid) { // the page the other browser would have written
+  var l = ['v=0', 'o=- ' + (link.crc32(o.bytes) + 1) + ' 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE ' + mid, 'a=msid-semantic: WMS', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0'], i;
+  for (i = 0; i < o.ways.length; i++) l.push('a=' + candidate(o.ways[i], i, 0));
+  l.push('a=ice-ufrag:' + o.name, 'a=ice-pwd:' + o.pass, 'a=ice-options:trickle', 'a=fingerprint:sha-256 ' + o.print, 'a=setup:' + (!o.answer ? 'actpass' : o.passive ? 'passive' : 'active'), 'a=mid:' + mid, 'a=sctp-port:5000', 'a=max-message-size:262144', '');
+  return l.join('\r\n');
+}
+// Finds a link or a code in what somebody pasted, with whatever stands around it.
+function find(text) {
+  var m = /(?:^|[^A-Za-z0-9])([am])=([0-9A-Za-z])([A-Za-z0-9_-]{10,})/.exec(link.tidy(String(text).slice(0, 20000))), b, o;
+  if (!m) return { took: TOOK.NOTHING };
+  if (m[2] !== '1') return { took: TOOK.NEWER };
+  b = Array.prototype.slice.call(link.decode(m[3])); o = unpack(b);
+  if (!o) { while (b.length > 45 && !o) { b.pop(); o = unpack(b); } }       // letters of a chat program right behind it
+  if (!o || o.answer !== (m[1] === 'a')) return { took: TOOK.DAMAGED };
+  o.took = o.answer ? TOOK.ANSWER : TOOK.INVITATION; o.text = m[1] + '=1' + link.encode(o.bytes); return o;
+}
+
+// ---- the connection -----------------------------------------------------------------------------------------------------
+// cfg: {RTC: RTCPeerConnection or null, base: the address for links, now(), timer(f, ms), stop(timer), log}. The machine sets `onNews(channel, or -1
+// for the state of the connection)`.
+function create(cfg) {
+  var W = { onNews: null }, state = cfg.RTC ? IS.IDLE : IS.ABSENT, why = 0, waiting = null, spoiled = 0, given = '', mine = null, theirs = null, wide = false, seen = false, fresh = 0, weak = false;
+  var pc = null, dc = null, turn = 0, timers = [], rtt = 0, asked = 0, heard = 0, second = 0, frames = 0, hello = false, tries = 0;
+  var chans = [], over = [], i;                        // ours, and what the other side has open: {name, epoch}
+  for (i = 0; i < CHANNELS; i++) { chans.push({ name: '', epoch: 0, queue: [], old: 0, past: 0, held: 0, read: 0, told: 0, sent: 0, taken: 0, to: -1 }); over.push(null); }
+  function empty(c) { c.queue = []; c.old = c.past = c.held = c.read = c.told = c.sent = c.taken = 0; c.to = -1; }      // old: how many in the queue, and past: how many bytes, are from before the other side opened it anew
+  function log(t) { if (cfg.log) cfg.log('wire: ' + t); }
+  function news(c) { if (W.onNews) W.onNews(c); }
+  function be(s) { state = s; news(-1); }
+  function after(ms, f) { var me = turn, t = cfg.timer(function () { if (me === turn) f(); }, ms); timers.push(t); if (timers.length > 60) timers.splice(0, 30); return t; }
+  function drop() { // forgets the connection, whatever state it is in
+    var p = pc, d = dc, i; turn++; for (i = 0; i < timers.length; i++) cfg.stop(timers[i]); timers = []; pc = dc = null; hello = false; weak = false; given = ''; mine = null; theirs = null; rtt = 0; asked = 0;
+    if (d) { d.onopen = d.onmessage = d.onclose = d.onerror = null; try { d.close(); } catch (e) { } }
+    if (p) { p.onicecandidate = p.onicegatheringstatechange = p.oniceconnectionstatechange = p.onconnectionstatechange = null; cfg.timer(function () { try { p.close(); } catch (e) { } }, 1000); }      // a last word needs a moment to get out
+    for (i = 0; i < CHANNELS; i++) { over[i] = null; if (chans[i].to >= 0) { chans[i].to = -1; news(i); } }
+  }
+  function end(reason) { if (state === IS.ENDED && !pc) return; log('ended, ' + reason); drop(); why = reason; be(IS.ENDED); }
+  function send(b) { if (dc && dc.readyState === 'open') { try { dc.send(new Uint8Array(b).buffer); if (dc.bufferedAmount > 4194304) end(WHY.LOST); } catch (e) { end(WHY.LOST); } } }
+
+  // ---- finding each other ----
+  function gather(then) { // waits until the browser has told all its addresses, but not for ever
+    var me = turn, done = false, t0 = cfg.now();
+    function ready() { if (!done && me === turn) { done = true; then(); } }
+    pc.onicecandidate = function (e) { if (!e.candidate) ready(); };
+    pc.onicegatheringstatechange = function () { if (me === turn && pc.iceGatheringState === 'complete') ready(); };
+    if (pc.iceGatheringState === 'complete') ready();
+    (function look() { after(500, function () { var sdp = pc.localDescription ? pc.localDescription.sdp : '', t = cfg.now() - t0; if (done) return; if (t > 8000 || (t > (wide ? 4000 : 2000) && /^a=candidate:.* typ (host|srflx)/m.test(sdp))) ready(); else look(); }); })();
+  }
+  function begin(far) {
+    var me;
+    drop(); why = 0; wide = far; seen = false; me = turn;
+    try { pc = new cfg.RTC({ iceServers: far ? [{ urls: ASK }] : [] }); dc = pc.createDataChannel('lantern', { negotiated: true, id: 0, ordered: true }); } catch (e) { log('' + e); end(WHY.BROWSER); return null; }
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = function () { if (me === turn) opened(); };
+    dc.onmessage = function (e) { if (me === turn) got(e.data); };
+    dc.onclose = dc.onerror = function () { if (me === turn && (state === IS.CONNECTED || state === IS.CONNECTING)) end(WHY.LOST); };
+    pc.oniceconnectionstatechange = pc.onconnectionstatechange = function () { if (me === turn) moved(); };
+    return function (e) { if (me === turn) { log('' + (e && e.message || e)); end(WHY.BROWSER); } };
+  }
+  function invite(far) {
+    var bad = begin(far), me = turn; if (!bad) return;
+    be(IS.MAKING);
+    pc.createOffer().then(function (d) { return me === turn && pc.setLocalDescription(d); }).then(function () {
+      if (me === turn) gather(function () {
+        mine = pack(pc.localDescription.sdp, { wide: far }); if (!mine || !mine.ways) { bad('no address'); return; }
+        seen = mine.seen; given = cfg.base + '#m=1' + link.encode(mine.bytes); be(IS.INVITED);
+      });
+    }).then(null, bad);
+  }
+  function accept() {
+    var o = waiting; waiting = null; if (!o || state === IS.ABSENT) return;
+    tries = 0; answer(o);
+  }
+  function answer(o) {
+    var again = tries++ > 0, bad = begin(o.wide), me = turn; if (!bad) return;
+    if (again) fresh++; else fresh = 0;
+    theirs = o; be(IS.ANSWERING);
+    pc.setRemoteDescription({ type: 'offer', sdp: describe(o, '0') }).then(function () { return me === turn && pc.createAnswer(); }).then(function (d) { return me === turn && pc.setLocalDescription(d); }).then(function () {
+      if (me === turn) gather(function () {
+        mine = pack(pc.localDescription.sdp, { answer: numberOf(o.bytes), wide: o.wide }); if (!mine || !mine.ways) { bad('no address'); return; }
+        seen = mine.seen; given = 'a=1' + link.encode(mine.bytes); if (state === IS.ANSWERING) be(IS.ANSWERED);
+        alive(0);
+      });
+    }).then(null, bad);
+  }
+  // This browser is looking for the other one already, but that one waits for its owner to paste the code. Browsers give up after
+  // some seconds without an answer: so they are told the addresses again and again, and one next to them, which gives them
+  // something new to try. If this one gave up all the same, it starts over, and there is a fresh code to send.
+  function alive(n) {
+    after(4000, function () {
+      var i, w = theirs.ways, dead = pc.iceConnectionState === 'failed' || pc.connectionState === 'failed';
+      if (state !== IS.ANSWERED) return;
+      if (n > 220) { end(WHY.NO_WAY); return; }       // a quarter of an hour
+      weak = dead && weak;
+      if (dead) { if (weak) { answer(theirs); return; } weak = true; }
+      function add(c) { try { var p = pc.addIceCandidate({ candidate: c, sdpMid: '0', sdpMLineIndex: 0 }); if (p && p.then) p.then(null, function () { }); } catch (e) { } }
+      for (i = 0; i < w.length; i++) add(candidate(w[i], i, 0));
+      if (w.length) add(candidate(w[0], 0, 1 + n % 200));
+      alive(n + 1);
+    });
+  }
+  function answered(o) { // the friend's code: now both know each other
+    var me = turn, mid = (/^a=mid:(\S+)/m.exec(pc.localDescription.sdp) || [0, '0'])[1];
+    theirs = o; be(IS.CONNECTING);
+    pc.setRemoteDescription({ type: 'answer', sdp: describe(o, mid) }).then(null, function (e) { if (me === turn) { log('' + (e && e.message || e)); end(WHY.BROWSER); } });
+    after(40000, function () { if (state !== IS.CONNECTED) end(WHY.NO_WAY); });
+  }
+  function moved() {
+    var s = pc.iceConnectionState, c = pc.connectionState, up = s === 'connected' || s === 'completed';
+    if (state === IS.CONNECTING && (s === 'failed' || c === 'failed')) { end(WHY.NO_WAY); return; }
+    if (state === IS.ANSWERED && up) { be(IS.CONNECTING); after(20000, function () { if (state !== IS.CONNECTED) end(WHY.NO_WAY); }); }
+    if (state !== IS.CONNECTED) return;
+    if (s === 'failed' || c === 'failed') { end(WHY.LOST); return; }
+    if (s === 'disconnected' && !weak) { weak = true; news(-1); after(20000, function () { if (weak) end(WHY.LOST); }); }
+    if (up && weak) { weak = false; news(-1); }
+  }
+  function opened() { hello = false; send([HELLO, 76, 87, VERSION]); after(10000, function () { if (!hello) end(WHY.LOST); }); }
+  function connected() {
+    var i, c; hello = true; heard = cfg.now(); second = heard; frames = 0;
+    for (i = 0; i < CHANNELS; i++) { c = chans[i]; empty(c); if (c.name) say(i); }
+    be(IS.CONNECTED); beat();
+  }
+  function beat() { if (cfg.now() - heard > 90000) { end(WHY.LOST); return; } asked = Math.floor(cfg.now()) >>> 0; send([PING, asked & 255, asked >> 8 & 255, asked >> 16 & 255, asked >>> 24]); after(2000, beat); }
+
+  // ---- what goes over it ----
+  function say(i) { var c = chans[i], b = [OPEN, i, c.epoch], k; for (k = 0; k < c.name.length; k++) b.push(c.name.charCodeAt(k)); send(b); }
+  function pair(i) { // finds out whether our channel i and one of theirs have the same name
+    var c = chans[i], k, was = c.to, t = -1;
+    if (c.name) for (k = 0; k < CHANNELS; k++) if (over[k] && over[k].name === c.name) t = k;
+    if (t !== was) { c.to = t; news(i); }
+  }
+  function got(d) {
+    var b, t, i, c, s = '', now = cfg.now();
+    if (now - second >= 1000) { second = now; frames = 0; }
+    if (typeof d === 'string' || !d || d.byteLength === undefined || d.byteLength < 1 || d.byteLength > MESSAGE + 3 || ++frames > FRAMES) { end(WHY.RULES); return; }
+    b = new Uint8Array(d); t = b[0]; heard = now;
+    if (t === HELLO) {
+      if (hello || b.length < 4 || b[1] !== 76 || b[2] !== 87) { end(WHY.RULES); return; }
+      if (b[3] !== VERSION) { end(WHY.VERSION); return; }
+      connected(); return;
+    }
+    if (t === BYE) { end(WHY.LEFT); return; }
+    if (!hello || t > BYE) { end(WHY.RULES); return; }
+    if (t === PING || t === PONG) {
+      if (b.length !== 5) { end(WHY.RULES); return; }
+      if (t === PING) send([PONG, b[1], b[2], b[3], b[4]]);
+      else if (asked && (b[1] | b[2] << 8 | b[3] << 16 | b[4] << 24) >>> 0 === asked) { i = Math.max(1, Math.min(9999, now - asked)); rtt = rtt ? Math.round(rtt * 0.6 + i * 0.4) : Math.round(i); asked = 0; }
+      return;
+    }
+    if (b.length < 3 || b[1] >= CHANNELS) { end(WHY.RULES); return; }
+    i = b[1];
+    if (t === OPEN) {
+      for (c = 3; c < b.length; c++) s += String.fromCharCode(b[c]);
+      if (!/^[a-z0-9-]{1,16}$/.test(s) || over[i]) { end(WHY.RULES); return; }
+      for (c = 0; c < CHANNELS; c++) if (over[c] && over[c].name === s) { end(WHY.RULES); return; }
+      over[i] = { name: s, epoch: b[2] };
+      for (c = 0; c < CHANNELS; c++) if (chans[c].name === s) renew(c);
+      return;
+    }
+    if (t === CLOSE) { if (!over[i] || over[i].epoch !== b[2] || b.length !== 3) { end(WHY.RULES); return; } over[i] = null; for (c = 0; c < CHANNELS; c++) if (chans[c].to === i) pair(c); return; }
+    // data and credit name our channel. An older epoch: it was closed here while this was on its way.
+    c = chans[i]; if (!c.name || c.epoch !== b[2]) return;
+    if (t === DATA) {
+      c.held += b.length - 3 + EXTRA; if (c.held > WINDOW || c.to < 0) { end(WHY.RULES); return; }
+      c.queue.push(b.slice(3)); if (c.queue.length === 1) news(i);
+    } else {
+      if (b.length !== 7) { end(WHY.RULES); return; }
+      s = (b[3] | b[4] << 8 | b[5] << 16 | b[6] << 24) >>> 0;   // how much of ours the program there has read, in all
+      t = s - c.taken >>> 0; if (t > c.sent - c.taken >>> 0) { end(WHY.RULES); return; }
+      c.taken = s; news(i);
+    }
+  }
+  // The other side opened its end anew: both count from nothing again. What waits here unread stays, but not without end.
+  function renew(i) { var c = chans[i]; c.past += c.held; c.old = c.queue.length; if (c.past > WINDOW) { c.queue = []; c.old = c.past = 0; } c.held = c.read = c.told = c.sent = c.taken = 0; pair(i); }
+  function credit(i) { var c = chans[i]; if (c.to < 0 || !over[c.to] || c.read === c.told) return; c.told = c.read; send([CREDIT, c.to, over[c.to].epoch, c.read & 255, c.read >> 8 & 255, c.read >> 16 & 255, c.read >>> 24]); }
+
+  // ---- for the machine ----
+  W.state = function () { return state; };
+  W.why = function () { return why; };
+  W.flags = function () { return (wide ? 1 : 0) | (seen ? 2 : 0) | (weak && state === IS.CONNECTED ? 4 : 0) | (waiting ? 8 : 0) | (waiting && waiting.wide ? 16 : 0) | (spoiled ? 32 : 0) | (fresh & 255) << 8; };
+  W.rtt = function () { return rtt; };
+  W.text = function () { return given; };
+  W.take = function (text) { // something pasted, or the address of the page. What it was, or what is wrong with it
+    var o;
+    if (state === IS.ABSENT) return TOOK.NOT_NOW;
+    o = find(text); if (o.took < 0) return o.took;
+    if (o.took === TOOK.INVITATION) {
+      if (mine && !theirs && numberOf(o.bytes) === numberOf(mine.bytes)) return TOOK.OWN;
+      if (state === IS.CONNECTED || state === IS.CONNECTING) return TOOK.NOT_NOW;
+      waiting = o; news(-1); return o.took;
+    }
+    if (mine && theirs && link.encode(mine.bytes) === link.encode(o.bytes)) return TOOK.OWN;
+    if (state !== IS.INVITED) return TOOK.NOT_NOW;
+    if (o.of !== numberOf(mine.bytes)) return TOOK.OTHER;
+    answered(o); return o.took;
+  };
+  W.invited = function (text) { var r = W.take(text); spoiled = r === TOOK.INVITATION ? 0 : r; if (spoiled) news(-1); return r; };      // from the address of the page: nobody is there yet to be told what is wrong
+  W.act = function (what) { // 1 invite in the same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up
+    if (what === 4) spoiled = 0;
+    if (state === IS.ABSENT) return;
+    if (what < 4 && state === IS.CONNECTED) return;
+    if (what === 1 || what === 2) invite(what === 2);
+    else if (what === 3) accept();
+    else if (what === 4) { waiting = null; news(-1); }
+    else if (what === 5) W.hangUp();
+  };
+  W.hangUp = function () { var was = state; if (state === IS.ABSENT || state === IS.IDLE) return; if (state === IS.CONNECTED) send([BYE]); drop(); why = WHY.HUNG_UP; be(was === IS.CONNECTED ? IS.ENDED : IS.IDLE); };
+  W.open = function (name) { // the number of the channel; -1: it is open already, -2: no such name, -3: too many
+    var i, c, k = -3; if (!/^[a-z0-9-]{1,16}$/.test(name)) return -2;
+    for (i = CHANNELS - 1; i >= 0; i--) { if (chans[i].name === name) return -1; if (!chans[i].name) k = i; }
+    if (k < 0) return k;
+    c = chans[k]; c.name = name; c.epoch = c.epoch + 1 & 255; empty(c);
+    if (hello) { say(k); pair(k); }
+    return k;
+  };
+  W.close = function (i) { var c = chans[i]; if (!c || !c.name) return; if (hello) send([CLOSE, i, c.epoch]); c.name = ''; empty(c); };
+  W.closeAll = function () { for (var i = 0; i < CHANNELS; i++) W.close(i); };
+  W.name = function (i) { return chans[i] ? chans[i].name : ''; };
+  W.peer = function (i) { return chans[i] && chans[i].to >= 0 ? 1 : 0; };
+  W.send = function (i, b) { // bytes sent; 0: later, too much is on its way; -1: nobody there has this channel open
+    var c = chans[i], f; if (!c || c.to < 0 || !hello) return -1;
+    if (b.length > MESSAGE) return -2;
+    if ((c.sent - c.taken >>> 0) + b.length + EXTRA > WINDOW) return 0;
+    c.sent = c.sent + b.length + EXTRA >>> 0; f = new Uint8Array(b.length + 3); f[0] = DATA; f[1] = c.to; f[2] = over[c.to].epoch; f.set(b, 3); send(f);
+    return b.length + 1;                               // an empty message is a message
+  };
+  W.next = function (i) { return chans[i] && chans[i].queue.length ? chans[i].queue[0].length : -1; };
+  W.recv = function (i) {
+    var c = chans[i], b; if (!c || !c.queue.length) return null;
+    b = c.queue.shift(); if (c.old) { c.old--; c.past -= b.length + EXTRA; return b; }
+    c.held -= b.length + EXTRA; c.read = c.read + b.length + EXTRA >>> 0;
+    if (!c.queue.length || (c.read - c.told >>> 0) > WINDOW / 4) credit(i);
+    return b;
+  };
+  return W;
+}
+module.exports = { create: create, pack: pack, unpack: unpack, describe: describe, candidate: candidate, find: find, numberOf: numberOf, IS: IS, WHY: WHY, TOOK: TOOK, ASK: ASK, MESSAGE: MESSAGE, WINDOW: WINDOW, CHANNELS: CHANNELS, FRAMES: FRAMES };
