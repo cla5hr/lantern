@@ -2,8 +2,9 @@
 // A program goes into a link and comes out of it at a friend's: made with the Editor, with Files and with the command line,
 // then opened, read, compiled and started in the machine of a visit.    [--check] [-v] [--shots DIR]
 var fs = require('fs'), path = require('path'), t = require('./apps_host.js')('share'), K = require('./kernel_host.js'), L = require('../../host/link.js'), ALT = 4, CTRL = 2, ROOT = path.join(__dirname, '../..');
-var P = { 'apps/terminal.lx': 'apps/terminal.tlw', 'apps/visit.lx': 'apps/visit.tlw', 'bin/sh.lx': 'bin/sh.tlw', 'bin/share.lx': 'bin/share.tlw', 'bin/cp.lx': 'bin/cp.tlw', 'bin/tlw.lx': 'bin/tlw.tlw' }, more = {}, asked = [];
-(function walk(d, pre) { fs.readdirSync(d, { withFileTypes: true }).forEach(function (e) { if (e.isDirectory()) walk(path.join(d, e.name), pre + e.name + '/'); else more[pre + e.name] = fs.readFileSync(path.join(d, e.name)); }); })(path.join(ROOT, 'lib'), 'share/tallow/lib/');
+var P = { 'apps/terminal.lx': 'apps/terminal.tlw', 'apps/visit.lx': 'apps/visit.tlw', 'bin/sh.lx': 'bin/sh.tlw', 'bin/share.lx': 'bin/share.tlw', 'bin/cp.lx': 'bin/cp.tlw', 'bin/tlw.lx': 'bin/tlw.tlw', 'bin/cc.lx': 'bin/cc.tlw' }, more = {}, asked = [];
+function walk(d, pre) { fs.readdirSync(d, { withFileTypes: true }).forEach(function (e) { if (e.isDirectory()) walk(path.join(d, e.name), pre + e.name + '/'); else more[pre + e.name] = fs.readFileSync(path.join(d, e.name)); }); }
+walk(path.join(ROOT, 'lib'), 'share/tallow/lib/'); walk(path.join(ROOT, 'share/c'), 'share/c/');
 var WINDOW = '// Grüße\nimport "lib/ui.tlw";\nfn main(args: []str) -> i32 {\n    let ui = ui_open("Hello from afar", 320, 160, 0);\n    while ui.next() { ui.clear(); ui.label(24, 28, "It works."); ui.done(); }\n    return 0;\n}\n';
 var TEXT = 'import "lib/std.tlw";\nfn main(args: []str) -> i32 { print("words from afar\\n"); return 0; }\n', WRONG = 'import "lib/std.tlw";\nfn main(args: []str) -> i32 { return nothing; }\n';
 function drop(name, data) { t.h.m.give(Buffer.from(name), new Uint8Array(Buffer.from(data)), 1000, 690); t.wait(400); }
@@ -42,6 +43,8 @@ t.shot('started'); t.check('Enter starts it', windows(/^start \d+ \/tmp\/hello\.
 visit('words.tlw', TEXT); press(0); t.wait(2500); t.shot('terminal'); t.check('a program without a window runs in the terminal', windows(/^start \d+ \/tmp\/words\.lx/), 1);
 visit('wrong.tlw', WRONG); press(0); t.wait(1500); t.shot('wrong'); t.check('one that does not compile is not started', windows(/wrong\.lx/), 0); press(2); t.check('Keep only asks', asked, [1]);
 press(1); t.wait(900); t.shot('read'); t.type('// mine\n'); t.key('s', CTRL); t.wait(300); t.check('it can be read, and changed for the time of the visit', t.file('/home/Desktop/wrong.tlw'), '// mine\n' + WRONG);
+var C = '#include <lantern.h>\nint main(void) { struct event e; win_open(300, 120, "From C", WIN_CENTRED); while (win_event(&e, -1)) if (e.kind == EV_CLOSE) return 0; }\n';
+visit('window.c', C); press(0); t.wait(4000); t.shot('c'); t.check('a window written in C', windows(/^start \d+ \/tmp\/window\.lx/), 1); visit('words.c', '#include <stdio.h>\nint main(void) { puts("words"); }\n'); press(0); t.wait(4000); t.shot('c-terminal'); t.check('words from C run in the terminal', windows(/^start \d+ \/tmp\/words\.lx/), 1);
 visit(2, null); t.shot('cut'); visit(3, null); visit(4, null); visit(5, null); t.shot('large');
 visit('notes.txt', 'just text\n', 480, 320); t.shot('small');
 t.done();
