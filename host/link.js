@@ -40,7 +40,7 @@ function tidy(t) { return t.replace(/%0[adAD]|%09|%20|\s/g, ''); }
 function cleanName(s) {
   var dot, tail, out = '', i, c;
   s = new TextDecoder().decode(new TextEncoder().encode(String(s))); // halves of characters become \ufffd, and go with the rest:
-  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202f\u205f-\u206f\ufeff\ufff0-\uffff]/g, '').replace(/[\/\\:*?"<>|]/g, '_').replace(/^[\s.]+|\s+$/g, '');
+  s = s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff]|[\udb40-\udbff][\udc00-\udfff]/g, '').replace(/\s+/g, ' ').replace(/[\/\\:*?"<>|]/g, '_').replace(/^[\s.]+|\s+$/g, '');
   dot = s.lastIndexOf('.'); tail = dot > 0 && /^\.[\x21-\x7e]{1,11}$/.test(s.slice(dot)) ? s.slice(dot) : '';
   if (tail) s = s.slice(0, dot);
   for (i = 0; i < s.length; i++) { // whole characters only

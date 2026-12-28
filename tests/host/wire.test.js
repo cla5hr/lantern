@@ -36,6 +36,7 @@ for (i = 0; i < 20000; i++) { b = P.bytes.slice(); for (k = 1 + rnd(3); k > 0; k
 check('made up codes with a right sum are read or refused', whole > 100, whole);
 for (i = 0; i < 3000; i++) { b = ''; for (k = rnd(300); k > 0; k--) b += rnd(9) ? 'am=1AZaz09_- #'.charAt(rnd(14)) : String.fromCharCode(rnd(65536)); o = W.find(b); if (o.took > 0) check('noise', false, b); }
 check('codes: quick', Date.now() - t0 < 6000, Date.now() - t0);
+t0 = Date.now(); for (i = 0; i < 20; i++) W.find('m=1' + Array(19990).join('A')); check('codes: a very long one is refused at once', Date.now() - t0 < 3000, Date.now() - t0);
 
 // ---- two of them ----
 function pair(air, s1, s2, more) { var a = W.create(air.cfg(s1, more)), b = W.create(air.cfg(s2)); [a, b].forEach(function (w) { w.heard = []; w.onNews = function (c) { w.heard.push(c); }; }); return [a, b]; }

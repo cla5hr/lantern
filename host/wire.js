@@ -4,7 +4,7 @@
 //   A  invite()              -> a link "…#m=1…", sent to a friend by mail or chat
 //   B  take(link), accept()  -> a code "a=1…", sent back the same way
 //   A  take(code)            -> connected
-// What a browser says about itself for this (SDP) is pages long. All that matters in it is a name and a password for finding the
+// What a browser says about itself for this (SDP) is some twenty lines long. All that matters in it is a name and a password for finding the
 // way (ICE), the fingerprint of its key, and some addresses: about 80 bytes. The rest is written again on the other side.
 //
 // Over the one channel go several, each with a name, for programs that don't know of each other (chat, files, a game).
@@ -97,7 +97,7 @@ function find(text) {
   var m = /(?:^|[^A-Za-z0-9])([am])=([0-9A-Za-z])([A-Za-z0-9_-]{10,})/.exec(link.tidy(String(text).slice(0, 20000))), b, o;
   if (!m) return { took: TOOK.NOTHING };
   if (m[2] !== '1') return { took: TOOK.NEWER };
-  b = Array.prototype.slice.call(link.decode(m[3])); o = unpack(b);
+  b = Array.prototype.slice.call(link.decode(m[3].slice(0, 700))); o = unpack(b);      // the longest there can be has 421 bytes
   if (!o) { while (b.length > 45 && !o) { b.pop(); o = unpack(b); } }       // letters of a chat program right behind it
   if (!o || o.answer !== (m[1] === 'a')) return { took: TOOK.DAMAGED };
   o.took = o.answer ? TOOK.ANSWER : TOOK.INVITATION; o.text = m[1] + '=1' + link.encode(o.bytes); return o;

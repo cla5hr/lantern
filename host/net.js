@@ -160,6 +160,7 @@ function create(cfg) {
   };
   Local.prototype.step = function () {
     var all, i, q = this.head, r;
+    if (this.outLen > 1048576) return false;                // whoever asks for much has to take it before there is more
     if (!q) {
       if (this.inp.length > 1) this.inp = [joined(this.inp, this.inLen)];
       if (!this.inLen) return false;
@@ -188,7 +189,7 @@ function create(cfg) {
     c.outLen -= r.length;
     return r;
   }
-  Local.prototype.recv = function (max) { return take(this, max); };
+  Local.prototype.recv = function (max) { var b = take(this, max); if (b.length && !this.done) while (this.step()) { } return b; };
   Local.prototype.close = function () { this.on = false; this.out = []; this.outLen = 0; };
 
   function Failed(why, news) { this.out = [toUtf8(why)]; this.outLen = this.out[0].length; news(); }

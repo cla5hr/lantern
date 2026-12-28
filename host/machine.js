@@ -103,7 +103,10 @@ P.portIn = function (p) {
 P.portOut = function (p, v) {
   var c, self = this, a, d;
   switch (p) {
-    case 0x00: if (v === 10) { if (this.o.onConsole) this.o.onConsole(this.line); this.line = ''; } else this.line += String.fromCharCode(v & 255); return;
+    case 0x00: // a line without an end is cut: it would fill the memory of the browser
+      if (v !== 10) this.line += String.fromCharCode(v & 255);
+      if (v === 10 || this.line.length >= 65536) { if (this.o.onConsole) this.o.onConsole(this.line); this.line = ''; }
+      return;
     case 0x01: this.on = false; this.cpu.stop = true; if (this.o.onPower) this.o.onPower(v, this.testStatus); return;
     case 0x02: this.testStatus = v; return;
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;

@@ -88,5 +88,10 @@ var bodies = [];
   // afterwards everything still works
   if (wire.state() !== 7) await join(); while (you.recv(ch.chat)) { } h.click(X + 200, Y + 540); h.type('Still there?\n'); await pass(500); r = []; while ((m = you.recv(ch.chat))) r.push(Buffer.from(m).toString()); shot('after');
   check('afterwards: one can write', r.some(function (x) { return x === '\u0002Still there?'; }), r); check('no crash at all', !crashed(), h.output.slice(-8));
+  // the page is closed while a file comes in: what there is of it goes the next time
+  function part() { return Object.keys(disk().files).filter(function (k) { return /Downloads\/\./.test(k); }); }
+  say([3, 99].concat(u32(500000), Array.from(Buffer.from('half.bin')))); await pass(400); for (n = 500, m = null; n > 80 && !m; n -= 14) { h.click(X + 262, Y + n); await pass(100); while ((r = you.recv(ch.chat))) if (r[0] === 4 && r[1] === 99) m = r; }
+  you.send(ch.files, new Uint8Array([0, 99].concat(text(16000)))); await pass(6000); check('half a file', part().length === 1, part()); h.m.on = false; wire = W.create(air.cfg('chrome')); h = K.machine(P, { files: files, user: h.user, wire: wire, limit: 200000, check: checked });
+  await pass(1500); h.key('Meta'); await pass(400); h.type('tin can'); await pass(300); h.key('Enter'); await pass(1200); check('closed meanwhile: nothing half is left', slot('chat') >= 0 && part().length === 0, part());
   console.log('a stranger on the wire: ' + good + ' of ' + (good + bad) + ' checks passed; ' + sent + ' messages, ' + names.length + ' files, matches ' + JSON.stringify(ends).replace(/["{}]/g, '')); process.exitCode = bad ? 1 : 0;
 })().catch(function (e) { console.log('FAIL ' + e.stack); process.exitCode = 1; });

@@ -154,7 +154,7 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
 * **Not every network lets two browsers join.** Many company and mobile networks don't, and Lantern has no server that could step in; after 40 seconds Tin Can says so. In the same house both have to be on the same
   Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
 * **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks
-  from outside. Lantern asks nobody anything before you choose this. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
+  from outside. Lantern asks nobody anything before you choose this. Send the link and the code by a way you trust: whoever carries both could exchange them and sit in between. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
 * **One friend at a time,** and only Bluster can be played. A tab in the background is slowed down by the browser: files then take longer, and a match waits.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.

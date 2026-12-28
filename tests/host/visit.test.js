@@ -27,6 +27,7 @@ async function hostile() {
   check('hostile: it tried everything', await H.until(function () { return t.log.indexOf('tried everything') >= 0; }, 25000), t.log.slice(-5));
   ['files can be given out', 'files can be asked for', 'there are pages around', 'full screen is offered', 'there is a wire to other Lanterns'].forEach(function (l) { check('hostile: not: ' + l, t.log.indexOf(l) < 0); });
   check('hostile: nothing was reached', t.touched.length === 0, t.touched.slice(0, 10));
+  check('hostile: a line without an end does not grow for ever', t.log.indexOf(Array(65537).join('x')) >= 0 && t.log.every(function (l) { return l.length <= 65536; }));
   check('hostile: nothing of the visitor changed', JSON.stringify([b.local, b.disk]) === before && !t.gone);
   check('hostile: the question is shown, not answered', await H.until(function () { return /^Keep “party\.tlw”\?/.test(t.text()); }, 3000), t.text());
   await H.wait(600);
@@ -47,6 +48,13 @@ async function hostile() {
   check('hostile: and leaves the visit', t.gone === SITE, t.gone);
   check('hostile: still nothing of the visitor changed', JSON.stringify([b.local, b.disk]) === before);
   t.close();
+}
+
+// The internet inside the page: whoever asks for a large page a hundred times in one breath gets the next one when he has taken the one before.
+function greedy() {
+  var made = 0, big = Array(2000001).join('.'), net = require('../../host/net.js').create({ page: function () { made++; return big; } }), c = net.open('lantern.example', 80, 0), q = Buffer.from(Array(101).join('GET /computer.html HTTP/1.1\r\nHost: lantern.example\r\n\r\n')), n = 0, b;
+  c.send(new Uint8Array(q)); check('greedy: one answer at a time', made === 1 && c.waiting() < 3000000, [made, c.waiting()]);
+  while ((b = c.recv(65536)).length) n += b.length; check('greedy: and all of them in the end', made === 100 && n > 200000000 && c.waiting() === 0, [made, n]);
 }
 
 var DESK = ['desktop', 'visit', 'welcome', 'notice'];
@@ -130,7 +138,7 @@ async function meeting() {
   b.RTC = null; t = b.open(SITE + link); await ready(t); check('no WebRTC: it starts and can say why', wire(t).state() === W.IS.ABSENT && (wire(t).flags() & 32) !== 0, [wire(t).state(), wire(t).flags()]); t.close(); going = false;
 }
 (async function () {
-  try { await hostile(); await meeting(); await story(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
+  try { greedy(); await hostile(); await meeting(); await story(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
   try { fs.rmdirSync(dir); } catch (e) { }
   console.log('visits: ' + good + ' of ' + (good + bad) + ' checks passed');
   process.exit(bad ? 1 : 0);
