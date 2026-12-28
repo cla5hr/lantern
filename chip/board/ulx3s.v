@@ -63,10 +63,12 @@ module ulx3s #(parameter MHZ = 40, parameter PAGES = 496) (
   wire        s_new, b_new;
   wire [3:0]  s_type, b_type;
   wire [31:0] s_a, s_b, s_c, b_a, b_b, b_c;
+  reg         b_wait = 1'b0;     // the buttons have something to say, but the serial line spoke in the same tick
+  always @(posedge clk) b_wait <= (b_new || b_wait) && s_new;
   lantern #(.MHZ(MHZ), .PAGES(PAGES)) box (.clk(clk), .reset(reset), .req(req), .write(write), .addr(addr), .more(more), .wdata(wdata), .wstrb(wstrb), .ack(ack), .rdata(rdata),
     .line_want(line_want), .line_number(line_number), .line_write(line_write), .line_at(line_at), .line_data(line_data), .lit(lit), .pointer(pointer), .pointer_x(pointer_x), .pointer_y(pointer_y),
     .card_go(card_go), .card_write(card_write), .card_sector(card_sector), .card_done(card_done), .card_error(card_error), .card_in(card_in), .card_rdata(card_rdata), .card_wdata(card_wdata), .card_out_at(card_out_at),
-    .event_new(s_new || b_new), .event_type(s_new ? s_type : b_type), .event_a(s_new ? s_a : b_a), .event_b(s_new ? s_b : b_b), .event_c(s_new ? s_c : b_c),
+    .event_new(s_new || b_new || b_wait), .event_type(s_new ? s_type : b_type), .event_a(s_new ? s_a : b_a), .event_b(s_new ? s_b : b_b), .event_c(s_new ? s_c : b_c),
     .text_new(text_new), .text(text), .off(off), .test_status(), .unix(32'd1767225600), .zone(32'd0), .hurry(1'b0), .halted(halted), .halt_why(), .asleep(asleep),
     .seen(), .seen_trap(), .seen_irq(), .seen_pc(), .seen_why(), .seen_int(), .seen_float(), .seen_reg(), .seen_y(), .seen_fy());
   wick_serial #(.MHZ(MHZ)) serial (.clk(clk), .reset(reset), .text_new(text_new), .text(text), .wire_out(ftdi_rxd), .wire_in(ftdi_txd), .event_new(s_new), .event_type(s_type), .event_a(s_a), .event_b(s_b), .event_c(s_c));

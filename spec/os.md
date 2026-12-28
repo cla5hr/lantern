@@ -33,7 +33,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x43 | W | sector count |
 | 0x44 | W | command: 1 read, 2 write, 3 flush. Finishes at once |
 | 0x45 | R | status of the last command: 0 ok |
-| 0x46 | R | size in sectors of the selected disk |
+| 0x46 | R | size in sectors of the selected disk. Writing it, and 0x47 for its first sector on the card, is for the first program of the chip only (`chip/rom.txt`); in the page nothing happens |
 | 0x50.. | | network, see below |
 | 0x60 | W | sound: voice 0–3 for the next three |
 | 0x61 | W | wave: 0 square, 1 triangle, 2 saw, 3 noise, 4 sine |

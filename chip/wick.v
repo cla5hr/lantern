@@ -281,7 +281,7 @@ module wick (
   assign      port_write = is_out;
   assign      port = m_ea;
   assign      port_out = m_data[31:0];
-  assign      f_forget = m_act && plain && is_fence && m_first;
+  assign      f_forget = m_act && plain && is_fence && (m_first || !d_empty);       // and again until the last store has arrived
   assign      asleep = m_valid && is_wfi && plain;
   wire        ready = m_load || m_store ? d_done || (nowhere && m_switch) : m_block ? block_done : is_in || is_out ? port_req && port_ack : is_wfi ? irq != 4'd0 : is_fence ? !m_first && !f_busy && d_empty : 1'b1;
   assign      m_done = m_act && !m_trap && ready;

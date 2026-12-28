@@ -14,7 +14,8 @@ function finish(n, kind, limit, words, base, from, to, often, dice) {
       if (often && turns++ < 2000) B.pending = 1 << dice(4); 
       end = f.run(often ? 1 + dice(300) : 20000); if (end === 'ticks') end = null; else if (end === 'idle') { if (often) { end = null; continue; } }
     }
-    if (!end) long++; else if (end === 'touched') touched++; else {
+    if (!end) { long++; B.pending = 0; i = f.count; if (f.run(50000) === 'ticks' && f.count === i) throw f.differ('it stands still'); }
+    else if (end === 'touched') touched++; else {
       f.compare(from, to); good++; var c = end === 'halt' ? B.halted.cause : 0; ends[c] = (ends[c] || 0) + 1;
     }
   } catch (e) {

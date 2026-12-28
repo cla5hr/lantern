@@ -81,26 +81,27 @@ the JavaScript engine of Lantern, adds two numbers on the chip, with the same fa
 
 ## What was tested
 
-Always beside the *reference*, the processor in `host/cpu.js`: after every single instruction the place in the program, the register it wrote and the trap it
-caused have to be the same, at the end all registers and the memory.
+Mostly beside the *reference*, the processor in `host/cpu.js`: after every single instruction the place in the program, the register it wrote and the trap it
+caused have to be the same, and when a program comes to its end, all registers and the memory. (Some random programs never end. They are cut off, and compared up to there.)
 
 * every instruction, with the values that are most likely to go wrong, at every address within a line of the cache, and all words that are no instructions;
 * thousands of random programs, such as a compiler writes and such as nobody writes, with interrupts at any moment and a memory that answers after 0 to 20 ticks;
-* numbers with a point: millions of hard cases against JavaScript's own;
+* numbers with a point: millions of hard cases, against JavaScript's own instead of the reference;
 * traps, user mode, interrupts, sleeping, instructions that write instructions;
-* real programs in Tallow, compiled by the project's compiler: what they say and the pictures they draw;
+* real programs in Tallow, compiled by the project's compiler. Here only what they say and the pictures they draw are checked;
 * the real system from the card to the desktop and the calculator: 122 million instructions beside the reference, and at the end all 31 MB of its memory the same. The run with the terminal was made
   without the reference;
 * our simulator against the one of Yosys, on this same chip;
 * for a few small parts there is a proof that they are right for all inputs. Numbers and proofs: [synth.md](synth.md).
 
-`node tests/run.js chip/` does a shorter form of all this in about a minute.
+`node tests/run.js chip/` does a shorter form of this in about a minute: without the proofs and Yosys, and of the real system only the beginning, long before the desktop.
 
 ## What was not tested, or is missing
 
 * **It never ran on a real chip.** Everything in `board/` was written from the rules of the parts and tried against pretended ones that we wrote as well. If we
   misunderstood a rule, both are wrong in the same way. The first thing to try on a real board is the phase of the memory's clock (`ulx3s.v`), the second
   the list of pins (`ulx3s.lpf`), which has to be compared with the one that comes with the board.
+* **Leave the card in.** If it is pulled out while the computer runs, the processor waits for it until it is back.
 * **No USB keyboard or mouse.** Speaking USB is a project of its own. The six buttons of the board work as a mouse, and events can come from a PC through the
   serial line (`board/input.v` says how they look), but the little program for the PC is not there.
 * **No sound, no network, no clipboard.** These ports answer 0, as the system expects of a machine without them. The internet that Lantern has built in is played

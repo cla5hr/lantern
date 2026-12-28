@@ -143,9 +143,9 @@ module lantern #(
   reg  [31:0] now_a, now_b, now_c;
   reg         e_move;            // the last one in the queue is a movement …
   reg  [31:0] e_keys;            // … with these buttons
-  wire        e_merge = event_type == 4'd3 && e_move && e_keys == event_c && e_held != 5'd0;
-  wire        e_put = event_new && event_type != 4'd0 && (e_merge || e_held != 5'd16);
   wire        e_take = take && p == 8'h30;
+  wire        e_merge = event_type == 4'd3 && e_move && e_keys == event_c && e_held != 5'd0 && !(e_take && e_held == 5'd1);   // not into the one that is just being taken
+  wire        e_put = event_new && event_type != 4'd0 && (e_merge || e_held != 5'd16);
   wire        e_some = e_held != 5'd0;
   wire [3:0]  e_place = e_merge ? e_tail - 4'd1 : e_tail;
   assign      input_due = e_held != 5'd0;

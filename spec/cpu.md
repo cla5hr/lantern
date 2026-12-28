@@ -127,7 +127,7 @@ System registers: 0 STATUS (bit0 IE interrupts enabled, bit1 U user mode), 1 EST
 2 EPC, 3 CAUSE, 4 EINFO, 5 EINFO2, 6 EVEC, 7–10 SCRATCH0–3, 11 PENDING (read only). 12–15 don't exist:
 don't use them.
 
-On a trap: `ESTATUS=STATUS; STATUS=0; EPC, CAUSE, EINFO, EINFO2` are set; `pc=EVEC`.
+On a trap: `ESTATUS=STATUS; STATUS=0; EPC, CAUSE, EINFO, EINFO2` are set; `pc=EVEC`, which must be a multiple of 4.
 `eret`: `STATUS=ESTATUS; pc=EPC`. If EVEC is 0, or the handler's first instruction traps itself, the machine stops and reports the trap.
 (That is seen by EPC = EVEC while STATUS is 0. So no `sys` right in front of the handler: its EPC is the next instruction.)
 

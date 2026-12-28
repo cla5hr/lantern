@@ -100,7 +100,7 @@ F.check = function () { // the diary since the last time
     this.last.push(c.pc); if (this.last.length > 100) this.last.splice(0, 80);
     this.value = ys[i] | 0; M[BUDGET] = 1e9; c.steps = 1; c.waiting = false; r = M[0]; var at = c.pc, w = M[(at - isa.BASE) >> 2];
     if (this.fresh[(at - isa.BASE) >> 2] === this.age || ((w & 255) === 0x2D && this.fresh[(at + 4 - isa.BASE) >> 2] === this.age)) this.touched = true;
-    if ((w & 255) === 0x98) this.age++;
+    if ((w & 255) === 0x98 && !(k & 128)) this.age++;
     if ((w & 255) === 0x96 && w >> 13 === isa.SR.PENDING) c.pending = ys[i]; else c.pending = 1;
     c.interp(false); this.count++; if (this.touched) return;
     if (((w & 255) === 0x3B || (w & 255) === 0x47) && !(k & 128)) this.plain(w);
