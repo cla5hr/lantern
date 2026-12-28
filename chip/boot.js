@@ -53,7 +53,7 @@ D.until_ms = function (ms) {
   while (this.on && s.get('box.ms') < ms) {
     this.ticks += s.run(20000, true); this.serve(); if (this.o.progress) this.o.progress(this);
   }
-  if (this.beside) this.beside.check();
+  if (this.beside) this.check();
   return this.on;
 };
 // Waits for a moment in which the processor sleeps, and compares the whole memory with that of the reference: how many words are the same, or false if it never sleeps.
@@ -62,14 +62,15 @@ D.compare = function () {
   for (t = 0; t < 4e6 && this.on; t++) {
     this.ticks += s.run(1); this.serve(); if (!s.get('asleep')) continue;
     for (i = 0; i < 100 && s.get('asleep'); i++) this.ticks += s.run(1); if (i < 100) continue;
-    this.beside.check(); for (i = 1024; i < n; i++) if (a[i] !== b[i]) throw this.beside.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(a[i]) + ', in the chip ' + isa.hex(b[i]));
+    this.check(); for (i = 1024; i < n; i++) if (a[i] !== b[i]) throw this.beside.differ('memory at ' + isa.hex(i * 4 + isa.BASE) + ' is ' + isa.hex(a[i]) + ', in the chip ' + isa.hex(b[i]));
     return n - 1024;
   }
   return false;
 };
+D.check = function () { this.beside.check(); if (this.beside.touched) throw this.beside.differ('the system uses the page of the machine, or runs new instructions without fencei'); };
 D.serve = function () { // somebody outside has to do something
   var s = this.sim, c, n;
-  if (this.beside && s.get('entries') >= 4000) this.beside.check();
+  if (this.beside && s.get('entries') >= 4000) this.check();
   if (s.get('text_new')) { c = s.get('text'); if (c === 10) { this.say(Buffer.from(this.line, 'latin1').toString()); this.line = ''; } else this.line += String.fromCharCode(c); this.ticks += s.run(1); }
   if (s.get('card_wish')) {
     n = s.get('card_number'); this.sectors[s.get('card_write')]++; var u = new Uint8Array(this.box.buffer, this.box.byteOffset, 512);

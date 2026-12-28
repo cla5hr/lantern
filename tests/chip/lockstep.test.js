@@ -61,4 +61,4 @@ for (n = 0; n < N; n++) {
   memory(W.rnd); f.start(0x6F0000);
   finish(seed + n, 'a wild', 60000, words, W.CODE, W.DATA, W.DATA + 10400, often, W.rnd);
 }
-console.log('chip beside the reference: ' + good + ' of ' + N + ' random programs identical in all ' + instructions + ' instructions (' + long + ' cut off as too long, ' + touched + ' left out: they read the page that belongs to the machine); ends by cause ' + JSON.stringify(ends) + ', ' + irqs + ' interrupts; ' + ticks + ' ticks, ' + (ticks / instructions).toFixed(2) + ' per instruction');
+console.log('chip beside the reference: ' + good + ' of ' + N + ' random programs identical in all ' + instructions + ' instructions (' + long + ' cut off as too long, ' + touched + ' left out: they do what spec/cpu.md leaves open); ends by cause ' + JSON.stringify(ends) + ', ' + irqs + ' interrupts; ' + ticks + ' ticks, ' + (ticks / instructions).toFixed(2) + ' per instruction');

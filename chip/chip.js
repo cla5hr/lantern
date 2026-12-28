@@ -70,15 +70,17 @@ function Follow(opts) {
   this.cpu = new (single())({ ram: this.board.ram, portIn: opts.board ? function () { return self.value; } : function () {
     if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift();
   }, portOut: opts.board ? opts.portOut : function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
+  // Two things a program must not do, because there each implementation may do as it likes: use the reserved page, and run instructions that were
+  // written since the last fencei. From there on the two may differ, and `touched` says so.
+  var fresh = this.fresh = new Uint32Array(this.board.ram >> 2); this.age = 1; this.touched = false;
   function seen(ea) { if (ea < 4096) self.touched = true; }
-  this.cpu.shadow = { rd: seen, wr: seen, hint: function () { } };
-  this.touched = false;            // from here on the two may differ
+  this.cpu.shadow = { rd: seen, hint: function () { }, wr: function (ea, n) { seen(ea); if (n <= 4) { fresh[ea >> 2] = self.age; fresh[ea + n - 1 >> 2] = self.age; } else fresh.fill(self.age, ea >> 2, ea + n + 3 >> 2); } };
   this.count = 0; this.irqs = 0; this.traps = 0; this.last = [];
 }
 var F = Follow.prototype;
 F.load = function (addr, words) { var i = (addr - isa.BASE) >> 2; this.board.M32.set(words, i); this.cpu.M32.set(words, i); };
 F.start = function (pc) {
-  var c = this.cpu, b = this.board; c.reset(pc); this.count = this.irqs = this.traps = 0; this.touched = false; this.last = []; this.answers.length = this.outs.length = 0;
+  var c = this.cpu, b = this.board; c.reset(pc); this.count = this.irqs = this.traps = 0; this.touched = false; this.age++; this.last = []; this.answers.length = this.outs.length = 0;
   for (var i = 1; i < 32; i++) c.M32[i] = b.R[i]; for (i = 0; i < 16; i++) c.F64[16 + i] = b.F[i];
   b.reset(pc); b.sim.set('writing', 1);
 };
@@ -97,9 +99,16 @@ F.check = function () { // the diary since the last time
     if (k & 256) { r = Number(w1[i] >> 32n) - 16; this.irqs++; if (!(M[SREG] & 1)) throw this.differ('an interrupt while they are off'); c.waiting = false; c.trap(16 + r, c.pc, 0, 0); continue; }
     this.last.push(c.pc); if (this.last.length > 100) this.last.splice(0, 80);
     this.value = ys[i] | 0; M[BUDGET] = 1e9; c.steps = 1; c.waiting = false; r = M[0]; var at = c.pc, w = M[(at - isa.BASE) >> 2];
+    if (this.fresh[(at - isa.BASE) >> 2] === this.age || ((w & 255) === 0x2D && this.fresh[(at + 4 - isa.BASE) >> 2] === this.age)) this.touched = true;
+    if ((w & 255) === 0x98) this.age++;
     if ((w & 255) === 0x96 && w >> 13 === isa.SR.PENDING) c.pending = ys[i]; else c.pending = 1;
     c.interp(false); this.count++; if (this.touched) return;
     if (((w & 255) === 0x3B || (w & 255) === 0x47) && !(k & 128)) this.plain(w);
+    if (!(k & 128)) { // the reference writes a register: did the chip as well, and the same one?
+      var op = w & 255, kind = op === 0x57 || op === 0x58 ? 'I' : isa.byOp[op].kinds[0], to = op === 0x57 || op === 0x58 ? 31 : w >> 8 & 31;
+      r = kind === 'I' && to !== 0 ? 32 | to : kind === 'F' ? 64 | to & 15 : 0;
+      if ((k & 96) !== (r & 96) || (r && (k & (r & 32 ? 31 : 15)) !== (r & (r & 32 ? 31 : 15)))) { c.pc = at; throw this.differ('it should have written ' + (r ? (r & 32 ? isa.REGS[to] : 'f' + (to & 15)) : 'no register') + ', the chip ' + (k & 96 ? (k & 32 ? isa.REGS[k & 31] : 'f' + (k & 15)) : 'none')); }
+    }
     if (k & 32) { r = k & 31; if (M[r] !== (ys[i] | 0)) { c.pc = at; throw this.differ(isa.REGS[r] + ' is ' + M[r] + ' (' + isa.hex(M[r]) + '), in the chip ' + (ys[i] | 0) + ' (' + isa.hex(ys[i]) + ')'); } }
     if (k & 64) { r = k & 15; u64[0] = fys[i]; if (!same(f64[0], c.F64[16 + r]) || (f64[0] === 0 && 1 / f64[0] !== 1 / c.F64[16 + r])) { c.pc = at; throw this.differ('f' + r + ' is ' + c.F64[16 + r] + ', in the chip ' + f64[0]); }
       if (f64[0] !== f64[0]) { M[32 + r * 2] = Number(fys[i] & 0xFFFFFFFFn); M[33 + r * 2] = Number(fys[i] >> 32n); } }   // the bits of "not a number" are free: take those of the chip
