@@ -60,9 +60,12 @@ var SREG = isa.ST.SREG >> 2, BUDGET = isa.ST.BUDGET >> 2;
 // opts as for Board. After start(pc), run(n) as for Board; it throws at the first difference. The two have separate memories: fill both with load().
 function Follow(opts) {
   var self = this, answers = this.answers = [], given = opts.portIn || function () { return 0; };
-  this.board = new Board(Object.assign({}, opts, { portIn: function (p) { var v = given(p) | 0; answers.push(v); return v; }, portOut: function (p, v) { self.outs.push([p, v]); if (opts.portOut) opts.portOut(p, v); } }));
+  this.board = new Board(Object.assign({}, opts, { portIn: function (p) { var v = given(p) | 0; answers.push(v); return v; }, portOut: function (p, v) {
+    var o = [p, v, null]; self.outs.push(o); if (opts.portOut) o[2] = opts.portOut(p, v);     // [address, bytes] if the device wrote into the memory
+    if (o[2]) o[2] = [o[2][0], self.board.U8.slice(o[2][0] - isa.BASE, o[2][0] - isa.BASE + o[2][1])];
+  } }));
   this.outs = [];
-  this.cpu = new (single())({ ram: this.board.ram, portIn: function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.join(' gets ') : 'nothing')); } });
+  this.cpu = new (single())({ ram: this.board.ram, portIn: function () { if (!answers.length) throw new Error('the reference asks a device, the chip did not'); return answers.shift(); }, portOut: function (p, v) { var o = self.outs.shift(); if (!o || o[0] !== p || o[1] !== v) throw self.differ('port ' + p + ' gets ' + v + ', from the chip ' + (o ? o.slice(0, 2).join(' gets ') : 'nothing')); if (o[2]) self.cpu.U8.set(o[2][1], o[2][0] - isa.BASE); } });
   function seen(ea) { if (ea < 4096) self.touched = true; }
   this.cpu.shadow = { rd: seen, wr: seen, hint: function () { } };
   this.touched = false;            // from here on the two may differ
