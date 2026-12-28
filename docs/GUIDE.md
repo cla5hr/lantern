@@ -9,6 +9,7 @@ requests by itself.
 | Layer | Name | Where | Made in |
 |---|---|---|---|
 | Processor, 32 bit, original instruction set | Wick | `host/cpu.js` (interpreter), `host/jit.js` (translator to WebAssembly) | JavaScript |
+| The same as a real chip | | `chip/` | Verilog |
 | Machine around it: screen, disk, sound, network | | `host/machine.js`, `host/shell.js`, `host/net.js` | JavaScript |
 | Language and compiler | Tallow (`.tlw`) | `toolchain/` in JavaScript; `tlw/` with `bin/tlw.tlw`, the same compiler in Tallow, which runs on the machine; libraries in `lib/` | JavaScript, Tallow |
 | Compiler for C | `cc` | `cc/`, `bin/cc.tlw`; its library in `share/c/` | Tallow, C |
@@ -120,6 +121,15 @@ It is good enough for Doom. The game is not in this project; `node tools/doom.js
    is one.
 
 The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+
+## The chip
+
+`chip/` holds the processor a second time, as a description of a real chip in Verilog, with a computer around it (memory, screen, card, timer, input). In simulation
+it starts the same Hearth from a card and draws the same desktop, checked instruction by instruction against `host/cpu.js`. Nobody has tried it on a real board yet.
+
+* `node chip/boot.js --ms 5000 --shot desk.png` switches it on. It needs only Node, and some minutes. `--beside` runs the reference beside it.
+* `node tests/run.js chip/` runs its tests: every instruction, random programs, floats, traps, Tallow programs, the first steps of the real system.
+* `chip/README.md` explains it for people who never saw such a thing; `chip/synth.md` says how large and how fast it would be on an FPGA of the kind ECP5-85F.
 
 ## Tests
 
