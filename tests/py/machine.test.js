@@ -44,6 +44,8 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   h.type('editor wrong.py\n'); h.wait(1500); h.key('F5'); h.wait(1500); shot('editor'); h.key('Home'); h.type('#here '); h.key('s', 2); h.wait(400); h.key('w', 2); h.wait(300); h.key('F4', 4); h.wait(500);
   h.click(640, 420); h.wait(200); ok(/\n    #here return sum/.test(read('wrong.py')), 'the Editor goes to the mistake: ' + files['wrong.py']);
   h.type('editor ask.py\n'); h.wait(1500); h.key('F5'); h.wait(1500); shot('ask'); h.type('Grace\n'); h.wait(500); shot('asked'); ok(read('/tmp/name.txt') === 'Hello Grace', 'a program that asks: ' + files['name.txt']);
+  // from the launcher: a terminal with the prompt, and its title
+  h.key('F4', 4); h.wait(500); h.key('Meta'); h.wait(300); h.type('python'); h.wait(200); h.key('Enter'); h.wait(2500); shot('launched'); h.type('n = open("/tmp/m.txt", "w").write("from the launcher")\nexit()\n'); h.wait(700); ok(read('/tmp/m.txt') === 'from the launcher', 'Python from the launcher: ' + files['m.txt']);
   ok(!h.output.some(function (l) { return /HALT|MEMORY|panic|crash/i.test(l); }), h.output.join('\n'));
 
   // a .py in a link: it runs in the terminal of the machine for visitors

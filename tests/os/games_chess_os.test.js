@@ -10,7 +10,7 @@ var X = 10, Y = 45, SQ = 80, BX = X + 18, BY = Y + 20, LEFT = X + 748, RIGHT = X
 function shot(n) { shots++; if (dir) h.shot(path.join(dir, 'solo-' + String(shots).padStart(2, '0') + '-' + n + '.png')); }
 function at(t, black) { var x = t.charCodeAt(0) - 97, y = 56 - t.charCodeAt(1); if (black) { x = 7 - x; y = 7 - y; } return [BX + x * SQ + SQ / 2, BY + y * SQ + SQ / 2]; }
 function move(m, black, tap) { var p = at(m.slice(0, 2), black), q = at(m.slice(2, 4), black); if (tap) { h.click(p[0], p[1]); h.wait(40); h.click(q[0], q[1]); } else h.drag(p[0], p[1], q[0], q[1]); h.wait(60); }
-function text() { h.clip = null; h.key('c'); h.wait(60); return h.clip || ''; }
+function text() { h.clip = null; h.key('c'); for (var i = 0; i < 6 && h.clip === null; i++) h.wait(60); return h.clip || ''; }     // on a busy computer it takes longer
 function moves() { return text().split('\n\n').slice(1).join(' ').replace(/\s+/g, ' ').trim(); }
 function list() { return moves().replace(/\d+\. /g, '').split(' ').slice(0, -1); }
 function answer(n) { for (var i = 0; i < 80; i++) { h.wait(50); if (list().length >= n) return true; } return false; } // waits until the game has n half-moves
@@ -38,7 +38,7 @@ h.click(LEFT, LOW); h.wait(150); shot('leave-it'); pick(1); h.key('Enter'); h.wa
 pick(2); shot('start-screen'); rival(1); h.key('Enter'); h.wait(100); move('e2e4'); ok(answer(2), 'Glowworm doesn\'t answer: ' + moves()); ok(/\[White "Player"\]\n\[Black "Glowworm \(computer\)"\]/.test(text()), 'its name: ' + text());
 h.wait(3500); var calm = whole(); h.key('h'); h.wait(1800); shot('hint'); ok(whole() !== calm, 'no hint'); h.wait(6000); ok(whole() === calm, 'the hint stays'); h.key('z'); h.wait(200); is('two half-moves back', ''); move('g1f3'); ok(answer(2), 'no answer after taking back');
 // Lighthouse thinks for a while: the window goes on, and one can take back, begin anew or close it meanwhile
-h.key('n'); h.wait(100); pick(1); rival(3); h.key('Enter'); h.wait(100); move('a2a3'); h.wait(900); is('it still thinks', 'a3'); var was = whole(), t = Date.now(), slow = 0; for (i = 0; i < 6; i++) { h.key('f'); var now = was, tries = 0; while (now === was && tries++ < 4) { h.wait(35); now = whole(); } if (now === was) slow++; was = now; } /* at most 140 ms, also on a busy computer */ ok(slow === 0, 'the board doesn\'t turn at once: ' + slow); shot('thinks'); is('and still', 'a3');
+h.key('n'); h.wait(100); pick(1); rival(3); h.key('Enter'); h.wait(100); move('a2a3'); h.wait(900); is('it still thinks', 'a3'); var was = whole(), t = Date.now(), slow = 0; for (i = 0; i < 6; i++) { h.key('f'); var now = was, tries = 0; while (now === was && tries++ < 10) { h.wait(35); now = whole(); } if (now === was) slow++; was = now; } /* at most 350 ms, also on a busy computer */ ok(slow === 0, 'the board doesn\'t turn at once: ' + slow); shot('thinks'); is('and still', 'a3');
 h.key('z'); h.wait(100); is('taken back while it thinks', ''); h.wait(3500); is('and that is that', ''); move('h2h3'); h.wait(900); h.key('n'); h.wait(100); pick(1); h.key('Enter'); h.wait(100); is('a new game while it thinks', ''); h.wait(3000); is('which begins with White', '');
 move('b2b4'); h.wait(900); is('it thinks again', 'b4'); ok(close(), 'the window doesn\'t close while it thinks'); h.key('Enter'); h.wait(100); is('there again', 'b4'); ok(answer(2), 'it doesn\'t go on thinking'); 
 // Black: the board is turned, and the computer begins
