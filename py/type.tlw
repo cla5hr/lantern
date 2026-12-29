@@ -1,0 +1,418 @@
+// Types, and how attributes are found. A class made by a program is a Ty on the heap, the built-in ones are the globals ty_….
+//
+// Objects of a program's classes (Inst) keep their attributes in a row; the Shape says which name is where, and objects that got the
+// same names in the same order share it. The number of a shape is never used twice, so the instructions can remember it (vm.tlw).
+import "py/dict.tlw";
+import "py/exc.tlw";
+
+var ty_epoch: u32 = 1;                            // changes when a class changes in a way that matters to what was remembered
+struct _Mem { ty: *Ty, name: V, val: V, epoch: u32 }
+var _mem: [1024]_Mem;
+fn _forget() { ty_epoch++; }
+fn mem_clear() { memfill32((&_mem) as *u32, 0, sizeof(_Mem) / 4 * 1024); }           // while collecting: names may go, and their places be used for others
+var shape_none: Shape;                            // of objects whose attributes are in a dictionary: no instruction remembers it
+fn shapes_init() { shape_none.o.kind = K.Shape; shape_none.o.mark = 1; shape_none.id = 1; _shape_id = 1; gc_sweeper(mem_clear); }
+
+fn type_setup(t: *Ty, name: str, base: *Ty, kind: i32) {      // a built-in type
+    t.o.kind = K.Type; t.o.mark = 1; t.o.ty = &ty_type; t.meta = &ty_type;
+    t.name = intern_lit(name); t.qual = t.name; t.base = base; t.kind = kind; t.fl = Tf.Static | (base != null ? base.fl & (Tf.Exc) : 0);
+    t.dict = dict_new();
+    all_types.push(t);
+    let n = base == null ? 1 : base.mro.n + 1;
+    let m = tup_new(n); tup(m)[0] = t as V;
+    for i in 1..n { tup(m)[i] = tup(base.mro)[i - 1]; }
+    t.mro = m;
+    t.bases = TU(base == null ? tup_empty : tup1(base as V));
+    if base != null && t.make == null { t.make = base.make; }
+}
+fn is_sub(a: *Ty, b: *Ty) -> bool {
+    if a == b { return true; }
+    if a.mro == null { return false; }
+    let m = tup(a.mro);
+    for i in 0..a.mro.n { if m[i] == b as V { return true; } }
+    return false;
+}
+fn is_a(v: V, t: *Ty) -> bool { return is_sub(type_of(v), t); }
+fn is_type(v: V) -> bool { return is_k(v, K.Type); }
+fn _kept(v: V) -> bool {                          // is it something worth remembering, a function or the like?
+    if small(v) { return false; }
+    return match_kept(v.kind);
+}
+fn match_kept(k: i32) -> bool { return k == K.Func || k == K.Native || k == K.Prop || k == K.Static || k == K.Class || k == K.Inst || k == K.Type; }
+fn ty_find(t: *Ty, name: V) -> V {                // the attribute of the class as it stands there, through the mro; null: there is none
+    let m = &_mem[((t as u32 >> 5) * 31 ^ (name as u32 >> 5)) as i32 & 1023];
+    if m.ty == t && m.name == name && m.epoch == ty_epoch { return m.val; }
+    var r: V = null;
+    let mro = tup(t.mro);
+    for i in 0..t.mro.n { r = dict_gets((mro[i] as *Ty).dict, name); if r != null { break; } }
+    if r == null || _kept(r) { m.ty = t; m.name = name; m.val = r; m.epoch = ty_epoch; }
+    return r;
+}
+fn ty_put(t: *Ty, name: V, v: V) {
+    let e = dict_name(t.dict, name);
+    if e != null && !_kept(e.val) && !_kept(v) { e.val = v; return; }
+    if e != null { e.val = v; } else { dict_sets(t.dict, name, v); }
+    _forget();
+    _flags_of(t, name);
+}
+fn _flags_of(t: *Ty, name: V) {
+    if name == nm[N.setattr] || name == nm[N.delattr] { t.fl |= Tf.SetAttr; } if name == nm[N.getattr] { t.fl |= Tf.GetAttr; } if name == nm[N.getattribute] { t.fl |= Tf.GetAll; } if name == nm[N.new_] { t.fl |= Tf.New; }
+}
+
+// ---- shapes --------------------------------------------------------------------------------------------------------------
+var _shape_id: u32 = 1;
+fn _shape(of: *Ty, up: *Shape) -> *Shape {
+    let s = gc_alloc(K.Shape, sizeof(Shape)) as *Shape;
+    _shape_id += 2; s.id = _shape_id; s.of = of; s.up = up;            // odd: never the address of a type
+    return s;
+}
+fn shape_root(t: *Ty) -> *Shape { if t.root == null { t.root = _shape(t, null); } return t.root; }
+fn _slot_hash(name: V) -> i32 { let h = name as u32 >> 4; return (h ^ (h >> 7)) as i32; }
+fn shape_find(s: *Shape, name: V) -> i32 {        // the place of an attribute, or -1
+    if s.n == 0 { return -1; }
+    let k = arr(s.keys);
+    if s.n <= 8 { for i in 0..s.n { if k[i] == name { return i; } } return -1; }
+    if s.tab == null {
+        var size = 32; while size < s.n * 2 { size *= 2; }
+        let t = (raw_new(size * 4) + 1) as *i32; s.tmask = size - 1;
+        for i in 0..s.n { var j = _slot_hash(k[i]) & s.tmask; while t[j] != 0 { j = (j + 1) & s.tmask; } t[j] = i + 1; }
+        s.tab = t;
+    }
+    var j = _slot_hash(name) & s.tmask;
+    loop { let x = s.tab[j]; if x == 0 { return -1; } if k[x - 1] == name { return x - 1; } j = (j + 1) & s.tmask; }
+}
+fn shape_add(s: *Shape, name: V) -> *Shape {
+    for var c = s.kids; c != null; c = c.next { if arr(c.keys)[s.n] == name { return c; } }
+    let c = _shape(s.of, s);
+    c.n = s.n + 1;
+    if s.keys != null && s.keys.n > s.n && arr(s.keys)[s.n] == null { c.keys = s.keys; }      // the row of names can be shared: the place is free
+    else { let a = arr_new(max(4, s.n < 8 ? s.n * 2 : s.n + 8)); if s.n > 0 { memcopy(arr(a), arr(s.keys), s.n * 4); } c.keys = a; }
+    arr(c.keys)[s.n] = name;
+    c.next = s.kids; s.kids = c;
+    return c;
+}
+
+// ---- objects of classes ----------------------------------------------------------------------------------------------------
+fn inst_new(t: *Ty) -> *Inst {
+    let cap = max(t.room, 1);
+    let o = gc_alloc(K.Inst, sizeof(Inst) + cap * 4) as *Inst;
+    o.o.ty = t; o.shape = shape_root(t); o.p = (o + 1) as *V; o.cap = cap;
+    return o;
+}
+fn inst_dict(o: *Inst) -> *Dict {                 // __dict__: from now on the attributes live in a dictionary
+    if (o.o.fl & Fl.InDict) != 0 { return o.p as *Dict; }
+    let d = dict_new(); let s = o.shape;
+    dict_room(d, s.n);
+    for i in 0..s.n { if o.p[i] != null { dict_sets(d, arr(s.keys)[i], o.p[i]); } }
+    o.o.fl |= Fl.InDict; o.shape = &shape_none; o.p = d as *V; o.cap = 0;
+    return d;
+}
+fn inst_get(o: *Inst, name: V) -> V {
+    if (o.o.fl & Fl.InDict) != 0 { return dict_gets(o.p as *Dict, name); }
+    let i = shape_find(o.shape, name);
+    return i < 0 ? null : o.p[i];
+}
+fn inst_set(o: *Inst, name: V, v: V) {
+    if (o.o.fl & Fl.InDict) != 0 { dict_sets(o.p as *Dict, name, v); return; }
+    let i = shape_find(o.shape, name);
+    if i >= 0 { o.p[i] = v; return; }
+    let n = o.shape.n;
+    if n >= 200 { dict_sets(inst_dict(o), name, v); return; }
+    let s = shape_add(o.shape, name);
+    if n >= o.cap { let a = arr_new(max(4, n + (n >> 1) + 1)); memcopy(arr(a), o.p, n * 4); o.p = arr(a); o.cap = a.n; if s.n > o.o.ty.room { o.o.ty.room = min(s.n + 1, 32); } }
+    o.p[n] = v;
+    o.shape = s;
+}
+fn inst_del(o: *Inst, name: V) -> bool {
+    if inst_get(o, name) == null { return false; }
+    let d = inst_dict(o);
+    dict_drop(d, dict_name(d, name));
+    return true;
+}
+fn attrs_dict(o: *Ob, make: bool) -> *Dict {      // of all other kinds that have one
+    let a = attrs_of(o);
+    if a == null { return null; }
+    if *a == null && make { *a = dict_new(); }
+    return *a;
+}
+
+// ---- finding attributes ------------------------------------------------------------------------------------------------------
+fn bound(f: V, me: V) -> V { let b = new_ob(&ty_method, K.Bound, sizeof(Bound)) as *Bound; b.f = f; b.me = me; return b as V; }
+// What an attribute found in a class gives: a method for a function, the value of a property. me null: asked of the class itself
+fn bind(v: V, me: V, t: *Ty) -> V {
+    if small(v) { return v; }
+    match v.kind {
+        K.Func => return me != null ? bound(v, me) : v,
+        K.Native => return me != null && (v as *Native).owner != null ? bound(v, me) : v,
+        K.Static => return (v as *Prop).get,
+        K.Class => return bound((v as *Prop).get, t as V),
+        K.Prop => {
+            if me == null { return v; }
+            let g = (v as *Prop).get;
+            if g == null || g == none() { let n = (v as *Prop).name; if n != null { format(eb(), "property '", _name_s(n), "' of '", _name_s(t.qual), "' object has no getter"); } else { format(eb(), "property of '", _name_s(t.qual), "' object has no getter"); } return err(&x_attr); }
+            return call1(g, me);
+        }
+        K.Inst => {
+            let g = ty_find(v.ty, nm[N.get]);
+            if g == null { return v; }
+            return call3(g, v, me == null ? none() : me, t as V);
+        }
+        else => return v,
+    }
+}
+fn _data_desc(v: V) -> bool {                     // does it come before the object's own attributes?
+    if v == null || small(v) { return false; }
+    return v.kind == K.Prop || v.kind == K.Inst && (ty_find(v.ty, nm[N.set]) != null || ty_find(v.ty, nm[N.delete]) != null);
+}
+fn _name_s(v: V) -> str { return latin(txt(v)); }  // for messages
+fn getattr_or(o: V, name: V, miss: *bool) -> V {  // *miss: there is no such attribute (then no exception is pending)
+    let t = type_of(o);
+    if (t.fl & Tf.GetAll) != 0 {
+        let g = ty_find(t, nm[N.getattribute]);
+        if g != null && is_k(g, K.Func) { let r = call2(g, o, name); if r != null || !is_a(vm_exc, &x_attr) { return r; } if (t.fl & Tf.GetAttr) == 0 { return null; } vm_exc = null; return _hook(o, t, name, miss); }
+    }
+    return getattr_plain(o, name, miss);
+}
+fn getattr_plain(o: V, name: V, miss: *bool) -> V {
+    let t = type_of(o);
+    if is_type(o) { return _type_attr(o as *Ty, name, miss); }
+    let d = ty_find(t, name);
+    if d != null && _data_desc(d) { return bind(d, o, t); }
+    if is_k(o, K.Inst) { let v = inst_get(o as *Inst, name); if v != null { return v; } }
+    else if !small(o) { let a = attrs_dict(o, false); if a != null { let v = dict_gets(a, name); if v != null { return v; } } }
+    if d != null { return bind(d, o, t); }
+    let s = special_attr(o, name);
+    if s != null || vm_exc != null { return s; }
+    return _hook(o, t, name, miss);
+}
+fn _hook(o: V, t: *Ty, name: V, miss: *bool) -> V {
+    if (t.fl & Tf.GetAttr) != 0 { let g = ty_find(t, nm[N.getattr]); if g != null { return call2(g, o, name); } }
+    *miss = true;
+    return null;
+}
+fn _type_attr(t: *Ty, name: V, miss: *bool) -> V {
+    let m = t.meta;
+    let d = m == &ty_type ? null : ty_find(m, name);
+    if d != null && _data_desc(d) { return bind(d, t as V, m); }
+    let v = ty_find(t, name);
+    if v != null { return bind(v, null, t); }
+    if d != null { return bind(d, t as V, m); }
+    let s = special_attr(t as V, name);
+    if s != null || vm_exc != null { return s; }
+    let e = ty_find(&ty_type, name);
+    if e != null { return bind(e, t as V, m); }
+    if m != &ty_type && (m.fl & Tf.GetAttr) != 0 { let g = ty_find(m, nm[N.getattr]); if g != null { return call2(g, t as V, name); } }
+    *miss = true;
+    return null;
+}
+fn no_attr(o: V, name: V) -> V {                  // AttributeError
+    if is_type(o) { format(eb(), "type object '", _name_s((o as *Ty).name), "' has no attribute '", utf(name), "'"); }
+    else if is_k(o, K.Module) { let n = (o as *Module).name; format(eb(), "module '", n == null ? "?" : utf(n), "' has no attribute '", utf(name), "'"); }
+    else { format(eb(), "'", utf(type_of(o).name), "' object has no attribute '", utf(name), "'"); }
+    return err_about(&x_attr, name, o);
+}
+fn getattr(o: V, name: V) -> V {
+    var miss = false;
+    let v = getattr_or(o, name, &miss);
+    if miss { return no_attr(o, name); }
+    return v;
+}
+fn getattr_none(o: V, name: V) -> V {             // null without an exception if it isn't there; errors of getters are passed on
+    var miss = false;
+    let v = getattr_or(o, name, &miss);
+    if v == null && !miss && is_a(vm_exc, &x_attr) { vm_exc = null; }
+    return v;
+}
+fn getattr_lit(o: V, name: str) -> V { return getattr(o, intern_lit(name)); }
+fn setattr(o: V, name: V, v: V) -> bool {         // v null: deletes it
+    let t = type_of(o);
+    if (t.fl & Tf.SetAttr) != 0 {
+        let f = ty_find(t, nm[v == null ? N.delattr as i32 : N.setattr as i32]);
+        if f != null && is_k(f, K.Func) { return (v == null ? call2(f, o, name) : call3(f, o, name, v)) != null; }
+    }
+    return setattr_plain(o, name, v);
+}
+fn setattr_plain(o: V, name: V, v: V) -> bool {
+    let t = type_of(o);
+    if is_type(o) { return _type_setattr(o as *Ty, name, v); }
+    let d = ty_find(t, name);
+    if d != null && !small(d) {
+        if d.kind == K.Prop {
+            let p = d as *Prop; let f = v == null ? p.del : p.set;
+            if f == null || f == none() { format(eb(), "property '", utf(p.name == null ? name : p.name), "' of '", utf(t.qual), "' object has no ", v == null ? "deleter" : "setter"); err(&x_attr); return false; }
+            return (v == null ? call1(f, o) : call2(f, o, v)) != null;
+        }
+        if d.kind == K.Inst { let f = ty_find(d.ty, nm[v == null ? N.delete as i32 : N.set as i32]); if f != null { return (v == null ? call2(f, d, o) : call3(f, d, o, v)) != null; } }
+    }
+    if is_k(o, K.Inst) {
+        if name == nm[N.class_] && v != null { return _new_class(o as *Inst, v); }
+        if name == nm[N.dict] && v != null && is_k(v, K.Dict) { inst_dict(o as *Inst); (o as *Inst).p = v as *V; return true; }
+        if v == null { if inst_del(o as *Inst, name) { return true; } no_attr(o, name); return false; }
+        if (t.fl & Tf.Slots) != 0 && !_slot_allowed(t, name) { no_attr(o, name); return false; }
+        inst_set(o as *Inst, name, v);
+        return true;
+    }
+    let r = special_set(o, name, v);
+    if r != 0 { return r > 0; }
+    let a = attrs_dict(o, v != null);
+    if a == null {
+        if v == null && attrs_of(o) != null || special_attr(o, name) == null && ty_find(t, name) == null { vm_exc = null; no_attr(o, name); return false; }
+        vm_exc = null;
+        format(eb(), "'", utf(t.name), "' object attribute '", utf(name), "' is read-only"); err(&x_attr); return false;
+    }
+    if v == null { let e = dict_name(a, name); if e == null { no_attr(o, name); return false; } dict_drop(a, e); return true; }
+    dict_sets(a, name, v);
+    return true;
+}
+fn _slot_allowed(t: *Ty, name: V) -> bool {
+    for m in items_t(t.mro) { let s = (m as *Ty).slots; if s != null { for x in items_t(TU(s)) { if x == name || x == nm[N.dict] { return true; } } } }
+    return false;
+}
+fn _new_class(o: *Inst, v: V) -> bool {
+    if !is_type(v) || (v as *Ty).kind != K.Inst || (v as *Ty).fl & Tf.Heap == 0 { throw(&x_type, "__class__ assignment only supported for mutable types or ModuleType subclasses"); return false; }
+    let d = inst_dict(o); o.o.ty = v as *Ty;
+    o.o.fl &= ~Fl.InDict; o.shape = shape_root(v as *Ty); o.p = null; o.cap = 0;
+    var i = 0; loop { let e = dict_next(d, &i); if e == null { break; } inst_set(o, e.key, e.val); }
+    return true;
+}
+fn _type_setattr(t: *Ty, name: V, v: V) -> bool {
+    if t.meta != &ty_type { let d = ty_find(t.meta, name); if d != null && is_k(d, K.Prop) { let f = v == null ? (d as *Prop).del : (d as *Prop).set; if f != null && f != none() { return (v == null ? call1(f, t as V) : call2(f, t as V, v)) != null; } } }
+    if (t.fl & Tf.Heap) == 0 { format(eb(), "cannot set '", utf(name), "' attribute of immutable type '", utf(t.name), "'"); err(&x_type); return false; }
+    if v == null {
+        let e = dict_name(t.dict, name);
+        if e == null { no_attr(t as V, name); return false; }
+        dict_drop(t.dict, e); _forget();
+        return true;
+    }
+    if name == nm[N.name] { if !is_str(v) { throw(&x_type, "can only assign string to __name__"); return false; } t.name = v; return true; }
+    if name == nm[N.qualname] { t.qual = v; return true; } if name == nm[N.module] { t.mod_ = v; return true; }
+    ty_put(t, name, v);
+    return true;
+}
+// a method for the interpreter itself: null if the class has none
+fn method(o: V, which: i32) -> V { return ty_find(type_of(o), nm[which]); }
+// Calls it. What stands in a class may be a static method or something with __get__, too
+fn call_method(o: V, f: V, args: []V) -> V {
+    if f.kind == K.Func || f.kind == K.Native && (f as *Native).owner != null {
+        var a: [6]V; a[0] = o; for i in 0..args.len { a[i + 1] = args[i]; }
+        return call(f, a[..args.len + 1]);
+    }
+    let b = bind(f, o, type_of(o));
+    return b == null ? null : call(b, args);
+}
+
+// ---- new classes -----------------------------------------------------------------------------------------------------------------
+fn _merge(lists: *Vec<*Vec<V>>, out: *Vec<V>) -> bool {        // C3
+    loop {
+        var some = false; var next: V = null;
+        for l in lists.items() {
+            if l.len == 0 { continue; }
+            some = true;
+            let c = l.get(0); var good = true;
+            for m in lists.items() { for i in 1..m.len { if m.get(i) == c { good = false; } } }
+            if good { next = c; break; }
+        }
+        if !some { return true; }
+        if next == null { return false; }
+        out.push(next);
+        for l in lists.items() { if l.len > 0 && l.get(0) == next { l.remove(0); } }
+    }
+}
+fn _mro(t: *Ty) -> bool {
+    var lists: Vec<*Vec<V>>; var out: Vec<V>;
+    out.push(t as V);
+    for b in items_t(t.bases) { let v = new Vec<V>; for m in items_t((b as *Ty).mro) { v.push(m); } lists.push(v); }
+    let v = new Vec<V>; for b in items_t(t.bases) { v.push(b); } lists.push(v);
+    let ok = _merge(&lists, &out);
+    if ok { t.mro = TU(tup_of(out.items())); }
+    for l in lists.items() { l.free(); free(l); } lists.free(); out.free();
+    if ok { return true; }
+    let sb = eb(); sb.add("Cannot create a consistent method resolution order (MRO) for bases ");
+    for i, b in items_t(t.bases) { format(sb, i > 0 ? ", " : "", utf((b as *Ty).name)); }
+    err(&x_type);
+    return false;
+}
+// The class `name` with these bases (a tuple) and what its body left in ns. kw: further words of the class statement
+fn class_new(meta: *Ty, name: V, bases0: V, ns: *Dict, kw: *Dict) -> V {
+    let bases = TU(bases0).n == 0 ? tup1(&ty_object as V) : bases0;
+    let t = gc_alloc(K.Type, sizeof(Ty)) as *Ty;
+    t.o.ty = meta; t.meta = meta; t.name = name; t.qual = name; t.fl = Tf.Heap; t.bases = TU(bases); t.kind = K.Inst;
+    let bs = items_t(TU(bases));
+    var main = bs[0] as *Ty;
+    for i, b in bs {
+        if !is_type(b) { throw(&x_type, "metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases"); return null; }
+        let bt = b as *Ty;
+        for k in 0..i { if bs[k] == b { format(eb(), "duplicate base class ", utf(bt.name)); return err(&x_type); } }
+        if (bt.fl & Tf.Final) != 0 { format(eb(), "type '", utf(bt.name), "' is not an acceptable base type"); return err(&x_type); }
+        t.fl |= bt.fl & (Tf.SetAttr | Tf.GetAttr | Tf.GetAll | Tf.Exc | Tf.Slots | Tf.New);
+        if bt.kind != K.Inst {
+            if t.kind != K.Inst && t.kind != bt.kind { throw(&x_type, "multiple bases have instance lay-out conflict"); return null; }
+            if t.kind == K.Inst { main = bt; }
+            t.kind = bt.kind;
+        }
+    }
+    t.base = main; t.make = main.make;
+    if !_mro(t) { return null; }
+    t.dict = dict_copy(ns);
+    let q = dict_name(t.dict, nm[N.qualname]); if q != null { t.qual = q.val; dict_drop(t.dict, q); }
+    t.mod_ = dict_gets(ns, nm[N.module]);
+    let cc = dict_name(t.dict, nm[N.classcell]); if cc != null { (cc.val as *PCell).v = t as V; dict_drop(t.dict, cc); }
+    // __new__, __init_subclass__ and __class_getitem__ are static or class methods without being told
+    _wrap(t, N.new_, K.Static); _wrap(t, N.init_subclass, K.Class); _wrap(t, N.class_getitem, K.Class);
+    var i = 0; loop { let e = dict_next(t.dict, &i); if e == null { break; } if is_str(e.key) { _flags_of(t, e.key); } }
+    if dict_gets(t.dict, nm[N.eq]) != null && dict_gets(t.dict, nm[N.hash]) == null { dict_sets(t.dict, nm[N.hash], none()); }
+    let slots = dict_gets(t.dict, nm[N.slots]);
+    if slots != null {
+        let l = is_str(slots) ? list_of([slots]) : list_from(slots);
+        if l == null { return null; }
+        for &x in list_items(l) { if !is_str(*x) { throw(&x_type, "__slots__ items must be strings, not 'int'"); return null; } *x = intern(*x); }
+        t.slots = tup_of(list_items(l));
+        var only = true; for m in items_t(t.mro) { let mt = m as *Ty; if (mt.fl & Tf.Heap) != 0 && mt.slots == null { only = false; } }
+        if only { t.fl |= Tf.Slots; }
+    } else { t.fl &= ~Tf.Slots; }
+    _forget();
+    i = 0;
+    loop {                                        // __set_name__ of what stands in it
+        let e = dict_next(t.dict, &i);
+        if e == null { break; }
+        if !small(e.val) && e.val.kind == K.Prop && (e.val as *Prop).name == null { (e.val as *Prop).name = e.key; }
+        if is_k(e.val, K.Inst) { let f = method(e.val, N.set_name); if f != null { let base = t.dict.e; if call3(f, e.val, t as V, e.key) == null { note_set_name(e.val, e.key, t); return null; } if t.dict.e != base { break; } } }
+    }
+    // tell the parents
+    for k in 1..t.mro.n {
+        let f = dict_gets((tup(t.mro)[k] as *Ty).dict, nm[N.init_subclass]);
+        if f == null { continue; }
+        let g = is_k(f, K.Class) ? (f as *Prop).get : f;
+        if call_dict(g, [t as V], kw) == null { return null; }
+        return t as V;
+    }
+    if kw != null && kw.n > 0 { format(eb(), utf(t.name), ".__init_subclass__() takes no keyword arguments"); return err(&x_type); }
+    return t as V;
+}
+fn note_set_name(v: V, key: V, t: *Ty) {}
+fn wrap(kind: i32, f: V) -> V { let p = new_ob(kind == K.Static ? &ty_static : &ty_class, kind, sizeof(Prop)) as *Prop; p.get = f; return p as V; }
+fn _wrap(t: *Ty, which: i32, kind: i32) { let e = dict_name(t.dict, nm[which]); if e != null && is_k(e.val, K.Func) { e.val = wrap(kind, e.val); } }
+
+// ---- built-in functions ---------------------------------------------------------------------------------------------------------------
+fn native_new(name: str, f: NF, spec: str) -> *Native {
+    let n = new_ob(&ty_native, K.Native, sizeof(Native)) as *Native;
+    n.name = intern_lit(name); n.f = f; n.spec = spec;
+    var i = 0; var only = false; var lo = 0; var hi = 0; var opts = 0;
+    while i < spec.len {
+        if spec[i] == ' ' || spec[i] == '/' { i++; continue; }
+        if spec[i] == '|' { only = true; i++; continue; }
+        if spec[i] == '*' { if i + 1 < spec.len && spec[i + 1] == '*' { n.any = true; i += 2; } else { n.many = true; i++; } continue; }
+        while i < spec.len && spec[i] != ' ' && spec[i] != '?' { i++; }
+        let maybe = i < spec.len && spec[i] == '?';
+        if maybe { i++; }
+        if only { opts++; } else { hi++; if !maybe { lo++; } }
+    }
+    n.lo = lo; n.hi = hi; n.opts = opts; n.plain = !n.many && !n.any && opts == 0;
+    return n;
+}
+fn def(t: *Ty, name: str, f: NF, spec: str) { let n = native_new(name, f, spec); n.owner = t; n.o.ty = &ty_descr; dict_sets(t.dict, n.name, n as V); }
+fn def_static(t: *Ty, name: str, f: NF, spec: str) { dict_sets(t.dict, intern_lit(name), wrap(K.Static, native_new(name, f, spec) as V)); }
+fn def_class(t: *Ty, name: str, f: NF, spec: str) { let n = native_new(name, f, spec); dict_sets(t.dict, intern_lit(name), wrap(K.Class, n as V)); }
+fn def_get(t: *Ty, name: str, f: NF) { let p = new_ob(&ty_prop, K.Prop, sizeof(Prop)) as *Prop; let n = native_new(name, f, "self"); p.get = n as V; p.name = n.name; dict_sets(t.dict, n.name, p as V); }
+fn def_make(t: *Ty, f: NF, spec: str) { let n = native_new("", f, spec); n.name = t.name; t.make = n; }      // called with the class first
+fn def_in(d: *Dict, name: str, f: NF, spec: str) { let n = native_new(name, f, spec); dict_sets(d, n.name, n as V); }

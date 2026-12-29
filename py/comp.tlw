@@ -1,0 +1,911 @@
+// The tree into instructions (py/code.tlw).
+import "py/scope.tlw";
+import "py/code.tlw";
+
+struct Label { at: i32, refs: Vec<i32> }
+enum Hold { Loop, Finally, With, Catch }          // what stands around a statement and has to be left in order
+struct Around { kind: i32, reg: i32, brk: *Label, go: *Label, node: *Nd, trap: *Guard }
+struct Guard { from: i32, on: bool, start: Vec<i32> }           // a protected stretch: may have gaps. start: from, to, from, to …
+struct G {
+    up: *G, sc: *Scope, code: *Code, ops: Vec<u32>, ks: Vec<V>, kmap: Map<V, i32>, pos: Vec<Pos>, traps: Vec<Trap>, top: i32, high: i32, nlocals: i32, around: Vec<Around>,
+    sure: [8]u32, last: i32, dead: bool, show: bool, simple: bool
+}
+var _file: V; var _src: *Src; var _oops: *Mistake;
+fn _err(n: *Nd, msg: str) { if !_oops.on { *_oops = Mistake { on: true, line: n.line, col: n.col, eline: n.eline, ecol: n.ecol, msg: str_v(msg) }; } }
+
+// ---- writing ----------------------------------------------------------------------------------------------------------------------
+fn _here(g: *G) -> i32 { return g.ops.len; }
+fn _word(g: *G, w: i32) { g.ops.push(w as u32); }
+fn _op(g: *G, op: i32, a: i32, b: i32, c: i32) { g.last = g.ops.len; g.ops.push((op | (a & 255) << 8 | (b & 255) << 16 | c << 24) as u32); }
+fn _opk(g: *G, op: i32, a: i32, k: i32) { g.last = g.ops.len; g.ops.push((op | (a & 255) << 8 | k << 16) as u32); }
+fn _at(g: *G, n: *Nd) {                           // what follows belongs to n
+    let p = Pos { at: g.ops.len, line: n.line, col: min(n.col, 32000), end: n.eline == n.line ? min(n.ecol, 32000) : -1, a: 0, b: 0 };
+    _pos(g, p);
+}
+fn _at_op(g: *G, n: *Nd, a: i32, b: i32) { _pos(g, Pos { at: g.ops.len, line: n.line, col: min(n.col, 32000), end: n.eline == n.line ? min(n.ecol, 32000) : -1, a: min(a, 32000), b: min(b, 32000) }); }
+fn _pos(g: *G, p: Pos) {
+    if g.pos.len > 0 { let l = g.pos.last(); if l.line == p.line && l.col == p.col && l.end == p.end && l.a == p.a && l.b == p.b { return; } if l.at == p.at { *l = p; return; } }
+    g.pos.push(p);
+}
+fn _k(g: *G, v: V) -> i32 {                       // the place of a constant
+    let known = small(v) || v.kind == K.None || v.kind == K.Bool || is_str(v) && (v.fl & Fl.Interned) != 0;
+    if known { let p = g.kmap.get(v); if p != null { return *p; } g.kmap.put(v, g.ks.len); }
+    g.ks.push(v);
+    return g.ks.len - 1;
+}
+fn _tmp(g: *G) -> i32 { let r = g.top; g.top++; if g.top > g.high { g.high = g.top; } if r > 250 { g.top = 200; _too_big(); } return r; }
+fn _too_big() { if !_oops.on { *_oops = Mistake { on: true, line: 1, msg: str_v("too many local variables, or an expression that is too large") }; } }
+fn _take(g: *G, n: i32) -> i32 { let r = g.top; for i in 0..n { let x = _tmp(g); } return r; }
+fn _jump(g: *G, l: *Label) { l.refs.push(g.ops.len); g.ops.push(B.Jmp as u32); }                 // Jmp
+fn _ref(g: *G, l: *Label) { l.refs.push(g.ops.len); g.ops.push(0); }                              // the word [off]
+fn _mark(g: *G, l: *Label) { l.at = g.ops.len; _patch(g, l); l.refs.free(); }
+fn _patch(g: *G, l: *Label) {
+    for r in l.refs.items() { let w = g.ops.data + r; if (*w & 255) as i32 == B.Jmp { *w = (B.Jmp | (l.at - r) << 8) as u32; } else { *w = (l.at - r) as u32; } }
+    l.refs.clear();
+}
+fn _back(g: *G, at0: i32) -> i32 { return at0 - g.ops.len; }                                       // for a jump to a known place: the next word
+// which variables are certainly bound
+fn _is_sure(g: *G, r: i32) -> bool { return (g.sure[r >> 5] >> (r & 31) & 1) != 0; }
+fn _set_sure(g: *G, r: i32) { g.sure[r >> 5] = g.sure[r >> 5] | (1 as u32 << (r & 31)); }
+fn _un_sure(g: *G, r: i32) { g.sure[r >> 5] = g.sure[r >> 5] & ~(1 as u32 << (r & 31)); }
+struct Sure { w: [8]u32 }
+fn _save(g: *G, s: *Sure) { s.w = g.sure; }
+fn _load(g: *G, s: *Sure) { g.sure = s.w; }
+fn _both(g: *G, s: *Sure) { for i in 0..8 { g.sure[i] = g.sure[i] & s.w[i]; } }
+
+// ---- names -------------------------------------------------------------------------------------------------------------------------
+fn _get(g: *G, sc: *Scope, n: *Nd, name0: V, d: i32) {            // the value of a name into d
+    let name = mangle(sc, name0); var r = 0;
+    match where_is_name(sc, name, &r) {
+        Where.Reg => { if !_is_sure(g, r) { _at(g, n); _op(g, B.Check, r, 0, 0); _word(g, _k(g, name)); } if r != d { _op(g, B.Mov, d, r, 0); } }
+        Where.Cell => { _at(g, n); _op(g, B.LoadC, d, r, 0); _maybe_name(g, name); }
+        Where.Free => { _at(g, n); if host(sc).kind == S.Class { _opk(g, B.ClassF, d, r); _word(g, _k(g, name)); } else { _opk(g, B.LoadF, d, r); } }
+        Where.Global => { _at(g, n); _op(g, B.LoadG, d, 0, 0); _word(g, _k(g, name)); _word(g, 0); _word(g, 0); }
+        else => { _at(g, n); _op(g, B.LoadN, d, 0, 0); _word(g, _k(g, name)); }
+    }
+}
+fn _maybe_name(g: *G, name: V) {}
+fn _set(g: *G, sc: *Scope, n: *Nd, name0: V, s: i32) {            // register s into a name
+    let name = mangle(sc, name0); var r = 0;
+    match where_is_name(sc, name, &r) {
+        Where.Reg => { if r != s { _op(g, B.Mov, r, s, 0); } let v = _own(sc, name); if v == null || (v.fl & Vf.Dropped) == 0 { _set_sure(g, r); } }
+        Where.Cell => _op(g, B.StoreC, s, r, 0), Where.Free => _opk(g, B.StoreF, s, r),
+        Where.Global => { _at(g, n); _op(g, B.StoreG, s, 0, 0); _word(g, _k(g, name)); _word(g, 0); _word(g, 0); }
+        else => { _op(g, B.StoreN, s, 0, 0); _word(g, _k(g, name)); }
+    }
+}
+fn _own(sc: *Scope, name: V) -> *Var { var s = sc; loop { let v = s.vars.find(name, null); if v != null && (v.fl & Vf.Bound) != 0 { return v; } if s.kind != S.Comp { return v; } s = s.up; } }
+fn _del(g: *G, sc: *Scope, n: *Nd, name0: V) {
+    let name = mangle(sc, name0); var r = 0;
+    _at(g, n);
+    match where_is_name(sc, name, &r) {
+        Where.Reg => { _op(g, B.DelL, r, 0, 0); _word(g, _k(g, name)); _un_sure(g, r); }
+        Where.Cell => _op(g, B.DelC, 0, r, 0), Where.Free => _opk(g, B.DelF, 0, r),
+        Where.Global => { _op(g, B.DelG, 0, 0, 0); _word(g, _k(g, name)); _word(g, 0); _word(g, 0); }
+        else => { _op(g, B.DelN, 0, 0, 0); _word(g, _k(g, name)); }
+    }
+}
+
+// ---- expressions ---------------------------------------------------------------------------------------------------------------------
+fn _rv(g: *G, sc: *Scope, n: *Nd) -> i32 {        // the value in some register: the variable's own, if it is one
+    if n.k == A.Name && !host(sc).walrus {
+        var r = 0; let name = mangle(sc, n.s);
+        if where_is_name(sc, name, &r) == Where.Reg { if !_is_sure(g, r) { _at(g, n); _op(g, B.Check, r, 0, 0); _word(g, _k(g, name)); } return r; }
+    }
+    let t = _tmp(g);
+    _ex(g, sc, n, t);
+    return t;
+}
+fn _small_const(n: *Nd, lo: i32, hi: i32, out: *i32) -> bool { if n.k != A.Const || !small(n.s) { return false; } let i = iv(n.s); *out = i; return i >= lo && i <= hi; }
+fn _load_const(g: *G, v: V, d: i32) {
+    if small(v) && iv(v) >= -32768 && iv(v) <= 32767 { _opk(g, B.LoadI, d, iv(v) & 0xFFFF); return; }
+    let k = _k(g, v);
+    if k > 65535 { _too_big(); }
+    _opk(g, B.LoadK, d, k);
+}
+fn _fold(n: *Nd) -> V {                           // the value of a small sum of constants, or null
+    if n.k == A.Const { return n.s; }
+    if n.k == A.Bin && n.n != Op.MatMul {
+        let a = _fold(n.a); if a == null { return null; } let b = _fold(n.b); if b == null || !is_num(a) || !is_num(b) || is_k(a, K.Bool) || is_k(b, K.Bool) { return null; }
+        if (n.n == Op.Div || n.n == Op.FloorDiv || n.n == Op.Mod || n.n == Op.Pow) && truth(b) == 0 { return null; }
+        if n.n == Op.Pow && (!small(b) || iv(b) > 64 || iv(b) < 0) || n.n == Op.Shl && (!small(b) || iv(b) > 64 || iv(b) < 0) || n.n == Op.Shr && int_neg_any(b) { return null; }
+        let r = binary(n.n, a, b, false);
+        if r == null { vm_exc = null; return null; }
+        if !small(r) && r.kind == K.Int && abs((r as *Int).n) > 4 { return null; }
+        return r;
+    }
+    return null;
+}
+fn int_neg_any(v: V) -> bool { return !is_int(v) || int_neg(v); }
+fn _simple(n: *Nd) -> bool {                      // is d written only when everything else is done?
+    match n.k { A.Name, A.Const, A.Bin, A.Un, A.Call, A.Attr, A.Index, A.Lambda, A.Slice => return true, A.Compare => return n.b.next == null, else => return false, }
+}
+fn _into(g: *G, sc: *Scope, n: *Nd, d: i32) {     // into a variable's register, which the expression itself may still read
+    if _simple(n) && !host(sc).walrus { _ex(g, sc, n, d); return; }
+    let m = g.top; let t = _tmp(g);
+    _ex(g, sc, n, t); _op(g, B.Mov, d, t, 0);
+    g.top = m;
+}
+fn _ex(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    if _oops.on { return; }
+    if deep() { _err(n, "too many nested parentheses"); return; }
+    let m = g.top;
+    match n.k {
+        A.Name => _get(g, sc, n, n.s, d),
+        A.Const => _load_const(g, n.s, d),
+        A.Bin => _bin(g, sc, n, d),
+        A.Un => {
+            let r = _rv(g, sc, n.a);
+            _at(g, n); _op(g, n.n == Un.Neg ? B.Neg as i32 : n.n == Un.Pos ? B.Pos as i32 : n.n == Un.Not ? B.Not as i32 : B.Invert as i32, d, r, 0);
+        }
+        A.Compare => _compare(g, sc, n, d),
+        A.Bool => {
+            var done: Label;
+            for var x = n.a; x != null; x = x.next {
+                _ex(g, sc, x, d);
+                if x.next != null { _at(g, x); _op(g, n.n == T.And ? B.JF as i32 : B.JT as i32, d, 0, 0); _ref(g, &done); }
+            }
+            _mark(g, &done);
+        }
+        A.If_ => {
+            var no: Label; var done: Label; var s: Sure;
+            _cond(g, sc, n.a, false, &no); _save(g, &s);
+            _ex(g, sc, n.b, d); _jump(g, &done); _load(g, &s);
+            _mark(g, &no); _ex(g, sc, n.c, d); _load(g, &s);
+            _mark(g, &done);
+        }
+        A.Call => _call(g, sc, n, d),
+        A.Attr => { let r = _rv(g, sc, n.a); _at(g, n); _op(g, B.GetAttr, d, r, 0); _attr_words(g, mangle(sc, n.s)); }
+        A.Index => {
+            let r = _rv(g, sc, n.a); var i = 0;
+            if _small_const(n.b, -128, 127, &i) { _index_pos(g, n); _op(g, B.GetItemI, d, r, i); }
+            else { let k = _rv(g, sc, n.b); _index_pos(g, n); _op(g, B.GetItem, d, r, k); }
+        }
+        A.Slice => {
+            if (n.a == null || n.a.k == A.Const) && (n.b == null || n.b.k == A.Const) && (n.c == null || n.c.k == A.Const) {
+                let s = new_ob(&ty_slice, K.Slice, sizeof(Slice)) as *Slice; s.a = n.a == null ? none() : n.a.s; s.b = n.b == null ? none() : n.b.s; s.step = n.c == null ? none() : n.c.s;
+                _load_const(g, s as V, d);
+            } else {
+                let r = _take(g, 3);
+                _part(g, sc, n.a, r); _part(g, sc, n.b, r + 1); _part(g, sc, n.c, r + 2);
+                _op(g, B.Slice, d, r, 0);
+            }
+        }
+        A.List, A.Tuple, A.Set => _display(g, sc, n, d),
+        A.Dict => {
+            var first = true; let r = _take(g, 32); var k = 0; let t = _tmp(g);
+            for var x = n.a; x != null; x = x.next {
+                if x.a == null || k == 16 {
+                    if first { _op(g, B.Dict, t, r, k); first = false; } else { for q in 0..k { _op(g, B.DictSet, t, r + q * 2, r + q * 2 + 1); } }
+                    k = 0;
+                }
+                if x.a == null { _ex(g, sc, x.b, r); _at(g, x.b); _op(g, B.DictMore, t, r, 0); continue; }
+                _ex(g, sc, x.a, r + k * 2); _ex(g, sc, x.b, r + k * 2 + 1); _at(g, x.a); k++;
+            }
+            _at(g, n);
+            if first { _op(g, B.Dict, d, r, k); } else { for q in 0..k { _op(g, B.DictSet, t, r + q * 2, r + q * 2 + 1); } _op(g, B.Mov, d, t, 0); }
+        }
+        A.ListComp, A.SetComp, A.DictComp => {
+            let l = _tmp(g);
+            _op(g, n.k == A.ListComp ? B.List as i32 : n.k == A.SetComp ? B.Set as i32 : B.Dict as i32, l, 0, 0);
+            _comp_loop(g, sc, n, n.sc, n.c, l, -1);
+            _op(g, B.Mov, d, l, 0);
+        }
+        A.GenExp => {
+            let f = _take(g, 5);
+            _function(g, sc, n, f, null, null);
+            let r = _rv(g, sc, n.c.b); _at(g, n.c.b); _op(g, B.Iter, f + 4, r, 0);
+            _at(g, n); _op(g, B.Call, f, 1, d);
+        }
+        A.Lambda => { let f = _take(g, 4); _function_with(g, sc, n, f); if f != d { _op(g, B.Mov, d, f, 0); } }
+        A.Joined => {
+            var k = 0; var count0 = count(n.a);
+            if count0 == 0 { _load_const(g, str_empty, d); g.top = m; return; }
+            let base = g.top; let most = 40; var joined = false;
+            for var x = n.a; x != null; x = x.next {
+                let r = _tmp(g);
+                if x.k == A.Const { _load_const(g, x.s, r); } else { _piece(g, sc, x, r); }
+                k++;
+                if k == most && x.next != null { _op(g, B.Join, base, base, k); g.top = base + 1; k = 1; joined = true; }
+            }
+            if count0 == 1 && n.a.k == A.Fmt { _op(g, B.Mov, d, base, 0); } else { _op(g, B.Join, d, base, k); }
+        }
+        A.Fmt => { let r = _tmp(g); _piece(g, sc, n, r); _op(g, B.Mov, d, r, 0); }
+        A.Walrus => { let t = _tmp(g); _ex(g, sc, n.b, t); var h = sc; while h.kind == S.Comp || h.kind == S.Func && h.node.k == A.GenExp { h = h.up; } _set(g, sc, n.a, n.a.s, t); _op(g, B.Mov, d, t, 0); }
+        A.Yield => {
+            let t = _tmp(g);
+            if n.a == null { _load_const(g, none(), t); } else { _ex(g, sc, n.a, t); }
+            _at(g, n); _op(g, B.Yield, d, t, 0);
+        }
+        A.YieldFrom => { let t = _tmp(g); let r = _rv(g, sc, n.a); _at(g, n); _op(g, B.Iter, t, r, 1); _op(g, B.YieldFrom, d, t, 0); }
+        A.Star => _err(n, "can't use starred expression here"),
+        else => _err(n, "invalid syntax"),
+    }
+    g.top = m;
+}
+fn _index_pos(g: *G, n: *Nd) { if n.opb == 1 && n.a.eline == n.line && n.eline == n.line { _at_op(g, n, n.opa, n.ecol); } else { _at(g, n); } }
+fn _attr_words(g: *G, name: V) { _word(g, _k(g, name)); _word(g, 0); _word(g, 0); _word(g, 0); }
+fn _part(g: *G, sc: *Scope, n: *Nd, r: i32) { if n == null { _load_const(g, none(), r); } else { _ex(g, sc, n, r); } }
+fn _piece(g: *G, sc: *Scope, n: *Nd, r: i32) {    // {value!r:spec}
+    _ex(g, sc, n.a, r);
+    let c = n.n == 0 ? 0 : n.n == 'r' ? 1 : n.n == 's' ? 2 : 3; var s = 255;
+    if n.b != null { s = _tmp(g); if n.b.a != null && n.b.a.k == A.Const && n.b.a.next == null { _load_const(g, n.b.a.s, s); } else { _ex(g, sc, n.b, s); } }
+    _at(g, n); _op(g, B.Fmt, r, s, c);
+}
+fn _bin(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    let v = _fold(n);
+    if v != null { _load_const(g, v, d); return; }
+    let a = _rv(g, sc, n.a); var i = 0;
+    if _small_const(n.b, -128, 127, &i) {
+        let op = n.n == Op.Add ? B.AddI as i32 : n.n == Op.Sub ? B.SubI as i32 : n.n == Op.Mul ? B.MulI as i32 : i <= 0 ? 0 : n.n == Op.Mod ? B.ModI as i32 : n.n == Op.FloorDiv ? B.DivI as i32 : n.n == Op.And ? B.AndI as i32 : i > 30 ? 0 : n.n == Op.Shr ? B.ShrI as i32 : n.n == Op.Shl ? B.ShlI as i32 : 0;
+        if op != 0 { _at_op(g, n, n.opa, n.opb); _op(g, op, d, a, i); return; }
+    }
+    let b = _rv(g, sc, n.b);
+    _at_op(g, n, n.opa, n.opb); _op(g, B.Add + n.n, d, a, b);
+}
+fn _cmp_op(k: i32) -> i32 {
+    match k { T.Less => return B.Lt, T.LessEq => return B.Le, T.Greater => return B.Gt, T.GreaterEq => return B.Ge, T.EqEq => return B.Eq, T.NotEq => return B.Ne, T.Is => return B.Is, T.In => return B.In, else => return k == T.Is + 1000 ? B.IsNot as i32 : B.NotIn as i32, }
+}
+fn _compare(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    var a = _rv(g, sc, n.a); var done: Label; let one = n.b.next == null;
+    let t = one ? d : _tmp(g);
+    for var x = n.b; x != null; x = x.next {
+        let b = _rv(g, sc, x.a);
+        _at(g, n); _op(g, _cmp_op(x.n), t, a, b);
+        if x.next != null { _op(g, B.JF, t, 0, 0); _ref(g, &done); }
+        a = b;
+    }
+    if !one { _mark(g, &done); _op(g, B.Mov, d, t, 0); }
+}
+// Jumps to l if n is (not) true, else goes on
+fn _cond(g: *G, sc: *Scope, n: *Nd, sense: bool, l: *Label) {
+    if _oops.on { return; }
+    let m = g.top;
+    if n.k == A.Un && n.n == Un.Not { _cond(g, sc, n.a, !sense, l); return; }
+    if n.k == A.Const { let t = truth(n.s) == 1; if t == sense { _jump(g, l); } return; }
+    if n.k == A.Bool {
+        if (n.n == T.And) != sense { for var x = n.a; x != null; x = x.next { _cond(g, sc, x, sense, l); } }                    // and, jump if false: each may jump. or, if true: too
+        else { var on: Label; for var x = n.a; x != null; x = x.next { if x.next != null { _cond(g, sc, x, !sense, &on); } else { _cond(g, sc, x, sense, l); } } _mark(g, &on); }
+        return;
+    }
+    if n.k == A.Compare && n.b.next == null {
+        let a = _rv(g, sc, n.a); let x = n.b; let op = _cmp_op(x.n); let s = sense ? 1 : 0; var i = 0;
+        if (op == B.Is || op == B.IsNot) && x.a.k == A.Const && x.a.s == none() { _op(g, B.JNone, a, (op == B.Is) == sense ? 1 : 0, 0); _ref(g, l); g.top = m; return; }
+        if op <= B.Ne && _small_const(x.a, -16000, 16000, &i) { _at(g, n); _opk(g, B.JLtI + (op - B.Lt), a, (i << 1 | s) & 0xFFFF); _ref(g, l); g.top = m; return; }
+        let b = _rv(g, sc, x.a);
+        _at(g, n);
+        if op <= B.Ne { _op(g, B.JLt + (op - B.Lt), a, b, s); } else if op == B.Is || op == B.IsNot { _op(g, B.JIs, a, b, op == B.Is ? s : 1 - s); } else { _op(g, B.JIn, a, b, op == B.In ? s : 1 - s); }
+        _ref(g, l); g.top = m;
+        return;
+    }
+    let r = _rv(g, sc, n);
+    _at(g, n); _op(g, sense ? B.JT as i32 : B.JF as i32, r, 0, 0); _ref(g, l);
+    g.top = m;
+}
+fn _has_star(l: *Nd) -> bool { for var x = l; x != null; x = x.next { if x.k == A.Star { return true; } } return false; }
+fn _display(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    let many = count(n.a); var all = many > 0;
+    for var x = n.a; x != null; x = x.next { if x.k != A.Const { all = false; break; } }
+    if all && (n.k == A.Tuple || n.k == A.List && many > 2 || n.k == A.Set && many > 2) {          // only constants
+        let t = tup_new(many); var i = 0;
+        for var x = n.a; x != null; x = x.next { tup(t)[i] = x.s; i++; }
+        if n.k == A.Set { let f = _tmp(g); let s = set_from(t as V, &ty_frozenset); _op(g, B.Set, f, 0, 0); let u = _tmp(g); _load_const(g, s as V, u); _op(g, B.SetMore, f, u, 0); _op(g, B.Mov, d, f, 0); return; }
+        let k = _k(g, t as V); if k > 65535 { _too_big(); }
+        _opk(g, n.k == A.Tuple ? B.LoadK as i32 : B.ListT as i32, d, k);
+        return;
+    }
+    if n.k == A.Tuple && many == 0 { _load_const(g, tup_empty, d); return; }
+    if many <= 30 && !_has_star(n.a) {
+        let r = _take(g, many); var i = 0;
+        for var x = n.a; x != null; x = x.next { _ex(g, sc, x, r + i); i++; }
+        _at(g, n); _op(g, n.k == A.List ? B.List as i32 : n.k == A.Tuple ? B.Tuple as i32 : B.Set as i32, d, r, many);
+        return;
+    }
+    let l = _tmp(g); let set = n.k == A.Set; var k = 0; let r = _take(g, 30);
+    _op(g, set ? B.Set as i32 : B.List as i32, l, 0, 0);
+    for var x = n.a; x != null; x = x.next {
+        if (x.k == A.Star || k == 30) && k > 0 { if set { for i in 0..k { _op(g, B.SetAdd, l, r + i, 0); } } else { _op(g, B.ListAdd, l, r, k); } k = 0; }
+        if x.k == A.Star { _ex(g, sc, x.a, r); _at(g, x.a); _op(g, set ? B.SetMore as i32 : B.Extend as i32, l, r, 0); continue; }
+        _ex(g, sc, x, r + k); k++;
+    }
+    if set { for i in 0..k { _op(g, B.SetAdd, l, r + i, 0); } } else if k > 0 { _op(g, B.ListAdd, l, r, k); }
+    _op(g, n.k == A.Tuple ? B.ListTup as i32 : B.Mov as i32, d, l, 0);
+}
+fn _call(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    var plain = 0; var named = 0; var star = false;
+    for var x = n.b; x != null; x = x.next { if x.k == A.Star || x.k == A.Double { star = true; } else if x.k == A.Keyword { named++; } else { plain++; } }
+    if n.b == null && n.a.k == A.Name && text_is(n.a.s, "super") && _super(g, sc, n, d) { return; }
+    let f = _take(g, 4);
+    if star || plain + named > 60 {
+        _ex(g, sc, n.a, f);
+        let l = _take(g, 2); let r = _tmp(g); let kw = l + 1; var some = false;
+        if plain == 0 && _one_star(n.b) { _ex(g, sc, n.b.a, l); } else {
+            _op(g, B.List, l, 0, 0);
+            for var x = n.b; x != null; x = x.next {
+                if x.k == A.Star { _ex(g, sc, x.a, r); _at(g, x.a); _op(g, B.Extend, l, r, 1); } else if x.k != A.Keyword && x.k != A.Double { _ex(g, sc, x, r); _op(g, B.Push, l, r, 0); }
+            }
+        }
+        for var x = n.b; x != null; x = x.next {
+            if x.k != A.Keyword && x.k != A.Double { continue; }
+            if !some { _op(g, B.Dict, kw, 0, 0); some = true; }
+            if x.k == A.Keyword { let k = _tmp(g); _load_const(g, x.s, k); _ex(g, sc, x.a, r); _op(g, B.DictSet, kw, k, r); g.top = k; } else { _ex(g, sc, x.a, r); _at(g, n); _op(g, B.KwMore, kw, r, f); }
+        }
+        if !some { _op(g, B.NewCell, kw, 1, 0); }
+        _at(g, n); _op(g, B.CallX, f, 0, d);
+        return;
+    }
+    let meth = n.a.k == A.Attr && named == 0;
+    if meth {
+        let o = _rv(g, sc, n.a.a);
+        _at(g, n.a); _op(g, B.LoadMeth, f, o, 0); _attr_words(g, mangle(sc, n.a.s));
+        if g.top > f + 4 { g.top = f + 4; }
+        let s = _tmp(g);
+    } else { _ex(g, sc, n.a, f); }
+    var k = 0; let r = _take(g, plain + named);
+    for var x = n.b; x != null; x = x.next { if x.k != A.Keyword { _ex(g, sc, x, r + k); k++; } }
+    if named > 0 {
+        let names = tup_new(named); var i = 0;
+        for var x = n.b; x != null; x = x.next { if x.k == A.Keyword { _ex(g, sc, x.a, r + k); k++; tup(names)[i] = mangle(sc, x.s); i++; } }
+        _at(g, n); _opk(g, B.KwNames, 0, _k(g, names as V));
+    }
+    _at(g, n); _op(g, meth ? B.CallM as i32 : B.Call as i32, f, plain + named, d);
+}
+fn _one_star(l: *Nd) -> bool { var n = 0; for var x = l; x != null; x = x.next { if x.k == A.Star { n++; } else if x.k != A.Keyword && x.k != A.Double { return false; } } return n == 1 && l.k == A.Star; }
+fn _super(g: *G, sc: *Scope, n: *Nd, d: i32) -> bool {
+    let h = host(sc); var r = 0;
+    if h.kind != S.Func || h.node.k == A.GenExp || h.vars.find(n.a.s, null) != null && (h.vars.find(n.a.s, null).fl & Vf.Bound) != 0 { return false; }
+    let first = h.node.a.a;
+    if first == null || first.n > 2 { return false; }
+    let v = h.vars.find(mangle(h, first.s), null);
+    let w = where_is_name(sc, nm[N.class_], &r);
+    if w != Where.Free { return false; }
+    let c = _tmp(g); _opk(g, B.LoadF, c, r);
+    _at(g, n); _op(g, B.Super, d, c, v.reg); _word(g, (v.fl & Vf.Shared) != 0 ? 1 : 0);
+    return true;
+}
+
+// ---- comprehensions --------------------------------------------------------------------------------------------------------------------
+// The loops of n (scope sc) from clause c on; the innermost puts the element into register l, or yields it (l = -1). it: the iterator of the first is there already
+fn _comp_loop(g: *G, up: *Scope, n: *Nd, sc: *Scope, c: *Nd, l: i32, it0: i32) {
+    if c == n.c && sc.kind == S.Comp {            // its variables get registers for the time being
+        for &e in sc.vars.entries() { if e.used && (e.val.fl & Vf.Bound) != 0 && (e.val.fl & (Vf.Global | Vf.Nonlocal)) == 0 { let r = _tmp(g); e.val.reg = r; _un_sure(g, r); _op(g, B.NewCell, r, (e.val.fl & Vf.Shared) != 0 ? 0 : 1, 0); } }
+    }
+    var it = it0;
+    if it < 0 { it = _tmp(g); let m = g.top; let r = _rv(g, c == n.c ? up : sc, c.b); _at(g, c.b); _op(g, B.Iter, it, r, 0); g.top = m; }
+    let v = _tmp(g); var next: Label; var s: Sure; _save(g, &s);
+    if c == n.c && sc.kind == S.Comp { for &e in sc.vars.entries() { if e.used && (e.val.fl & Vf.Shared) != 0 && (e.val.fl & Vf.Bound) != 0 && e.val.reg >= 0 {} } }
+    _jump(g, &next);
+    let body = _here(g);
+    var one = false;
+    if c.a.k == A.Name { var r = 0; if where_is_name(sc, mangle(sc, c.a.s), &r) == Where.Reg { one = true; _set_sure(g, r); _comp_body(g, up, n, sc, c, l, &next); _mark(g, &next); _at(g, c.b); _op(g, B.For, r, it, 0); _word(g, _back(g, body)); _load(g, &s); return; } }
+    _assign(g, sc, c.a, v);
+    _comp_body(g, up, n, sc, c, l, &next);
+    _mark(g, &next);
+    _at(g, c.b); _op(g, B.For, v, it, 0); _word(g, _back(g, body));
+    _load(g, &s);
+}
+fn _comp_body(g: *G, up: *Scope, n: *Nd, sc: *Scope, c: *Nd, l: i32, next: *Label) {
+    let m = g.top;
+    for var x = c.c; x != null; x = x.next { _cond(g, sc, x, false, next); }
+    if c.next != null { _comp_loop(g, up, n, sc, c.next, l, -1); g.top = m; return; }
+    if l < 0 { let r = _rv(g, sc, n.a); let t = _tmp(g); _at(g, n.a); _op(g, B.Yield, t, r, 0); }
+    else if n.k == A.DictComp { let k = _rv(g, sc, n.a); let v = _rv(g, sc, n.b); _at(g, n); _op(g, B.DictSet, l, k, v); }
+    else { let r = _rv(g, sc, n.a); _at(g, n.a); _op(g, n.k == A.ListComp ? B.Push as i32 : B.SetAdd as i32, l, r, 0); }
+    g.top = m;
+}
+
+// ---- assigning ----------------------------------------------------------------------------------------------------------------------------
+fn _assign(g: *G, sc: *Scope, n: *Nd, s: i32) {   // register s to a target
+    let m = g.top;
+    match n.k {
+        A.Name => _set(g, sc, n, n.s, s),
+        A.Attr => { let o = _rv(g, sc, n.a); _at(g, n); _op(g, B.SetAttr, o, s, 0); _attr_words(g, mangle(sc, n.s)); }
+        A.Index => { let o = _rv(g, sc, n.a); let k = _rv(g, sc, n.b); _index_pos(g, n); _op(g, B.SetItem, o, k, s); }
+        A.Star => _assign(g, sc, n.a, s),
+        A.Tuple, A.List => {
+            let many = count(n.a); var star = -1; var i = 0;
+            for var x = n.a; x != null; x = x.next { if x.k == A.Star { if star >= 0 { _err(n, "multiple starred expressions in assignment"); return; } star = i; } i++; }
+            let r = _take(g, many);
+            _at(g, n);
+            if star < 0 { _op(g, B.Unpack, r, s, many); } else { _op(g, B.UnpackX, r, s, star); _word(g, many - star - 1); }
+            i = 0;
+            for var x = n.a; x != null; x = x.next { _assign(g, sc, x, r + i); i++; }
+        }
+        else => _err(n, "cannot assign to this"),
+    }
+    g.top = m;
+}
+fn _name_reg(sc: *Scope, n: *Nd) -> i32 { var r = 0; if n.k == A.Name && where_is_name(sc, mangle(sc, n.s), &r) == Where.Reg { return r; } return -1; }
+fn _assign_all(g: *G, sc: *Scope, n: *Nd) {       // a = b = value
+    let t = n.a; let v = n.b;
+    if t.next == null {
+        let r = _name_reg(sc, t);
+        if r >= 0 { _into(g, sc, v, r); let w = _own(sc, mangle(sc, t.s)); if w == null || (w.fl & Vf.Dropped) == 0 { _set_sure(g, r); } return; }
+        if (t.k == A.Tuple || t.k == A.List) && v.k == A.Tuple && count(t.a) == count(v.a) && count(t.a) < 6 && !_has_star(t.a) && !_has_star(v.a) {        // a, b = b, a without a tuple
+            let k = count(t.a); let q = _take(g, k); var i = 0;
+            for var x = v.a; x != null; x = x.next { _ex(g, sc, x, q + i); i++; }
+            i = 0;
+            for var x = t.a; x != null; x = x.next { _assign(g, sc, x, q + i); i++; }
+            return;
+        }
+        let s = _rv(g, sc, v);
+        _assign(g, sc, t, s);
+        return;
+    }
+    let s = _tmp(g); _ex(g, sc, v, s);
+    for var x = t; x != null; x = x.next { _assign(g, sc, x, s); }
+}
+fn _aug(g: *G, sc: *Scope, n: *Nd) {
+    let t = n.a;
+    if t.k == A.Name {
+        let r = _name_reg(sc, t);
+        if r >= 0 { let a = _rv(g, sc, t); let v = _aug_value(g, sc, n); if v >= 0 { _aug_op(g, n, r, a == r ? r : a, v); } else { _aug_imm(g, n, r, r); } return; }
+        let a = _tmp(g); _get(g, sc, t, t.s, a);
+        let v = _aug_value(g, sc, n);
+        if v >= 0 { _aug_op(g, n, a, a, v); } else { _aug_imm(g, n, a, a); }
+        _set(g, sc, t, t.s, a);
+        return;
+    }
+    let o = _rv(g, sc, t.a); var k = -1;
+    if t.k == A.Index { k = _rv(g, sc, t.b); }
+    let a = _tmp(g);
+    if k >= 0 { _index_pos(g, t); _op(g, B.GetItem, a, o, k); } else { _at(g, t); _op(g, B.GetAttr, a, o, 0); _attr_words(g, mangle(sc, t.s)); }
+    let v = _aug_value(g, sc, n);
+    if v >= 0 { _aug_op(g, n, a, a, v); } else { _aug_imm(g, n, a, a); }
+    if k >= 0 { _index_pos(g, t); _op(g, B.SetItem, o, k, a); } else { _at(g, t); _op(g, B.SetAttr, o, a, 0); _attr_words(g, mangle(sc, t.s)); }
+}
+fn _aug_value(g: *G, sc: *Scope, n: *Nd) -> i32 { var i = 0; if (n.n == Op.Add || n.n == Op.Sub) && _small_const(n.b, -128, 127, &i) { return -1; } return _rv(g, sc, n.b); }
+fn _aug_imm(g: *G, n: *Nd, d: i32, a: i32) { _at_op(g, n, 0, 0); _op(g, n.n == Op.Add ? B.AddI as i32 : B.SubI as i32, d, a, iv(n.b.s)); _word_flag(g); }
+fn _word_flag(g: *G) {}
+fn _aug_op(g: *G, n: *Nd, d: i32, a: i32, b: i32) { _at_op(g, n, 0, 0); if n.n == Op.Add { _op(g, B.AddTo, d, a, b); } else { _op(g, B.Aug, d, a, b); _word(g, n.n); } }
+
+// ---- functions and classes -------------------------------------------------------------------------------------------------------------------
+fn _function_with(g: *G, sc: *Scope, n: *Nd, f: i32) {            // def or lambda, with defaults and annotations, into f (four registers)
+    let m = g.top; var defs: NdList; var i = 0;
+    var some = 0; for var x = n.a.a; x != null; x = x.next { if x.b != null && x.n < 2 { some++; } }
+    if some > 0 {
+        let r = _take(g, some);
+        for var x = n.a.a; x != null; x = x.next { if x.b != null && x.n < 2 { _ex(g, sc, x.b, r + i); i++; } }
+        _op(g, B.Tuple, f + 1, r, some);
+    } else { _op(g, B.NewCell, f + 1, 1, 0); }
+    g.top = m;
+    var kw = false;
+    for var x = n.a.a; x != null; x = x.next { if x.b != null && x.n == 3 { let r = _take(g, 2); if !kw { _op(g, B.Dict, f + 2, 0, 0); kw = true; } _load_const(g, mangle(sc, x.s), r); _ex(g, sc, x.b, r + 1); _op(g, B.DictSet, f + 2, r, r + 1); g.top = m; } }
+    if !kw { _op(g, B.NewCell, f + 2, 1, 0); }
+    var notes = false;
+    for var x = n.a.a; x != null; x = x.next { if x.a != null { let r = _take(g, 2); if !notes { _op(g, B.Dict, f + 3, 0, 0); notes = true; } _load_const(g, mangle(sc, x.s), r); _ex(g, sc, x.a, r + 1); _op(g, B.DictSet, f + 3, r, r + 1); g.top = m; } }
+    if n.d != null && n.k == A.Def { let r = _take(g, 2); if !notes { _op(g, B.Dict, f + 3, 0, 0); notes = true; } _load_const(g, intern_lit("return"), r); _ex(g, sc, n.d, r + 1); _op(g, B.DictSet, f + 3, r, r + 1); g.top = m; }
+    if !notes { _op(g, B.NewCell, f + 3, 1, 0); }
+    _make(g, sc, n, f);
+}
+fn _function(g: *G, sc: *Scope, n: *Nd, f: i32, a: *Nd, b: *Nd) { for i in 1..4 { _op(g, B.NewCell, f + i, 1, 0); } _make(g, sc, n, f); }
+fn _make(g: *G, sc: *Scope, n: *Nd, f: i32) {
+    let c = _compile(g, n.sc, n, sc);
+    if c == null { return; }
+    _at(g, n); _op(g, B.MkFunc, f, 0, 0); _word(g, _k(g, c as V));
+    let fr = &n.sc.free_;
+    _word(g, fr.len);
+    for i in 0..fr.len {
+        let name = fr.get(i).name; var r = 0;
+        if name == nm[N.class_] && host(sc).kind == S.Class && host(sc).wants_class { _word(g, host(sc).vars.find(name, null).reg); continue; }
+        let w = _cell_of(sc, name, &r);
+        _word(g, w == Where.Free ? 1000 + r : r);
+    }
+}
+fn _cell_of(sc: *Scope, name: V, r: *i32) -> i32 {               // as where_is_name, but a class's own name of that kind doesn't count
+    if host(sc).kind == S.Class { var s = sc; while s.kind == S.Comp { let v = s.vars.find(name, null); if v != null && (v.fl & Vf.Bound) != 0 { *r = v.reg; return Where.Cell; } s = s.up; } for i, v in host(sc).free_.items() { if v.name == name { *r = i; return Where.Free; } } }
+    return where_is_name(sc, name, r);
+}
+fn _doc(l: *Nd) -> V { return l != null && l.k == A.Expr && l.a.k == A.Const && is_str(l.a.s) ? l.a.s : null; }
+fn _qual(g: *G, sc: *Scope, name: V) -> V {
+    var t: Tx; let h = g == null ? null : host(sc);
+    if h != null && h.kind == S.Func { t.add(g.code.qual); t.lit(".<locals>."); } else if h != null && h.kind == S.Class { t.add(g.code.qual); t.ch('.'); }
+    t.add(name);
+    return t.done();
+}
+fn _compile(up: *G, sc: *Scope, n: *Nd, outer: *Scope) -> *Code { // the code of a scope
+    if _oops.on { return null; }
+    let c = new_ob(&ty_code, K.Code, sizeof(Code)) as *Code;
+    let g = new G { up: up, sc: sc, code: c };
+    let kind = n == null ? A.Pass as i32 : n.k;
+    c.name = kind == A.Pass ? intern_lit("<module>") : kind == A.Lambda ? intern_lit("<lambda>") : kind == A.GenExp ? intern_lit("<genexpr>") : n.s;
+    c.qual = _qual(up, outer, c.name); c.file = _file; c.src = _src; c.line = n == null ? 1 : n.line;
+    if kind == A.Def && n.c != null { c.line = min(c.line, n.c.line); }
+    // parameters, then the other variables
+    var names: Vec<V>;
+    if kind == A.Def || kind == A.Lambda {
+        for pass in [0, 3, 2, 4] {                // in the order of the registers: ordinary ones, those by name only, *args, **kw
+            for var x = n.a.a; x != null; x = x.next {
+                if x.n == pass || pass == 0 && x.n == 1 { let v = sc.vars.find(mangle(sc, x.s), null); v.reg = names.len; names.push(v.name); if pass == 0 { c.args++; if x.n == 0 { c.cells = TU(tup_of([vi(c.args)])); } } else if pass == 3 { c.kwonly++; } else { c.fl |= pass == 2 ? Cf.Star : Cf.Kw; } }
+            }
+        }
+    } else if kind == A.GenExp { let v = sc.vars.find(intern_lit(".0"), null); v.reg = 0; names.push(v.name); c.args = 1; }
+    let nparams = names.len;
+    if (c.fl & (Cf.Star | Cf.Kw)) == 0 && c.kwonly == 0 { c.fl |= Cf.Plain; }
+    if sc.kind == S.Func { for &e in sc.vars.entries() { if e.used && e.val.reg < 0 && (e.val.fl & Vf.Bound) != 0 && (e.val.fl & (Vf.Global | Vf.Nonlocal)) == 0 { e.val.reg = names.len; names.push(e.key); } } }
+    if names.len > 190 { _err(n, "too many local variables in one function (this Python has room for 190)"); }
+    g.nlocals = min(names.len, 200); g.top = g.nlocals; g.high = g.top;
+    c.vars = TU(tup_of(names.items())); c.nlocals = g.nlocals;
+    for i in 0..min(nparams, 200) { let v = sc.vars.find(names.get(i), null); if (v.fl & Vf.Dropped) == 0 { _set_sure(g, i); } }
+    if n != null { _at(g, n); }
+    if sc.kind == S.Func { for i in 0..g.nlocals { let v = sc.vars.find(names.get(i), null); if (v.fl & Vf.Shared) != 0 { _op(g, i < nparams ? B.MkCell as i32 : B.NewCell as i32, i, 0, 0); c.fl |= Cf.Boxes; } } }
+    names.free();
+    if sc.gen && kind != A.Pass { c.fl |= Cf.Gen; }
+    match kind {
+        A.Def => { c.doc = _doc(n.b); _body(g, sc, n.b); _op(g, B.RetNone, 0, 0, 0); }
+        A.Lambda => { let r = _rv(g, sc, n.b); _op(g, B.Ret, r, 0, 0); }
+        A.GenExp => { _comp_loop(g, outer, n, sc, n.c, -1, 0); _op(g, B.RetNone, 0, 0, 0); }
+        A.Class => {
+            c.fl |= Cf.Class;
+            let t = _tmp(g);
+            if sc.wants_class { let v = sc.vars.find(nm[N.class_], null); if v != null { v.reg = _tmp(g); _op(g, B.NewCell, v.reg, 0, 0); } }
+            _op(g, B.LoadG, t, 0, 0); _word(g, _k(g, nm[N.name])); _word(g, 0); _word(g, 0); _op(g, B.StoreN, t, 0, 0); _word(g, _k(g, nm[N.module]));
+            _load_const(g, c.qual, t); _op(g, B.StoreN, t, 0, 0); _word(g, _k(g, nm[N.qualname]));
+            c.doc = _doc(n.b); if c.doc != null { _load_const(g, c.doc, t); _op(g, B.StoreN, t, 0, 0); _word(g, _k(g, nm[N.doc])); }
+            _body(g, sc, n.b);
+            if sc.wants_class { let v = sc.vars.find(nm[N.class_], null); if v != null { _op(g, B.StoreN, v.reg, 0, 0); _word(g, _k(g, nm[N.classcell])); } }
+            _op(g, B.RetNone, 0, 0, 0);
+        }
+        else => { c.fl |= Cf.Module; }
+    }
+    if kind != A.Pass { _finish(g); return c; }
+    _g_top = g;
+    return c;
+}
+var _g_top: *G;
+fn _finish(g: *G) {
+    let c = g.code;
+    let r = raw_new(g.ops.len * 4); memcopy(r + 1, g.ops.data, g.ops.len * 4); c.ops = (r + 1) as *u32; c.nops = g.ops.len;
+    let k = arr_new(g.ks.len); memcopy(arr(k), g.ks.data, g.ks.len * 4); c.ks = arr(k); c.kn = g.ks.len;
+    let p = raw_new(g.pos.len * sizeof(Pos)); memcopy(p + 1, g.pos.data, g.pos.len * sizeof(Pos)); c.pos = (p + 1) as *Pos; c.npos = g.pos.len;
+    let t = raw_new(g.traps.len * sizeof(Trap)); memcopy(t + 1, g.traps.data, g.traps.len * sizeof(Trap)); c.traps = (t + 1) as *Trap; c.ntraps = g.traps.len;
+    c.regs = g.high + 1;
+    let f = tup_new(g.sc.free_.len); for i in 0..f.n { tup(f)[i] = g.sc.free_.get(i).name; } c.free_ = f;
+    g.ops.free(); g.ks.free(); g.kmap.free(); g.pos.free(); g.traps.free(); g.around.free();
+    free(g);
+}
+
+// ---- statements ---------------------------------------------------------------------------------------------------------------------------------
+fn _body(g: *G, sc: *Scope, l: *Nd) { for var x = l; x != null; x = x.next { if _oops.on { return; } _st(g, sc, x); } }
+fn _open(gd: *Guard, at0: i32) { gd.from = at0; gd.on = true; }
+fn _shut(gd: *Guard, at0: i32) { if gd.on && at0 > gd.from { gd.start.push(gd.from); gd.start.push(at0); } gd.on = false; }
+fn _trap(g: *G, gd: *Guard, go: i32, reg: i32) { for var i = 0; i < gd.start.len; i += 2 { g.traps.push(Trap { from: gd.start.get(i), to: gd.start.get(i + 1), go: go, reg: reg }); } gd.start.free(); }
+// Leaves everything down to (not including) the entry `to` of around: runs what finally has, ends with
+fn _leave(g: *G, sc: *Scope, to: i32) {
+    let all = g.around.len;
+    for var i = all - 1; i >= to; i-- {
+        let a = *g.around.at(i);
+        if a.trap != null { _shut(a.trap, _here(g)); }
+        g.around.len = i;                         // what runs now is outside of it
+        if a.kind == Hold.Finally { _body(g, sc, a.node); }
+        else if a.kind == Hold.With { _at(g, a.node); _op(g, B.WithEnd, a.reg, 0, 0); }
+        else if a.kind == Hold.Catch { _op(g, B.EndCatch, a.reg, 0, 0); }
+    }
+    g.around.len = all;
+}
+fn _again(g: *G, to: i32) { for i in to..g.around.len { let a = g.around.at(i); if a.trap != null { _open(a.trap, _here(g)); } } }
+fn _loop_at(g: *G) -> i32 { for var i = g.around.len - 1; i >= 0; i-- { if g.around.at(i).kind == Hold.Loop { return i; } } return -1; }
+fn _st(g: *G, sc: *Scope, n: *Nd) {
+    let m = g.top;
+    match n.k {
+        A.Expr => {
+            if n.a.k == A.Const && !g.show { return; }
+            let r = _rv(g, sc, n.a);
+            if g.show { _at(g, n); _op(g, B.Show, r, 0, 0); }
+        }
+        A.Assign => _assign_all(g, sc, n), A.Aug => _aug(g, sc, n),
+        A.Ann => {
+            if n.c != null { let one = Nd { k: A.Assign, a: n.a, b: n.c, line: n.line, col: n.col, eline: n.eline, ecol: n.ecol }; _assign_all(g, sc, &one); g.top = m; }
+            if n.a.k == A.Name && n.n == 1 && sc.kind != S.Func { let r = _rv(g, sc, n.b); _at(g, n.b); _op(g, B.Note, r, 0, 0); _word(g, _k(g, mangle(sc, n.a.s))); }
+        }
+        A.Pass => {}
+        A.Return => {
+            let busy = _needs_leave(g);
+            if n.a == null { if busy { _leave(g, sc, 0); } _op(g, B.RetNone, 0, 0, 0); if busy { _again(g, 0); } }
+            else if !busy { let r = _rv(g, sc, n.a); _op(g, B.Ret, r, 0, 0); }
+            else { let r = _tmp(g); _ex(g, sc, n.a, r); _leave(g, sc, 0); _op(g, B.Ret, r, 0, 0); _again(g, 0); }
+        }
+        A.Break, A.Continue => {
+            let i = _loop_at(g);
+            if i < 0 { _err(n, n.k == A.Break ? "'break' outside loop" : "'continue' not properly in loop"); return; }
+            _leave(g, sc, i + 1);
+            _jump(g, n.k == A.Break ? g.around.at(i).brk : g.around.at(i).go);
+            _again(g, i + 1);
+        }
+        A.If => {
+            var no: Label; var done: Label; var s: Sure;
+            _cond(g, sc, n.a, false, &no); _save(g, &s);
+            _body(g, sc, n.b);
+            if n.c == null { _mark(g, &no); _both(g, &s); }
+            else { var t: Sure; _jump(g, &done); _save(g, &t); _load(g, &s); _mark(g, &no); _body(g, sc, n.c); _mark(g, &done); if _ends(n.b) {} else if _ends(n.c) { _load(g, &t); } else { _both(g, &t); } }
+        }
+        A.While => {
+            var brk: Label; var go: Label; var s: Sure;
+            let always = n.a.k == A.Const && truth(n.a.s) == 1;
+            if !always { _jump(g, &go); }
+            _save(g, &s);
+            let top = _here(g);
+            g.around.push(Around { kind: Hold.Loop, brk: &brk, go: &go });
+            _body(g, sc, n.b);
+            g.around.len--;
+            _mark(g, &go); _load(g, &s);
+            if always { _op(g, B.LoadI, g.top, 0, 0); if g.top >= g.high { g.high = g.top + 1; } _op(g, B.JF, g.top, 0, 0); _word(g, _back(g, top)); } else { var up: Label; _cond(g, sc, n.a, true, &up); up.at = top; _patch(g, &up); up.refs.free(); }
+            _body(g, sc, n.d != null ? n.d : n.c);
+            _mark(g, &brk); if !always { _load(g, &s); }
+        }
+        A.For => {
+            var brk: Label; var go: Label; var s: Sure;
+            let it = _tmp(g); let v = _tmp(g);
+            let r = _rv(g, sc, n.b); _at(g, n.b); _op(g, B.Iter, it, r, 0); g.top = v + 1;
+            _save(g, &s);
+            _jump(g, &go);
+            let top = _here(g); let d = _name_reg(sc, n.a);
+            if d >= 0 { let w = _own(sc, mangle(sc, n.a.s)); if w == null || (w.fl & Vf.Dropped) == 0 { _set_sure(g, d); } } else { _assign(g, sc, n.a, v); }
+            g.around.push(Around { kind: Hold.Loop, brk: &brk, go: &go });
+            _body(g, sc, n.c);
+            g.around.len--;
+            _mark(g, &go);
+            _at(g, n.b); _op(g, B.For, d >= 0 ? d : v, it, 0); _word(g, _back(g, top));
+            _load(g, &s);
+            _body(g, sc, n.d);
+            _mark(g, &brk); _load(g, &s);
+        }
+        A.Def => {
+            let decos = count(n.c); let r = _take(g, decos * 5); var i = 0;
+            for var x = n.c; x != null; x = x.next { _ex(g, sc, x, r + i * 5); i++; }
+            let f = _take(g, 5);
+            _function_with(g, sc, n, f);
+            _decorate(g, n.c, r, decos, f);
+            _set(g, sc, n, n.s, f);
+        }
+        A.Class => _class(g, sc, n),
+        A.With => _with(g, sc, n, n.a),
+        A.Try => _try(g, sc, n),
+        A.Raise => {
+            if n.a == null { _at(g, n); _op(g, B.Raise, 0, 255, 0); }
+            else { let a = _rv(g, sc, n.a); let b = n.b == null ? 255 : _rv(g, sc, n.b); _at(g, n); _op(g, B.Raise, a, b, 1); }
+        }
+        A.Assert => {
+            if n.a.k == A.Tuple && n.a.a != null {}
+            var ok: Label; _cond(g, sc, n.a, true, &ok);
+            var r = 255; if n.b != null { r = _rv(g, sc, n.b); }
+            _at(g, n.a); _op(g, B.Assert, r, 0, 0); _mark(g, &ok);
+        }
+        A.Del => { for var x = n.a; x != null; x = x.next { _del_target(g, sc, x); } }
+        A.Import => {
+            for var x = n.a; x != null; x = x.next {
+                let r = _tmp(g); _at(g, n);
+                _op(g, B.Import, r, x.t != null ? 1 : 0, 0); _word(g, _k(g, x.s)); _word(g, 0); _word(g, 0);
+                _set(g, sc, x, x.t != null ? x.t : head_name(x.s), r); g.top = m;
+            }
+        }
+        A.ImportFrom => {
+            let r = _tmp(g); _at(g, n);
+            _op(g, B.Import, r, 1, 0); _word(g, _k(g, n.s == null ? str_empty : n.s)); _word(g, 1); _word(g, n.n);
+            if n.a == null { _op(g, B.ImportStar, r, 0, 0); g.top = m; return; }
+            for var x = n.a; x != null; x = x.next { let t = _tmp(g); _at(g, x); _op(g, B.ImportFrom, t, r, 0); _word(g, _k(g, x.s)); _set(g, sc, x, x.t != null ? x.t : x.s, t); g.top = t; }
+        }
+        A.Global, A.Nonlocal => {}
+        A.Match => _match(g, sc, n),
+        else => _err(n, "invalid syntax"),
+    }
+    g.top = m;
+}
+fn _ends(l: *Nd) -> bool { var x = l; if x == null { return false; } while x.next != null { x = x.next; } return x.k == A.Return || x.k == A.Raise || x.k == A.Break || x.k == A.Continue; }
+fn head_name(dotted: V) -> V { let t = txt(dotted); for i in 0..t.n { if at(t, i) == '.' { return intern(sub_v(t, 0, i)); } } return dotted; }
+fn _needs_leave(g: *G) -> bool { for &a in g.around.items() { if a.kind != Hold.Loop { return true; } } return false; }
+fn _del_target(g: *G, sc: *Scope, x: *Nd) {
+    let m = g.top;
+    match x.k {
+        A.Name => _del(g, sc, x, x.s),
+        A.Attr => { let o = _rv(g, sc, x.a); _at(g, x); _op(g, B.DelAttr, o, 0, 0); _word(g, _k(g, mangle(sc, x.s))); }
+        A.Index => { let o = _rv(g, sc, x.a); let k = _rv(g, sc, x.b); _index_pos(g, x); _op(g, B.DelItem, o, k, 0); }
+        else => { for var y = x.a; y != null; y = y.next { _del_target(g, sc, y); } }
+    }
+    g.top = m;
+}
+fn _decorate(g: *G, l: *Nd, r: i32, n: i32, f: i32) {            // f = d1(d2(f)); the decorators stand at r, r + 5 …
+    for var i = n - 1; i >= 0; i-- {
+        var x = l; for k in 0..i { x = x.next; }
+        _op(g, B.Mov, r + i * 5 + 4, f, 0);
+        _at(g, x); _op(g, B.Call, r + i * 5, 1, f);
+    }
+}
+fn _class(g: *G, sc: *Scope, n: *Nd) {
+    let decos = count(n.c); let r = _take(g, decos * 5); var i = 0;
+    for var x = n.c; x != null; x = x.next { _ex(g, sc, x, r + i * 5); i++; }
+    let f = _take(g, 5); let m = g.top;
+    _function(g, sc, n, f, null, null);
+    let l = _tmp(g); let t = _tmp(g);
+    _op(g, B.List, l, 0, 0); var kw = false;
+    for var x = n.a; x != null; x = x.next { if x.k == A.Star { _ex(g, sc, x.a, t); _at(g, x); _op(g, B.Extend, l, t, 0); } else if x.k != A.Keyword && x.k != A.Double { _ex(g, sc, x, t); _op(g, B.Push, l, t, 0); } }
+    _op(g, B.ListTup, f + 2, l, 0);
+    for var x = n.a; x != null; x = x.next {
+        if x.k == A.Keyword || x.k == A.Double { if !kw { _op(g, B.Dict, f + 3, 0, 0); kw = true; } _ex(g, sc, x.a, t); if x.k == A.Keyword { _load_const(g, x.s, l); _op(g, B.DictSet, f + 3, l, t); } else { _op(g, B.DictMore, f + 3, t, 0); } }
+    }
+    if !kw { _op(g, B.NewCell, f + 3, 1, 0); }
+    _load_const(g, n.s, f + 1);
+    g.top = m;
+    _at(g, n); _op(g, B.Class, f, 0, 0);
+    _decorate(g, n.c, r, decos, f);
+    _set(g, sc, n, n.s, f);
+}
+fn _with(g: *G, sc: *Scope, n: *Nd, it: *Nd) {
+    if it == null { _body(g, sc, n.b); return; }
+    let m = g.top; let w = _take(g, 2); let e = _take(g, 2);
+    let r = _rv(g, sc, it.a); _at(g, it.a); _op(g, B.With, w, r, 0);
+    _op(g, B.Try, e, 0, 0);
+    var gd: Guard; var done: Label; var s: Sure;
+    _open(&gd, _here(g));
+    if it.b != null { _assign(g, sc, it.b, w + 1); }
+    _save(g, &s);
+    g.around.push(Around { kind: Hold.With, reg: w, node: it.a, trap: &gd });
+    _with(g, sc, n, it.next);
+    g.around.len--;
+    _shut(&gd, _here(g));
+    _at(g, it.a); _op(g, B.WithEnd, w, 0, 0);
+    _jump(g, &done);
+    _trap(g, &gd, _here(g), e);
+    _op(g, B.Catch, e, 0, 0);
+    var good: Label; _at(g, it.a); _op(g, B.WithExc, w, e, 0); _ref(g, &good);
+    _op(g, B.Reraise, e, 0, 0);
+    _mark(g, &good); _op(g, B.EndCatch, e, 0, 0);
+    _mark(g, &done); _both(g, &s);
+    g.top = m;
+}
+fn _try(g: *G, sc: *Scope, n: *Nd) {
+    let m = g.top; var s: Sure;
+    if n.d != null {
+        let e = _take(g, 2); _op(g, B.Try, e, 0, 0);
+        var gd: Guard; var done: Label;
+        _save(g, &s);
+        _open(&gd, _here(g));
+        g.around.push(Around { kind: Hold.Finally, node: n.d, trap: &gd });
+        _try_except(g, sc, n);
+        g.around.len--;
+        _shut(&gd, _here(g));
+        var t: Sure; _save(g, &t);
+        _body(g, sc, n.d);
+        var u: Sure; _save(g, &u);
+        _jump(g, &done);
+        _trap(g, &gd, _here(g), e);
+        _load(g, &s); _op(g, B.Catch, e, 0, 0);
+        g.around.push(Around { kind: Hold.Catch, reg: e });
+        _body(g, sc, n.d);
+        g.around.len--;
+        _op(g, B.Reraise, e, 0, 0);
+        _mark(g, &done); _load(g, &u);
+    } else { _try_except(g, sc, n); }
+    g.top = m;
+}
+fn _try_except(g: *G, sc: *Scope, n: *Nd) {
+    if n.b == null { _body(g, sc, n.a); return; }
+    let m = g.top; let e = _take(g, 2); var gd: Guard; var done: Label; var s: Sure; var all: Sure;
+    _op(g, B.Try, e, 0, 0); _save(g, &s);
+    _open(&gd, _here(g));
+    g.around.push(Around { kind: Hold.Loop + 10, trap: &gd });                                      // only so that jumps out of it leave the guard
+    _body(g, sc, n.a);
+    g.around.len--;
+    _shut(&gd, _here(g));
+    _body(g, sc, n.c);
+    _save(g, &all);
+    _jump(g, &done);
+    _trap(g, &gd, _here(g), e);
+    _op(g, B.Catch, e, 0, 0);
+    g.around.push(Around { kind: Hold.Catch, reg: e });
+    var open = true;
+    for var h = n.b; h != null; h = h.next {
+        var next: Label;
+        _load(g, &s);
+        if h.a != null { let t = _rv(g, sc, h.a); _at(g, h.a); _op(g, B.JExc, e, t, 0); _ref(g, &next); g.top = e + 2; } else { open = false; }
+        if h.s != null { _set(g, sc, h, h.s, e); }
+        _body(g, sc, h.b);
+        if h.s != null { let t = _tmp(g); _load_const(g, none(), t); _set(g, sc, h, h.s, t); _del(g, sc, h, h.s); g.top = e + 2; }
+        _op(g, B.EndCatch, e, 0, 0);
+        if !_ends(h.b) { for i in 0..8 { all.w[i] = all.w[i] & g.sure[i]; } }
+        _jump(g, &done);
+        _mark(g, &next);
+    }
+    g.around.len--;
+    if open { _op(g, B.Reraise, e, 0, 0); }
+    _mark(g, &done); _load(g, &all);
+    g.top = m;
+}
+
+// ---- match -------------------------------------------------------------------------------------------------------------------------------------------
+fn _match(g: *G, sc: *Scope, n: *Nd) {
+    let v = _tmp(g); _ex(g, sc, n.a, v); var done: Label; var s: Sure; _save(g, &s);
+    for var c = n.b; c != null; c = c.next {
+        var no: Label; let m = g.top;
+        _load(g, &s);
+        if c.next != null && c.b == null && _always(c.a) { if c.a.k == A.PAs && c.a.s != null { format(eb(), "name capture '", utf(c.a.s), "' makes remaining patterns unreachable"); _err(c.a, eb_text()); } else { _err(c.a, "wildcard makes remaining patterns unreachable"); } return; }
+        _pat(g, sc, c.a, v, &no);
+        if c.b != null { _cond(g, sc, c.b, false, &no); }
+        _body(g, sc, c.c);
+        _jump(g, &done);
+        _mark(g, &no); g.top = m;
+    }
+    _mark(g, &done); _load(g, &s);
+}
+fn _always(p: *Nd) -> bool { return p.k == A.PAs && p.a == null || p.k == A.PAs && _always(p.a); }
+fn _pat(g: *G, sc: *Scope, p: *Nd, v: i32, no: *Label) {         // jumps to no if register v doesn't fit
+    let m = g.top;
+    match p.k {
+        A.PValue => { let r = _rv(g, sc, p.a); _at(g, p); _op(g, B.JEq, v, r, 0); _ref(g, no); }
+        A.PSame => { let r = _tmp(g); _load_const(g, p.s, r); _op(g, B.JIs, v, r, 0); _ref(g, no); }
+        A.PAs => { if p.a != null { _pat(g, sc, p.a, v, no); } if p.s != null { _set(g, sc, p, p.s, v); } }
+        A.POr => { var yes: Label; for var x = p.a; x != null; x = x.next { if x.next == null { _pat(g, sc, x, v, no); } else { var other: Label; _pat(g, sc, x, v, &other); _jump(g, &yes); _mark(g, &other); } } _mark(g, &yes); }
+        A.PSeq => {
+            let many = count(p.a); var star = -1; var i = 0;
+            for var x = p.a; x != null; x = x.next { if x.k == A.PStar { if star >= 0 { _err(p, "multiple starred expressions in sequence pattern"); } star = i; } i++; }
+            let t = _tmp(g);
+            _at(g, p); _op(g, B.Match, t, v, MatchOp.Seq); _word(g, star >= 0 ? (many - 1) << 1 | 1 : many << 1);
+            _op(g, B.JF, t, 0, 0); _ref(g, no);
+            let r = _take(g, many);
+            if star < 0 { _op(g, B.Unpack, r, v, many); } else { _op(g, B.UnpackX, r, v, star); _word(g, many - star - 1); }
+            i = 0;
+            for var x = p.a; x != null; x = x.next { if x.k == A.PStar { if x.s != null { _set(g, sc, x, x.s, r + i); } } else { _pat(g, sc, x, r + i, no); } i++; }
+        }
+        A.PMap => {
+            let t = _tmp(g); _at(g, p); _op(g, B.Match, t, v, MatchOp.Map); _word(g, 0); _op(g, B.JF, t, 0, 0); _ref(g, no);
+            let ks = _tmp(g); if p.s != null { _op(g, B.List, ks, 0, 0); }
+            for var x = p.a; x != null; x = x.next {
+                let r = _take(g, 2); _ex(g, sc, x.a, r); if p.s != null { _op(g, B.Push, ks, r, 0); }
+                _op(g, B.Match, r, v, MatchOp.Key); _word(g, 0);             // r = there?, r + 1 the value
+                _op(g, B.JF, r, 0, 0); _ref(g, no);
+                _pat(g, sc, x.b, r + 1, no);
+            }
+            if p.s != null { _op(g, B.Match, ks, v, MatchOp.Rest); _word(g, 0); _set(g, sc, p, p.s, ks); }
+        }
+        A.PClass => {
+            let np = count(p.b); let nk = count(p.c); let r = _take(g, max(2, np + nk + 1));
+            _ex(g, sc, p.a, r);
+            let names = tup_new(nk); var i = 0; for var x = p.c; x != null; x = x.next { tup(names)[i] = x.s; i++; }
+            _load_const(g, names as V, r + 1);
+            _at(g, p); _op(g, B.Match, r, v, MatchOp.Class); _word(g, np);    // r = fits?, r + 1 … the values
+            _op(g, B.JF, r, 0, 0); _ref(g, no);
+            i = 1;
+            for var x = p.b; x != null; x = x.next { _pat(g, sc, x, r + i, no); i++; }
+            for var x = p.c; x != null; x = x.next { _pat(g, sc, x.a, r + i, no); i++; }
+        }
+        else => _err(p, "invalid pattern"),
+    }
+    g.top = m;
+}
+
+// ---- the way in ----------------------------------------------------------------------------------------------------------------------------------------
+enum Mode { File, Eval, Prompt, Names, EvalNames }        // Names: for exec and eval with a dictionary of local names
+// The code of a text (UTF-8), or null: *bad says what is wrong
+fn compile_text(s: str, file: V, mode: i32, bad: *Mistake) -> *Code {
+    gc_off++;
+    var ar: Arena;
+    _file = file; _oops = bad;
+    let src = new_ob(&ty_code, K.Special, sizeof(Special)) as *Src; src.text = str_v(s); src.file = file; _src = src;
+    let one = mode == Mode.Eval || mode == Mode.EvalNames; let named = mode == Mode.Names || mode == Mode.EvalNames;
+    let tree = parse_text(s, &ar, bad, one);
+    var c: *Code = null;
+    if !bad.on {
+        let body = one ? _wrap_expr(&ar, tree) : tree;
+        let sc = scopes_build(body, bad, named ? S.Class : S.Module);
+        if !bad.on {
+            c = _compile(null, sc, null, null);
+            let g = _g_top;
+            if c != null {
+                g.show = mode == Mode.Prompt;
+                if named { c.fl |= Cf.Unlined; }
+                if one { let r = _rv(g, sc, tree); _op(g, B.Ret, r, 0, 0); }
+                else {
+                    c.doc = _doc(tree);
+                    if c.doc != null && mode == Mode.File { let t = _tmp(g); _load_const(g, c.doc, t); _op(g, B.StoreG, t, 0, 0); _word(g, _k(g, nm[N.doc])); _word(g, 0); _word(g, 0); g.top = t; }
+                    _body(g, sc, tree); _op(g, B.RetNone, 0, 0, 0);
+                }
+                _finish(g);
+            }
+        }
+        scopes_free();
+    }
+    ar.free();
+    gc_off--;
+    return bad.on ? null : c;
+}
+fn _wrap_expr(ar: *Arena, e: *Nd) -> *Nd { let n = arena_new(ar, null as *Nd); n.k = A.Expr; n.a = e; n.line = e.line; return n; }

@@ -1,0 +1,231 @@
+// repr and str: values as text.
+import "py/ops.tlw";
+import "py/uni.tlw";
+
+fn quote(t: *Tx, s: *Text) {                      // repr of a string
+    var one = false; var two = false;
+    for i in 0..s.n { let c = at(s, i); if c == '\'' { one = true; } else if c == '"' { two = true; } }
+    let q = one && !two ? '"' : '\'';
+    t.ch(q);
+    for i in 0..s.n {
+        let c = at(s, i);
+        if c == q || c == '\\' { t.ch('\\'); t.ch(c); }
+        else if c >= 32 && c < 127 { t.ch(c); }
+        else if c == 10 { t.lit("\\n"); } else if c == 13 { t.lit("\\r"); } else if c == 9 { t.lit("\\t"); }
+        else if c_printable(c) { t.ch(c); }
+        else { let n = c < 256 ? 2 : c < 65536 ? 4 : 8; t.ch('\\'); t.ch(n == 2 ? 'x' : n == 4 ? 'u' : 'U'); put_hex(t, c, n); }
+    }
+    t.ch(q);
+}
+fn put_hex(t: *Tx, c: i32, n: i32) { for i in 0..n { let d = (c as u32 >> ((n - 1 - i) * 4)) as i32 & 15; t.ch(d < 10 ? '0' + d : 'a' + d - 10); } }
+fn quote_bytes(t: *Tx, s: *Text) {
+    var one = false; var two = false;
+    for i in 0..s.n { let c = s.p[i]; if c == '\'' { one = true; } else if c == '"' { two = true; } }
+    let q = one && !two ? '"' : '\'';
+    t.ch('b'); t.ch(q);
+    for i in 0..s.n {
+        let c = s.p[i] as i32;
+        if c == q || c == '\\' { t.ch('\\'); t.ch(c); } else if c == 10 { t.lit("\\n"); } else if c == 13 { t.lit("\\r"); } else if c == 9 { t.lit("\\t"); }
+        else if c >= 32 && c < 127 { t.ch(c); } else { t.lit("\\x"); put_hex(t, c, 2); }
+    }
+    t.ch(q);
+}
+var _busy: Vec<V>;                                // the containers whose repr is being made: one inside itself shows as [...]
+fn _enter(v: V) -> bool { for x in _busy.items() { if x == v { return false; } } _busy.push(v); return true; }
+fn busy_reset() { _busy.clear(); }
+fn put_items(t: *Tx, v: V) -> bool {              // a, b, c of a list or tuple
+    var i = 0;
+    while i < seq_items(v).len { if i > 0 { t.lit(", "); } if !repr_in(t, seq_items(v)[i]) { return false; } i++; }
+    return true;
+}
+fn _addr(t: *Tx, v: V) { t.lit(" at 0x"); put_hex(t, v as i32, 8); t.ch('>'); }
+fn where_is(t: *Tx, ty: *Ty) {                    // module.Name of a class
+    if ty.mod_ != null && is_str(ty.mod_) && !text_is(ty.mod_, "builtins") { t.add(ty.mod_); t.ch('.'); }
+    t.add(ty.qual);
+}
+fn repr_in(t: *Tx, v: V) -> bool {                // false: exception
+    if small(v) { t.int(iv(v)); return true; }
+    if asks(v) || v.kind == K.Type && (v as *Ty).meta != &ty_type {
+        let f = ty_find(v.ty, nm[N.repr]);
+        if f != null && (f.kind != K.Native || v.kind == K.Box) {
+            if deep() { too_deep(" while getting the repr of an object"); return false; }
+            let r = call_method(v, f, null);
+            if r == null { return false; }
+            if !is_str(r) { format(eb(), "__repr__ returned non-string (type ", tname(r), ")"); err(&x_type); return false; }
+            t.add(r);
+            return true;
+        }
+    }
+    return repr_plain(t, v);
+}
+fn _count_size(v: V) -> bool {                    // may the number be written out? (as in CPython: not beyond 4300 digits)
+    if max_digits > 0 && int_digits10(v) >= max_digits { format(eb(), "Exceeds the limit (", max_digits, " digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"); err(&x_value); return false; }
+    return true;
+}
+var max_digits: i32 = 4300;
+fn repr_plain(t: *Tx, v: V) -> bool {             // as the built-in types do it
+    if small(v) { t.int(iv(v)); return true; }
+    match v.kind {
+        K.None => t.lit("None"), K.Bool => t.lit(v.aux != 0 ? "True" : "False"),
+        K.Int => { if !_count_size(v) { return false; } var sb: StrBuf; int_text(v, 10, &sb); t.lit(sb.str()); sb.free(); }
+        K.Float => { var sb: StrBuf; float_text(dbl(v), &sb); t.lit(sb.str()); sb.free(); }
+        K.Str => quote(t, txt(v)), K.Bytes => { if v.ty == &ty_bytearray { t.lit("bytearray("); quote_bytes(t, txt(v)); t.ch(')'); } else { quote_bytes(t, txt(v)); } }
+        K.List => {
+            let q = v.ty == &ty_deque || is_sub(v.ty, &ty_deque);
+            if !_enter(v) { t.lit("[...]"); return true; }
+            if deep() { too_deep(" while getting the repr of an object"); return false; }
+            if q { t.lit("deque("); } t.ch('['); let ok = put_items(t, v); t.ch(']');
+            if q { if L(v).most > 0 { t.lit(", maxlen="); t.int(L(v).most - 1); } t.ch(')'); }
+            _busy.pop();
+            return ok;
+        }
+        K.Tuple => {
+            if !_enter(v) { t.lit("(...)"); return true; }
+            if deep() { too_deep(" while getting the repr of an object"); return false; }
+            t.ch('('); let ok = put_items(t, v); if TU(v).n == 1 { t.ch(','); } t.ch(')');
+            _busy.pop();
+            return ok;
+        }
+        K.Dict => {
+            if !_enter(v) { t.lit("{...}"); return true; }
+            if deep() { too_deep(" while getting the repr of an object"); return false; }
+            let d = v as *Dict; let dd = v.ty == &ty_defaultdict || is_sub(v.ty, &ty_defaultdict);
+            if dd { t.lit("defaultdict("); if !repr_in(t, d.def == null ? none() : d.def) { return false; } t.lit(", "); }
+            t.ch('{'); var i = 0; var first = true;
+            loop { let e = dict_next(d, &i); if e == null { break; } if !first { t.lit(", "); } first = false; let x = e.val; if !repr_in(t, e.key) { return false; } t.lit(": "); if !repr_in(t, x) { return false; } }
+            t.ch('}'); if dd { t.ch(')'); }
+            _busy.pop();
+        }
+        K.Set => {
+            let s = v as *Set; let plain = v.ty == &ty_set;
+            if !_enter(v) { t.add(v.ty.name); t.lit("(...)"); return true; }
+            if deep() { too_deep(" while getting the repr of an object"); return false; }
+            if s.n == 0 { t.add(v.ty.name); t.lit("()"); _busy.pop(); return true; }
+            if !plain { t.add(v.ty.name); t.ch('('); }
+            t.ch('{'); var i = 0; var first = true;
+            loop { let e = set_next(s, &i); if e == null { break; } if !first { t.lit(", "); } first = false; if !repr_in(t, e.key) { return false; } }
+            t.ch('}'); if !plain { t.ch(')'); }
+            _busy.pop();
+        }
+        K.Range => { let r = v as *Range; t.lit("range("); repr_in(t, r.a); t.lit(", "); repr_in(t, r.b); if r.step != vi(1) { t.lit(", "); repr_in(t, r.step); } t.ch(')'); }
+        K.Slice => { let r = v as *Slice; t.lit("slice("); if !repr_in(t, r.a) { return false; } t.lit(", "); if !repr_in(t, r.b) { return false; } t.lit(", "); if !repr_in(t, r.step) { return false; } t.ch(')'); }
+        K.Func => { t.lit("<function "); t.add((v as *Func).qual); _addr(t, v); }
+        K.Native => {
+            let f = v as *Native;
+            if f.owner != null { t.lit("<method '"); t.add(f.name); t.lit("' of '"); t.add(f.owner.name); t.lit("' objects>"); }
+            else { t.lit("<built-in function "); t.add(f.name); t.ch('>'); }
+        }
+        K.Bound => {
+            let b = v as *Bound;
+            if is_k(b.f, K.Native) { t.lit("<built-in method "); t.add((b.f as *Native).name); t.lit(" of "); t.add(type_of(b.me).name); t.lit(" object"); _addr(t, b.me); }
+            else { t.lit("<bound method "); t.add(is_k(b.f, K.Func) ? (b.f as *Func).qual : str_v("?")); t.lit(" of "); if !repr_in(t, b.me) { return false; } t.ch('>'); }
+        }
+        K.Type => { t.lit("<class '"); where_is(t, v as *Ty); t.lit("'>"); }
+        K.Module => { t.lit("<module '"); t.add((v as *Module).name); let f = dict_gets((v as *Module).dict, nm[N.file]); if f != null && is_str(f) { t.lit("' from "); quote(t, txt(f)); t.ch('>'); } else { t.lit("' (built-in)>"); } }
+        K.Exc => {
+            let e = v as *Exc;
+            t.add(v.ty.name); t.ch('(');
+            if is_k(e.args, K.Tuple) && !put_items(t, e.args) { return false; }
+            t.ch(')');
+        }
+        K.Gen => { t.lit("<generator object "); t.add(((v as *Gen).f as *Func).qual); _addr(t, v); }
+        K.Special => { if v == not_impl() { t.lit("NotImplemented"); } else if v == &ob_dots { t.lit("Ellipsis"); } else { t.add((v as *Special).name); } }
+        K.Alias => return _repr_alias(t, v as *Special),
+        K.View => {
+            t.lit(v.aux == 0 ? "dict_keys([" : v.aux == 1 ? "dict_values([" : "dict_items(["); let d = (v as *Special).a as *Dict; var i = 0; var first = true;
+            if !_enter(v) { t.lit("...])"); return true; }
+            loop { let e = dict_next(d, &i); if e == null { break; } if !first { t.lit(", "); } first = false; if !repr_in(t, v.aux == 0 ? e.key : v.aux == 1 ? e.val : tup2(e.key, e.val)) { return false; } }
+            t.lit("])"); _busy.pop();
+        }
+        K.File => { t.lit("<_io.TextIOWrapper name="); if !repr_in(t, (v as *File).name) { return false; } t.lit(" mode="); repr_in(t, (v as *File).mode); t.lit(" encoding='utf-8'>"); }
+        K.Code => { t.lit("<code object "); t.add((v as *Code).name); _addr(t, v); }
+        K.Super => { t.lit("<super: <class '"); where_is(t, (v as *Super).at); t.lit("'>, <"); t.add((v as *Super).of.name); t.lit(" object>>"); }
+        K.Static, K.Class => { t.lit(v.kind == K.Static ? "<staticmethod(" : "<classmethod("); if !repr_in(t, (v as *Prop).get) { return false; } t.lit(")>"); }
+        else => { t.ch('<'); if v.kind == K.Inst || v.kind == K.Box { where_is(t, v.ty); } else { t.add(v.ty.name); } t.lit(" object"); _addr(t, v); }
+    }
+    return true;
+}
+fn alias_part(t: *Tx, v: V) -> bool {             // int instead of <class 'int'>
+    if is_type(v) { where_is(t, v as *Ty); return true; }
+    if v == none() { t.lit("None"); return true; }
+    if v == &ob_dots { t.lit("..."); return true; }
+    if is_k(v, K.List) { t.ch('['); for i, x in list_items(L(v)) { if i > 0 { t.lit(", "); } if !alias_part(t, x) { return false; } } t.ch(']'); return true; }
+    return repr_in(t, v);
+}
+fn _repr_alias(t: *Tx, s: *Special) -> bool {
+    if s.a == &ty_union as V { for i, x in items_t(TU(s.b)) { if i > 0 { t.lit(" | "); } if !alias_part(t, x) { return false; } } return true; }
+    if !alias_part(t, s.a) { return false; }
+    t.ch('['); for i, x in items_t(TU(s.b)) { if i > 0 { t.lit(", "); } if !alias_part(t, x) { return false; } } if TU(s.b).n == 0 { t.lit("()"); } t.ch(']');
+    return true;
+}
+fn union_of(a: V, b: V) -> V {
+    let l = list_new(0);
+    for x in [a, b] { if is_k(x, K.Alias) && (x as *Special).a == &ty_union as V { list_extend(l, (x as *Special).b); } else { list_push(l, x); } }
+    let r = list_new(0);
+    for x in list_items(l) { var there = false; for y in list_items(r) { if y == x { there = true; } } if !there { list_push(r, x); } }
+    if r.n == 1 { return r.p[0]; }
+    let s = new_ob(&ty_union, K.Alias, sizeof(Special)) as *Special; s.a = &ty_union as V; s.b = tup_of(list_items(r));
+    return s as V;
+}
+fn str_in(t: *Tx, v: V) -> bool {
+    if small(v) { t.int(iv(v)); return true; }
+    if v.kind == K.Str && !heap(v) { t.add(v); return true; }
+    if asks(v) || v.kind == K.Type && (v as *Ty).meta != &ty_type {
+        let f = ty_find(v.ty, nm[N.str_]);
+        if f != null && (f.kind != K.Native || v.kind == K.Box) {
+            if deep() { too_deep(" while getting the str of an object"); return false; }
+            let r = call_method(v, f, null);
+            if r == null { return false; }
+            if !is_str(r) { format(eb(), "__str__ returned non-string (type ", tname(r), ")"); err(&x_type); return false; }
+            t.add(r);
+            return true;
+        }
+        if v.kind == K.Exc && ty_find(v.ty, nm[N.repr]) != null && ty_find(v.ty, nm[N.repr]).kind != K.Native && (v as *Exc).args == null { return repr_in(t, v); }
+    }
+    return str_plain(t, v);
+}
+fn str_plain(t: *Tx, v: V) -> bool {
+    if v.kind == K.Str { t.add(v); return true; }
+    if v.kind == K.Exc { return exc_text(t, v as *Exc); }
+    return repr_in(t, v);
+}
+fn exc_attr(e: *Exc, name: str) -> V { return e.attrs == null ? null : dict_gets(e.attrs, intern_lit(name)); }
+fn exc_text(t: *Tx, e: *Exc) -> bool {
+    let a = is_k(e.args, K.Tuple) ? items_t(TU(e.args)) : slice_of(null as *V, 0);
+    let ty = e.o.ty;
+    if is_sub(ty, &x_os) && a.len >= 2 {
+        t.lit("[Errno "); if !str_in(t, a[0]) { return false; } t.lit("] "); if !str_in(t, a[1]) { return false; }
+        if a.len > 2 && a[2] != none() { t.lit(": "); return repr_in(t, a[2]); }
+        return true;
+    }
+    if is_sub(ty, &x_key) && a.len == 1 { return repr_in(t, a[0]); }
+    if is_sub(ty, &x_syntax) && a.len > 0 {
+        if !str_in(t, a[0]) { return false; }
+        let f = exc_attr(e, "filename"); let l = exc_attr(e, "lineno");
+        if f != null && is_str(f) && l != null && small(l) { t.lit(" ("); var k = txt(f).n; while k > 0 && at(txt(f), k - 1) != '/' { k--; } t.part(txt(f), k, txt(f).n); t.lit(", line "); t.int(iv(l)); t.ch(')'); }
+        return true;
+    }
+    if is_sub(ty, &x_decode) && a.len == 5 || is_sub(ty, &x_encode) && a.len == 5 {
+        let dec = is_sub(ty, &x_decode);
+        t.ch('\''); t.add(a[0]); t.lit(dec ? "' codec can't decode byte 0x" : "' codec can't encode character '");
+        if dec { put_hex(t, txt(a[1]).p[iv(a[2])], 2); } else { let c = at(txt(a[1]), iv(a[2])); t.ch('\\'); t.ch(c < 256 ? 'x' : c < 65536 ? 'u' : 'U'); put_hex(t, c, c < 256 ? 2 : c < 65536 ? 4 : 8); t.ch('\''); }
+        t.lit(" in position "); t.int(iv(a[2])); t.lit(": "); t.add(a[4]);
+        return true;
+    }
+    if a.len == 0 { return true; }
+    if a.len == 1 { return str_in(t, a[0]); }
+    return repr_in(t, e.args);
+}
+fn v_repr(v: V) -> V {
+    let n = _busy.len; var t: Tx;
+    if small(v) { t.int(iv(v)); return t.done(); }
+    if !repr_in(&t, v) { t.drop(); while _busy.len > n { _busy.pop(); } return null; }
+    return t.done();
+}
+fn v_str(v: V) -> V {
+    if is_str(v) && !heap(v) { return v; }
+    if small(v) && iv(v) >= 0 && iv(v) < 10 { return chr_v('0' + iv(v)); }
+    let n = _busy.len; var t: Tx;
+    if !str_in(&t, v) { t.drop(); while _busy.len > n { _busy.pop(); } return null; }
+    return t.done();
+}

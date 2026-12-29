@@ -1,0 +1,335 @@
+// Text into tokens, all of them at once. A mistake becomes a token of its own (T.Error): the parser reports it when it gets there,
+// or earlier, if something else is wrong and this explains it better.
+import "py/uni.tlw";
+import "py/float.tlw";
+
+enum T {
+    Eof = 0, Newline, Indent, Dedent, Name, Num, Str, FStr, Error,
+    LPar, RPar, LSq, RSq, LBr, RBr, Colon, Comma, Semi, Plus, Minus, Star, Slash, VBar, Amper, Less, Greater, Equal, Dot, Percent, EqEq, NotEq, LessEq, GreaterEq, Tilde, Caret, LShift, RShift,
+    StarStar, PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmperEq, VBarEq, CaretEq, LShiftEq, RShiftEq, StarStarEq, DSlash, DSlashEq, At, AtEq, Arrow, Dots, Walrus, Bang,
+    False, None, True, And, As, Assert, Async, Await, Break, Class, Continue, Def, Del, Elif, Else, Except, Finally, For, From, Global, If, Import, In, Is, Lambda, Nonlocal, Not, Or, Pass,
+    Raise, Return, Try, While, With, Yield
+}
+const _KEYWORDS: []str = ["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+    "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"];
+struct Tok { k: i32, a: i32, b: i32, line: i32, col: i32, eline: i32, ecol: i32, v: V, level: i32, pre: i32 }          // a..b: bytes of the text; col, ecol: bytes from the start of the line. v: Name, Num, Str: the value, Error: the message. pre: PR of a string
+enum PR { Raw = 1, Bytes = 2, F = 4, Triple = 8, U = 16 }
+struct _Open { c: i32, line: i32, col: i32, at: i32 }
+struct Lex {
+    s: str, i: i32, end: i32, line: i32, start: i32,             // start: where the line begins
+    out: Vec<Tok>, opens: Vec<_Open>, indents: Vec<i32>, alts: Vec<i32>, inside: bool, failed: bool, more: bool       // inside: within an f-string, no lines there. more: the text ended too early (for the prompt)
+}
+fn is_keyword(s: str) -> i32 { for i, k in _KEYWORDS { if k == s { return T.False + i; } } return 0; }
+fn keyword_text(k: i32) -> str { return _KEYWORDS[k - T.False]; }
+fn _tok(x: *Lex, k: i32, a: i32, line: i32, start: i32) -> *Tok {
+    let t = x.out.add();
+    t.k = k; t.a = a; t.b = x.i; t.line = line; t.col = a - start; t.eline = x.line; t.ecol = x.i - x.start; t.level = x.opens.len;
+    return t;
+}
+fn _error(x: *Lex, a: i32, b: i32, line: i32, start: i32, msg: str, kind: i32) {       // kind 0 SyntaxError, 1 IndentationError, 2 TabError
+    if x.failed { return; }
+    let t = x.out.add();
+    t.k = T.Error; t.a = a; t.b = b; t.line = line; t.col = a - start; t.eline = line; t.ecol = b - start; t.v = str_v(msg); t.level = x.opens.len; t.pre = kind;
+    x.failed = true;
+    x.i = x.end;
+}
+fn _here_error(x: *Lex, a: i32, b: i32, msg: str) { _error(x, a, b, x.line, x.start, msg, 0); }
+fn _c(x: *Lex, k: i32) -> i32 { let p = x.i + k; return p < x.end ? x.s[p] as i32 : -1; }
+fn lex_all(x: *Lex, s: str, from: i32, end: i32, line: i32, start: i32, inside: bool) {
+    x.s = s; x.i = from; x.end = end; x.line = line; x.start = start; x.inside = inside;
+    if x.indents.len == 0 { x.indents.push(0); x.alts.push(0); }
+    var fresh = !inside;                          // at the beginning of a line
+    while !x.failed {
+        if fresh {
+            fresh = false;
+            x.start = x.i;
+            var col = 0; var alt = 0;
+            loop { let c = _c(x, 0); if c == ' ' { col++; alt++; } else if c == 9 { col = (col / 8 + 1) * 8; alt++; } else if c == 12 { col = 0; alt = 0; } else { break; } x.i++; }
+            let c = _c(x, 0);
+            if c == '#' || c == 10 || c == 13 || c < 0 { if c == '#' { while _c(x, 0) >= 0 && _c(x, 0) != 10 { x.i++; } } if x.i >= x.end { break; } _line_end(x); fresh = true; continue; }        // an empty line
+            if c == '\\' && _c(x, 1) == 10 { x.i += 2; x.line++; fresh = true; continue; }
+            let top = *x.indents.last();
+            if col > top { if alt <= *x.alts.last() { _error(x, x.start, x.i, x.line, x.start, "inconsistent use of tabs and spaces in indentation", 2); break; } x.indents.push(col); x.alts.push(alt); let t = _tok(x, T.Indent, x.i, x.line, x.start); }
+            else {
+                while col < *x.indents.last() { x.indents.pop(); x.alts.pop(); let t = _tok(x, T.Dedent, x.i, x.line, x.start); }
+                if col != *x.indents.last() { _line_text_error(x, "unindent does not match any outer indentation level", 1); break; }
+                if alt != *x.alts.last() { _error(x, x.start, x.i, x.line, x.start, "inconsistent use of tabs and spaces in indentation", 2); break; }
+            }
+        }
+        let c = _c(x, 0);
+        if c < 0 { break; }
+        if c == ' ' || c == 9 || c == 12 { x.i++; continue; }
+        if c == '#' { while _c(x, 0) >= 0 && _c(x, 0) != 10 { x.i++; } continue; }
+        if c == 10 || c == 13 {
+            if x.opens.len > 0 || inside { _line_end(x); continue; }
+            let a = x.i; let t = _tok(x, T.Newline, a, x.line, x.start); t.b = a + 1; t.ecol++;
+            _line_end(x); fresh = true;
+            continue;
+        }
+        if c == '\\' {
+            var k = 1; if _c(x, 1) == 13 { k = 2; }
+            if _c(x, k) == 10 { x.i += k + 1; x.line++; x.start = x.i; if x.i >= x.end { x.more = true; _here_error(x, x.i, x.i, "unexpected EOF while parsing"); } continue; }
+            if _c(x, 1) < 0 { x.more = true; _here_error(x, x.i + 1, x.i + 1, "unexpected EOF while parsing"); continue; }
+            _here_error(x, x.i + 1, x.i + 1, "unexpected character after line continuation character");
+            continue;
+        }
+        _token(x, c);
+    }
+    if x.failed { return; }
+    if x.opens.len > 0 && !inside { x.more = true; return; }     // the parser knows what to say
+    if !inside {
+        if x.out.len > 0 && x.out.last().k != T.Newline && x.out.last().k != T.Dedent && x.out.last().k != T.Indent { let t = _tok(x, T.Newline, x.i, x.line, x.start); }
+        while *x.indents.last() > 0 { x.indents.pop(); x.alts.pop(); let t = _tok(x, T.Dedent, x.i, x.line, x.start); }
+    }
+}
+fn lex_free(x: *Lex) { x.out.free(); x.opens.free(); x.indents.free(); x.alts.free(); }
+fn _line_text_error(x: *Lex, msg: str, kind: i32) { var e = x.i; while e < x.end && x.s[e] != 10 { e++; } _error(x, e, e, x.line, x.start, msg, kind); }
+fn _line_end(x: *Lex) { if _c(x, 0) == 13 { x.i++; } if _c(x, 0) == 10 { x.i++; } x.line++; x.start = x.i; }
+fn _token(x: *Lex, c: i32) {
+    let a = x.i; let s = x.s;
+    if is_alpha(c) || c == '_' || c >= 128 {
+        // the prefix of a string?
+        var k = 0; var pre = 0;
+        while k < 3 { let d = _c(x, k); if d < 0 { break; } let l = d | 32; if l == 'r' && (pre & PR.Raw) == 0 { pre |= PR.Raw; } else if l == 'b' && (pre & (PR.Bytes | PR.F | PR.U)) == 0 { pre |= PR.Bytes; } else if l == 'f' && (pre & (PR.F | PR.Bytes | PR.U)) == 0 { pre |= PR.F; } else if l == 'u' && pre == 0 { pre |= PR.U; } else { break; } k++; }
+        if k > 0 && (_c(x, k) == '"' || _c(x, k) == '\'') { x.i += k; _string(x, a, pre); return; }
+        while x.i < x.end {
+            let d = s[x.i] as i32;
+            if d < 128 { if is_alnum(d) || d == '_' { x.i++; continue; } break; }
+            var j = x.i; let u = utf8_next(s, &j);
+            if x.i == a ? c_id_start(u) : c_id_part(u) { x.i = j; continue; }
+            if x.i > a && !c_printable(u) || x.i == a || true {
+                let sb = eb();
+                if c_printable(u) { format(sb, "invalid character '", ch(u), "' (U+"); } else { sb.add("invalid non-printable character U+"); }
+                for q in 0..(u > 0xFFFF ? 6 : 4) { let h = (u >> (((u > 0xFFFF ? 6 : 4) - 1 - q) * 4)) & 15; sb.add_byte(h < 10 ? '0' + h : 'A' + h - 10); }
+                if c_printable(u) { sb.add(")"); }
+                _here_error(x, x.i, j, sb.str());
+                return;
+            }
+        }
+        let w = s[a..x.i]; let kw = c < 128 && w.len <= 8 ? is_keyword(w) : 0;
+        let t = _tok(x, kw != 0 ? kw : T.Name as i32, a, x.line, x.start);
+        t.v = intern(str_v(w));
+        return;
+    }
+    if is_digit(c) || c == '.' && is_digit(_c(x, 1)) { _number(x, a); return; }
+    if c == '"' || c == '\'' { _string(x, a, 0); return; }
+    let d = _c(x, 1); let e = _c(x, 2);
+    var k = 0; var n = 1;
+    match c {
+        '(' => k = T.LPar, '[' => k = T.LSq, '{' => k = T.LBr, ')' => k = T.RPar, ']' => k = T.RSq, '}' => k = T.RBr, ',' => k = T.Comma, ';' => k = T.Semi, '~' => k = T.Tilde,
+        ':' => if d == '=' && !(x.inside && x.opens.len == 0) { k = T.Walrus; n = 2; } else { k = T.Colon; },
+        '+' => if d == '=' { k = T.PlusEq; n = 2; } else { k = T.Plus; },
+        '-' => if d == '=' { k = T.MinusEq; n = 2; } else if d == '>' { k = T.Arrow; n = 2; } else { k = T.Minus; },
+        '*' => if d == '*' { if e == '=' { k = T.StarStarEq; n = 3; } else { k = T.StarStar; n = 2; } } else if d == '=' { k = T.StarEq; n = 2; } else { k = T.Star; },
+        '/' => if d == '/' { if e == '=' { k = T.DSlashEq; n = 3; } else { k = T.DSlash; n = 2; } } else if d == '=' { k = T.SlashEq; n = 2; } else { k = T.Slash; },
+        '|' => if d == '=' { k = T.VBarEq; n = 2; } else { k = T.VBar; }, '&' => if d == '=' { k = T.AmperEq; n = 2; } else { k = T.Amper; },
+        '^' => if d == '=' { k = T.CaretEq; n = 2; } else { k = T.Caret; }, '%' => if d == '=' { k = T.PercentEq; n = 2; } else { k = T.Percent; },
+        '@' => if d == '=' { k = T.AtEq; n = 2; } else { k = T.At; },
+        '=' => if d == '=' { k = T.EqEq; n = 2; } else { k = T.Equal; }, '!' => if d == '=' { k = T.NotEq; n = 2; } else { k = T.Bang; },
+        '<' => if d == '<' { if e == '=' { k = T.LShiftEq; n = 3; } else { k = T.LShift; n = 2; } } else if d == '=' { k = T.LessEq; n = 2; } else if d == '>' { k = T.NotEq; n = 2; } else { k = T.Less; },
+        '>' => if d == '>' { if e == '=' { k = T.RShiftEq; n = 3; } else { k = T.RShift; n = 2; } } else if d == '=' { k = T.GreaterEq; n = 2; } else { k = T.Greater; },
+        '.' => if d == '.' && e == '.' { k = T.Dots; n = 3; } else { k = T.Dot; },
+        else => {}
+    }
+    if k == 0 {
+        if c == '$' || c == '?' || c == '`' { _here_error(x, a, a + 1, "invalid syntax"); return; }
+        let sb = eb(); sb.add("invalid non-printable character U+00"); let h = c >> 4; sb.add_byte('0' + h); let l = c & 15; sb.add_byte(l < 10 ? '0' + l : 'A' + l - 10);
+        _here_error(x, a, a + 1, sb.str());
+        return;
+    }
+    if k == T.LPar || k == T.LSq || k == T.LBr {
+        if x.opens.len >= 200 { _here_error(x, a, a + 1, "too many nested parentheses"); return; }
+        x.i++; let t = _tok(x, k, a, x.line, x.start);
+        x.opens.push(_Open { c: c, line: x.line, col: a - x.start, at: a });
+        t.level = x.opens.len;
+        return;
+    }
+    if k == T.RPar || k == T.RSq || k == T.RBr {
+        if x.opens.len == 0 { format(eb(), "unmatched '", ch(c), "'"); let m = str_dup(_ebs()); _here_error(x, a, a + 1, m); free(m); return; }
+        let o = x.opens.pop();
+        if !(o.c == '(' && c == ')' || o.c == '[' && c == ']' || o.c == '{' && c == '}') {
+            let sb = eb(); format(sb, "closing parenthesis '", ch(c), "' does not match opening parenthesis '", ch(o.c), "'"); if o.line != x.line { format(sb, " on line ", o.line); }
+            _here_error(x, a, a + 1, sb.str());
+            return;
+        }
+    }
+    x.i += n;
+    let t = _tok(x, k, a, x.line, x.start);
+}
+fn _ebs() -> str { return eb_text(); }
+// ---- numbers -----------------------------------------------------------------------------------------------------------------------
+fn _digits(x: *Lex, base: i32, out: *StrBuf) -> bool {           // digits with single _ between them; false: a mistake was reported
+    loop {
+        let c = _c(x, 0);
+        let v = c < 0 ? 99 : hex_digit(c) < 0 ? 99 : hex_digit(c);
+        if v < base { out.add_byte(c); x.i++; }
+        else if c == '_' { let d = _c(x, 1); if d < 0 || hex_digit(d) < 0 || hex_digit(d) >= base { return false; } x.i++; }
+        else { return true; }
+    }
+}
+fn _number(x: *Lex, a: i32) {
+    var d: StrBuf; let c = _c(x, 0); let n = _c(x, 1) | 32;
+    var v: V = null;
+    if c == '0' && (n == 'x' || n == 'o' || n == 'b') {
+        let base = n == 'x' ? 16 : n == 'o' ? 8 : 2; let what = n == 'x' ? "hexadecimal" : n == 'o' ? "octal" : "binary";
+        x.i += 2;
+        if _c(x, 0) == '_' { x.i++; }
+        let ok = _digits(x, base, &d); let e = _c(x, 0);
+        if is_digit(e) { format(eb(), "invalid digit '", ch(e), "' in ", what, " literal"); let m = str_dup(eb_text()); _here_error(x, x.i, x.i + 1, m); free(m); return; }
+        if !ok || d.len == 0 || is_alnum(e) || e == '_' { format(eb(), "invalid ", what, " literal"); let m = str_dup(eb_text()); _here_error(x, max(a, x.i - 1), x.i, m); free(m); return; }
+        v = int_parse(d.str(), base);
+    } else {
+        var float = false;
+        var ok = c == '.' || _digits(x, 10, &d);
+        let whole = d.len;
+        if ok && _c(x, 0) == '.' { float = true; d.add_byte('.'); x.i++; if is_digit(_c(x, 0)) { ok = _digits(x, 10, &d); } else if _c(x, 0) == '_' { ok = false; } }
+        if ok && (_c(x, 0) | 32) == 'e' {
+            let k = _c(x, 1); let sign = k == '+' || k == '-';
+            if is_digit(sign ? _c(x, 2) : k) { float = true; d.add_byte('e'); x.i++; if sign { d.add_byte(k); x.i++; } ok = _digits(x, 10, &d); }
+        }
+        let e = _c(x, 0);
+        if !ok || is_alpha(e) || e == '_' || e >= 128 {
+            if ok && (e | 32) == 'j' { let q = _c(x, 1); if !(is_alnum(q) || q == '_') { _here_error(x, a, x.i + 1, "complex numbers are not supported here"); return; } }
+            if ok && _word_follows(x) {}          // 1if x else y: allowed, if only just
+            else { _here_error(x, max(a, x.i - (ok ? 1 : 0)), x.i + (ok ? 0 : 1), float && false ? "invalid imaginary literal" : "invalid decimal literal"); return; }
+        }
+        if float { var used = 0; v = float_v(str_to_f64(d.str(), &used)); }
+        else {
+            if d.len > 1 && d.data[0] == '0' { var zero = true; for q in d.str() { if q != '0' { zero = false; } } if !zero { _here_error(x, a, x.i, "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers"); return; } }
+            if d.len > 4300 { _here_error(x, a, x.i, "Exceeds the limit (4300 digits) for integer string conversion: value has too many digits; use sys.set_int_max_str_digits() to increase the limit - Consider hexadecimal for huge integer literals to avoid decimal conversion limits."); return; }
+            v = int_parse(d.str(), 10);
+        }
+    }
+    d.free();
+    let t = _tok(x, T.Num, a, x.line, x.start);
+    t.v = v;
+}
+fn _word_follows(x: *Lex) -> bool {
+    var e = x.i; while e < x.end && (is_alnum(x.s[e]) || x.s[e] == '_') { e++; }
+    let w = x.s[x.i..e];
+    return w == "and" || w == "else" || w == "for" || w == "if" || w == "in" || w == "is" || w == "or" || w == "not";
+}
+
+// ---- strings -------------------------------------------------------------------------------------------------------------------------
+// Skips the inside of a string that began at x.i (at the quote). f-strings: the parts in braces may hold strings with the same quotes.
+fn _skip(x: *Lex, a: i32, pre: *i32) -> bool {
+    let q = _c(x, 0); let line = x.line; let start = x.start;
+    var three = _c(x, 1) == q && _c(x, 2) == q;
+    x.i += three ? 3 : 1;
+    if three { *pre |= PR.Triple; }
+    let f = (*pre & PR.F) != 0;
+    loop {
+        let c = _c(x, 0);
+        if c < 0 || c == 10 && !three {
+            let sb = eb();
+            if three { x.more = c < 0; format(sb, "unterminated triple-quoted ", f ? "f-" : "", "string literal (detected at line ", c < 0 && x.i > 0 && x.s[x.i - 1] == 10 ? x.line - 1 : x.line, ")"); }
+            else { format(sb, "unterminated ", f ? "f-" : "", "string literal (detected at line ", x.line, ")"); }
+            _error(x, a, a + 1, line, start, sb.str(), 0);
+            return false;
+        }
+        if c == '\\' { x.i++; if _c(x, 0) == 13 && _c(x, 1) == 10 { x.i++; } if _c(x, 0) == 10 { x.line++; x.start = x.i + 1; } if x.i < x.end { x.i++; } continue; }
+        if c == q && (!three || _c(x, 1) == q && _c(x, 2) == q) { x.i += three ? 3 : 1; return true; }
+        if c == 10 { x.line++; x.start = x.i + 1; }
+        if f && c == '{' { if _c(x, 1) == '{' { x.i += 2; continue; } x.i++; var fd: Field; if !lex_field(x, q, three, 0, &fd) { return false; } continue; }
+        x.i++;
+    }
+}
+// Behind a { of an f-string: goes to behind its }. Mistakes are found when the inside is parsed; here only the end counts.
+struct Field { bang: i32, colon: i32, end: i32, shut: bool }              // where the ! and the : are (-1: none), where the } is; shut: there is one
+fn lex_field(x: *Lex, q: i32, three: bool, depth: i32, f: *Field) -> bool {
+    var level = 0;
+    f.bang = -1; f.colon = -1; f.shut = false; f.end = x.end;
+    if depth > 20 { _here_error(x, x.i, x.i + 1, "f-string: expressions nested too deeply"); return false; }
+    loop {
+        let c = _c(x, 0);
+        if c < 0 { f.end = x.i; return true; }
+        if c == '"' || c == '\'' {
+            if c == q && level == 0 && !three && !_closes(x, q) || c == q && three && _c(x, 1) == q && _c(x, 2) == q && !_closes3(x, q) { f.end = x.i; return true; }
+            var k = x.i - 1; var pre = 0;
+            while k >= 0 && is_alpha(x.s[k]) { if (x.s[k] | 32) == 'f' { pre |= PR.F; } k--; }
+            if !_skip(x, x.i, &pre) { return false; }
+            continue;
+        }
+        if c == '#' && !three { _here_error(x, x.i, x.i + 1, "f-string expression part cannot include '#'"); return false; }
+        if c == '(' || c == '[' || c == '{' { level++; } else if c == ')' || c == ']' { level = max(0, level - 1); }
+        else if c == '}' { x.i++; if level == 0 { f.end = x.i - 1; f.shut = true; return true; } level--; continue; }
+        else if c == '!' && level == 0 && _c(x, 1) != '=' { if f.bang < 0 { f.bang = x.i; } }
+        else if c == 10 { x.line++; x.start = x.i + 1; }
+        else if c == ':' && level == 0 {
+            f.colon = x.i;
+            x.i++;
+            loop {
+                let d = _c(x, 0);
+                if d < 0 || d == q && (!three || _c(x, 1) == q && _c(x, 2) == q) { f.end = x.i; return true; }
+                if d == 10 { if !three { f.end = x.i; return true; } x.line++; x.start = x.i + 1; }
+                x.i++;
+                if d == '}' { f.end = x.i - 1; f.shut = true; return true; }
+                if d == '{' { var g: Field; if !lex_field(x, q, three, depth + 1, &g) { return false; } }
+            }
+        }
+        x.i++;
+    }
+}
+fn _closes(x: *Lex, q: i32) -> bool {             // inside {}: does this quote open a string of its own (its partner and then a } follow), or end the f-string?
+    var i = x.i + 1; while i < x.end && x.s[i] != q && x.s[i] != 10 { i++; }
+    if i >= x.end || x.s[i] != q { return false; }
+    i++; while i < x.end && x.s[i] != 10 { if x.s[i] == '}' { return true; } if x.s[i] == q { return true; } i++; }
+    return false;
+}
+fn _closes3(x: *Lex, q: i32) -> bool { var i = x.i + 3; while i + 2 < x.end { if x.s[i] == q && x.s[i + 1] == q && x.s[i + 2] == q { return true; } i++; } return false; }
+fn _string(x: *Lex, a: i32, pre0: i32) {
+    var pre = pre0; let line = x.line; let start = x.start; let body = x.i;
+    if !_skip(x, a, &pre) { return; }
+    let t = _tok(x, (pre & PR.F) != 0 ? T.FStr as i32 : T.Str as i32, a, line, start);
+    t.pre = pre;
+    if (pre & PR.F) == 0 {
+        let q = (pre & PR.Triple) != 0 ? 3 : 1;
+        let v = unescape(x, body + q, x.i - q, pre, line);
+        if v != null { t.v = v; }
+    }
+}
+fn unescape(x: *Lex, a: i32, b: i32, pre: i32, line: i32) -> V {               // the value of a string from its text
+    let s = x.s; var t: Tx; let bytes = (pre & PR.Bytes) != 0;
+    var i = a;
+    while i < b {
+        var c = s[i] as i32;
+        if c == 13 && i + 1 < b && s[i + 1] == 10 { i++; continue; }
+        if c >= 128 { if bytes { _error(x, a - 2, b + 1, line, x.start, "bytes can only contain ASCII literal characters", 0); return null; } t.ch(utf8_next(s, &i)); continue; }
+        i++;
+        if c != '\\' { t.ch(c); continue; }
+        if (pre & PR.Raw) != 0 { t.ch(c); if i < b && s[i] < 128 { t.ch(s[i]); i++; } continue; }
+        if i >= b { t.ch('\\'); break; }
+        c = s[i] as i32; i++;
+        match c {
+            10 => {} 13 => { if i < b && s[i] == 10 { i++; } }
+            'n' => t.ch(10), 't' => t.ch(9), 'r' => t.ch(13), '\\' => t.ch('\\'), '\'' => t.ch('\''), '"' => t.ch('"'), 'a' => t.ch(7), 'b' => t.ch(8), 'f' => t.ch(12), 'v' => t.ch(11),
+            '0'..='7' => { var v = c - '0'; for k in 0..2 { if i < b && s[i] >= '0' && s[i] <= '7' { v = v * 8 + s[i] - '0'; i++; } } t.ch(bytes ? v & 255 : v); }
+            'x', 'u', 'U' => {
+                if bytes && c != 'x' { t.ch('\\'); t.ch(c); continue; }
+                let n = c == 'x' ? 2 : c == 'u' ? 4 : 8; var v = 0; var k = 0;
+                while k < n && i < b && hex_digit(s[i]) >= 0 { v = v * 16 + hex_digit(s[i]); i++; k++; }
+                if k < n || v < 0 || v > 0x10FFFF {
+                    let sb = eb();
+                    if bytes { format(sb, "(value error) invalid \\x escape at position ", i - k - 2 - a); }
+                    else { format(sb, "(unicode error) 'unicodeescape' codec can't decode bytes in position ", i - k - 2 - a, "-", i - 1 - a, ": ", k == n ? "illegal Unicode character" : c == 'x' ? "truncated \\xXX escape" : c == 'u' ? "truncated \\uXXXX escape" : "truncated \\UXXXXXXXX escape"); }
+                    _error(x, a - ((pre & PR.Triple) != 0 ? 3 : 1), b + 1, line, x.start, sb.str(), 0);
+                    return null;
+                }
+                t.ch(v);
+            }
+            'N' => {
+                if i < b && s[i] == '{' && !bytes { var e = i; while e < b && s[e] != '}' { e++; } let u = char_named(s[i + 1..min(e, b)]); if e < b && u >= 0 { t.ch(u); i = e + 1; continue; } _error(x, a - 1, b + 1, line, x.start, "(unicode error) 'unicodeescape' codec can't decode bytes: unknown Unicode character name", 0); return null; }
+                t.ch('\\'); t.ch('N');
+            }
+            else => { t.ch('\\'); if c < 128 { t.ch(c); } else { i--; } }
+        }
+    }
+    return bytes ? bytes_of_tx(&t) : t.done();
+}
+fn bytes_of_tx(t: *Tx) -> V { let r = bytes_new(t.n); for i in 0..t.n { r.p[i] = t.get(i); } t.drop(); return r as V; }
+// \N{...}: only some of the thousands of names
+const _CHARS: []str = ["BULLET", "2022", "BLACK HEART SUIT", "2665", "WHITE HEART SUIT", "2661", "BLACK SPADE SUIT", "2660", "BLACK CLUB SUIT", "2663", "BLACK DIAMOND SUIT", "2666", "DEGREE SIGN", "B0", "EURO SIGN", "20AC", "SNOWMAN", "2603",
+    "BLACK STAR", "2605", "WHITE STAR", "2606", "CHECK MARK", "2713", "BALLOT X", "2717", "GREEK SMALL LETTER PI", "3C0", "GREEK SMALL LETTER ALPHA", "3B1", "GREEK SMALL LETTER BETA", "3B2", "GREEK CAPITAL LETTER DELTA", "394", "GREEK CAPITAL LETTER SIGMA", "3A3", "INFINITY", "221E",
+    "LEFTWARDS ARROW", "2190", "UPWARDS ARROW", "2191", "RIGHTWARDS ARROW", "2192", "DOWNWARDS ARROW", "2193", "FULL BLOCK", "2588", "LIGHT SHADE", "2591", "MEDIUM SHADE", "2592", "DARK SHADE", "2593", "EM DASH", "2014", "EN DASH", "2013", "COPYRIGHT SIGN", "A9", "SQUARE ROOT", "221A",
+    "GRINNING FACE", "1F600", "PILE OF POO", "1F4A9", "SNAKE", "1F40D", "ROCKET", "1F680", "RED HEART", "2764", "HEAVY BLACK HEART", "2764", "NO-BREAK SPACE", "A0", "LATIN SMALL LETTER E WITH ACUTE", "E9", "COMBINING ACUTE ACCENT", "301"];
+fn char_named(s: str) -> i32 { for var i = 0; i < _CHARS.len; i += 2 { if str_eq_fold(_CHARS[i], s) { var v = 0; for c in _CHARS[i + 1] { v = v * 16 + hex_digit(c); } return v; } } return -1; }

@@ -1,0 +1,324 @@
+// The heap of the interpreter and its collector: mark and sweep, nothing moves. Objects on the heap are traced exactly;
+// the native stack, the saved registers and the stack of Python's frames are searched for anything that looks like the
+// address of an object, so native code may keep a V or a pointer to an object in its locals without ceremony. In ordinary
+// memory (new, Vec, globals) the collector sees nothing: gc_root for one V there, gc_tracer for more.
+import "py/ob.tlw";
+
+const _SIZES: [20]i32 = [16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192];
+struct _Block { base: *u8, size: i32, n: i32, big: bool, next: *_Block }
+struct _FreeOb { kind: i32, next: *_FreeOb }
+const _TABLES = 256;                              // memory up to 1 GB
+var _page: [_TABLES]**_Block;                     // address / 4 MB -> table, there (address / 4096) & 1023 -> block
+var _free: [20]*_FreeOb;
+var _cls: [513]u8;                                // (bytes + 15) / 16 -> which size
+var _blocks: *_Block;
+var _roots: Vec<*V>; var _tracers: Vec<fn()>; var _sweepers: Vec<fn()>;
+var _todo: **Ob; var _todo_n: i32; var _todo_cap: i32; var _over: bool;     // _over: the list could not grow, something marked is missing in it
+var gc_since: i32; var gc_limit: i32 = 24 << 20; var gc_min: i32 = 24 << 20; var gc_live: i32; var gc_count: i32; var gc_off: i32; var gc_wipe: bool;
+var gc_held: i32;                                 // bytes of all blocks
+var gc_ext: i32;                                  // bytes that objects own outside
+var gc_cap: i32 = 0x7FFFFFFF;                     // tests: no more than this
+var py_full: fn(); var _spare: *u8; var _running: bool; var _tidy: bool;
+var vm_stack: *V; var vm_top_f: fn() -> *V;       // where Python's frames are
+var gc_stack_top: i32;                            // the end of the native stack, if it isn't the one the program started with
+
+asm fn _regs(out: *i32) {
+    sw s0, 0(a0)
+    sw s1, 4(a0)
+    sw s2, 8(a0)
+    sw s3, 12(a0)
+    sw s4, 16(a0)
+    sw s5, 20(a0)
+    sw s6, 24(a0)
+    sw s7, 28(a0)
+    sw s8, 32(a0)
+    sw s9, 36(a0)
+    sw s10, 40(a0)
+    sw s11, 44(a0)
+    ret
+}
+fn gc_init() {
+    _more_todo();
+    var k = 0;
+    for i in 0..513 { while _SIZES[k] < i * 16 { k++; } _cls[i] = k; }
+}
+fn gc_root(p: *V) { _roots.push(p); }
+fn gc_tracer(f: fn()) { _tracers.push(f); }       // called while marking; calls gc_mark on what it knows
+fn gc_sweeper(f: fn()) { _sweepers.push(f); }     // called when everything reachable is marked: forgets what gc_marked denies
+fn gc_marked(o: *Ob) -> bool { return o.mark != 0; }
+fn _set_pages(a: i32, bytes: i32, b: *_Block) { for i in a >> 12..(a + bytes) >> 12 { *(_page[i >> 10] + (i & 1023)) = b; } }
+fn _tables(p: *u8, bytes: i32) -> *u8 {
+    for i in p as i32 >> 22..=(p as i32 + bytes - 1) >> 22 {
+        if _page[i] != null { continue; }
+        let t = rt_pages(4096);
+        if t == null { rt_pages_free(p); return null; }
+        mem_hint(t, 4096, 1);
+        _page[i] = t as **_Block;
+    }
+    return p;
+}
+// ---- when the memory is full ----
+// py_full (vm.tlw) leaves the running native code in one jump and makes a MemoryError in the program. It comes back only if there is no
+// program running. A part of the memory stays free for everything outside of this heap, and one MB is kept for the way out.
+const _ROOM = 8;
+var _taken: i32;
+fn _room() -> bool {
+    if _taken < 2 << 20 || gc_held < 48 << 20 { return true; }
+    var p: [_ROOM]*u8; var n = 0;
+    while n < _ROOM { p[n] = rt_pages(1 << 20); if p[n] == null { break; } n++; }
+    for i in 0..n { rt_pages_free(p[i]); }
+    if n == _ROOM { _taken = 0; }
+    return n == _ROOM;
+}
+fn _take(n: i32) -> *u8 {
+    if gc_held + gc_ext > gc_cap - n { return null; }
+    let p = rt_pages(n);
+    if p == null { return null; }
+    _taken += n;
+    if !_room() { rt_pages_free(p); return null; }
+    return _tables(p, n);
+}
+fn _pages(n: i32) -> *u8 {
+    if n < 0 { return null; }
+    if _spare == null { _spare = rt_pages(1 << 20); }
+    var p = _take(n);
+    if p == null && gc_off == 0 { gc_tidy(); p = _take(n); }
+    return p;
+}
+fn _out_of(n: i32) {
+    if py_full != null { py_full(); }
+    if _spare != null { rt_pages_free(_spare); _spare = null; return; }
+    panic("out of memory (", n, " bytes)");
+}
+fn gc_heap_full(n: i32) -> bool {                 // the ordinary heap has nothing left (rt_full)
+    if !_running && gc_off == 0 { gc_tidy(); let p = rt_pages(n + 8 > 65536 ? n + 8 : 262144); if p != null { rt_pages_free(p); return true; } }
+    if !_running && py_full != null { py_full(); }
+    if _spare == null { return false; }
+    rt_pages_free(_spare); _spare = null;
+    return true;
+}
+fn need_room(n: i32) {                            // before the ordinary heap is asked for many bytes
+    if n >= 0 && n < 1 << 20 { return; }
+    if n >= 0 && gc_held + gc_ext <= gc_cap - n { var p = rt_pages(n + 8); if p == null && gc_off == 0 { gc_tidy(); p = rt_pages(n + 8); } if p != null { rt_pages_free(p); return; } }
+    _out_of(n);
+}
+fn _new_block(k: i32) {
+    let size = _SIZES[k];
+    let bytes = size <= 512 ? 65536 : 262144;
+    if gc_since > gc_limit && gc_off == 0 { gc_run(); if _free[k] != null { return; } }
+    var b = new _Block { size: size, n: bytes / size };
+    b.base = _pages(bytes);
+    if _free[k] != null { if b.base != null { rt_pages_free(b.base); } free(b); return; }
+    if b.base == null { free(b); _out_of(bytes); b = new _Block { size: size, n: bytes / size }; let p = rt_pages(bytes); b.base = p == null ? null : _tables(p, bytes); if b.base == null { panic("out of memory (", bytes, " bytes)"); } }
+    gc_held += bytes; gc_since += bytes;
+    mem_hint(b.base, bytes, 1);
+    b.next = _blocks; _blocks = b;
+    _set_pages(b.base as i32, bytes, b);
+    var list: *_FreeOb = null;
+    for var i = b.n - 1; i >= 0; i-- { let c = (b.base + i * size) as *_FreeOb; c.next = list; list = c; }
+    _free[k] = list;
+}
+fn _big(kind: i32, bytes: i32) -> *Ob {
+    if gc_since > gc_limit && gc_off == 0 { gc_run(); }
+    if bytes < 0 || bytes > 0x7FFFF000 { _out_of(bytes); }
+    let n = (bytes + 4095) & -4096;
+    var p = _pages(n);
+    if p == null { _out_of(n); p = rt_pages(n); if p != null { p = _tables(p, n); } if p == null { panic("out of memory (", n, " bytes)"); } }
+    let b = new _Block { base: p, size: n, n: 1, big: true };
+    gc_held += n; gc_since += n;
+    mem_hint(p, n, 1);
+    b.next = _blocks; _blocks = b;
+    _set_pages(p as i32, n, b);
+    let c = p as *Ob;
+    c.kind = kind;
+    return c;
+}
+fn gc_alloc(kind: i32, bytes: i32) -> *Ob {       // zeroed except for the kind. Doesn't come back if there is no memory
+    if bytes as u32 > 8192 { return _big(kind, bytes); }
+    let k = _cls[(bytes + 15) >> 4];
+    if _free[k] == null { _new_block(k); }
+    let c = _free[k];
+    _free[k] = c.next;
+    memfill32(c as *u32, 0, _SIZES[k] >> 2);
+    (c as *Ob).kind = kind;
+    return c as *Ob;
+}
+fn gc_ext_add(n: i32) { gc_ext += n; if n > 0 { gc_since += n; } }
+fn new_ob(ty: *Ty, kind: i32, bytes: i32) -> *Ob { let o = gc_alloc(kind, bytes); o.ty = ty; return o; }
+fn float_v(d: f64) -> V {
+    if _free[0] == null { _new_block(0); }
+    let c = _free[0];
+    _free[0] = c.next;
+    let o = c as *Float;
+    *(o as *i32) = K.Float; o.o.ty = &ty_float; o.d = d;
+    return o as V;
+}
+fn arr_new(n: i32) -> *Arr { let a = gc_alloc(K.Arr, n as u32 > 0x1FFFFFFF ? -1 : 8 + n * 4) as *Arr; a.n = n; return a; }        // all null
+fn raw_new(n: i32) -> *Raw { let a = gc_alloc(K.Raw, n < 0 ? -1 : n > 0x7FFFFFF0 ? -1 : 8 + n) as *Raw; a.n = n; return a; }
+
+// ---- marking ---------------------------------------------------------------------------------------------------
+fn gc_mark(o: *Ob) {
+    if o == null || (o as i32 & 1) != 0 || o.mark != 0 { return; }
+    o.mark = 1;
+    if o.kind == K.Raw || (o.kind == K.Float || o.kind == K.Int) && (o.fl & Fl.Attrs) == 0 { return; }
+    if _todo_n == _todo_cap && !_more_todo() { _over = true; return; }
+    _todo[_todo_n] = o; _todo_n++;
+}
+fn gc_mark_in(p: *void) { if p != null { gc_mark(gc_find(p as i32)); } }        // the object that p points into
+fn _more_todo() -> bool {
+    let n = max(_todo_cap * 2, 16384);
+    let p = rt_pages(n * 4) as **Ob;
+    if p == null { return false; }
+    mem_hint(p, n * 4, 1);
+    if _todo != null { memcopy(p, _todo, _todo_n * 4); rt_pages_free(_todo as *u8); }
+    _todo = p; _todo_cap = n;
+    return true;
+}
+fn gc_find(a: i32) -> *Ob {                       // the object containing address a, or null
+    let t = a as u32 >= _TABLES << 22 ? null : _page[a >> 22];
+    if t == null { return null; }
+    let b = *(t + ((a >> 12) & 1023));
+    if b == null { return null; }
+    let k = b.big ? 0 : (a - b.base as i32) / b.size;
+    if k >= b.n { return null; }
+    let c = (b.base + k * b.size) as *Ob;
+    return c.kind == K.Free ? null : c;
+}
+fn attrs_of(o: *Ob) -> **Dict {                   // where the attributes of an object are that has a dictionary for them, else null
+    match o.kind {
+        K.List => return &(o as *List).attrs, K.Dict => return &(o as *Dict).attrs, K.Set => return &(o as *Set).attrs, K.Exc => return &(o as *Exc).attrs,
+        K.Func => return &(o as *Func).attrs, K.Type => return &(o as *Ty).attrs, K.File => return &(o as *File).attrs, K.Module => return &(o as *Module).dict,
+        else => {}
+    }
+    if (o.fl & Fl.Attrs) == 0 { return null; }
+    match o.kind {
+        K.Tuple => return (tup(o as *Tup) + (o as *Tup).n) as **Dict,
+        K.Str => return ((o as *Text) + 1) as **Dict,
+        K.Int => return ((o + 1) as *u8 + (4 + abs((o as *Int).n) * 4)) as **Dict,
+        K.Float => return ((o as *Float) + 1) as **Dict,
+        else => return null,
+    }
+}
+fn _trace(o: *Ob) {
+    if o.kind == K.Arr { let a = o as *Arr; let p = arr(a); for i in 0..a.n { gc_mark(p[i]); } return; }
+    if o.kind == K.Ents { let n = (o as *Raw).n / 12; let p = (o + 1) as *Ent; for i in 0..n { gc_mark(p[i].key); gc_mark(p[i].val); } return; }
+    if o.kind == K.Keys { let n = (o as *Raw).n / 8; let p = (o + 1) as *SKey; for i in 0..n { gc_mark(p[i].key); } return; }
+    if o.kind != K.Shape { gc_mark(o.ty as *Ob); }
+    let at = attrs_of(o);
+    if at != null { gc_mark((*at) as *Ob); }
+    match o.kind {
+        K.Str => gc_mark((o as *Text).own),
+        K.List => { let l = o as *List; if l.p != null { if (o.fl & Fl.Hold) != 0 { gc_mark_in(l.p); } else { gc_mark(l.p as *Ob - 1); } } }
+        K.Tuple => { let t = o as *Tup; let p = tup(t); for i in 0..t.n { gc_mark(p[i]); } }
+        K.Dict => { let d = o as *Dict; if d.e != null { gc_mark(d.e as *Ob - 1); } if d.idx != null { gc_mark(d.idx as *Ob - 1); } gc_mark(d.def); }
+        K.Set => { let s = o as *Set; if s.tab != null { gc_mark(s.tab as *Ob - 1); } }
+        K.Range => { let r = o as *Range; gc_mark(r.a); gc_mark(r.b); gc_mark(r.step); gc_mark(r.len); }
+        K.Slice => { let r = o as *Slice; gc_mark(r.a); gc_mark(r.b); gc_mark(r.step); }
+        K.Cell => gc_mark((o as *PCell).v),
+        K.Func => {
+            let f = o as *Func;
+            gc_mark(f.code as *Ob); gc_mark(f.globals as *Ob); gc_mark(f.defs as *Ob); gc_mark(f.kwdefs as *Ob); gc_mark(f.clos as *Ob);
+            gc_mark(f.name); gc_mark(f.qual); gc_mark(f.notes); gc_mark(f.mod_); gc_mark(f.doc);
+        }
+        K.Native => { let f = o as *Native; gc_mark(f.name); gc_mark(f.self_); gc_mark(f.owner as *Ob); }
+        K.Bound => { let b = o as *Bound; gc_mark(b.f); gc_mark(b.me); }
+        K.Code => {
+            let c = o as *Code;
+            gc_mark(c.name); gc_mark(c.qual); gc_mark(c.file); gc_mark(c.doc); gc_mark(c.src as *Ob); gc_mark(c.vars as *Ob); gc_mark(c.free_ as *Ob); gc_mark(c.cells as *Ob); gc_mark(c.globals as *Ob);
+            gc_mark_in(c.ops); gc_mark_in(c.ks); gc_mark_in(c.pos); gc_mark_in(c.traps);
+        }
+        K.Type => {
+            let t = o as *Ty;
+            gc_mark(t.name); gc_mark(t.qual); gc_mark(t.mod_); gc_mark(t.base as *Ob); gc_mark(t.bases as *Ob); gc_mark(t.mro as *Ob); gc_mark(t.dict as *Ob); gc_mark(t.make as *Ob);
+            gc_mark(t.root as *Ob); gc_mark(t.slots); gc_mark(t.meta as *Ob);
+        }
+        K.Shape => { let s = o as *Shape; gc_mark(s.of as *Ob); gc_mark(s.keys as *Ob); gc_mark(s.up as *Ob); gc_mark(s.kids as *Ob); gc_mark(s.next as *Ob); if s.tab != null { gc_mark(s.tab as *Ob - 1); } }
+        K.Inst => {
+            let x = o as *Inst;
+            if (o.fl & Fl.InDict) != 0 { gc_mark(x.p as *Ob); }
+            else if x.shape != null { gc_mark(x.shape as *Ob); if x.p == (x + 1) as *V { for i in 0..min(x.shape.n, x.cap) { gc_mark(x.p[i]); } } else if x.p != null { gc_mark(x.p as *Ob - 1); } }
+        }
+        K.Exc => { let e = o as *Exc; gc_mark(e.args); gc_mark(e.tb); gc_mark(e.cause); gc_mark(e.ctx); }
+        K.Gen => { let g = o as *Gen; gc_mark(g.f); gc_mark(g.regs as *Ob); gc_mark(g.ret); gc_mark(g.sent); gc_mark(g.handling); }
+        K.Iter => { let i = o as *Iter; gc_mark(i.a); gc_mark(i.b); gc_mark(i.c); }
+        K.Module => gc_mark((o as *Module).name),
+        K.File => { let f = o as *File; gc_mark(f.name); gc_mark(f.mode); gc_mark(f.buf); }
+        K.Prop, K.Static, K.Class => { let p = o as *Prop; gc_mark(p.get); gc_mark(p.set); gc_mark(p.del); gc_mark(p.doc); gc_mark(p.name); }
+        K.Super => { let s = o as *Super; gc_mark(s.at as *Ob); gc_mark(s.me); gc_mark(s.of as *Ob); }
+        K.Special, K.Alias, K.View => { let s = o as *Special; gc_mark(s.name); gc_mark(s.a); gc_mark(s.b); }
+        K.Box => { let b = o as *Box; gc_mark(b.a); gc_mark(b.b); gc_mark(b.c); gc_mark(b.d); }
+        else => {}
+    }
+}
+fn _trace_some() { while _todo_n > 0 { _todo_n--; _trace(_todo[_todo_n]); } }
+fn _trace_all() {
+    _trace_some();
+    while _over {
+        _over = false;
+        for var b = _blocks; b != null; b = b.next { for i in 0..b.n { let c = (b.base + i * b.size) as *Ob; if c.mark != 0 && c.kind != K.Raw { _trace(c); _trace_some(); } } }
+    }
+}
+fn gc_tidy() { _tidy = true; gc_run(); _tidy = false; }
+fn gc_run() {
+    var regs: [12]i32;
+    _regs(&regs[0]);
+    gc_off++;
+    _running = true;
+    for r in regs { gc_mark(gc_find(r)); }
+    let end = gc_stack_top != 0 ? gc_stack_top : stack_top();
+    for var p = stack_pointer() as i32 & -4; p < end; p += 4 { gc_mark(gc_find(*(p as *i32))); }
+    if vm_stack != null { let top = vm_top_f(); for var p = vm_stack; p < top; p += 1 { gc_mark(gc_find((*p) as i32)); } }
+    for r in _roots.items() { gc_mark(*r); }
+    gc_mark(vm_exc); gc_mark(vm_handling);
+    for i in 0..N.count_ { gc_mark(nm[i]); }
+    for t in all_types.items() { gc_mark(t as *Ob); if t.fl & Tf.Static != 0 { _trace(t as *Ob); } }
+    for f in _tracers.items() { f(); }
+    _trace_all();
+    for f in _sweepers.items() { f(); }
+    _sweep();
+    gc_count++;
+    gc_since = 0;
+    gc_limit = max(gc_min, gc_min < 65536 ? 0 : gc_live);
+    if _todo_cap > 1 << 18 { rt_pages_free(_todo as *u8); _todo = null; _todo_cap = 0; _more_todo(); }
+    _running = false;
+    gc_off--;
+}
+fn _finish(o: *Ob) {                              // what objects own outside of this heap
+    if o.kind == K.File { file_forget(o as *File); }
+    else if o.kind == K.Box { let b = o as *Box; if b.p != null { gc_ext -= b.n; free(b.p); } }
+}
+fn _sweep() {
+    memfill32(&_free, 0, 20);
+    gc_live = 0;
+    var link = &_blocks;
+    var b = _blocks;
+    while b != null {
+        let next = b.next;
+        let k = b.big ? 0 : _cls[(b.size + 15) >> 4];
+        var list = _free[k];
+        var used = 0;
+        let size = b.size; var c = b.base as *Ob;
+        for i in 0..b.n {
+            if c.mark != 0 { c.mark = 0; used++; }
+            else {
+                if c.kind != K.Free {
+                    if c.kind == K.File || c.kind == K.Box { _finish(c); }
+                    *(c as *u32) = 0;
+                    if gc_wipe && !b.big { memfill32((c as *u32) + 1, 0xDEADBEEF, size / 4 - 1); }
+                }
+                if !b.big { let f = c as *_FreeOb; f.next = list; list = f; }
+            }
+            c = (c as *u8 + size) as *Ob;
+        }
+        gc_live += used * size;
+        if used == 0 && (b.big || _tidy) {
+            let bytes = b.big ? size : size <= 512 ? 65536 : 262144;
+            gc_held -= bytes;
+            _set_pages(b.base as i32, bytes, null);
+            rt_pages_free(b.base);
+            *link = next;
+            free(b);
+        } else { if !b.big { _free[k] = list; } link = &b.next; }
+        b = next;
+    }
+}

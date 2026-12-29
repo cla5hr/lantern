@@ -1,0 +1,873 @@
+// What operators and the basic built-in functions do with values: truth, comparing, hashes, repr and str, arithmetic, indexing, iterating.
+import "py/type.tlw";
+import "py/float.tlw";
+
+fn heap(v: V) -> bool { return !small(v) && (v.ty.fl & Tf.Heap) != 0; }               // of a class made by the program?
+fn asks(v: V) -> bool { return !small(v) && ((v.ty.fl & Tf.Heap) != 0 || v.kind == K.Box); }     // may its class have methods for operators?
+fn user(v: V, which: i32) -> V {                  // the method of its class if it isn't one of the built-in ones
+    let f = ty_find(v.ty, nm[which]);
+    return f == null || !small(f) && f.kind == K.Native && v.kind != K.Box && v.kind != K.Inst ? null : f;
+}
+fn truth(v: V) -> i32 {                           // 1, 0, -1 exception
+    if small(v) { return iv(v) != 0 ? 1 : 0; }
+    match v.kind {
+        K.Bool => return v.aux, K.None => return 0, K.Str => if !heap(v) { return txt(v).n != 0 ? 1 : 0; }, K.Float => return dbl(v) != 0.0 ? 1 : 0,
+        else => {}
+    }
+    if asks(v) || v.kind == K.Type && (v as *Ty).meta != &ty_type {
+        var f = v.kind == K.Box ? null : ty_find(v.ty, nm[N.bool_]);
+        if f != null && f != none() {
+            let r = call_method(v, f, null);
+            if r == null { return -1; }
+            if !is_k(r, K.Bool) { format(eb(), "__bool__ should return bool, returned ", tname(r)); err(&x_type); return -1; }
+            return r.aux;
+        }
+        f = ty_find(v.ty, nm[N.len]);
+        if f != null { let n = v_len(v); return n < 0 ? -1 : n != 0 ? 1 : 0; }
+        if v.kind == K.Inst || v.kind == K.Box { return 1; }
+    }
+    match v.kind {
+        K.Int => return (v as *Int).n != 0 ? 1 : 0, K.Str, K.Bytes => return txt(v).n != 0 ? 1 : 0, K.List => return L(v).n != 0 ? 1 : 0, K.Tuple => return TU(v).n != 0 ? 1 : 0,
+        K.Dict => return (v as *Dict).n != 0 ? 1 : 0, K.Set => return (v as *Set).n != 0 ? 1 : 0, K.Range => return truth((v as *Range).len), K.View => return v_len(v) != 0 ? 1 : 0,
+        else => return 1,
+    }
+}
+fn is_num(v: V) -> bool { return small(v) || v.kind == K.Int || v.kind == K.Float || v.kind == K.Bool; }
+fn num(v: V, ok: *bool) -> f64 { return small(v) ? iv(v) as f64 : v.kind == K.Float ? dbl(v) : int_f64(v, ok); }
+fn v_len(v: V) -> i32 {                           // -1: exception
+    if !small(v) {
+        if asks(v) { let f = ty_find(v.ty, nm[N.len]); if f != null && (f.kind != K.Native || v.kind == K.Box) {
+            let r = call_method(v, f, null);
+            if r == null { return -1; }
+            var n = 0;
+            if !is_int(r) { format(eb(), "'", tname(r), "' object cannot be interpreted as an integer"); err(&x_type); return -1; }
+            if int_neg(r) { throw(&x_value, "__len__() should return >= 0"); return -1; }
+            if !int_fits(r, &n) { throw(&x_overflow, "cannot fit 'int' into an index-sized integer"); return -1; }
+            return n;
+        } }
+        match v.kind {
+            K.Str, K.Bytes => return txt(v).n, K.List => return L(v).n, K.Tuple => return TU(v).n, K.Dict => return (v as *Dict).n, K.Set => return (v as *Set).n,
+            K.Range => { let n = int_clip((v as *Range).len); if n == 0x7FFFFFFF { throw(&x_overflow, "Python int too large to convert to C ssize_t"); return -1; } return n; }
+            K.View => return ((v as *Special).a as *Dict).n,
+            else => {}
+        }
+    }
+    format(eb(), "object of type '", tname(v), "' has no len()"); err(&x_type);
+    return -1;
+}
+
+// ---- hashes ----------------------------------------------------------------------------------------------------------------
+fn v_hash(v: V, out: *u32) -> bool {
+    if small(v) { let i = iv(v); *out = (i == -1 ? -2 : i) as u32; return true; }
+    if v.kind == K.Str && !heap(v) { *out = text_hash(txt(v)); return true; }
+    var h: Hh;
+    if !hash64(v, &h) { return false; }
+    *out = h.lo;
+    return true;
+}
+fn hash64(v: V, h: *Hh) -> bool {
+    if small(v) { hash_int(v, h); return true; }
+    if heap(v) {
+        let f = ty_find(v.ty, nm[N.hash]);
+        if f == none() { return _no_hash(v); }
+        if f != null && f.kind != K.Native {
+            let r = call_method(v, f, null);
+            if r == null { return false; }
+            if !is_int(r) { throw(&x_type, "__hash__ method should return an integer"); return false; }
+            hash_int(int_plain(r), h);
+            return true;
+        }
+    }
+    match v.kind {
+        K.Int => hash_int(v, h), K.Bool => { h.lo = v.aux; h.hi = 0; } K.Float => hash_float(dbl(v), h), K.None => { h.lo = 0xFCA86420; h.hi = 0; }
+        K.Str, K.Bytes => { h.lo = text_hash(txt(v)); h.hi = h.lo * 0x9E3779B1 ^ v.kind; h.hi = h.hi >> 1; if v.kind == K.Bytes && v.ty == &ty_bytearray { return _no_hash(v); } }
+        K.Tuple => {
+            if deep() { too_deep(" while calling a Python object"); return false; }
+            h.lo = 0x165667C5; h.hi = 0x27D4EB2F;
+            for x in items_t(TU(v)) { var l: Hh; if !hash64(x, &l) { return false; } tup_mix(h, &l); }
+            tup_end(h, TU(v).n);
+        }
+        K.Set => {
+            if v.ty != &ty_frozenset && (v.fl & Fl.Frozen) == 0 { return _no_hash(v); }
+            var i = 0; var a: u32 = 0; let s = v as *Set;
+            loop { let e = set_next(s, &i); if e == null { break; } a ^= (e.hash ^ 89869747 ^ (e.hash << 16)) * 3644798167; }
+            a ^= (s.n + 1) as u32 * 1927868237; a ^= (a >> 11) ^ (a >> 25); h.lo = a * 69069 + 907133923; h.hi = 0;
+        }
+        K.List, K.Dict, K.Slice, K.View => return _no_hash(v),
+        K.Range => return hash64(tup3((v as *Range).len, (v as *Range).a, (v as *Range).step), h),
+        K.Bound => { if !hash64((v as *Bound).me, h) { vm_exc = null; h.lo = (v as *Bound).me as u32 >> 4; } h.lo ^= (v as *Bound).f as u32 >> 4; }
+        K.Alias => { if !hash64((v as *Special).b, h) { return false; } h.lo ^= (v as *Special).a as u32 >> 4; }
+        K.Box => { let f = ty_find(v.ty, nm[N.hash]); if f == none() { return _no_hash(v); } if f != null && !is_k(f, K.Native) || f != null && (f as *Native).owner == v.ty { let r = call1(f, v); if r == null { return false; } hash_int(r, h); return true; } h.lo = v as u32 >> 4; h.hi = 0; }
+        else => { h.lo = v as u32 >> 4; h.hi = 0; }
+    }
+    return true;
+}
+fn _no_hash(v: V) -> bool { format(eb(), "unhashable type: '", tname(v), "'"); err(&x_type); return false; }
+
+// ---- comparing ---------------------------------------------------------------------------------------------------------------
+enum Cmp { Lt, Le, Gt, Ge, Eq, Ne }
+const _SIGNS: []str = ["<", "<=", ">", ">=", "==", "!="];
+fn _by(op: i32, c: i32) -> bool { return match_cmp(op, c < 0, c == 0); }
+fn match_cmp(op: i32, lt: bool, eq: bool) -> bool {
+    match op { Cmp.Lt => return lt, Cmp.Le => return lt || eq, Cmp.Gt => return !lt && !eq, Cmp.Ge => return !lt, Cmp.Eq => return eq, else => return !eq, }
+}
+fn v_eq(a: V, b: V) -> i32 {                      // for containers: the same object always equals itself
+    if a == b { return 1; }
+    if small(a) && small(b) { return 0; }
+    let r = rich(Cmp.Eq, a, b);
+    if r == null { return -1; }
+    return r == vtrue() ? 1 : r == vfalse() ? 0 : truth(r);
+}
+fn v_less(a: V, b: V) -> i32 {
+    if small(a) && small(b) { return a as i32 < b as i32 ? 1 : 0; }
+    let r = rich(Cmp.Lt, a, b);
+    if r == null { return -1; }
+    return r == vtrue() ? 1 : r == vfalse() ? 0 : truth(r);
+}
+fn rich(op: i32, a: V, b: V) -> V {               // a op b, null: exception
+    if small(a) && small(b) { return vb(_by(op, a as i32 == b as i32 ? 0 : a as i32 < b as i32 ? -1 : 1)); }
+    let ka = kind_of(a); let kb = kind_of(b);
+    if ka == K.Str && kb == K.Str && !heap(a) && !heap(b) { return vb(op >= Cmp.Eq ? text_eq(txt(a), txt(b)) == (op == Cmp.Eq) : _by(op, text_cmp(txt(a), txt(b)))); }
+    if ka == K.Float && kb == K.Float && !heap(a) && !heap(b) { return _cmp_f(op, dbl(a), dbl(b)); }
+    if asks(a) || asks(b) {
+        let r = _asked(op, a, b);
+        if r != not_impl() { return r; }
+    }
+    if a == b && op >= Cmp.Eq && ka != K.Float { return vb(op == Cmp.Eq); }
+    if is_num(a) && is_num(b) {
+        if ka == K.Float || kb == K.Float { return _cmp_mixed(op, a, b); }
+        return vb(_by(op, int_cmp(a, b)));
+    }
+    if ka == kb {
+        if deep() { return too_deep(" in comparison"); }
+        match ka {
+            K.Str, K.Bytes => return vb(op >= Cmp.Eq ? text_eq(txt(a), txt(b)) == (op == Cmp.Eq) : _by(op, text_cmp(txt(a), txt(b)))),
+            K.List => { if (a.ty == &ty_deque) == (b.ty == &ty_deque) { return _cmp_seq(op, a, b); } }
+            K.Tuple => return _cmp_seq(op, a, b),
+            K.Dict => { if op >= Cmp.Eq { let r = _same_dict(a as *Dict, b as *Dict); return r < 0 ? null : vb((r == 1) == (op == Cmp.Eq)); } }
+            K.Set => return _cmp_set(op, a as *Set, b as *Set),
+            K.Range => if op >= Cmp.Eq { let x = a as *Range; let y = b as *Range; let same = int_cmp(x.len, y.len) == 0 && (int_zero(x.len) || int_cmp(x.a, y.a) == 0 && (int_cmp(x.len, vi(1)) == 0 || int_cmp(x.step, y.step) == 0)); return vb(same == (op == Cmp.Eq)); },
+            K.Bound => if op >= Cmp.Eq { return vb(((a as *Bound).f == (b as *Bound).f && (a as *Bound).me == (b as *Bound).me) == (op == Cmp.Eq)); },
+            K.Alias => if op >= Cmp.Eq { let r = (a as *Special).a == (b as *Special).a ? v_eq((a as *Special).b, (b as *Special).b) : 0; return r < 0 ? null : vb((r == 1) == (op == Cmp.Eq)); },
+            K.Slice => { let x = a as *Slice; let y = b as *Slice; return rich(op, tup3(x.a, x.b, x.step), tup3(y.a, y.b, y.step)); }
+            else => {}
+        }
+    }
+    if ka == K.View || kb == K.View { let r = _cmp_view(op, a, b); if r != not_impl() { return r; } }
+    if op >= Cmp.Eq { return vb((a == b) == (op == Cmp.Eq)); }
+    format(eb(), "'", _SIGNS[op], "' not supported between instances of '", tname(a), "' and '", tname(b), "'");
+    return err(&x_type);
+}
+fn _cmp_view(op: i32, a: V, b: V) -> V {          // dict.keys() and dict.items() compare like sets
+    let ka = kind_of(a); let kb = kind_of(b);
+    if ka != K.View && ka != K.Set || kb != K.View && kb != K.Set || ka == K.View && a.aux == 1 || kb == K.View && b.aux == 1 { return not_impl(); }
+    let x = ka == K.Set ? a : set_from(a, &ty_set) as V; if x == null { return null; }
+    let y = kb == K.Set ? b : set_from(b, &ty_set) as V; if y == null { return null; }
+    return _cmp_set(op, x as *Set, y as *Set);
+}
+fn _cmp_f(op: i32, x: f64, y: f64) -> V {
+    match op { Cmp.Lt => return vb(x < y), Cmp.Le => return vb(x <= y), Cmp.Gt => return vb(x > y), Cmp.Ge => return vb(x >= y), Cmp.Eq => return vb(x == y), else => return vb(x != y), }
+}
+fn _cmp_mixed(op: i32, a: V, b: V) -> V {         // a whole number and a float: exact
+    let i = kind_of(a) == K.Float ? b : a; let d = dbl(kind_of(a) == K.Float ? a : b);
+    var ok = true; let x = int_f64(i, &ok);
+    if ok && (int_bits(i) <= 53 || d != d) { return kind_of(a) == K.Float ? _cmp_f(op, d, x) : _cmp_f(op, x, d); }
+    if d != d { return vb(op == Cmp.Ne); }
+    var c = 0;                                    // i against d
+    if !finite(d) { c = d > 0.0 ? -1 : 1; } else { let f = floor(d); c = int_cmp(i, f64_int(f)); if c == 0 && d != f { c = -1; } }
+    return vb(_by(op, kind_of(a) == K.Float ? 0 - c : c));
+}
+const _BACK: [6]i32 = [N.gt, N.ge, N.lt, N.le, N.eq, N.ne];
+fn _asked(op: i32, a: V, b: V) -> V {             // the methods of the classes; NotImplemented if none answers
+    if deep() { return too_deep(" in comparison"); }
+    let ta = type_of(a); let tb = type_of(b);
+    let first = ta != tb && is_sub(tb, ta) && asks(b);
+    if first { let r = _ask(op, b, a, _BACK[op]); if r != not_impl() { return r; } }
+    if asks(a) { let r = _ask(op, a, b, N.lt + op); if r != not_impl() { return r; } }
+    if asks(b) && !first { let r = _ask(op, b, a, _BACK[op]); if r != not_impl() { return r; } }
+    return not_impl();
+}
+fn _ask(op: i32, a: V, b: V, which: i32) -> V {
+    var f = user(a, which);
+    if op == Cmp.Ne && (f == null || f.kind == K.Native && a.kind == K.Inst) {       // != is what == doesn't say
+        f = user(a, N.eq);
+        if f == null || f.kind == K.Native && a.kind == K.Inst { return not_impl(); }
+        let r = call_method(a, f, [b]);
+        if r == null || r == not_impl() { return r; }
+        let t = truth(r);
+        return t < 0 ? null : vb(t == 0);
+    }
+    if f == null || f == none() || f.kind == K.Native && a.kind == K.Inst { return not_impl(); }
+    return call_method(a, f, [b]);
+}
+fn seq_items(v: V) -> []V { return v.kind == K.Tuple ? items_t(TU(v)) : list_items(L(v)); }      // of a list or a tuple
+fn _cmp_seq(op: i32, a: V, b: V) -> V {
+    if op >= Cmp.Eq && seq_items(a).len != seq_items(b).len { return vb(op == Cmp.Ne); }
+    var i = 0;
+    while i < seq_items(a).len && i < seq_items(b).len {
+        let x = seq_items(a)[i]; let y = seq_items(b)[i];
+        let r = v_eq(x, y);
+        if r < 0 { return null; }
+        if r == 0 { return op == Cmp.Eq ? vfalse() : op == Cmp.Ne ? vtrue() : rich(op, x, y); }
+        i++;
+    }
+    let n = seq_items(a).len; let m = seq_items(b).len;
+    return vb(_by(op, n < m ? -1 : n == m ? 0 : 1));
+}
+fn _same_dict(a: *Dict, b: *Dict) -> i32 {
+    if a.n != b.n { return 0; }
+    var i = 0;
+    loop {
+        let e = dict_next(a, &i);
+        if e == null { return 1; }
+        let v = e.val; let o = dict_find(b, e.key, e.hash);
+        if o == null { return vm_exc != null ? -1 : 0; }
+        let r = v_eq(v, o.val);
+        if r != 1 { return r; }
+    }
+}
+fn set_within(a: *Set, b: *Set) -> i32 {          // is a part of b?
+    var i = 0;
+    loop { let e = set_next(a, &i); if e == null { return 1; } if set_find(b, e.key, e.hash) == null { return vm_exc != null ? -1 : 0; } }
+}
+fn _cmp_set(op: i32, a: *Set, b: *Set) -> V {
+    var r = 0;
+    match op {
+        Cmp.Eq, Cmp.Ne => { r = a.n == b.n ? set_within(a, b) : 0; if r >= 0 && op == Cmp.Ne { r = 1 - r; } }
+        Cmp.Le => r = a.n <= b.n ? set_within(a, b) : 0, Cmp.Lt => r = a.n < b.n ? set_within(a, b) : 0,
+        Cmp.Ge => r = b.n <= a.n ? set_within(b, a) : 0, else => r = b.n < a.n ? set_within(b, a) : 0,
+    }
+    return r < 0 ? null : vb(r == 1);
+}
+fn contains(c: V, x: V) -> i32 {                  // x in c
+    if !small(c) {
+        if asks(c) || c.kind == K.Type && (c as *Ty).meta != &ty_type {
+            let f = ty_find(c.ty, nm[N.contains]);
+            if f == none() { format(eb(), "'", tname(c), "' object is not a container"); err(&x_type); return -1; }
+            if f != null && (f.kind != K.Native || c.kind == K.Box) { let r = call_method(c, f, [x]); return r == null ? -1 : truth(r); }
+        }
+        match c.kind {
+            K.Str => {
+                if !is_str(x) { format(eb(), "'in <string>' requires string as left operand, not ", tname(x)); err(&x_type); return -1; }
+                return text_find(txt(c), txt(x), 0, txt(c).n, false) >= 0 ? 1 : 0;
+            }
+            K.Bytes => {
+                if is_int(x) { let k = int_clip(x); if k < 0 || k > 255 { throw(&x_value, "byte must be in range(0, 256)"); return -1; } for i in 0..txt(c).n { if txt(c).p[i] == k { return 1; } } return 0; }
+                if !is_k(x, K.Bytes) { format(eb(), "a bytes-like object is required, not '", tname(x), "'"); err(&x_type); return -1; }
+                return text_find(txt(c), txt(x), 0, txt(c).n, false) >= 0 ? 1 : 0;
+            }
+            K.Dict => { var h: u32 = 0; if !v_hash(x, &h) { return -1; } if dict_find(c as *Dict, x, h) != null { return 1; } return vm_exc != null ? -1 : 0; }
+            K.Set => {
+                if is_k(x, K.Set) && (x.fl & Fl.Frozen) == 0 { return set_has(c as *Set, set_copy(x as *Set, &ty_frozenset) as V); }
+                return set_has(c as *Set, x);
+            }
+            K.List, K.Tuple => { var i = 0; while i < seq_items(c).len { let r = v_eq(seq_items(c)[i], x); if r != 0 { return r; } i++; } return 0; }
+            K.Range => {
+                if !is_int(x) { if is_k(x, K.Float) && dbl(x) == floor(dbl(x)) && finite(dbl(x)) { return contains(c, f64_int(dbl(x))); } if !heap(x) { return 0; } }
+                else {
+                    let r = c as *Range; let up = !int_neg(r.step);
+                    if up ? int_cmp(x, r.a) < 0 || int_cmp(x, r.b) >= 0 : int_cmp(x, r.a) > 0 || int_cmp(x, r.b) <= 0 { return 0; }
+                    return int_zero(int_mod(int_sub(x, r.a), r.step)) ? 1 : 0;
+                }
+            }
+            K.View => if c.aux == 0 { return contains((c as *Special).a, x); } else if c.aux == 2 { if !is_k(x, K.Tuple) || TU(x).n != 2 { return 0; } let v = dict_get((c as *Special).a as *Dict, tup(TU(x))[0]); if v == null { return vm_exc != null ? -1 : 0; } return v_eq(v, tup(TU(x))[1]); },
+            else => {}
+        }
+    }
+    var w: Walk;
+    if !walk(&w, c) { if is_a(vm_exc, &x_type) { vm_exc = null; format(eb(), "argument of type '", tname(c), "' is not iterable"); err(&x_type); } return -1; }
+    loop { let v = step(&w); if v == null { return vm_exc != null ? -1 : 0; } let r = v_eq(v, x); if r != 0 { return r; } }
+}
+
+// ---- arithmetic ------------------------------------------------------------------------------------------------------------------
+enum Op { Add, Sub, Mul, Div, FloorDiv, Mod, Pow, MatMul, And, Or, Xor, Shl, Shr }           // in the order of N.add …, N.radd …, N.iadd …
+const _OPS: []str = ["+", "-", "*", "/", "//", "%", "** or pow()", "@", "&", "|", "^", "<<", ">>"];
+fn binary(op: i32, a: V, b: V, inplace: bool) -> V {
+    let na = is_num(a) && !heap(a); let nb = is_num(b) && !heap(b);
+    if na && nb { let r = _numbers(op, a, b); if r != not_impl() { return r; } }
+    else {
+        if asks(a) || asks(b) || is_k(a, K.Type) && (a as *Ty).meta != &ty_type { let r = _ask_op(op, a, b, inplace); if r != not_impl() { return r; } }
+        if is_num(a) && is_num(b) { let r = _numbers(op, a, b); if r != not_impl() { return r; } }
+        let r = _others(op, a, b, inplace);
+        if r != not_impl() { return r; }
+    }
+    let sign = _OPS[op];
+    if op == Op.Pow && inplace { format(eb(), "unsupported operand type(s) for **=: '", tname(a), "' and '", tname(b), "'"); return err(&x_type); }
+    if op == Op.Shr && is_k(a, K.Native) && text_is((a as *Native).name, "print") { format(eb(), "unsupported operand type(s) for >>: 'builtin_function_or_method' and '", tname(b), "'. Did you mean \"print(<message>, file=<output_stream>)\"?"); return err(&x_type); }
+    format(eb(), "unsupported operand type(s) for ", sign, inplace ? "=" : "", ": '", tname(a), "' and '", tname(b), "'");
+    return err(&x_type);
+}
+fn _try_op(f: V, a: V, b: V) -> V { if f == null || f == none() || is_k(f, K.Native) && a.kind != K.Box { return not_impl(); } return call_method(a, f, [b]); }
+fn _ask_op(op: i32, a: V, b: V, inplace: bool) -> V {
+    if deep() { return too_deep(" while calling a Python object"); }
+    let ta = type_of(a); let tb = type_of(b);
+    if inplace && !small(a) { let r = _try_op(ty_find(ta, nm[N.iadd + op]), a, b); if r != not_impl() { return r; } }
+    var back = ta != tb && !small(b) ? ty_find(tb, nm[N.radd + op]) : null;
+    if back != null && is_sub(tb, ta) && back != ty_find(ta, nm[N.radd + op]) { let r = _try_op(back, b, a); if r != not_impl() { return r; } back = null; }
+    if !small(a) { let r = _try_op(ty_find(ta, nm[N.add + op]), a, b); if r != not_impl() { return r; } }
+    if back != null { return _try_op(back, b, a); }
+    return not_impl();
+}
+fn div_zero(msg: str) -> V { return throw(&x_zero, msg); }
+fn _numbers(op: i32, a: V, b: V) -> V {
+    let ka = kind_of(a); let kb = kind_of(b);
+    if ka == K.Float || kb == K.Float {
+        var ok = true; let x = num(a, &ok); let y = num(b, &ok);
+        if op > Op.Pow { return not_impl(); }
+        if !ok { return throw(&x_overflow, "int too large to convert to float"); }
+        return _floats(op, x, y);
+    }
+    match op {
+        Op.Add => return int_add(a, b), Op.Sub => return int_sub(a, b), Op.Mul => return int_mul(a, b),
+        Op.Div => {
+            if int_zero(b) { return div_zero("division by zero"); }
+            var ok = true; let d = int_truediv(a, b, &ok);
+            return ok ? float_v(d) : throw(&x_overflow, "integer division result too large for a float");
+        }
+        Op.FloorDiv => return int_zero(b) ? div_zero("integer division or modulo by zero") : int_floordiv(a, b),
+        Op.Mod => return int_zero(b) ? div_zero("integer modulo by zero") : int_mod(a, b),
+        Op.Pow => {
+            if int_neg(b) { if int_zero(a) { return div_zero("0.0 cannot be raised to a negative power"); } var ok = true; let x = int_f64(a, &ok); let y = int_f64(b, &ok); return ok ? _floats(Op.Pow, x, y) : throw(&x_overflow, "int too large to convert to float"); }
+            var k = 0;
+            if !int_fits(b, &k) { let s = int_plain(a); if s == vi(0) || s == vi(1) { return s; } if s == vi(-1) { return vi(int_zero(int_mod(b, vi(2))) ? 1 : -1); } mem_fail(); }
+            return int_pow(a, k);
+        }
+        Op.And, Op.Or, Op.Xor => { let r = int_logic(a, b, op == Op.And ? '&' : op == Op.Or ? '|' : '^'); return ka == K.Bool && kb == K.Bool ? vb(r == vi(1)) : r; }
+        Op.Shl, Op.Shr => {
+            if int_neg(b) { return throw(&x_value, "negative shift count"); }
+            let k = int_clip(b);
+            if op == Op.Shr { return int_shr(a, k); }
+            if int_zero(a) { return vi(0); }
+            if k > 1500000000 { mem_fail(); }
+            return int_shl(a, k);
+        }
+        else => return not_impl(),
+    }
+}
+fn _floats(op: i32, x: f64, y: f64) -> V {
+    match op {
+        Op.Add => return float_v(x + y), Op.Sub => return float_v(x - y), Op.Mul => return float_v(x * y),
+        Op.Div => return y == 0.0 ? div_zero("float division by zero") : float_v(x / y),
+        Op.FloorDiv => return y == 0.0 ? div_zero("float floor division by zero") : float_v(f_floordiv(x, y)),
+        Op.Mod => return y == 0.0 ? div_zero("float modulo") : float_v(f_mod(x, y)),
+        else => return f_pow(x, y),
+    }
+}
+fn f_pow(x: f64, y: f64) -> V {
+    if y == 0.0 || x == 1.0 { return float_v(1.0); }
+    if x != x || y != y { return float_v(f_nan()); }
+    if !finite(y) { let a = abs(x); if a == 1.0 { return float_v(1.0); } return float_v((a > 1.0) == (y > 0.0) ? f_inf() : 0.0); }
+    let whole = y == floor(y); let odd = whole && f_fmod(abs(y), 2.0) == 1.0;
+    if !finite(x) { if odd { return float_v(y > 0.0 ? x : f_minus(x) ? -0.0 : 0.0); } return float_v(y > 0.0 ? f_inf() : 0.0); }
+    if x == 0.0 { if y < 0.0 { return div_zero("0.0 cannot be raised to a negative power"); } return float_v(odd ? x : 0.0); }
+    if x < 0.0 && !whole { return throw(&x_value, "a fraction of a negative number would be a complex number: there are none here"); }
+    let r = m_pow(x, y);
+    if !finite(r) { let e = exc_new(&x_overflow, tup2(vi(34), str_v("Numerical result out of range"))); return raise(e as V); }
+    return float_v(r);
+}
+fn times_of(n: V, what: str) -> i32 {             // how often a sequence is repeated, -1: exception
+    if int_neg(n) { return 0; }
+    var k = 0;
+    if !int_fits(n, &k) { throw(&x_overflow, "cannot fit 'int' into an index-sized integer"); return -1; }
+    return k;
+}
+fn repeat(s: V, n: V) -> V {                      // s * n
+    let k = times_of(n, "");
+    if k < 0 { return null; }
+    match s.kind {
+        K.Str, K.Bytes => {
+            let x = txt(s); let size = bytes_of(x);
+            if k == 1 && !heap(s) { return s; }
+            if x.n == 0 || k == 0 { return s.kind == K.Bytes ? bytes_new(0) as V : str_empty; }
+            if size as f64 * k as f64 > 1.9e9 { mem_fail(); }
+            let r = text_new(x.n * k, wide(x));
+            if s.kind == K.Bytes { r.o.kind = K.Bytes; r.o.ty = &ty_bytes; }
+            if size == 1 { memfill(r.p, x.p[0], k); } else { var done = size; memcopy(r.p, x.p, size); while done < size * k { let m = min(done, size * k - done); memcopy(r.p + done, r.p, m); done += m; } }
+            return r as V;
+        }
+        K.List, K.Tuple => {
+            let x = seq_items(s);
+            if x.len as f64 * k as f64 > 4e8 { mem_fail(); }
+            let total = x.len * k; var p: *V; var r: V;
+            if s.kind == K.List { let l = list_new(total); p = l.p; r = l as V; } else { if total == 0 { return tup_empty; } if k == 1 && !heap(s) { return s; } let t = tup_new(total); p = tup(t); r = t as V; }
+            if x.len == 1 { memfill32(p as *u32, x[0] as u32, k); } else if total > 0 { var done = x.len; memcopy(p, x.ptr, done * 4); while done < total { let m = min(done, total - done); memcopy(p + done, p, m * 4); done += m; } }
+            return r;
+        }
+        else => return null,
+    }
+}
+fn _is_seq(v: V) -> bool { return !small(v) && (v.kind == K.Str || v.kind == K.List && v.ty != &ty_deque || v.kind == K.Tuple || v.kind == K.Bytes); }
+fn _others(op: i32, a: V, b: V, inplace: bool) -> V {
+    let ka = kind_of(a); let kb = kind_of(b);
+    match op {
+        Op.Add => {
+            if ka == K.Str { if kb == K.Str { return text_cat(txt(a), txt(b)); } format(eb(), "can only concatenate str (not \"", tname(b), "\") to str"); return err(&x_type); }
+            if ka == K.List {
+                if inplace { return list_extend(L(a), b) ? a : null; }
+                if kb == K.List { let l = list_new(L(a).n + L(b).n); memcopy(l.p, L(a).p, L(a).n * 4); memcopy(l.p + L(a).n, L(b).p, L(b).n * 4); if a.ty == &ty_deque { l.o.ty = &ty_deque; l.most = L(a).most; } return l as V; }
+                format(eb(), "can only concatenate list (not \"", tname(b), "\") to list"); return err(&x_type);
+            }
+            if ka == K.Tuple {
+                if kb == K.Tuple { if TU(a).n == 0 && !heap(b) { return b; } if TU(b).n == 0 && !heap(a) { return a; } let t = tup_new(TU(a).n + TU(b).n); memcopy(tup(t), tup(TU(a)), TU(a).n * 4); memcopy(tup(t) + TU(a).n, tup(TU(b)), TU(b).n * 4); return t as V; }
+                format(eb(), "can only concatenate tuple (not \"", tname(b), "\") to tuple"); return err(&x_type);
+            }
+            if ka == K.Bytes {
+                if kb == K.Bytes { let r = bytes_new(txt(a).n + txt(b).n); memcopy(r.p, txt(a).p, txt(a).n); memcopy(r.p + txt(a).n, txt(b).p, txt(b).n); r.o.ty = a.ty == &ty_bytearray ? &ty_bytearray : &ty_bytes; if inplace && a.ty == &ty_bytearray { txt(a).p = r.p; txt(a).own = r as *Ob; txt(a).n = r.n; return a; } return r as V; }
+                format(eb(), "can't concat ", tname(b), " to bytes"); return err(&x_type);
+            }
+        }
+        Op.Mul => {
+            if _is_seq(a) || _is_seq(b) {
+                let s = _is_seq(a) ? a : b; let n = _is_seq(a) ? b : a;
+                if !is_int(n) { if asks(n) && method(n, N.index) != null { let i = index_of(n); return i == null ? null : repeat(s, i); } format(eb(), "can't multiply sequence by non-int of type '", tname(n), "'"); return err(&x_type); }
+                if inplace && s == a && s.kind == K.List { let r = repeat(s, n); if r == null { return null; } let l = L(s); l.p = L(r).p; l.n = L(r).n; l.cap = L(r).cap; l.o.fl &= ~Fl.Hold; return s; }
+                return repeat(s, n);
+            }
+        }
+        Op.Mod => { if ka == K.Str { return percent(a, b); } if ka == K.Bytes { let r = percent(str_latin(latin(txt(a))), b); if r == null { return null; } return bytes_from(latin(txt(r))); } }
+        Op.Or => {
+            if ka == K.Dict && kb == K.Dict {
+                if inplace { return dict_copy_into(a as *Dict, b as *Dict) ? a : null; }
+                let d = dict_copy(a as *Dict); if a.ty != &ty_dict && !heap(a) { d.o.ty = a.ty; d.def = (a as *Dict).def; } return dict_copy_into(d, b as *Dict) ? d as V : null;
+            }
+            if inplace && ka == K.Dict { return dict_update(a as *Dict, b) ? a : null; }
+            if (ka == K.Type || ka == K.Alias || ka == K.None || ka == K.Special) && (kb == K.Type || kb == K.Alias || kb == K.None || kb == K.Special) && (ka != K.None || kb != K.None) { return union_of(a, b); }
+        }
+        else => {}
+    }
+    if (ka == K.Set || ka == K.View && a.aux != 1) && (kb == K.Set || kb == K.View && b.aux != 1) && (op == Op.And || op == Op.Or || op == Op.Xor || op == Op.Sub) {
+        let x = ka == K.Set ? a as *Set : set_from(a, &ty_set); if x == null { return null; }
+        let y = kb == K.Set ? b as *Set : set_from(b, &ty_set); if y == null { return null; }
+        return set_op(op, x, y as V, inplace && ka == K.Set && (a.fl & Fl.Frozen) == 0);
+    }
+    return not_impl();
+}
+fn set_op(op: i32, a: *Set, b: V, inplace: bool) -> V {      // b: a set
+    let o = b as *Set; let ty = (a.o.fl & Fl.Frozen) != 0 ? &ty_frozenset : &ty_set;
+    var i = 0;
+    if inplace && op == Op.Or { return set_merge(a, o) ? a as V : null; }
+    if inplace && op == Op.Sub {
+        if a == o { set_clear(a); return a as V; }
+        loop { let e = set_next(o, &i); if e == null { return a as V; } let x = set_find(a, e.key, e.hash); if x != null { set_drop(a, x); } else if vm_exc != null { return null; } }
+    }
+    if op == Op.Or { let r = set_copy(a, ty); return set_merge(r, o) ? r as V : null; }
+    let r = set_new(ty);
+    if op == Op.And {
+        let less = o.n > a.n ? a : o; let more = o.n > a.n ? o : a;         // goes through the smaller one
+        loop { let e = set_next(less, &i); if e == null { break; } if set_find(more, e.key, e.hash) != null { if !set_put(r, e.key, e.hash) { return null; } } else if vm_exc != null { return null; } }
+    } else if op == Op.Sub {
+        if a.n >> 2 > o.n { set_merge(r, a); loop { let e = set_next(o, &i); if e == null { break; } let x = set_find(r, e.key, e.hash); if x != null { set_drop(r, x); } else if vm_exc != null { return null; } } }
+        else { loop { let e = set_next(a, &i); if e == null { break; } if set_find(o, e.key, e.hash) == null { if vm_exc != null || !set_put(r, e.key, e.hash) { return null; } } } }
+    } else {
+        set_merge(r, o);                          // ^: from a copy of b, every one of a goes or comes
+        loop { let e = set_next(a, &i); if e == null { break; } let x = set_find(r, e.key, e.hash); if x != null { set_drop(r, x); } else if vm_exc != null || !set_put(r, e.key, e.hash) { return null; } }
+    }
+    if inplace { a.tab = r.tab; a.n = r.n; a.fill = r.fill; a.mask = r.mask; return a as V; }
+    return r as V;
+}
+enum Un { Neg, Pos, Not, Invert }
+fn unary(op: i32, v: V) -> V {
+    if op == Un.Not { let t = truth(v); return t < 0 ? null : vb(t == 0); }
+    if !asks(v) {
+        if is_k(v, K.Float) { if op == Un.Neg { return float_v(-dbl(v)); } if op == Un.Pos { return v; } }
+        else if is_int(v) { return op == Un.Neg ? int_minus(v) : op == Un.Pos ? int_plain(v) : int_sub(vi(-1), v); }
+    } else {
+        let f = ty_find(v.ty, nm[op == Un.Neg ? N.neg as i32 : op == Un.Pos ? N.pos as i32 : N.invert as i32]);
+        if f != null { return call_method(v, f, null); }
+        if v.kind == K.Int { return unary(op, int_plain(v)); } if v.kind == K.Float { return unary(op, float_v(dbl(v))); }
+    }
+    format(eb(), "bad operand type for unary ", op == Un.Neg ? "-" : op == Un.Pos ? "+" : "~", ": '", tname(v), "'");
+    return err(&x_type);
+}
+fn index_of(v: V) -> V {                          // a whole number through __index__, null: exception
+    if is_int(v) { return int_plain(v); }
+    if asks(v) { let f = ty_find(v.ty, nm[N.index]); if f != null { let r = call_method(v, f, null); if r == null || is_int(r) { return r; } format(eb(), "__index__ returned non-int (type ", tname(r), ")"); return err(&x_type); } }
+    format(eb(), "'", tname(v), "' object cannot be interpreted as an integer");
+    return err(&x_type);
+}
+fn int_arg(v: V, out: *i32) -> bool {             // for native code: as i32, clipped
+    if small(v) { *out = iv(v); return true; }
+    let i = index_of(v);
+    if i == null { return false; }
+    *out = int_clip(i);
+    return true;
+}
+fn float_arg(v: V, out: *f64) -> bool {
+    if is_k(v, K.Float) { *out = dbl(v); return true; }
+    if is_int(v) { var ok = true; *out = int_f64(v, &ok); if !ok { throw(&x_overflow, "int too large to convert to float"); } return ok; }
+    if asks(v) {
+        var f = ty_find(v.ty, nm[N.float_]);
+        if f != null { let r = call_method(v, f, null); if r == null { return false; } if !is_k(r, K.Float) { format(eb(), tname(v), ".__float__ returned non-float (type ", tname(r), ")"); err(&x_type); return false; } *out = dbl(r); return true; }
+        f = ty_find(v.ty, nm[N.index]);
+        if f != null { let i = index_of(v); if i == null { return false; } return float_arg(i, out); }
+    }
+    format(eb(), "must be real number, not ", tname(v)); err(&x_type);
+    return false;
+}
+
+// ---- indexing -----------------------------------------------------------------------------------------------------------------------
+struct Cut { a: i32, b: i32, step: i32, n: i32 }  // a slice of something with a certain length: items a, a + step, … n of them
+fn cut(s: *Slice, len: i32, c: *Cut) -> bool {
+    var step = 1;
+    if s.step != none() { if !_slice_int(s.step, &step) { return false; } if step == 0 { throw(&x_value, "slice step cannot be zero"); return false; } }
+    let back = step < 0;
+    var a = back ? len - 1 : 0; var b = back ? -1 : len;
+    if s.a != none() { if !_slice_int(s.a, &a) { return false; } if a < 0 { a = a < -len ? (back ? -1 : 0) : a + len; } else if a >= len { a = back ? len - 1 : len; } }
+    if s.b != none() { if !_slice_int(s.b, &b) { return false; } if b < 0 { b = b < -len ? (back ? -1 : 0) : b + len; } else if b >= len { b = back ? len - 1 : len; } }
+    c.a = a; c.b = b; c.step = step;
+    c.n = back ? (a > b ? (a - b - 1) / -max(step, -0x7FFFFFFF) + 1 : 0) : (b > a ? (b - a - 1) / step + 1 : 0);
+    return true;
+}
+fn _slice_int(v: V, out: *i32) -> bool {
+    if small(v) { *out = iv(v); return true; }
+    if !is_int(v) && !(asks(v) && method(v, N.index) != null) { throw(&x_type, "slice indices must be integers or None or have an __index__ method"); return false; }
+    return int_arg(v, out);
+}
+fn range_at(r: *Range, i: V) -> V { return int_add(r.a, int_mul(i, r.step)); }
+fn range_new(a: V, b: V, step: V) -> V {
+    let r = new_ob(&ty_range, K.Range, sizeof(Range)) as *Range;
+    r.a = a; r.b = b; r.step = step;
+    let up = !int_neg(step);
+    if up ? int_cmp(a, b) >= 0 : int_cmp(a, b) <= 0 { r.len = vi(0); }
+    else { let d = up ? int_sub(int_sub(b, a), vi(1)) : int_sub(int_sub(a, b), vi(1)); r.len = int_add(int_floordiv(d, int_abs(step)), vi(1)); }
+    return r as V;
+}
+fn _bad_index(what: str, k: V) -> V { format(eb(), what, " indices must be integers or slices, not ", tname(k)); return err(&x_type); }
+fn getitem(o: V, k: V) -> V {
+    if small(o) { return _no_item(o); }
+    if asks(o) {
+        let f = ty_find(o.ty, nm[N.getitem]);
+        if f != null && (f.kind != K.Native || o.kind == K.Box) { return call_method(o, f, [k]); }
+    }
+    match o.kind {
+        K.List, K.Tuple => {
+            let n = o.kind == K.List ? L(o).n : TU(o).n; let p = o.kind == K.List ? L(o).p : tup(TU(o));
+            if small(k) { var i = iv(k); if i < 0 { i += n; } if i as u32 < n as u32 { return p[i]; } return throw(&x_index, o.kind == K.Tuple ? "tuple index out of range" : o.ty == &ty_deque ? "deque index out of range" : "list index out of range"); }
+            if is_k(k, K.Slice) {
+                if o.ty == &ty_deque { return throw(&x_type, "sequence index must be integer, not 'slice'"); }
+                var c: Cut; if !cut(k as *Slice, n, &c) { return null; }
+                if o.kind == K.List {
+                    let l = list_new(c.n); let q = L(o).p;
+                    if c.step == 1 { memcopy(l.p, q + c.a, c.n * 4); } else { var j = c.a; for i in 0..c.n { l.p[i] = q[j]; j += c.step; } }
+                    return l as V;
+                }
+                if c.n == 0 { return tup_empty; } if c.n == n && c.step == 1 && !heap(o) { return o; }
+                let t = tup_new(c.n); let q = tup(t); var j = c.a; for i in 0..c.n { q[i] = p[j]; j += c.step; }
+                return t as V;
+            }
+            if is_int(k) || asks(k) && method(k, N.index) != null { let i = index_of(k); if i == null { return null; } if small(i) { return getitem(o, i); } return throw(&x_index, "cannot fit 'int' into an index-sized integer"); }
+            return _bad_index(o.kind == K.List ? "list" : "tuple", k);
+        }
+        K.Str, K.Bytes => {
+            let s = txt(o);
+            if small(k) { var i = iv(k); if i < 0 { i += s.n; } if i as u32 < s.n as u32 { return o.kind == K.Str ? chr_v(at(s, i)) : vi(s.p[i]); } return throw(&x_index, o.kind == K.Str ? "string index out of range" : "index out of range"); }
+            if is_k(k, K.Slice) {
+                var c: Cut; if !cut(k as *Slice, s.n, &c) { return null; }
+                if o.kind == K.Bytes { let r = bytes_new(c.n); var j = c.a; for i in 0..c.n { r.p[i] = s.p[j]; j += c.step; } r.o.ty = o.ty == &ty_bytearray ? &ty_bytearray : &ty_bytes; return r as V; }
+                if c.step == 1 { return sub_v(s, c.a, c.a + c.n); }
+                var t: Tx; t.room(c.n, wide(s)); var j = c.a; for i in 0..c.n { t.ch(at(s, j)); j += c.step; }
+                return t.done();
+            }
+            if is_int(k) || asks(k) && method(k, N.index) != null { let i = index_of(k); if i == null { return null; } if small(i) { return getitem(o, i); } return throw(&x_index, "cannot fit 'int' into an index-sized integer"); }
+            if o.kind == K.Bytes { format(eb(), "byte indices must be integers or slices, not ", tname(k)); return err(&x_type); }
+            format(eb(), "string indices must be integers, not '", tname(k), "'"); return err(&x_type);
+        }
+        K.Dict => {
+            var h: u32 = 0; let d = o as *Dict;
+            if !v_hash(k, &h) { return null; }
+            let e = dict_find(d, k, h);
+            if e != null { return e.val; }
+            if vm_exc != null { return null; }
+            if heap(o) { let f = ty_find(o.ty, nm[N.missing]); if f != null { return call_method(o, f, [k]); } }
+            if d.def != null && d.def != none() { let v = call0(d.def); if v == null { return null; } return dict_put(d, k, h, v) ? v : null; }
+            return err_v(&x_key, k);
+        }
+        K.Range => {
+            let r = o as *Range;
+            if is_k(k, K.Slice) {
+                var c: Cut; let n = v_len(o); if n < 0 || !cut(k as *Slice, n, &c) { return null; }
+                return range_new(range_at(r, vi(c.a)), range_at(r, int_v(c.a + c.n * c.step)), int_mul(r.step, vi(c.step)));
+            }
+            if !is_int(k) { return _bad_index("range", k); }
+            let i = int_neg(k) ? int_add(k, r.len) : k;
+            if int_neg(i) || int_cmp(i, r.len) >= 0 { return throw(&x_index, "range object index out of range"); }
+            return range_at(r, i);
+        }
+        K.Type => {
+            let t = o as *Ty;
+            if t.meta != &ty_type { let f = ty_find(t.meta, nm[N.getitem]); if f != null { return call_method(o, f, [k]); } }
+            let g = ty_find(t, nm[N.class_getitem]);
+            if g != null { return call1(bind(g, null, t), k); }
+            if t == &ty_list || t == &ty_dict || t == &ty_tuple || t == &ty_set || t == &ty_frozenset || t == &ty_type || t == &ty_deque || t == &ty_defaultdict || t == &ty_iter { return alias_new(o, k); }
+            format(eb(), "type '", utf(t.name), "' is not subscriptable"); return err(&x_type);
+        }
+        K.Special, K.Alias => return alias_new(o, k),
+        else => {}
+    }
+    return _no_item(o);
+}
+fn _no_item(o: V) -> V {
+    if is_k(o, K.Native) || is_k(o, K.Func) || is_k(o, K.Bound) { format(eb(), "'", tname(o), "' object is not subscriptable"); return err(&x_type); }
+    format(eb(), "'", tname(o), "' object is not subscriptable"); return err(&x_type);
+}
+fn alias_new(o: V, k: V) -> V { let s = new_ob(&ty_alias, K.Alias, sizeof(Special)) as *Special; s.a = o; s.b = is_k(k, K.Tuple) ? k : tup1(k); return s as V; }
+fn setitem(o: V, k: V, v: V) -> bool {
+    if small(o) { return _no_set(o); }
+    if asks(o) { let f = ty_find(o.ty, nm[N.setitem]); if f != null && (f.kind != K.Native || o.kind == K.Box) { return call_method(o, f, [k, v]) != null; } }
+    match o.kind {
+        K.List => {
+            let l = L(o);
+            if small(k) { var i = iv(k); if i < 0 { i += l.n; } if i as u32 < l.n as u32 { l.p[i] = v; return true; } throw(&x_index, o.ty == &ty_deque ? "deque index out of range" : "list assignment index out of range"); return false; }
+            if is_k(k, K.Slice) {
+                var c: Cut; if !cut(k as *Slice, l.n, &c) { return false; }
+                let src = list_from(v);
+                if src == null { if is_a(vm_exc, &x_type) && !asks(v) { vm_exc = null; throw(&x_type, c.step == 1 ? "can only assign an iterable" : "must assign iterable to extended slice"); } return false; }
+                if c.step == 1 {
+                    if !cut(k as *Slice, l.n, &c) { return false; }
+                    let m = c.n; let d = src.n - m; let from = c.a;
+                    if d > 0 { list_open(l, from + m, d); } else if d < 0 { list_cut(l, from + src.n, from + m); }
+                    memcopy(l.p + from, src.p, src.n * 4);
+                    return true;
+                }
+                if src.n != c.n { format(eb(), "attempt to assign sequence of size ", src.n, " to extended slice of size ", c.n); err(&x_value); return false; }
+                var j = c.a; for x in 0..c.n { l.p[j] = src.p[x]; j += c.step; }
+                return true;
+            }
+            if is_int(k) || asks(k) && method(k, N.index) != null { let i = index_of(k); return i != null && setitem(o, small(i) ? i : vi(0x3FFFFFFF), v); }
+            _bad_index("list", k);
+            return false;
+        }
+        K.Dict => return dict_set(o as *Dict, k, v),
+        K.Bytes => if o.ty == &ty_bytearray {
+            var i = 0; var b = 0;
+            if !int_arg(k, &i) || !int_arg(v, &b) { return false; }
+            if i < 0 { i += txt(o).n; }
+            if i as u32 >= txt(o).n as u32 { throw(&x_index, "bytearray index out of range"); return false; }
+            if b as u32 > 255 { throw(&x_value, "byte must be in range(0, 256)"); return false; }
+            txt(o).p[i] = b;
+            return true;
+        },
+        else => {}
+    }
+    return _no_set(o);
+}
+fn _no_set(o: V) -> bool { format(eb(), "'", tname(o), "' object does not support item assignment"); err(&x_type); return false; }
+fn delitem(o: V, k: V) -> bool {
+    if !small(o) {
+        if asks(o) { let f = ty_find(o.ty, nm[N.delitem]); if f != null && (f.kind != K.Native || o.kind == K.Box) { return call_method(o, f, [k]) != null; } }
+        if o.kind == K.Dict { let r = dict_del(o as *Dict, k); if r == 0 { err_v(&x_key, k); } return r == 1; }
+        if o.kind == K.List {
+            let l = L(o);
+            if is_k(k, K.Slice) {
+                var c: Cut; if !cut(k as *Slice, l.n, &c) { return false; }
+                if c.n == 0 { return true; }
+                if c.step == 1 { list_cut(l, c.a, c.a + c.n); return true; }
+                if c.step < 0 { c.a = c.a + (c.n - 1) * c.step; c.step = 0 - c.step; }
+                var to = c.a; var next = c.a; var left = c.n;
+                for x in c.a..l.n { if x == next && left > 0 { left--; next += c.step; continue; } l.p[to] = l.p[x]; to++; }
+                memfill32((l.p + to) as *u32, 0, l.n - to); l.n = to;
+                return true;
+            }
+            var i = 0;
+            if !is_int(k) && !asks(k) { _bad_index("list", k); return false; }
+            if !int_arg(k, &i) { return false; }
+            if i < 0 { i += l.n; }
+            if i as u32 >= l.n as u32 { throw(&x_index, o.ty == &ty_deque ? "deque index out of range" : "list assignment index out of range"); return false; }
+            list_cut(l, i, i + 1);
+            return true;
+        }
+    }
+    format(eb(), "'", tname(o), "' object doesn't support item deletion"); err(&x_type);
+    return false;
+}
+
+// ---- going through things ---------------------------------------------------------------------------------------------------------------
+enum It { List, Tuple, Str, Bytes, Range, BigRange, Keys, Vals, Items, Set, Seq, Back, BackSeq, BackKeys, Enumerate, Zip, Map, Filter, Until, File, Own }      // Own: a native function in a knows (a Box)
+var ty_enumerate: Ty; var ty_zip: Ty; var ty_map: Ty; var ty_filter: Ty; var ty_reversed: Ty; var ty_deque: Ty; var ty_defaultdict: Ty; var ty_union: Ty;
+fn iter_new(ty: *Ty, what: i32, a: V, b: V, i: i32, n: i32) -> V { let it = new_ob(ty, K.Iter, sizeof(Iter)) as *Iter; it.what = what; it.a = a; it.b = b; it.i = i; it.n = n; return it as V; }
+fn iter_of(v: V) -> V {                           // iter(v)
+    if small(v) { return _no_iter(v); }
+    if asks(v) || v.kind == K.Type && (v as *Ty).meta != &ty_type {
+        let f = ty_find(v.kind == K.Type ? (v as *Ty).meta : v.ty, nm[N.iter]);
+        if f == none() { return _no_iter(v); }
+        if f != null && (f.kind != K.Native || v.kind == K.Box) {
+            let r = call_method(v, f, null);
+            if r == null { return null; }
+            if small(r) || r.kind != K.Iter && r.kind != K.Gen && r.kind != K.File && ty_find(r.ty, nm[N.next]) == null { format(eb(), "iter() returned non-iterator of type '", tname(r), "'"); return err(&x_type); }
+            return r;
+        }
+        if (v.kind == K.Inst || v.kind == K.Box) && ty_find(v.ty, nm[N.getitem]) != null { return iter_new(&ty_iter, It.Seq, v, null, 0, 0); }
+    }
+    match v.kind {
+        K.List => return iter_new(&ty_iter, It.List, v, null, 0, 0), K.Tuple => return iter_new(&ty_iter, It.Tuple, v, null, 0, 0),
+        K.Str => return iter_new(&ty_iter, It.Str, v, null, 0, 0), K.Bytes => return iter_new(&ty_iter, It.Bytes, v, null, 0, 0),
+        K.Range => {
+            let r = v as *Range;
+            if small(r.a) && small(r.b) && small(r.step) && small(r.len) && abs(iv(r.step)) < 1 << 20 { return iter_new(&ty_iter, It.Range, r.step, null, iv(r.a), iv(r.len)); }
+            let it = iter_new(&ty_iter, It.BigRange, r.a, r.step, 0, 0); (it as *Iter).c = r.len;
+            return it;
+        }
+        K.Dict => return iter_new(&ty_iter, It.Keys, v, null, 0, (v as *Dict).n), K.View => return iter_new(&ty_iter, It.Keys + v.aux, (v as *Special).a, null, 0, ((v as *Special).a as *Dict).n),
+        K.Set => return iter_new(&ty_iter, It.Set, v, null, 0, (v as *Set).n),
+        K.Iter, K.Gen => return v, K.File => return v,
+        else => {}
+    }
+    return _no_iter(v);
+}
+fn _no_iter(v: V) -> V { format(eb(), "'", tname(v), "' object is not iterable"); return err(&x_type); }
+fn stopped() -> bool {                            // after a call that gave null: was it only the end? Then nothing is pending any more
+    if vm_exc != null && is_a(vm_exc, &x_stop) { vm_exc = null; return true; }
+    return false;
+}
+fn iter_next(it: V) -> V {                        // null: the end (nothing pending), or an exception
+    if is_k(it, K.Gen) { return gen_next(it as *Gen, none()); }
+    if !is_k(it, K.Iter) {
+        if is_k(it, K.File) { return file_line(it as *File); }
+        let f = small(it) ? null : ty_find(it.ty, nm[N.next]);
+        if f == null { format(eb(), "'", tname(it), "' object is not an iterator"); return err(&x_type); }
+        let r = call_method(it, f, null);
+        if r == null { stopped(); }
+        return r;
+    }
+    let t = it as *Iter; let i = t.i;
+    match t.what {
+        It.List => { let l = L(t.a); if l != null && i < l.n { t.i = i + 1; return l.p[i]; } t.a = null; return null; }
+        It.Tuple => { let l = TU(t.a); if l != null && i < l.n { t.i = i + 1; return tup(l)[i]; } t.a = null; return null; }
+        It.Str => { let s = txt(t.a); if i < s.n { t.i = i + 1; return chr_v(at(s, i)); } return null; }
+        It.Bytes => { let s = txt(t.a); if i < s.n { t.i = i + 1; return vi(s.p[i]); } return null; }
+        It.Range => { if t.n <= 0 { return null; } t.n--; t.i = i + iv(t.a); return vi(i); }
+        It.BigRange => { if int_zero(t.c) { return null; } t.c = int_sub(t.c, vi(1)); let v = t.a; t.a = int_add(v, t.b); return v; }
+        It.Keys, It.Vals, It.Items => {
+            let d = t.a as *Dict;
+            if d == null { return null; }
+            if d.n != t.n { t.n = -1; return throw(&x_runtime, "dictionary changed size during iteration"); }
+            let e = dict_next(d, &t.i);
+            if e == null { t.a = null; return null; }
+            return t.what == It.Keys ? e.key : t.what == It.Vals ? e.val : tup2(e.key, e.val);
+        }
+        It.Set => {
+            let s = t.a as *Set;
+            if s == null { return null; }
+            if s.n != t.n { t.n = -1; return throw(&x_runtime, "Set changed size during iteration"); }
+            let e = set_next(s, &t.i);
+            if e == null { t.a = null; return null; }
+            return e.key;
+        }
+        It.Seq => {
+            if t.a == null { return null; }
+            t.i = i + 1; let v = getitem(t.a, vi(i));
+            if v == null { if is_a(vm_exc, &x_index) || is_a(vm_exc, &x_stop) { vm_exc = null; t.a = null; } }
+            return v;
+        }
+        It.Back => { if t.a == null || i < 0 || i >= v_len(t.a) { t.a = null; return null; } t.i = i - 1; let a = t.a; return a.kind == K.List ? L(a).p[i] : a.kind == K.Tuple ? tup(TU(a))[i] : a.kind == K.Bytes ? vi(txt(a).p[i]) : chr_v(at(txt(a), i)); }
+        It.BackSeq => { if i < 0 { return null; } t.i = i - 1; return getitem(t.a, vi(i)); }
+        It.BackKeys => {
+            let d = t.a as *Dict; var k = i;
+            if d.n != t.n { return throw(&x_runtime, "dictionary changed size during iteration"); }
+            while k >= 0 && d.e[k].key == null { k--; }
+            if k < 0 { return null; }
+            t.i = k - 1; let e = d.e + k;
+            return t.b == vi(0) ? e.key : t.b == vi(1) ? e.val : tup2(e.key, e.val);
+        }
+        It.Enumerate => { let v = iter_next(t.a); if v == null { return null; } let n = t.b; t.b = small(n) && iv(n) < 0x3FFFFFFF ? vi(iv(n) + 1) : int_add(n, vi(1)); return tup2(n, v); }
+        It.Zip => return _zip_next(t),
+        It.Map => {
+            let its = items_t(TU(t.b));
+            if its.len == 1 { let v = iter_next(its[0]); if v == null { return null; } return call1(t.a, v); }
+            var xs = tup_new(its.len);
+            for k in 0..its.len { let v = iter_next(items_t(TU(t.b))[k]); if v == null { return null; } tup(xs)[k] = v; }
+            return call(t.a, items_t(xs));
+        }
+        It.Filter => loop {
+            let v = iter_next(t.b);
+            if v == null { return null; }
+            let r = t.a == none() ? v : call1(t.a, v);
+            if r == null { return null; }
+            let y = truth(r);
+            if y < 0 { return null; } if y == 1 { return v; }
+        },
+        It.Until => {
+            if t.a == null { return null; }
+            let v = call0(t.a);
+            if v == null { if stopped() { t.a = null; } return null; }
+            let r = v_eq(v, t.b);
+            if r != 0 { t.a = null; return null; }
+            return v;
+        }
+        else => return own_next(t),
+    }
+}
+fn _zip_next(t: *Iter) -> V {
+    let k = TU(t.a).n;
+    if k == 0 { return null; }
+    let xs = tup_new(k);
+    for i in 0..k {
+        let v = iter_next(tup(TU(t.a))[i]);
+        if v == null {
+            if vm_exc == null && t.n != 0 {       // strict
+                if i > 0 { format(eb(), "zip() argument ", i + 1, " is shorter than argument", i == 1 ? " 1" : "s 1-", i == 1 ? "" : digits(i)); return err(&x_value); }
+                for j in 1..k { let w = iter_next(tup(TU(t.a))[j]); if w != null { format(eb(), "zip() argument ", j + 1, " is longer than argument", j == 1 ? " 1" : "s 1-", j == 1 ? "" : digits(j)); return err(&x_value); } if vm_exc != null { return null; } }
+            }
+            return null;
+        }
+        tup(xs)[i] = v;
+    }
+    return xs as V;
+}
+var _db: StrBuf;
+fn digits(n: i32) -> str { _db.clear(); _db.add_int(n); return _db.str(); }
+// The way native code goes through something: var w: Walk; if !walk(&w, v) { return null; } loop { let x = step(&w); if x == null { … } }
+struct Walk { src: V, it: V, i: i32 }
+fn walk(w: *Walk, v: V) -> bool {
+    w.i = 0; w.src = v; w.it = null;
+    if !small(v) && (v.kind == K.List || v.kind == K.Tuple) && !heap(v) { return true; }
+    w.it = iter_of(v);
+    return w.it != null;
+}
+fn step(w: *Walk) -> V {                          // the next, null: the end or an exception (vm_exc)
+    if w.it != null { return iter_next(w.it); }
+    let i = w.i; w.i = i + 1;
+    if w.src.kind == K.List { let l = L(w.src); return i < l.n ? l.p[i] : null; }
+    let t = TU(w.src); return i < t.n ? tup(t)[i] : null;
+}
+fn list_extend(l: *List, v: V) -> bool {
+    if !small(v) && (v.kind == K.List || v.kind == K.Tuple) && !heap(v) {
+        let n = seq_items(v).len;
+        list_room(l, l.n + n);
+        memcopy(l.p + l.n, seq_items(v).ptr, n * 4); l.n += n;
+        return true;
+    }
+    var w: Walk; if !walk(&w, v) { return false; }
+    loop { let x = step(&w); if x == null { return vm_exc == null; } list_push(l, x); }
+}
+fn list_from(v: V) -> *List { let l = list_new(0); return list_extend(l, v) ? l : null; }     // list(v)
+fn tuple_from(v: V) -> V { if is_k(v, K.Tuple) && !heap(v) { return v; } if is_k(v, K.List) && !heap(v) { return tup_of(list_items(L(v))); } let l = list_from(v); return l == null ? null : tup_of(list_items(l)); }
+fn set_from(v: V, ty: *Ty) -> *Set {
+    let s = set_new(ty);
+    return set_fill(s, v) ? s : null;
+}
+fn set_fill(s: *Set, v: V) -> bool {
+    if is_k(v, K.Set) { return set_merge(s, v as *Set); }
+    if is_k(v, K.Dict) && !heap(v) { var i = 0; loop { let e = dict_next(v as *Dict, &i); if e == null { return true; } if !set_put(s, e.key, e.hash) { return false; } } }
+    var w: Walk; if !walk(&w, v) { return false; }
+    loop { let x = step(&w); if x == null { return vm_exc == null; } if !set_add(s, x) { return false; } }
+}
+fn dict_update(d: *Dict, v: V) -> bool {          // d.update(v): from a dictionary, something with keys(), or pairs
+    if is_k(v, K.Dict) { return dict_copy_into(d, v as *Dict); }
+    if asks(v) && ty_find(v.ty, nm[N.keys]) != null {
+        let ks = call_method(v, ty_find(v.ty, nm[N.keys]), null);
+        var w: Walk; if ks == null || !walk(&w, ks) { return false; }
+        loop { let k = step(&w); if k == null { return vm_exc == null; } let x = getitem(v, k); if x == null || !dict_set(d, k, x) { return false; } }
+    }
+    var w: Walk; if !walk(&w, v) { return false; }
+    var i = 0;
+    loop {
+        let x = step(&w);
+        if x == null { return vm_exc == null; }
+        let p = list_from(x);
+        if p == null { if is_a(vm_exc, &x_type) { vm_exc = null; format(eb(), "cannot convert dictionary update sequence element #", i, " to a sequence"); err(&x_type); } return false; }
+        if p.n != 2 { format(eb(), "dictionary update sequence element #", i, " has length ", p.n, "; 2 is required"); err(&x_value); return false; }
+        if !dict_set(d, p.p[0], p.p[1]) { return false; }
+        i++;
+    }
+}

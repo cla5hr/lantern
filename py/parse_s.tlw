@@ -1,0 +1,353 @@
+// The parser: statements.
+import "py/parse.tlw";
+
+fn parse_file(p: *P) -> *Nd {                     // the statements of a file, as a list
+    var l: NdList;
+    while p.k() != T.Eof && !p.bad.on { if p.eat(T.Newline) { continue; } _stmt(p, &l); }
+    if !p.bad.on && p.x.opens.len > 0 { _never(p); }
+    return l.first;
+}
+fn _never(p: *P) { let o = p.x.opens.last(); format(eb(), "'", ch(o.c), "' was never closed"); mistake(p, 0, o.line, o.col, o.line, o.col + 1, eb_text()); p.bad.more = true; }
+fn _t(p: *P, k: i32) -> *Nd { let t = p.t(); let n = arena_new(p.ar, null as *Nd); n.k = k; n.line = t.line; n.col = t.col; n.eline = t.eline; n.ecol = t.ecol; return n; }
+fn _colon(p: *P, always: bool) -> bool {
+    if p.eat(T.Colon) { return true; }
+    let k = p.k();
+    if !p.bad.on && k != T.Error && (always || k == T.Newline) { let t = p.t(); mistake(p, 0, t.line, t.col, t.eline, max(t.ecol, t.col + 1), "expected ':'"); } else { wrong(p); }
+    return false;
+}
+fn _block(p: *P, what: str, line: i32) -> *Nd {   // behind the colon
+    var l: NdList;
+    if p.k() != T.Newline {
+        if p.k() == T.Eof && !p.bad.on { wrong(p); return null; }
+        _simple(p, &l);
+        return l.first;
+    }
+    p.i++;
+    if p.k() != T.Indent {
+        if p.k() == T.Error { wrong(p); return null; }
+        let t = p.t();
+        format(eb(), "expected an indented block after ", what, " on line ", line);
+        var ec = t.ecol; if t.k == T.Eof || t.k == T.Dedent || t.k == T.Newline { ec = t.col; }
+        mistake(p, 1, t.line, t.col, t.eline, ec, eb_text());
+        if t.k == T.Eof || t.k == T.Dedent && p.x.out.last().k == T.Dedent && p.x.out.len - p.i < 100 { var all = true; for q in p.i..p.x.out.len { if p.x.out.data[q].k != T.Dedent { all = false; } } p.bad.more = all; }
+        return null;
+    }
+    p.i++;
+    while p.k() != T.Dedent && p.k() != T.Eof && !p.bad.on { if p.eat(T.Newline) { continue; } _stmt(p, &l); }
+    p.eat(T.Dedent);
+    return l.first;
+}
+fn _simple(p: *P, l: *NdList) {                   // one line of small statements
+    loop {
+        l.add(_small(p));
+        if p.bad.on { return; }
+        if p.eat(T.Semi) { if p.eat(T.Newline) || p.k() == T.Eof { return; } continue; }
+        if p.eat(T.Newline) { return; }
+        if p.k() == T.Eof { return; }
+        wrong(p);
+        return;
+    }
+}
+fn _is(p: *P, w: str) -> bool { let t = p.t(); return t.k == T.Name && text_is(t.v, w); }
+fn _stmt(p: *P, l: *NdList) {
+    let t = p.t(); let line = t.line;
+    if deep() || p.depth > 100 { mistake(p, 1, t.line, t.col, t.eline, t.ecol, "too many levels of indentation"); return; }
+    p.depth++;
+    match t.k {
+        T.If => l.add(_if(p, "'if' statement")),
+        T.While => { let n = _t(p, A.While); p.i++; n.a = _condition(p); if _colon(p, false) { n.b = _block(p, "'while' statement", line); } n.c = _else(p); l.add(n); }
+        T.For => l.add(_for(p)), T.Def => l.add(_def(p, null)), T.Class => l.add(_class(p, null)), T.With => l.add(_with(p)), T.Try => l.add(_try(p)), T.At => l.add(_decorated(p)),
+        T.Async => { let q = p.k2(); if q == T.Def || q == T.For || q == T.With { mistake(p, 0, t.line, t.col, t.eline, t.ecol, "async and await are not supported here"); } else { p.i++; wrong(p); } }
+        T.Name => {
+            if text_is(t.v, "match") && _maybe_match(p) { let n = _match(p); if n != null { l.add(n); p.depth--; return; } }
+            _simple(p, l);
+        }
+        else => _simple(p, l),
+    }
+    p.depth--;
+}
+fn _condition(p: *P) -> *Nd { return cond(p); }
+fn _if(p: *P, what: str) -> *Nd {
+    let n = _t(p, A.If); p.i++;
+    n.a = cond(p);
+    if _colon(p, false) { n.b = _block(p, what, n.line); }
+    if p.k() == T.Elif { n.c = _if(p, "'elif' statement"); } else { n.c = _else(p); }
+    return n;
+}
+fn _else(p: *P) -> *Nd {
+    if p.k() != T.Else { return null; }
+    let line = p.t().line; p.i++;
+    if !_colon(p, true) { return null; }
+    return _block(p, "'else' statement", line);
+}
+fn _for(p: *P) -> *Nd {
+    let n = _t(p, A.For); p.i++;
+    n.a = targets(p);
+    if p.k() != T.In { wrong(p); return n; }
+    p.i++;
+    n.b = exprs(p);
+    if _colon(p, false) { n.c = _block(p, "'for' statement", n.line); }
+    n.d = _else(p);
+    return n;
+}
+fn _def(p: *P, deco: *Nd) -> *Nd {
+    let n = _t(p, A.Def); p.i++;
+    n.c = deco; n.s = name_of(p);
+    let t = p.t();
+    if !p.eat(T.LPar) { if t.k == T.Error || p.bad.on { wrong(p); } else { mistake(p, 0, t.line, t.col, t.eline, max(t.ecol, t.col + 1), "expected '('"); } return n; }
+    n.a = params(p, T.RPar);
+    if !p.eat(T.RPar) { wrong(p); return n; }
+    if p.eat(T.Arrow) { n.d = exprs(p); }
+    if _colon(p, true) { n.b = _block(p, "function definition", n.line); }
+    return n;
+}
+fn _class(p: *P, deco: *Nd) -> *Nd {
+    let n = _t(p, A.Class); p.i++;
+    n.c = deco; n.s = name_of(p);
+    if p.eat(T.LPar) { n.a = args_of(p, null); if !p.eat(T.RPar) { wrong(p); return n; } }
+    n.eline = p.before().eline; n.ecol = p.before().ecol;
+    if _colon(p, false) { n.b = _block(p, "class definition", n.line); }
+    return n;
+}
+fn _decorated(p: *P) -> *Nd {
+    var l: NdList; let line = p.t().line;
+    while p.eat(T.At) { l.add(named(p)); if !p.eat(T.Newline) { wrong(p); break; } }
+    if p.k() == T.Def { return _def(p, l.first); }
+    if p.k() == T.Class { return _class(p, l.first); }
+    let n = _t(p, A.Pass); wrong(p); return n;
+}
+fn _with(p: *P) -> *Nd {
+    let n = _t(p, A.With); p.i++; var l: NdList;
+    // with (a as b, c as d): brackets around it all?
+    var around = false;
+    if p.k() == T.LPar {
+        var i = p.i; var level = 0; var has = false;
+        while i < p.x.out.len { let k = p.x.out.data[i].k; if k == T.LPar || k == T.LSq || k == T.LBr { level++; } else if k == T.RPar || k == T.RSq || k == T.RBr { level--; if level == 0 { break; } } else if (k == T.As || k == T.Comma) && level == 1 { has = true; } else if k == T.Newline { break; } i++; }
+        around = has && i + 1 < p.x.out.len && p.x.out.data[i + 1].k == T.Colon;
+        if around { p.i++; }
+    }
+    loop {
+        let e = expr(p); let it = _t(p, A.Item); it.line = e.line; it.col = e.col; it.eline = e.eline; it.ecol = e.ecol; it.a = e;
+        if p.eat(T.As) { it.b = target1(p); check_target(p, it.b, 2); }
+        l.add(it);
+        if !p.eat(T.Comma) || around && p.k() == T.RPar { break; }
+    }
+    if around && !p.eat(T.RPar) { wrong(p); }
+    n.a = l.first;
+    if _colon(p, false) { n.b = _block(p, "'with' statement", n.line); }
+    return n;
+}
+fn _try(p: *P) -> *Nd {
+    let n = _t(p, A.Try); p.i++; var l: NdList; let t0 = n.line;
+    if !_colon(p, true) { return n; }
+    n.a = _block(p, "'try' statement", n.line);
+    while p.k() == T.Except {
+        let h = _t(p, A.Handler); p.i++;
+        if p.k() == T.Star { let t = p.t(); mistake(p, 0, t.line, t.col, t.eline, t.ecol, "except* is not supported here"); return n; }
+        if p.k() != T.Colon {
+            if p.k() == T.Newline { _colon(p, true); return n; }
+            h.a = expr(p);
+            if p.k() == T.Comma && !p.bad.on { let e = exprs_from(p, h.a); mistake(p, 0, h.a.line, h.a.col, e.eline, e.ecol, "multiple exception types must be parenthesized"); return n; }
+            if p.eat(T.As) { h.s = name_of(p); }
+        }
+        h.eline = p.before().eline; h.ecol = p.before().ecol;
+        if l.last != null && l.last.a == null && !p.bad.on { mistake(p, 0, l.last.line, l.last.col, l.last.eline, l.last.ecol, "default 'except:' must be last"); }
+        if _colon(p, false) { h.b = _block(p, "'except' statement", h.line); }
+        l.add(h);
+    }
+    n.b = l.first;
+    if l.n > 0 { n.c = _else(p); }
+    if p.k() == T.Finally { let line = p.t().line; p.i++; if _colon(p, true) { n.d = _block(p, "'finally' statement", line); } if n.d == null { n.d = _t(p, A.Pass); } }
+    if l.n == 0 && n.d == null && !p.bad.on { let t = p.t(); if t.k == T.Error { wrong(p); } else { mistake(p, 0, t.line, t.col, t.eline, t.ecol, "expected 'except' or 'finally' block"); p.bad.more = t.k == T.Eof; } }
+    return n;
+}
+
+// ---- small statements ----------------------------------------------------------------------------------------------------------------
+fn _end_of(k: i32) -> bool { return k == T.Newline || k == T.Semi || k == T.Eof; }
+fn _small(p: *P) -> *Nd {
+    let t = p.t(); let n = _t(p, A.Pass);
+    match t.k {
+        T.Pass => { p.i++; return n; } T.Break => { p.i++; n.k = A.Break; return n; } T.Continue => { p.i++; n.k = A.Continue; return n; }
+        T.Return => { p.i++; n.k = A.Return; if !_end_of(p.k()) { n.a = exprs(p); _span(p, n); } return n; }
+        T.Raise => { p.i++; n.k = A.Raise; if !_end_of(p.k()) { n.a = expr(p); if p.eat(T.From) { n.b = expr(p); } _span(p, n); } return n; }
+        T.Global, T.Nonlocal => {
+            n.k = t.k == T.Global ? A.Global : A.Nonlocal; p.i++; var l: NdList;
+            loop { let x = _t(p, A.Name); x.s = name_of(p); l.add(x); if !p.eat(T.Comma) { break; } }
+            n.a = l.first; _span(p, n);
+            return n;
+        }
+        T.Del => {
+            p.i++; n.k = A.Del; var l: NdList;
+            loop { let e = binary1(p); if !check_target(p, e, 1) { break; } l.add(e); if !p.eat(T.Comma) || _end_of(p.k()) { break; } }
+            n.a = l.first; _span(p, n);
+            return n;
+        }
+        T.Assert => { p.i++; n.k = A.Assert; n.a = expr(p); if p.k() == T.Equal { let e = n.a; if e.k == A.Name { p.i++; let b = expr(p); if !p.bad.on { mistake(p, 0, e.line, e.col, b.eline, b.ecol, "cannot assign to name here. Maybe you meant '==' instead of '='?"); } } } if p.eat(T.Comma) { n.b = expr(p); } _span(p, n); return n; }
+        T.Import => {
+            p.i++; n.k = A.Import; var l: NdList;
+            loop { l.add(_alias(p, true)); if !p.eat(T.Comma) { break; } }
+            n.a = l.first; _span(p, n);
+            return n;
+        }
+        T.From => return _import_from(p, n),
+        else => {}
+    }
+    let e = p.k() == T.Yield ? yield_expr(p) : exprs(p);
+    let k = p.k();
+    if k == T.Colon && !p.bad.on && (e.k == A.Name || e.k == A.Attr || e.k == A.Index || e.k == A.Tuple || e.k == A.List) && p.k2() != T.Newline {
+        if e.k == A.Tuple || e.k == A.List { format(eb(), "only single target (not ", expr_name(e), ") can be annotated"); mistake(p, 0, e.line, e.col, e.eline, e.ecol, eb_text()); return n; }
+        let bracket = p.before().k == T.RPar && e.k == A.Name;
+        p.i++; n.k = A.Ann; n.a = e; n.b = expr(p); n.n = e.k == A.Name && !bracket ? 1 : 0;
+        if p.eat(T.Equal) { n.c = yield_or(p); }
+        _span(p, n);
+        return n;
+    }
+    if k == T.Equal {
+        if !(e.k == A.Name || e.k == A.Attr || e.k == A.Index) { single_equal(p, e); if p.bad.on { return n; } }
+        n.k = A.Assign; var l: NdList; var v = e;
+        while p.eat(T.Equal) {
+            if !check_target(p, v, 0) { return n; }
+            if v.k == A.Star { mistake(p, 0, v.line, v.col, v.eline, v.ecol, "starred assignment target must be in a list or tuple"); return n; }
+            l.add(v);
+            v = yield_or(p);
+        }
+        n.a = l.first; n.b = v; _span(p, n);
+        if v.k == A.Star && !p.bad.on { mistake(p, 0, v.line, v.col, v.eline, v.ecol, "can't use starred expression here"); }
+        return n;
+    }
+    if k >= T.PlusEq && k <= T.StarStarEq || k == T.DSlashEq || k == T.AtEq {
+        if !(e.k == A.Name || e.k == A.Attr || e.k == A.Index) && !p.bad.on { format(eb(), "'", expr_name(e), "' is an illegal expression for augmented assignment"); mistake(p, 0, e.line, e.col, e.eline, e.ecol, eb_text()); return n; }
+        let o = p.t(); n.k = A.Aug; n.n = op_of(k); n.a = e; if o.line == e.line { n.opa = o.col; n.opb = o.ecol; } p.i++;
+        n.b = yield_or(p); _span(p, n);
+        return n;
+    }
+    n.k = A.Expr; n.a = e; _span(p, n);
+    if e.k == A.Star && !p.bad.on { mistake(p, 0, e.line, e.col, e.eline, e.ecol, "can't use starred expression here"); }
+    return n;
+}
+fn _span(p: *P, n: *Nd) { let t = p.before(); n.eline = t.eline; n.ecol = t.ecol; }
+fn _dotted(p: *P) -> V {
+    var x: Tx; x.add(name_of(p));
+    while p.eat(T.Dot) { x.ch('.'); x.add(name_of(p)); }
+    return intern(x.done());
+}
+fn _alias(p: *P, dots: bool) -> *Nd { let n = _t(p, A.Alias); n.s = dots ? _dotted(p) : name_of(p); if p.eat(T.As) { n.t = name_of(p); } _span(p, n); return n; }
+fn _import_from(p: *P, n: *Nd) -> *Nd {
+    n.k = A.ImportFrom; p.i++;
+    loop { if p.eat(T.Dot) { n.n++; } else if p.eat(T.Dots) { n.n += 3; } else { break; } }
+    if p.k() == T.Name || n.n == 0 { n.s = _dotted(p); }
+    if p.k() != T.Import { wrong(p); return n; }
+    p.i++;
+    if p.eat(T.Star) { _span(p, n); return n; }
+    let around = p.eat(T.LPar); var l: NdList;
+    loop {
+        if around && p.k() == T.RPar && l.n > 0 { break; }
+        l.add(_alias(p, false));
+        if !p.eat(T.Comma) { break; }
+        if !around && p.k() == T.Newline && !p.bad.on { let t = p.t(); mistake(p, 0, t.line, t.col, t.eline, t.ecol, "trailing comma not allowed without surrounding parentheses"); break; }
+    }
+    if around && !p.eat(T.RPar) { wrong(p); }
+    n.a = l.first; _span(p, n);
+    return n;
+}
+
+// ---- match -------------------------------------------------------------------------------------------------------------------------------
+fn _maybe_match(p: *P) -> bool {                  // `match` is a name most of the time: a statement if the line ends with a colon and `case` follows in a deeper line
+    var i = p.i + 1; let out = p.x.out.data; let n = p.x.out.len;
+    if i >= n { return false; }
+    let k = out[i].k;
+    if k == T.Equal || k == T.Dot || k == T.Comma || k == T.Newline || k == T.RPar || k == T.Colon { return false; }
+    while i < n && out[i].k != T.Newline { i++; }
+    return i + 2 < n && out[i - 1].k == T.Colon && out[i + 1].k == T.Indent && out[i + 2].k == T.Name && text_is(out[i + 2].v, "case");
+}
+fn _match(p: *P) -> *Nd {
+    let n = _t(p, A.Match); let save = p.i; p.i++;
+    n.a = exprs(p);
+    if !p.eat(T.Colon) || p.bad.on { wrong(p); return n; }
+    p.i += 2;                                     // Newline, Indent
+    var l: NdList;
+    while _is(p, "case") {
+        let c = _t(p, A.Case); p.i++;
+        c.a = _patterns(p);
+        if p.eat(T.If) { c.b = named(p); }
+        if _colon(p, false) { c.c = _block(p, "'case' statement", c.line); }
+        l.add(c);
+        while p.eat(T.Newline) {}
+    }
+    if !p.eat(T.Dedent) && p.k() != T.Eof { wrong(p); }
+    n.b = l.first;
+    return n;
+}
+fn _patterns(p: *P) -> *Nd {                      // an open sequence is allowed
+    let first = _star_pattern(p);
+    if p.k() != T.Comma { return first.k == A.PStar ? _seq1(p, first) : first; }
+    let n = _t(p, A.PSeq); n.line = first.line; n.col = first.col; var l: NdList; l.add(first);
+    while p.eat(T.Comma) { if p.k() == T.Colon || p.k() == T.If { break; } l.add(_star_pattern(p)); }
+    n.a = l.first; _span(p, n);
+    return n;
+}
+fn _seq1(p: *P, x: *Nd) -> *Nd { let n = _t(p, A.PSeq); n.a = x; return n; }
+fn _star_pattern(p: *P) -> *Nd {
+    if p.k() == T.Star { let n = _t(p, A.PStar); p.i++; let v = name_of(p); n.s = v == nm[N.underscore] ? null : v; _span(p, n); return n; }
+    return _pattern(p);
+}
+fn _pattern(p: *P) -> *Nd {
+    if deep() { return wrong(p); }
+    let first = _closed(p); var r = first;
+    if p.k() == T.VBar { let n = _t(p, A.POr); n.line = first.line; n.col = first.col; var l: NdList; l.add(first); while p.eat(T.VBar) { l.add(_closed(p)); } n.a = l.first; _span(p, n); r = n; }
+    if p.eat(T.As) { let n = _t(p, A.PAs); n.line = first.line; n.col = first.col; n.a = r; n.s = name_of(p); if n.s == nm[N.underscore] && !p.bad.on { let t = p.before(); mistake(p, 0, t.line, t.col, t.eline, t.ecol, "cannot use '_' as a target"); } _span(p, n); r = n; }
+    return r;
+}
+fn _closed(p: *P) -> *Nd {
+    let t = p.t(); let n = _t(p, A.PValue);
+    match t.k {
+        T.Num, T.Str, T.FStr, T.Minus => { n.a = binary5(p); _span(p, n); return n; }
+        T.None, T.True, T.False => { p.i++; n.k = A.PSame; n.s = t.k == T.None ? none() : t.k == T.True ? vtrue() : vfalse(); return n; }
+        T.Name => {
+            if p.k2() != T.Dot && p.k2() != T.LPar { p.i++; n.k = A.PAs; n.s = t.v == nm[N.underscore] ? null : t.v; return n; }
+            var e = _t(p, A.Name); e.s = t.v; p.i++;
+            while p.eat(T.Dot) { let q = _t(p, A.Attr); q.line = t.line; q.col = t.col; q.a = e; q.s = name_of(p); _span(p, q); e = q; }
+            if p.k() != T.LPar { n.a = e; _span(p, n); return n; }
+            p.i++; n.k = A.PClass; n.a = e; var l: NdList; var k: NdList;
+            while p.k() != T.RPar && !p.bad.on {
+                if p.k() == T.Name && p.k2() == T.Equal { let q = _t(p, A.Keyword); q.s = p.t().v; p.i += 2; q.a = _pattern(p); k.add(q); }
+                else { let x = _pattern(p); if k.n > 0 && !p.bad.on { mistake(p, 0, x.line, x.col, x.eline, x.ecol, "positional patterns follow keyword patterns"); } l.add(x); }
+                if !p.eat(T.Comma) { break; }
+            }
+            if !p.eat(T.RPar) { wrong(p); }
+            n.b = l.first; n.c = k.first; _span(p, n);
+            return n;
+        }
+        T.LPar, T.LSq => {
+            let end = t.k == T.LPar ? T.RPar : T.RSq; p.i++; var l: NdList; var comma = t.k == T.LSq;
+            while p.k() != end && !p.bad.on { l.add(_star_pattern(p)); if !p.eat(T.Comma) { break; } comma = true; }
+            if !p.eat(end) { wrong(p); }
+            if l.n == 1 && !comma && l.first.k != A.PStar { return l.first; }
+            n.k = A.PSeq; n.a = l.first; _span(p, n);
+            return n;
+        }
+        T.LBr => {
+            p.i++; n.k = A.PMap; var l: NdList;
+            while p.k() != T.RBr && !p.bad.on {
+                if p.eat(T.StarStar) { n.s = name_of(p); }
+                else { let q = _t(p, A.Pair); let k = _closed(p); if k.k == A.PSame { let c = _t(p, A.Const); c.s = k.s; q.a = c; } else if k.k == A.PValue { q.a = k.a; } else { wrong(p); } if !p.eat(T.Colon) { wrong(p); break; } q.b = _pattern(p); l.add(q); }
+                if !p.eat(T.Comma) { break; }
+            }
+            if !p.eat(T.RBr) { wrong(p); }
+            n.a = l.first; _span(p, n);
+            return n;
+        }
+        else => return wrong(p),
+    }
+}
+// Parses a text. The tree lives in ar. false: *bad says what is wrong
+fn parse_text(s: str, ar: *Arena, bad: *Mistake, one: bool) -> *Nd {           // one: a single expression (eval)
+    var p = P { ar: ar, bad: bad };
+    parse_setup();
+    lex_all(&p.x, s, 0, s.len, 1, 0, false);
+    var r: *Nd;
+    if one { r = exprs(&p); while p.eat(T.Newline) {} if p.k() != T.Eof { wrong(&p); } if !p.bad.on && p.x.opens.len > 0 { _never(&p); } } else { r = parse_file(&p); }
+    if bad.on && bad.kind == 0 && p.x.more { let o = p.x.out.len > 0 ? p.x.out.last().k : 0; if o == T.Error || p.x.opens.len > 0 && bad.more { bad.more = true; } }
+    lex_free(&p.x);
+    return r;
+}

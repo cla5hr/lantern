@@ -1,0 +1,224 @@
+// Which variable a name means. A first walk through the tree notes in every scope what is bound and what is used there; then each use is
+// followed outwards. Comprehensions run within the function around them, but their variables are their own (S.Comp).
+import "py/parse_s.tlw";
+
+enum S { Module, Class, Func, Comp }
+enum Vf { Bound = 1, Used = 2, Global = 4, Nonlocal = 8, Param = 16, Shared = 32, Free = 64, Noted = 128, Dropped = 256 }       // Shared: inner functions use it, it lives in a cell. Free: it comes from further out. Dropped: del
+struct Var { name: V, fl: i32, reg: i32 }         // reg: the register, for Free the place among the function's free variables
+struct Scope { kind: i32, up: *Scope, node: *Nd, vars: Map<V, *Var>, gen: bool, walrus: bool, free_: Vec<*Var>, kids: Vec<*Scope>, wants_class: bool, first: *Nd, loops: i32 }       // first: the outermost iterable of a generator expression, evaluated outside
+var _ar: *Arena; var _bad: *Mistake; var _all: Vec<*Scope>;
+
+fn _new(kind: i32, up: *Scope, n: *Nd) -> *Scope { let s = new Scope { kind: kind, up: up, node: n }; _all.push(s); if up != null { up.kids.push(s); } if n != null { n.sc = s; } return s; }
+fn scopes_free() { for s in _all.items() { for &e in s.vars.entries() { if e.used { free(e.val); } } s.vars.free(); s.free_.free(); s.kids.free(); free(s); } _all.clear(); }
+fn _err(n: *Nd, msg: str) { if !_bad.on { *_bad = Mistake { on: true, line: n.line, col: n.col, eline: n.eline, ecol: n.ecol, msg: str_v(msg) }; } }
+fn mangle(s: *Scope, name: V) -> V {              // __x in a class is _Class__x
+    let t = txt(name);
+    if t.n < 3 || at(t, 0) != '_' || at(t, 1) != '_' || at(t, t.n - 1) == '_' && at(t, t.n - 2) == '_' { return name; }
+    var c = s; while c != null && c.kind != S.Class { c = c.up; }
+    if c == null { return name; }
+    let cn = txt(c.node.s); var k = 0; while k < cn.n && at(cn, k) == '_' { k++; }
+    if k == cn.n { return name; }
+    var x: Tx; x.ch('_'); x.part(cn, k, cn.n); x.add(name);
+    return intern(x.done());
+}
+fn _var(s: *Scope, name0: V) -> *Var {
+    let name = mangle(s, name0);
+    let p = s.vars.slot(name);
+    if *p == null { *p = new Var { name: name, reg: -1 }; }
+    return *p;
+}
+fn _bind(s: *Scope, name: V, at0: *Nd) {
+    let v = _var(s, name);
+    v.fl |= Vf.Bound;
+    if at0 != null && (text_is(name, "__debug__")) { _err(at0, "cannot assign to __debug__"); }
+}
+fn _use(s: *Scope, name: V) {
+    _var(s, name).fl |= Vf.Used;
+    if text_is(name, "super") || name == nm[N.class_] { _class_wanted(s); }
+}
+fn _class_wanted(s: *Scope) {                     // super() needs __class__, the class around the function
+    var f = s; var through = false;
+    while f != null { if f.kind == S.Class { if through { f.wants_class = true; } return; } if f.kind == S.Func { through = true; } f = f.up; }
+}
+fn host(s: *Scope) -> *Scope { var h = s; while h.kind == S.Comp { h = h.up; } return h; }
+
+fn _list(s: *Scope, l: *Nd) { for var x = l; x != null; x = x.next { _walk(s, x); } }
+fn _comp(s: *Scope, n: *Nd, kind: i32) {
+    let c = _new(kind, s, n);
+    let g = n.c;
+    if kind == S.Func { let v = _var(c, intern_lit(".0")); v.fl |= Vf.Bound | Vf.Param; c.gen = true; }
+    var k = 0;
+    for var x = g; x != null; x = x.next {
+        if k == 0 { _walk(s, x.b); c.first = x.b; }                                    // evaluated outside
+        _target(c, x.a);
+        if k > 0 { _walk(c, x.b); }
+        _list(c, x.c);
+        k++;
+    }
+    _walk(c, n.a); if n.b != null { _walk(c, n.b); }
+}
+fn _target(s: *Scope, n: *Nd) {
+    match n.k {
+        A.Name => { _bind(s, n.s, n); }
+        A.Tuple, A.List => { for var x = n.a; x != null; x = x.next { _target(s, x); } }
+        A.Star => _target(s, n.a),
+        else => _walk(s, n),
+    }
+}
+fn _pattern_names(s: *Scope, n: *Nd) {
+    if n == null { return; }
+    match n.k {
+        A.PValue => _walk(s, n.a), A.PSeq, A.POr => { for var x = n.a; x != null; x = x.next { _pattern_names(s, x); } }
+        A.PStar => { if n.s != null { _bind(s, n.s, n); } }
+        A.PMap => { for var x = n.a; x != null; x = x.next { _walk(s, x.a); _pattern_names(s, x.b); } if n.s != null { _bind(s, n.s, n); } }
+        A.PClass => { _walk(s, n.a); for var x = n.b; x != null; x = x.next { _pattern_names(s, x); } for var x = n.c; x != null; x = x.next { _pattern_names(s, x.a); } }
+        A.PAs => { _pattern_names(s, n.a); if n.s != null { _bind(s, n.s, n); } }
+        else => {}
+    }
+}
+fn _function(s: *Scope, n: *Nd) {
+    for var x = n.a.a; x != null; x = x.next { if x.b != null { _walk(s, x.b); } if x.a != null { _walk(s, x.a); } }
+    let f = _new(S.Func, s, n);
+    for var x = n.a.a; x != null; x = x.next { _bind(f, x.s, x); _var(f, x.s).fl |= Vf.Param; }
+    if n.k == A.Lambda { _walk(f, n.b); } else { _list(f, n.b); }
+}
+fn _walk(s: *Scope, n: *Nd) {
+    if n == null || _bad.on { return; }
+    if deep() { _err(n, "too many nested parentheses"); return; }
+    match n.k {
+        A.Name => _use(s, n.s), A.Const, A.Pass => {}
+        A.Break => { if host(s).loops == 0 { _err(n, "'break' outside loop"); } } A.Continue => { if host(s).loops == 0 { _err(n, "'continue' not properly in loop"); } }
+        A.Joined, A.Bool, A.List, A.Tuple, A.Set, A.Import => { if n.k == A.Import { for var x = n.a; x != null; x = x.next { _bind(s, x.t != null ? x.t : _head(x.s), x); } } else { _list(s, n.a); } }
+        A.Lambda => _function(s, n),
+        A.Def => { _list(s, n.c); if n.d != null { _walk(s, n.d); } _bind(s, n.s, n); _function(s, n); }
+        A.Class => { _list(s, n.c); _list(s, n.a); _bind(s, n.s, n); let c = _new(S.Class, s, n); _bind(c, nm[N.module], null); _bind(c, nm[N.qualname], null); _list(c, n.b); }
+        A.ListComp, A.SetComp, A.DictComp => _comp(s, n, S.Comp), A.GenExp => _comp(s, n, S.Func),
+        A.Yield, A.YieldFrom => {
+            let h = host(s);
+            if h.kind != S.Func { _err(n, "'yield' outside function"); return; }
+            if s.kind == S.Comp { _err(n, "'yield' inside list comprehension"); return; }
+            h.gen = true; _walk(s, n.a);
+        }
+        A.Await => { let h = host(s); _err(n, h.kind == S.Func ? "'await' outside async function" : "'await' outside function"); }
+        A.Return => { let h = host(s); if h.kind != S.Func { _err(n, "'return' outside function"); return; } _walk(s, n.a); }
+        A.Walrus => {
+            var h = s;
+            while h.kind == S.Comp || h.kind == S.Func && h.node.k == A.GenExp { let v = h.vars.find(mangle(h, n.a.s), null); if v != null && (v.fl & Vf.Bound) != 0 { format(eb(), "assignment expression cannot rebind comprehension iteration variable '", utf(n.a.s), "'"); _err(n, eb_text()); } h = h.up; }
+            if h.kind == S.Class && h != s { _err(n, "assignment expression within a comprehension cannot be used in a class body"); }
+            _bind(h, n.a.s, n.a); host(s).walrus = true; h.walrus = true;
+            if h != s { _var(s, n.a.s).fl |= Vf.Used; }
+            _walk(s, n.b);
+        }
+        A.Assign => { _walk(s, n.b); for var x = n.a; x != null; x = x.next { _target(s, x); } }
+        A.Aug => { _walk(s, n.b); if n.a.k == A.Name { _use(s, n.a.s); _bind(s, n.a.s, n.a); } else { _walk(s, n.a); } }
+        A.Ann => { _walk(s, n.c); if n.a.k == A.Name { if n.c != null || n.n == 1 { let v = _var(s, n.a.s); if (v.fl & Vf.Global) != 0 { format(eb(), "annotated name '", utf(n.a.s), "' can't be global"); _err(n, eb_text()); } _bind(s, n.a.s, n.a); } } else { _walk(s, n.a); } if s.kind != S.Func { _walk(s, n.b); if n.n == 1 { _bind(s, nm[N.annotations], null); } } }
+        A.Del => { for var x = n.a; x != null; x = x.next { _drop(s, x); } }
+        A.If, A.If_, A.While => {
+            _walk(s, n.a); if n.k == A.If_ { _walk(s, n.b); _walk(s, n.c); return; }
+            if n.k == A.While { host(s).loops++; } _list(s, n.b); if n.k == A.While { host(s).loops--; }
+            _list(s, n.c);
+        }
+        A.For => { _walk(s, n.b); _target(s, n.a); host(s).loops++; _list(s, n.c); host(s).loops--; _list(s, n.d); }
+        A.With => { for var x = n.a; x != null; x = x.next { _walk(s, x.a); if x.b != null { _target(s, x.b); } } _list(s, n.b); }
+        A.Try => { _list(s, n.a); for var h = n.b; h != null; h = h.next { _walk(s, h.a); if h.s != null { _bind(s, h.s, h); } _list(s, h.b); } _list(s, n.c); _list(s, n.d); }
+        A.ImportFrom => {
+            if n.a == null { if host(s).kind == S.Func { _err(n, "import * only allowed at module level"); } return; }
+            for var x = n.a; x != null; x = x.next { _bind(s, x.t != null ? x.t : x.s, x); }
+        }
+        A.Global, A.Nonlocal => {
+            let g = n.k == A.Global;
+            if !g && s.kind == S.Module { _err(n, "nonlocal declaration not allowed at module level"); return; }
+            for var x = n.a; x != null; x = x.next {
+                let v = _var(s, x.s);
+                if (v.fl & Vf.Param) != 0 { format(eb(), "name '", utf(x.s), "' is parameter and ", g ? "global" : "nonlocal"); _err(n, eb_text()); return; }
+                if (v.fl & Vf.Bound) != 0 && s.kind != S.Module { format(eb(), "name '", utf(x.s), "' is assigned to before ", g ? "global" : "nonlocal", " declaration"); _err(n, eb_text()); return; }
+                if (v.fl & Vf.Used) != 0 && s.kind != S.Module { format(eb(), "name '", utf(x.s), "' is used prior to ", g ? "global" : "nonlocal", " declaration"); _err(n, eb_text()); return; }
+                if (v.fl & (g ? Vf.Nonlocal as i32 : Vf.Global as i32)) != 0 { format(eb(), "name '", utf(x.s), "' is nonlocal and global"); _err(n, eb_text()); return; }
+                v.fl |= g ? Vf.Global : Vf.Nonlocal;
+                if !g { var u = s.up; var found = false; while u != null && !found { if u.kind != S.Class && u.kind != S.Module { let w = u.vars.find(v.name, null); if w != null && (w.fl & (Vf.Bound | Vf.Param)) != 0 && (w.fl & Vf.Global) == 0 { found = true; } } u = u.up; } if !found { let q = v; _late.push(_Late { sc: s, v: q, n: n }); } }
+            }
+        }
+        A.Match => { _walk(s, n.a); for var c = n.b; c != null; c = c.next { _pattern_names(s, c.a); _walk(s, c.b); _list(s, c.c); } }
+        A.Compare => { _walk(s, n.a); for var x = n.b; x != null; x = x.next { _walk(s, x.a); } }
+        A.Call => { _walk(s, n.a); _list(s, n.b); }
+        A.Dict => { for var x = n.a; x != null; x = x.next { _walk(s, x.a); _walk(s, x.b); } }
+        A.Assert, A.Raise, A.Index, A.Bin, A.Fmt => { _walk(s, n.a); _walk(s, n.b); }
+        A.Slice => { _walk(s, n.a); _walk(s, n.b); _walk(s, n.c); }
+        else => _walk(s, n.a),                    // Un, Keyword, Double, Star, Attr, Expr
+    }
+}
+struct _Late { sc: *Scope, v: *Var, n: *Nd }
+var _late: Vec<_Late>;                            // nonlocal names that weren't bound outside yet: looked for again at the end
+fn _drop(s: *Scope, n: *Nd) {
+    if n.k == A.Name { _bind(s, n.s, n); _var(s, n.s).fl |= Vf.Dropped; return; }
+    if n.k == A.Tuple || n.k == A.List { for var x = n.a; x != null; x = x.next { _drop(s, x); } return; }
+    _walk(s, n);
+}
+fn _head(dotted: V) -> V { let t = txt(dotted); for i in 0..t.n { if at(t, i) == '.' { return intern(sub_v(t, 0, i)); } } return dotted; }
+
+// ---- where is it? ------------------------------------------------------------------------------------------------------------------
+enum Where { Reg, Cell, Free, Global, Name }      // Name: looked up while running, in the class's own names or the module's
+// Follows name from s; found: the scope it belongs to (null: global)
+fn _seek(s: *Scope, name: V, through: *bool) -> *Scope {
+    var t = s; var first = true; *through = false;
+    while t != null {
+        if t.kind == S.Module { return null; }
+        let v = t.vars.find(name, null);
+        if t.kind == S.Class && !first {
+            if name == nm[N.class_] && t.wants_class { return t; }
+        } else if v != null {
+            if (v.fl & Vf.Global) != 0 { return null; }
+            if (v.fl & (Vf.Bound | Vf.Param)) != 0 && (v.fl & Vf.Nonlocal) == 0 { return t; }
+        }
+        if t.kind != S.Comp { *through = true; }
+        t = t.up; first = false;
+    }
+    return null;
+}
+fn _free_in(s: *Scope, name: V) -> i32 {          // the place among the free variables of function s, noted if new
+    for i, v in s.free_.items() { if v.name == name { return i; } }
+    let v = new Var { name: name, fl: Vf.Free, reg: s.free_.len };
+    s.free_.push(v);
+    return v.reg;
+}
+fn _resolve(s: *Scope) {
+    for &e in s.vars.entries() {
+        if !e.used { continue; }
+        let v = e.val;
+        if (v.fl & Vf.Bound) != 0 && (v.fl & Vf.Nonlocal) == 0 && s.kind != S.Class { continue; }
+        if (v.fl & Vf.Global) != 0 || s.kind == S.Class && (v.fl & Vf.Bound) != 0 && (v.fl & Vf.Nonlocal) == 0 { continue; }
+        _note(s, v.name);
+    }
+    for k in s.kids.items() { _resolve(k); }
+}
+fn _note(s: *Scope, name: V) {                    // cells for what an inner function uses of an outer one
+    var through = false;
+    let f = _seek(s, name, &through);
+    if f == null || !through { return; }
+    if f.kind == S.Class { _var(f, nm[N.class_]).fl |= Vf.Shared; } else { let v = f.vars.find(name, null); v.fl |= Vf.Shared; }
+    var h = host(s); let end = host(f);
+    while h != end && h != null { _free_in(h, name); h = h.up == null ? null : host(h.up); }
+}
+fn where_is_name(s: *Scope, name: V, reg: *i32) -> i32 {      // for the code generator
+    var through = false;
+    let own = s.vars.find(name, null);
+    if s.kind == S.Class && own != null && (own.fl & Vf.Bound) != 0 && (own.fl & (Vf.Global | Vf.Nonlocal)) == 0 { return Where.Name; }
+    let f = _seek(s, name, &through);
+    if f == null { return s.kind == S.Class && (own == null || (own.fl & Vf.Global) == 0) ? Where.Name : Where.Global; }
+    if !through && f.kind == S.Class { return Where.Name; }
+    if !through { let v = f.vars.find(name, null); *reg = v.reg; return (v.fl & Vf.Shared) != 0 ? Where.Cell : Where.Reg; }
+    *reg = _free_in(host(s), name);
+    return Where.Free;
+}
+fn scopes_build(tree: *Nd, bad: *Mistake, kind: i32) -> *Scope {               // kind: S.Module, or S.Class for exec with names of its own
+    _bad = bad; _late.clear();
+    let s = _new(kind, null, null);
+    _list(s, tree);
+    for &l in _late.items() {
+        var u = l.sc.up; var found = false;
+        while u != null { if u.kind == S.Func || u.kind == S.Comp { let w = u.vars.find(l.v.name, null); if w != null && (w.fl & Vf.Bound) != 0 && (w.fl & (Vf.Global | Vf.Nonlocal)) == 0 { found = true; } } u = u.up; }
+        if !found { format(eb(), "no binding for nonlocal '", utf(l.v.name), "' found"); _err(l.n, eb_text()); }
+    }
+    if !bad.on { _resolve(s); }
+    return s;
+}

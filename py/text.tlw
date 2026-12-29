@@ -1,0 +1,251 @@
+// Strings: characters are code points, one byte each while all are below 256, else four bytes each (never wider than needed, so that
+// equal strings have equal bytes). Tx puts strings together.
+import "py/gc.tlw";
+
+fn txt(v: V) -> *Text { return v as *Text; }
+fn is_str(v: V) -> bool { return (v as i32 & 1) == 0 && v.kind == K.Str; }
+fn wide(s: *Text) -> bool { return s.o.aux != 0; }
+fn at(s: *Text, i: i32) -> i32 { return s.o.aux != 0 ? *((s.p as *i32) + i) : s.p[i] as i32; }
+fn bytes_of(s: *Text) -> i32 { return s.n << s.o.aux; }
+fn latin(s: *Text) -> str { return slice_of(s.p, s.n); }                  // of a string that is not wide
+
+var _chars: [256]V; var str_empty: V;
+fn text_new(n: i32, w: bool) -> *Text {
+    if w && n > 0x1FFFFF00 { mem_fail(); }
+    let bytes = w ? n * 4 : n;
+    if n < 0 || bytes > 0x7FFFFF00 { mem_fail(); }
+    let s = gc_alloc(K.Str, sizeof(Text) + bytes) as *Text;
+    s.o.ty = &ty_str; s.n = n; s.p = (s + 1) as *u8;
+    if w { s.o.aux = 2; }
+    return s;
+}
+fn mem_fail() { gc_alloc(K.Raw, -1); }
+fn chr_v(c: i32) -> V {
+    if c as u32 < 256 { return _chars[c]; }
+    let s = text_new(1, true); *(s.p as *i32) = c;
+    return s as V;
+}
+fn text_init() {
+    str_empty = text_new(0, false) as V; gc_root(&str_empty);
+    for i in 0..256 { let s = text_new(1, false); s.p[0] = i; _chars[i] = s as V; gc_root(&_chars[i]); }
+}
+fn str_latin(s: str) -> V {                       // each byte is a character
+    if s.len < 2 { return s.len == 0 ? str_empty : _chars[s[0]]; }
+    let r = text_new(s.len, false); memcopy(r.p, s.ptr, s.len);
+    return r as V;
+}
+fn str_v(s: str) -> V {                           // from UTF-8
+    var hi = false;
+    for c in s { if c >= 128 { hi = true; break; } }
+    if !hi { return str_latin(s); }
+    var n = 0; var w = false; var i = 0;
+    while i < s.len { let c = utf8_any(s, &i); n++; if c > 255 { w = true; } }
+    let r = text_new(n, w);
+    i = 0; n = 0;
+    while i < s.len { let c = utf8_any(s, &i); if w { *((r.p as *i32) + n) = c; } else { r.p[n] = c; } n++; }
+    return r as V;
+}
+// As utf8_next, but a half of a surrogate pair is taken as it is: a file with such bytes keeps them
+fn utf8_any(s: str, i: *i32) -> i32 {
+    let p = *i;
+    if s[p] == 0xED && p + 2 < s.len && s[p + 1] >= 0xA0 && (s[p + 1] & 0xC0) == 0x80 && (s[p + 2] & 0xC0) == 0x80 { *i = p + 3; return 0xD000 | (s[p + 1] & 63) << 6 | (s[p + 2] & 63); }
+    return utf8_next(s, i);
+}
+fn str_wide_v(p: *i32, n: i32) -> V {             // from code points
+    var m: u32 = 0;
+    for i in 0..n { m |= p[i] as u32; }
+    if n < 2 && m < 256 { return n == 0 ? str_empty : _chars[m]; }
+    let r = text_new(n, m > 255);
+    if m > 255 { memcopy(r.p, p, n * 4); } else { for i in 0..n { r.p[i] = p[i]; } }
+    return r as V;
+}
+fn sub_v(s: *Text, a: i32, b: i32) -> V {         // characters a..b
+    if a >= b { return str_empty; }
+    if a == 0 && b == s.n && s.o.ty == &ty_str { return s as V; }
+    if s.o.aux != 0 { return str_wide_v((s.p as *i32) + a, b - a); }
+    if b - a == 1 { return _chars[s.p[a]]; }
+    let r = text_new(b - a, false); memcopy(r.p, s.p + a, b - a);
+    return r as V;
+}
+fn text_utf8(s: *Text, sb: *StrBuf) {
+    if s.o.aux == 0 {
+        var hi = false; let p = s.p; let n = s.n;
+        for i in 0..n { if p[i] >= 128 { hi = true; break; } }
+        if !hi { sb.add(slice_of(p, n)); return; }
+        for i in 0..n { sb.add_char(p[i]); }
+        return;
+    }
+    let q = s.p as *i32;
+    for i in 0..s.n { sb.add_char(q[i]); }
+}
+fn utf8_of(v: V) -> str { var sb: StrBuf; text_utf8(txt(v), &sb); if sb.data == null { sb.reserve(1); } return sb.str(); }           // the caller frees it
+
+fn text_hash(s: *Text) -> u32 {
+    if s.hash != 0 { return s.hash; }
+    var h: u32 = 0x811C9DC5;
+    let n = bytes_of(s); let p = s.p;
+    if s.o.aux != 0 { let q = p as *u32; for i in 0..s.n { h = (h ^ q[i]) * 0x01000193; h ^= h >> 13; } }
+    else { for i in 0..n { h = (h ^ p[i]) * 0x01000193; } }
+    h ^= h >> 15; h ^= h << 7;
+    if h == 0 { h = 1; }
+    s.hash = h;
+    return h;
+}
+fn text_eq(a: *Text, b: *Text) -> bool {
+    if a == b { return true; }
+    if a.n != b.n || a.o.aux != b.o.aux || a.hash != 0 && b.hash != 0 && a.hash != b.hash { return false; }
+    return rt_same(a.p, b.p, bytes_of(a));
+}
+fn text_is(v: V, s: str) -> bool { return is_str(v) && txt(v).o.aux == 0 && txt(v).n == s.len && rt_same(txt(v).p, s.ptr, s.len); }        // s: plain ASCII
+fn text_cmp(a: *Text, b: *Text) -> i32 {
+    let n = min(a.n, b.n);
+    for i in 0..n { let d = at(a, i) - at(b, i); if d != 0 { return d; } }
+    return a.n - b.n;
+}
+
+// ---- names: strings of which there is only one -----------------------------------------------------------------
+// The table holds them weakly: what nobody uses is forgotten by the collector.
+var _names: []V; var _names_n: i32;
+fn names_grow() {
+    let old = _names; let size = max(1024, old.len * 2);
+    _names = new [size]V;
+    for s in old { if s != null { _name_put(s); } }
+    free(old);
+}
+fn _name_put(s: V) { let mask = _names.len - 1; var i = text_hash(txt(s)) as i32 & mask; while _names.ptr[i] != null { i = (i + 1) & mask; } _names.ptr[i] = s; }
+fn intern_find(s: *Text) -> V {                   // the name, or null if nobody knows it
+    if (s.o.fl & Fl.Interned) != 0 { return s as V; }
+    if _names.len == 0 { return null; }
+    let mask = _names.len - 1; var i = text_hash(s) as i32 & mask;
+    loop { let x = _names.ptr[i]; if x == null { return null; } if text_eq(txt(x), s) { return x; } i = (i + 1) & mask; }
+}
+fn intern(v: V) -> V {
+    let s = txt(v);
+    let old = intern_find(s);
+    if old != null { return old; }
+    var w = v;
+    if s.o.ty != &ty_str { w = s.o.aux != 0 ? str_wide_v(s.p as *i32, s.n) : _latin_copy(s); }
+    if (_names_n + 1) * 2 > _names.len { names_grow(); }
+    w.fl |= Fl.Interned;
+    _name_put(w); _names_n++;
+    return w;
+}
+fn _latin_copy(s: *Text) -> V { if s.n < 2 { return str_latin(latin(s)); } let r = text_new(s.n, false); memcopy(r.p, s.p, s.n); return r as V; }
+fn plain(v: V) -> V { return v.ty == &ty_str ? v : wide(txt(v)) ? str_wide_v(txt(v).p as *i32, txt(v).n) : _latin_copy(txt(v)); }             // of a subclass of str: the string alone
+fn intern_lit(s: str) -> V { return intern(str_v(s)); }
+fn names_sweep() {
+    let old = _names;
+    if old.len == 0 { return; }
+    var n = 0;
+    for &p in old { if *p != null { if gc_marked(*p) { n++; } else { *p = null; } } }
+    if n == _names_n { return; }
+    let t = new [old.len]V;                       // no holes: put the others in anew
+    _names = t; _names_n = n;
+    for s in old { if s != null { _name_put(s); } }
+    free(old);
+}
+
+// ---- putting strings together ----------------------------------------------------------------------------------
+struct Tx { p: *u8, n: i32, cap: i32, w: bool }   // cap in characters
+impl Tx {
+    fn room(self, more: i32, w: bool) {
+        let ww = w || self.w;
+        if self.n + more <= self.cap && ww == self.w { return; }
+        var cap = max(self.cap, 40);
+        if self.n + more > cap { cap = max(cap * 2, self.n + more); }
+        if cap < 0 || cap > 0x1FFFFF00 && ww { mem_fail(); }
+        let bytes = ww ? cap * 4 : cap;
+        need_room(bytes);
+        let q = rt_alloc(bytes);
+        if ww && !self.w { let d = q as *i32; let p = self.p; for i in 0..self.n { d[i] = p[i]; } } else { memcopy(q, self.p, ww ? self.n * 4 : self.n); }
+        if self.p != null { rt_free(self.p); }
+        self.p = q; self.cap = cap; self.w = ww;
+    }
+    fn ch(self, c: i32) {
+        if self.n == self.cap || c > 255 && !self.w { self.room(1, c > 255); }
+        if self.w { *((self.p as *i32) + self.n) = c; } else { self.p[self.n] = c; }
+        self.n++;
+    }
+    fn lit(self, s: str) {                        // bytes, each a character
+        if self.n + s.len > self.cap { self.room(s.len, false); }
+        if self.w { let d = (self.p as *i32) + self.n; for i in 0..s.len { d[i] = s.ptr[i]; } } else { memcopy(self.p + self.n, s.ptr, s.len); }
+        self.n += s.len;
+    }
+    fn part(self, s: *Text, a: i32, b: i32) {
+        if a >= b { return; }
+        let n = b - a; let w = s.o.aux != 0;
+        self.room(n, w);
+        if !self.w { memcopy(self.p + self.n, s.p + a, n); }
+        else { let d = (self.p as *i32) + self.n; if w { memcopy(d, (s.p as *i32) + a, n * 4); } else { let q = s.p + a; for i in 0..n { d[i] = q[i]; } } }
+        self.n += n;
+    }
+    fn add(self, v: V) { self.part(txt(v), 0, txt(v).n); }
+    fn utf8(self, s: str) { var i = 0; while i < s.len { let c = s[i]; if c < 128 { self.ch(c); i++; } else { self.ch(utf8_any(s, &i)); } } }
+    fn int(self, n: i32) { var t: StrBuf; t.add_int(n); self.lit(t.str()); t.free(); }
+    fn get(self, i: i32) -> i32 { return self.w ? *((self.p as *i32) + i) : self.p[i] as i32; }
+    fn drop(self) { if self.p != null { rt_free(self.p); } self.p = null; self.n = 0; self.cap = 0; self.w = false; }
+    fn done(self) -> V {                          // the string; the buffer is gone after that
+        let r = self.w ? str_wide_v(self.p as *i32, self.n) : str_latin(slice_of(self.p, self.n));
+        self.drop();
+        return r;
+    }
+}
+
+// a + b. To make `s += x` cheap in loops, a long result gets a buffer with room behind it (own.n is its size, the first word how much of
+// it is used); when its end is a's end, the next piece goes there and only a new head is made.
+fn text_cat(a: *Text, b: *Text) -> V {
+    if a.n == 0 && b.o.ty == &ty_str { return b as V; } if b.n == 0 && a.o.ty == &ty_str { return a as V; }
+    let n = a.n + b.n; let w = a.o.aux | b.o.aux;
+    if n < 0 { mem_fail(); }
+    if n < 200 {
+        let r = text_new(n, w != 0);
+        _put(r.p, a, w); _put(r.p + (a.n << w), b, w);
+        return r as V;
+    }
+    let r = gc_alloc(K.Str, sizeof(Text)) as *Text;
+    r.o.ty = &ty_str; r.o.aux = w; r.n = n;
+    let own = a.own as *Raw; let more = b.n << w;
+    if own != null && own.fl == 1 && a.o.aux == w {
+        let used = (own + 1) as *i32; let end = a.p + bytes_of(a);
+        if end == (own + 1) as *u8 + (4 + *used) && *used + more + 4 <= own.n {
+            _put(end, b, w);
+            *used += more;
+            r.own = own as *Ob; r.p = a.p;
+            return r as V;
+        }
+    }
+    let bytes = n << w;
+    if n > 0x1FFFFFF0 && w != 0 { mem_fail(); }
+    let q = raw_new(4 + bytes + (bytes < 1 << 26 ? bytes / 2 : 0));
+    q.fl = 1;
+    *((q + 1) as *i32) = bytes;
+    r.own = q as *Ob; r.p = (q + 1) as *u8 + 4;
+    _put(r.p, a, w); _put(r.p + (a.n << w), b, w);
+    return r as V;
+}
+fn _put(d: *u8, s: *Text, w: i32) {
+    if s.o.aux == w { memcopy(d, s.p, bytes_of(s)); return; }
+    let q = d as *i32; let p = s.p;
+    for i in 0..s.n { q[i] = p[i]; }
+}
+// Position of b in a[from..to], or -1; from the back if `back`
+fn text_find(a: *Text, b: *Text, from: i32, to: i32, back: bool) -> i32 {
+    let n = b.n;
+    if from > to || n > to - from { return -1; }
+    if n == 0 { return back ? to : from; }
+    if b.o.aux != 0 && a.o.aux == 0 { return -1; }
+    let c = at(b, 0); let last = to - n;
+    if a.o.aux == 0 {
+        let p = a.p; let q = b.p;
+        if back { for var i = last; i >= from; i-- { if p[i] == c && rt_same(p + i, q, n) { return i; } } return -1; }
+        var i = from;
+        while i <= last { if p[i] == c && rt_same(p + i, q, n) { return i; } i++; }
+        return -1;
+    }
+    var i = back ? last : from; let d = back ? -1 : 1;
+    while i >= from && i <= last {
+        if at(a, i) == c { var k = 1; while k < n && at(a, i + k) == at(b, k) { k++; } if k == n { return i; } }
+        i += d;
+    }
+    return -1;
+}

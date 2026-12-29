@@ -1,0 +1,1219 @@
+// The interpreter: frames, calls, the loop over the instructions, generators, what happens to exceptions.
+//
+// vm_stack holds the registers of all running functions. A frame starts at vm_fp; below it: [-4] the function, [-3] the call instruction
+// in the caller, [-2] the caller's vm_fp with Fr in the lowest bits, [-1] see code.tlw. vm_ip: the instruction being done, written before
+// anything that may raise or allocate. Native code calls Python code with call(): that starts another _loop for a frame marked Entry.
+import "py/comp.tlw";
+import "py/fmt.tlw";
+
+const _STACK = 589824;                            // words
+var vm_fp: *V; var vm_ip: *u32; var vm_limit: *V; var vm_depth: i32; var vm_most: i32 = 1000; var vm_again: bool; var vm_stopval: V; var vm_runs: i32;
+var _ground: Func; var _no_code: Code; var vm_builtins: *Dict; var vm_poll: fn() -> bool; var vm_fuel: i32; var _nomem: V;
+fn frame_f(fp: *V) -> *Func { return *(fp - 4) as *Func; }
+fn frame_up(fp: *V) -> *V { return ((*(fp - 2)) as i32 & -4) as *V; }
+fn vm_top() -> *V { return vm_fp + frame_f(vm_fp).code.regs; }
+fn _scan_top() -> *V { return vm_top() + 270; }       // for the collector: arguments may stand above the frame already
+fn vm_init() {
+    vm_stack = rt_pages(_STACK * 4 + 4096) as *V;
+    vm_limit = vm_stack + (_STACK - 600);
+    _ground.o.kind = K.Func; _ground.o.mark = 1; _ground.code = &_no_code; _no_code.o.kind = K.Code; _no_code.o.mark = 1; _no_code.regs = 1; _no_code.name = str_empty; _no_code.qual = str_empty;
+    vm_fp = vm_stack + 4; vm_fp[-4] = &_ground as V; vm_fp[-2] = Fr.Entry as V;
+    vm_top_f = _scan_top; py_full = _full; rt_full = gc_heap_full;
+    _nomem = exc_new(&x_memory, tup_empty) as V; gc_root(&_nomem); gc_root(&vm_stopval);
+}
+
+// ---- out of memory: everything native between here and the outermost loop is left in one jump (as in flit/vm.tlw) ------------------------
+var _guard: i32; var _pending: bool;
+asm fn guard(x: *void, f: fn(*void) -> V, after: fn() -> V) -> V {
+    addi sp, sp, -136
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw s1, 8(sp)
+    sw s2, 12(sp)
+    sw s3, 16(sp)
+    sw s4, 20(sp)
+    sw s5, 24(sp)
+    sw s6, 28(sp)
+    sw s7, 32(sp)
+    sw s8, 36(sp)
+    sw s9, 40(sp)
+    sw s10, 44(sp)
+    sw s11, 48(sp)
+    li t0, &_guard
+    lw t1, 0(t0)
+    sw t1, 52(sp)
+    li t2, &gc_off
+    lw t1, 0(t2)
+    sw t1, 56(sp)
+    sw a2, 60(sp)
+    fst f8, 64(sp)
+    fst f9, 72(sp)
+    fst f10, 80(sp)
+    fst f11, 88(sp)
+    fst f12, 96(sp)
+    fst f13, 104(sp)
+    fst f14, 112(sp)
+    fst f15, 120(sp)
+    sw sp, 0(t0)
+    callr a1
+    j &_guard_end
+}
+asm fn _bail() {
+    li t0, &_guard
+    lw sp, 0(t0)
+    lw t1, 56(sp)
+    li t2, &gc_off
+    sw t1, 0(t2)
+    lw t1, 60(sp)
+    callr t1
+    j &_guard_end
+}
+asm fn _guard_end() {
+    li t0, &_guard
+    lw t1, 52(sp)
+    sw t1, 0(t0)
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw s1, 8(sp)
+    lw s2, 12(sp)
+    lw s3, 16(sp)
+    lw s4, 20(sp)
+    lw s5, 24(sp)
+    lw s6, 28(sp)
+    lw s7, 32(sp)
+    lw s8, 36(sp)
+    lw s9, 40(sp)
+    lw s10, 44(sp)
+    lw s11, 48(sp)
+    fld f8, 64(sp)
+    fld f9, 72(sp)
+    fld f10, 80(sp)
+    fld f11, 88(sp)
+    fld f12, 96(sp)
+    fld f13, 104(sp)
+    fld f14, 112(sp)
+    fld f15, 120(sp)
+    addi sp, sp, 136
+    ret
+}
+fn _full() { if _guard != 0 { _pending = false; _bail(); } }
+fn bail_exc() { if _guard != 0 { _pending = true; _bail(); } }          // leaves with vm_exc
+fn _clean() { busy_reset(); vm_runs = 1; if gc_off == 0 { gc_tidy(); } }
+fn _after() -> V {
+    if !_pending { vm_exc = _nomem; (_nomem as *Exc).tb = null; (_nomem as *Exc).ctx = null; (_nomem as *Exc).attrs = null; }
+    _pending = false; _clean();
+    var fp = vm_fp;                               // the native code between the frames is gone
+    loop { let up = frame_up(fp); if up == null || frame_up(up) == null { break; } fp[-2] = (fp[-2] as i32 & ~Fr.Entry) as V; fp = up; }
+    if !_unwind() { return null; }
+    return guard(null, _first, _after);
+}
+fn _first(x: *void) -> V { return _loop(); }
+// Runs the frame at vm_fp from vm_ip on, until it returns. null: exception
+fn _run() -> V {
+    if vm_runs == 0 { vm_runs = 1; let r = guard(null, _first, _after); vm_runs = 0; return r; }
+    let h = vm_handling; let r = _loop();
+    if r == null { vm_handling = h; }
+    return r;
+}
+fn guarded(f: fn(*void) -> V, x: *void) -> V { return guard(x, f, _after_native); }          // for native code outside of all loops
+fn _after_native() -> V { if !_pending { vm_exc = _nomem; } _pending = false; busy_reset(); if gc_off == 0 { gc_tidy(); } return null; }
+// Native loops that may take long count here: Ctrl+C ends them, too
+var _ticks: i32;
+fn tick(n: i32) { _ticks -= n; if _ticks < 0 { _ticks = 100000; if !vm_poll() { bail_exc(); } } }
+
+// ---- tracebacks: a chain of Boxes, the outermost call first ------------------------------------------------------------------------------------
+fn _tb_add(e: *Exc, f: *Func, ip: *u32) {
+    let b = new_ob(&ty_tb, K.Box, sizeof(Box)) as *Box;
+    b.a = f.code as V; b.b = e.tb; b.i = (ip as i32 - f.code.ops as i32) >> 2; b.c = f as V;
+    e.tb = b as V;
+}
+fn _gen_of(fp: *V) -> *Gen { let g = fp[-1]; return g != null && is_k(g, K.Gen) ? g as *Gen : null; }
+// Finds who deals with vm_exc: sets vm_fp and vm_ip, or false once an Entry frame has been left
+fn _unwind() -> bool {
+    let e = vm_exc as *Exc;
+    loop {
+        let fp = vm_fp; let f = frame_f(fp); let c = f.code; let pc = (vm_ip as i32 - c.ops as i32) >> 2;
+        if vm_again { vm_again = false; } else { _tb_add(e, f, vm_ip); }
+        for i in 0..c.ntraps { let t = c.traps + i; if pc >= t.from && pc < t.to { vm_ip = c.ops + t.go; return true; } }
+        if (c.fl & Cf.Gen) != 0 { let g = _gen_of(fp); if g != null { _gen_end(g); } }
+        let link = fp[-2] as i32;
+        vm_ip = fp[-3] as *u32; vm_fp = (link & -4) as *V; vm_depth--;
+        if (link & Fr.Entry) != 0 { return false; }
+    }
+}
+
+// ---- arguments ------------------------------------------------------------------------------------------------------------------------------------
+fn _plural(n: i32) -> str { return n == 1 ? "" : "s"; }
+fn _names_list(l: *Vec<V>) -> V {                 // 'a', 'b', and 'c'
+    var t: Tx;
+    for i, x in l.items() { if i > 0 { t.lit(l.len == 2 ? " and " : i == l.len - 1 ? ", and " : ", "); } t.ch('\''); t.add(x); t.ch('\''); }
+    return t.done();
+}
+fn _too_many(f: *Func, n: i32, kwgiven: i32) -> V {
+    let c = f.code; let defs = f.defs == null ? 0 : f.defs.n;
+    let sb = eb();
+    format(sb, utf(f.qual), "() takes ");
+    if defs > 0 { format(sb, "from ", c.args - defs, " to ", c.args); } else { format(sb, c.args); }
+    format(sb, " positional argument", _plural(c.args), " but ", n);
+    if kwgiven > 0 { format(sb, " positional argument", _plural(n), " (and ", kwgiven, " keyword-only argument", _plural(kwgiven), ") were given"); } else { format(sb, n == 1 ? " was" : " were", " given"); }
+    return err(&x_type);
+}
+fn _missing(f: *Func, p: *V, from: i32, to: i32, what: str) -> V {
+    var l: Vec<V>;
+    for i in from..to { if p[i] == null { l.push(tup(f.code.vars)[i]); } }
+    let names = _names_list(&l);
+    format(eb(), utf(f.qual), "() missing ", l.len, " required ", what, " argument", _plural(l.len), ": ", utf(names));
+    l.free();
+    return err(&x_type);
+}
+// Puts n arguments that stand at p (the last names.n are named) where the function expects its parameters. false: exception
+fn _bind_args(f: *Func, p: *V, n: i32, names: *Tup) -> bool {
+    let c = f.code; let nk = names == null ? 0 : names.n; let np = n - nk; let vars = tup(c.vars);
+    var buf: [12]V; var kv: *V = &buf[0]; var keep: *Tup = null;
+    if nk > 12 { keep = tup_new(nk); kv = tup(keep); }
+    for i in 0..nk { kv[i] = p[np + i]; }
+    let fixed = c.args + c.kwonly; let star = (c.fl & Cf.Star) != 0; let kw = (c.fl & Cf.Kw) != 0;
+    var rest: V = null; var more: *Dict = null;
+    if star { rest = np > c.args ? tup_of(slice_of(p + c.args, np - c.args)) : tup_empty; }
+    if kw { more = dict_new(); }
+    for i in min(np, c.args)..fixed { p[i] = null; }
+    for i in 0..nk {
+        let name = tup(names)[i]; var at0 = -1;
+        for k in 0..fixed { if vars[k] == name { at0 = k; break; } }
+        if at0 >= 0 && c.cells != null && at0 < iv(tup(c.cells)[0]) {                                                    // only by place
+            if !kw { format(eb(), utf(f.qual), "() got some positional-only arguments passed as keyword arguments: '", utf(name), "'"); err(&x_type); return false; }
+            at0 = -1;
+        }
+        if at0 < 0 {
+            if !kw { format(eb(), utf(f.qual), "() got an unexpected keyword argument '", utf(name), "'"); err(&x_type); return false; }
+            if dict_gets(more, name) != null { format(eb(), utf(f.qual), "() got multiple values for keyword argument '", utf(name), "'"); err(&x_type); return false; }
+            dict_sets(more, name, kv[i]); continue;
+        }
+        if p[at0] != null { format(eb(), utf(f.qual), "() got multiple values for argument '", utf(name), "'"); err(&x_type); return false; }
+        p[at0] = kv[i];
+    }
+    if np > c.args && !star { var g = 0; for i in c.args..fixed { if p[i] != null { g++; } } _too_many(f, np, g); return false; }
+    if np < c.args {
+        let defs = f.defs == null ? 0 : f.defs.n; let first = c.args - defs;
+        for i in first..c.args { if p[i] == null && i >= 0 { p[i] = tup(f.defs)[i - first]; } }
+        for i in 0..c.args { if p[i] == null { _missing(f, p, 0, c.args, "positional"); return false; } }
+    }
+    for i in c.args..fixed { if p[i] == null {
+        if f.kwdefs != null { p[i] = dict_gets(f.kwdefs, vars[i]); }
+        if p[i] == null { _missing(f, p, c.args, fixed, "keyword-only"); return false; }
+    } }
+    var k = fixed;
+    if star { p[k] = rest; k++; } if kw { p[k] = more as V; k++; }
+    return true;
+}
+// A native function: the names of the last arguments, places for those that are missing
+fn native_name(x: *Native) -> str { return x.owner != null && x.lo > 0 ? utf(_dotted(x.owner.name, x.name)) : utf(x.name); }
+fn _dotted(a: V, b: V) -> V { var t: Tx; t.add(a); t.ch('.'); t.add(b); return t.done(); }
+fn _count_wrong(x: *Native, n0: i32) -> V {
+    let me = x.owner != null ? 1 : 0; let n = max(0, n0 - me); let lo = x.lo - me; let hi = x.hi - me;
+    if lo == hi { if hi == 0 { format(eb(), native_name(x), "() takes no arguments (", n, " given)"); } else if hi == 1 { format(eb(), native_name(x), "() takes exactly one argument (", n, " given)"); } else { format(eb(), utf(x.name), " expected ", hi, " arguments, got ", n); } }
+    else if n < lo { format(eb(), utf(x.name), " expected at least ", lo, " argument", _plural(lo), ", got ", n); }
+    else { format(eb(), utf(x.name), " expected at most ", hi, " argument", _plural(hi), ", got ", n); }
+    return err(&x_type);
+}
+fn _spec_name(spec: str, i: *i32) -> str {        // the next name of a spec; empty at the end
+    var k = *i;
+    while k < spec.len && (spec[k] == ' ' || spec[k] == '|' || spec[k] == '*' || spec[k] == '?' || spec[k] == '/') { k++; }
+    let a = k;
+    while k < spec.len && spec[k] != ' ' && spec[k] != '?' { k++; }
+    *i = k;
+    return spec[a..k];
+}
+fn _native_call(x: *Native, args: []V, names: *Tup) -> V {
+    let nk = names == null ? 0 : names.n; let np = args.len - nk;
+    if x.owner != null {
+        if np == 0 { format(eb(), "unbound method ", utf(_dotted(x.owner.name, x.name)), "() needs an argument"); return err(&x_type); }
+        if x.owner != &ty_object && !is_a(args[0], x.owner) { format(eb(), "descriptor '", utf(x.name), "' for '", utf(x.owner.name), "' objects doesn't apply to a '", tname(args[0]), "' object"); return err(&x_type); }
+    }
+    if nk > 0 && !x.any && x.spec.len == 0 { format(eb(), utf(x.name), "() takes no keyword arguments"); return err(&x_type); }
+    if np > x.hi && !x.many || np < x.lo && nk == 0 { return _count_wrong(x, np); }
+    if x.plain && nk == 0 && np == x.hi { return x.f(args); }
+    if x.many && nk == 0 && x.opts == 0 && !x.any { return x.f(args); }
+    var buf: [28]V; var keep: *Tup = null; let lead = x.many || x.any ? x.opts + (x.any ? 1 : 0) : 0;
+    let total = x.many ? lead + max(np, x.hi) : lead + x.hi + (x.any ? 0 : x.opts as i32);
+    var p: *V = &buf[0]; if total > 28 { keep = tup_new(total); p = tup(keep); }
+    for i in 0..total { p[i] = null; }
+    for i in 0..np { p[lead + i] = args[i]; }
+    var more: *Dict = null;
+    if x.any { more = dict_new(); p[x.opts] = more as V; }
+    for i in 0..nk {
+        let name = tup(names)[i]; let s = utf(name); var at0 = 0; var place = -1;
+        for k in 0..x.hi + x.opts { let w = _spec_name(x.spec, &at0); if w == s { place = k; break; } }
+        if place >= 0 && lead > 0 { place = place >= x.hi ? place - x.hi : lead + place; }
+        if place < 0 {
+            if more != null { dict_sets(more, name, args[np + i]); continue; }
+            if x.hi + x.opts - (x.owner != null ? 1 : 0) == 0 || x.owner != null && x.opts == 0 && !x.many && x.f != null && _shy(x) { format(eb(), native_name(x), "() takes no keyword arguments"); return err(&x_type); }
+            format(eb(), utf(x.name), "() got an unexpected keyword argument '", s, "'"); return err(&x_type);
+        }
+        if p[place] != null { format(eb(), "argument for ", utf(x.name), "() given by name ('", s, "') and position (", place + 1, ")"); return err(&x_type); }
+        p[place] = args[np + i];
+    }
+    if np < x.lo { var at0 = 0; for k in 0..x.lo { let w = _spec_name(x.spec, &at0); if p[lead + k] == null { format(eb(), utf(x.name), "() missing required argument '", w, "' (pos ", k + 1, ")"); return err(&x_type); } } }
+    return x.f(slice_of(p, total));
+}
+fn _shy(x: *Native) -> bool { return x.owner == &ty_list || x.owner == &ty_dict || x.owner == &ty_set || x.owner == &ty_tuple; }
+
+// ---- calling ------------------------------------------------------------------------------------------------------------------------------------------
+fn _gen_new(f: *Func, p: *V) -> V {               // its arguments stand at p
+    let c = f.code; let g = new_ob(&ty_gen, K.Gen, sizeof(Gen)) as *Gen;
+    g.f = f as V; g.ip = c.ops;
+    let a = arr_new(c.regs); let n = c.args + c.kwonly + ((c.fl & Cf.Star) != 0 ? 1 : 0) + ((c.fl & Cf.Kw) != 0 ? 1 : 0);
+    memcopy(arr(a), p, n * 4); g.regs = a;
+    return g as V;
+}
+fn _too_deep_now() -> bool { too_deep(""); return false; }
+fn _push(f: V, nf: *V, link: i32, ip: *u32, extra: V) -> bool {      // a frame at nf; its arguments are bound
+    let c = (f as *Func).code;
+    if vm_depth >= vm_most || nf + c.regs > vm_limit { return _too_deep_now(); }
+    let from = c.args + c.kwonly + ((c.fl & Cf.Star) != 0 ? 1 : 0) + ((c.fl & Cf.Kw) != 0 ? 1 : 0);
+    for i in from..c.nlocals { nf[i] = null; }
+    nf[-4] = f; nf[-3] = ip as V; nf[-2] = link as V; nf[-1] = extra;
+    vm_fp = nf; vm_ip = c.ops; vm_depth++;
+    return true;
+}
+fn call_full(f: V, args: []V, names: *Tup) -> V { // the last names.n arguments are named
+    if small(f) { return _no_call(f); }
+    match f.kind {
+        K.Func => {
+            let c = (f as *Func).code;
+            if deep() { return too_deep(""); }
+            let nf = vm_top() + 4;
+            if nf + max(args.len, c.regs) > vm_limit { return too_deep(""); }
+            memcopy(nf, args.ptr, args.len * 4);
+            if (c.fl & Cf.Plain) == 0 || args.len != c.args || names != null { if !_bind_args(f as *Func, nf, args.len, names) { return null; } }
+            if (c.fl & Cf.Gen) != 0 { return _gen_new(f as *Func, nf); }
+            if !_push(f, nf, vm_fp as i32 | Fr.Entry, vm_ip, null) { return null; }
+            return _run();
+        }
+        K.Native => return _native_call(f as *Native, args, names),
+        K.Bound => { let b = f as *Bound; return _with_first(b.f, b.me, args, names); }
+        K.Type => return type_call(f as *Ty, args, names),
+        K.Static => return call_full((f as *Prop).get, args, names),
+        K.Alias => return call_full((f as *Special).a, args, names),
+        K.Inst, K.Box => { let g = ty_find(f.ty, nm[N.call]); if g != null { if g.kind == K.Func || g.kind == K.Native { return _with_first(g, f, args, names); } let b = bind(g, f, f.ty); return b == null ? null : call_full(b, args, names); } }
+        else => {}
+    }
+    return _no_call(f);
+}
+fn _no_call(f: V) -> V { format(eb(), "'", tname(f), "' object is not callable"); return err(&x_type); }
+fn _with_first(f: V, me: V, args: []V, names: *Tup) -> V {
+    var buf: [16]V; var p: *V = &buf[0];
+    if args.len >= 16 { p = tup(tup_new(args.len + 1)); }
+    p[0] = me; memcopy(p + 1, args.ptr, args.len * 4);
+    return call_full(f, slice_of(p, args.len + 1), names);
+}
+fn call(f: V, args: []V) -> V { return call_full(f, args, null); }
+fn call0(f: V) -> V { return call_full(f, null, null); }
+fn call1(f: V, a: V) -> V { return call_full(f, [a], null); }
+fn call2(f: V, a: V, b: V) -> V { return call_full(f, [a, b], null); }
+fn call3(f: V, a: V, b: V, c: V) -> V { return call_full(f, [a, b, c], null); }
+fn call_dict(f: V, args: []V, kw: *Dict) -> V {   // kw: a dictionary of the named ones, or null
+    if kw == null || kw.n == 0 { return call_full(f, args, null); }
+    let all = tup_new(args.len + kw.n); let names = tup_new(kw.n); var i = 0; var k = 0;
+    memcopy(tup(all), args.ptr, args.len * 4);
+    loop {
+        let e = dict_next(kw, &i); if e == null { break; }
+        if !is_str(e.key) { return throw(&x_type, "keywords must be strings"); }
+        tup(names)[k] = intern(e.key); tup(all)[args.len + k] = e.val; k++;
+    }
+    return call_full(f, items_t(all), names);
+}
+fn is_exc_type(v: V) -> bool { return is_k(v, K.Type) && ((v as *Ty).fl & Tf.Exc) != 0; }
+fn type_call(t: *Ty, args: []V, names: *Tup) -> V {
+    if t.meta != &ty_type { let g = ty_find(t.meta, nm[N.call]); if g != null && g.kind == K.Func { return _with_first(g, t as V, args, names); } }
+    return type_make(t, args, names);
+}
+fn type_make(t: *Ty, args: []V, names: *Tup) -> V {              // what type.__call__ does
+    if t == &ty_type && args.len == 1 { return type_of(args[0]) as V; }
+    var o: V = null;
+    if (t.fl & Tf.Heap) != 0 {
+        if (t.fl & Tf.Abstract) != 0 { let l = _abstract_left(t); if l != null { return l; } }
+        let n = ty_find(t, nm[N.new_]);
+        if (t.fl & Tf.New) != 0 && is_k(n, K.Static) {
+            o = _with_first((n as *Prop).get, t as V, args, names);
+            if o == null || !is_a(o, t) { return o; }
+        }
+    }
+    if o == null { o = type_new(t, args, names); if o == null { return null; } if (t.fl & Tf.Heap) == 0 { return o; } }
+    let f = ty_find(type_of(o), nm[N.init]);
+    if f == null || small(f) || f.kind == K.Native {
+        if args.len > 0 && t.kind == K.Inst && (t.fl & Tf.New) == 0 { format(eb(), utf(t.name), "() takes no arguments"); return err(&x_type); }
+        return o;
+    }
+    let r = f.kind == K.Func ? _with_first(f, o, args, names) : _init_other(f, o, args, names);
+    if r == null { return null; }
+    if r != none() { format(eb(), "__init__() should return None, not '", tname(r), "'"); return err(&x_type); }
+    return o;
+}
+fn _init_other(f: V, o: V, args: []V, names: *Tup) -> V { let b = bind(f, o, type_of(o)); return b == null ? null : call_full(b, args, names); }
+fn type_new(t: *Ty, args: []V, names: *Tup) -> V {               // object.__new__ and that of the built-in types
+    if t.kind == K.Inst { return inst_new(t) as V; }
+    if t.make == null { format(eb(), "cannot create '", utf(t.name), "' instances"); return err(&x_type); }
+    if (t.fl & Tf.Heap) != 0 && t.kind != K.Exc && ty_find(t, nm[N.init]) != null && ty_find(t, nm[N.init]).kind == K.Func && (t.kind == K.List || t.kind == K.Dict || t.kind == K.Set) { return _with_first(t.make as V, t as V, null, null); }
+    return _with_first(t.make as V, t as V, args, names);
+}
+fn _abstract_left(t: *Ty) -> V {                  // the methods that a class still has to provide
+    var l: Vec<V>;
+    for m in items_t(t.mro) {
+        let d = (m as *Ty).dict; var i = 0;
+        loop {
+            let e = dict_next(d, &i); if e == null { break; }
+            if small(e.val) || !_is_abstract(e.val) || ty_find(t, e.key) != e.val { continue; }
+            l.push(e.key);
+        }
+    }
+    if l.len == 0 { l.free(); return null; }
+    sort_names(&l);
+    let names = _names_plain(&l); let n = l.len; l.free();
+    format(eb(), "Can't instantiate abstract class ", utf(t.name), " without an implementation for abstract method", _plural(n), " ", utf(names)); return err(&x_type);
+}
+fn sort_names(l: *Vec<V>) { let p = l.data; for i in 1..l.len { let x = p[i]; var k = i; while k > 0 && text_cmp(txt(p[k - 1]), txt(x)) > 0 { p[k] = p[k - 1]; k--; } p[k] = x; } }
+fn _names_plain(l: *Vec<V>) -> V { var t: Tx; for i, x in l.items() { if i > 0 { t.lit(", "); } t.ch('\''); t.add(x); t.ch('\''); } return t.done(); }
+fn _is_abstract(v: V) -> bool {
+    var f = v;
+    if f.kind == K.Prop || f.kind == K.Static || f.kind == K.Class { f = (f as *Prop).get; }
+    return f != null && is_k(f, K.Func) && (f as *Func).attrs != null && dict_gets((f as *Func).attrs, nm[N.abstract]) == vtrue();
+}
+
+// From the loop: f stands at p, n arguments from p + 4 on. 0 exception, 1 done, the result is in *out, 2 a new frame is there
+fn _call_slow(p: *V, n0: i32, names: *Tup, ip: *u32, out: *V) -> i32 {
+    var n = n0; let a = p + 4;
+    loop {
+        let f = *p;
+        if small(f) { _no_call(f); return 0; }
+        match f.kind {
+            K.Func => {
+                let c = (f as *Func).code;
+                if ((c.fl & Cf.Plain) == 0 || n != c.args || names != null) && !_bind_args(f as *Func, a, n, names) { return 0; }
+                if (c.fl & Cf.Gen) != 0 { *out = _gen_new(f as *Func, a); return 1; }
+                return _push(f, a, vm_fp as i32, ip, null) ? 2 : 0;
+            }
+            K.Bound => { for var i = n; i > 0; i-- { a[i] = a[i - 1]; } a[0] = (f as *Bound).me; *p = (f as *Bound).f; n++; continue; }
+            K.Inst => { let g = ty_find(f.ty, nm[N.call]); if g != null && is_k(g, K.Func) { for var i = n; i > 0; i-- { a[i] = a[i - 1]; } a[0] = f; *p = g; n++; continue; } }
+            K.Type => {
+                let t = f as *Ty;
+                if t.kind == K.Inst && t.meta == &ty_type && (t.fl & (Tf.Abstract | Tf.New)) == 0 {
+                    let g = ty_find(t, nm[N.init]);
+                    if g != null && is_k(g, K.Func) && ((g as *Func).code.fl & Cf.Gen) == 0 {
+                        let o = inst_new(t) as V;
+                        for var i = n; i > 0; i-- { a[i] = a[i - 1]; } a[0] = o; n++;
+                        if ((g as *Func).code.fl & Cf.Plain) == 0 || n != (g as *Func).code.args || names != null { a[-1] = o; if !_bind_args(g as *Func, a, n, names) { return 0; } }
+                        return _push(g, a, vm_fp as i32 | Fr.Make, ip, o) ? 2 : 0;
+                    }
+                }
+            }
+            else => {}
+        }
+        *out = call_full(f, slice_of(a, n), names);
+        return *out == null ? 0 : 1;
+    }
+}
+fn _call_x(p: *V, ip: *u32, out: *V) -> i32 {     // f(*list, **dict)
+    let f = p[0]; let l = p[4];
+    var args: []V;
+    if is_k(l, K.List) { args = list_items(L(l)); } else if is_k(l, K.Tuple) { args = items_t(TU(l)); } else {
+        let t = tuple_from(l);
+        if t == null { if is_a(vm_exc, &x_type) && (small(l) || !asks(l)) { vm_exc = null; format(eb(), callee_name(f), " argument after * must be an iterable, not ", tname(l)); err(&x_type); } return 0; }
+        args = items_t(TU(t));
+    }
+    if is_k(f, K.Func) && p[5] == null && args.len < 200 && p + 210 < vm_limit {
+        // the arguments go where the list stood: above that there is nothing of this frame any more
+        let keep = L(l); for i in 0..args.len { p[4 + i] = args[i]; }
+        let r = _call_slow(p, args.len, null, ip, out);
+        return r;
+    }
+    *out = call_dict(f, args, p[5] as *Dict);
+    return *out == null ? 0 : 1;
+}
+fn callee_name(f: V) -> str { if is_k(f, K.Func) { return utf((f as *Func).qual); } if is_k(f, K.Native) { return utf((f as *Native).name); } if is_k(f, K.Type) { return utf((f as *Ty).name); } return tname(f); }
+fn frame_run(f: *Func, names: V) -> V {           // module code and class bodies: names is where their variables are
+    if deep() { return too_deep(""); }
+    let nf = vm_top() + 4;
+    if nf + f.code.regs > vm_limit { return too_deep(""); }
+    if !_push(f as V, nf, vm_fp as i32 | Fr.Entry, vm_ip, names) { return null; }
+    return _run();
+}
+fn func_new(c: *Code, globals: *Dict) -> *Func {
+    let f = new_ob(&ty_func, K.Func, sizeof(Func)) as *Func;
+    f.code = c; f.globals = globals; f.name = c.name; f.qual = c.qual; f.doc = c.doc; f.mod_ = dict_gets(globals, nm[N.name]);
+    if c.globals != null && c.globals != globals { dict_epoch++; } c.globals = globals;
+    return f;
+}
+
+// ---- generators --------------------------------------------------------------------------------------------------------------------------------------------
+fn _gen_end(g: *Gen) { g.state = 3; g.regs = null; g.handling = null; }
+fn _gen_start(g: *Gen) -> *V {                    // its frame goes on top; vm_ip is where it goes on
+    let c = (g.f as *Func).code; let nf = vm_top() + 4;
+    if vm_depth >= vm_most || nf + c.regs > vm_limit || deep() { too_deep(""); return null; }
+    memcopy(nf, arr(g.regs), c.regs * 4);
+    nf[-4] = g.f; nf[-3] = vm_ip as V; nf[-2] = (vm_fp as i32 | Fr.Entry) as V; nf[-1] = g as V;
+    vm_fp = nf; vm_ip = g.ip; vm_depth++; g.state = 2;
+    return nf;
+}
+// Goes on until the next yield; v is what the yield it waits at gives. null: the end (g.ret, vm_stopval), or an exception
+fn gen_next(g: *Gen, v: V) -> V {
+    if g.state >= 2 { vm_stopval = none(); return g.state == 2 ? throw(&x_value, "generator already executing") : null; }
+    if g.state == 0 && v != none() { return throw(&x_type, "can't send non-None value to a just-started generator"); }
+    let first = g.state == 0;
+    let nf = _gen_start(g); if nf == null { return null; }
+    if !first { let w = *g.ip; if (w & 255) as i32 == B.YieldFrom { g.sent = v; } else { nf[(w >> 8) as i32 & 255] = v; vm_ip++; } }
+    let h = vm_handling; if g.handling != null { vm_handling = g.handling; }
+    let r = _run();
+    vm_handling = h;
+    if r == null { if vm_exc != null && is_a(vm_exc, &x_stop) { _wrap_stop(); } return null; }
+    if g.state == 3 { vm_stopval = r; g.ret = r; return null; }
+    return r;
+}
+fn _wrap_stop() { let e = vm_exc; vm_exc = null; let x = exc_new(&x_runtime, tup1(str_v("generator raised StopIteration"))); x.cause = e; x.ctx = e; x.quiet = true; x.tb = (e as *Exc).tb; vm_exc = x as V; }
+fn gen_throw(g: *Gen, e: V) -> V {                // raises e where the generator waits
+    if g.state == 3 { vm_exc = e; return null; }
+    if g.state == 2 { return throw(&x_value, "generator already executing"); }
+    if g.state == 1 && (*g.ip & 255) as i32 == B.YieldFrom {        // the one it takes its values from comes first
+        let b = arr(g.regs)[(*g.ip >> 16) as i32 & 255]; g.state = 2;
+        var r: V = null; var asked = false;
+        if is_a(e, &x_genexit) { let ok = _close_any(b); g.state = 1; if !ok { e2_context(e); } else { vm_exc = null; } }
+        else {
+            if is_k(b, K.Gen) { asked = true; r = gen_throw(b as *Gen, e); }
+            else { let f = small(b) ? null : getattr_none(b, nm[N.throw_]); if f != null { asked = true; r = call1(f, e); if r == null && is_a(vm_exc, &x_stop) { vm_stopval = exc_attr(vm_exc as *Exc, "value"); vm_exc = null; } } }
+            g.state = 1;
+            if asked {
+                if r != null { return r; }
+                let nf = _gen_start(g); if nf == null { return null; }
+                if vm_exc == null { nf[(*g.ip >> 8) as i32 & 255] = vm_stopval == null ? none() : vm_stopval; vm_ip++; return _gen_go(g); }
+                return _gen_raise(g);
+            }
+        }
+        if vm_exc == null { vm_exc = e; }
+        if _gen_start(g) == null { return null; }
+        return _gen_raise(g);
+    }
+    if g.state == 0 { _gen_end(g); vm_exc = e; _tb_add(e as *Exc, g.f as *Func, g.ip); return null; }
+    if _gen_start(g) == null { return null; }
+    vm_exc = e;
+    return _gen_raise(g);
+}
+fn e2_context(e: V) {}
+fn _gen_raise(g: *Gen) -> V {                     // vm_exc happens in the frame that _gen_start made
+    let h = vm_handling;
+    if g.handling != null { vm_handling = g.handling; }
+    if !_unwind() { vm_handling = h; if is_a(vm_exc, &x_stop) { _wrap_stop(); } return null; }
+    vm_handling = h;
+    return _gen_go(g);
+}
+fn _gen_go(g: *Gen) -> V {
+    let h = vm_handling; if g.handling != null { vm_handling = g.handling; }
+    let r = _run(); vm_handling = h;
+    if r == null { if vm_exc != null && is_a(vm_exc, &x_stop) { _wrap_stop(); } return null; }
+    if g.state == 3 { vm_stopval = r; g.ret = r; return null; }
+    return r;
+}
+fn _close_any(b: V) -> bool {
+    if is_k(b, K.Gen) { return gen_close(b as *Gen); }
+    if small(b) { return true; }
+    let f = getattr_none(b, nm[N.close]);
+    if f == null { return vm_exc == null; }
+    return call0(f) != null;
+}
+fn gen_close(g: *Gen) -> bool {
+    if g.state == 3 { return true; }
+    if g.state == 0 { _gen_end(g); return true; }
+    let keep = vm_exc; vm_exc = null;
+    let r = gen_throw(g, exc_new(&x_genexit, tup_empty) as V);
+    if r != null { throw(&x_runtime, "generator ignored GeneratorExit"); return false; }
+    if vm_exc != null { if is_a(vm_exc, &x_genexit) || is_a(vm_exc, &x_stop) { vm_exc = null; } else { return false; } }
+    vm_exc = keep;
+    return true;
+}
+fn _yield_from(it: V, v: V) -> V {                // the next of it, given v; null: the end, vm_stopval is the result
+    if is_k(it, K.Gen) { return gen_next(it as *Gen, v); }
+    if v == none() {
+        if is_k(it, K.Iter) { let r = iter_next(it); if r == null { vm_stopval = none(); } return r; }
+        let f = small(it) ? null : ty_find(it.ty, nm[N.next]);
+        if f == null { let r = iter_next(it); if r == null { vm_stopval = none(); } return r; }
+        let r = call_method(it, f, null);
+        if r == null && is_a(vm_exc, &x_stop) { vm_stopval = exc_attr(vm_exc as *Exc, "value"); vm_exc = null; }
+        return r;
+    }
+    let f = getattr(it, nm[N.send]); if f == null { return null; }
+    let r = call1(f, v);
+    if r == null && is_a(vm_exc, &x_stop) { vm_stopval = exc_attr(vm_exc as *Exc, "value"); vm_exc = null; }
+    return r;
+}
+
+// ---- what the loop leaves to functions ------------------------------------------------------------------------------------------------------------------------
+fn ra(fp: *u8, w: u32) -> *V { return (fp + ((w >> 6) & 0x3FC) as i32) as *V; }
+fn rb(fp: *u8, w: u32) -> *V { return (fp + ((w >> 14) & 0x3FC) as i32) as *V; }
+fn rc(fp: *u8, w: u32) -> *V { return (fp + ((w >> 22) & 0x3FC) as i32) as *V; }
+fn _k(fp: *u8, i: i32) -> V { return (*((fp as *V) - 4) as *Func).code.ks[i]; }
+fn _name_error(name: V) -> V { format(eb(), "name '", utf(name), "' is not defined"); return err_about(&x_name, name, null); }
+fn _unbound(name: V) -> V { format(eb(), "cannot access local variable '", utf(name), "' where it is not associated with a value"); return err_about(&x_unbound, name, null); }
+fn _unbound_free(name: V) -> V { format(eb(), "cannot access free variable '", utf(name), "' where it is not associated with a value in enclosing scope"); return err_about(&x_name, name, null); }
+fn builtin_find(name: V) -> *Ent { return dict_name(vm_builtins, name); }
+fn _load_global(fp: *u8, ip: *u32) -> *Ent {
+    let f = *((fp as *V) - 4) as *Func; let name = f.code.ks[ip[1] as i32];
+    var e = dict_name(f.globals, name);
+    if e == null { e = builtin_find(name); if e == null { _name_error(name); return null; } }
+    if (f.globals.o.fl & Fl.Watched) != 0 { ip[2] = dict_epoch; ip[3] = e as u32; }
+    return e;
+}
+fn _store_global(fp: *u8, ip: *u32, v: V) {
+    let f = *((fp as *V) - 4) as *Func; let name = f.code.ks[ip[1] as i32];
+    dict_sets(f.globals, name, v);
+    if (f.globals.o.fl & Fl.Watched) != 0 { let e = dict_name(f.globals, name); ip[2] = dict_epoch; ip[3] = e as u32; }
+}
+fn _del_name(d: *Dict, name: V) -> bool { let e = dict_name(d, name); if e == null { _name_error(name); return false; } dict_drop(d, e); return true; }
+fn _load_name(fp: *u8, name: V) -> V {
+    let d = *((fp as *V) - 1) as *Dict; let f = *((fp as *V) - 4) as *Func;
+    if d != null { if d.o.ty == &ty_dict { let v = dict_gets(d, name); if v != null { return v; } } else { let v = getitem(d as V, name); if v != null { return v; } if !is_a(vm_exc, &x_key) { return null; } vm_exc = null; } }
+    var e = dict_name(f.globals, name);
+    if e == null { e = builtin_find(name); }
+    return e == null ? _name_error(name) : e.val;
+}
+fn _cell_name(f: *Func, r: i32, free0: bool) -> V { return free0 ? tup(f.code.free_)[r] : tup(f.code.vars)[r]; }
+fn _aug(ip: *u32, a: V, b: V) -> V { return binary(ip[1] as i32, a, b, true); }
+fn _arith(op: i32, a: V, b: V) -> V {              // of the operators in the loop when they aren't two small numbers
+    if !small(a) && !small(b) && a.ty == &ty_float && b.ty == &ty_float {
+        let x = dbl(a); let y = dbl(b);
+        match op { Op.Add => return float_v(x + y), Op.Sub => return float_v(x - y), Op.Mul => return float_v(x * y), Op.Div => if y != 0.0 { return float_v(x / y); }, else => {} }
+    }
+    return binary(op, a, b, false);
+}
+fn _cmp_slow(op: i32, a: V, b: V) -> V { return rich(op, a, b); }
+fn _cmp_true(op: i32, a: V, b: V) -> i32 { let r = rich(op, a, b); if r == null { return -1; } return r == vtrue() ? 1 : r == vfalse() ? 0 : truth(r); }
+fn _attr_key(o: V) -> u32 { return o.kind == K.Inst ? (o as *Inst).shape.id : o.kind == K.Type || o.kind == K.Module ? o as u32 : o.ty as u32; }
+fn _get_attr(ip: *u32, o: V, name: V) -> V {
+    if !small(o) {
+        if o.kind == K.Module || o.kind == K.Type {
+            if ip[2] == o as u32 && ip[4] == (o.kind == K.Module ? dict_epoch : ty_epoch) { return (ip[3] as *Ent).val; }
+            if o.kind == K.Module { let e = dict_name((o as *Module).dict, name); if e != null { if ((o as *Module).dict.o.fl & Fl.Watched) != 0 { ip[2] = o as u32; ip[3] = e as u32; ip[4] = dict_epoch; } return e.val; } }
+            else if (o as *Ty).meta == &ty_type {
+                let t = o as *Ty;
+                for i in 0..t.mro.n { let e = dict_name((tup(t.mro)[i] as *Ty).dict, name); if e != null { if small(e.val) || !match_kept(e.val.kind) || e.val.kind == K.Func || e.val.kind == K.Type || e.val.kind == K.Inst && ty_find(e.val.ty, nm[N.get]) == null { ip[2] = o as u32; ip[3] = e as u32; ip[4] = ty_epoch; return e.val; } break; } }
+            }
+        } else if o.kind == K.Inst && (o.fl & Fl.InDict) == 0 && (o.ty.fl & Tf.GetAll) == 0 {
+            let x = o as *Inst; let i = shape_find(x.shape, name); let d = ty_find(o.ty, name);
+            if i >= 0 && x.p[i] != null && (d == null || small(d) || d.kind != K.Prop && d.kind != K.Inst) { ip[2] = x.shape.id; ip[3] = i as u32; ip[4] = ty_epoch; return x.p[i]; }
+            if i < 0 && d != null && (small(d) || !match_kept(d.kind) || d.kind == K.Type) {
+                for k in 0..o.ty.mro.n { let e = dict_name((tup(o.ty.mro)[k] as *Ty).dict, name); if e != null { ip[2] = x.shape.id; ip[3] = e as u32; ip[4] = ty_epoch; break; } }
+                return d;
+            }
+        }
+    }
+    return getattr(o, name);
+}
+fn _set_attr(ip: *u32, o: V, name: V, v: V) -> bool {
+    if is_k(o, K.Inst) && (o.fl & Fl.InDict) == 0 && (o.ty.fl & (Tf.SetAttr | Tf.Slots)) == 0 && name != nm[N.class_] && name != nm[N.dict] {
+        let x = o as *Inst; let d = ty_find(o.ty, name);
+        if d == null || small(d) || d.kind != K.Prop && d.kind != K.Inst {
+            let s = x.shape; inst_set(x, name, v);
+            if (o.fl & Fl.InDict) == 0 { ip[2] = s.id; ip[4] = ty_epoch; ip[3] = x.shape == s ? shape_find(s, name) as u32 : x.shape as u32; }
+            return true;
+        }
+    }
+    return setattr(o, name, v);
+}
+// o.name(…): the function to *p, what is to be its first argument to p[4], or null
+fn _load_meth(ip: *u32, o: V, name: V, p: *V) -> bool {
+    p[4] = null;
+    if small(o) || o.kind != K.Type && o.kind != K.Module && (o.kind != K.Inst || (o.fl & Fl.InDict) == 0) && (o.ty.fl & Tf.GetAll) == 0 {
+        let t = type_of(o); let f = ty_find(t, name);
+        if f != null && !small(f) && (f.kind == K.Func || f.kind == K.Native && (f as *Native).owner != null) {
+            let own = small(o) ? null : o.kind == K.Inst ? inst_get(o as *Inst, name) : attrs_of(o) != null ? _own_attr(o, name) : null;
+            if own != null { *p = own; return true; }
+            if !small(o) && (o.kind == K.Inst || attrs_of(o) == null || (o.ty.fl & Tf.Heap) == 0 && o.kind != K.Func && o.kind != K.Exc) {
+                for k in 0..t.mro.n { let e = dict_name((tup(t.mro)[k] as *Ty).dict, name); if e != null { ip[2] = o.kind == K.Inst ? (o as *Inst).shape.id : t as u32; ip[3] = e as u32; ip[4] = ty_epoch; break; } }
+            }
+            *p = f; p[4] = o;
+            return true;
+        }
+    }
+    let v = _get_attr(ip, o, name);
+    if v == null { return false; }
+    if !small(v) && v.kind == K.Bound { *p = (v as *Bound).f; p[4] = (v as *Bound).me; if is_k(*p, K.Func) || is_k(*p, K.Native) && (*p as *Native).owner != null { return true; } p[4] = null; }
+    *p = v;
+    return true;
+}
+fn _own_attr(o: V, name: V) -> V { let a = *attrs_of(o); return a == null ? null : dict_gets(a, name); }
+fn _unpack(p: *V, v: V, n: i32) -> bool {
+    if !small(v) && !heap(v) && (v.kind == K.Tuple || v.kind == K.List) { let s = seq_items(v); if s.len == n { for i in 0..n { p[i] = s[i]; } return true; } return _unpack_count(s.len, n); }
+    var w: Walk; var k = 0;
+    if !walk(&w, v) { if is_a(vm_exc, &x_type) && (small(v) || !asks(v)) { vm_exc = null; format(eb(), "cannot unpack non-iterable ", tname(v), " object"); err(&x_type); } return false; }
+    var buf: [256]V;
+    loop { let x = step(&w); if x == null { break; } if k == n { return _unpack_count(-1, n); } buf[k] = x; k++; }
+    if vm_exc != null { return false; }
+    if k < n { return _unpack_count(k, n); }
+    memcopy(p, &buf[0], n * 4);
+    return true;
+}
+fn _unpack_count(got: i32, n: i32) -> bool {
+    if got < 0 || got > n { format(eb(), "too many values to unpack (expected ", n, ")"); } else { format(eb(), "not enough values to unpack (expected ", n, ", got ", got, ")"); }
+    err(&x_value);
+    return false;
+}
+fn _unpack_star(p: *V, v: V, before: i32, after: i32) -> bool {
+    let l = list_from(v);
+    if l == null { if is_a(vm_exc, &x_type) && (small(v) || !asks(v)) { vm_exc = null; format(eb(), "cannot unpack non-iterable ", tname(v), " object"); err(&x_type); } return false; }
+    if l.n < before + after { format(eb(), "not enough values to unpack (expected at least ", before + after, ", got ", l.n, ")"); err(&x_value); return false; }
+    for i in 0..before { p[i] = l.p[i]; } for i in 0..after { p[before + 1 + i] = l.p[l.n - after + i]; }
+    p[before] = list_of(l.p[before..l.n - after]) as V;
+    return true;
+}
+fn _dict_more(d: *Dict, v: V, f: V) -> bool {     // {**v}, and f(**v): then a name must not come twice
+    if !is_k(v, K.Dict) { if getattr_none(v, nm[N.keys]) == null { vm_exc = null; if f == null { format(eb(), "'", tname(v), "' object is not a mapping"); } else { format(eb(), callee_name(f), "() argument after ** must be a mapping, not ", tname(v)); } err(&x_type); return false; } }
+    if f == null { return dict_update(d, v); }
+    var src = v as *Dict; if !is_k(v, K.Dict) { src = dict_new(); if !dict_update(src, v) { return false; } }
+    var i = 0;
+    loop {
+        let e = dict_next(src, &i); if e == null { return true; }
+        if !is_str(e.key) { throw(&x_type, "keywords must be strings"); return false; }
+        if dict_find(d, e.key, e.hash) != null { format(eb(), callee_name(f), "() got multiple values for keyword argument '", utf(e.key), "'"); err(&x_type); return false; }
+        if !dict_put(d, e.key, e.hash, e.val) { return false; }
+    }
+}
+fn _make_func(fp: *u8, ip: *u32, p: *V) {
+    let up = *((fp as *V) - 4) as *Func;
+    let f = func_new(up.code.ks[ip[1] as i32] as *Code, up.globals);
+    f.defs = p[1] as *Tup; f.kwdefs = p[2] as *Dict; f.notes = p[3];
+    let n = ip[2] as i32;
+    if n > 0 { let a = arr_new(n); for i in 0..n { let r = ip[3 + i] as i32; arr(a)[i] = r >= 1000 ? arr(up.clos)[r - 1000] : (fp as *V)[r]; } f.clos = a; }
+    *p = f as V;
+}
+fn _make_class(p: *V) -> V {
+    let f = p[0] as *Func; let name = p[1]; var bases = p[2]; var kw = p[3] as *Dict; var meta: V = null;
+    var origs: V = null;
+    for i, b in items_t(TU(bases)) {              // List[int], Generic[T]: the class behind it
+        if is_k(b, K.Alias) || is_k(b, K.Special) {
+            if origs == null { origs = bases; bases = tup_of(items_t(TU(bases))); }
+            var a = is_k(b, K.Alias) ? (b as *Special).a : (b as *Special).b;
+            if a == null || !is_type(a) { a = &ty_object as V; }
+            tup(TU(bases))[i] = a;
+        } else if is_k(b, K.Func) || is_k(b, K.Module) { throw(&x_type, is_k(b, K.Func) ? "function() argument 'code' must be code, not str" : "module() takes at most 2 arguments (3 given)"); return null; }
+        else if is_k(b, K.Inst) { let g = method(b, N.call); let _x = g; format(eb(), "bases must be types"); return err(&x_type); }
+        else if !is_type(b) { format(eb(), "bases must be types"); return err(&x_type); }
+    }
+    if origs != null && TU(bases).n > 1 { let l = list_new(0); for b in items_t(TU(bases)) { if b != &ty_object as V { list_push(l, b); } } bases = tup_of(list_items(l)); }
+    if kw != null { let e = dict_name(kw, nm[N.metaclass]); if e != null { meta = e.val; kw = dict_copy(kw); dict_drop(kw, dict_name(kw, nm[N.metaclass])); } }
+    if meta == null { meta = &ty_type as V; }
+    if is_type(meta) { for b in items_t(TU(bases)) { let m = (b as *Ty).meta; if is_sub(m, meta as *Ty) { meta = m as V; } } }
+    var ns: V = null;
+    if meta != &ty_type as V { let q = getattr_none(meta, nm[N.prepare]); if q != null { ns = call_dict(q, [name, bases], kw); if ns == null { return null; } } else if vm_exc != null { return null; } }
+    if ns == null { ns = dict_new() as V; }
+    if frame_run(f, ns) == null { return null; }
+    if origs != null { dict_lit(ns as *Dict, "__orig_bases__", origs); }
+    if meta == &ty_type as V { return class_new(&ty_type, name, bases, ns as *Dict, kw); }
+    return call_dict(meta, [name, bases, ns], kw);
+}
+fn _raise(a: V, b: V, given: i32) {
+    if given == 0 {
+        if vm_handling == null { throw(&x_runtime, "No active exception to reraise"); return; }
+        vm_exc = vm_handling; vm_again = true;
+        return;
+    }
+    let e = _to_exc(a, "exceptions must derive from BaseException");
+    if e == null { return; }
+    if given == 2 {
+        let x = e as *Exc;
+        if b == none() { x.cause = null; x.quiet = true; } else { let c = _to_exc(b, "exception causes must derive from BaseException"); if c == null { return; } x.cause = c; x.quiet = true; }
+    }
+    raise(e);
+}
+fn _to_exc(a: V, msg: str) -> V {
+    if is_k(a, K.Exc) { return a; }
+    if is_exc_type(a) { let e = call0(a); if e == null || is_k(e, K.Exc) { return e; } format(eb(), "calling ", v_repr_s(a), " should have returned an instance of BaseException, not ", tname(e)); return err(&x_type); }
+    return throw(&x_type, msg);
+}
+fn v_repr_s(v: V) -> str { let r = v_repr(v); if r == null { vm_exc = null; return "?"; } return utf(r); }
+fn exc_matches(e: V, t: V) -> i32 {               // does `except t` take e? -1: exception
+    if is_type(t) { if !is_exc_type(t) { throw(&x_type, "catching classes that do not inherit from BaseException is not allowed"); return -1; } return is_a(e, t as *Ty) ? 1 : 0; }
+    if is_k(t, K.Tuple) { for x in items_t(TU(t)) { let r = exc_matches(e, x); if r != 0 { return r; } } return 0; }
+    throw(&x_type, "catching classes that do not inherit from BaseException is not allowed");
+    return -1;
+}
+fn _with(p: *V, m: V) -> bool {
+    let en = small(m) ? null : ty_find(m.ty, nm[N.enter]); let ex = small(m) ? null : ty_find(m.ty, nm[N.exit]);
+    if en == null || ex == null { format(eb(), "'", tname(m), "' object does not support the context manager protocol", en != null ? " (missed __exit__ method)" : ""); err(&x_type); return false; }
+    p[0] = bind(ex, m, type_of(m)); if p[0] == null { return false; }
+    p[1] = call_method(m, en, null);
+    return p[1] != null;
+}
+fn _tb_new(e: *Exc) -> V { return e.tb == null ? none() : e.tb; }
+fn _import_from(m: V, name: V) -> V {
+    var miss = false; let v = getattr_or(m, name, &miss);
+    if !miss { return v; }
+    if is_k(m, K.Module) {
+        let p = (m as *Module).name;
+        if p != null && dict_gets((m as *Module).dict, nm[N.path]) != null { let s = import_sub(p, name); if s != null || vm_exc != null { return s; } }
+        let f = dict_gets((m as *Module).dict, nm[N.file]);
+        format(eb(), "cannot import name '", utf(name), "' from '", utf(p), "' (", f == null ? "unknown location" : utf(f), ")");
+    } else { format(eb(), "cannot import name '", utf(name), "'"); }
+    let e = exc_new(&x_import, tup1(str_v(eb_text()))); exc_set(e, "name", name); if is_k(m, K.Module) { exc_set(e, "name_from", name); exc_set(e, "module_", m); }
+    return raise(e as V);
+}
+fn _import_star(m: V, to: *Dict) -> bool {
+    if !is_k(m, K.Module) { return true; }
+    let d = (m as *Module).dict; let all = dict_gets(d, nm[N.all]);
+    if all != null { var w: Walk; if !walk(&w, all) { return false; } loop { let n = step(&w); if n == null { return vm_exc == null; } let v = getattr(m, n); if v == null { return false; } dict_sets(to, intern(n), v); } }
+    var i = 0;
+    loop { let e = dict_next(d, &i); if e == null { return true; } if is_str(e.key) && !(txt(e.key).n > 0 && at(txt(e.key), 0) == '_') { dict_sets(to, e.key, e.val); } }
+}
+fn _match(which: i32, p: *V, v: V, x: i32) -> bool {              // false: exception. The answer goes to p
+    match which {
+        MatchOp.Seq => {
+            var ok = !small(v) && (v.kind == K.List || v.kind == K.Tuple || v.kind == K.Range);
+            if ok { let n = v_len(v); if n < 0 { return false; } ok = (x & 1) != 0 ? n >= x >> 1 : n == x >> 1; }
+            p[0] = vb(ok);
+        }
+        MatchOp.Map => p[0] = vb(is_k(v, K.Dict)),
+        MatchOp.Key => { let r = dict_get(v as *Dict, p[0]); if r == null && vm_exc != null { return false; } p[1] = r; p[0] = vb(r != null); }
+        MatchOp.Rest => { let d = dict_new(); dict_copy_into(d, v as *Dict); for k in list_items(L(p[0])) { if dict_del(d, k) < 0 { return false; } } p[0] = d as V; }
+        else => {                                 // Class(a, b, name=c): x patterns by place, names in p[1]
+            let c = p[0]; let names = TU(p[1]);
+            if !is_type(c) { throw(&x_type, "called match pattern must be a class"); return false; }
+            if !is_a(v, c as *Ty) { p[0] = vfalse(); return true; }
+            var at0 = 0;
+            let t = c as *Ty;
+            if x > 0 {
+                let ma = ty_find(t, nm[N.match_args]);
+                if ma == null && x == 1 && (t.kind == K.Int || t.kind == K.Bool || t.kind == K.Str || t.kind == K.Float || t.kind == K.List || t.kind == K.Tuple || t.kind == K.Dict || t.kind == K.Set || t.kind == K.Bytes) { p[1] = v; at0 = 1; }
+                else {
+                    let have = ma == null ? 0 : is_k(ma, K.Tuple) ? TU(ma).n : 0;
+                    if have < x { format(eb(), utf(t.name), "() accepts ", have, " positional sub-pattern", _plural(have), " (", x, " given)"); err(&x_type); return false; }
+                    for i in 0..x { let r = getattr_none(v, intern(tup(TU(ma))[i])); if r == null { if vm_exc != null { return false; } p[0] = vfalse(); return true; } p[1 + i] = r; }
+                    at0 = x;
+                }
+            }
+            for i in 0..names.n { let r = getattr_none(v, tup(names)[i]); if r == null { if vm_exc != null { return false; } p[0] = vfalse(); return true; } p[1 + at0 + i] = r; }
+            p[0] = vtrue();
+        }
+    }
+    return true;
+}
+fn _fmt(v: V, spec: V, conv: i32) -> V {
+    var x = v;
+    if conv != 0 { x = conv == 1 ? v_repr(v) : conv == 2 ? v_str(v) : ascii_of(v); if x == null { return null; } }
+    if spec == null || is_str(spec) && txt(spec).n == 0 { if is_str(x) && !heap(x) { return x; } if small(x) || !asks(x) { return v_str(x); } }
+    var t: Tx;
+    if !format_in(&t, x, spec == null ? str_empty : spec) { t.drop(); return null; }
+    return t.done();
+}
+fn _join(p: *V, n: i32) -> V { var t: Tx; for i in 0..n { t.add(p[i]); } return t.done(); }
+fn _super_new(cell: V, me: V) -> V {
+    let c = (cell as *PCell).v;
+    if c == null { return throw(&x_runtime, "super(): empty __class__ cell"); }
+    return super_new(c as *Ty, me);
+}
+fn super_new(c: *Ty, me: V) -> V {
+    let s = new_ob(&ty_super, K.Super, sizeof(Super)) as *Super; s.at = c; s.me = me;
+    if is_type(me) && is_sub(me as *Ty, c) { s.of = me as *Ty; } else if is_a(me, c) { s.of = type_of(me); }
+    else { return throw(&x_type, "super(type, obj): obj must be an instance or subtype of type"); }
+    return s as V;
+}
+fn super_find(s: *Super, name: V, me: *V) -> V {  // the attribute behind s.at in the order of s.of; *me: what it is bound to
+    let m = s.of.mro; var i = 0;
+    while i < m.n && tup(m)[i] != s.at as V { i++; }
+    i++;
+    while i < m.n { let v = dict_gets((tup(m)[i] as *Ty).dict, name); if v != null { *me = is_type(s.me) && !is_a(s.me, s.at) || is_type(s.me) && s.of == s.me as *Ty ? null : s.me; return v; } i++; }
+    return null;
+}
+fn _iter_slow(v: V, from: i32) -> V { return iter_of(v); }
+fn _assert(m: V) { let e = exc_new(&x_assert, m == null ? tup_empty : tup1(m)); raise(e as V); }
+fn _note(fp: *u8, name: V, v: V) {
+    let d0 = *((fp as *V) - 1) as *Dict; let d = d0 == null ? (*((fp as *V) - 4) as *Func).globals : d0;
+    var a = dict_gets(d, nm[N.annotations]);
+    if a == null || !is_k(a, K.Dict) { a = dict_new() as V; dict_sets(d, nm[N.annotations], a); }
+    dict_sets(a as *Dict, name, v);
+}
+var vm_show: fn(V) -> bool;                       // the prompt: shows the value of an expression
+
+// ---- the loop --------------------------------------------------------------------------------------------------------------------------------------------------------
+fn _loop() -> V {
+    var fuel = 1000;
+    loop {
+        var ip = vm_ip; var fp = vm_fp as *u8;
+        loop {
+            let w = *ip;
+            match (w & 255) as i32 {
+                B.Nop => ip += 1,
+                B.Mov => { *ra(fp, w) = *rb(fp, w); ip += 1; }
+                B.LoadK => { *ra(fp, w) = _k(fp, (w >> 16) as i32); ip += 1; }
+                B.LoadI => { *ra(fp, w) = vi(w as i32 >> 16); ip += 1; }
+                B.ListT => { vm_ip = ip; *ra(fp, w) = list_of(items_t(TU(_k(fp, (w >> 16) as i32)))) as V; ip += 1; }
+                B.LoadG => {
+                    if ip[2] == dict_epoch { *ra(fp, w) = (ip[3] as *Ent).val; ip += 4; continue; }
+                    vm_ip = ip; let e = _load_global(fp, ip);
+                    if e == null { break; }
+                    *ra(fp, w) = e.val; ip += 4;
+                }
+                B.StoreG => {
+                    if ip[2] == dict_epoch { (ip[3] as *Ent).val = *ra(fp, w); ip += 4; continue; }
+                    vm_ip = ip; _store_global(fp, ip, *ra(fp, w)); ip += 4;
+                }
+                B.DelG => { vm_ip = ip; if !_del_name((*((fp as *V) - 4) as *Func).globals, _k(fp, ip[1] as i32)) { break; } ip += 4; }
+                B.LoadN => { vm_ip = ip; let v = _load_name(fp, _k(fp, ip[1] as i32)); if v == null { break; } *ra(fp, w) = v; ip += 2; }
+                B.StoreN => { vm_ip = ip; let d = *((fp as *V) - 1); if d.ty == &ty_dict { dict_sets(d as *Dict, _k(fp, ip[1] as i32), *ra(fp, w)); } else if !setitem(d, _k(fp, ip[1] as i32), *ra(fp, w)) { break; } ip += 2; }
+                B.DelN => { vm_ip = ip; if !_del_name(*((fp as *V) - 1) as *Dict, _k(fp, ip[1] as i32)) { break; } ip += 2; }
+                B.LoadF => {
+                    let c = arr((*((fp as *V) - 4) as *Func).clos)[(w >> 16) as i32] as *PCell;
+                    if c.v == null { vm_ip = ip; _unbound_free(_cell_name(*((fp as *V) - 4) as *Func, (w >> 16) as i32, true)); break; }
+                    *ra(fp, w) = c.v; ip += 1;
+                }
+                B.StoreF => { (arr((*((fp as *V) - 4) as *Func).clos)[(w >> 16) as i32] as *PCell).v = *ra(fp, w); ip += 1; }
+                B.DelF => { let c = arr((*((fp as *V) - 4) as *Func).clos)[(w >> 16) as i32] as *PCell; if c.v == null { vm_ip = ip; _unbound_free(_cell_name(*((fp as *V) - 4) as *Func, (w >> 16) as i32, true)); break; } c.v = null; ip += 1; }
+                B.ClassF => {
+                    vm_ip = ip; let d = *((fp as *V) - 1) as *Dict; var v = d == null ? null : dict_gets(d, _k(fp, ip[1] as i32));
+                    if v == null { v = (arr((*((fp as *V) - 4) as *Func).clos)[(w >> 16) as i32] as *PCell).v; if v == null { _unbound_free(_k(fp, ip[1] as i32)); break; } }
+                    *ra(fp, w) = v; ip += 2;
+                }
+                B.LoadC => { let c = *rb(fp, w) as *PCell; if c.v == null { vm_ip = ip; _unbound(_cell_name(*((fp as *V) - 4) as *Func, (w >> 16) as i32 & 255, false)); break; } *ra(fp, w) = c.v; ip += 1; }
+                B.StoreC => { (*rb(fp, w) as *PCell).v = *ra(fp, w); ip += 1; }
+                B.DelC => { let c = *rb(fp, w) as *PCell; if c.v == null { vm_ip = ip; _unbound(_cell_name(*((fp as *V) - 4) as *Func, (w >> 16) as i32 & 255, false)); break; } c.v = null; ip += 1; }
+                B.MkCell => { vm_ip = ip; let c = new_ob(&ty_cell, K.Cell, sizeof(PCell)) as *PCell; c.v = *ra(fp, w); *ra(fp, w) = c as V; ip += 1; }
+                B.NewCell => { if (w >> 16 & 255) != 0 { *ra(fp, w) = null; ip += 1; continue; } vm_ip = ip; *ra(fp, w) = new_ob(&ty_cell, K.Cell, sizeof(PCell)) as V; ip += 1; }
+                B.Check => { if *ra(fp, w) == null { vm_ip = ip; _unbound(_k(fp, ip[1] as i32)); break; } ip += 2; }
+                B.DelL => { if *ra(fp, w) == null { vm_ip = ip; _unbound(_k(fp, ip[1] as i32)); break; } *ra(fp, w) = null; ip += 2; }
+                B.Add => {
+                    let b = *rb(fp, w); let c = *rc(fp, w);
+                    if (b as i32 & c as i32 & 1) != 0 { let y = c as i32 - 1; let r = b as i32 + y; if ((b as i32 ^ r) & (y ^ r)) >= 0 { *ra(fp, w) = r as V; ip += 1; continue; } }
+                    else if (b as i32 & 1) == 0 && b.ty == &ty_float && (c as i32 & 1) == 0 && c.ty == &ty_float { vm_ip = ip; *ra(fp, w) = float_v(dbl(b) + dbl(c)); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Add, b, c, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.AddTo => {
+                    let b = *rb(fp, w); let c = *rc(fp, w);
+                    if (b as i32 & c as i32 & 1) != 0 { let y = c as i32 - 1; let r = b as i32 + y; if ((b as i32 ^ r) & (y ^ r)) >= 0 { *ra(fp, w) = r as V; ip += 1; continue; } }
+                    else if (b as i32 & 1) == 0 && b.ty == &ty_float && (c as i32 & 1) == 0 && c.ty == &ty_float { vm_ip = ip; *ra(fp, w) = float_v(dbl(b) + dbl(c)); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Add, b, c, true);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Sub => {
+                    let b = *rb(fp, w); let c = *rc(fp, w);
+                    if (b as i32 & c as i32 & 1) != 0 { let y = c as i32 - 1; let r = b as i32 - y; if ((b as i32 ^ y) & (b as i32 ^ r)) >= 0 { *ra(fp, w) = r as V; ip += 1; continue; } }
+                    else if (b as i32 & 1) == 0 && b.ty == &ty_float && (c as i32 & 1) == 0 && c.ty == &ty_float { vm_ip = ip; *ra(fp, w) = float_v(dbl(b) - dbl(c)); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Sub, b, c, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Mul => {
+                    let b = *rb(fp, w); let c = *rc(fp, w);
+                    if (b as i32 & c as i32 & 1) != 0 { let d = iv(b) as f64 * iv(c) as f64; let r = d as i32; if r as f64 == d && (r + 0x40000000) as u32 < 0x80000000 { *ra(fp, w) = vi(r); ip += 1; continue; } }
+                    else if (b as i32 & 1) == 0 && b.ty == &ty_float && (c as i32 & 1) == 0 && c.ty == &ty_float { vm_ip = ip; *ra(fp, w) = float_v(dbl(b) * dbl(c)); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Mul, b, c, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.FloorDiv, B.Mod => {
+                    let b = *rb(fp, w); let c = *rc(fp, w);
+                    if (b as i32 & c as i32 & 1) != 0 && b as i32 >= 0 && c as i32 > 1 { *ra(fp, w) = (w & 255) as i32 == B.Mod ? vi(iv(b) % iv(c)) : vi(iv(b) / iv(c)); ip += 1; continue; }
+                    vm_ip = ip; let v = binary((w & 255) as i32 - B.Add, b, c, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.And, B.Or, B.Xor => {
+                    let b = *rb(fp, w); let c = *rc(fp, w); let op = (w & 255) as i32;
+                    if (b as i32 & c as i32 & 1) != 0 { let r = op == B.And ? b as i32 & c as i32 : op == B.Or ? b as i32 | c as i32 : (b as i32 ^ c as i32) | 1; *ra(fp, w) = r as V; ip += 1; continue; }
+                    vm_ip = ip; let v = binary(op - B.Add, b, c, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Div, B.Pow, B.MatMul, B.Shl, B.Shr => {
+                    vm_ip = ip; let v = _arith((w & 255) as i32 - B.Add, *rb(fp, w), *rc(fp, w));
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Aug => { vm_ip = ip; let v = _aug(ip, *rb(fp, w), *rc(fp, w)); if v == null { break; } *ra(fp, w) = v; ip += 2; }
+                B.AddI => {
+                    let b = *rb(fp, w); let y = (w as i32 >> 24) << 1;
+                    if (b as i32 & 1) != 0 { let r = b as i32 + y; if ((b as i32 ^ r) & (y ^ r)) >= 0 { *ra(fp, w) = r as V; ip += 1; continue; } }
+                    vm_ip = ip; let v = binary(Op.Add, b, (y | 1) as V, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.SubI => {
+                    let b = *rb(fp, w); let y = (w as i32 >> 24) << 1;
+                    if (b as i32 & 1) != 0 { let r = b as i32 - y; if ((b as i32 ^ y) & (b as i32 ^ r)) >= 0 { *ra(fp, w) = r as V; ip += 1; continue; } }
+                    vm_ip = ip; let v = binary(Op.Sub, b, (y | 1) as V, false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.MulI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 && (iv(b) + 0x800000) as u32 < 0x1000000 { *ra(fp, w) = vi(iv(b) * y); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Mul, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.ModI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 { var r = iv(b) % y; if r < 0 { r += y; } *ra(fp, w) = vi(r); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Mod, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.DivI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 && b as i32 >= 0 { *ra(fp, w) = vi(iv(b) / y); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.FloorDiv, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.AndI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 { *ra(fp, w) = vi(iv(b) & y); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.And, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.ShrI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 { *ra(fp, w) = vi(iv(b) >> y); ip += 1; continue; }
+                    vm_ip = ip; let v = binary(Op.Shr, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.ShlI => {
+                    let b = *rb(fp, w); let y = w as i32 >> 24;
+                    if (b as i32 & 1) != 0 { let r = iv(b) << y; if r >> y == iv(b) && (r + 0x40000000) as u32 < 0x80000000 { *ra(fp, w) = vi(r); ip += 1; continue; } }
+                    vm_ip = ip; let v = binary(Op.Shl, b, vi(y), false);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Neg => {
+                    let b = *rb(fp, w);
+                    if (b as i32 & 1) != 0 && iv(b) != -0x40000000 { *ra(fp, w) = vi(0 - iv(b)); ip += 1; continue; }
+                    vm_ip = ip; let v = unary(Un.Neg, b); if v == null { break; } *ra(fp, w) = v; ip += 1;
+                }
+                B.Pos, B.Invert => { vm_ip = ip; let v = unary((w & 255) as i32 - B.Neg, *rb(fp, w)); if v == null { break; } *ra(fp, w) = v; ip += 1; }
+                B.Not => {
+                    let b = *rb(fp, w); var t = b == &ob_true ? 1 : 0;
+                    if (b as i32 & 1) != 0 { t = b as i32 == 1 ? 0 : 1; } else if b.kind != K.Bool { vm_ip = ip; t = truth(b); if t < 0 { break; } }
+                    *ra(fp, w) = t != 0 ? &ob_false : &ob_true; ip += 1;
+                }
+                B.Lt, B.Le, B.Gt, B.Ge, B.Eq, B.Ne => {
+                    let b = *rb(fp, w); let c = *rc(fp, w); let op = (w & 255) as i32 - B.Lt;
+                    if (b as i32 & c as i32 & 1) != 0 { *ra(fp, w) = vb(match_cmp(op, (b as i32) < (c as i32), b == c)); ip += 1; continue; }
+                    vm_ip = ip; let v = rich(op, b, c);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.Is => { *ra(fp, w) = vb(*rb(fp, w) == *rc(fp, w)); ip += 1; }
+                B.IsNot => { *ra(fp, w) = vb(*rb(fp, w) != *rc(fp, w)); ip += 1; }
+                B.In, B.NotIn => { vm_ip = ip; let r = contains(*rc(fp, w), *rb(fp, w)); if r < 0 { break; } *ra(fp, w) = vb((r != 0) == ((w & 255) as i32 == B.In)); ip += 1; }
+                B.Jmp => ip += w as i32 >> 8,
+                B.JT, B.JF => {
+                    let b = *ra(fp, w); var t = b == &ob_true ? 1 : 0;
+                    if (b as i32 & 1) != 0 { t = b as i32 == 1 ? 0 : 1; } else if b.kind != K.Bool { vm_ip = ip; t = truth(b); if t < 0 { break; } }
+                    ip += 1;
+                    if (t != 0) == ((w & 255) as i32 == B.JT) { let off = *ip as i32; ip += off; if off < 0 { fuel--; if fuel < 0 { fuel = 1000; vm_ip = ip; if !vm_poll() { break; } } } } else { ip += 1; }
+                }
+                B.JLt, B.JLe, B.JGt, B.JGe, B.JEq, B.JNe => {
+                    let a = *ra(fp, w); let b = *rb(fp, w); let op = (w & 255) as i32 - B.JLt; var t = 0;
+                    if (a as i32 & b as i32 & 1) != 0 { t = match_cmp(op, (a as i32) < (b as i32), a == b) ? 1 : 0; } else { vm_ip = ip; t = _cmp_true(op, a, b); if t < 0 { break; } }
+                    ip += 1;
+                    if t == (w >> 24) as i32 { let off = *ip as i32; ip += off; if off < 0 { fuel--; if fuel < 0 { fuel = 1000; vm_ip = ip; if !vm_poll() { break; } } } } else { ip += 1; }
+                }
+                B.JLtI, B.JLeI, B.JGtI, B.JGeI, B.JEqI, B.JNeI => {
+                    let a = *ra(fp, w); let n = w as i32 >> 17; let op = (w & 255) as i32 - B.JLtI; var t = 0;
+                    if (a as i32 & 1) != 0 { let i = iv(a); t = match_cmp(op, i < n, i == n) ? 1 : 0; } else { vm_ip = ip; t = _cmp_true(op, a, vi(n)); if t < 0 { break; } }
+                    ip += 1;
+                    if t == (w >> 16 & 1) as i32 { let off = *ip as i32; ip += off; if off < 0 { fuel--; if fuel < 0 { fuel = 1000; vm_ip = ip; if !vm_poll() { break; } } } } else { ip += 1; }
+                }
+                B.JIs => { ip += 1; if (*ra(fp, w) == *rb(fp, w)) == ((w >> 24) != 0) { ip += *ip as i32; } else { ip += 1; } }
+                B.JNone => { ip += 1; if (*ra(fp, w) == &ob_none) == ((w >> 16 & 255) != 0) { ip += *ip as i32; } else { ip += 1; } }
+                B.JIn => { vm_ip = ip; let r = contains(*rb(fp, w), *ra(fp, w)); if r < 0 { break; } ip += 1; if r == (w >> 24) as i32 { let off = *ip as i32; ip += off; if off < 0 { fuel--; if fuel < 0 { fuel = 1000; vm_ip = ip; if !vm_poll() { break; } } } } else { ip += 1; } }
+                B.Iter => {
+                    vm_ip = ip; let v = iter_of(*rb(fp, w));
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.For => {
+                    let it = *rb(fp, w) as *Iter; var v: V = null;
+                    if it.o.kind == K.Iter && it.what == It.List { let l = it.a as *List; let i = it.i; if l != null && i < l.n { v = l.p[i]; it.i = i + 1; } else { it.a = null; ip += 2; continue; } }
+                    else if it.o.kind == K.Iter && it.what == It.Range { if it.n <= 0 { ip += 2; continue; } let i = it.i; it.n -= 1; it.i = i + iv(it.a); v = vi(i); }
+                    else { vm_ip = ip; v = iter_next(it as V); if v == null { if vm_exc != null { break; } ip += 2; continue; } }
+                    *ra(fp, w) = v;
+                    ip += 1; ip += *ip as i32;
+                    fuel--; if fuel < 0 { fuel = 1000; vm_ip = ip; if !vm_poll() { break; } }
+                }
+                B.Unpack => {
+                    let v = *rb(fp, w); let n = (w >> 24) as i32; let p = ra(fp, w);
+                    if (v as i32 & 1) == 0 && v.ty == &ty_tuple && (v as *Tup).n == n { let q = tup(v as *Tup); for i in 0..n { p[i] = q[i]; } ip += 1; continue; }
+                    vm_ip = ip; if !_unpack(p, v, n) { break; } ip += 1;
+                }
+                B.UnpackX => { vm_ip = ip; if !_unpack_star(ra(fp, w), *rb(fp, w), (w >> 24) as i32, ip[1] as i32) { break; } ip += 2; }
+                B.List => { vm_ip = ip; let n = (w >> 24) as i32; let l = list_new(n); let q = rb(fp, w); for i in 0..n { l.p[i] = q[i]; } *ra(fp, w) = l as V; ip += 1; }
+                B.Tuple => { vm_ip = ip; let n = (w >> 24) as i32; if n == 0 { *ra(fp, w) = tup_empty; ip += 1; continue; } let t = tup_new(n); let q = rb(fp, w); let p = tup(t); for i in 0..n { p[i] = q[i]; } *ra(fp, w) = t as V; ip += 1; }
+                B.Set => { vm_ip = ip; let n = (w >> 24) as i32; let s = set_new(&ty_set); let q = rb(fp, w); var ok = true; for i in 0..n { if !set_add(s, q[i]) { ok = false; break; } } if !ok { break; } *ra(fp, w) = s as V; ip += 1; }
+                B.Dict => { vm_ip = ip; let n = (w >> 24) as i32; let d = dict_new(); if n > 0 { dict_room(d, n); } let q = rb(fp, w); var ok = true; for i in 0..n { if !dict_set(d, q[i * 2], q[i * 2 + 1]) { ok = false; break; } } if !ok { break; } *ra(fp, w) = d as V; ip += 1; }
+                B.ListAdd => { vm_ip = ip; let l = L(*ra(fp, w)); let q = rb(fp, w); for i in 0..(w >> 24) as i32 { list_push(l, q[i]); } ip += 1; }
+                B.Push => { let l = L(*ra(fp, w)); if l.n < l.cap { l.p[l.n] = *rb(fp, w); l.n += 1; ip += 1; continue; } vm_ip = ip; list_push(l, *rb(fp, w)); ip += 1; }
+                B.SetAdd => { vm_ip = ip; if !set_add(*ra(fp, w) as *Set, *rb(fp, w)) { break; } ip += 1; }
+                B.DictSet => { vm_ip = ip; if !dict_set(*ra(fp, w) as *Dict, *rb(fp, w), *rc(fp, w)) { break; } ip += 1; }
+                B.Extend => {
+                    vm_ip = ip; let v = *rb(fp, w);
+                    if !list_extend(L(*ra(fp, w)), v) { if is_a(vm_exc, &x_type) && (small(v) || !asks(v) && v.kind != K.Gen && v.kind != K.Iter) { vm_exc = null; format(eb(), "Value after * must be an iterable, not ", tname(v)); err(&x_type); } break; }
+                    ip += 1;
+                }
+                B.SetMore => { vm_ip = ip; if !set_fill(*ra(fp, w) as *Set, *rb(fp, w)) { break; } ip += 1; }
+                B.DictMore => { vm_ip = ip; if !_dict_more(*ra(fp, w) as *Dict, *rb(fp, w), null) { break; } ip += 1; }
+                B.KwMore => { vm_ip = ip; if !_dict_more(*ra(fp, w) as *Dict, *rb(fp, w), *rc(fp, w)) { break; } ip += 1; }
+                B.ListTup => { vm_ip = ip; *ra(fp, w) = tup_of(list_items(L(*rb(fp, w)))); ip += 1; }
+                B.Slice => { vm_ip = ip; let s = new_ob(&ty_slice, K.Slice, sizeof(Slice)) as *Slice; let q = rb(fp, w); s.a = q[0]; s.b = q[1]; s.step = q[2]; *ra(fp, w) = s as V; ip += 1; }
+                B.GetAttr => {
+                    let o = *rb(fp, w);
+                    if (o as i32 & 1) == 0 && o.kind == K.Inst && (o as *Inst).shape.id == ip[2] && ip[4] == ty_epoch { let at0 = ip[3]; *ra(fp, w) = at0 < 4096 ? (o as *Inst).p[at0 as i32] : (at0 as *Ent).val; ip += 5; continue; }
+                    vm_ip = ip; let v = _get_attr(ip, o, _k(fp, ip[1] as i32));
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 5;
+                }
+                B.SetAttr => {
+                    let o = *ra(fp, w);
+                    if (o as i32 & 1) == 0 && o.kind == K.Inst && (o as *Inst).shape.id == ip[2] && ip[4] == ty_epoch {
+                        let x = o as *Inst; let at0 = ip[3];
+                        if at0 < 4096 { x.p[at0 as i32] = *rb(fp, w); ip += 5; continue; }
+                        let s = at0 as *Shape; let n = s.n - 1;
+                        if n < x.cap { x.p[n] = *rb(fp, w); x.shape = s; ip += 5; continue; }
+                    }
+                    vm_ip = ip; if !_set_attr(ip, o, _k(fp, ip[1] as i32), *rb(fp, w)) { break; } ip += 5;
+                }
+                B.DelAttr => { vm_ip = ip; if !setattr(*ra(fp, w), _k(fp, ip[1] as i32), null) { break; } ip += 2; }
+                B.LoadMeth => {
+                    let o = *rb(fp, w); let p = ra(fp, w);
+                    if (o as i32 & 1) == 0 && ip[2] == (o.kind == K.Inst ? (o as *Inst).shape.id : o.ty as u32) && ip[4] == ty_epoch { *p = (ip[3] as *Ent).val; p[4] = o; ip += 5; continue; }
+                    vm_ip = ip; if !_load_meth(ip, o, _k(fp, ip[1] as i32), p) { break; } ip += 5;
+                }
+                B.GetItem => {
+                    let o = *rb(fp, w); let k = *rc(fp, w);
+                    if (o as i32 & 1) == 0 && (k as i32 & 1) != 0 {
+                        if o.ty == &ty_list { let l = o as *List; var i = iv(k); if i < 0 { i += l.n; } if i as u32 < l.n as u32 { *ra(fp, w) = l.p[i]; ip += 1; continue; } }
+                        else if o.ty == &ty_tuple { let t = o as *Tup; var i = iv(k); if i < 0 { i += t.n; } if i as u32 < t.n as u32 { *ra(fp, w) = tup(t)[i]; ip += 1; continue; } }
+                    }
+                    vm_ip = ip; let v = getitem(o, k);
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.GetItemI => {
+                    let o = *rb(fp, w); var i = w as i32 >> 24;
+                    if (o as i32 & 1) == 0 {
+                        if o.ty == &ty_list { let l = o as *List; let j = i < 0 ? i + l.n : i; if j as u32 < l.n as u32 { *ra(fp, w) = l.p[j]; ip += 1; continue; } }
+                        else if o.ty == &ty_tuple { let t = o as *Tup; let j = i < 0 ? i + t.n : i; if j as u32 < t.n as u32 { *ra(fp, w) = tup(t)[j]; ip += 1; continue; } }
+                    }
+                    vm_ip = ip; let v = getitem(o, vi(i));
+                    if v == null { break; }
+                    *ra(fp, w) = v; ip += 1;
+                }
+                B.SetItem => {
+                    let o = *ra(fp, w); let k = *rb(fp, w);
+                    if (o as i32 & 1) == 0 && (k as i32 & 1) != 0 && o.ty == &ty_list { let l = o as *List; var i = iv(k); if i < 0 { i += l.n; } if i as u32 < l.n as u32 { l.p[i] = *rc(fp, w); ip += 1; continue; } }
+                    vm_ip = ip; if !setitem(o, k, *rc(fp, w)) { break; } ip += 1;
+                }
+                B.DelItem => { vm_ip = ip; if !delitem(*ra(fp, w), *rb(fp, w)) { break; } ip += 1; }
+                B.Call, B.CallM => {
+                    var p = ra(fp, w); var n = (w >> 16) as i32 & 255; vm_ip = ip;
+                    if (w & 255) as i32 == B.CallM { if p[4] != null { n++; } else { p[1] = p[0]; p += 1; } }
+                    let f = *p;
+                    if (f as i32 & 1) == 0 {
+                        if f.kind == K.Func {
+                            let c = (f as *Func).code;
+                            if (c.fl & (Cf.Plain | Cf.Gen)) == Cf.Plain && n == c.args && vm_depth < vm_most {
+                                let nf = p + 4;
+                                if nf + c.regs <= vm_limit {
+                                    for var q = nf + n; q < nf + c.nlocals; q += 1 { *q = null; }
+                                    nf[-3] = ip as V; nf[-2] = fp as V; nf[-1] = null;
+                                    vm_fp = nf; fp = nf as *u8; ip = c.ops; vm_depth++;
+                                    continue;
+                                }
+                            }
+                        } else if f.kind == K.Native {
+                            let x = f as *Native;
+                            if x.plain && n >= x.lo && n <= x.hi && (x.owner == null || (w & 255) as i32 == B.CallM && p[4] != null && is_a(p[4], x.owner)) {
+                                for var i = n; i < x.hi; i++ { p[4 + i] = null; }
+                                let v = x.f(slice_of(p + 4, x.hi));
+                                if v == null { break; }
+                                *rc(fp, w) = v; ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    let r = _call_slow(p, n, null, ip, rc(fp, w));
+                    if r == 0 { break; }
+                    if r == 1 { ip += 1; continue; }
+                    fp = vm_fp as *u8; ip = vm_ip;
+                }
+                B.KwNames => {
+                    let names = TU(_k(fp, (w >> 16) as i32)); ip += 1; vm_ip = ip;
+                    let w2 = *ip; let r = _call_slow(ra(fp, w2), (w2 >> 16) as i32 & 255, names, ip, rc(fp, w2));
+                    if r == 0 { break; }
+                    if r == 1 { ip += 1; continue; }
+                    fp = vm_fp as *u8; ip = vm_ip;
+                }
+                B.CallX => {
+                    vm_ip = ip; let r = _call_x(ra(fp, w), ip, rc(fp, w));
+                    if r == 0 { break; }
+                    if r == 1 { ip += 1; continue; }
+                    fp = vm_fp as *u8; ip = vm_ip;
+                }
+                B.Super => { vm_ip = ip; var me = *rc(fp, w); if ip[1] != 0 { me = (me as *PCell).v; } if me == null { throw(&x_runtime, "super(): arg[0] deleted"); break; } let v = _super_new(*rb(fp, w), me); if v == null { break; } *ra(fp, w) = v; ip += 2; }
+                B.MkFunc => { vm_ip = ip; _make_func(fp, ip, ra(fp, w)); ip += 3 + ip[2] as i32; }
+                B.Class => { vm_ip = ip; let v = _make_class(ra(fp, w)); if v == null { break; } *ra(fp, w) = v; ip += 1; }
+                B.Ret, B.RetNone => {
+                    var v = (w & 255) as i32 == B.Ret ? *ra(fp, w) : &ob_none;
+                    let link = *((fp as *V) - 2) as i32;
+                    if (link & 3) != 0 {
+                        if (link & Fr.Make) != 0 { if v != &ob_none { vm_ip = ip; format(eb(), "__init__() should return None, not '", tname(v), "'"); err(&x_type); break; } v = *((fp as *V) - 1); }
+                        if (link & Fr.Entry) != 0 {
+                            let g = *((fp as *V) - 1); if g != null && g.kind == K.Gen { _gen_end(g as *Gen); }
+                            vm_ip = *((fp as *V) - 3) as *u32; vm_fp = (link & -4) as *V; vm_depth--;
+                            return v;
+                        }
+                    }
+                    ip = *((fp as *V) - 3) as *u32; fp = (link & -4) as *u8; vm_fp = fp as *V; vm_depth--;
+                    *rc(fp, *ip) = v; ip += 1;
+                }
+                B.Yield => {
+                    let g = *((fp as *V) - 1) as *Gen; let v = *rb(fp, w); let link = *((fp as *V) - 2) as i32;
+                    if (link & Fr.Entry) == 0 { vm_ip = ip; throw(&x_memory, ""); break; }
+                    memcopy(arr(g.regs), fp, (g.f as *Func).code.regs * 4); g.ip = ip; g.state = 1; g.handling = vm_handling;
+                    vm_ip = *((fp as *V) - 3) as *u32; vm_fp = (link & -4) as *V; vm_depth--;
+                    return v;
+                }
+                B.YieldFrom => {
+                    let g = *((fp as *V) - 1) as *Gen; vm_ip = ip; let sent = g.sent == null ? &ob_none : g.sent; g.sent = null;
+                    let v = _yield_from(*rb(fp, w), sent);
+                    if v == null { if vm_exc != null { break; } *ra(fp, w) = vm_stopval == null ? &ob_none : vm_stopval; ip += 1; continue; }
+                    let link = *((fp as *V) - 2) as i32;
+                    if (link & Fr.Entry) == 0 { throw(&x_memory, ""); break; }
+                    memcopy(arr(g.regs), fp, (g.f as *Func).code.regs * 4); g.ip = ip; g.state = 1; g.handling = vm_handling;
+                    vm_ip = *((fp as *V) - 3) as *u32; vm_fp = (link & -4) as *V; vm_depth--;
+                    return v;
+                }
+                B.Raise => { vm_ip = ip; let given = (w >> 24) as i32; let b = (w >> 16) as i32 & 255; _raise(*ra(fp, w), b == 255 ? null : *rb(fp, w), given == 0 ? 0 : b == 255 ? 1 : 2); break; }
+                B.Reraise => { vm_ip = ip; let p = ra(fp, w); vm_exc = p[0]; vm_handling = p[1]; vm_again = true; break; }
+                B.Try => { ra(fp, w)[1] = vm_handling; ip += 1; }
+                B.Catch => { *ra(fp, w) = vm_exc; vm_handling = vm_exc; vm_exc = null; ip += 1; }
+                B.EndCatch => { let p = ra(fp, w); vm_handling = p[1]; p[0] = null; ip += 1; }
+                B.JExc => { vm_ip = ip; let r = exc_matches(*ra(fp, w), *rb(fp, w)); if r < 0 { break; } ip += 1; if r == 0 { ip += *ip as i32; } else { ip += 1; } }
+                B.With => { vm_ip = ip; if !_with(ra(fp, w), *rb(fp, w)) { break; } ip += 1; }
+                B.WithEnd => { vm_ip = ip; if call3(*ra(fp, w), &ob_none, &ob_none, &ob_none) == null { break; } ip += 1; }
+                B.WithExc => { vm_ip = ip; let e = *rb(fp, w); let r = call3(*ra(fp, w), e.ty as V, e, _tb_new(e as *Exc)); if r == null { break; } let t = truth(r); if t < 0 { break; } ip += 1; if t != 0 { ip += *ip as i32; } else { ip += 1; } }
+                B.Import => { vm_ip = ip; let f = *((fp as *V) - 4) as *Func; let m = import_name(_k(fp, ip[1] as i32), ip[3] as i32, (w >> 16 & 255) != 0, f.globals); if m == null { break; } *ra(fp, w) = m; ip += 4; }
+                B.ImportFrom => { vm_ip = ip; let v = _import_from(*rb(fp, w), _k(fp, ip[1] as i32)); if v == null { break; } *ra(fp, w) = v; ip += 2; }
+                B.ImportStar => { vm_ip = ip; let d = *((fp as *V) - 1); if !_import_star(*ra(fp, w), d != null ? d as *Dict : (*((fp as *V) - 4) as *Func).globals) { break; } ip += 1; }
+                B.Fmt => { vm_ip = ip; let s = (w >> 16) as i32 & 255; let v = _fmt(*ra(fp, w), s == 255 ? null : *rb(fp, w), (w >> 24) as i32); if v == null { break; } *ra(fp, w) = v; ip += 1; }
+                B.Join => { vm_ip = ip; *ra(fp, w) = _join(rb(fp, w), (w >> 24) as i32); ip += 1; }
+                B.Show => { vm_ip = ip; if !vm_show(*ra(fp, w)) { break; } ip += 1; }
+                B.Assert => { vm_ip = ip; _assert((w >> 8 & 255) as i32 == 255 ? null : *ra(fp, w)); break; }
+                B.Match => { vm_ip = ip; if !_match((w >> 24) as i32, ra(fp, w), *rb(fp, w), ip[1] as i32) { break; } ip += 2; }
+                B.Note => { vm_ip = ip; _note(fp, _k(fp, ip[1] as i32), *ra(fp, w)); ip += 2; }
+                else => { vm_ip = ip; throw(&x_system, "unknown opcode"); break; }
+            }
+        }
+        if !_unwind() { return null; }
+    }
+}
