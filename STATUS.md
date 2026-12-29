@@ -3,7 +3,7 @@
 Updated 2026-12-30.
 
 ## In short
-- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 146 of 146 test programs in 746 s, on a computer that was busy with other things.
+- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 30 December: `node tests/run.js`, 156 of 156 test programs in 570 s.
 - Not tried: sound by ear, a real phone (neither the page nor the Android app), a real game controller, a real Safari, two Lanterns in two different networks, the chip on a board.
 
 ## Version 1.3 (30 December): an app, six carts, controllers, search, wastebasket, colours
