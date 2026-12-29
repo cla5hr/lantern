@@ -35,6 +35,11 @@ t.key('Enter'); t.wait(900); t.shot('no-room'); t.check('Files keeps what would 
 t.check('nothing half finished stays', Object.keys(t.files().files).filter(function (k) { return /\.(part|saving)-/.test(k); }), []);
 // with room again, saving works again
 a = raw('/home/.settings'); t.check('the settings are whole', /planted=yes/.test(String(a)), true);
-t.type('fill0'); t.key('Delete'); t.wait(300); t.key('Enter'); t.wait(500); t.type('small'); t.wait(100); t.key('Enter'); t.wait(900); t.find(); t.type('very '); t.key('s', CTRL); t.wait(500);
+t.type('fill0'); t.key('Delete', SHIFT); t.wait(300); t.key('Enter'); t.wait(700); t.check('Shift and Delete make room at once', raw(D + 'fill0.bin'), null); t.type('small'); t.wait(100); t.key('Enter'); t.wait(900); t.find(); t.type('very '); t.key('s', CTRL); t.wait(500);
 t.check('room again', String(raw(D + 'small.txt')), 'very precious');
+t.key('F4', ALT); t.wait(300);
+// no room for both, but room for the new one without the old one
+var fresh = noise(400000), old = Buffer.alloc(400000, 'old '); drop('two/new.bin', fresh); drop('new.bin', old); t.wait(500); t.check('two large files, and little room', [raw(D + 'two/new.bin').length, raw(D + 'new.bin').length], [400000, 400000]);
+t.launch('files'); t.type('dow'); t.key('Enter'); t.wait(500); t.type('two'); t.key('Enter'); t.wait(400); t.type('new'); t.key('c', CTRL); t.key('Backspace'); t.wait(400); t.key('v', CTRL); t.wait(500); t.key('Enter'); t.wait(1500); t.shot('instead');
+t.check('it takes the place of the old one', [raw(D + 'new.bin').equals(fresh), raw(D + 'two/new.bin').equals(fresh)], [true, true]); t.key('Escape');
 t.done();
