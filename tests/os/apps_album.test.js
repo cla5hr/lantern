@@ -25,7 +25,7 @@ t.key('ArrowRight'); t.wait(300); t.shot('big'); t.key('1'); t.wait(200); var a 
 t.key('0'); t.key('Home'); t.wait(300); t.check('back at the first', four(), 'rgby');
 t.key('End'); t.wait(500); t.shot('last'); t.key('F5'); t.wait(900); t.h.shot && t.shot('slides'); t.check('the slide show has the whole screen', (t.h.pixel(5, 5) & 0xFFFFFF) + (t.h.pixel(1000, 690) & 0xFFFFFF), 0);
 t.wait(6200); t.wait(300); t.key('Escape'); t.wait(300); t.find(); t.check('it went on to the first one', four(), 'rgby');
-t.key('Delete'); t.wait(300); t.shot('remove'); t.key('Enter'); t.wait(500); t.check('removed after a question', [t.file('/home/Pictures/a corners.png'), t.file('/home/Pictures/notes.txt')], [null, 'not one']);
+t.key('Delete'); t.wait(300); t.shot('remove'); t.key('Enter'); t.wait(500); t.check('removed after a question, into the wastebasket', [t.file('/home/Pictures/a corners.png'), t.file('/home/Pictures/notes.txt'), Object.keys(t.files().files).filter(function (n) { return /^\/home\/\.basket\/.*\/a corners\.png$/.test(n); }).length], [null, 'not one', 1]);
 t.key('End'); t.wait(300); t.h.m.give && t.h.m.give(Buffer.from('z new.png'), png(20, 20, function () { return G; }), t.x + 300, t.y + 300); t.wait(800); t.shot('dropped'); t.check('a dropped picture is shown', at(410, 270), '00c800');
 t.key('F4', 4);
 t.done();

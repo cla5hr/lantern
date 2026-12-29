@@ -183,7 +183,8 @@ P.portOut = function (p, v) {
 P.sound = function () { var s = this.snd[this.voice]; if (this.o.onSound) this.o.onSound(this.voice, s[0], s[1], s[2]); };
 P.send = function (t, a, b, c) { // input event; moves are merged
   var l = this.input.length ? this.input[this.input.length - 1] : null;
-  if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else this.input.push([t, a | 0, b | 0, c | 0]);
+  if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else if (t === 12 && l && l[0] === 12 && l[1] === a && !((l[2] ^ b) & 0x1ffff)) { l[2] = b; l[3] = c; } // the same buttons: only the sticks moved
+  else this.input.push([t, a | 0, b | 0, c | 0]);
   this.cpu.pending |= 2;
 };
 P.block = function (v) { var a = (v - B) >> 2; return new Uint8Array(this.bytes(this.cpu.M32[a], this.cpu.M32[a + 1])); }; // a copy of what {ptr, len} at v names

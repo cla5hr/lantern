@@ -21,14 +21,19 @@ t.key('v', 2); t.wait(300); t.key('Escape'); t.wait(200); t.check('the question 
 t.key('x', 2); t.key('Backspace'); t.wait(300); t.key('Backspace'); t.wait(300); t.key('v', 2); t.wait(400);
 t.check('cut and paste moves it', [names(at), names('/home').indexOf('Moths.tlw') >= 0], [[], true]);
 t.check('unchanged', t.file('/home/Moths.tlw'), fs.readFileSync('share/home/Documents/Moths.tlw', 'utf8'));
-t.key('Delete'); t.wait(200); t.shot('delete'); t.key('Escape'); t.wait(200); t.check('delete asks first', names('/home').indexOf('Moths.tlw') >= 0, true);
-t.key('Delete'); t.wait(200); t.key('Enter'); t.wait(300); t.check('and then deletes', names('/home').indexOf('Moths.tlw'), -1);
+function basket() { var f = t.files(), out = {}; Object.keys(f.files).concat(Object.keys(f.dirs)).forEach(function (n) { var m = /^\/home\/\.basket\/[^/]+\/(.+)$/.exec(n); if (m) out[m[1]] = f.files[n] ? f.files[n].length : -1; }); return out; }
+t.key('Delete'); t.wait(300); t.shot('delete'); t.check('delete puts it into the wastebasket', [names('/home').indexOf('Moths.tlw'), basket()['Moths.tlw']], [-1, fs.statSync('share/home/Documents/Moths.tlw').size]);
+t.key('z', 2); t.wait(300); t.check('Ctrl+Z brings it back', [t.file('/home/Moths.tlw'), Object.keys(basket())], [fs.readFileSync('share/home/Documents/Moths.tlw', 'utf8'), []]);
+t.wait(1000); t.type('moths'); t.key('F2'); t.key('a', 2); t.type('Owls.tlw'); t.key('Enter'); t.wait(300); t.key('z', 2); t.wait(300); t.check('and the old name', [names('/home').indexOf('Owls.tlw'), names('/home').indexOf('Moths.tlw') >= 0], [-1, true]);
+t.wait(1000); t.type('moths'); t.key('Delete', 1); t.wait(300); t.shot('for-good'); t.key('Escape'); t.wait(200); t.check('Shift+Delete asks first', names('/home').indexOf('Moths.tlw') >= 0, true);
+t.key('Delete', 1); t.wait(200); t.key('Enter'); t.wait(300); t.check('and then it is gone for good', [names('/home').indexOf('Moths.tlw'), Object.keys(basket())], [-1, []]);
 
 // a folder with things in it: copy it, then delete the first one
 t.wait(1000); t.type('doc'); t.key('c', 2); t.key('v', 2); t.wait(600);
 var twin = names('/home').filter(function (n) { return /^Documents./.test(n); })[0]; t.shot('twin');
 t.check('a folder is copied with all that is in it', twin ? names('/home/' + twin) : null, names('/home/Documents'));
-t.key('Delete'); t.wait(200); t.key('Enter'); t.wait(500); t.check('and goes with all that is in it', [names('/home').indexOf(twin), names('/home/' + twin)], [-1, []]);
+t.key('Delete'); t.wait(500); t.check('it lies in the wastebasket with all that is in it', Object.keys(basket()).sort(), [twin].concat(names('/home/Documents').map(function (n) { return twin + '/' + n; })).sort());
+t.check('and is gone from its place', [names('/home').indexOf(twin), names('/home/' + twin)], [-1, []]);
 
 // the mouse: list rows are 28 high and start at y 74; places are on the left
 t.wait(1000); t.type('doc'); t.key('Enter'); t.wait(300);
@@ -41,8 +46,8 @@ t.check('dragging onto a place too', [names(at), names('/home/Documents').indexO
 // several at once: a frame around the three lower rows, copied with the menu into Lamps
 t.key('Backspace'); t.wait(300); t.stroke([[500, 330], [480, 200], [300, 74 + 28 * 2 + 10], [200, 74 + 28 * 2 + 6]]); t.shot('frame'); t.click(230, 74 + 28 * 3 + 14, 2); t.wait(300); t.shot('context'); t.type('c'); t.type('c'); t.key('Enter'); t.wait(300);
 t.double(220, y); t.wait(400); t.key('v', 2); t.wait(700); t.shot('several'); t.check('three files chosen with a frame are copied by the menu', names(at), rows.slice(2));
-t.key('a', 2); t.key('Delete'); t.wait(300); t.key('Enter'); t.wait(500); t.check('all of them deleted again', [names(at), names('/home/Documents').length], [[], rows.length]);
-t.click(720 - 104 + 20 + 15, 22); t.wait(300); t.check('new folder with the button', names(at), ['New folder']); t.key('ArrowLeft', 4); t.wait(300); t.key('ArrowRight', 4); t.wait(300); t.key('a', 2); t.key('Delete'); t.wait(300); t.key('Enter'); t.wait(300); t.check('back and forward come to the same folder', names(at), []);
+t.key('a', 2); t.key('Delete'); t.wait(500); t.check('all of them deleted again', [names(at), names('/home/Documents').length], [[], rows.length]);
+t.click(720 - 104 + 20 + 15, 22); t.wait(300); t.check('new folder with the button', names(at), ['New folder']); t.key('ArrowLeft', 4); t.wait(300); t.key('ArrowRight', 4); t.wait(300); t.key('a', 2); t.key('Delete'); t.wait(300); t.check('back and forward come to the same folder', names(at), []);
 // to the disk in memory and back: two different file systems
 t.key('Backspace'); t.wait(300); t.wait(1000); t.type('keys'); t.key('x', 2); t.click(80, 60 + 32 * 5); t.wait(400); t.key('v', 2); t.wait(500); t.shot('tmp');
 t.check('moved to the temporary folder', names('/home/Documents').indexOf('Keys.txt'), -1);
@@ -70,6 +75,13 @@ t.check('a folder is given away as a zip file', out.length === 1 ? [out[0][0], o
 t.click(230, 74 + 14 + 28 * r2.indexOf('trip'), 2); t.type('p'); t.key('Enter'); t.wait(600); t.check('or packed beside it', (t.files().files['/home/Documents/trip.zip'] || '').length, out[0][1].length);
 t.key('Enter'); t.wait(700); t.shot('unpacked'); t.check('and unpacked again', [t.file('/home/Documents/trip 2/a/big.txt') === big.toString(), t.file('/home/Documents/trip 2/etc/b.txt')], [true, 'b']);
 drop('lost.txt', 'on the wall', 1000, 20); t.check('dropped on the wall it goes to Downloads', t.file('/home/Downloads/lost.txt'), 'on the wall');
+t.key('F4', 4); t.wait(300);
+
+// the wastebasket itself: the last place on the left, newest first
+t.launch('files'); t.click(80, 60 + 32 * 7); t.wait(400); t.shot('basket'); var before = Object.keys(basket()).filter(function (n) { return n.indexOf('/') < 0; });
+t.check('all that was thrown away is there', before.length >= 5, true);
+t.click(300, 74 + 36 + 14); t.wait(300); t.shot('basket-chosen'); t.key('Enter'); t.wait(300); t.shot('basket-back'); t.key('Enter'); t.wait(500);
+t.check('one thing goes back to where it was', Object.keys(basket()).filter(function (n) { return n.indexOf('/') < 0; }).length, before.length - 1);
 t.key('F4', 4); t.wait(300);
 
 t.start(); t.wait(300); t.check('the next start leaves changed files alone', t.file('/home/Documents/Read me.txt'), readme + 'Hm.');

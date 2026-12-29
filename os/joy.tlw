@@ -1,0 +1,79 @@
+// Game controllers. The page around the machine only tells how the sticks and buttons stand (input event 12); here they become
+// keys for a window that has asked for them (win_joy, lib/game.tlw does it for the games), and everywhere else a pointer:
+//   left stick: moves the pointer     A: click, or Enter after the arrows were used     X: right button     B: Escape
+//   right stick: turns the wheel      the four arrows: arrow keys                      Start, Home: the launcher
+// In a window with keys of its own the right stick moves the pointer, and pressing it down clicks.
+import "lib/sys_types.tlw";
+import "os/wm.tlw";
+
+struct _Stick {
+    at: Joy, was: i32,                            // was: bits of the buttons that are down, the arrows also when the stick leans there
+    sent: [JOY_BUTTONS]i32,                       // the key that each of them holds down, 0 = none
+    clicks: i32,                                  // buttons of the mouse that it holds down
+    since: i32, again: i32                        // when an arrow went down, and when it repeats
+}
+var _joys: [4]_Stick;
+var _joy_last: i32;                               // when the pointer moved last
+var _fx: f64; var _fy: f64; var _fw: f64;         // parts of a pixel that are still owed
+var _arrows: bool;                                // the arrows were used more recently than the pointer
+const _FIRST = 380; const _NEXT = 75;             // ms until an arrow repeats
+
+fn joy_count() -> i32 { var n = 0; for &j in _joys[..] { if j.at.on { n++; } } return n; }
+fn _nth(n: i32) -> *_Stick { var k = n; for &j in _joys[..] { if j.at.on { if k == 0 { return j; } k--; } } return null; }      // the players are counted in this order
+fn _place(j: *_Stick) -> i32 { var n = 0; for &o in _joys[..] { if o == j { return n; } if o.at.on { n++; } } return n; }
+// How controller n stands, for a program; it sees one at rest while another window has the keyboard.
+fn joy_read(pid: i32, n: i32, out: *Joy) -> i32 {
+    let j = _nth(n);
+    *out = Joy {};
+    if j == null { return 0; }
+    if wm_has_keys(pid) { *out = j.at; } else { out.on = true; out.kind = j.at.kind; }
+    return joy_count();
+}
+fn _byte(v: i32, k: i32) -> i32 { return v << (24 - k * 8) >> 24; }
+fn joy_event(a: i32, b: i32, c: i32) {
+    let j = &_joys[a & 3]; let had = j.at.on;
+    j.at = Joy { on: (a & 256) != 0, kind: a >> 4 & 15, buttons: b & 0x1FFFF, left: b >> 17 & 127, right: b >> 24 & 127, x: _byte(c, 0), y: _byte(c, 1), rx: _byte(c, 2), ry: _byte(c, 3) };
+    if !j.at.on { j.at = Joy {}; }
+    let now = k_ms(); let map = wm_joy_map(); let who = _place(j);
+    // the left stick is also the four arrows, with some play so that it does not flutter
+    var down = j.at.buttons; let keys = map != null && (map.how & JoyHow.Keys) != 0; let points = !keys || (map.how & JoyHow.Pointer) != 0;
+    if !points {
+        let x = j.at.x; let y = j.at.y;
+        if x < (j.was & 1 << Btn.Left ? -44 : -64) { down |= 1 << Btn.Left; } if x > (j.was & 1 << Btn.Right ? 44 : 64) { down |= 1 << Btn.Right; }
+        if y < (j.was & 1 << Btn.Up ? -44 : -64) { down |= 1 << Btn.Up; } if y > (j.was & 1 << Btn.Down ? 44 : 64) { down |= 1 << Btn.Down; }
+    }
+    let fresh = down & ~j.was; let gone = j.was & ~down;
+    j.was = down;
+    for i in 0..JOY_BUTTONS {
+        if gone >> i & 1 { if j.sent[i] != 0 { wm_key(2, j.sent[i], 0, 0); j.sent[i] = 0; } let m = _mouse_of(i); if j.clicks >> m & 1 && (i == j.clicks >> 8) { j.clicks = 0; wm_mouse(5, mouse_x, mouse_y, m, 0); } }
+    }
+    for i in 0..JOY_BUTTONS {
+        if (fresh >> i & 1) == 0 { continue; }
+        if i == Btn.Home { wm_launcher(); continue; }
+        var k = 0;
+        if map != null && (map.how & JoyHow.Quiet) != 0 && i != Btn.A { continue; }
+        if keys { k = map.keys[(who == 1 && map.two ? JOY_BUTTONS : 0) + i]; }
+        if k == 0 && i >= Btn.Up && i <= Btn.Right { k = i == Btn.Up ? Key.Up as i32 : i == Btn.Down ? Key.Down as i32 : i == Btn.Left ? Key.Left as i32 : Key.Right as i32; if points { _arrows = true; wm_hand(false); } }
+        if k == 0 && points && i == Btn.A && _arrows { k = Key.Enter; }
+        if k == 0 && points && !keys { if i == Btn.B { k = Key.Escape; } else if i == Btn.Start { wm_launcher(); continue; } else if i == Btn.L { k = Key.PageUp; } else if i == Btn.R { k = Key.PageDown; } }
+        if k != 0 { j.sent[i] = k; if i >= Btn.Up && i <= Btn.Right { j.since = now; j.again = now + _FIRST; } wm_key(1, k, _letter(k), 0); }
+        else if (points && (i == Btn.A || i == Btn.X)) || i == Btn.RightStick { if j.clicks == 0 { _show(); let m = _mouse_of(i); j.clicks = 1 << m | i << 8; wm_mouse(4, mouse_x, mouse_y, m, 0); } }
+    }
+    // arrows that are held repeat
+    if down >> Btn.Up & 15 && now - j.again >= 0 { for i in Btn.Up as i32..Btn.Right + 1 { if down >> i & 1 && j.sent[i] != 0 { wm_key(1, j.sent[i], 0, Mod.Repeat); } } j.again = now + _NEXT; }
+    // the pointer and the wheel: as long as a stick leans, the page tells it again and again
+    let dt = min(now - _joy_last, 40) / 1000.0; _joy_last = now;
+    let px = points ? j.at.x : j.at.rx; let py = points ? j.at.y : j.at.ry;
+    if px != 0 || py != 0 {
+        _arrows = false; _show();
+        let far = min(1.0, sqrt((px * px + py * py) as f64) / 127); let v = (0.12 + far * far) * max(700, min(1500, wm_width())) * dt / 127;      // slowly for small things, fast across the screen
+        _fx += px * v; _fy += py * v;
+        let dx = rint(_fx) as i32; let dy = rint(_fy) as i32; _fx -= dx; _fy -= dy;
+        if dx != 0 || dy != 0 { wm_hand_to(mouse_x + dx, mouse_y + dy, j.clicks & 7); }
+    }
+    if points && j.at.ry != 0 { _fw += j.at.ry * abs(j.at.ry) / 16129.0 * 1100 * dt; let d = rint(_fw) as i32; if d != 0 { _fw -= d; wm_wheel(mouse_x, mouse_y, d, 0); } }
+    if j.at.on != had { wm_tell_dock(Ev.Joy, joy_count()); }
+}
+fn _mouse_of(i: i32) -> i32 { return i == Btn.X ? 2 : 0; }
+fn _letter(k: i32) -> i32 { return k >= 32 && k < 127 ? k : 0; }
+fn _show() { wm_hand(true); }

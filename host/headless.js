@@ -64,6 +64,16 @@ H.click = function (x, y, b, mods) { this.down(x, y, b, mods); return this.up(x,
 H.double = function (x, y) { this.click(x, y); return this.click(x, y); };
 H.drag = function (a, b, c, d) { this.down(a, b); for (var i = 1; i <= 5; i++) this.move(a + (c - a) * i / 5 | 0, b + (d - b) * i / 5 | 0, 1); return this.up(c, d); };
 H.wheel = function (x, y, d) { this.m.send(6, x, y, d); return this.wait(20); };
+// Game controller n: names of the buttons that are down, with blanks between them, and how far the sticks lean, -1 to 1: h.stick(0, 'A Left', { x: 0.5 }).
+H.stick = function (n, buttons, at, ms) {
+  var names = 'A B X Y L R L2 R2 Back Start LeftStick RightStick Up Down Left Right Home'.split(' '), b = 0, c = 0, o = at || {}, t = 0;
+  if (buttons === null) { this.m.send(12, n, 0, 0); return this.wait(20); }
+  buttons.split(' ').forEach(function (s) { if (s) b |= 1 << names.indexOf(s); });
+  b |= Math.round((o.left || 0) * 127) << 17 | Math.round((o.right || 0) * 127) << 24;
+  ['x', 'y', 'rx', 'ry'].forEach(function (k, i) { c |= (Math.round((o[k] || 0) * 127) & 255) << i * 8; });
+  do { this.m.send(12, n | 256 | (o.kind || 0) << 4, b, c); this.wait(16); t += 16; } while (t < (ms || 0));
+  return this.m.on;
+};
 H.key = function (k, mods) {
   var code = KEYS[k] || k.toLowerCase().codePointAt(0), ch = KEYS[k] ? 0 : k.codePointAt(0); mods = mods | 0;
   if (!KEYS[k] && code > 255 && code < 283) code = 0;      // letters whose numbers are those of other keys, as in shell.js
