@@ -106,6 +106,12 @@ and can't do stands in `spec/c.md`.
 It is good enough for Doom. The game is not in this project; `node tools/doom.js` makes it out of its free source, and
 [doom/README.md](../doom/README.md) says step by step how to get and play it, also for somebody who has never done such a thing.
 
+## Python
+
+`python` in the terminal gives a prompt, `python hello.py` runs a program, and F5 in the editor does the same for a `.py` file. It is Python 3 written for
+Lantern, with the usual modules and with `turtle` for drawing; `/sys/share/python/examples` has some programs to begin with. What it has and how it
+differs from the Python everybody else has stands in `spec/python.md`.
+
 ## How the layers fit
 
 1. `host/main.js` unpacks the kernel and the system disk from the page and starts a `Machine`: 256 MB of memory in one typed
@@ -120,7 +126,7 @@ It is good enough for Doom. The game is not in this project; `node tools/doom.js
 5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
    is one.
 
-The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `python.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 
 ## The chip
 
