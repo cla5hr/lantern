@@ -1,6 +1,6 @@
 'use strict';
 // Switchback: the roads and rules alone (games_switchback.tlw: every road can be finished, medals from easy to hard, the rivals, the same keys give the
-// same race, two sides stay equal), then a whole race in its window. More of the window: games_switchback_window, games_switchback_hands.
+// same race, two sides stay equal), then a whole race in its window. More of the window: games_switchback_window, games_switchback_hands, games_switchback_roads; six people: games_switchback_crowd.
 //   node tests/os/games_switchback.test.js [-v]       -v: with pictures in build/tmp-games
 // After a change of the rules or roads record the best runs again, one line for each road:
 //   node tools/tlw.js run --limit 100000 tests/os/games_switchback.tlw record 0 1 2 3 4 5 6 7 8 9 10 11 > tests/os/switchback_runs.txt

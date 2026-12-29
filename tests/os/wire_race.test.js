@@ -34,9 +34,9 @@ async function until(test, most, step) { for (var t = 0; t < most; t += 1000) { 
   await seek(all[5], 330, function () { return lines(all[5]).length > 0; }); await pass(2500, 50); shot('late', [all[5]]); race(all[5]); a.key('Enter'); await pass(300); shot('wheel', [a]); a.key('p'); race(a); race(b);
   race(all[3]); all[3].key('F4', 4); await pass(1200, 50); shot('one-left'); check('one has left the race, but not Tin Can', !lines(all[3]).length && all[3].wire.state() === 7 && peers(a) === 4, [lines(all[3]).length, peers(a)]);
   ok = await until(function () { return [0, 1, 2, 4].every(function (i) { var t = saved(all[i]).awards; return /switchback friend/.test(t) && /switchback crowd/.test(t); }); }, 90000); check('all have finished', ok, all.map(function (h) { return saved(h).awards; })); race(a); race(b); await pass(300); shot('down');
-  ok = await until(function () { return peers(a) === 4 && /^points/m.test('points'); }, 6000); shot('table');
+  a.key('Enter'); await pass(9000, 50); shot('table'); check('a key pressed at the gate does no harm', peers(a) === 4);
   // the next one: who has left comes back, who was late is in
-  await seek(all[3], 330, function () { return lines(all[3]).length > 0; }); await until(function () { return peers(a) === 5; }, 9000); check('six are there', peers(a) === 5, peers(a)); shot('before-again'); a.key('Enter'); await pass(9000, 50); race(all[5]); await pass(300); shot('again');
+  await seek(all[3], 330, function () { return lines(all[3]).length > 0; }); await until(function () { return peers(a) === 5; }, 9000); check('six are there', peers(a) === 5, peers(a)); shot('before-again'); a.key('Enter'); await pass(7000, 50); race(all[5]); await pass(300); shot('again');
   // the middle goes: everybody is told, and can go on alone
   a.key('F4', 4); await pass(1500, 50); shot('alone'); was = sum(all[5]); await pass(1500, 50); check('the others drive on alone', sum(all[5]) !== was && !lines(a).length);
   all.forEach(function (h) { check(h.name + ': nothing crashed', !h.halted && !h.output.some(function (l) { return /^crash|HALTED/.test(l); }), h.output.slice(-6)); });
