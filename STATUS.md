@@ -15,6 +15,9 @@ Updated 2026-12-30.
 - **Wastebasket and Ctrl+Z** in Files (`lib/basket.tlw`). What is thrown away moves as a whole, takes no more room, and goes after 30 days. `rm` in the terminal still deletes for good.
 - **Colours** (`lib/theme.tlw`, call 95): eight sets, own ones, dark in the evening; Moth tells pages (`prefers-color-scheme`). Six wallpapers that move (`lib/wallmove.tlw`): 2 to 4 % of one core in Chrome, nothing while a window covers them.
 - Lantern inside of Lantern sometimes said "This page used up the memory" (seen while making 1.3, not in 1.2): Moth looked for one free piece of 21 MB instead of that much in all, and gave a page 128 MB of 141. `tests/web/inside.test.js` starts it with three sizes of the page.
+- Two reviewers with fresh eyes found 27 faults, all proved with a case, repaired and covered by a check (two of them by eye only). The worst: the Android app could delete an older copy that somebody was saving over, if Android ended Lantern in that very moment;
+  Ctrl+Z in /tmp deleted for good what had been written in since; numbers in the wastebasket were given out twice, so that one window could bring back what another had thrown away.
+- Left open: folders nested more than 30 deep can be thrown away but not emptied out; Settings, Controllers draws 30 times a second while a controller is connected, also behind other windows; buttons of controllers that the browser doesn't know may be in the wrong places.
 - Found while reading it once more: a replaced file could get lost when the disk was nearly full (`tests/os/apps_full.test.js`).
 
 ## Version 1.2 (29 December): fingers, six people, chess, Linux, 3D, Python

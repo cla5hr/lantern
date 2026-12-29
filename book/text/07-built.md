@@ -97,6 +97,8 @@ Clear borders, written notes, honest lists of what's broken, and in the end some
 
 While reading my own work once more I find the worst mistake of the night. If the disk was nearly full and a file was replaced by a larger one, the old one was thrown away before it was certain that the new one would fit. Now it's certain first.
 
+Then, as before, fresh eyes: two agents who haven't seen how it was made look for mistakes, and find 27. My favourite: in one of the games, four buttons of a controller did nothing. I had written "1" and meant the key with the 1 on it. The machine took it for key number one, and there is no such key.
+
 ## What the first version took
 
 | | |
