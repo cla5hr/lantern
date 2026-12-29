@@ -71,5 +71,7 @@ H.key = function (k, mods) {
 };
 H.type = function (s) { for (var c of s) { if (c === '\n') this.key('Enter'); else this.key(c, /[A-Z]/.test(c) ? 1 : 0); } return this.m.on; };
 H.pixel = function (x, y) { return this.m.cpu.M32[((this.m.fb - 65536) >> 2) + y * this.m.width + x] >>> 0; };
+// How many pixels aren't opaque: a browser lets the page behind shine through there, a picture made by shot() doesn't show it.
+H.holes = function () { for (var a = (this.m.fb - 65536) >> 2, e = a + this.m.width * this.m.height, n = 0; a < e; a++) if (this.m.cpu.M32[a] >>> 24 !== 255) n++; return n; };
 H.shot = function (file) { var a = this.m.fb - 65536; fs.writeFileSync(file, require('./png.js').png(this.m.cpu.U8.subarray(a, a + this.m.width * this.m.height * 4), this.m.width, this.m.height)); };
 module.exports = { Headless: Headless, Store: Store };

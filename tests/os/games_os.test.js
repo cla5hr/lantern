@@ -16,7 +16,7 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
     var up = sum(200, 60, 900, 640); ok(up !== before, g + ' did not open'); if (g !== 'laurels') h.key('Enter'); h.wait(300); // the first card
     PLAY[g].forEach(function (k) { h.key(k); h.wait(250); }); if (g === 'weather jar') { h.drag(400, 300, 600, 320); h.wait(200); }
     ok(sum(200, 60, 900, 640) !== up, g + ' does not react'); ok(h.sounds.length > s0 || g === 'laurels', g + ' makes no sound'); if (talk) { h.shot('build/tmp-games/os_' + g + '.png'); console.log(g, Date.now() - t, 'ms'); }
-    ok(!quiet().length, g + ': ' + quiet().join('\n'));
+    ok(!h.holes(), g + ': one can see through ' + h.holes() + ' pixels'); ok(!quiet().length, g + ': ' + quiet().join('\n'));
   });
   // all are open; the last one paused, the others lost the focus: the computer has to rest
   h.key('Escape'); h.wait(1500); var p = h.presented, s = h.sounds.length, t = Date.now(); h.wait(10000);
