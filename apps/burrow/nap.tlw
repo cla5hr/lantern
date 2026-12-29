@@ -1,0 +1,98 @@
+// A machine that sleeps in a file: processor, devices, what was on the glass, and the memory, in pieces of 64 KB, packed; pieces with nothing but
+// zeros are left out. A file that is damaged or made up is refused or gives a guest that does nonsense, no more: every length and number is
+// checked, and the guest is a stranger anyway.
+//   "BURROW" 1 | words: the form of what follows | numbers | the glass | for every piece: its number, its length, the bytes | end: -1
+import "apps/burrow/board.tlw";
+import "apps/burrow/glass.tlw";
+import "lib/sys_zip.tlw";
+const NAP_FILE = "/home/Burrow/asleep";
+const _MAGIC: u32 = 0x31525242;                  // the form; another number when it changes
+const _PIECE = 65536;
+struct _Out { h: i32, buf: Vec<u8>, err: i32 }
+fn _w32(o: *_Out, v: u32) { for i in 0..4 { o.buf.push((v >> (i * 8) & 255) as i32); } }
+fn _flush(o: *_Out) { if o.err == 0 && o.buf.len > 0 { let r = write_all(o.h, o.buf.items()); if r < 0 { o.err = r; } } o.buf.len = 0; }
+struct _In { d: []u8, at: i32, bad: bool }
+fn _r32(i: *_In) -> u32 { if i.bad || i.d.len - i.at < 4 { i.bad = true; return 0; } var v: u32 = 0; for k in 0..4 { v |= i.d[i.at + k] as u32 << (k * 8); } i.at += 4; return v; }
+// All numbers of a machine, one after the other: writes them, or reads them back. The same list for both, so that they can't differ.
+fn _one(o: *_Out, i: *_In, v: *u32) { if o != null { _w32(o, *v); } else { *v = _r32(i); } }
+fn _num(o: *_Out, i: *_In, v: *i32) { _one(o, i, v as *u32); }
+fn _yes(o: *_Out, i: *_In, v: *bool) { var x: u32 = *v ? 1 : 0; _one(o, i, &x); *v = x != 0; }
+fn _numbers(o: *_Out, i: *_In, b: *Board, g: *Glass) {
+    let h = b.h;
+    for &x in h.x[..] { _one(o, i, x); } h.x[0] = 0;
+    _one(o, i, &h.pc); _one(o, i, &h.status); _one(o, i, &h.scratch); _one(o, i, &h.epc); _one(o, i, &h.cause); _one(o, i, &h.tval); _one(o, i, &h.resv);
+    _one(o, i, &h.ie); _one(o, i, &h.ip); _one(o, i, &h.tvec); _one(o, i, &h.counters); _one(o, i, &h.done); _one(o, i, &h.done_hi);
+    for k in 0..2 { _one(o, i, &h.cyc_off[k]); _one(o, i, &h.ret_off[k]); _one(o, i, &b.t[k]); _one(o, i, &b.cmp[k]); }
+    _yes(o, i, &h.user); _yes(o, i, &h.wait);
+    let l = &b.line[0]; _num(o, i, &l.ier); _num(o, i, &l.lcr); _num(o, i, &l.mcr); _num(o, i, &l.fcr); _num(o, i, &l.scr); _num(o, i, &l.div); _yes(o, i, &l.empty);
+    for &p in b.prio[..] { _num(o, i, p); } _one(o, i, &b.on); _num(o, i, &b.level); _one(o, i, &b.taken);
+    _num(o, i, &g.y); _num(o, i, &g.x); _num(o, i, &g.top); _num(o, i, &g.low); _yes(o, i, &g.wrap); _yes(o, i, &g.hide); _yes(o, i, &g.insert); _yes(o, i, &g.no_wrap); _yes(o, i, &g.keys); _yes(o, i, &g.bracket); _yes(o, i, &g.lines); _yes(o, i, &g.origin);
+}
+// What the numbers may be; the processor relies on it.
+fn _sound(b: *Board, g: *Glass) {
+    let h = b.h; h.pc &= ~3; h.epc &= ~3; h.tvec &= ~2; h.ie &= 0x888; h.ip &= 0x888; h.counters &= 7; h.due = h.ip & h.ie; h.resv = 1;
+    h.status = h.status & 0x88 | ((h.status & 0x1800) == 0x1800 ? 0x1800 : 0) as u32;
+    let l = &b.line[0]; l.ier &= 15; l.lcr &= 255; l.mcr &= 31; l.fcr &= 255; l.scr &= 255; l.div &= 0xFFFF; b.on &= ~1; b.level &= 7;
+    for &p in b.prio[..] { *p &= 7; }
+    g.y = max(0, min(g.y, g.rows - 1)); g.x = max(0, min(g.x, g.cols - 1)); if g.top < 0 || g.low > g.rows || g.top >= g.low - 1 { g.top = 0; g.low = g.rows; }
+}
+fn _cell_out(o: *_Out, c: Cell) { _w32(o, c.ch & 0xFFFFFF | c.fl as u32 << 24); o.buf.push(c.fg); o.buf.push(c.bg); }
+fn _cell_in(i: *_In) -> Cell {
+    let a = _r32(i); if i.bad || i.d.len - i.at < 2 { i.bad = true; return Cell { ch: ' ' }; }
+    let c = Cell { ch: a & 0xFFFFFF, fl: a >> 24 & 63, fg: i.d[i.at], bg: i.d[i.at + 1] }; i.at += 2; return c;
+}
+// → 0 or an error. told: what Linux thinks how large the glass is
+fn nap_save(b: *Board, g: *Glass, told: i32) -> i32 {
+    file_mkdir("/home/Burrow");
+    var o: _Out; o.h = file_open("/home/Burrow/.asleep", 2); if o.h < 0 { return o.h; }
+    var t: [2]i32; clock(&t); let h = b.h;
+    o.buf.reserve(300000);
+    _w32(&o, _MAGIC); _w32(&o, h.size); _w32(&o, t[0] as u32); _w32(&o, told as u32); _w32(&o, g.cols as u32); _w32(&o, g.rows as u32);
+    _numbers(&o, null, b, g);
+    let past = min(g.depth(), 200); _w32(&o, past as u32); _w32(&o, g.second ? 1 : 0);
+    for y in 0..g.rows + past { for x in 0..g.cols { _cell_out(&o, g.at(y - past, x)); } }
+    if g.second { for y in 0..g.rows { for x in 0..g.cols { _cell_out(&o, g.other[y][x]); } } }
+    var z: Vec<u8>;
+    for k in 0..h.size as i32 / _PIECE {
+        let p = (h.ram + k * _PIECE) as *u32; var some = false;
+        for w in 0.._PIECE / 4 { if p[w] != 0 { some = true; break; } }
+        if !some { continue; }
+        z.len = 0; deflate(slice_of(h.ram + k * _PIECE, _PIECE), &z);
+        _w32(&o, k as u32); _w32(&o, z.len as u32); for c in z.items() { o.buf.push(c); }
+        if o.buf.len > 262144 { _flush(&o); if o.err < 0 { break; } }
+    }
+    _w32(&o, 0xFFFFFFFF); _flush(&o); file_close(o.h); z.free(); o.buf.free();
+    if o.err == 0 { file_remove(NAP_FILE); o.err = file_rename("/home/Burrow/.asleep", NAP_FILE); }
+    if o.err < 0 { file_remove("/home/Burrow/.asleep"); }
+    return o.err;
+}
+// Puts it back into a board with the same amount of memory. The clock goes on as if it had only waited. false: the file is no good, b must be started anew
+fn nap_load(b: *Board, g: *Glass, told: *i32) -> bool {
+    var err = 0; let d = file_read(NAP_FILE, &err); if err < 0 { return false; }
+    defer free(d);
+    var i = _In { d: d }; let h = b.h;
+    if _r32(&i) != _MAGIC || _r32(&i) != h.size { return false; }
+    let when = _r32(&i) as i32; let size = _r32(&i) as i32; let cols = _r32(&i) as i32; let rows = _r32(&i) as i32;
+    if i.bad || cols < 20 || cols > 400 || rows < 4 || rows > 250 { return false; }
+    board_reset(b); memfill(h.ram, 0, h.size as i32);
+    g.size(cols, rows); g.wipe();
+    _numbers(null, &i, b, g); let past = _r32(&i) as i32; let second = _r32(&i) != 0;
+    if past < 0 || past > 200 { return false; }
+    _sound(b, g);
+    for y in 0..past { let r = new [cols]Cell; for x in 0..cols { r[x] = _cell_in(&i); } g.leave(r.ptr); if i.bad { return false; } }
+    for y in 0..rows { for x in 0..cols { g.main[y][x] = _cell_in(&i); } }
+    if second { for y in 0..rows { for x in 0..cols { g.other[y][x] = _cell_in(&i); } } g.second = true; }
+    var out: Vec<u8>; out.reserve(_PIECE);
+    defer out.free();
+    loop {
+        let k = _r32(&i); if i.bad { return false; } if k == 0xFFFFFFFF { break; }
+        let n = _r32(&i) as i32; if i.bad || k >= h.size / _PIECE as u32 || n < 0 || n > i.d.len - i.at { return false; }
+        out.len = 0; if !inflate_limit(i.d[i.at..i.at + n], Zf.Raw, &out, _PIECE) || out.len != _PIECE { return false; }
+        memcopy(h.ram + k * _PIECE as u32, out.data, _PIECE); i.at += n;
+    }
+    if h.sync != null { h.sync(h); }
+    var t: [2]i32; clock(&t); let slept = t[0] - when;                         // the time that has passed meanwhile, if the clock makes sense
+    if slept > 0 && slept < 400000000 { for k in 0..slept / 1000 { board_skip(b, 1000000000); } board_skip(b, slept % 1000 * 1000000); }
+    board_wire(b); *told = size; g.changed = true;
+    return true;
+}
