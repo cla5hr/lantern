@@ -36,16 +36,34 @@ function touch(n) { var l = []; for (var i = 1; i < arguments.length; i += 2) l.
   canvas.fire('mousedown', { clientX: 10, clientY: 300, button: 0 }); await rest(50); page.fire('mouseup', { clientX: -5, clientY: 300, button: 0 }); await rest(100); check('it lets go outside', news(), 'down 10 300 0 0|let 0 300 0|gone');
   page.fire('keydown', { key: 'Q', shiftKey: true }); page.fire('keyup', { key: 'q' }); page.fire('keydown', { key: 'F5' }); await rest(100); check('keys, F5 too', news(), 'key 113 81 1|up 113|key 275 0 0');
   check('Ctrl+R stays with the browser', page.fire('keydown', { key: 'r', ctrlKey: true }).stopped, false); await rest(50); news();
-  touch('touchstart', 200, 300); touch('touchend'); await rest(100); check('a tap clicks', news(), /down 200 300 0 0\|let 200 300 0$/); check('no keyboard there', keys.focused, false);
-  touch('touchstart', 208, 305); touch('touchend'); await rest(100); check('a second tap nearby is a double click at the same place', news(), /down 200 300 0 0\|let 200 300 0$/); await rest(500);
-  touch('touchstart', 200, 400); await rest(650); touch('touchend'); await rest(100); check('holding is the right button', news(), /down 200 400 2 0\|let 200 400 2$/);
-  touch('touchstart', 200, 400); touch('touchmove', 204, 402); touch('touchmove', 240, 400); touch('touchmove', 260, 420); touch('touchend'); await rest(100); check('pulling drags', news(), /down 200 400 0 0\|(move 240 400 1\|)?move 260 420 1\|let 260 420 0$/);
+  touch('touchstart', 200, 300); touch('touchend'); await rest(100); check('a tap clicks', news(), /down 200 300 0 0\|let 200 300 0\|gone$/); check('no keyboard there', keys.focused, false);
+  touch('touchstart', 208, 305); touch('touchend'); await rest(100); check('a second tap nearby is a double click at the same place', news(), /down 200 300 0 0\|let 200 300 0\|gone$/); await rest(500);
+  touch('touchstart', 200, 400); await rest(650); touch('touchend'); await rest(100); check('holding is the right button', news(), /down 200 400 2 0\|let 200 400 2\|gone$/);
+  touch('touchstart', 200, 400); touch('touchmove', 204, 402); touch('touchmove', 240, 400); touch('touchmove', 260, 420); touch('touchend'); await rest(100); check('pulling drags', news(), /down 200 400 0 0\|(move 240 400 1\|)?move 260 420 1\|let 260 420 0\|gone$/);
   touch('touchstart', 200, 400); touch('touchstart', 200, 400, 300, 400); touch('touchmove', 200, 380, 300, 380); touch('touchmove', 200, 350, 300, 350); touch('touchend', 300, 350); touch('touchend'); await rest(700);
   var l = news(), sum = 0; l.replace(/wheel (-?\d+)/g, function (m, n) { sum += +n; }); check('two fingers scroll and click nothing', [sum, /down/.test(l)], [50, false]);
   touch('touchstart', 200, 50); await rest(60); touch('touchend'); await rest(100); check('a tap on text brings the keyboard', keys.focused, true); news();
   keys.value += 'hi'; keys.fire('input', {}); keys.value = keys.value.slice(0, -1); keys.fire('input', {}); keys.value += 'é\n'; keys.fire('input', {}); await rest(100); check('typing with it', news(), 'key 104 104 0|up 104|key 105 105 0|up 105|key 8 0 0|up 8|key 233 233 0|up 233|key 13 0 0|up 13');
   keys.value = ' '; keys.fire('input', {}); await rest(100); check('rubbing out with nothing there', news(), /key 8 0 0\|up 8$/);
   touch('touchstart', 200, 400); touch('touchend'); await rest(100); check('and it goes away', keys.focused, false); news();
+  // fingers with names of their own: one that scrolls, and several on buttons that a program has made
+  var fingers = {}; function finger(n, id, x, y) {
+    if (n === 'touchend') { var was = fingers[id]; delete fingers[id]; } else was = fingers[id] = { identifier: id, clientX: x, clientY: y };
+    return canvas.fire(n, { touches: Object.keys(fingers).map(function (k) { return fingers[k]; }), changedTouches: [was] });
+  }
+  function wheels(l) { var n = 0; l.replace(/wheel (-?\d+)/g, function (m, d) { n += +d; }); return n; }
+  finger('touchstart', 1, 300, 580); await rest(40); finger('touchmove', 1, 302, 560); await rest(120); finger('touchmove', 1, 303, 530); await rest(120); finger('touchend', 1); await rest(100); l = news();
+  check('one finger scrolls where a program says so', [wheels(l), /down|let/.test(l)], [50, false]);
+  finger('touchstart', 1, 300, 580); await rest(40); for (var i = 1; i < 9; i++) { finger('touchmove', 1, 300, 580 - i * 20); await rest(10); } finger('touchend', 1); await rest(60); var early = wheels(news()); await rest(400); var on = wheels(news()); await rest(1500); news(); await rest(200);
+  check('after a quick one it goes on for a moment, and stops', [early >= 160, on > 20, news()], [true, true, '']);
+  finger('touchstart', 1, 300, 580); await rest(40); finger('touchmove', 1, 340, 575); finger('touchmove', 1, 360, 570); finger('touchend', 1); await rest(100); check('sideways it drags as before', news(), /down 300 580 0 0\|.*let 360 570 0\|gone$/);
+  page.fire('keydown', { key: 'p' }); page.fire('keyup', { key: 'p' }); await rest(100); news();
+  finger('touchstart', 1, 40, 650); await rest(30); finger('touchstart', 2, 110, 650); await rest(30); finger('touchend', 2); await rest(30); finger('touchend', 1); await rest(100); check('two fingers on two buttons', news(), 'key 256 0 0|key 106 106 0|up 106|up 256');
+  finger('touchstart', 1, 40, 650); await rest(30); finger('touchmove', 1, 100, 650); await rest(30); finger('touchmove', 1, 400, 400); await rest(30); finger('touchend', 1); await rest(100); check('a finger slides from one to the next, and off', news(), 'key 256 0 0|up 256|key 106 106 0|up 106');
+  finger('touchstart', 1, 40, 650); await rest(700); finger('touchend', 1); await rest(50); check('held, it repeats', news(), /^key 256 0 0\|(key 256 0 16\|){2,5}up 256$/);
+  finger('touchstart', 1, 230, 650); finger('touchend', 1); finger('touchstart', 1, 110, 650); finger('touchend', 1); finger('touchstart', 1, 110, 650); finger('touchend', 1); await rest(100); check('ctrl stays for one key', news(), 'key 266 0 0|key 106 0 2|up 106|up 266|key 106 106 0|up 106');
+  finger('touchstart', 1, 300, 300); await rest(30); finger('touchstart', 2, 40, 650); await rest(30); finger('touchend', 2); finger('touchmove', 1, 330, 330); finger('touchend', 1); await rest(100); check('a button beside a finger that drags', news(), /^move 300 300 0\|key 256 0 0\|up 256\|down 300 300 0 0\|.*let 330 330 0\|gone$/);
+  finger('touchstart', 1, 40, 650); await rest(30); page.fire('keydown', { key: 'o' }); await rest(60); finger('touchend', 1); page.fire('keyup', { key: 'o' }); await rest(100); check('the buttons go: what is held is let go', news(), 'key 256 0 0|key 111 111 0|pad 0 -2 -2|up 256|up 111');
   // files dropped, a folder among them, one that can't be read
   function entry(name, kids, f) { return f ? { isFile: true, name: name, file: function (ok) { ok(f); } } : { isFile: false, name: name, createReader: function () { var left = [kids, []]; return { readEntries: function (ok) { setTimeout(function () { ok(left.shift() || []); }, 1); } }; } }; }
   var tree = entry('box', [entry('one.txt', null, file('one.txt', '1')), entry('deep', [entry('two.txt', null, file('two.txt', '22'))])]);

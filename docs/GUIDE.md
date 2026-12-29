@@ -22,7 +22,7 @@ requests by itself.
 
 ## Use it
 
-Open `build/lantern.html` in a current browser (Chrome, Edge, Firefox or Safari; it was tried in Chrome). Nothing has to be installed. Files you save stay in that browser, on that
+Open `build/lantern.html` in a current browser (Chrome, Edge, Firefox or Safari, on a computer or a phone). Nothing has to be installed. Files you save stay in that browser, on that
 address: a copy of the page opened from somewhere else starts with an empty disk.
 
 * The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
@@ -44,6 +44,9 @@ address: a copy of the page opened from somewhere else starts with an empty disk
   you are looking at, and a second Lantern starts in it, on the plain interpreter, in about ten seconds.
 * Add `?interp` to the address to run without WebAssembly. Everything works, more slowly.
 * The browser's zoom (Ctrl and +) makes everything larger if it is too small for you.
+* **On a phone or tablet** a tap is a click, holding a finger still is the right button, and lists, texts and web pages move with the finger. A tap on a text field brings the keyboard.
+  Windows fill a small screen. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides. "Add to home screen" in the browser's menu
+  makes Lantern open without the browser's bars, but there it may have a disk of its own.
 
 ## Build it
 

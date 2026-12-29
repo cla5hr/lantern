@@ -119,35 +119,37 @@ Sound.prototype.set = function (i, wave, vol, hz16) {
 // cfg: {visit: from host/visit.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
 function start(cfg) {
   var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
-  var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer; unit: display pixels to one of ours
+  var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer (Cursor); unit: how large one of our pixels is on the page
   function now() { return performance.now(); }
+  try { touched = window.matchMedia('(pointer: coarse)').matches; } catch (e) { } // a phone or tablet: straight away, not only after the first touch
   // One of our pixels is always a whole number of the display's pixels, so letters stay sharp at any scaling or zoom.
-  // On a phone that number is as large as leaves room for the desktop, and the on-screen keyboard makes the screen lower.
+  // On a phone, whose pixels nobody can see, the desktop is made as large as 480 of ours leave room for, and the on-screen keyboard makes the screen lower.
   function fit() {
     var d = window.devicePixelRatio || 1, vw = window.innerWidth, top = cfg.visit ? cfg.visit.height() : 0, vh = window.innerHeight - top, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
-    if (vw === lastWidth && touched && unit) k = unit; else while (k > 1 && Math.min(vw, vh) * d / k < 480) k--;
-    unit = k; lastWidth = vw; u = k / d;
+    if (vw === lastWidth && touched && unit) u = unit;
+    else { while (k > 1 && Math.min(vw, vh) * d / k < 480) k--; u = k / d; if (touched && d >= 2 && Math.min(vw, vh) < 480) u = Math.min(vw, vh) / 480; }
+    unit = u; lastWidth = vw;
     if (touched && view && view.height > 0) vh = Math.min(vh, view.height - top);
     w = Math.max(480, Math.floor(vw / u + 0.01)); h = Math.max(320, Math.floor(vh / u + 0.01));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } // setting it wipes the picture, even to the same size
-    canvas.style.width = w * u + 'px'; canvas.style.height = h * u + 'px'; canvas.style.imageRendering = u * d > 1 ? 'pixelated' : 'auto';
+    canvas.style.width = w * u + 'px'; canvas.style.height = h * u + 'px'; canvas.style.imageRendering = u * d > 1 && Math.abs(u * d - Math.round(u * d)) < 0.01 ? 'pixelated' : 'auto';
     return [w, h];
   }
   function begin(store) {
     var s = fit(), mem, seen = false;
-    onHole(null);
+    onHole(null); setPads([]);
     store.onTrouble = function () { cfg.status(store.persistent ? '' : 'Changes can no longer be saved in this browser.'); look(); };
     var opts = {
       Cpu: Cpu, Jit: cfg.Jit, ram: cfg.ram, kernel: cfg.kernel, system: cfg.system, user: store, width: s[0], height: s[1], now: now, net: cfg.net,
       onFrameBuffer: function (addr, w, h) { image = new ImageData(new Uint8ClampedArray(machine ? machine.cpu.buffer : mem, addr - 65536, w * h * 4), w, h); },
       onPresent: function (x, y, w, h) { if (!seen && image && !plain()) { seen = true; cfg.status(''); } if (image) ctx.putImageData(image, 0, 0, x, y, w, h); },
-      onCursor: function (n) { shape = n; canvas.style.cursor = CURSORS[n] || 'default'; },
+      onCursor: function (n) { shape = n; canvas.style.cursor = CURSORS[n & 255] || 'default'; },
       onSound: function (v, w, a, f) { sound.set(v, w, a, f); }, samples: sound.samples,
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
       onPower: function (mode) { if (mode !== 1 && cfg.wire) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
       onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
-      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link, wire: cfg.wire || null
+      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onPad: setPads, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link, wire: cfg.wire || null
     };
     machine = null;
     while (!machine) { // first without the translator, then with less and less memory
@@ -336,42 +338,96 @@ function start(cfg) {
   window.addEventListener('blur', function () { for (var c in down) send(2, +c, 0, 0); down = {}; });
   // Another tab is in front: games pause and fall silent as if their window had lost the keyboard.
   document.addEventListener('visibilitychange', function () { sound.samples.sleep(document.hidden); send(10, document.hidden ? 1 : 0, 0, 0); });
-  // A finger is a mouse: a tap clicks, holding it still is the right button, moving drags, two fingers scroll.
-  var finger = null, tapped = [0, 0, 0];
+  // Buttons for fingers that a program has drawn (win_pad): a finger on one holds down its key. Several at a time, and a finger may
+  // slide from one to the next. ctrl, alt and the like stay for the next key.
+  var pads = [], on = {}, armed = 0, MODS = { 265: 1, 266: 2, 267: 4, 268: 8 };
+  function padAt(t) {
+    var r = canvas.getBoundingClientRect(), x = (t.clientX - r.left) * canvas.width / r.width, y = (t.clientY - r.top) * canvas.height / r.height, best = null, far = 12;
+    pads.forEach(function (b) { var d = Math.max(b.x - x, x - b.x - b.w, b.y - y, y - b.y - b.h, 0); if (d < far) { far = d; best = b; } });
+    return best;
+  }
+  function disarm() { for (var k in MODS) if (armed & MODS[k]) send(2, +k, 0, 0); armed = 0; }
+  function padDown(b) {
+    var h = { b: b, wait: null, m: armed };
+    if (MODS[b.key]) { if (armed & MODS[b.key]) { armed &= ~MODS[b.key]; send(2, b.key, 0, 0); } else { armed |= MODS[b.key]; send(1, b.key, 0, 0); } return h; }
+    send(1, b.key, armed & 6 ? 0 : b.ch, armed);
+    (function again(ms) { h.wait = setTimeout(function () { send(1, b.key, h.m & 6 ? 0 : b.ch, h.m | 16); again(70); }, ms); })(450);
+    return h;
+  }
+  function padUp(h) { if (h.wait) clearTimeout(h.wait); if (!h.b || MODS[h.b.key]) return; send(2, h.b.key, 0, 0); if (h.m) disarm(); }
+  function setPads(l) { pads = l; if (!l.length) { for (var i in on) { padUp(on[i]); on[i] = { b: null }; } disarm(); } }
+  // The fingers of e that are not on such a button, and whether any of the others did something.
+  function free(e) {
+    var ch = e.changedTouches, i, t, b, mine = 0, out = [];
+    for (i = 0; ch && i < ch.length; i++) {
+      t = ch[i];
+      if (e.type === 'touchstart' && (b = padAt(t))) { on[t.identifier] = padDown(b); mine++; }
+      else if (on[t.identifier]) {
+        mine++;
+        if (e.type === 'touchmove') { b = padAt(t); if (b !== on[t.identifier].b && !(b && MODS[b.key])) { padUp(on[t.identifier]); on[t.identifier] = b ? padDown(b) : { b: null }; } }
+        else { padUp(on[t.identifier]); delete on[t.identifier]; }
+      }
+    }
+    for (i = 0; i < e.touches.length; i++) if (!on[e.touches[i].identifier]) out.push(e.touches[i]);
+    out.only = mine > 0 && mine === ch.length;
+    return out;
+  }
+  // Otherwise a finger is a mouse: a tap clicks, holding it still is the right button, moving drags, two fingers scroll. Where the
+  // program says that the place can be scrolled (Cursor.Pan), one finger moving up or down does that, too, and it goes on for a moment.
+  var finger = null, tapped = [0, 0, 0], glide = null;
   function middle(l) { var p = pos(l[0]), q = l.length > 1 ? pos(l[1]) : p; return [(p[0] + q[0]) >> 1, (p[1] + q[1]) >> 1]; }
   function press(f, b) { f.button = b; send(4, f.x, f.y, b); }
+  function rest() { if (glide) { clearInterval(glide); glide = null; } }
+  function slide(f) { // the finger has gone: slower and slower
+    var v = f.speed, last = now(), part = 0;
+    if (Date.now() - f.time > 80 || Math.abs(v) < 0.15) return;
+    v = Math.max(-4, Math.min(4, v));
+    glide = setInterval(function () { var t = now(), d = t - last, n; last = t; part += v * d; n = Math.trunc(part); part -= n; if (n) send(6, f.x, f.y, n); v *= Math.pow(0.996, d); if (Math.abs(v) < 0.03) { rest(); send(3, -32768, -32768, 0); } }, 16);
+  }
   function onTouch(e) {
-    var p, f = finger, n = e.touches.length;
-    e.preventDefault();
+    var p, d, f = finger, l, n;
+    e.preventDefault(); rest();
     if (!touched) { touched = true; look(); }
+    if (e.type === 'touchstart') { sound.unlock(); if (off) { off(); return; } }
+    l = free(e); n = l.length; if (l.only) return;
     if (e.type === 'touchstart') {
-      sound.unlock();
-      if (off) { off(); return; }
-      p = middle(e.touches);
+      p = middle(l);
       if (n === 1) {
         if (Date.now() - tapped[2] < 450 && Math.abs(p[0] - tapped[0]) + Math.abs(p[1] - tapped[1]) < 40) p = [tapped[0], tapped[1]]; // a second tap means the same place
-        f = finger = { x: p[0], y: p[1], button: -1, two: false, hold: null };
+        f = finger = { x: p[0], y: p[1], button: -1, two: false, hold: null, pan: false, speed: 0, time: Date.now() };
         send(3, p[0], p[1], 0);
-        f.hold = setTimeout(function () { f.hold = null; if (finger === f && f.button < 0 && !f.two) press(f, 2); }, 550);
+        f.hold = setTimeout(function () { f.hold = null; if (finger === f && f.button < 0 && !f.two && !f.pan) press(f, 2); }, 550);
       } else if (f && n === 2 && f.button < 0) { f.two = true; f.x = p[0]; f.y = p[1]; if (f.hold) clearTimeout(f.hold); }
       return;
     }
     if (!f) return;
     if (e.type === 'touchmove') {
-      p = middle(e.touches);
+      p = middle(l);
       if (f.two) { if (n > 1 && p[1] !== f.y) { send(6, p[0], p[1], f.y - p[1]); f.y = p[1]; } return; }
-      if (f.button < 0) { if (Math.abs(p[0] - f.x) + Math.abs(p[1] - f.y) < 9) return; if (f.hold) clearTimeout(f.hold); press(f, 0); }
+      if (!f.pan && f.button < 0) {
+        if (Math.abs(p[0] - f.x) + Math.abs(p[1] - f.y) < 9) return;
+        if (f.hold) clearTimeout(f.hold);
+        tick(); // what is under the finger? The machine may not have had the time yet
+        if (shape >> 8 & 1 && Math.abs(p[1] - f.y) > Math.abs(p[0] - f.x)) { f.pan = true; f.at = f.y; } else press(f, 0);
+      }
+      if (f.pan) {
+        d = f.at - p[1]; if (!d) return;
+        n = Math.max(1, Date.now() - f.time); f.speed = f.speed * 0.6 + d / n * 0.4; f.time = Date.now(); f.at = p[1];
+        send(6, f.x, f.y, d); return;
+      }
       f.x = p[0]; f.y = p[1]; send(3, p[0], p[1], f.button ? 4 : 1);
       return;
     }
     if (n) return; // other fingers are still there
     finger = null;
     if (f.hold) clearTimeout(f.hold);
+    if (f.pan) { if (e.type === 'touchend') slide(f); return; }
     if (f.two) return;
     if (f.button < 0) { tapped = [f.x, f.y, Date.now()]; press(f, 0); }
     send(5, f.x, f.y, f.button);
-    // The keyboard comes up where the pointer has the shape for text. Browsers only allow that right here, so the machine works first.
-    if (cfg.keys && e.type === 'touchend') { tick(); tick(); if (shape === 1) cfg.keys.focus({ preventScroll: true }); else cfg.keys.blur(); }
+    // Browsers allow sound, and the keyboard, only right here, so the machine works first. The keyboard comes up where the pointer has the shape for text.
+    if (e.type === 'touchend') { sound.unlock(); tick(); tick(); if (cfg.keys) { if ((shape & 255) === 1) cfg.keys.focus({ preventScroll: true }); else cfg.keys.blur(); } }
+    send(3, -32768, -32768, 0); // no mouse stays behind
   }
   ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(function (n) { canvas.addEventListener(n, onTouch, { passive: false }); });
   function key(e, t) {
@@ -402,7 +458,7 @@ function start(cfg) {
     var focus = function () { if (!touched) cfg.keys.focus({ preventScroll: true }); };
     // On-screen keyboards change words while they are written, and tell of a backspace only when there is something
     // to delete. So the field keeps two spaces and what was typed last; each change goes on as backspaces and letters.
-    var had = '', stroke = function (n) { var k = n === 10 ? 13 : codeOf(String.fromCodePoint(n)); send(1, k, n === 10 || n === 8 ? 0 : n, 0); send(2, k, 0, 0); };
+    var had = '', stroke = function (n) { var k = n === 10 ? 13 : codeOf(String.fromCodePoint(n)); send(1, k, n === 10 || n === 8 || armed & 6 ? 0 : n, armed); send(2, k, 0, 0); if (armed) disarm(); };
     cfg.keys.addEventListener('focus', function () { if (touched) { cfg.keys.value = had = '  '; cfg.keys.setSelectionRange(2, 2); } });
     cfg.keys.addEventListener('input', function (e) {
       if (touched) {

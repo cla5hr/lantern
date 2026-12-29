@@ -167,6 +167,11 @@ P.portOut = function (p, v) {
     case 0x92: this.name = this.names[v >>> 0] || null; return;
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: this.wireOut(p, v); return;
+    case 0x93: // places on the screen that are keys for fingers
+      if (!this.o.onPad) return;
+      a = (v - B) >> 2; d = this.cpu.M32; c = [];
+      for (v = 0; v < d[a] && v < 16; v++) c.push({ x: d[a + 1 + v * 6], y: d[a + 2 + v * 6], w: d[a + 3 + v * 6], h: d[a + 4 + v * 6], key: d[a + 5 + v * 6], ch: d[a + 6 + v * 6] });
+      this.o.onPad(c); return;
     case 0x91:
       if (!this.o.onHole || !this.names.length) return;
       a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }

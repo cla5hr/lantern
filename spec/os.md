@@ -23,7 +23,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x22 | W | frame buffer address: 32-bit pixels, `0xAABBGGRR` (red in the low byte), row length = width |
 | 0x23 | W | dirty rectangle `x \| y<<16`, then |
 | 0x24 | W | `w \| h<<16`: shows that rectangle |
-| 0x25 | W | mouse pointer shape: 0 arrow, 1 text, 2 hand, 3 move, 4 resize ↘, 5 wait, 6 resize ↔, 7 resize ↕, 8 hidden, 9 resize ↗ |
+| 0x25 | W | mouse pointer shape: 0 arrow, 1 text, 2 hand, 3 move, 4 resize ↘, 5 wait, 6 resize ↔, 7 resize ↕, 8 hidden, 9 resize ↗; plus 256 where a finger that moves up or down scrolls |
 | 0x26 | R | what the screen is: 1 whole screen, 2 touched by fingers, 4 could be whole, 8 another tab runs the first Lantern (this one saves nothing), 16 the browser may forget what is saved |
 | 0x26 | W | asks for: 0 no whole screen, 1 whole screen, 2 keyboard on the screen, 3 none, 4 there is unsaved work, 5 there isn't |
 | 0x30 | R | next input event: type (0 = none). Then 0x31, 0x32, 0x33 = a, b, c of that event. Type 10: the page around the machine was hidden (a = 1) or is back (0); the window with the keyboard gets Ev.Blur or Ev.Focus. Type 11: the user clicked into the page of port 0x91; its window comes to the front |
@@ -46,6 +46,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x68 | R, W | how many samples (pairs for kind 2) still wait; writing anything forgets them |
 | 0x90 | R, W | one of the pages that the browser outside can show in a window of ours (started by the helper in `relay/`), chosen with 0x92: length of its name, 0 = none; writing an address copies the name there |
 | 0x92 | R, W | how many such pages there are; writing a number, from 0, chooses the one for 0x90 |
+| 0x93 | W | address of a number n (up to 16) and n times x, y, width, height, key code, character: places on the screen that are keys for fingers, several at a time. The page sends them as key events |
 | 0x91 | W | address of six numbers and a list: bits (1 it is open, 2 its window has the keyboard, from bit 8 the number of the page), x, y, width, height on our screen, then how many rectangles follow (up to 24) that no window covers, each x, y, width, height. The browser lays the page over our screen, cut to these |
 
 **Input events**: type 1 key down, 2 key up: a = key code, b = character code point (0 if
@@ -199,6 +200,7 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 85 | `wire_send(ch, ptr, len)` | a message of up to 16,384 bytes, whole or not at all. -11 = too much is on its way (WIRE tells when to go on), -10 = nobody has it open over there |
 | 86 | `wire_recv(ch, buf, max)` | the next message → its length. -11 = none, -10 = none, and nobody has it open over there, -4 = it is larger than `max` and stays |
 | 87 | `wire_peer(ch)` | 1: a program over there has it open, too |
+| 88 | `win_pad(id, list: []PadKey)` | up to 16 places in the window that are keys for fingers while it is in front; none takes them away. `ui.pad` in `lib/ui.tlw` draws such buttons |
 
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
