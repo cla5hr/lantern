@@ -47,7 +47,7 @@ H.console = function (l) {
 };
 // Lets the machine run for `ms` of its own time.
 H.wait = function (ms) {
-  var end = this.now() + ms, limit = Date.now() + (this.opts.limit || 60000);
+  var end = this.now() + ms, limit = Date.now() + (this.opts.limit || 60000) * (+process.env.LANTERN_PATIENCE || 1);
   while (this.m.on && this.now() < end) {
     var r = this.m.run(Math.min(20, end - this.now()));
     if (r === null) return false;

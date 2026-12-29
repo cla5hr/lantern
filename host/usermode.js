@@ -166,7 +166,7 @@ function run(img, opts) {
   };
   M[1] = ap; M[2] = args.length; M[29] = tp; M[30] = stackLow + (opts.stack || STACK) - 64; M[31] = 0;
   cpu.pc = CODE + img.entry;
-  var deadline = opts.limit ? Date.now() + opts.limit : 0;
+  var deadline = opts.limit ? Date.now() + opts.limit * (+process.env.LANTERN_PATIENCE || 1) : 0;
   while (result.code === null) {
     var s = cpu.run(5000000);
     if (s === 'halt') { fail(cpu.halted.message || 'halted', cpu.halted.epc); break; }

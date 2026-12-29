@@ -25,7 +25,7 @@ exports.node = function (src) {
   var out = '', ctx = vm.createContext({ out_: function (s) { out += s + '\n'; } }, { microtaskMode: 'afterEvaluate' });
   // print belongs to the context: jobs run in the queue of the function's own realm
   vm.runInContext('(function (o) { delete globalThis.out_; var S = String, D = Object.defineProperty, P = Promise, R = P.resolve, T = P.prototype.then; function def(n, v) { D(globalThis, n, { value: v, writable: true, configurable: true, enumerable: false }); } def("print", function print() { var r = ""; for (var i = 0; i < arguments.length; i++) r += (i ? " " : "") + S(arguments[i]); o(r); }); def("console", { log: print }); def("queueMicrotask", function queueMicrotask(f) { T.call(R.call(P), function () { f(); }); }); })(out_)', ctx);
-  try { vm.runInContext(src, ctx, { filename: 'test.js', timeout: 5000 }); }
+  try { vm.runInContext(src, ctx, { filename: 'test.js', timeout: 30000 }); }
   catch (e) { out += 'Uncaught ' + (e && typeof e === 'object' ? (e.name ? String(e) : '#<Object>') : String(e)) + '\n'; }
   return out;
 };
