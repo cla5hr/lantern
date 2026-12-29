@@ -1,0 +1,164 @@
+// Linux as somebody to talk to: starts it, logs in, passes on what is typed at a speed it can follow, tells it the date and the size of
+// the glass, and moves files in and out through its shell. The window (main.tlw) and the command `linux` both use this.
+//
+//   let g = guest_new(kernel, true, false);
+//   guest_type(g, "ls\n");
+//   guest_run(g, 10);                      // for at most 10 ms, then g.out has what came
+//   next_in(guest_rest(g));                // how long nothing will happen by itself, -1 = for ever
+import "apps/burrow/board.tlw";
+import "apps/burrow/trans.tlw";
+const ARGS = "rw earlycon=uart8250,mmio,0x10000000,115200n8 console=ttyS0,115200";
+const FILE_MOST = 24 << 20;                      // Linux has no disk; files take from its memory
+const _CHUNK = 2048;                             // its line takes in 4095 bytes before somebody has to read
+enum Stage { Boot, Login, Shell }                // only for the kernel we know: waits for "login: ", for the first prompt; then it is the user's
+enum Move { None, In, Out }
+struct Guest {
+    b: *Board, kernel: []u8, known: bool,
+    out: StrBuf,                                 // to be shown; who calls guest_run clears it
+    line: StrBuf, esc: i32,                      // the line the cursor is in, without colours: does a prompt stand there?
+    keys: Vec<u8>, at: i32,                        // typed, but not yet given to Linux
+    stage: Stage,
+    hush: bool, held: StrBuf, since: u32,        // a command of ours runs: what it prints is held back, and dropped when the prompt is there again
+    cols: i32, rows: i32, told: i32,             // the glass, and what Linux thinks of it (columns | rows << 16)
+    date: bool,                                  // tell it what time it is
+    move: Move, name: str, data: Vec<u8>, size: i32, moved: i32, ready: bool, bad: bool, begun: u32,     // a file on its way; size -1: not known yet
+    quiet: i32, seen: u32,                       // for how many milliseconds nothing has happened but ticks; its clock when it last fell asleep
+    ran: f64                                     // instructions so far
+}
+fn guest_new(kernel: []u8, known: bool, counted: bool) -> *Guest {     // null: not enough memory
+    var b = board_new(64 << 20, counted); if b == null { b = board_new(32 << 20, counted); }
+    if b == null { return null; }
+    trans_on(b.h); if known { b.h.call = _mend; }
+    let g = new Guest { b: b, kernel: kernel, known: known, cols: 80, rows: 25 };
+    guest_boot(g);
+    return g;
+}
+// The one mistake we know in the Linux from the address in image.tlw: its C library and its kernel disagree where a file's length stands in the calls truncate64,
+// ftruncate64, pread64 and pwrite64. The library leaves a register free before it, as other processors want it, the kernel takes that zero for the lower half.
+// On every machine with this Linux a file that vi has saved is 4294967296 times too long. A length of 4 GB can't be meant here, so we move it to where it belongs.
+fn _mend(h: *Hart) {
+    let c = h.x[17]; let i = c == 45 || c == 46 ? 11 : c == 67 || c == 68 ? 13 : 0;
+    if i > 0 && h.x[i] == 0 && h.x[i + 1] != 0 { h.x[i] = h.x[i + 1]; h.x[i + 1] = h.x[i + 2]; }
+}
+fn guest_free(g: *Guest) { trans_off(g.b.h); board_free(g.b); _move_end(g); g.out.free(); g.line.free(); g.keys.free(); g.held.free(); free(g); }
+fn guest_boot(g: *Guest) -> bool {               // switches on, or off and on again
+    _move_end(g); g.b.lost = 0;
+    g.out.clear(); g.line.clear(); g.held.clear(); g.keys.len = 0; g.at = 0; g.hush = false; g.stage = Stage.Boot; g.told = 0; g.date = true; g.quiet = 0; g.esc = 0;
+    return board_load(g.b, g.kernel, ARGS);
+}
+fn guest_woke(g: *Guest) { g.stage = Stage.Shell; g.date = true; g.quiet = 0; }      // after nap_load
+
+// ---- what is typed ------------------------------------------------------------------------------------
+fn guest_type(g: *Guest, s: []u8) {
+    g.quiet = 0;
+    if g.move != Move.None { return; }             // the line is taken
+    if s.len == 1 && s[0] == 3 { g.keys.len = 0; g.at = 0; }                                // Ctrl+C is not to wait behind a long text
+    for c in s { g.keys.push(c); }
+    _pour(g);
+}
+fn _pour(g: *Guest) {
+    let left = g.keys.len - g.at; if left == 0 || g.hush && g.move == Move.None { return; }
+    let on = board_waiting(g.b, 0); if on > 0 && left > 16 { return; }
+    if left > 64 && !(g.b.h.wait && g.b.h.due == 0) { return; }                             // a long one: only when it has done with the piece before
+    let k = min(left, 256); board_type(g.b, 0, g.keys.items()[g.at..g.at + k]);
+    g.at += k; if g.at == g.keys.len { g.keys.len = 0; g.at = 0; }
+}
+
+// ---- what it prints -----------------------------------------------------------------------------------
+fn _watch(g: *Guest, s: []u8) {
+    for b in s {
+        let c = b as i32;
+        if g.esc == 1 { g.esc = c == '[' ? 2 : 0; continue; } if g.esc == 2 { if c >= 64 { g.esc = 0; } continue; }
+        if c == 27 { g.esc = 1; } else if c == 10 || c == 13 { g.line.clear(); } else if c == 8 { g.line.len = max(g.line.len - 1, 0); }
+        else if c >= 32 && g.line.len < 300 { g.line.add_byte(c); }
+    }
+}
+// Does it wait at an empty command line?
+fn guest_prompt(g: *Guest) -> bool {
+    let s = g.line.str(); let a = str_find(s, "# ", 0); let i = a >= 0 ? a : str_find(s, "$ ", 0);
+    return i >= 0 && i == s.len - 2 && g.b.h.wait && board_waiting(g.b, 0) == 0;
+}
+fn _logs_in(g: *Guest) -> bool { return str_ends(g.line.str(), "login: ") && g.b.h.wait; }
+fn _command(g: *Guest, s: str) { g.hush = true; g.held.clear(); g.since = g.b.t[0]; g.line.clear(); board_type(g.b, 0, s); board_type(g.b, 0, "\n"); }
+
+// ---- files ----------------------------------------------------------------------------------------------
+fn _quoted(sb: *StrBuf, s: str) { sb.add_byte(39); for c in s { if c == 39 { sb.add("'\\''"); } else if c >= 32 && c != 127 { sb.add_byte(c); } else { sb.add_byte('_'); } } sb.add_byte(39); }
+fn _move_end(g: *Guest) { if g.name.len > 0 { free(g.name); } g.name = ""; g.data.free(); g.move = Move.None; }
+// Puts data into a file of Linux, in the directory where its shell is. false: it is not at its command line. Then ask guest_run until move is None.
+fn guest_put(g: *Guest, name: str, data: []u8) -> bool {
+    if g.move != Move.None || g.hush || !guest_prompt(g) || data.len > FILE_MOST { return false; }
+    _move_end(g); g.move = Move.In; g.name = str_dup(name); g.data.reserve(data.len); memcopy(g.data.data, data.ptr, data.len); g.data.len = data.len; g.size = data.len; g.moved = 0; g.ready = false; g.bad = false; g.begun = g.b.t[0];
+    var sb: StrBuf; format(&sb, "stty raw -echo;echo >/dev/hvc0;head -c ", data.len, " >"); _quoted(&sb, name); sb.add(";stty sane"); g.b.line[1].out.clear(); _command(g, sb.str()); sb.free();
+    return true;
+}
+// Takes one out; it is in g.data when move is None again, unless g.bad.
+fn guest_get(g: *Guest, name: str) -> bool {
+    if g.move != Move.None || g.hush || !guest_prompt(g) { return false; }
+    _move_end(g); g.move = Move.Out; g.name = str_dup(name); g.size = -1; g.moved = 0; g.bad = false; g.begun = g.b.t[0];
+    var sb: StrBuf; sb.add("{ stty raw -echo;wc -c <"); _quoted(&sb, name); sb.add(";cat "); _quoted(&sb, name); sb.add(";} </dev/hvc0 >/dev/hvc0"); g.b.line[1].out.clear(); _command(g, sb.str()); sb.free();
+    return true;
+}
+fn _moving(g: *Guest) {
+    let l = &g.b.line[1];
+    if g.move == Move.In {
+        if !g.ready && (l.out.len > 0 || g.b.t[0] - g.begun > 3000000) { g.ready = true; l.out.clear(); }
+        if g.ready && g.moved < g.size && board_waiting(g.b, 0) == 0 && g.b.h.wait && g.b.h.due == 0 { let k = min(_CHUNK, g.size - g.moved); board_type(g.b, 0, g.data.items()[g.moved..g.moved + k]); g.moved += k; g.line.clear(); }
+        return;
+    }
+    let s = l.out.str(); var a = 0;
+    if g.size < 0 {
+        let e = str_find_char(s, 10, 0); if e < 0 { return; }
+        var ok = false; let n = parse_int(str_trim(s[..e]), &ok); a = e + 1;
+        if !ok || n < 0 || n > FILE_MOST { g.bad = true; g.size = 0; } else { g.size = n; g.data.reserve(n); }
+    }
+    let k = min(s.len - a, g.size - g.moved); if k > 0 { memcopy(g.data.data + g.moved, s.ptr + a, k); g.data.len += k; g.moved += k; }
+    l.out.clear();
+}
+
+// ---- running ----------------------------------------------------------------------------------------------
+fn _care(g: *Guest) {                            // what is to be done whenever it waits for us
+    if g.hush {
+        if guest_prompt(g) {
+            if g.move == Move.In { if g.moved < g.size { return; } g.data.len = 0; g.move = Move.None; } else if g.move == Move.Out { if g.size < 0 || g.moved < g.size { g.bad = true; } g.move = Move.None; }
+            g.hush = false; g.held.clear();
+        } else if g.move == Move.None && g.b.t[0] - g.since > 2000000 { g.hush = false; g.out.add(g.held.str()); g.held.clear(); }     // not what we thought; show it
+        return;
+    }
+    if !g.known || g.keys.len > g.at { return; }
+    if g.stage != Stage.Login && _logs_in(g) { g.stage = Stage.Login; g.line.clear(); board_type(g.b, 0, "root\n"); }          // also after `exit`
+    else if g.stage != Stage.Boot && guest_prompt(g) {
+        let first = g.stage == Stage.Login; g.stage = Stage.Shell;
+        let now = g.cols | g.rows << 16; let late = g.date || g.b.lost > 2; if now == g.told && !late && !first { return; }
+        var sb: StrBuf; format(&sb, "stty cols ", g.cols, " rows ", g.rows); if late { var t: [2]i32; clock(&t); format(&sb, ";date -s @", t[0], " >/dev/null"); }
+        if first { sb.add(";exec sh"); }          // a login shell reads /etc/profile, there `id -u` needs a second shell, which without memory management is a login shell again, and so on until the memory is full
+        g.told = now; g.date = false; g.b.lost = 0; _command(g, sb.str()); sb.free();
+    }
+}
+// Runs it for at most ms, less if it waits. → did it do anything worth looking at?
+fn guest_run(g: *Guest, ms: i32) -> bool {
+    let b = g.b; let h = b.h; let from = time_us(); var some = false; var n = 0.0;
+    while b.power == Power.On {
+        _pour(g); if g.move != Move.None { _moving(g); }
+        n += board_run(b, 300000);
+        let o = &b.line[0].out;
+        if o.len > 0 { some = true; _watch(g, o.str()); if g.hush { if g.held.len < 65536 { g.held.add(o.str()); } } else { g.out.add(o.str()); } o.clear(); }
+        if g.move != Move.None { _moving(g); some = true; } else if b.line[1].out.len > 0 { b.line[1].out.clear(); }
+        if h.wait && h.due == 0 {
+            let was = b.line[0].keys.len; _care(g);
+            if b.line[0].keys.len == was && g.keys.len == g.at && !(g.move == Move.In && g.ready && g.moved < g.size) { if !b.counted || board_left(b) == 0x7fffffff { break; } board_skip(b, board_left(b)); }
+        }
+        if time_us() - from >= ms * 1000 { break; }
+    }
+    g.ran += n;
+    let gone = min(b.t[0] - g.seen, 1000000) as i32; g.seen = b.t[0];
+    if some || n > 20000 + gone / 10000 * 4000 { g.quiet = 0; } else { g.quiet = min(g.quiet + gone / 1000, 1000000); }            // a tick takes 1000 to 3000 instructions
+    return some;
+}
+// Its clock ticks a hundred times a second, and it catches up on ticks that come late. So after a while without any work we let it sleep
+// longer and longer, a twentieth of the time that it has been quiet, up to a second; a key wakes it at once.
+fn guest_rest(g: *Guest) -> i32 {
+    let b = g.b; if b.power != Power.On { return -1; }
+    if !(b.h.wait && b.h.due == 0) || g.keys.len > g.at { return 0; }
+    let us = board_left(b); if us == 0x7fffffff { return -1; }
+    return max((us + 999) / 1000, g.move != Move.None || g.hush ? 1 : min(g.quiet / 20, 1000));
+}

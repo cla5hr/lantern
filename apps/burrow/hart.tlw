@@ -1,0 +1,349 @@
+// A processor of the kind RISC-V, 32 bits: rv32ima with Zicsr and Zifencei, machine mode and user mode, no memory
+// management. This file has its state, traps, system registers and the interpreter; trans.tlw makes hot code fast, board.tlw
+// has the devices around it. The guest is a stranger: every address it forms is checked here, and nothing it does ends the program.
+//
+//   let h = hart_new(64 << 20);            // with so much memory, at RAM_AT
+//   h.io = board; h.io_get = …; h.io_put = …;  // everything that is no memory
+//   hart_run(h, 200000);                   // about so many instructions, or until h.wait or h.stop
+import "lib/std.tlw";
+
+const RAM_AT: u32 = 0x80000000;
+const HOT = 2000;                                // times a place is jumped to before it is translated
+enum Cause { FetchAlign, Fetch, Illegal, Break, LoadAlign, Load, StoreAlign, Store, UserCall, MachineCall = 11 }
+enum Irq { Soft = 3, Timer = 7, Outside = 11 }
+enum St { Mie = 8, Mpie = 0x80, Mpp = 0x1800, All = 0x1888 }    // mstatus; there is nothing else in it here
+struct Hart {
+    x: [32]u32, pc: u32,                         // trans.tlw and _spin know these offsets: 0, 128, …
+    left: i32,                                   // 132: instructions until the slice is over
+    ram: *u8, size: u32,                         // 136, 140
+    status: u32, due: u32, scratch: u32,         // 144: mstatus, 148: mip & mie, 152: mscratch
+    epc: u32, cause: u32, tval: u32,             // 156, 160, 164
+    resv: u32,                                   // 168: the address LR.W has reserved; 1 = none
+    map: []*i32,                                 // 172: for every page of memory null or one word an instruction: how often it was jumped to, or its translation (from 0x10000)
+    user: bool,                                  // 180: mode
+    ie: u32, ip: u32, tvec: u32, counters: u32,
+    slice: i32, done: u32, done_hi: u32,         // left at the beginning of the slice; instructions before it
+    cyc_off: [2]u32, ret_off: [2]u32,            // what was written to mcycle and minstret, less the number of instructions
+    wait: bool,                                  // WFI: asleep until something is due
+    stop: bool,                                  // a device wants out of the slice
+    v: u32,                                      // the value a device gave
+    io: *void, io_get: fn(*Hart, u32, i32) -> bool, io_put: fn(*Hart, u32, i32, u32) -> bool,   // address, bytes (1, 2, 4), value → does it exist?
+    now: fn(*Hart, *[2]u32),                     // the clock, for the register `time`
+    more: fn(*Hart, i32, *u32, bool) -> bool,    // system registers of the board: number, value (true: written) → does it exist? Machine mode only
+    call: fn(*Hart),                             // looks at a call from user mode before the kernel does; may be null
+    hot: i32,                                    // HOT; tests want to see more translated
+    make: fn(*Hart, u32) -> i32,                 // translates; null: interpret everything. → address, or NEVER
+    sync: fn(*Hart),                             // FENCE.I: instructions may have changed
+    traps: i32, made: i32                        // for curiosity
+}
+const NEVER: i32 = -0x7fffffff;                  // counts up like the others, but this takes days
+const MISA: u32 = 0x40101101;
+
+fn hart_new(size: i32) -> *Hart {
+    let p = rt_pages(size); if p == null { return null; }
+    let h = new Hart { ram: p, size: size as u32, map: new [size >> 12]*i32, resv: 1, hot: HOT };
+    hart_reset(h);
+    return h;
+}
+fn hart_reset(h: *Hart) {
+    for i in 0..32 { h.x[i] = 0; }
+    h.pc = RAM_AT; h.user = false; h.status = St.Mpp; h.ie = 0; h.ip = 0; h.due = 0; h.tvec = 0; h.epc = 0; h.cause = 0; h.tval = 0; h.scratch = 0; h.counters = 0;
+    h.resv = 1; h.wait = false; h.stop = false; h.done = 0; h.done_hi = 0; h.slice = 0; h.left = 0;
+    for i in 0..2 { h.cyc_off[i] = 0; h.ret_off[i] = 0; }
+}
+fn hart_free(h: *Hart) { for p in h.map { if p != null { free(p); } } free(h.map); rt_pages_free(h.ram); free(h); }
+
+// ---- traps ---------------------------------------------------------------------------------------
+fn hart_trap(h: *Hart, cause: u32, tval: u32) {
+    if cause == Cause.UserCall && h.call != null { h.call(h); }
+    h.epc = h.pc; h.cause = cause; h.tval = tval; h.traps++;
+    h.status = ((h.status & St.Mie) != 0 ? St.Mpie : 0) as u32 | (h.user ? 0 : St.Mpp) as u32;
+    h.user = false;
+    h.pc = h.tvec & ~3; if cause >= RAM_AT && (h.tvec & 1) != 0 { h.pc += (cause & 31) * 4; }
+}
+fn hart_ip(h: *Hart, irq: i32, on: bool) { if on { h.ip |= 1 << irq; } else { h.ip &= ~(1 << irq); } h.due = h.ip & h.ie; }
+fn _interrupt(h: *Hart) {
+    if h.due == 0 { return; }
+    h.wait = false;                              // even if interrupts are off
+    if !h.user && (h.status & St.Mie) == 0 { return; }
+    let k = (h.due & 1 << Irq.Outside) != 0 ? Irq.Outside : (h.due & 1 << Irq.Soft) != 0 ? Irq.Soft : Irq.Timer;
+    hart_trap(h, RAM_AT | k as u32, 0);
+}
+
+// ---- system registers -----------------------------------------------------------------------------
+fn _count(h: *Hart, off: *[2]u32, high: bool) -> u32 {      // instructions before this one + what was written
+    let a = h.done + (h.slice - h.left - 1) as u32; let ah = h.done_hi + (a < h.done ? 1 : 0) as u32;
+    let b = a + (*off)[0];
+    return high ? ah + (*off)[1] + (b < a ? 1 : 0) as u32 : b;
+}
+fn _count_set(h: *Hart, off: *[2]u32, high: bool, v: u32) {
+    var zero: [2]u32; let a = _count(h, &zero, false); let ah = _count(h, &zero, true);
+    let lo = high ? _count(h, off, false) : v; let hi = high ? v : _count(h, off, true);
+    (*off)[0] = lo - a; (*off)[1] = hi - ah - (lo < a ? 1 : 0) as u32;
+}
+fn _csr_get(h: *Hart, n: i32, ok: *bool) -> u32 {
+    if h.user && (n < 0xC00 || n >= 0xC83 || (h.counters >> (n & 31) & 1) == 0) { *ok = false; return 0; }
+    match n {
+        0x300 => return h.status, 0x301 => return MISA, 0x304 => return h.ie, 0x305 => return h.tvec, 0x306 => return h.counters,
+        0x340 => return h.scratch, 0x341 => return h.epc, 0x342 => return h.cause, 0x343 => return h.tval, 0x344 => return h.ip,
+        0x310, 0x320, 0xF11, 0xF12, 0xF13, 0xF14, 0xF15 => return 0,
+        0x3A0..=0x3A3, 0x3B0..=0x3BF => return 0,                                    // no protected regions
+        0xB00, 0xC00 => return _count(h, &h.cyc_off, false), 0xB80, 0xC80 => return _count(h, &h.cyc_off, true),
+        0xB02, 0xC02 => return _count(h, &h.ret_off, false), 0xB82, 0xC82 => return _count(h, &h.ret_off, true),
+        0xC01, 0xC81 => { var t: [2]u32; if h.now != null { h.now(h, &t); } return t[n >> 7 & 1]; }
+        else => {}
+    }
+    var v: u32 = 0; if h.more != null && h.more(h, n, &v, false) { return v; }
+    *ok = false; return 0;
+}
+fn _csr_put(h: *Hart, n: i32, v: u32) {
+    match n {
+        0x300 => h.status = v & (St.Mie | St.Mpie) as u32 | ((v & St.Mpp) == St.Mpp ? St.Mpp : 0) as u32,
+        0x304 => { h.ie = v & 0x888; h.due = h.ip & h.ie; }
+        0x305 => h.tvec = v & ~2, 0x306 => h.counters = v & 7,
+        0x340 => h.scratch = v, 0x341 => h.epc = v & ~3, 0x342 => h.cause = v, 0x343 => h.tval = v,
+        0xB00, 0xB80 => _count_set(h, &h.cyc_off, n == 0xB80, v), 0xB02, 0xB82 => _count_set(h, &h.ret_off, n == 0xB82, v),
+        else => { var x = v; if h.more != null { h.more(h, n, &x, true); } }       // all others are what they are
+    }
+}
+fn _system(h: *Hart, w: u32) {                   // the instruction at h.pc; goes on to the next one or into a trap
+    let f = (w >> 12 & 7) as i32;
+    if f == 0 {
+        match w {
+            0x73 => { hart_trap(h, (h.user ? Cause.UserCall : Cause.MachineCall) as u32, 0); return; }
+            0x100073 => { hart_trap(h, Cause.Break as u32, h.pc); return; }
+            0x30200073 => if !h.user {
+                h.user = (h.status & St.Mpp) == 0; h.pc = h.epc;
+                h.status = ((h.status & St.Mpie) != 0 ? St.Mie : 0) as u32 | St.Mpie as u32;
+                return;
+            }
+            0x10500073 => { h.pc += 4; if h.due == 0 && !h.user { h.wait = true; } return; }       // a program may not stop the machine: for it this is nothing
+            else => {}
+        }
+        hart_trap(h, Cause.Illegal as u32, w); return;
+    }
+    let n = (w >> 20) as i32; let rd = w >> 7 & 31; let rs = w >> 15 & 31;
+    let put = (f & 3) == 1 || rs != 0; let by = (f & 4) != 0 ? rs : h.x[rs];
+    var ok = f != 4 && !(put && n >= 0xC00);
+    let old = ok ? _csr_get(h, n, &ok) : 0 as u32;
+    if !ok { hart_trap(h, Cause.Illegal as u32, w); return; }
+    if put { _csr_put(h, n, (f & 3) == 1 ? by : (f & 3) == 2 ? old | by : old & ~by); }
+    if rd != 0 { h.x[rd] = old; }
+    h.pc += 4;
+}
+
+// ---- memory that is none: devices, the last bytes, nothing at all --------------------------------------
+fn _slow_get(h: *Hart, at: u32, n: i32) -> bool {
+    let off = at - RAM_AT;
+    if off < h.size && h.size - off >= n as u32 { var v: u32 = 0; for i in 0..n { v |= h.ram[off + i] as u32 << (i * 8); } h.v = v; return true; }
+    if off < h.size || (at & (n - 1) as u32) != 0 || h.io_get == null { return false; }
+    return h.io_get(h, at, n);
+}
+fn _slow_put(h: *Hart, at: u32, n: i32, v: u32) -> bool {
+    let off = at - RAM_AT;
+    if off < h.size && h.size - off >= n as u32 { for i in 0..n { h.ram[off + i] = v >> (i * 8); } return true; }
+    if off < h.size || (at & (n - 1) as u32) != 0 || h.io_put == null { return false; }
+    return h.io_put(h, at, n, v);
+}
+fn _amo(h: *Hart, w: u32) -> bool {              // false: trap
+    let at = h.x[w >> 15 & 31]; let b = h.x[w >> 20 & 31]; let rd = w >> 7 & 31; let f = (w >> 27) as i32; let off = at - RAM_AT;
+    if !(f < 5 || (f & 3) == 0) || f == 2 && (w >> 20 & 31) != 0 { hart_trap(h, Cause.Illegal as u32, w); return false; }
+    if (at & 3) != 0 { hart_trap(h, (f == 2 ? Cause.LoadAlign : Cause.StoreAlign) as u32, at); return false; }
+    if off >= h.size { hart_trap(h, (f == 2 ? Cause.Load : Cause.Store) as u32, at); return false; }
+    let p = (h.ram + off) as *u32; let a = *p; var r = a;
+    match f {
+        2 => h.resv = at,
+        3 => { r = 1; if h.resv == at { *p = b; r = 0; } h.resv = 1; }
+        0 => *p = a + b, 1 => *p = b, 4 => *p = a ^ b, 8 => *p = a | b, 12 => *p = a & b,
+        16 => *p = min(a as i32, b as i32), 20 => *p = max(a as i32, b as i32), 24 => *p = a < b ? a : b, else => *p = a > b ? a : b
+    }
+    if rd != 0 { h.x[rd] = r; }
+    return true;
+}
+fn _divide(f: i32, a: u32, b: u32) -> u32 {      // DIV, DIVU, REM, REMU: 4 to 7
+    if b == 0 { return f < 6 ? 0xFFFFFFFF : a; }
+    match f { 4 => return (a as i32 / b as i32) as u32, 5 => return a / b, 6 => return (a as i32 % b as i32) as u32, else => return a % b }
+    return 0;
+}
+
+// ---- the interpreter ---------------------------------------------------------------------------------
+// One instruction at least; until the slice is over, something is due, or a jump leads to translated code or to a place that is hot.
+fn _interpret(h: *Hart) {
+    let x = &h.x[0]; let ram = h.ram; let size = h.size; let map = h.map.ptr; let jit = h.make != null; let hot = h.hot;
+    var pc = h.pc; var left = h.left;
+    loop {
+        if left <= 0 { break; }
+        left--;
+        let off = pc - RAM_AT;
+        if off >= size { h.pc = pc; h.left = left; hart_trap(h, Cause.Fetch as u32, pc); return; }
+        let w = *((ram + off) as *u32);
+        let a = x[w >> 15 & 31];
+        var v: u32 = 0;                          // for the register rd
+        var bad = (w & 3) != 3;
+        // the seven lowest bits and the three that say more: one table for all. Leaving `match` writes v and goes on behind it.
+        match bad ? -1 : ((w >> 2 & 31) << 3 | (w >> 12 & 7)) as i32 {
+            0..=2, 4, 5 => {                     // LB LH LW LBU LHU
+                let f = (w >> 12 & 7) as i32; let at = a + (w as i32 >> 20) as u32; let o = at - RAM_AT;
+                if o < size - 3 {
+                    match f { 0 => v = *((ram + o) as *i8), 1 => v = *((ram + o) as *i16), 2 => v = *((ram + o) as *u32), 4 => v = ram[o], else => v = *((ram + o) as *u16) }
+                } else {
+                    h.pc = pc; h.left = left;
+                    if !_slow_get(h, at, 1 << (f & 3)) { hart_trap(h, Cause.Load as u32, at); return; }
+                    v = h.v; if f == 0 { v = (v << 24) as i32 >> 24; } else if f == 1 { v = (v << 16) as i32 >> 16; }
+                }
+            }
+            24 => { pc += 4; continue; }         // FENCE: there is nobody else
+            25 => { h.pc = pc + 4; h.left = left; if h.sync != null { h.sync(h); } return; }          // FENCE.I
+            32 => v = a + (w as i32 >> 20) as u32,
+            33 => if (w >> 25) == 0 { v = a << (w >> 20 & 31); } else { bad = true; }
+            34 => v = (a as i32 < w as i32 >> 20 ? 1 : 0) as u32,
+            35 => v = (a < (w as i32 >> 20) as u32 ? 1 : 0) as u32,
+            36 => v = a ^ (w as i32 >> 20) as u32,
+            37 => if (w >> 25) == 0 { v = a >> (w >> 20 & 31); } else if (w >> 25) == 32 { v = (a as i32 >> (w >> 20 & 31)) as u32; } else { bad = true; }
+            38 => v = a | (w as i32 >> 20) as u32,
+            39 => v = a & (w as i32 >> 20) as u32,
+            40..=47 => v = pc + (w & 0xFFFFF000),                                      // AUIPC
+            64..=66 => {                         // SB SH SW
+                let f = (w >> 12 & 7) as i32; let at = a + ((w as i32 >> 25 << 5) as u32 | (w >> 7 & 31)); let o = at - RAM_AT; let b = x[w >> 20 & 31];
+                if o < size - 3 { if f == 2 { *((ram + o) as *u32) = b; } else if f == 0 { ram[o] = b; } else { *((ram + o) as *u16) = b; } }
+                else {
+                    h.pc = pc; h.left = left;
+                    if !_slow_put(h, at, 1 << f, b) { hart_trap(h, Cause.Store as u32, at); return; }
+                    if h.stop || h.due != 0 { h.pc = pc + 4; return; }
+                }
+                pc += 4; continue;
+            }
+            90 => { h.pc = pc; if !_amo(h, w) { h.left = left; return; } pc += 4; continue; }
+            96..=103 => {
+                let b = x[w >> 20 & 31]; let f = (w >> 12 & 7) as i32;
+                if (w >> 25) == 0 {
+                    match f {
+                        0 => v = a + b, 1 => v = a << (b & 31), 2 => v = (a as i32 < b as i32 ? 1 : 0) as u32, 3 => v = (a < b ? 1 : 0) as u32,
+                        4 => v = a ^ b, 5 => v = a >> (b & 31), 6 => v = a | b, else => v = a & b
+                    }
+                } else if (w >> 25) == 1 {
+                    match f {
+                        0 => v = a * b, 1 => v = mulh(a as i32, b as i32), 2 => v = mulhu(a, b) - (a as i32 < 0 ? b : 0 as u32), 3 => v = mulhu(a, b),
+                        else => v = _divide(f, a, b)
+                    }
+                } else if (w >> 25) == 32 && f == 0 { v = a - b; } else if (w >> 25) == 32 && f == 5 { v = (a as i32 >> (b & 31)) as u32; }
+                else { bad = true; }
+            }
+            104..=111 => v = w & 0xFFFFF000,                                         // LUI
+            192, 193, 196..=199, 200, 216..=223 => {                                   // branches, JALR, JAL
+                var to = pc + 4;
+                if (w & 4) == 0 {
+                    let b = x[w >> 20 & 31]; var go: bool;
+                    match (w >> 12 & 7) as i32 { 0 => go = a == b, 1 => go = a != b, 4 => go = (a as i32) < b as i32, 5 => go = a as i32 >= b as i32, 6 => go = a < b, else => go = a >= b }
+                    if !go { pc = to; continue; }
+                    to = pc + ((w as i32 >> 31 << 12) as u32 | (w >> 7 & 1) << 11 | (w >> 25 & 63) << 5 | (w >> 8 & 15) << 1);
+                    if (to & 3) != 0 { h.pc = pc; h.left = left; hart_trap(h, 0, to); return; }
+                } else {
+                    let back = to;
+                    to = (w & 8) != 0 ? pc + ((w as i32 >> 31 << 20) as u32 | (w & 0xFF000) | (w >> 20 & 1) << 11 | (w >> 21 & 1023) << 1) : (a + (w as i32 >> 20) as u32) & ~1;
+                    if (to & 3) != 0 { h.pc = pc; h.left = left; hart_trap(h, 0, to); return; }
+                    x[w >> 7 & 31] = back; x[0] = 0;
+                }
+                pc = to;
+                if jit && to - RAM_AT < size {
+                    let p = map[(to - RAM_AT) >> 12]; if p == null { break; }
+                    let k = (to >> 2 & 1023) as i32; let n = p[k];
+                    if n >= hot { break; }
+                    p[k] = n + 1;
+                }
+                continue;
+            }
+            224..=231 => {
+                h.pc = pc; h.left = left; _system(h, w);
+                if h.due != 0 || h.wait || h.stop { return; }
+                pc = h.pc; continue;
+            }
+            else => bad = true
+        }
+        if bad { h.pc = pc; h.left = left; hart_trap(h, Cause.Illegal as u32, w); return; }
+        x[w >> 7 & 31] = v; x[0] = 0;
+        pc += 4;
+    }
+    h.pc = pc; h.left = left;
+}
+// Runs translated code from h.pc on, one region after the other, as long as there is some and the slice is not over. A region
+// may use all registers but tp, sp and ra: they are put aside once, here. It returns 0 and h, or something else if the way out
+// leads to hart_run: 1 the next instruction is one for the interpreter, 2 something may be due.
+asm fn _spin(h: *Hart) -> i32 {
+    addi sp, sp, -56
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw s1, 8(sp)
+    sw s2, 12(sp)
+    sw s3, 16(sp)
+    sw s4, 20(sp)
+    sw s5, 24(sp)
+    sw s6, 28(sp)
+    sw s7, 32(sp)
+    sw s8, 36(sp)
+    sw s9, 40(sp)
+    sw s10, 44(sp)
+    sw s11, 48(sp)
+    addi a1, a0, 0
+next:
+    lw t0, 128(a1)
+    li t1, 0x80000000
+    sub t0, t0, t1
+    lw t1, 140(a1)
+    bgeu t0, t1, none
+    lw t1, 172(a1)
+    shri t2, t0, 12
+    lwx t1, t1, t2
+    beq t1, zero, none
+    shri t0, t0, 2
+    andi t0, t0, 1023
+    lwx t1, t1, t0
+    li t0, 0x10000
+    blt t1, t0, none
+    lw t0, 132(a1)
+    bge zero, t0, none
+    addi a0, a1, 0
+    callr t1
+    beq a0, zero, next
+    j out
+none:
+    lis a0, 0
+out:
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw s1, 8(sp)
+    lw s2, 12(sp)
+    lw s3, 16(sp)
+    lw s4, 20(sp)
+    lw s5, 24(sp)
+    lw s6, 28(sp)
+    lw s7, 32(sp)
+    lw s8, 36(sp)
+    lw s9, 40(sp)
+    lw s10, 44(sp)
+    lw s11, 48(sp)
+    addi sp, sp, 56
+    ret
+}
+// Runs about n instructions (translated code looks only now and then whether it is time), or until h.wait or h.stop. → how many
+fn hart_run(h: *Hart, n: i32) -> i32 {
+    h.left = n; h.slice = n;
+    let jit = h.make != null;
+    while !h.stop && h.left > 0 {
+        if h.due != 0 { _interrupt(h); }
+        if h.wait { break; }
+        let off = h.pc - RAM_AT;
+        if jit && off < h.size {
+            var p = h.map[(off >> 12) as i32];
+            if p == null { p = (new [1024]i32).ptr; h.map[(off >> 12) as i32] = p; }
+            p = p + (off >> 2 & 1023) as i32;
+            if *p >= h.hot && *p < 0x10000 { *p = h.make(h, h.pc); }
+            if *p < 0x10000 { *p += 1; } else if _spin(h) != 1 { continue; }
+        }
+        _interpret(h);
+    }
+    let ran = h.slice - h.left; let was = h.done;
+    h.done += ran as u32; if h.done < was { h.done_hi++; }
+    h.slice = 0; h.left = 0;
+    return ran;
+}

@@ -1,0 +1,236 @@
+// A terminal as Linux expects one at its serial line: a grid of characters with a cursor, driven by the codes of a VT100 and the
+// ones that came later (colours, a second screen, regions that scroll, lines that are drawn). What scrolls out at the top is kept.
+// It only knows cells; main.tlw paints them (lib/cells.tlw). What comes in is a stranger's: every number is cut to the grid.
+//
+//   var t: Glass; t.size(80, 25);
+//   t.feed(bytes);                      // then t.reply holds what the terminal has to answer
+//   t.at(y, x)                          // y counts from the top of the glass, below 0 is the past
+import "lib/std.tlw";
+import "lib/cells.tlw";
+
+const PAST = 3000;                               // rows remembered
+struct Spot { y: i32, x: i32, pen: Cell, lines: bool, origin: bool }                 // what ESC 7 notes
+struct Glass {
+    cols: i32, rows: i32,
+    main: []*Cell, other: []*Cell, second: bool,   // rows of both screens; which one is shown
+    past: Vec<*Cell>, first: i32,                // a ring: `first` is the oldest one once it is full. Rows there have cols cells, too
+    gone: i32,                                   // rows that have ever left at the top, so that a selection can stay with its text
+    y: i32, x: i32, wrap: bool, pen: Cell, noted: Spot, back: Spot,      // wrap: the last column is written, the next character begins a new row
+    top: i32, low: i32, origin: bool,            // the region that scrolls: rows top..low
+    hide: bool, insert: bool, no_wrap: bool, keys: bool, bracket: bool, lines: bool,       // keys: arrows are ESC O A; lines: letters are lines (ESC ( 0)
+    state: i32, num: [16]i32, nn: i32, ask: i32, u: i32, un: i32, last: i32,
+    tabs: [400]bool,
+    reply: StrBuf, bell: bool, title: StrBuf, text: StrBuf, changed: bool
+}
+fn _row(n: i32) -> *Cell { let r = new [n]Cell; for i in 0..n { r[i].ch = ' '; } return r.ptr; }
+const LINE_SET: [31]i32 = [0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0xB0, 0xB1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x3C0, 0x2260, 0xA3, 0xB7];
+impl Glass {
+    // Another size: rows stay whole at the top left; what no longer fits above the cursor goes to the past.
+    fn size(self, cols: i32, rows: i32) {
+        if cols == self.cols && rows == self.rows { return; }
+        let old = self.cols;
+        if old != 0 {
+            while self.y >= rows { self.leave(self.main[0]); memcopy(self.main.ptr, self.main.ptr + 1, (self.rows - 1) * 4); self.main[self.rows - 1] = _row(old); self.y--; }
+        }
+        let m = new [rows]*Cell; let o = new [rows]*Cell;
+        for i in 0..rows { m[i] = _row(cols); o[i] = _row(cols); if i < self.rows { memcopy(m[i], self.main[i], min(cols, old) * sizeof(Cell)); memcopy(o[i], self.other[i], min(cols, old) * sizeof(Cell)); } }
+        for i in 0..self.rows { free(self.main[i]); free(self.other[i]); }
+        if old != 0 { free(self.main); free(self.other); }
+        if cols != old { for &p in self.past.items() { let r = _row(cols); memcopy(r, *p, min(cols, old) * sizeof(Cell)); free(*p); *p = r; } }
+        self.main = m; self.other = o; self.cols = cols; self.rows = rows; self.top = 0; self.low = rows; self.x = min(self.x, cols - 1); self.wrap = false;
+        for i in max(old, 0)..400 { self.tabs[i] = i % 8 == 0; }
+        self.changed = true;
+    }
+    fn reset(self) {
+        if self.second { self.screen(false); }
+        self.pen = Cell {}; self.noted = Spot {}; self.top = 0; self.low = self.rows; self.origin = false; self.hide = false; self.insert = false; self.no_wrap = false; self.keys = false; self.bracket = false; self.lines = false; self.state = 0; self.un = 0;
+        for i in 0..400 { self.tabs[i] = i % 8 == 0; }
+    }
+    fn wipe(self) { self.reset(); for i in 0..self.rows { self.blank(i, 0, self.cols); } self.y = 0; self.x = 0; self.wrap = false; for p in self.past.items() { free(p); } self.past.len = 0; self.first = 0; self.changed = true; }
+    fn depth(self) -> i32 { return self.second ? 0 : self.past.len; }
+    fn at(self, y: i32, x: i32) -> Cell {        // y from -depth()
+        if x < 0 || x >= self.cols || y >= self.rows { return Cell { ch: ' ' }; }
+        if y >= 0 { return self.main[y][x]; }
+        let k = self.past.len + y; if k < 0 { return Cell { ch: ' ' }; }
+        return self.past.get((self.first + k) % self.past.len)[x];
+    }
+    fn leave(self, r: *Cell) {                   // a row goes to the past, which takes it over
+        self.gone++;
+        if self.past.len < PAST { self.past.push(r); return; }
+        free(self.past.get(self.first)); self.past.set(self.first, r); self.first = (self.first + 1) % PAST;
+    }
+    fn blank(self, y: i32, a: i32, b: i32) {
+        let r = self.main[y]; let c = Cell { ch: ' ', bg: self.pen.bg, fl: self.pen.fl & F.Bg };
+        if a > 0 && a < self.cols && r[a].ch == 0 { r[a - 1].ch = ' '; }                       // half of a wide one
+        if b < self.cols && r[b].ch == 0 { r[b].ch = ' '; }
+        for x in a..b { r[x] = c; }
+    }
+    fn up(self, from: i32, n: i32, keep: bool) { // rows from..low move up; keep: from the top of the first screen they go to the past
+        for k in 0..min(n, self.low - from) {
+            let r = self.main[from];
+            for i in from..self.low - 1 { self.main[i] = self.main[i + 1]; }
+            if keep && from == 0 && !self.second { self.leave(r); self.main[self.low - 1] = _row(self.cols); } else { self.main[self.low - 1] = r; }
+            self.blank(self.low - 1, 0, self.cols);
+        }
+    }
+    fn down(self, from: i32, n: i32) {
+        for k in 0..min(n, self.low - from) {
+            let r = self.main[self.low - 1];
+            for var i = self.low - 1; i > from; i-- { self.main[i] = self.main[i - 1]; }
+            self.main[from] = r; self.blank(from, 0, self.cols);
+        }
+    }
+    fn feed_line(self) { if self.y == self.low - 1 { self.up(self.top, 1, true); } else if self.y < self.rows - 1 { self.y++; } }
+    fn put(self, c0: i32) {
+        var c = c0;
+        if self.lines && c >= 0x60 && c < 0x7F { c = LINE_SET[c - 0x60]; }
+        if c >= 0x300 && (is_mark(c) || is_unseen(c)) { return; }                              // no room for a sign on a sign
+        let two = c >= 0x1100 && self.cols > 1 && cells_wide(c, 15, font(15, Face.Mono).glyph('m').adv) == 2; let n = two ? 2 : 1;
+        if self.wrap || self.x + n > self.cols { if !self.no_wrap { self.x = 0; self.feed_line(); } else { self.x = self.cols - n; } self.wrap = false; }
+        let r = self.main[self.y]; let x = self.x;
+        if self.insert { for var i = self.cols - 1; i >= x + n; i-- { r[i] = r[i - n]; } }
+        if x > 0 && r[x].ch == 0 { r[x - 1].ch = ' '; }
+        if x + n < self.cols && r[x + n].ch == 0 { r[x + n].ch = ' '; }
+        self.pen.ch = c as u32; r[x] = self.pen; if two { r[x + 1] = self.pen; r[x + 1].ch = 0; }
+        self.pen.ch = 0; self.last = c;
+        self.x = x + n; if self.x >= self.cols { self.x = self.cols - 1; self.wrap = true; }
+    }
+    fn screen(self, second: bool) {
+        if self.second == second { return; }
+        let t = self.main; self.main = self.other; self.other = t; self.second = second; self.changed = true;
+    }
+    fn note(self, s: *Spot) { *s = Spot { y: self.y, x: self.x, pen: self.pen, lines: self.lines, origin: self.origin }; }
+    fn go_back(self, s: *Spot) { self.y = min(s.y, self.rows - 1); self.x = min(s.x, self.cols - 1); self.pen = s.pen; self.lines = s.lines; self.origin = s.origin; self.wrap = false; }
+    fn go(self, y: i32, x: i32) {
+        let a = self.origin ? self.top : 0; let b = self.origin ? self.low : self.rows;
+        self.y = max(a, min(a + y, b - 1)); self.x = max(0, min(x, self.cols - 1)); self.wrap = false;
+    }
+    fn feed(self, bytes: []u8) {
+        for b in bytes {
+            let c = b as i32;
+            if c < 32 && self.state != 3 { self.control(c); continue; }
+            match self.state {
+                0 => {
+                    if self.un > 0 {
+                        if (c & 0xC0) == 0x80 { self.u = self.u << 6 | (c & 63); self.un--; if self.un == 0 { self.put(self.u); } continue; }
+                        self.un = 0; self.put(0x2592);                      // no letter at all: a grey block
+                    }
+                    if c < 127 { self.put(c); }
+                    else if c >= 0xC2 && c < 0xF5 { if c < 0xE0 { self.u = c & 31; self.un = 1; } else if c < 0xF0 { self.u = c & 15; self.un = 2; } else { self.u = c & 7; self.un = 3; } }
+                    else if c > 127 { self.put(0x2592); }
+                }
+                1 => self.escape(c),
+                2 => {
+                    if c >= '0' && c <= '9' { self.num[self.nn] = min(self.num[self.nn] * 10 + c - '0', 9999); }
+                    else if c == ';' || c == ':' { if self.nn < 15 { self.nn++; self.num[self.nn] = 0; } }
+                    else if c >= '<' && c <= '?' || c >= 32 && c < 48 { self.ask = c; }
+                    else if c >= 64 { self.state = 0; self.code(c); }
+                }
+                3 => {                           // ESC ] … until BEL or ESC \
+                    if c == 7 || c == 27 { self.state = c == 7 ? 0 : 5; let t = self.text.str(); if t.len > 2 && (t[0] == '0' || t[0] == '2') && t[1] == ';' { self.title.clear(); self.title.add(t[2..]); } }
+                    else if self.text.len < 200 && c >= 32 { self.text.add_byte(c); }
+                }
+                4 => { self.state = 0; self.lines = c == '0'; }                                 // ESC ( X: the letters are …
+                5 => { self.state = 0; if c != 92 { self.escape(c); } }
+                else => self.state = 0
+            }
+        }
+        if bytes.len > 0 { self.changed = true; }
+    }
+    fn control(self, c: i32) {                   // also in the middle of a code
+        match c {
+            7 => self.bell = true,
+            8 => { if self.wrap { self.wrap = false; } else if self.x > 0 { self.x--; } }
+            9 => { self.x++; while self.x < self.cols - 1 && !self.tabs[min(self.x, 399)] { self.x++; } self.x = min(self.x, self.cols - 1); self.wrap = false; }
+            10, 11, 12 => { self.feed_line(); self.wrap = false; }
+            13 => { self.x = 0; self.wrap = false; }
+            14 => self.lines = true, 15 => self.lines = false,
+            24, 26 => self.state = 0,
+            27 => { self.state = 1; self.un = 0; }
+            else => {}
+        }
+    }
+    fn escape(self, c: i32) {
+        self.state = 0;
+        match c {
+            '[' => { self.state = 2; self.nn = 0; self.num[0] = 0; self.ask = 0; }
+            ']', 'P', '^', '_', 'X' => { self.state = 3; self.text.clear(); if c != ']' { self.text.add_byte('?'); } }
+            '(' => self.state = 4, ')', '*', '+', '#', '%', ' ' => self.state = 6,
+            '7' => self.note(&self.noted), '8' => self.go_back(&self.noted),
+            'D' => self.feed_line(), 'E' => { self.feed_line(); self.x = 0; self.wrap = false; }
+            'M' => { if self.y == self.top { self.down(self.top, 1); } else if self.y > 0 { self.y--; } self.wrap = false; }
+            'H' => self.tabs[min(self.x, 399)] = true,
+            'Z' => self.reply.add("\x1b[?6c"),
+            'c' => { self.reset(); self.go(0, 0); for i in 0..self.rows { self.blank(i, 0, self.cols); } }
+            else => {}
+        }
+    }
+    fn code(self, c: i32) {
+        let a = self.num[0]; let n = max(a, 1);
+        if self.ask == '?' { if c == 'h' || c == 'l' { for i in 0..=self.nn { self.mode(self.num[i], c == 'h'); } } return; }
+        if self.ask != 0 { return; }
+        if c != 'm' && c != 'b' && c != 'n' { self.wrap = false; }
+        match c {
+            'A' => { let lid = self.y >= self.top ? self.top : 0; self.y = max(self.y - n, lid); }
+            'B', 'e' => { let floor = self.y < self.low ? self.low : self.rows; self.y = min(self.y + n, floor - 1); }
+            'C', 'a' => self.x = min(self.x + n, self.cols - 1), 'D' => self.x = max(self.x - n, 0),
+            'E' => { self.y = min(self.y + n, self.rows - 1); self.x = 0; } 'F' => { self.y = max(self.y - n, 0); self.x = 0; }
+            'G', '`' => self.x = min(n, self.cols) - 1, 'd' => self.go(n - 1, self.x),
+            'H', 'f' => self.go(n - 1, self.nn > 0 ? max(self.num[1], 1) - 1 : 0),
+            'J' => {
+                if a == 0 { self.blank(self.y, self.x, self.cols); for i in self.y + 1..self.rows { self.blank(i, 0, self.cols); } }
+                else if a == 1 { for i in 0..self.y { self.blank(i, 0, self.cols); } self.blank(self.y, 0, self.x + 1); }
+                else if a == 2 { for i in 0..self.rows { self.blank(i, 0, self.cols); } }
+                else if a == 3 { for p in self.past.items() { free(p); } self.past.len = 0; self.first = 0; }
+            }
+            'K' => self.blank(self.y, a == 0 ? self.x : 0, a == 1 ? self.x + 1 : self.cols),
+            'L' => { if self.y >= self.top && self.y < self.low { self.down(self.y, n); } }
+            'M' => { if self.y >= self.top && self.y < self.low { self.up(self.y, n, false); } }
+            'S' => self.up(self.top, n, false), 'T' => self.down(self.top, n),
+            'P' => { let k = min(n, self.cols - self.x); let r = self.main[self.y]; for i in self.x..self.cols - k { r[i] = r[i + k]; } self.blank(self.y, self.cols - k, self.cols); }
+            '@' => { let k = min(n, self.cols - self.x); let r = self.main[self.y]; for var i = self.cols - 1; i >= self.x + k; i-- { r[i] = r[i - k]; } self.blank(self.y, self.x, self.x + k); }
+            'X' => self.blank(self.y, self.x, min(self.x + n, self.cols)),
+            'b' => { if self.last >= 32 { for i in 0..min(n, self.cols * self.rows) { self.put(self.last); } } }
+            'r' => { let t = n - 1; let l = self.nn > 0 && self.num[1] > 0 ? min(self.num[1], self.rows) : self.rows; if t < l - 1 { self.top = t; self.low = l; self.go(0, 0); } }
+            's' => self.note(&self.noted), 'u' => self.go_back(&self.noted),
+            'g' => { if a == 0 { self.tabs[min(self.x, 399)] = false; } else if a == 3 { for i in 0..400 { self.tabs[i] = false; } } }
+            'h', 'l' => { if a == 4 { self.insert = c == 'h'; } }
+            'n' => { if a == 5 { self.reply.add("\x1b[0n"); } else if a == 6 { format(&self.reply, "\x1b[", self.y + 1 - (self.origin ? self.top : 0), ";", self.x + 1, "R"); } }
+            'c' => { if a == 0 { self.reply.add("\x1b[?6c"); } }
+            'm' => { var i = 0; while i <= self.nn { i += self.style(i); } }
+            else => {}
+        }
+    }
+    fn mode(self, m: i32, on: bool) {
+        match m {
+            1 => self.keys = on, 6 => { self.origin = on; self.go(0, 0); } 7 => self.no_wrap = !on, 25 => self.hide = !on, 2004 => self.bracket = on,
+            47, 1047, 1049 => {
+                if on && !self.second { if m == 1049 { self.note(&self.back); } self.screen(true); if m != 47 { let p = self.pen; self.pen = Cell {}; for i in 0..self.rows { self.blank(i, 0, self.cols); } self.pen = p; } }
+                else if !on && self.second { self.screen(false); if m == 1049 { self.go_back(&self.back); } }
+                self.top = 0; self.low = self.rows;
+            }
+            1048 => { if on { self.note(&self.back); } else { self.go_back(&self.back); } }
+            else => {}
+        }
+    }
+    fn style(self, i: i32) -> i32 {              // → how many numbers it used
+        let v = self.num[i]; let p = &self.pen;
+        match v {
+            0 => *p = Cell {}, 1 => p.fl |= F.Bold, 2 => p.fl |= F.Dim, 4 => p.fl |= F.Under, 7 => p.fl |= F.Back,
+            21, 22 => p.fl &= ~(F.Bold | F.Dim), 24 => p.fl &= ~F.Under, 27 => p.fl &= ~F.Back,
+            30..=37 => { p.fg = v - 30; p.fl |= F.Fg; } 90..=97 => { p.fg = v - 82; p.fl |= F.Fg; }
+            40..=47 => { p.bg = v - 40; p.fl |= F.Bg; } 100..=107 => { p.bg = v - 92; p.fl |= F.Bg; }
+            39 => { p.fg = 0; p.fl &= ~F.Fg; } 49 => { p.bg = 0; p.fl &= ~F.Bg; }
+            38, 48 => {
+                var k = 0; var used = 1;
+                if i + 2 <= self.nn && self.num[i + 1] == 5 { k = self.num[i + 2] & 255; used = 3; }
+                else if i + 4 <= self.nn && self.num[i + 1] == 2 { let r = min(self.num[i + 2], 255) * 5 / 255; let g = min(self.num[i + 3], 255) * 5 / 255; let b = min(self.num[i + 4], 255) * 5 / 255; k = 16 + r * 36 + g * 6 + b; used = 5; }
+                else { return 1; }
+                if v == 38 { p.fg = k; p.fl |= F.Fg; } else { p.bg = k; p.fl |= F.Bg; }
+                return used;
+            }
+            else => {}
+        }
+        return 1;
+    }
+}

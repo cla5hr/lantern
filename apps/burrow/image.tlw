@@ -1,0 +1,82 @@
+// The kernel that Burrow runs. It is not part of Lantern: the user gets it, as it comes (a zip file) or unpacked, and it stays
+// in the user's files. What is dropped here is a stranger's: length, form and check sum are looked at before it is used, and it only ever
+// runs inside the machine of board.tlw.
+import "lib/sys_zip.tlw";
+
+const LINUX_AT = "https://raw.githubusercontent.com/cnlohr/mini-rv32ima-images/master/images/linux-6.1.14-rv32nommu-cnl-1.zip";
+const LINUX_SIZE = 3476752;                      // the one that was tried, unpacked
+const LINUX_SUM = "5f596134705d5aa8e7c8c406695a560d08faaff4a86bc715659e53cbebba6c7e";
+const LINUX_DIR = "/home/Burrow"; const LINUX_FILE = "/home/Burrow/linux";
+const _MOST = 48 << 20;
+enum Kernel { None, Known, Other }
+
+const _K: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+fn _sum_block(s: *[8]u32, p: *u8) {
+    var w: [64]u32; var v = *s;
+    for i in 0..16 { let q = p + i * 4; w[i] = q[0] as u32 << 24 | q[1] as u32 << 16 | q[2] as u32 << 8 | q[3] as u32; }
+    for i in 16..64 { let a = w[i - 15]; let b = w[i - 2]; w[i] = w[i - 16] + w[i - 7] + (rotl(a, 25) ^ rotl(a, 14) ^ a >> 3) + (rotl(b, 15) ^ rotl(b, 13) ^ b >> 10); }
+    for i in 0..64 {
+        let t = v[7] + (rotl(v[4], 26) ^ rotl(v[4], 21) ^ rotl(v[4], 7)) + (v[4] & v[5] ^ ~v[4] & v[6]) + _K[i] + w[i];
+        let u = (rotl(v[0], 30) ^ rotl(v[0], 19) ^ rotl(v[0], 10)) + (v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]);
+        for var k = 7; k > 0; k-- { v[k] = v[k - 1]; }
+        v[4] += t; v[0] = t + u;
+    }
+    for i in 0..8 { (*s)[i] += v[i]; }
+}
+fn sha256(d: []u8, out: *StrBuf) {               // as 64 letters
+    var s: [8]u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]; var i = 0;
+    while i + 64 <= d.len { _sum_block(&s, d.ptr + i); i += 64; }
+    var end: [128]u8; let k = d.len - i; memcopy(&end[0], d.ptr + i, k); end[k] = 0x80;
+    let n = k < 56 ? 64 : 128; for j in 0..4 { end[n - 1 - j] = (d.len * 8) as u32 >> (j * 8); } end[n - 5] = d.len as u32 >> 29;
+    _sum_block(&s, &end[0]); if n == 128 { _sum_block(&s, &end[64]); }
+    for v in s[..] { fmt_hex(out, v); }
+}
+fn kernel_is(d: []u8) -> bool {                  // the head of a Linux image for this processor
+    return d.len >= 65536 && d.len <= _MOST && d[56] == 'R' && d[57] == 'S' && d[58] == 'C' && d[59] == 5 && d[48] == 'R' && d[49] == 'I' && d[50] == 'S' && d[51] == 'C' && d[52] == 'V';
+}
+fn kernel_what(d: []u8) -> Kernel {
+    if !kernel_is(d) { return Kernel.None; }
+    if d.len != LINUX_SIZE { return Kernel.Other; }
+    var sb: StrBuf; sha256(d, &sb); let same = sb.str() == LINUX_SUM; sb.free();
+    return same ? Kernel.Known : Kernel.Other;
+}
+// The kernel in a file as it was downloaded: the image itself or a zip file that has one. Empty: there is none. The caller frees it.
+fn kernel_from(d: []u8) -> []u8 {
+    let none: []u8 = null;
+    if kernel_is(d) { return str_dup(d); }
+    if d.len < 22 || d[0] != 'P' || d[1] != 'K' { return none; }
+    var z: ZipIn; var e: ZipEntry; if !zip_open(d, &z) { return none; }
+    for i in 0..64 {
+        if !zip_next(&z, &e) { break; }
+        if e.dir || e.size < 65536 || e.size > _MOST { continue; }
+        var out: Vec<u8>;
+        if zip_data(&z, &e, &out) && kernel_is(out.items()) { return out.items(); }
+        out.free();
+    }
+    return none;
+}
+fn kernel_read(path: str) -> []u8 {              // the same for a file, without reading what can't be one
+    let none: []u8 = null; var st: Stat; if file_stat(path, &st) < 0 || st.kind != 1 || st.size < 64 || st.size > _MOST { return none; }
+    var head: [64]u8; let h = file_open(path, 1); if h < 0 { return none; }
+    let n = sys_read(h, head[..]); file_close(h);
+    if n < 64 || !(head[0] == 'P' && head[1] == 'K') && !(head[56] == 'R' && head[57] == 'S' && head[58] == 'C') { return none; }
+    var err = 0; let d = file_read(path, &err); if err < 0 { return none; }
+    let k = kernel_from(d); free(d);
+    return k;
+}
+// Was one dropped somewhere else, on the wall for example? Looks at zip files and images in Downloads. *path: which one; the caller frees both.
+fn kernel_find(path: *str) -> []u8 {
+    let none: []u8 = null; var v: Vec<DirEntry>; var found = none;
+    dir_list("/home/Downloads", &v);
+    for e in v.items() {
+        if e.dir || found.len > 0 || !(str_find(e.name, "linux", 0) >= 0 || str_starts(e.name, "Image")) { continue; }
+        let p = str_cat("/home/Downloads/", e.name);
+        found = kernel_read(p); if found.len > 0 { *path = p; } else { free(p); }
+    }
+    dir_free(&v);
+    return found;
+}

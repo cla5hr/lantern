@@ -1,0 +1,381 @@
+// Burrow: a smaller computer inside this one, on which a real Linux runs. This file is its window: the page that explains where to get
+// the kernel, and the terminal at its serial line. guest.tlw talks to Linux, board.tlw, hart.tlw and trans.tlw are the machine,
+// glass.tlw is the terminal, image.tlw looks at kernels, nap.tlw puts everything to sleep in a file, alone.tlw does without a window.
+import "lib/ui_files.tlw";
+import "apps/burrow/image.tlw";
+import "apps/burrow/guest.tlw";
+import "apps/burrow/glass.tlw";
+import "apps/burrow/nap.tlw";
+import "apps/burrow/alone.tlw";
+
+const PAD = 8; const STRIP = 34;
+enum Page { Need, On, Off }                      // no kernel yet; the machine is on; it was switched off
+enum Then { Nothing, More, PutIn, GetOut, Copy, Choose, Close, Start }                       // what a click asked for; done after the frame
+var _ui: *Ui; var _g: *Guest; var _glass: Glass; var _page: Page; var _then: Then;
+var _kernel: []u8; var _known: bool;
+var _size: i32; var _cw: i32; var _ch: i32;      // the letters
+var _seen: [260]u32;                             // a sum of every row on the glass, to draw only what is new
+var _back: i32; var _gone: i32; var _bar: i32; var _wheel: i32; // rows scrolled back; what the bar at the side shows
+var _note: StrBuf; var _note_at: i32;            // a sentence in the strip, and when it came
+var _strip: StrBuf;                              // what stands there
+var _flash: i32; var _on: bool; var _rest: i32;  // the bell; the cursor blinks until nobody has typed for a while
+var _used: bool;                                 // something was typed: closing asks
+
+// ---- the glass ----------------------------------------------------------------------------------------
+fn fresh_look() { for &s in _seen[..] { *s = 0; } }
+fn measure() {
+    let f = font(_size, Face.Mono); _cw = f.glyph('m').adv; _ch = f.line + 1;
+    let cols = max(20, min((_ui.w - 2 * PAD - 6) / _cw, 400)); let rows = max(4, min((_ui.h - STRIP - 2 * PAD) / _ch, 250));
+    let had = _glass.gone; _glass.size(cols, rows); _gone += _glass.gone - had;
+    if _g != null { _g.cols = cols; _g.rows = rows; }
+    fresh_look();
+}
+fn zoom(n: i32) { _size = max(9, min(n, 32)); measure(); _ui.again = true; }
+fn say(s: str) { _note.clear(); _note.add(s); _note_at = time_ms(); _ui.soon(6000); }
+fn paint(whole: bool) {                          // the rows that have changed; whole: the window was wiped
+    let g = &_ui.g; let t = &_glass; let flash = _flash != 0 && time_ms() - _flash < 100; if !flash { _flash = 0; }
+    if _back > 0 { _back += t.gone - _gone; } _gone = t.gone; _back = max(0, min(_back, t.depth()));
+    let on = _page == Page.On && !t.hide && _back == 0; var lo = t.rows; var hi = -1;
+    for i in 0..t.rows {
+        let y = i - _back; var row: [400]Cell; var h: u32 = flash ? 9 : 17;
+        for x in 0..t.cols {
+            var c = t.at(y, x); c.spare = selected(y + t.gone, x) ? 1 : 0;
+            if on && y == t.y && x == t.x { c.spare |= _ui.focused ? (_on ? 2 : 0) : 4; }
+            row[x] = c;
+            h = (rotl(h, 5) ^ c.ch) * 0x9E3779B1 + ((c.fg as i32 | c.bg as i32 << 8 | c.fl as i32 << 16 | c.spare as i32 << 24) as u32);
+        }
+        if h == _seen[i] { continue; }
+        _seen[i] = h; lo = min(lo, i); hi = i;
+        paint_row(g, PAD, PAD + i * _ch, _ui.w, row[..t.cols], _size, _cw, _ch, flash);
+    }
+    let r = rect(_ui.w - 7, 2, 5, _ui.h - STRIP - 4); let all = t.rows + t.depth(); let bar = all * 4096 + _back;             // how far back we are
+    let moved = whole || bar != _bar || hi >= lo; _bar = bar;
+    if moved { g.fill(r.x - 1, 0, 8, _ui.h - STRIP, paper()); }
+    if moved && all > t.rows { let len = max(20, r.h * t.rows / all); g.round(r.x, r.y + (r.h - len) * (all - t.rows - _back) / (all - t.rows), r.w, len, 2, hexc(_back > 0 ? 0x857C9E : 0x3A3452)); }
+    t.changed = false;
+    if whole || !moved { return; }
+    if hi >= lo { _ui.show(rect(0, PAD + lo * _ch, _ui.w, (hi - lo + 1) * _ch)); }
+    _ui.show(rect(r.x - 1, 0, 8, _ui.h - STRIP));
+}
+// What goes on, in one line.
+fn state_line(sb: *StrBuf) {
+    let g = _g;
+    if g != null && g.move != Move.None { sb.add(g.move == Move.In ? "Putting " : "Getting "); sb.add(ui_path_name(g.name)); if g.size > 0 { format(sb, ", ", (g.moved as f64 * 100 / g.size) as i32, " %"); } return; }
+    if _note.len > 0 && time_ms() - _note_at < 6000 { sb.add(_note.str()); return; } _note.clear();
+    if _page == Page.Off { sb.add("Linux has switched itself off. Enter starts it again."); return; }
+    if g.stage != Stage.Shell && _known { sb.add("Linux is starting…"); return; }
+    if _known && !_used { sb.add("Try ls, cat /proc/cpuinfo, vi or top"); return; }
+    let s = g.b.t[1] as f64 * 4294.967296 + g.b.t[0] as f64 / 1000000; let m = (s / 60) as i32;
+    if m == 0 { sb.add("Linux is running"); return; }
+    sb.add("Up for "); if m >= 60 { format(sb, m / 60, " h "); } format(sb, m % 60, " min");
+}
+fn strip_text(whole: bool) {
+    let g = &_ui.g; var sb: StrBuf; state_line(&sb); let y = _ui.h - STRIP; let w = _ui.w - 340;
+    if whole || sb.str() != _strip.str() {
+        _strip.clear(); _strip.add(sb.str());
+        g.fill(0, y, w, STRIP, C_PANEL); g.fill(0, y, w, 1, C_LINE);
+        g.disc(17, y + STRIP / 2.0, 4.5, _page == Page.Off ? C_DIM : _g.move != Move.None ? C_ACCENT : C_GOOD);
+        g.text_fit(30, y + (STRIP + _ui.fnt.ascent - _ui.fnt.descent) / 2, _strip.str(), w - 36, _ui.fnt, C_INK);
+        if !whole { _ui.show(rect(0, y, w, STRIP)); }
+    }
+    sb.free();
+}
+fn running() {                                   // all of it
+    let ui = _ui; ui.clear(); let g = &ui.g; let y = ui.h - STRIP;
+    g.fill(0, 0, ui.w, y, paper()); fresh_look(); paint(true);
+    g.fill(0, y, ui.w, STRIP, C_PANEL); g.fill(0, y, ui.w, 1, C_LINE);
+    let on = _page == Page.On && _g.move == Move.None;
+    if ui.button_is(rect(ui.w - 336, y + 4, 118, 26), "Put a file in…", false, on) { _then = Then.PutIn; }
+    if ui.button_is(rect(ui.w - 212, y + 4, 126, 26), "Get a file out…", false, on) { _then = Then.GetOut; }
+    if ui.button(rect(ui.w - 80, y + 4, 74, 26), "More…") { _then = Then.More; }
+    strip_text(true);
+    if ui.my >= 0 && ui.my < y { ui.cursor(Cursor.Text); }
+    ui.done();
+}
+
+// ---- selection, clipboard ------------------------------------------------------------------------------
+var _sel: bool; var _ay: i32; var _ax: i32; var _by: i32; var _bx: i32;    // rows counted from the very first one
+var _dragging: i32;                              // 1 characters, 2 words, 3 rows
+fn ordered(ay: *i32, ax: *i32, by: *i32, bx: *i32) {
+    let swap = _by < _ay || (_by == _ay && _bx < _ax);
+    *ay = swap ? _by : _ay; *ax = swap ? _bx : _ax; *by = swap ? _ay : _by; *bx = swap ? _ax : _bx;
+}
+fn selected(r: i32, x: i32) -> bool {
+    if !_sel { return false; }
+    var a = 0; var b = 0; var c = 0; var d = 0; ordered(&a, &b, &c, &d);
+    return (r > a || (r == a && x >= b)) && (r < c || (r == c && x < d));
+}
+fn copy() {
+    var a = 0; var b = 0; var c = 0; var d = 0; ordered(&a, &b, &c, &d); var sb: StrBuf; let t = &_glass;
+    for r in a..=c {
+        let y = r - t.gone; if y < -t.depth() || y >= t.rows { continue; }
+        let start = sb.len; let to = r == c ? min(d, t.cols) : t.cols;
+        for x in (r == a ? b : 0)..to { let k = t.at(y, x).ch; if k != 0 { sb.add_char(k as i32); } }
+        if r < c || to == t.cols { while sb.len > start && sb.data[sb.len - 1] == ' ' { sb.len--; } }
+        if r < c { sb.add_byte(10); }
+    }
+    if sb.len > 0 { clip_set(sb.str()); } sb.free(); _sel = false;
+}
+fn paste() {
+    let s = clip_get(); var sb: StrBuf; var i = 0;
+    if _glass.bracket { sb.add("\x1b[200~"); }
+    while i < s.len { let c = s[i]; i++; if c == 13 && i < s.len && s[i] == 10 { continue; } if c == 10 { sb.add_byte(13); } else if c >= 32 || c == 9 || c == 13 { sb.add_byte(c); } }      // no hidden commands to the terminal
+    if _glass.bracket { sb.add("\x1b[201~"); }
+    type_it(sb.str()); sb.free(); if s.len > 0 { free(s); }
+}
+fn in_word(y: i32, x: i32) -> bool { let c = _glass.at(y, x).ch as i32; return c > 127 || is_alnum(c) || str_find_char("_-./~:?=&%+@", c, 0) >= 0; }
+fn mouse(e: *Event) {
+    let t = &_glass; let y = max(0, min((e.y - PAD) / _ch, t.rows - 1)) - _back; let x = max(0, min((e.x - PAD + _cw / 2) / _cw, t.cols));
+    if e.kind == Ev.Wheel { _wheel += e.button; let k = _wheel / 30; _wheel -= k * 30; _back = max(0, min(_back - k, t.depth())); return; }
+    if e.kind == Ev.MouseUp { _dragging = 0; return; }
+    if e.kind == Ev.MouseMove && _dragging == 1 {
+        if e.y < 0 { _back = min(_back + 1, t.depth()); } else if e.y > _ui.h - STRIP { _back = max(_back - 1, 0); }
+        _by = y + t.gone; _bx = x; _sel = _ay != _by || _ax != _bx;
+    }
+    if e.kind != Ev.MouseDown || e.button != 0 || e.y >= _ui.h - STRIP { return; }
+    _dragging = max(_ui.clicks, 1); _sel = _dragging > 1;
+    if (e.mods & Mod.Shift) != 0 && _dragging == 1 { _sel = true; } else { _ay = y + t.gone; _ax = x; }
+    _by = y + t.gone; _bx = x;
+    if _dragging == 2 {
+        var a = max(0, min((e.x - PAD) / _cw, t.cols - 1)); var b = a;
+        while a > 0 && in_word(y, a - 1) { a--; } while b < t.cols && in_word(y, b) { b++; }
+        _ax = a; _bx = max(b, a + 1);
+    }
+    if _dragging == 3 { _ax = 0; _bx = t.cols; }
+}
+
+// ---- the keyboard -----------------------------------------------------------------------------------------
+fn type_it(s: []u8) { if _page == Page.On && s.len > 0 { guest_type(_g, s); _back = 0; _used = true; } }
+fn arrow(c: str) { var sb: StrBuf; format(&sb, _glass.keys ? "\x1bO" : "\x1b[", c); type_it(sb.str()); sb.free(); }
+fn key(e: *Event) {
+    let k = e.key; let shift = (e.mods & Mod.Shift) != 0; let page = _glass.rows - 1;
+    let sign = e.ch >= 32 && (e.mods & Mod.Ctrl) != 0 && (e.mods & Mod.Alt) != 0;               // AltGr: writes @ or { on many keyboards
+    let ctrl = (e.mods & (Mod.Ctrl | Mod.Meta)) != 0 && !sign; let alt = (e.mods & Mod.Alt) != 0 && !ctrl && !sign;
+    if k >= Key.Shift && k <= Key.Meta { return; }
+    _on = true; _rest = time_ms();
+    if ctrl {
+        if k == 'c' && (_sel || shift) { if _sel { copy(); say("Copied"); } return; }
+        if k == 'v' { paste(); return; }
+        if k == '=' || k == '+' { zoom(_size + 1); return; } if k == '-' { zoom(_size - 1); return; } if k == '0' { zoom(15); return; }
+    }
+    if shift && k == Key.PageUp { _back = min(_back + page, _glass.depth()); return; }
+    if shift && k == Key.PageDown { _back = max(_back - page, 0); return; }
+    _sel = false;
+    if _page == Page.Off { if k == Key.Enter { _then = Then.Start; } return; }
+    match k {
+        Key.Up => arrow("A"), Key.Down => arrow("B"), Key.Right => arrow("C"), Key.Left => arrow("D"), Key.Home => arrow("H"), Key.End => arrow("F"),
+        Key.Insert => type_it("\x1b[2~"), Key.Delete => type_it("\x1b[3~"), Key.PageUp => type_it("\x1b[5~"), Key.PageDown => type_it("\x1b[6~"),
+        Key.Backspace => type_it("\x7f"), Key.Enter => type_it("\r"), Key.Escape => type_it("\x1b"), Key.Tab => type_it(shift ? "\x1b[Z" : "\t"),
+        else => {
+            if k >= Key.F1 && k <= Key.F1 + 11 { let f: [12]str = ["\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~", "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~"]; type_it(f[k - Key.F1]); return; }
+            var b: [5]u8; b[0] = 27;
+            if ctrl { if k >= 'a' && k <= 'z' || k >= '[' && k <= '_' { b[1] = k & 31; type_it(b[1..2]); } else if k == ' ' || k == '@' { b[1] = 0; type_it(b[1..2]); } return; }
+            if e.ch >= 32 { let n = utf8_put(&b[1], e.ch); type_it(b[alt ? 0 : 1..n + 1]); }
+        }
+    }
+}
+
+// ---- the page before ---------------------------------------------------------------------------------------
+fn picture(g: *Gfx, w: i32, h: i32) {            // a hill at night, and under it a lit den with a smaller one inside
+    for y in 0..h { g.fill(0, y, w, 1, mix(hexc(0x1B1838), hexc(0x4A3A6E), y * 255 / h)); }
+    for i in 0..40 { let r = (i * 2654435 + 977) % 1000; g.fill((i * 379 + 61) % w, r * h / 2600, 1, 1, with_alpha(0xFFFFFFFF, 90 + r % 120)); }
+    let k = h / 110.0; let x = w * 0.5; let y = h * 0.66; let far = w * 0.62;
+    g.disc(x - w * 0.36, h * 0.24, 9 * k, hexc(0xF6E3BC)); g.disc(x - w * 0.36 + 4 * k, h * 0.24 - 2 * k, 8 * k, hexc(0x272247));
+    g.disc(x, h * 0.4 + far, far, hexc(0x2C4A3E)); g.disc(x, h * 0.4 + far + 5 * k, far, hexc(0x4A3328));
+    for i in 0..24 { let a = (i - 12) * w / 26.0; let q = h * 0.4 + far - sqrt(max(far * far - a * a, 0.0)); g.line(x + a, q + 1, x + a + (i % 3 - 1) * 2 * k, q - 4 * k, 1.2 * k, hexc(0x3C6650)); }
+    den(g, x, y, 29 * k, 0);
+}
+fn den(g: *Gfx, x: f64, y: f64, r: f64, n: i32) {
+    g.disc(x, y, r * 1.12, hexc(0x33211C)); g.disc(x, y, r, hexc(n == 0 ? 0xC77A35 : n == 1 ? 0xE8A24A : 0xFFD88A));
+    if n < 2 { let s = r * 0.62; g.round((x - s) as i32, (y - s * 0.8) as i32, (2 * s) as i32, (1.5 * s) as i32, (s * 0.2) as i32, hexc(0x2A1E2E)); g.fill((x - s * 0.5) as i32, (y + s * 0.8) as i32, s as i32, max((s * 0.16) as i32, 1), hexc(0x2A1E2E)); den(g, x, y - s * 0.05, r * 0.36, n + 1); }
+}
+const ABOUT = "Burrow is a whole computer of its own, with another kind of processor: RISC-V. What runs on it is a real Linux, not one bit of it changed for this.";
+const WHERE = "Linux belongs to the thousands who write it and is not part of Lantern, so you fetch it yourself, once. It is free and small: 1.5 MB, from the project mini-rv32ima-images on GitHub.";
+fn step(y: i32, w: i32, n: str, s: str) -> i32 { _ui.g.disc(36, y + 9.0, 11, C_ACCENT); _ui.label_in(rect(25, y - 2, 22, 22), n, _ui.bold, 0xFFFFFFFF, 1); return max(_ui.para(58, y, w - 34, s, _ui.fnt, C_INK), y + 22) + 6; }
+var _hint: str; var _hint_bad: bool;
+fn before(w: i32) -> i32 {                       // → how high it is
+    let ui = _ui; let g = &ui.g; var y = 18; let head = font(21, Face.Bold);
+    g.text_fit(24, y + head.ascent, "A smaller computer inside this one", w, head, C_INK); y += 36;
+    y = ui.para(24, y, w, ABOUT, ui.fnt, C_INK) + 8; y = ui.para(24, y, w, WHERE, ui.fnt, C_INK) + 14;
+    y = step(y, w, "1", "Copy this address and open it in a new tab of your browser. The download begins by itself.");
+    let b = "Copy the address"; let bw = ui.bold.width(b) + 28;
+    g.round(58, y, w - 34 - bw - 8, 30, 6, C_PANEL); g.text_fit(68, y + 20, LINUX_AT, w - 34 - bw - 28, ui.mono, C_INK);
+    if ui.button_is(rect(24 + w - bw, y, bw, 30), b, true, true) { _then = Then.Copy; } y += 44;
+    y = step(y, w, "2", "Drop the file here, just as it came. Burrow unpacks it, makes sure that it is the right one, and keeps it in your files. From then on Linux starts at once.");
+    if ui.button(rect(58, y, 128, 30), "Choose the file…") { _then = Then.Choose; } y += 42;
+    if _hint.len > 0 { y = ui.para(24, y, w, _hint, ui.bold, _hint_bad ? C_BAD : C_ACCENT_DARK) + 8; }
+    return y + 6;
+}
+var _top: i32; var _high: i32;
+fn needing() {
+    let ui = _ui; ui.clear(); let band = ui.h < 420 ? 0 : 110; let r = rect(0, band, ui.w, ui.h - band); let g = &ui.g;
+    if band > 0 { let old = g.push_clip(rect(0, 0, ui.w, band)); picture(g, ui.w, band); g.clip = old; }
+    let old = ui.scroll_begin(r, _high, &_top); let was = _high;
+    _high = before(ui.w - 48 - (_high > r.h ? 10 : 0)); ui.scroll_end(old);
+    if _high != was { ui.again = true; }
+    ui.done();
+}
+
+// ---- a kernel comes ------------------------------------------------------------------------------------------
+// raw: the file as it came, k: what is in it. Keeps the smaller one.
+fn keep_kernel(raw: []u8, k: []u8) {
+    file_mkdir(LINUX_DIR); let r = file_write(LINUX_FILE, raw.len > 0 && raw.len < k.len ? raw : k);
+    if r < 0 { ui_tell(_ui, "Linux could not be kept", ui_error(r)); }
+    file_remove(NAP_FILE);
+}
+fn offer(path: str) -> bool {                    // a file that may be one. true: it is used
+    let k = kernel_read(path); if k.len == 0 { _hint = "There is no Linux for this machine in that file. It should be the zip file from the address above, or the file Image out of it."; _hint_bad = true; return false; }
+    let what = kernel_what(k);
+    if what == Kernel.Other && path != LINUX_FILE && ui_ask(_ui, "This is another Linux", "It is not the one that was tried with Burrow, or it was changed on the way. It can do no harm outside of its own small computer, but it may not start.", "Try it|Leave it") != 0 { free(k); return false; }
+    if _g != null { guest_free(_g); _g = null; }
+    if _kernel.len > 0 { free(_kernel); }
+    _kernel = k; _known = what == Kernel.Known;
+    if path != LINUX_FILE { var err = 0; let raw = file_read(path, &err); keep_kernel(raw, k); if err >= 0 { free(raw); } }
+    return true;
+}
+fn begin() {                                     // switches the machine on, or wakes it
+    _glass.wipe(); _back = 0; _sel = false; _strip.clear();
+    if _g == null { _g = guest_new(_kernel, _known, false); if _g == null { _page = Page.Need; _hint = "There is not enough memory for another computer. Close some programs and try again."; _hint_bad = true; return; } } else { guest_boot(_g); }
+    _page = Page.On; measure();
+    if file_exists(NAP_FILE) {
+        var told = 0;
+        if nap_load(_g.b, &_glass, &told) { guest_woke(_g); _g.told = told; _used = true; measure(); say("Linux goes on where it was"); }
+        else { file_remove(NAP_FILE); _glass.wipe(); measure(); guest_boot(_g); say("The sleeping Linux could not be woken, so it starts anew"); }
+    }
+    _ui.again = true;
+}
+fn dropped(p: str) {                             // a file from the computer around us, now at p
+    if _page == Page.Need { if offer(p) { begin(); } file_remove(p); return; }
+    put_in(p); file_remove(p);
+}
+
+// ---- files in and out ------------------------------------------------------------------------------------------
+const BUSY = "Files go through the command line of Linux, and that is taken. Leave the program that runs there, or the line you are typing, and try again.";
+fn put_in(p: str) {
+    var st: Stat; if file_stat(p, &st) < 0 { return; }
+    if st.size > FILE_MOST { ui_tell(_ui, "That is too large", "Linux keeps its files in its memory here, so 24 MB is the most it takes."); return; }
+    if _page != Page.On || !guest_prompt(_g) { ui_tell(_ui, "Linux is busy", BUSY); return; }
+    var err = 0; let d = file_read(p, &err); if err < 0 { ui_tell(_ui, "The file can't be read", ui_error(err)); return; }
+    guest_put(_g, ui_path_name(p), d); free(d); _used = true; _was = Move.In;
+}
+fn get_out() {
+    if _page != Page.On || !guest_prompt(_g) { ui_tell(_ui, "Linux is busy", BUSY); return; }
+    var t: TextField;
+    if ui_prompt(_ui, "Get a file out", "Its name in Linux, as ls shows it, or with its path", &t, "Get it") { let s = str_trim(t.text()); if s.len > 0 && guest_prompt(_g) { guest_get(_g, s); _was = Move.Out; } }
+    t.buf.free();
+}
+var _was: Move;                                  // a file was on its way
+fn arrived() {
+    if _was == Move.None || _g.move != Move.None { return; }
+    var sb: StrBuf; let g = _g; let n = ui_path_name(g.name);
+    if _was == Move.In { format(&sb, n, g.moved < g.size ? " did not get in" : " is in Linux now"); }
+    else if g.bad { format(&sb, "Linux has no file ", g.name, ", or can't read it"); }
+    else { file_mkdir("/home/Downloads"); let p = ui_path_free("/home/Downloads", n); let r = file_write(p, g.data.items()); if r < 0 { sb.add(ui_error(r)); } else { format(&sb, ui_path_name(p), " is in Downloads now"); } free(p); }
+    say(sb.str()); sb.free(); _was = Move.None; _ui.again = true;
+}
+
+// ---- the menu, and closing ----------------------------------------------------------------------------------------
+fn asleep() -> bool {                            // false: it did not work
+    if _g.move != Move.None { ui_tell(_ui, "Not now", "A file is on its way. Wait until it has arrived."); return false; }
+    say("Putting it to sleep…"); strip_text(false);
+    let r = nap_save(_g.b, &_glass, _g.told); _note.clear();
+    if r < 0 { ui_tell(_ui, "Linux could not be put to sleep", ui_error(r)); return false; }
+    return true;
+}
+fn menu() {
+    let on = _page == Page.On; var sb: StrBuf;
+    format(&sb, _sel ? "" : "~", "Copy\tCtrl+C\n", on ? "" : "~", "Paste\tCtrl+V\n-\nBigger\tCtrl++\nSmaller\tCtrl+-\n-\n", on ? "" : "~", "Tell Linux the size of the window\n", on ? "" : "~", "Send Ctrl+W\n", on ? "" : "~", "Send Ctrl+N\n", on ? "" : "~", "Send Ctrl+T\n-\n",
+        on ? "" : "~", "Sleep and close\n", on ? "Start anew" : "Switch on", "\n", on ? "" : "~", "Switch off\nTake another Linux…");
+    let t = ui_menu(_ui, _ui.mx, _ui.my, sb.str());
+    match t {
+        "Copy" => copy(), "Paste" => paste(), "Bigger" => zoom(_size + 1), "Smaller" => zoom(_size - 1),
+        "Tell Linux the size of the window" => { var c: StrBuf; format(&c, "stty cols ", _glass.cols, " rows ", _glass.rows, "\r"); type_it(c.str()); c.free(); }
+        "Send Ctrl+W" => type_it("\x17"), "Send Ctrl+N" => type_it("\x0e"), "Send Ctrl+T" => type_it("\x14"),
+        "Sleep and close" => { if asleep() { _then = Then.Close; } }
+        "Start anew", "Switch on" => { if !on || !_used || ui_ask(_ui, "Start Linux anew?", "It keeps its files in its memory. What you made there is lost.", "Start anew|Go on") == 0 { off(); _used = false; begin(); } }
+        "Switch off" => { if !_used || ui_ask(_ui, "Switch Linux off?", "It keeps its files in its memory. What you made there is lost.", "Switch off|Go on") == 0 { off(); _g.b.power = Power.Off; } }
+        "Take another Linux…" => { let p = ui_open_file(_ui, "Another Linux", "/home/Downloads", ""); if p.len > 0 { if offer(p) { _used = false; begin(); } else if _hint.len > 0 { ui_tell(_ui, "That is no Linux for this machine", "It should be a kernel for RISC-V with 32 bits and without memory management, or a zip file with one."); _hint = ""; } free(p); } }
+        else => {}
+    }
+    sb.free(); _ui.again = true;
+}
+fn may_close() -> bool {
+    if _page != Page.On || !_used { return true; }
+    let r = ui_ask(_ui, "Close Burrow?", "Linux keeps its files in its memory. It can sleep in a file until you open Burrow again, and then go on exactly here.", "Sleep|Switch off|Go on");
+    if r == 0 { return asleep(); }
+    if r == 1 { off(); return true; }
+    return false;
+}
+
+fn off() { file_remove(NAP_FILE); }                // what slept is not to come back
+
+// ---- the loop ---------------------------------------------------------------------------------------------------------
+fn work(ms: i32) {                               // lets Linux run and takes what it prints
+    let g = _g; if _page != Page.On { return; }
+    guest_run(g, ms);
+    if g.out.len > 0 { _glass.feed(g.out.str()); g.out.clear(); }
+    if _glass.reply.len > 0 { guest_type(g, _glass.reply.str()); _glass.reply.clear(); }
+    if _glass.bell { _glass.bell = false; _flash = time_ms(); _ui.soon(110); }
+    if g.b.power != Power.On { off(); }
+    if g.b.power == Power.Restart { guest_boot(g); _glass.reset(); _glass.feed("\r\n"); }
+    if g.b.power == Power.Off { _page = Page.Off; _used = false; _ui.again = true; }
+    arrived();
+}
+fn idle() -> i32 { work(8); return _page == Page.On ? max(guest_rest(_g), 1) : -1; }              // while a menu is open
+fn afterwards() -> bool {                        // false: the window closes
+    let t = _then; _then = Then.Nothing; if t == Then.Nothing { return true; }
+    _ui.eat(); _ui.press = false; _ui.release = false; _ui.again = true;
+    match t {
+        Then.More => menu(),
+        Then.PutIn => { let p = ui_open_file(_ui, "Put a file into Linux", "/home", ""); if p.len > 0 { put_in(p); free(p); } }
+        Then.GetOut => get_out(),
+        Then.Copy => { clip_set(LINUX_AT); _hint = "The address is on your clipboard. Paste it into a new tab of your browser."; _hint_bad = false; }
+        Then.Choose => { if host_ask(3) < 0 { ui_tell(_ui, "That can't be done here", "The computer around Lantern gives no files."); } }
+        Then.Start => begin(), Then.Close => return false,
+        else => {}
+    }
+    if _then == Then.Close { return false; }
+    return true;
+}
+fn look_around() {                               // was it dropped on the wall, or brought here some other way?
+    var p = ""; let k = kernel_find(&p); if k.len == 0 { return; }
+    let known = kernel_what(k) == Kernel.Known; free(k);
+    if known && offer(p) { begin(); } free(p);
+}
+fn main(args: []str) -> i32 {
+    if args.len == 2 && args[0] == "-c" { return alone(args[1]); }
+    _size = 15; let f = font(_size, Face.Mono); var room: [2]i32; sys(48, &room);                  // 80 columns, 25 rows: what Linux takes a serial line for
+    let ui = ui_open("Burrow", min(f.glyph('m').adv * 80 + 2 * PAD + 6, room[0] - 4), min((f.line + 1) * 25 + 2 * PAD + STRIP, room[1] - 34), WinFlag.Resizable | WinFlag.Drops | WinFlag.Centred);
+    _ui = ui; ui.keep_open = true; ui.focused = true; ui.idle = idle; _on = true; _rest = time_ms(); _page = Page.Need;
+    measure(); file_watch(0, "/home/Downloads");
+    if args.len > 0 && offer(args[0]) || args.len == 0 && file_exists(LINUX_FILE) && offer(LINUX_FILE) { begin(); } else { look_around(); }
+    var take: UiTake; var last = 0;
+    loop {
+        var ms = -1;
+        if _page == Page.On { ms = guest_rest(_g); let left = 16 - (time_ms() - last); if ms == 0 { work(max(left, 4)); } }
+        if _page == Page.Need { needing(); }
+        else if !ui.timeout || ui.again { running(); }
+        else if _glass.changed || _flash != 0 { paint(false); strip_text(false); last = time_ms(); }
+        else if time_ms() - last > 1000 { strip_text(false); last = time_ms(); }
+        if !afterwards() { break; }
+        if _page == Page.On && ms >= 0 { ms = guest_rest(_g); }
+        if !ui.next_in(ms) { break; }
+        let e = &ui.ev; ui.timeout = ui.timeout || e.kind == Ev.Timer || e.kind == Ev.KeyDown || e.kind == Ev.KeyUp;                 // these don't concern the buttons
+        if _page != Page.Need {
+            match e.kind {
+                Ev.KeyDown => key(e),
+                Ev.MouseDown, Ev.MouseUp, Ev.MouseMove, Ev.Wheel => { if ui.right && e.y < ui.h - STRIP { ui.right = false; menu(); } else { mouse(e); } }
+                Ev.Resize, Ev.Paint => measure(),
+                Ev.Focus => { _on = true; _rest = time_ms(); ui.timer(530); } Ev.Blur => { ui.timer(0); _on = true; }
+                Ev.Timer => { _on = !_on; if time_ms() - _rest > 20000 { ui.timer(0); _on = true; } _glass.changed = true; }
+                else => {}
+            }
+            if _page == Page.On { work(12); }
+        } else if e.kind == Ev.Files { look_around(); }
+        if e.kind == Ev.DropFile { if ui_take(&take, LINUX_DIR) { if take.last.len > 0 { dropped(take.last); } take = UiTake {}; } else { ui.soon(100); } }
+        if e.kind == Ev.Close { if may_close() { break; } ui.again = true; }
+        ui_unsaved(_page == Page.On && _used);
+    }
+    ui_unsaved(false);
+    return 0;
+}
