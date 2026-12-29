@@ -305,5 +305,5 @@ second, ends the connection; so do 20 seconds in which the browsers don't hear e
 turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`. Tin Can writes a file only after a yes, beside what is in `/home/Downloads`, up to 16 MB if there is room, and doesn't open it.
 
 **Games** use `lib/pair.tlw`: both sides run the same steps, and only keys are sent. A key counts some steps later (3 to 18 of 1/60 s, by the length of the way), a side that has not heard the
-other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster is the example. The tests join whole machines: `tests/os/wire*.test.js`,
+other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster and Switchback are the examples; Tin Can names the game in its question. The tests join whole machines: `tests/os/wire*.test.js`,
 with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari.
