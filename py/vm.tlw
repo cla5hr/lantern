@@ -12,7 +12,8 @@ var _ground: Func; var _no_code: Code; var vm_builtins: *Dict; var vm_poll: fn()
 fn frame_f(fp: *V) -> *Func { return *(fp - 4) as *Func; }
 fn frame_up(fp: *V) -> *V { return ((*(fp - 2)) as i32 & -4) as *V; }
 fn vm_top() -> *V { return vm_fp + frame_f(vm_fp).code.regs; }
-fn _scan_top() -> *V { return vm_top() + 270; }       // for the collector: arguments may stand above the frame already
+var _above: i32;                                  // arguments of a call that is being prepared stand above the frame: the collector looks at so many more
+fn _scan_top() -> *V { return vm_top() + _above; }
 fn vm_init() {
     vm_stack = rt_pages(_STACK * 4 + 4096) as *V; mem_hint(vm_stack as *u8, _STACK * 4 + 4096, 1);
     vm_limit = vm_stack + (_STACK - 600);
@@ -101,11 +102,11 @@ fn bail_exc() { if _guard != 0 { _pending = true; _bail(); } }          // leave
 fn _clean() { busy_reset(); vm_runs = 1; if gc_off == 0 { gc_tidy(); } }
 fn _after() -> V {
     if !_pending { vm_exc = _nomem; (_nomem as *Exc).tb = null; (_nomem as *Exc).ctx = null; (_nomem as *Exc).attrs = null; }
-    _pending = false; _clean();
+    _pending = false; _above = 0; _clean();
     var fp = vm_fp;                               // the native code between the frames is gone
     loop { let up = frame_up(fp); if up == null || frame_up(up) == null { break; } fp[-2] = (fp[-2] as i32 & ~Fr.Entry) as V; fp = up; }
     if !_unwind() { return null; }
-    _forget_above(); return guard(null, _first, _after);
+    return guard(null, _first, _after);
 }
 fn _first(x: *void) -> V { return _loop(); }
 // Runs the frame at vm_fp from vm_ip on, until it returns. null: exception
@@ -168,7 +169,8 @@ fn _missing(f: *Func, p: *V, from: i32, to: i32, what: str) -> V {
     return err(&x_type);
 }
 // Puts n arguments that stand at p (the last names.n are named) where the function expects its parameters. false: exception
-fn _bind_args(f: *Func, p: *V, n: i32, names: *Tup) -> bool {
+fn _bind_args(f: *Func, p: *V, n: i32, names: *Tup) -> bool { _above = 270; let ok = _bind_in(f, p, n, names); _above = 0; return ok; }
+fn _bind_in(f: *Func, p: *V, n: i32, names: *Tup) -> bool {
     let c = f.code; let nk = names == null ? 0 : names.n; let np = n - nk; let vars = tup(c.vars);
     var buf: [12]V; var kv: *V = &buf[0]; var keep: *Tup = null;
     if nk > 12 { keep = tup_new(nk); kv = tup(keep); }
@@ -261,10 +263,10 @@ fn _shy(x: *Native) -> bool { return x.owner == &ty_list || x.owner == &ty_dict 
 
 // ---- calling ------------------------------------------------------------------------------------------------------------------------------------------
 fn _gen_new(f: *Func, p: *V) -> V {               // its arguments stand at p
-    let c = f.code; let g = new_ob(&ty_gen, K.Gen, sizeof(Gen)) as *Gen;
+    _above = 270; let c = f.code; let g = new_ob(&ty_gen, K.Gen, sizeof(Gen)) as *Gen;
     g.f = f as V; g.ip = c.ops;
     let a = arr_new(c.regs); let n = c.args + c.kwonly + ((c.fl & Cf.Star) != 0 ? 1 : 0) + ((c.fl & Cf.Kw) != 0 ? 1 : 0);
-    memcopy(arr(a), p, n * 4); g.regs = a;
+    memcopy(arr(a), p, n * 4); g.regs = a; _above = 0;
     return g as V;
 }
 fn _too_deep_now() -> bool { too_deep(""); return false; }
@@ -843,12 +845,11 @@ var vm_show: fn(V) -> bool;                       // the prompt: shows the value
 
 // ---- one instruction, the careful way --------------------------------------------------------------------------------------------------------------------------------
 var vm_ret: V;                                    // what the loop returns when it is over
-fn _forget_above() { let p = vm_top(); memfill32(p as *u32, 0, 280); }        // what calls that are over have left there would keep things alive
 fn _failed() -> *u32 { if _unwind() { return vm_ip; } vm_ret = null; return null; }
 // Does the instruction at ip0, whatever it is. → the next one; null: the loop is over. fuel < 0: only looks whether somebody wants something
 fn _slow(ip0: *u32, fuel: i32) -> *u32 {
     var ip = ip0; let fp = vm_fp as *u8; vm_ip = ip;
-    if fuel < 0 { vm_paced = true; _forget_above(); return vm_poll() ? ip : _failed(); }
+    if fuel < 0 { vm_paced = true; return vm_poll() ? ip : _failed(); }
     loop {
         let w = *ip;
         match (w & 255) as i32 {
@@ -1140,7 +1141,7 @@ fn _slow(ip0: *u32, fuel: i32) -> *u32 {
                         let x = f as *Native;
                         if x.plain && n >= x.lo && n <= x.hi && (x.owner == null || (w & 255) as i32 == B.CallM && p[4] != null && is_a(p[4], x.owner)) {
                             for var i = n; i < x.hi; i++ { p[4 + i] = null; }
-                            let v = x.f(slice_of(p + 4, x.hi));
+                            let v = x.f(slice_of(p + 4, x.hi)); p[4] = null;
                             if v == null { break; }
                             *rc(fp, w) = v; ip += 1;
                             return ip;
@@ -1171,6 +1172,7 @@ fn _slow(ip0: *u32, fuel: i32) -> *u32 {
             B.Ret, B.RetNone => {
                 var v = (w & 255) as i32 == B.Ret ? *ra(fp, w) : &ob_none;
                 let link = *((fp as *V) - 2) as i32;
+                let end = fp as *V + (*((fp as *V) - 4) as *Func).code.nlocals; for var q = fp as *V; q < end; q += 1 { *q = null; }
                 if (link & 3) != 0 {
                     if (link & Fr.Make) != 0 { if v != &ob_none { format(eb(), "__init__() should return None, not '", tname(v), "'"); err(&x_type); break; } v = *((fp as *V) - 1); }
                     if (link & Fr.Entry) != 0 {
@@ -1348,6 +1350,7 @@ fn _loop() -> V {
                 let link = *((fp as *V) - 2) as i32;
                 if (link & 3) == 0 {
                     let v = (w & 255) as i32 == B.Ret ? *ra(fp, w) : &ob_none;
+                    let end = fp as *V + (*((fp as *V) - 4) as *Func).code.nlocals; for var q = fp as *V; q < end; q += 1 { *q = null; }     // nothing lives on in a place nobody uses
                     ip = *((fp as *V) - 3) as *u32; fp = link as *u8; vm_fp = fp as *V; vm_depth--;
                     *rc(fp, *ip) = v; ip += 1; continue;
                 }
