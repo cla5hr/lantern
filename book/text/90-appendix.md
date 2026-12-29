@@ -164,20 +164,20 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 @html </div>
 
 @plain app-shell All commands of the terminal
-> Fifty-eight little programs, and what the shell can do by itself. `help NAME` tells more about each.
+> Fifty-eight programs and the shell. `help NAME` tells more.
 
 @html <div class="cols">
 
 | Command | What it does |
 |---|---|
 | `ls` | lists a directory |
-| `cd` | goes to a directory; .. is the one above, ~ is /home |
+| `cd` | goes to one; .. is above, ~ is /home |
 | `pwd` | where am I? |
 | `tree` | a directory and all below it |
 | `cat` | shows files (-n with line numbers) |
 | `more` | shows a long text page by page |
 | `head` | the first lines |
-| `tail` | the last lines (-f follows a growing file) |
+| `tail` | the last lines (-f: goes on) |
 | `hex` | the bytes of a file |
 | `cp` | copies (-r whole directories) |
 | `mv` | moves or renames |
@@ -191,7 +191,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `unpack` | takes them out again |
 | `bring` | gets files from your own computer |
 | `give` | saves files on your own computer |
-| `share` | puts a file into a link and the link on the clipboard |
+| `share` | puts a file into a link |
 | `df` | how full are the disks? |
 | `grep` | finds lines |
 | `sort` | sorts lines (-n by number) |
@@ -217,9 +217,9 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `sh` | runs a script |
 | `tlw` | compiles and runs Tallow programs |
 | `cc` | compiles and runs C programs |
-| `python` | runs Python programs, or asks for a line |
+| `python` | runs Python programs |
 | `flit` | runs JavaScript |
-| `linux` | runs one command in Linux, if you have fetched it |
+| `linux` | runs one command in Linux |
 | `help` | shows these pages |
 | `shell` | how commands work together |
 | `jobs` | programs in the background |
