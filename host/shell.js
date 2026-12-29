@@ -496,26 +496,28 @@ function start(cfg) {
   });
   // Game controllers: the browser wants to be asked how they stand. The machine is told when something changes, and as long as
   // something is held or leans (os/joy.tlw makes keys and a pointer of it).
-  var sticks = {}, told = null, watching = false;
+  var sticks = {}, told = null, watching = false, due = false;
+  function nextSticks() { if (!due) { due = true; window.requestAnimationFrame(function () { due = false; watchSticks(); }); } } // once for a picture, however often it is called
   function lean(v) { var a = Math.abs(v || 0); return a < 0.16 ? 0 : Math.round(Math.min(1, (a - 0.16) / 0.8) * 127) * (v < 0 ? -1 : 1); } // no stick rests exactly in the middle
   function watchSticks() {
-    var list = navigator.getGamepads(), any = false, i, j, g, b, c, a, v, s, here = !document.hidden && (!document.hasFocus || document.hasFocus()) && !(hole && document.activeElement === hole.frame);
+    var list = navigator.getGamepads(), any = false, i, j, g, b, c, a, v, s, use, here = !document.hidden && (!document.hasFocus || document.hasFocus()) && !(hole && document.activeElement === hole.frame);
     if (told !== machine) { told = machine; sticks = {}; } // it has started again and knows nothing
     for (i = 0; machine && i < 4; i++) {
       g = list[i]; s = sticks[i];
       if (!g || !g.connected) { if (s) { send(12, i, 0, 0); delete sticks[i]; } continue; }
-      any = true; b = 0; c = 0;
+      any = true; b = 0; c = 0; use = s ? s[3] : 15;
+      if (!s && g.mapping !== 'standard') for (j = 0; j < 4; j++) if (Math.abs(g.axes[j]) > 0.9) use &= ~(1 << j); // of a make that the browser doesn't know: a pedal or a trigger that rests at one end is no stick
       a = i | 256 | (/054c|playstation|dualshock|dualsense/i.test(g.id) ? 16 : /057e|nintendo|joy-con/i.test(g.id) ? 32 : 0);
       if (here) {
         for (j = 0; j < 17 && j < g.buttons.length; j++) { v = g.buttons[j]; if (v.pressed || v.value > 0.5) b |= 1 << j; if (j === 6 || j === 7) b |= Math.round(Math.min(1, v.value || 0) * 127) << (j === 6 ? 17 : 24); }
-        for (j = 0; j < 4; j++) c |= (lean(g.axes[j]) & 255) << j * 8;
+        for (j = 0; j < 4; j++) if (use >> j & 1) c |= (lean(g.axes[j]) & 255) << j * 8;
       }
-      if (!s || s[0] !== a || s[1] !== b || s[2] !== c || b || c) { if (b && !(s && s[1])) sound.unlock(); send(12, a, b, c); sticks[i] = [a, b, c]; }
+      if (!s || s[0] !== a || s[1] !== b || s[2] !== c || b || c) { if (b && !(s && s[1])) sound.unlock(); send(12, a, b, c); sticks[i] = [a, b, c, use]; }
     }
-    watching = any || !machine; if (watching) window.requestAnimationFrame(watchSticks);
+    watching = any || !machine; if (watching) nextSticks();
   }
   if (navigator.getGamepads) {
-    window.addEventListener('gamepadconnected', function () { if (!watching) { watching = true; window.requestAnimationFrame(watchSticks); } });
+    window.addEventListener('gamepadconnected', function () { if (!watching) { watching = true; nextSticks(); } });
     document.addEventListener('visibilitychange', function () { if (document.hidden && watching) watchSticks(); }); // no pictures are drawn in the background, so let go now
   }
   var sizing = null;

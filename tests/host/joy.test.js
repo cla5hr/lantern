@@ -21,7 +21,11 @@ async function main() {
   b.sticks[2] = stick('DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)', [0, 0, 0.58, 0]); await wait(40); g = news(); check('a second one has its own place and make', g[0], [2 | 256 | 16, 0, 67 << 16]);
   b.sticks[2] = null; await wait(60); check('unplugged', news().slice(-1), [[2, 0, 0]]);
   b.sticks[0] = stick('Xbox', null, { 1: 1 }); await wait(40); news(); t.doc.hidden = true; t.fire(t.doc, 'visibilitychange', {}); check('another tab in front: let go', news(), [[256, 0, 0]]); await wait(60); check('and quiet', news(), []); t.doc.hidden = false; await wait(60); check('back again', news().length > 0, true);
+  var asks = 0, nav = t.nav.getGamepads; t.nav.getGamepads = function () { asks++; return nav(); };
+  for (var i = 0; i < 12; i++) { t.doc.hidden = i % 2 === 0; t.fire(t.doc, 'visibilitychange', {}); await wait(20); } asks = 0; await wait(400); check('after many other tabs: still asked once for a picture', asks > 5 && asks < 30, true);
   b.sticks[0] = null; await wait(60); news(); await wait(60); check('none left', news(), []);
+  b.sticks[1] = stick('Some old stick with a throttle', [0, 0, -1, 1]); b.sticks[1].mapping = ''; t.fire(t.win, 'gamepadconnected', {}); await wait(60); check('one the browser does not know: what rests at an end is no stick', news(), [[257, 0, 0]]);
+  b.sticks[1] = stick('Some old stick with a throttle', [1, 0, -0.5, 1]); b.sticks[1].mapping = ''; await wait(40); check('its real stick works', news()[0], [257, 0, 127]); b.sticks[1] = null; await wait(60); news();
   t.close(); console.log('controllers in the page: ' + good + ' of ' + (good + bad) + ' checks passed'); process.exit(bad ? 1 : 0);
 }
 main();

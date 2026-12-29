@@ -29,7 +29,7 @@ function source() {
   return out + '</body>\n</html>\n';
 }
 if (file) visit = guest.begin(file);
-var app = require('./app.js').create(window);          // installed, or able to be
+var app = require('./app.js').create(window, visit);        // installed, or able to be
 var k = data('kernel'), system = require('./inflate.js').inflate(data('system'), info.systemBytes);
 // The other Lantern (host/wire.js). Not in a visit, and nothing happens before the user wants it. Browsers without WebRTC, and Moth: it says so.
 var wire = visit ? null : require('./wire.js').create({ RTC: typeof RTCPeerConnection === 'function' ? RTCPeerConnection : null, base: link.base(window.location), now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); } });

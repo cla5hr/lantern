@@ -50,6 +50,7 @@ function Tab(browser, href, session) {
   Object.defineProperty(win, 'sessionStorage', { get: function () { if (browser.without.session) throw new Error('SecurityError'); return storage(self.session, self.touched, 'sessionStorage'); } });
   lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function () { return database(browser); } }; });
   var nav = { clipboard: { writeText: function (t) { reach('clipboard ' + t); return Promise.resolve(); } } };
+  this.nav = nav; if (browser.persist) nav.storage = { persist: function () { reach('persist'); return Promise.resolve(true); } };
   if (browser.sticks) nav.getGamepads = function () { return browser.sticks; };
   lazy(nav, 'locks', function () { return { request: function (n, o, f) { return new Promise(function (yes) { setTimeout(function () { if (browser.held[n]) { f(null); yes(); return; } browser.held[n] = self; Promise.resolve(f({})).then(yes); }, 0); }); } }; });
   function Channel(name) { this.name = name; this.onmessage = null; this.tab = self; browser.ears.push(this); }

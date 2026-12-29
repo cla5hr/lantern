@@ -149,7 +149,7 @@ if (require.main === module) {
   if (o['new-key']) {
     file = o['new-key'];
     i = path.relative(fs.realpathSync(ROOT), path.join(fs.realpathSync(path.dirname(file)), path.basename(file)));
-    if (i.slice(0, 2) !== '..' && !path.isAbsolute(i)) { console.error('Not inside the project: it could end up in public with it. Choose another folder.'); process.exit(1); }
+    if (!/^\.\.[\\\/]/.test(i) && !path.isAbsolute(i)) { console.error('Not inside the project: it could end up in public with it. Choose another folder.'); process.exit(1); }
     if (fs.existsSync(file)) { console.error('There is a file with this name already, perhaps the key itself. Nothing was written.'); process.exit(1); }
     fs.writeFileSync(file, newKey('Lantern'), { flag: 'wx', mode: 0o600 });
     console.log(file + '\nThis is the key for the app. Keep it, and a second copy somewhere else, and show it to nobody:\n  * lost: phones that have the app can never be given a newer one;\n  * stolen: somebody else could make one that they take for yours.'); process.exit(0);

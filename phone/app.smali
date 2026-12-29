@@ -17,7 +17,8 @@
 .field port:Landroid/webkit/WebMessagePort;        # the channel to the page that is there now
 .field asked:Landroid/webkit/ValueCallback;        # the page waits for files
 .field out:Ljava/io/OutputStream;                  # a file that the page is saving
-.field rest:Ljava/lang/String;                     # what comes after the address at the next start: a link, or "?small"
+.field home:Ljava/lang/String;                     # the address of the page: ours, with "?small" behind it if it died while somebody was looking
+.field rest:Ljava/lang/String;                     # what comes after it at the next start: a link
 .field front:Z                                     # somebody can see us
 .field deaths:I                                    # how often the page died while somebody was looking
 .field presses:I
@@ -39,6 +40,8 @@
     invoke-virtual {v0, v1}, Landroid/view/View;->setBackgroundColor(I)V
     invoke-virtual {v0, p0}, Landroid/view/View;->setOnApplyWindowInsetsListener(Landroid/view/View$OnApplyWindowInsetsListener;)V
     invoke-virtual {p0, v0}, Landroid/app/Activity;->setContentView(Landroid/view/View;)V
+    const-string v0, "https://lantern.localhost/"
+    iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->home:Ljava/lang/String;
     # A window that the system makes again after a while brings its old link along: that one has been dealt with.
     const-string v0, ""
     if-nez p1, :old
@@ -95,7 +98,7 @@
 
 # ---- the page -------------------------------------------------------------------------------------------------------------
 
-# A new web view with our page, and "rest" behind its address.
+# A new web view with our page, and "rest" behind its address. After too many deaths only words; who comes back later gets another try.
 .method begin()V
     .locals 5
     iget-object v0, p0, Lio/github/cla5hr/lantern/Main;->frame:Landroid/widget/FrameLayout;
@@ -105,6 +108,8 @@
     if-lt v1, v2, :go
     const-string v1, "Lantern has stopped several times. This device may not have enough memory for it. Close other apps, then start Lantern again."
     invoke-virtual {p0, v1}, Lio/github/cla5hr/lantern/Main;->say(Ljava/lang/String;)V
+    const/4 v2, 0x0
+    iput v2, p0, Lio/github/cla5hr/lantern/Main;->deaths:I
     return-void
     :go
     :try
@@ -136,7 +141,7 @@
     iget-object v2, p0, Lio/github/cla5hr/lantern/Main;->rest:Ljava/lang/String;
     const-string v3, ""
     iput-object v3, p0, Lio/github/cla5hr/lantern/Main;->rest:Ljava/lang/String;
-    const-string v3, "https://lantern.localhost/"
+    iget-object v3, p0, Lio/github/cla5hr/lantern/Main;->home:Ljava/lang/String;
     invoke-virtual {v3, v2}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
     move-result-object v2
     invoke-virtual {v1, v2}, Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;)V
@@ -229,13 +234,15 @@
     iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->web:Landroid/webkit/WebView;
     iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->asked:Landroid/webkit/ValueCallback;
     invoke-virtual {p0}, Lio/github/cla5hr/lantern/Main;->left()V
+    const-string v0, "https://lantern.localhost/"
+    iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->home:Ljava/lang/String;
     iget-boolean v0, p0, Lio/github/cla5hr/lantern/Main;->front:Z
     if-eqz v0, :done
     iget v0, p0, Lio/github/cla5hr/lantern/Main;->deaths:I
     add-int/lit8 v0, v0, 0x1
     iput v0, p0, Lio/github/cla5hr/lantern/Main;->deaths:I
-    const-string v0, "?small"
-    iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->rest:Ljava/lang/String;
+    const-string v0, "https://lantern.localhost/?small"
+    iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->home:Ljava/lang/String;
     invoke-virtual {p0}, Lio/github/cla5hr/lantern/Main;->begin()V
     :done
     return-void
@@ -385,8 +392,8 @@
     iput-object v0, p0, Lio/github/cla5hr/lantern/Main;->rest:Ljava/lang/String;
     :done
     return-void
-    :there
-    const-string v2, "https://lantern.localhost/"
+    :there                             # behind the address that is there already, or the page would start anew
+    iget-object v2, p0, Lio/github/cla5hr/lantern/Main;->home:Ljava/lang/String;
     invoke-virtual {v2, v0}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
     move-result-object v0
     invoke-virtual {v1, v0}, Landroid/webkit/WebView;->loadUrl(Ljava/lang/String;)V
@@ -486,8 +493,19 @@
     :try
     iget-object v2, p0, Lio/github/cla5hr/lantern/Main;->port:Landroid/webkit/WebMessagePort;
     if-nez v2, :open
-    # We were stopped and started again in between: nobody waits for this file any more, and it is still empty.
+    # We were stopped and started again in between: nobody waits for this file any more. A new one is still empty and goes away again;
+    # one that was there before, and was to be written over, stays as it is.
+    invoke-virtual {v1, v0}, Landroid/content/ContentResolver;->openInputStream(Landroid/net/Uri;)Ljava/io/InputStream;
+    move-result-object v2
+    if-eqz v2, :late
+    invoke-virtual {v2}, Ljava/io/InputStream;->read()I
+    move-result v3
+    invoke-virtual {v2}, Ljava/io/InputStream;->close()V
+    if-gez v3, :late
     invoke-static {v1, v0}, Landroid/provider/DocumentsContract;->deleteDocument(Landroid/content/ContentResolver;Landroid/net/Uri;)Z
+    :late
+    const-string v0, "Not saved: Lantern had to start again. Please save it once more"
+    invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->tell(Ljava/lang/String;)V
     return-void
     :open
     invoke-static {v1, v0}, Lio/github/cla5hr/lantern/Main;->open(Landroid/content/ContentResolver;Landroid/net/Uri;)Ljava/io/OutputStream;
@@ -543,6 +561,7 @@
     move-result-object v4
     invoke-virtual {v4}, Landroid/content/ClipData$Item;->getUri()Landroid/net/Uri;
     move-result-object v4
+    if-eqz v4, :nothing                # not a file: the web view would fall over it
     aput-object v4, v2, v3
     add-int/lit8 v3, v3, 0x1
     goto :next
@@ -579,7 +598,8 @@
     return-void
 .end method
 
-# The page saves a file: "save:NAME", the user says where, then "data:BASE64" piece by piece, and "end". Answers: go, more, done, no.
+# The page saves a file: "save:NAME", the user says where, then "data:BASE64" piece by piece, and "end",
+# or "stop" if it can't read it any further. Answers: go, more, done, no.
 .method got(Ljava/lang/String;)V
     .locals 5
     if-eqz p1, :done
@@ -620,6 +640,10 @@
     invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->post(Ljava/lang/String;)V
     return-void
     :end
+    const-string v0, "end"
+    invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v0
+    if-eqz v0, :broken
     invoke-virtual {v2}, Ljava/io/OutputStream;->close()V
     :tried
     .catch Ljava/lang/Exception; {:try .. :tried} :failed
@@ -633,6 +657,7 @@
     return-void
     :failed
     move-exception v0
+    :broken
     const-string v0, "The file could not be saved"
     invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->tell(Ljava/lang/String;)V
     iget-object v0, p0, Lio/github/cla5hr/lantern/Main;->port:Landroid/webkit/WebMessagePort;

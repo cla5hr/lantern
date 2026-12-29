@@ -41,8 +41,8 @@ Shelf.prototype.open = function (n) {
 };
 Shelf.prototype.keys = function () { return Promise.resolve(Object.keys(this.all)); };
 Shelf.prototype.delete = function (n) { var had = n in this.all; delete this.all[n]; return Promise.resolve(had); };
-function worker(net, shelf) {
-  var on = {}, self = { registration: { scope: URL0 }, addEventListener: function (n, f) { on[n] = f; }, skipWaiting: function () { w.over = true; return Promise.resolve(); }, clients: { claim: function () { return Promise.resolve(); } } };
+function worker(net, shelf, scope) {
+  var on = {}, self = { registration: { scope: scope || URL0 }, addEventListener: function (n, f) { on[n] = f; }, skipWaiting: function () { w.over = true; return Promise.resolve(); }, clients: { claim: function () { return Promise.resolve(); } } };
   var w = { over: false }; vm.runInNewContext(net.now['sw.js'].toString(), { self: self, caches: shelf, fetch: function (u, o) { return net.fetch(u, o); }, crypto: crypto.webcrypto, Response: Response, Promise: Promise, Uint8Array: Uint8Array, Error: Error });
   function wake(n) { var p = Promise.resolve(); on[n]({ waitUntil: function (q) { p = q; } }); return p; }
   w.begin = async function () { try { await wake('install'); } catch (e) { return false; } if (w.over) await wake('activate'); return w.over; };
@@ -59,6 +59,8 @@ async function workers() {
   net.up = true; net.now = two; net.old = one['index.html']; net.memory[URL0] = one['index.html']; x = worker(net, shelf);
   check('worker: past a server that still has the old page', await x.begin() && net.asked.join().replace(/\?\w+/, '?') === 'reload ./,reload ./index.html?' && await x.go(URL0) === 'two', net.asked);
   check('worker: only one page is kept, and nobody else’s things are touched', Object.keys(shelf.all).length === 2 && 'somebody else' in shelf.all, Object.keys(shelf.all));
+  var there = 'https://somebody.example.org/try/', w2; net = new Net(one); shelf = new Shelf(); w = worker(net, shelf); await w.begin(); w2 = worker(new Net(two), shelf, there); await w2.begin(); net.up = false; net.memory = {};
+  check('worker: a second Lantern in another folder leaves the page of the first alone', await w.go(URL0).catch(String) === 'one' && await w2.go(there) === 'two', Object.keys(shelf.all));
   for (var why of ['cut', 'up', 'status', 'full']) {
     net = new Net(two); shelf = new Shelf(); w = worker(new Net(one), shelf); await w.begin(); x = worker(net, shelf);
     if (why === 'up') net.up = false; else if (why === 'full') shelf.full = true; else net[why] = why === 'cut' ? true : 503;

@@ -73,6 +73,7 @@ One window, one web view. The page has the address `https://lantern.localhost/`,
 | `save:NAME` | asks where to put it | `go`, or `no` |
 | `data:BASE64` | writes a piece | `more`, or `no` |
 | `end` | closes the file | `done`, or `no` |
+| `stop` | closes it, and says that it is not whole | `no` |
 | | the back button was pressed | `back` |
 
 The page's side is `host/app.js`. Links to other pages open in the real browser, and only after a tap.

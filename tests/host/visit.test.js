@@ -49,7 +49,7 @@ async function hostile() {
   check('hostile: keeping hands over the link itself, once', kept.length === 1 && t.session[kept[0]] === LINK, t.session);
   check('hostile: and leaves the visit', t.gone === SITE, t.gone);
   check('hostile: still nothing of the visitor changed', JSON.stringify([b.local, b.disk]) === before);
-  t.close();
+  t.close(); b.persist = true; t = b.open(SITE + '?app' + LINK); check('hostile: a link that says it is the app asks the browser for nothing either', t.touched.length === 0, t.touched); t.close(); t = b.open(SITE + '?app'); check('hostile: one\'s own does', t.touched.indexOf('persist') >= 0, t.touched); t.close();
 }
 
 // The internet inside the page: whoever asks for a large page a hundred times in one breath gets the next one when he has taken the one before.

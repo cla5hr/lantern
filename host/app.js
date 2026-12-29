@@ -5,12 +5,12 @@
 //   * the Android app (tools/apk.js), which shows this page from inside itself, at an address that nobody else can have. A browser saves
 //     files, there the app has to: they go to it in pieces, through a channel that it opens for this page only.
 // In a page that is none of it, nothing happens here. Runs in Moth, too: old-fashioned JavaScript only.
-//   var a = create(window);  a.bits()  IS below;  a.install()  shows the browser's question;  a.save(name, parts)  true: the app takes it
+//   var a = create(window, visit);  a.bits()  IS below;  a.install()  shows the browser's question;  a.save(name, parts)  true: the app takes it
 //   a.changed, a.back: called when bits() may have changed, and when the back button of the phone was pressed
 var IS = { CAN: 32, APP: 64, HAND: 128 };              // HostIs in lib/sys_types.tlw
 var HOST = 'lantern.localhost', PIECE = 393216;        // the address inside the Android app (phone/app.smali), bytes that go to it at once
 
-function create(win) {
+function create(win, visit) {
   var A = { native: false, changed: null, back: null }, offer = null, here = false, hand = false, port = null, files = [], nav = {}, agent = '';
   try { nav = win.navigator || navigator; agent = String(nav.userAgent || ''); } catch (e) { }
   A.native = win.location.protocol === 'https:' && win.location.hostname === HOST;
@@ -21,7 +21,7 @@ function create(win) {
   if (!here) {
     win.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); offer = e; news(); });
     win.addEventListener('appinstalled', function () { offer = null; news(); });
-  } else if (!A.native && nav.storage && nav.storage.persist) { try { nav.storage.persist().catch(function () { }); } catch (e) { } } // phones that run short of room throw away what is not marked
+  } else if (!A.native && !visit && nav.storage && nav.storage.persist) { try { nav.storage.persist().catch(function () { }); } catch (e) { } } // phones that run short of room throw away what is not marked
   A.bits = function () { return (offer ? IS.CAN : 0) | (here ? IS.APP : 0) | (hand ? IS.HAND : 0); };
   A.install = function () { // the browser wants a click or a key for this, a moment ago at most; the offer is good for once
     var o = offer; if (!o) return;
@@ -30,7 +30,7 @@ function create(win) {
   };
 
   // The Android app. Both sides send short texts. We: "save:NAME", then after "go" pieces, "data:BASE64", each after a "more",
-  // then "end", and "done" comes back; "no" ends it at any time. The app: "back" when that button was pressed.
+  // then "end", and "done" comes back; "no" ends it at any time, and so does our "stop", when the browser can't read the file any further. The app: "back" when that button was pressed.
   function step(what) {
     var f = files[0], r;
     if (!f || !port) return;
@@ -39,7 +39,7 @@ function create(win) {
     if (f.at >= f.blob.size) { port.postMessage('end'); return; }
     r = new FileReader();
     r.onload = function () { var t = String(r.result); f.at += PIECE; if (files[0] === f && port) port.postMessage('data:' + t.slice(t.indexOf(',') + 1)); };
-    r.onerror = function () { if (port) port.postMessage('end'); };
+    r.onerror = function () { if (files[0] === f && port) port.postMessage('stop'); };
     r.readAsDataURL(f.blob.slice(f.at, f.at + PIECE));
   }
   A.save = function (name, parts) {
