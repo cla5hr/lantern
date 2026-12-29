@@ -3,7 +3,7 @@
 // all draw on one sheet and see the same picture, one is shown out, one comes later and gets what was drawn before.    [-v] [--shots DIR]
 var fs = require('fs'), path = require('path'), K = require('./kernel_host.js'), W = require('../../host/wire.js'), F = require('../host/fake_rtc.js'), mount = require('./fs_format.js').mount;
 var arg = process.argv.slice(2), verbose = arg.indexOf('-v') >= 0, dir = arg.indexOf('--shots') >= 0 ? arg[arg.indexOf('--shots') + 1] : null, good = 0, bad = 0, shots = 0, WD = 800, HT = 640, X = 120, Y = 33;
-var P = {}, files = {}; ['desktop', 'tincan', 'notice', 'slate'].forEach(function (a) { P['apps/' + a + '.lx'] = 'apps/' + a + '.tlw'; }); P['apps/bluster.lx'] = 'apps/bluster/main.tlw'; ['apps.txt', 'games.txt'].forEach(function (f) { files['share/' + f] = fs.readFileSync(path.join(__dirname, '../../share', f)); });
+var P = {}, files = {}; ['desktop', 'tincan', 'notice', 'slate'].forEach(function (a) { P['apps/' + a + '.lx'] = 'apps/' + a + '.tlw'; }); P['apps/bluster.lx'] = 'apps/bluster/main.tlw'; P['apps/chess.lx'] = 'apps/chess/main.tlw'; ['apps.txt', 'games.txt'].forEach(function (f) { files['share/' + f] = fs.readFileSync(path.join(__dirname, '../../share', f)); });
 function check(what, ok, more) { if (ok) good++; else bad++; if (!ok || verbose) console.log((ok ? 'ok   ' : 'FAIL ') + what + (ok || more === undefined ? '' : ': ' + JSON.stringify(more).slice(0, 400))); }
 var NAMES = ['Mira', 'Jonas', 'Lea', 'Tom'], air = new F.Air({ latency: 25 }), all = NAMES.map(function (n, i) {
   var w = W.create(air.cfg(['chrome', 'firefox', 'safari', 'chrome'][i])), user = new K.Store(16384), h = K.machine(P, { files: files, user: user, wire: w, limit: 100000, width: WD, height: HT }); h.name = n; h.wire = w; return h;
@@ -38,6 +38,19 @@ async function join(i) { // the next one is invited, with the program's own butt
   await press(b, 202, 62); await press(b, 202, 96); shot('with-whom', [b]); b.key('ArrowDown'); b.key('ArrowDown'); b.key('Enter'); await pass(600); shot('asked');
   for (i of [2, 3]) await seek(all[i], 285, function () { return open(all[i], 'bluster').length > 0; }); await pass(2500); shot('match');
   ok = all.map(function (h) { return open(h, 'bluster').length; }); check('two guests play, the others don\'t', ok.join() === '0,1,1,0' || ok.join() === '0,1,0,1', ok); check('and are together', b.wire.peer(open(b, 'bluster')[0]) === 1); b.key('F4', 4); await pass(700); all.forEach(function (h, i) { if (ok[i]) h.key('Enter'); }); await pass(500); check('over', all.every(function (h) { return !open(h, 'bluster').length; }), all.map(function (h) { return open(h, 'bluster').length; }));
+
+  // chess: Jonas with Lea and Mira, who is in the middle, with Tom, both at once
+  function game(h) { h.clip = null; h.key('c'); h.wait(60); return (h.clip || '').split('\n\n').slice(1).join(' ').replace(/\s+/g, ' ').trim(); }
+  await press(b, 202, 62); b.key('ArrowDown'); b.key('ArrowDown'); b.key('Enter'); await pass(200); shot('chess-whom', [b]); b.key('ArrowDown'); b.key('ArrowDown'); b.key('Enter'); await pass(600); shot('chess-asked');
+  for (i of [2, 3]) await seek(all[i], 285, function () { return open(all[i], 'chess').length > 0; }); ok = open(c, 'chess').length ? [b, c, a, d] : [b, d, a, c];
+  await press(a, 300, 62); a.key('ArrowDown'); a.key('ArrowDown'); a.key('Enter'); await pass(200); for (i = 0; i < (ok[3] === c ? 2 : 3); i++) a.key('ArrowDown'); a.key('Enter'); await pass(600); await seek(ok[3], 285, function () { return open(ok[3], 'chess').length > 0; }); await pass(1500);
+  check('two games of chess', all.every(function (h) { return open(h, 'chess').length === 1; }), all.map(function (h) { return open(h, 'chess').length; })); shot('chess');
+  function man(h, black, t) { var x = t.charCodeAt(0) - 97, y = 56 - t.charCodeAt(1); if (black) { x = 7 - x; y = 7 - y; } h.click(48 + x * 65, 86 + y * 65); }
+  async function moves(white, dark, l, k) { l = l.split(' '); for (k = k || 0; k < l.length; k++) { man(k & 1 ? dark : white, k & 1, l[k].slice(0, 2)); man(k & 1 ? dark : white, k & 1, l[k].slice(2)); await pass(450); } }
+  await moves(ok[0], ok[1], 'e2e4 e7e5 g1f3'); await moves(ok[2], ok[3], 'f2f3 e7e5 g2g4'); await moves(ok[0], ok[1], '- b8c6 f1b5 a7a6', 1); await moves(ok[2], ok[3], '- d8h4', 1); shot('chess-moved');
+  check('each hears only the moves of the own game', game(ok[0]) === game(ok[1]) && game(ok[2]) === game(ok[3]) && /^1\. e4 e5 2\. Nf3 Nc6 3\. Bb5 a6 /.test(game(ok[0])) && /Qh4# 0-1$/.test(game(ok[2])), ok.map(game));
+  all.forEach(function (h) { h.key('F4', 4); }); await pass(700); all.forEach(function (h) { if (open(h, 'chess').length) h.key('F4', 4); }); await pass(700);
+  check('and none any more', all.every(function (h) { return !open(h, 'chess').length; }));
 
   // one sheet
   await press(a, 222, 62, 900); shot('sheet-opened'); check('the sheet is open here', open(a, 'slate').length === 5, open(a, 'slate')); for (i of [1, 2]) await seek(all[i], 340, function () { return open(all[i], 'slate').length > 0; }); await pass(600); check('and there', open(b, 'slate').length === 5 && open(c, 'slate').length === 5);
