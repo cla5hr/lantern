@@ -1,7 +1,19 @@
-import "py/m_func.tlw"; import "py/lib.tlw";
-fn _poll() -> bool { out_poll(); return true; }
-fn _show(v: V) -> bool { if v == none() { return true; } let r = v_repr(v); if r == null { return false; } out_text(r); out_str("\n"); return true; }
-fn _builtins(d: *Dict) {}
+// The command: python FILE, python -c CODE, python on a pipe, and the prompt.
+import "py/m_func.tlw"; import "py/lib.tlw"; import "lib/cli.tlw";
+
+const _HELP = `python                    a prompt: type Python, see what comes out
+python FILE.py [words...]  runs a program; the words are in sys.argv
+python -c 'CODE' [words]   runs CODE
+python - [words...]        runs what comes from standard input
+python -m MODULE           runs a module as a program
+  -i                       goes on with the prompt when the program is over
+  -V                       tells the version
+
+There are examples in /share/python/examples; spec/python.md in the source of
+Lantern tells what is there and what isn't.
+`;
+const _HELLO = "Python 3.12 for Lantern, written from scratch\nType \"help\", \"copyright\", \"credits\" or \"license\" for more information.\n";
+// Tests need all of the stack and a place to look at, so programs run on a stack of their own
 asm fn _on_stack(low: i32, high: i32, f: fn()) {
     lw t0, 0(tp)
     sw sp, -4(a1)
@@ -18,23 +30,149 @@ asm fn _on_stack(low: i32, high: i32, f: fn()) {
 }
 const _DEEP = 4194304;
 var _args: []str; var _code: i32;
-fn _work() { _code = _run(_args); }
-fn _run(args: []str) -> i32 {
-    py_init(); modules_init(); vm_poll = _poll; vm_show = _show;
-    mod_add("builtins", _builtins); core_init(); func_init(); re_init(); lib_init();
-    var bad = 0; let src = file_read(args[0], &bad);
-    if bad < 0 { print("python: can't open file '", args[0], "': [Errno 2] No such file or directory\n"); return 2; }
-    let main = module_new(str_v("__main__")); dict_lit(modules, "__main__", main as V); gc_root((&modules) as *V);
-    dict_sets(main.dict, nm[N.builtins], module_named("builtins"));
-    let c = compile_or_raise(str_v(src), str_v(args[0]), Mode.File);
-    if c != null { frame_run(func_new(c, main.dict), null); }
-    if vm_exc != null { exc_print(vm_exc); out_flush(); return 1; }
-    out_flush(); files_sync();
+var _looked: i32; var _collect: bool;
+var _main: *Module; var _exits: *List;            // what atexit has to call
+fn _poll() -> bool {                              // from time to time: shows what was printed, asks for Ctrl+C
+    out_poll(); if _collect { gc_run(); }
+    let t = time_ms(); if !in_broken && t - _looked >= 0 && t - _looked < 20 { return true; }
+    _looked = t;
+    if proc_job(0, Job.Interrupted) > 0 { in_broken = false; raise(exc_new(&x_keyboard, tup_empty) as V); return false; }
+    in_broken = false; return true;
+}
+fn _show(v: V) -> bool {
+    if v == none() { return true; }
+    let r = v_repr(v); if r == null { return false; }
+    let o = sys_stream("stdout"); if o == null || !file_write_v(o, r) || !file_write_v(o, str_v("\n")) { return false; }
+    dict_sets(vm_builtins, nm[N.underscore], v); return true;
+}
+fn _builtins(d: *Dict) {}
+fn at_register(a: []V) -> V { list_push(_exits, tup3(a[1], tup_of(a[2..]), a[0] == null ? none() : a[0])); return a[1]; }
+fn at_unregister(a: []V) -> V { for var i = _exits.n - 1; i >= 0; i-- { if v_eq(tup(TU(_exits.p[i]))[0], a[0]) == 1 { list_cut(_exits, i, i + 1); } } return none(); }
+fn _atexit(d: *Dict) { mdef(d, "register", at_register, "func * **"); mdef(d, "unregister", at_unregister, "func"); }
+
+// What an exception that nobody caught means for the end of the program
+fn _ended(e0: V) -> i32 {
+    let e = e0 as *Exc; vm_exc = null;
+    if is_a(e0, &x_exit) {
+        let c = TU(e.args).n == 0 ? none() : TU(e.args).n == 1 ? tup(TU(e.args))[0] : e.args;
+        if c == none() { return 0; } if is_int(c) { return int_clip(c) & 255; }
+        let s = v_str(c); vm_exc = null; if s != null { let t = utf8_of(s); err_text_out(t); err_text_out("\n"); free(t); } return 1;
+    }
+    let hook = _sys_hook(); if hook != null { if call3(hook, e.o.ty as V, e0, e.tb == null ? none() : e.tb) == null { exc_print(vm_exc); } return 1; }
+    exc_print(e0); return is_a(e0, &x_keyboard) ? 130 : 1;
+}
+fn _sys_hook() -> V { let m = dict_gets(modules, intern_lit("sys")); if m == null || !is_k(m, K.Module) { return null; } let h = dict_gets((m as *Module).dict, intern_lit("excepthook")); return h != null && is_k(h, K.Func) && (h as *Func).globals != (m as *Module).dict ? h : null; }
+struct _Job { text: V, file: V, mode: i32 }
+fn _do_job(x: *void) -> V { let j = x as *_Job; let c = compile_or_raise(j.text, j.file, j.mode); return c == null ? null : c as V; }
+fn _run_text(text: V, file: V, mode: i32) -> bool {
+    var j = _Job { text: text, file: file, mode: mode };
+    let c = guarded(_do_job, (&j) as *void); if c == null { return false; }
+    return frame_run(func_new(c as *Code, _main.dict), null) != null;
+}
+fn _finish(code0: i32) -> i32 {                   // atexit, open files, what is still to be written
+    var code = code0; while _exits.n > 0 { let q = tup(TU(_exits.p[_exits.n - 1])); _exits.n--; if call_dict(q[0], items_t(TU(q[1])), q[2] == none() ? null as *Dict : D(q[2])) == null { _ended(vm_exc); } }
+    if screen_end != null { screen_end(); }
+    out_flush(); files_sync(); return code;
+}
+var screen_end: fn();                             // turtle's window closes
+fn _full_path(p: str) -> str { if p.len > 0 && p[0] == '/' { return str_dup(p); } var b: [1024]u8; return path_join(getcwd(b), p); }
+fn _file(path: str) -> i32 {
+    var bad = 0; let src = file_read(path, &bad);
+    if bad < 0 { let p = _full_path(path); err_out(str_cat(str_cat("python: can't open file '", p), bad == Err.IsDir ? "': [Errno 21] Is a directory\n" : "': [Errno 2] No such file or directory\n")); return 2; }
+    let t = decode(txt(bytes_from(src)), null, null); free(src); if t == null { exc_print(vm_exc); return 1; }
+    let f = str_v(path); dict_sets(_main.dict, nm[N.file], f);
+    let k = str_rfind_char(path, '/'); let dir = k < 0 ? "" : k == 0 ? "/" : path[..k]; list_push(mod_paths, str_v(dir));
+    let s = txt(t); return _run_text(s.n > 0 && at(s, 0) == 0xFEFF ? sub_v(s, 1, s.n) : t, f, Mode.File) ? 0 : _ended(vm_exc);
+}
+
+// ---- the prompt ------------------------------------------------------------------------------------------------------------------------------------------------------
+const _PAST = "/home/.python_history";
+fn _indent_of(s: str) -> i32 {                    // how far the next line should stand in, for a block that is being typed
+    var i = s.len; if i > 0 && s[i - 1] == 10 { i--; } var a = i; while a > 0 && s[a - 1] != 10 { a--; }
+    let line = s[a..i]; var n = 0; while n < line.len && line[n] == ' ' { n++; }
+    let t = str_trim(line); if t.len == 0 { return 0; }
+    if t[t.len - 1] == ':' { return n + 4; }
+    for w in ["return", "break", "continue", "pass", "raise"] { if str_starts(t, w) && (t.len == w.len || t[w.len] == ' ') { return max(0, n - 4); } }
+    return n;
+}
+fn _block_start(s: str) -> bool {                 // does it begin with a statement that has a block?
+    let t = str_trim(s); if t.len > 0 && t[0] == '@' { return true; }
+    for w in ["if", "for", "while", "def", "class", "with", "try", "match", "async"] {
+        if !str_starts(t, w) || t.len > w.len && (is_alnum(t[w.len]) || t[w.len] == '_') { continue; }
+        if w != "match" { return true; }
+        var i = 0; while i < t.len && t[i] != 10 { i++; } let l = str_trim(t[..i]); return l.len > 0 && l[l.len - 1] == ':';
+    }
+    return false;
+}
+fn _prompt(quiet: bool) -> i32 {
+    let live = pipe_mark(0, -1) > 0; let name = str_v("<stdin>"); if !quiet { out_str(_HELLO); }
+    if live { let old = file_read(_PAST, null); if old.len > 60000 { var i = old.len - 30000; while i < old.len && old[i] != 10 { i++; } file_write(_PAST, old[min(i + 1, old.len)..]); } free(old); }
+    let sysd = (module_named("sys") as *Module).dict; if vm_exc != null { exc_print(vm_exc); }
+    var text: StrBuf; var n = 0;
+    loop {
+        // sys.ps1 and ps2 may have been changed
+        var p = dict_gets(sysd, intern_lit(n == 0 ? "ps1" : "ps2")); if p != null { p = v_str(p); } vm_exc = null; if p == null { p = str_empty; }
+        if out_col != 0 { out_str("\n"); out_col = 0; }
+        if live && pipe_ready(0) <= 0 { out_text(p); out_str("\x1b]6;python;"); if n > 0 { for i in 0.._indent_of(text.str()) { out_str(" "); } } out_str("\x07"); } else { out_text(p); }
+        out_flush(); out_col = 0;
+        var line: StrBuf; let some = in_line(&line);
+        if !_poll() { vm_exc = null; line.free(); text.clear(); n = 0; err_out(live ? "KeyboardInterrupt\n" : "\nKeyboardInterrupt\n"); continue; }
+        if !some { line.free(); out_str("\n"); out_flush(); break; }
+        if line.len == 0 || line.data[line.len - 1] != 10 { line.add_byte(10); }
+        let blank = str_trim(line.str()).len == 0; if n == 0 && blank { line.free(); continue; }
+        text.add(blank ? "\n" : line.str()); line.free(); n++;
+        // is it finished?
+        var bad: Mistake; let src = text.str(); var ar: Arena; gc_off++; parse_text(src, &ar, &bad, false); ar.free(); gc_off--;
+        if bad.on && bad.more && !(blank && _block_start(src)) { continue; }
+        if !bad.on && _block_start(src) && !blank { continue; }
+        let ok = _run_text(str_v(src), name, Mode.Prompt); text.clear(); n = 0;
+        if !ok { if is_a(vm_exc, &x_exit) { return _ended(vm_exc); } _ended(vm_exc); if vm_exc != null { vm_exc = null; } }
+        if screen_turn != null { screen_turn(); }
+    }
     return 0;
 }
+var screen_turn: fn();                            // turtle draws what the line has done
+
+fn _setup() {
+    py_init(); modules_init(); vm_poll = _poll; vm_show = _show; proc_job(0, Job.Own);
+    _exits = list_new(0); gc_root((&_exits) as *V); gc_root((&modules) as *V);
+    mod_add("builtins", _builtins); mod_add("atexit", _atexit); core_init(); func_init(); re_init(); lib_init();
+    _main = module_new(str_v("__main__")); dict_lit(modules, "__main__", _main as V); dict_sets(_main.dict, nm[N.builtins], module_named("builtins"));
+}
+fn _setup_g(x: *void) -> V { _setup(); return none(); }
+fn _work() {
+    let args = _args; var i = 0; var stay = false; var quiet = false; var code_text: str = null; var mod_: str = null;
+    while i < args.len && args[i].len > 1 && args[i][0] == '-' {
+        let a = args[i]; i++;
+        if a == "--" { break; }
+        if a == "-c" || a == "-m" { if i >= args.len { err_out(str_cat("Argument expected for the ", str_cat(a, " option\n"))); _code = 2; return; } if a == "-c" { code_text = args[i]; } else { mod_ = args[i]; } i++; break; }
+        if a == "-V" || a == "--version" { print("Python 3.12.0 (Lantern)\n"); return; }
+        if a == "-h" || a == "--help" || a == "-?" { print(_HELP); return; }
+        if a == "-i" { stay = true; } else if a == "-q" { quiet = true; } else if a == "--collect" { _collect = true; }
+        else if a != "-u" && a != "-B" && a != "-E" && a != "-s" && a != "-S" && a != "-I" && a != "-O" { err_out(str_cat("unknown option ", str_cat(a, "\npython -h tells more\n"))); _code = 2; return; }
+    }
+    if guarded(_setup_g, null) == null { print("python: there is not enough memory\n"); _code = 1; return; }
+    let rest = args[min(i, args.len)..];
+    if code_text.ptr != null {
+        list_push(sys_argv, str_v("-c")); for a in rest { list_push(sys_argv, str_v(a)); } list_push(mod_paths, str_empty);
+        _code = _run_text(str_v(code_text), str_v("<string>"), Mode.File) ? 0 : _ended(vm_exc);
+    } else if mod_.ptr != null {
+        list_push(sys_argv, str_v(mod_)); for a in rest { list_push(sys_argv, str_v(a)); } list_push(mod_paths, str_empty);
+        let r = call_lit("_runmod", "run", [str_v(mod_)]); _code = r != null ? 0 : _ended(vm_exc);
+    } else if rest.len > 0 && rest[0] != "-" {
+        for a in rest { list_push(sys_argv, str_v(a)); } _code = _file(rest[0]);
+    } else {
+        for a in rest { list_push(sys_argv, str_v(a)); } if sys_argv.n == 0 { list_push(sys_argv, str_empty); } list_push(mod_paths, str_empty);
+        if pipe_mark(0, -1) > 0 || stay { _code = _prompt(quiet); stay = false; }
+        else { var ok = true; let s = cli_slurp("-", &ok); in_end(); _code = _run_text(str_v(s), str_v("<stdin>"), Mode.File) ? 0 : _ended(vm_exc); }
+    }
+    if stay && _code != 2 { _code = _prompt(true); }
+    _code = _finish(_code);
+}
+fn call_lit(module: str, name: str, args: []V) -> V { let m = module_named(module); if m == null { return null; } let f = getattr_lit(m, name); return f == null ? null : call(f, args); }
 fn py_main(args: []str) -> i32 {
     _args = args;
-    let p = rt_pages(_DEEP);
+    let p = rt_pages(_DEEP); if p == null { print("python: there is not enough memory\n"); return 1; }
     gc_stack_top = p as i32 + _DEEP;
     _on_stack(p as i32 + 4096, p as i32 + _DEEP, _work);
     return _code;

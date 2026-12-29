@@ -149,7 +149,7 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 36 | `poll(handle)` | bytes readable now without blocking; -10 at end. For the writing end of a pipe: bytes it has room for |
 | 37 | `chdir(path, len)` | relative paths start here; children inherit it. Starts as `/home` |
 | 38 | `getcwd(buf, max)` | → length |
-| 39 | `job(pid, what)` | 0 interrupt: ends all descendants of pid and sets its "interrupted" flag; 1 detach: pid leaves its family; 2 was I interrupted? (clears the flag); 3 end pid and its descendants; 4 is pid alive? (0 or -1); 5 pid works in the background: 0 passes it and its descendants by, 3 does not, and it is stopped when it reads from the terminal; 6 it is in front again; 7 stop, 8 continue all descendants of pid (8 also pid) → how many; 9 as `wait`, but -11 when pid was stopped; 10 (pid, 10, out: *[256]i32) where the program that crashed last stood: pc and return address counted from its code, address of its code, number of words that follow, its stack |
+| 39 | `job(pid, what)` | 0 interrupt: ends all descendants of pid and sets its "interrupted" flag; 1 detach: pid leaves its family; 2 was I interrupted? (clears the flag); 3 end pid and its descendants; 4 is pid alive? (0 or -1); 5 pid works in the background: 0 passes it and its descendants by, 3 does not, and it is stopped when it reads from the terminal; 6 it is in front again; 7 stop, 8 continue all descendants of pid (8 also pid) → how many; 9 as `wait`, but -11 when pid was stopped; 10 (pid, 10, out: *[256]i32) where the program that crashed last stood: pc and return address counted from its code, address of its code, number of words that follow, its stack; 11 I deal with interruptions myself: 0 only sets my flag then, and a read that waits gives -11; if I haven't looked at the flag when the next one comes, I am ended |
 | 40 | `win_open(w, h, title, tlen, flags)` | → window id |
 | 41 | `win_close(id)` | |
 | 42 | `win_surface(id, out: *Surface)` | pixels, w, h, stride (in pixels) |
@@ -230,7 +230,8 @@ Alt or Shift of the window. Everything else goes to the focused window, F5 as we
 themselves, on Windows also Alt+F4 (it closes the browser): programs need another way for what these do, and texts for users should not name them alone.
 
 **Codes of the terminal** beyond the usual ones for colours and the cursor: `ESC]7;DIR;CODE BEL` the shell waits in DIR, the last command ended
-with CODE; `ESC]8;HZ;MS BEL` plays a note; `ESC]0;TEXT BEL` the title of the tab; `ESC]9;park;N BEL` puts the separate screen of job N aside, `back`
+with CODE; `ESC]8;HZ;MS BEL` plays a note; `ESC]0;TEXT BEL` the title of the tab; `ESC]6;NAME;TEXT BEL` a program with a prompt of its own reads the next line: Up and Down go through what was typed there before (kept in
+/home/.NAME_history), TEXT stands in the line already; `ESC]9;park;N BEL` puts the separate screen of job N aside, `back`
 shows it, `gone` forgets it, `busy` says that a line typed ahead runs now.
 
 **Limits.** 64 programs, 32 handles each, 16 connections, 8 messages waiting for the dock; 16 MB on the clipboard (-4), 64 MB of arguments for
