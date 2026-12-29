@@ -27,3 +27,12 @@ D.rooms = function () {
     orders.map(function (o, k) { return mono(4, 48 + k * 38, o, { size: 12.5 }) + names.map(function (n, i) { return B(x0 + (k + i) * w + 2, 28 + k * 38, w - 4, h, n, { fill: fill[i], stroke: i === 2 ? C.ember : C.line, size: 12.5 }); }).join(''); }).join(''),
     P('M' + (x0 + 4 * w) + ' 24V218M' + (x0 + 5 * w) + ' 24V218', { stroke: C.rust, dash: '4 3' }), T(x0 + 4.5 * w, 232, 'all five rooms are busy', { size: 13, at: 'middle', color: C.rust })]);
 };
+D.depth = function () { // a post near by and the same post twice as far: half as high on the glass
+  var ex = 70, base = 150, eye = 110, gx = 210, h = 96, d1 = 240, d2 = 480, gy = function (y, d) { return eye + (y - eye) * (gx - ex) / d; };
+  function post(d, c) { var x = ex + d; return R(x - 6, base - h, 12, h, { fill: c, r: 3 }); }
+  function ray(d, c) { return P('M' + ex + ' ' + eye + 'L' + (ex + d) + ' ' + (base - h) + 'M' + ex + ' ' + eye + 'L' + (ex + d) + ' ' + base, { stroke: c, sw: 1.2, dash: '4 3' }); }
+  function mark(d, c, x) { return R(gx + x, gy(base - h, d), 7, gy(base, d) - gy(base - h, d), { fill: c, r: 2 }); }
+  return S(214, [P('M' + (ex - 40) + ' ' + base + 'H700', { stroke: C.line, sw: 2 }), ray(d2, C.sky), ray(d1, C.ember), R(gx - 2, 30, 4, 150, { fill: C.ice, stroke: C.sky, r: 1 }), mark(d1, C.ember, -9), mark(d2, C.sky, 2), post(d1, C.ember), post(d2, C.sky),
+    O(ex, eye, 8, { fill: C.ink }), T(ex, eye + 28, 'eye', { size: 14, at: 'middle', bold: true }), T(gx, 22, 'screen', { size: 14, at: 'middle', bold: true, color: C.sky }),
+    T(ex + d1, 200, '1 step away', { size: 14, at: 'middle', color: C.rust }), T(ex + d2, 200, '2 steps away', { size: 14, at: 'middle', color: C.sky }), T(ex + d1, 40, 'height 1', { size: 13, at: 'middle', color: C.grey }), T(ex + d2, 40, 'height 1', { size: 13, at: 'middle', color: C.grey }), T(gx + 16, 184, 'half as high', { size: 13, color: C.grey })]);
+};

@@ -51,6 +51,7 @@ var shots = {
   glim: [{}, function (h) { open(h, 'glim'); h.key('Enter'); h.wait(700); }],
   neap: [{}, function (h) { open(h, 'neap'); h.key('Enter'); h.wait(700); h.m.send(1, 257, 0, 0); h.wait(1300); h.m.send(2, 257, 0, 0); h.wait(100); }],
   bluster: [{}, function (h) { open(h, 'bluster'); h.key('Enter'); h.wait(6000); }],
+  switchback: [{}, function (h) { open(h, 'terminal'); h.type('/sys/apps/switchback.lx ride 3 0 &\nexit\n'); h.wait(+process.env.RIDE || 16000); }],
   chess: [{}, function (h) { // two at one board, twelve moves each
     open(h, 'chess'); h.key('Tab'); for (var i = 0; i < 4; i++) { h.key('Enter'); h.wait(100); } h.key('Tab', 1); h.key('Enter'); h.wait(500); var b = title(h);
     function at(t) { return [b[0] + 58 + (t.charCodeAt(0) - 97) * 80, b[1] + 90 + (56 - t.charCodeAt(1)) * 80]; }

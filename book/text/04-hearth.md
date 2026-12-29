@@ -506,10 +506,57 @@ In a second and a half, the strongest of the four players looks about twelve ste
 
 ![art:heights](How Vesper draws one column: from near to far, and only what rises above everything before it.)
 
+The twelfth game, **Switchback**, goes one step further and gets the next chapter for itself.
+
 ::: try Try it
 Start Weather Jar. Pour some soil and water, scatter seeds, and wait. Then put embers next to the ice. Twelve small wonders are hidden in it.
 :::
 
 ::: word In one sentence
 A game is a small world with rules, a loop that lets time pass in it, and a picture of it sixty times a second.
+:::
+
+@chapter solid A third dimension
+> A screen is flat. How do you put a mountain into it?
+
+![switchback w=100](**Switchback.** Down the mountain at night, in a cart that used to be a crate.)
+
+In **Switchback** you race down a mountain at dusk. There are hedges, windmills, strings of lamps, four rivals, and all of it has depth: you can drive around the tree. Other games ask a graphics chip for that, which has thousands of small processors for this one task. Lantern has none. Every dot is worked out by Wick, one after the other, about fifty times a second.
+
+## Divide by the distance
+
+Hold your thumb in front of your eye, and it covers a house. The house is larger, but it is farther away. The rule behind this is the whole secret of depth, and it's one you can work out in your head: *twice as far, half as big.*
+
+![art:depth](Two posts of the same height. On the glass between them and the eye, the far one is half as high.)
+
+So the machine knows where each thing stands in the world, as three numbers: how far to the right, how high, how far ahead. For the screen, it divides the first two by the third. That's all. A road whose edges run side by side gets narrower and narrower and ends in one point at the horizon, though nobody ever said that it should.
+
+## Everything is made of triangles
+
+A cart isn't round, or square, or a cart. It's a few hundred triangles. Three points always lie on one flat surface, and so a triangle is the only shape with which nothing can go wrong. Put enough of them together and it looks like a wheel.
+
+To paint one, the machine works out where its three corners land on the screen, and fills what's between them, row by row. On it goes a **skin**: a small picture of wooden boards, of leaves, of cobblestones. For each dot, it has to be found which place of the skin belongs there. And once more there's a division by the distance, or else the boards would bend.
+
+## Who's in front?
+
+Now two triangles want to be at the same dot, one of the hedge and one of the cart. Who wins? You could sort them and paint the far ones first. But which one is farther, if they are long and lie across each other?
+
+The answer is so simple that it feels like cheating. Besides the picture there's a second one of the same size, and it holds no colours, only distances. Before a dot is painted, the machine looks there: is something nearer already at this place? Then leave it. If not, paint the dot and write down the new distance. So the order doesn't matter any more. This is called a *depth buffer*. When it was invented, in 1974, people found it terribly wasteful to spend so much memory on such a thing. Today every phone does it.
+
+## Nine thousandths of a second
+
+For a picture to look alive, it has to be ready in time. Switchback gives itself nine milliseconds. For half a million dots, that leaves about thirty orders for each, light and mist included. So most of the work, once again, is leaving things out. What's behind your back isn't painted. What's far away gets fewer triangles and a smaller skin. What a hill hides is skipped as a whole.
+
+And if the computer is slow, or busy with something else? The game measures how long each picture took. If they take too long, it paints them a little smaller and stretches them to the size of the window. You see it only if you look for it.
+
+::: story What went wrong
+It was exactly this stretching. All tests had passed, every picture they made was right. Then the game ran in a real browser for the first time, and thin lines went across the sky, black ones on the computer and white ones on the phone. Every colour in Lantern has a fourth number, which says how much one can see through it. When a row was copied without any mixing, that number was lost and became 0: "perfectly clear". The tests save their pictures as files, and there nobody looks at that number. A browser does, and lets the page behind it shine through. Now the tests count the holes in every program.
+:::
+
+::: try Try it
+Open `/sys/share/tallow/examples/crate.tlw`, a wooden crate that turns in the light of a lamp, in fifty-eight lines. Change `box(-1, -1, -1, 1, 1, 1)` to `box(-1, -1, -1, 1, 3, 1)`. Or press **How to play** in Switchback, and find out why it pays to slide.
+:::
+
+::: word In one sentence
+Depth is a division, a body is a heap of triangles, and who's in front is decided dot by dot.
 :::
