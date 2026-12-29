@@ -1,7 +1,7 @@
 'use strict';
 // Writes what the programs here should print, with a real Python 3.12 (`python`). The tests don't need it: only for new programs.
 //   node tests/py/make.js programs | errors | syntax
-// gen/lines.py SEED N and gen/programs.py SEED N invent programs; the random_… ones are from there.
+// gen/lines.py SEED N and gen/programs.py SEED N, gen/attributes.py SEED N invent programs; the random_… ones are from there.
 var fs = require('fs'), path = require('path'), cp = require('child_process'), T = require('./run.js'), what = process.argv[2];
 function real(name, src, stdin) {
   fs.writeFileSync(path.join(T.dir, name), src);
