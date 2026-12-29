@@ -6,7 +6,19 @@ Updated 2026-12-29.
 - Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 124 of 126 test programs in 424 s; the two others stumbled over one new line in `host/shell.js`. It was changed, and all tests that use that file pass.
 - Not tried: sound by ear, a real phone, Safari and Firefox, two Lanterns in two different networks, the chip on a board.
 
-## Since 1.1
+## Since 1.1.1 (29 December): fingers, six people, chess, Linux, 3D, Python
+- **Fingers.** A finger scrolls, a long press is the right button, games show buttons (`win_pad`, call 88), several fingers at once. Seen in Chrome, Firefox 162 and WebKit (test builds for Windows) in five sizes from a phone held
+  upright to a desktop. WebKit's build for Windows has neither sound nor WebRTC, so sound and Tin Can stay untried there.
+- **Tin Can for six** (`spec/os.md`, wire version 2): a star around whoever invites, a sheet to draw on together (`apps/slate.tlw`), Bluster for two on one tablet.
+- **Chess** (`apps/chess/`): rules counted against known numbers of positions, four strengths, by wire with a friend.
+- **Linux** (`apps/burrow/`, `spec/linux.md`): an RV32 with a translator into Wick orders, compared with two other processors over 1.5 million orders. The image isn't ours and is fetched by whoever wants it.
+- **3D** (`lib/solid.tlw`, `spec/solid.md`) and the game **Switchback**: 43 to 55 pictures a second in Chrome, 38 to 50 in Firefox. The one mistake only a real browser showed: rows with alpha 0. `Headless.holes()` looks for that now.
+- **Python** (`py/`, `spec/python.md`, `tests/py/`): 42 programs and 554 mistakes answered as CPython 3.12 does. Written close to the end, two ordinary programs still found a mistake each, so there will be a few more.
+- The launcher knows what programs are for ("spreadsheet", "chat", "learn"), and a terminal opened with a command always shows it.
+- Two tests depended on the speed of the computer (`games_chess_os`, `burrow`); they wait for results now. `games_switchback` is three files, for it took five minutes.
+- Not tried by a person: how hard chess and Switchback are.
+
+## Version 1.1.1 (29 December)
 - What the mouse lights up (29 December): in the launcher, in menus and in the level lists of Neap and Taper two entries could be lit at once, because the light moved while the list was being drawn. Now it moves before.
   And the page tells the system when the mouse has left it, so nothing stays lit. `tests/os/apps_hover.test.js`; seen in Chrome, old and new side by side.
 - `tests/host/disk.test.js` waited 20 ms for the stand-in database, too short on a busy computer. It waits for the result now.
