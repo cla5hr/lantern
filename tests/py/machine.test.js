@@ -45,5 +45,11 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   h.click(640, 420); h.wait(200); ok(/\n    #here return sum/.test(read('wrong.py')), 'the Editor goes to the mistake: ' + files['wrong.py']);
   h.type('editor ask.py\n'); h.wait(1500); h.key('F5'); h.wait(1500); shot('ask'); h.type('Grace\n'); h.wait(500); shot('asked'); ok(read('/tmp/name.txt') === 'Hello Grace', 'a program that asks: ' + files['name.txt']);
   ok(!h.output.some(function (l) { return /HALT|MEMORY|panic|crash/i.test(l); }), h.output.join('\n'));
+
+  // a .py in a link: it runs in the terminal of the machine for visitors
+  var L = require('../../host/link.js'), text = 'name = input("Who are you? ")\nopen("v.txt", "w").write("Hi " + name)\n';
+  h = new H(img, { limit: 55000, link: { base: L.HOME, file: { state: 1, name: 'hello.py', data: new Uint8Array(Buffer.from(text)) }, ask: function () {} } });
+  h.m.o.onFile = function (name, parts) { files[name] = Buffer.concat(parts.map(function (p) { return Buffer.from(p); })).toString(); };
+  h.wait(3500); shot('visit'); h.key('Enter'); h.wait(2500); h.type('Bo\n'); h.wait(600); shot('visited'); ok(read('/home/Desktop/v.txt') === 'Hi Bo', 'a visit: ' + files['v.txt']);
   console.log((n - bad) + ' of ' + n + ' checks of Python on the computer passed'); process.exitCode = bad ? 1 : 0;
 });
