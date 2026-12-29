@@ -73,6 +73,7 @@ On the laptop where it was made (other work was running, so these are the better
 | shell loops, many short programs | 50 to 210 million: the code changes all the time and little gets hot |
 | from the click to the first prompt | 0.5 to 0.9 s in Node, 1.3 s in Chrome with unpacking and checking the zip file. 44 million instructions |
 | a file in, a file out | about 1 MB and 2.5 MB a second |
+| at rest | the page's thread in Chrome is busy 1.2 % of the time, the process with all its threads takes about 3 % of one core (the bare desktop 0.5 %) |
 | asleep in a file | 3 MB, 0.7 s; awake again in 0.1 s |
 
 ## The window
