@@ -1,0 +1,193 @@
+// Finds everything on this computer: programs, settings, files by their names, words inside of texts, pages of the built-in
+// internet, and the help. The launcher (apps/desktop.tlw) shows what it finds.
+//   finder_open(&f);  finder_ask(&f, "moth lamp");  while finder_go(&f, 6) { … }     f.names and f.texts hold what was found so far
+// Names are answered at once; finder_go then reads texts for some milliseconds at a time, so that typing never waits.
+import "lib/ui_files.tlw";
+
+enum Where { App, Setting, File, Inside, Page, Help }
+// what: the title. more: where it is, or the line in which it was found (from, len: the place in it). path and arg: what to open, line: from 1, 0 = none
+struct Found { score: i32, where: i32, what: str, more: str, icon: str, path: str, arg: str, line: i32, from: i32, len: i32 }
+struct Source { path: str, where: i32 }
+struct Finder { files: Vec<str>, more_files: bool, src: Vec<Source>, at: i32, q: StrBuf, words: [6]str, n: i32, names: Vec<Found>, texts: Vec<Found>, busy: bool }
+const _MOST_FILES = 4000; const _MOST_TEXTS = 40; const _LARGEST = 1000000;
+
+// title | other words people use for it | program | argument
+const FIND_SETTINGS: []str = [
+    "Wallpaper|background picture desktop moving snow rain clouds|settings|Wallpaper",
+    "Colours|theme dark mode light night accent own|settings|Colours",
+    "Dark in the evening|night theme automatic|settings|Colours",
+    "Clock and date|time 12 24 hours zone|settings|Date and time",
+    "Controllers|gamepad joystick xbox playstation buttons|settings|Controllers",
+    "Storage|disk space room full memory|settings|Storage",
+    "Save a copy of everything|backup zip export download|settings|Storage",
+    "Bring a copy back|restore backup import|settings|Storage",
+    "Erase everything|reset start over delete|settings|Storage",
+    "Install Lantern as an app|phone home screen offline|settings|Storage",
+    "About this computer|version processor memory system|settings|About",
+    "Welcome tour|first steps introduction help|welcome|",
+    "Wastebasket|trash bin deleted recycle undo restore|files|/home/.basket"
+];
+
+fn _gather(f: *Finder, dir: str, depth: i32) {
+    var v: Vec<DirEntry>;
+    if depth > 8 || dir_list(dir, &v) < 0 { return; }
+    for &e in v.items() {
+        if e.name[0] == '.' { continue; }
+        if f.files.len >= _MOST_FILES { f.more_files = true; break; }
+        let p = ui_path_join(dir, e.name);
+        f.files.push(p);
+        if e.dir { _gather(f, p, depth + 1); }
+    }
+    dir_free(&v);
+}
+fn _gather_src(f: *Finder, dir: str, ext: str, where: i32) {
+    var v: Vec<DirEntry>;
+    dir_list(dir, &v);
+    for &e in v.items() { let p = ui_path_join(dir, e.name); if e.dir { _gather_src(f, p, ext, where); free(p); } else if ui_path_ext(e.name) == ext && e.name[0] != '_' { f.src.push(Source { path: p, where: where }); } else { free(p); } }
+    dir_free(&v);
+}
+fn finder_open(f: *Finder) {
+    _gather(f, "/home", 0);
+    for p in f.files.items() { let t = ui_type_of(p); if t != null && (t.app == "editor" || t.app == "tally" || t.app == "moth") { f.src.push(Source { path: str_dup(p), where: Where.Inside }); } }
+    f.src.push(Source { path: str_dup("/sys/share/help.txt"), where: Where.Help }); f.src.push(Source { path: str_dup("/sys/share/tallow/tutorial.txt"), where: Where.Help });
+    _gather_src(f, "/sys/web", "html", Where.Page);
+}
+fn finder_close(f: *Finder) {
+    for p in f.files.items() { free(p); } f.files.clear(); f.more_files = false;
+    for &s in f.src.items() { free(s.path); } f.src.clear();
+    _forget(f); f.q.clear(); f.busy = false; f.n = 0;
+}
+fn _forget(f: *Finder) { for &h in f.names.items() { free(h.what); free(h.more); free(h.path); free(h.arg); } f.names.clear(); for &h in f.texts.items() { free(h.what); free(h.more); free(h.path); free(h.arg); } f.texts.clear(); }
+fn finder_name(f: *Finder, score: i32, where: i32, what: str, more: str, icon: str, path: str, arg: str) { f.names.push(Found { score: score, where: where, what: str_dup(what), more: str_dup(more), icon: icon, path: str_dup(path), arg: str_dup(arg) }); }
+
+// ---- how well a name fits ------------------------------------------------------------------------------
+fn find_at(s: str, q: str, from: i32) -> i32 {           // capital or small letters are the same
+    if q.len == 0 || q.len > s.len { return q.len == 0 ? from : -1; }
+    let a = to_lower(q[0]); let last = s.len - q.len;
+    for var i = from; i <= last; i++ { if to_lower(s[i]) == a && str_eq_fold(s[i..i + q.len], q) { return i; } }
+    return -1;
+}
+fn _begins(s: str, i: i32) -> bool { return i == 0 || !(is_alnum(s[i - 1]) || s[i - 1] >= 128); }
+// One letter wrong, too many, missing, or two that changed places: "wallpapr", "setitngs".
+fn _nearly(a: str, b: str) -> bool {
+    var i = 0;
+    while i < a.len && i < b.len && to_lower(a[i]) == to_lower(b[i]) { i++; }
+    if i == a.len || i == b.len { return abs(a.len - b.len) <= 1; }
+    return str_eq_fold(a[i + 1..], b[i + 1..]) || str_eq_fold(a[i + 1..], b[i..]) || str_eq_fold(a[i..], b[i + 1..])
+        || (i + 1 < a.len && i + 1 < b.len && to_lower(a[i]) == to_lower(b[i + 1]) && to_lower(a[i + 1]) == to_lower(b[i]) && str_eq_fold(a[i + 2..], b[i + 2..]));
+}
+fn _near_word(name: str, w: str) -> bool {               // one word of the name, or its beginning
+    if w.len < 4 { return false; }
+    var i = 0;
+    while i < name.len {
+        while i < name.len && !is_alnum(name[i]) { i++; }
+        var j = i;
+        while j < name.len && is_alnum(name[j]) { j++; }
+        if j - i >= 3 && to_lower(name[i]) == to_lower(w[0]) && (_nearly(name[i..j], w) || (j - i > w.len && _nearly(name[i..i + w.len], w))) { return true; }
+        i = j;
+    }
+    return false;
+}
+fn find_score(f: *Finder, name: str, near: bool) -> i32 {        // 0: not at all
+    let q = f.q.str();
+    let k = find_at(name, q, 0);
+    if k >= 0 { return (k == 0 ? 300 : _begins(name, k) ? 200 : 100) - min(name.len, 90); }
+    var all = true; var close = near;
+    for i in 0..f.n { if find_at(name, f.words[i], 0) < 0 { all = false; if !_near_word(name, f.words[i]) { close = false; } } }
+    return all && f.n > 1 ? 100 - min(name.len, 90) / 2 : close ? 60 - min(name.len, 90) / 3 : 0;
+}
+
+// ---- asking ----------------------------------------------------------------------------------------------
+// Begins anew with another question. Programs are added by the launcher, which knows them (finder_name with find_score); then call finder_sort.
+fn finder_ask(f: *Finder, q: str) {
+    _forget(f);
+    f.q.clear(); f.q.add(str_trim(q)); f.n = 0; f.at = 0;
+    let s = f.q.str();
+    var i = 0;
+    while i < s.len && f.n < f.words.len { while i < s.len && s[i] == ' ' { i++; } let a = i; while i < s.len && s[i] != ' ' { i++; } if i > a { f.words[f.n] = s[a..i]; f.n++; } }
+    f.busy = s.len >= 3;                                 // two letters are in every text
+    if s.len == 0 { return; }
+    for l in FIND_SETTINGS {
+        let title = ui_part(l, 0); let k = find_score(f, title, true); let w = k > 0 || s.len < 3 ? 0 : find_score(f, ui_part(l, 1), false);
+        if k > 0 || w > 100 { finder_name(f, k > 0 ? k + 700 : w + 400, Where.Setting, title, "Setting", ui_part(l, 2) == "files" ? "basket" : ui_part(l, 2), ui_part(l, 2), ui_part(l, 3)); }
+    }
+    for p in f.files.items() { let k = find_score(f, ui_path_name(p), s.len > 4); if k > 0 { finder_name(f, k, Where.File, ui_path_name(p), ui_path_dir(p), "", p, ""); } }
+}
+fn _better(a: *Found, b: *Found) -> bool { return a.score > b.score; }
+fn finder_sort(f: *Finder) { sort(f.names.items(), _better); }
+
+// ---- inside of texts -----------------------------------------------------------------------------------------
+fn _line_has(f: *Finder, s: str) -> bool { for i in 0..f.n { if find_at(s, f.words[i], 0) < 0 { return false; } } return true; }
+// What a page says, without its tags; one line for each paragraph. The title comes first.
+fn page_text(h: str, out: *StrBuf) {
+    var i = max(0, find_at(h, "<title>", 0));
+    while i < h.len {
+        let c = h[i];
+        if c == '<' {
+            for skip in ["style", "script"] { if i + 7 < h.len && str_eq_fold(h[i + 1..min(i + 1 + skip.len, h.len)], skip) { let e = find_at(h, skip, i + 7); if e > 0 { i = e; } break; } }
+            let tag = h[min(i + 1, h.len)..min(i + 4, h.len)];
+            if !(str_starts(tag, "a ") || str_starts(tag, "/a") || str_starts(tag, "b>") || str_starts(tag, "/b>") || str_starts(tag, "i>") || str_starts(tag, "/i>") || str_starts(tag, "em") || str_starts(tag, "/em") || str_starts(tag, "cod") || str_starts(tag, "/co") || str_starts(tag, "spa") || str_starts(tag, "/sp")) && out.len > 0 && out.data[out.len - 1] != 10 { out.add_byte(10); }
+            while i < h.len && h[i] != '>' { i++; }
+            i++; if str_starts(tag, "/") && i < h.len && (h[i] == '<' || is_alnum(h[i])) && out.len > 0 && out.data[out.len - 1] > ' ' { out.add_byte(' '); }      // two boxes side by side
+            continue;
+        }
+        if c == '&' {
+            let e = str_find_char(h, ';', i);
+            if e > i && e - i < 9 {
+                let n = h[i + 1..e]; i = e + 1;
+                match n { "amp" => out.add("&"), "lt" => out.add("<"), "gt" => out.add(">"), "quot" => out.add("\""), "nbsp" => out.add(" "), "mdash" => out.add("–"), "ndash" => out.add("–"), "hellip" => out.add("…"), "rsquo" => out.add("’"), else => out.add(" "), }
+                continue;
+            }
+        }
+        if c == 10 || c == 13 || c == 9 || c == ' ' { if out.len > 0 && out.data[out.len - 1] > ' ' { out.add_byte(' '); } } else { out.add_byte(c); }
+        i++;
+    }
+}
+fn _look_into(f: *Finder, s: *Source) {
+    var st: Stat;
+    if file_stat(s.path, &st) < 0 || st.size > _LARGEST || st.size < f.words[0].len { return; }
+    let d = file_read(s.path, null); var plain: StrBuf; var t: str = d;
+    if s.where == Where.Page { page_text(d, &plain); t = plain.str(); }
+    var line = 1; var at = 0; var i = 0; var best = -1; var best_end = 0; var best_line = 0; var whole = false;
+    // the first line with the whole question, otherwise the first with all of its words
+    loop {
+        let k = find_at(t, f.words[0], i);
+        if k < 0 { break; }
+        while at <= k { let n = str_find_char(t, 10, at); if n < 0 || n >= k { break; } at = n + 1; line++; }
+        var e = str_find_char(t, 10, k); if e < 0 { e = t.len; }
+        let l = t[at..e];
+        if find_at(l, f.q.str(), 0) >= 0 { best = at; best_end = e; best_line = line; whole = true; break; }
+        if best < 0 && _line_has(f, l) { best = at; best_end = e; best_line = line; }
+        i = e + 1; if i >= t.len { break; }
+    }
+    if best >= 0 {
+        // a piece of that line around the place
+        let l = t[best..best_end]; let w = whole ? f.q.str() : f.words[0]; let k = max(0, find_at(l, w, 0));
+        var a = max(0, k - 26); if a > 0 { while a < k && l[a] != ' ' { a++; } if a < k { a++; } else { a = max(0, k - 26); while a < k && (l[a] & 0xC0) == 0x80 { a++; } } }
+        while a < k && l[a] <= ' ' { a++; }
+        var b = min(l.len, k + w.len + 90); while b < l.len && b > k + w.len && (l[b] & 0xC0) == 0x80 { b--; }
+        var sb: StrBuf; if a > 0 { sb.add("…"); }
+        let from = sb.len + k - a;
+        for c in l[a..b] { sb.add_byte(c < 32 ? ' ' : c); }
+        var h = Found { where: s.where, more: sb.str(), line: s.where == Where.Page ? 0 : best_line, from: from, len: w.len, path: str_dup(""), arg: str_dup("") };
+        if s.where == Where.Page {
+            let e = str_find_char(str_trim(t), 10, 0); h.what = str_dup(str_trim(e < 0 ? t : str_trim(t)[..e])); h.icon = "webpage"; free(h.path); free(h.arg); h.path = str_dup("moth");
+            var u: StrBuf; format(&u, "http://", s.path["/sys/web/".len..]); h.arg = str_dup(str_ends(u.str(), "/index.html") ? u.str()[..u.len - 10] : u.str()); u.free();
+        } else {
+            free(h.path); h.path = str_dup(s.path);
+            if s.where == Where.Help { h.what = str_dup(str_ends(s.path, "help.txt") ? "Commands of the terminal" : "Tallow, the tutorial"); h.icon = "text"; } else { h.what = str_dup(ui_path_name(s.path)); h.icon = ui_file_icon(h.what, false); }
+        }
+        f.texts.push(h);
+    }
+    plain.free(); free(d);
+}
+// Reads on for some milliseconds. true: there is more to look at.
+fn finder_go(f: *Finder, ms: i32) -> bool {
+    let end = time_ms() + ms;
+    while f.busy {
+        if f.at >= f.src.len || f.texts.len >= _MOST_TEXTS { f.busy = false; break; }
+        f.at++; _look_into(f, f.src.at(f.at - 1));
+        if time_ms() - end >= 0 { break; }
+    }
+    return f.busy;
+}
