@@ -10,7 +10,7 @@ struct G {
     up: *G, sc: *Scope, code: *Code, ops: Vec<u32>, ks: Vec<V>, kmap: Map<V, i32>, pos: Vec<Pos>, traps: Vec<Trap>, top: i32, high: i32, nlocals: i32, around: Vec<Around>,
     sure: [8]u32, last: i32, dead: bool, show: bool, simple: bool
 }
-var _file: V; var _src: *Src; var _oops: *Mistake;
+var _file: V; var _src: *Src; var _oops: *Mistake; var _tree_ar: *Arena;
 fn _err(n: *Nd, msg: str) { if !_oops.on { *_oops = Mistake { on: true, line: n.line, col: n.col, eline: n.eline, ecol: n.ecol, msg: str_v(msg) }; } }
 
 // ---- writing ----------------------------------------------------------------------------------------------------------------------
@@ -182,8 +182,8 @@ fn _ex(g: *G, sc: *Scope, n: *Nd, d: i32) {
                     if first { _op(g, B.Dict, t, r, k); first = false; } else { for q in 0..k { _op(g, B.DictSet, t, r + q * 2, r + q * 2 + 1); } }
                     k = 0;
                 }
-                if x.a == null { _ex(g, sc, x.b, r); _at(g, x.b); _op(g, B.DictMore, t, r, 0); continue; }
-                _ex(g, sc, x.a, r + k * 2); _ex(g, sc, x.b, r + k * 2 + 1); _at(g, x.a); k++;
+                if x.a == null { _ex(g, sc, x.b, r); _at(g, n); _op(g, B.DictMore, t, r, 0); continue; }
+                _ex(g, sc, x.a, r + k * 2); _ex(g, sc, x.b, r + k * 2 + 1); _at(g, n); k++;
             }
             _at(g, n);
             if first { _op(g, B.Dict, d, r, k); } else { for q in 0..k { _op(g, B.DictSet, t, r + q * 2, r + q * 2 + 1); } _op(g, B.Mov, d, t, 0); }
@@ -577,15 +577,16 @@ fn _trap(g: *G, gd: *Guard, go: i32, reg: i32) { for var i = 0; i < gd.start.len
 // Leaves everything down to (not including) the entry `to` of around: runs what finally has, ends with
 fn _leave(g: *G, sc: *Scope, to: i32) {
     let all = g.around.len;
+    var keep: Vec<Around>; for i in to..all { keep.push(g.around.get(i)); }        // what a finally block puts there itself overwrites them
     for var i = all - 1; i >= to; i-- {
-        let a = *g.around.at(i);
+        let a = keep.get(i - to);
         if a.trap != null { _shut(a.trap, _here(g)); }
         g.around.len = i;                         // what runs now is outside of it
         if a.kind == Hold.Finally { _body(g, sc, a.node); }
         else if a.kind == Hold.With { _at(g, a.node); _op(g, B.WithEnd, a.reg, 0, 0); }
         else if a.kind == Hold.Catch { _op(g, B.EndCatch, a.reg, 0, 0); }
     }
-    g.around.len = all;
+    g.around.len = to; for a in keep.items() { g.around.push(a); } keep.free();
 }
 fn _again(g: *G, to: i32) { for i in to..g.around.len { let a = g.around.at(i); if a.trap != null { _open(a.trap, _here(g)); } } }
 fn _loop_at(g: *G) -> i32 { for var i = g.around.len - 1; i >= 0; i-- { if g.around.at(i).kind == Hold.Loop { return i; } } return -1; }
@@ -782,6 +783,13 @@ fn _try(g: *G, sc: *Scope, n: *Nd) {
     } else { _try_except(g, sc, n); }
     g.top = m;
 }
+fn _forget(h: *Nd) -> *Nd {                       // name = None; del name
+    let x = arena_new(_tree_ar, null as *Nd); *x = Nd { k: A.Name, s: h.s, line: h.line, col: h.col, eline: h.eline, ecol: h.ecol };
+    let y = arena_new(_tree_ar, null as *Nd); *y = *x; let c = arena_new(_tree_ar, null as *Nd); *c = *x; c.k = A.Const; c.s = none();
+    let a = arena_new(_tree_ar, null as *Nd); *a = *x; a.k = A.Assign; a.a = x; a.b = c;
+    let d = arena_new(_tree_ar, null as *Nd); *d = *x; d.k = A.Del; d.a = y; a.next = d;
+    return a;
+}
 fn _try_except(g: *G, sc: *Scope, n: *Nd) {
     if n.b == null { _body(g, sc, n.a); return; }
     let m = g.top; let e = _take(g, 2); var gd: Guard; var done: Label; var s: Sure; var all: Sure;
@@ -802,12 +810,23 @@ fn _try_except(g: *G, sc: *Scope, n: *Nd) {
         var next: Label;
         _load(g, &s);
         if h.a != null { let t = _rv(g, sc, h.a); _at(g, h.a); _op(g, B.JExc, e, t, 0); _ref(g, &next); g.top = e + 2; } else { open = false; }
-        if h.s != null { _set(g, sc, h, h.s, e); }
+        var hg: Guard; var q = 0; let fin = h.s != null ? _forget(h) : null; var hs: Sure;
+        if h.s != null {                          // the name lives only as long as the handler, however it ends
+            _set(g, sc, h, h.s, e);
+            q = _take(g, 2); _op(g, B.Try, q, 0, 0); _save(g, &hs); _open(&hg, _here(g));
+            g.around.push(Around { kind: Hold.Finally, node: fin, trap: &hg });
+        }
         _body(g, sc, h.b);
-        if h.s != null { let t = _tmp(g); _load_const(g, none(), t); _set(g, sc, h, h.s, t); _del(g, sc, h, h.s); g.top = e + 2; }
+        if h.s != null { g.around.len--; _shut(&hg, _here(g)); _body(g, sc, fin); }
         _op(g, B.EndCatch, e, 0, 0);
         if !_ends(h.b) { for i in 0..8 { all.w[i] = all.w[i] & g.sure[i]; } }
         _jump(g, &done);
+        if h.s != null {
+            _trap(g, &hg, _here(g), q); _load(g, &hs); _op(g, B.Catch, q, 0, 0);
+            g.around.push(Around { kind: Hold.Catch, reg: q }); _body(g, sc, fin); g.around.len--;
+            _op(g, B.Reraise, q, 0, 0);
+            g.top = e + 2;
+        }
         _mark(g, &next);
     }
     g.around.len--;
@@ -908,7 +927,7 @@ fn _warn_is(n: *Nd) {
 fn small_name(v: V) -> bool { return v == none() || v == vtrue() || v == vfalse() || v == &ob_dots; }
 fn compile_text(s: str, file: V, mode: i32, bad: *Mistake) -> *Code {
     gc_off++; warnings_on = true; warned.clear();
-    var ar: Arena;
+    var ar: Arena; _tree_ar = &ar;
     _file = file; _oops = bad;
     let src = new_ob(&ty_code, K.Special, sizeof(Special)) as *Src; src.text = str_v(s); src.file = file; _src = src;
     let one = mode == Mode.Eval || mode == Mode.EvalNames; let named = mode == Mode.Names || mode == Mode.EvalNames;
