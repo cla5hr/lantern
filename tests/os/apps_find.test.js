@@ -20,4 +20,12 @@ open(); t.type('moth dance'); t.wait(300); t.key('Enter'); t.wait(1000); t.check
 open(); t.type('pond'); t.wait(700); t.shot('pond'); t.key('Escape'); t.wait(300); t.check('Escape leaves it', area(0, 200, 500, 600), shut);
 // it rests when it has read everything
 open(); t.type('zzzqq'); t.wait(1500); t.shot('nothing'); var a = t.h.m.time(), r; do { r = t.h.m.run(5); } while (r === 0); t.check('then it rests', r > 200 || r < 0, true); t.key('Escape');
+// the bare desktop: Delete on a program does nothing at all, and letters that come faster than the launcher opens all arrive
+t.wait(300); t.h.click(58, 60); t.wait(300); var icons = area(0, 0, 220, 600); t.key('Delete'); t.wait(300); t.check('Delete on the icon of a program leaves the icons alone', area(0, 0, 220, 600), icons);
+t.h.click(700, 300); t.wait(300); shut = area(0, 200, 500, 600); 'calc'.split('').forEach(function (c) { t.h.m.send(1, c.charCodeAt(0), c.charCodeAt(0), 0); t.h.m.send(2, c.charCodeAt(0), 0, 0); }); t.wait(1500); var fast = area(20, 280, 440, 600); t.key('Escape'); t.wait(300);
+open(); t.type('calc'); t.wait(1500); t.shot('fast'); t.check('four letters at once are the same as four letters', fast, area(20, 280, 440, 600)); t.key('Escape'); t.wait(300);
+// a long search that is broken off
+for (var i = 0; i < 100; i++) { t.h.m.coming = 99 - i; t.h.m.give(Buffer.from('pile/f' + i + '.txt'), new Uint8Array(Buffer.from('nothing much in here\n'.repeat(4500))), 1000, 640); t.h.wait(30); } t.wait(9000);
+function pump(ms) { var end = t.h.now() + ms; while (t.h.now() < end) { var r = t.h.m.run(2); if (r !== 0) t.h.skip += Math.min(r < 0 ? 1 : r, 1); } }
+open(); 'zqj'.split('').forEach(function (c) { t.h.m.send(1, c.charCodeAt(0), c.charCodeAt(0), 0); pump(20); }); t.h.m.send(1, 97, 0, 2); pump(5); t.h.m.send(1, 8, 0, 0); t.wait(300); a = t.h.presented; t.h.wait(1000); t.check('a search that is broken off rests, too', t.h.presented - a < 100000, true); t.key('Escape');
 t.done();

@@ -1,6 +1,6 @@
 'use strict';
 // Game controllers (os/joy.tlw): the pointer, clicks, arrows that repeat, the launcher, buttons as keys in a game, two players, an unplugged one.    [--check] [-v] [--shots DIR]
-var t = require('./apps_host.js')('controllers'), games = {}; ['taper', 'bluster', 'vesper'].forEach(function (g) { var one = g === 'vesper'; games['apps/' + g + '.lx'] = 'apps/' + g + (one ? '' : '/main') + '.tlw'; }); games['apps/settings.lx'] = 'apps/settings.tlw';
+var t = require('./apps_host.js')('controllers'), games = {}; ['taper', 'bluster', 'vesper', 'sootfall'].forEach(function (g) { var one = g === 'vesper'; games['apps/' + g + '.lx'] = 'apps/' + g + (one ? '' : '/main') + '.tlw'; }); games['apps/settings.lx'] = 'apps/settings.tlw';
 games['apps/t_joy.lx'] = 'tests/os/apps_joy.tlw';
 t.start({ programs: games, files: { 'share/apps.txt': require('fs').readFileSync('share/apps.txt', 'utf8') + '\n/sys/apps/t_joy.lx|Joytest|text|system|\n' } }); t.key('Escape'); t.wait(200);
 function area(x0, y0, x1, y1) { var o = []; for (var y = y0; y < y1; y++) for (var x = x0; x < x1; x++) o.push(t.h.pixel(x, y)); return o; }
@@ -28,5 +28,6 @@ t.key('F4', 4); t.wait(300);
 // a game: a card first, then its own keys
 t.h.stick(0, ''); t.wait(200); t.launch('taper'); t.wait(500); t.shot('taper'); var card = area(t.x + 100, t.y + 100, t.x + 500, t.y + 400); press('A'); t.wait(500); t.shot('taper-play'); t.check('A begins the game', differs(card, area(t.x + 100, t.y + 100, t.x + 500, t.y + 400)) > 20000, true);
 press('Start'); t.wait(400); t.shot('taper-pause'); press('Start'); t.wait(300); t.key('F4', 4); t.wait(400);
+t.launch('sootfall'); t.wait(500); t.key('Enter'); t.wait(1500); t.key('Enter'); t.wait(1000); var bag = area(t.x + 795, t.y + 105, t.x + 880, t.y + 135); press('R'); t.wait(600); t.shot('salt'); t.check('the shoulder buttons are digits in Sootfall: there goes the salt', differs(bag, area(t.x + 795, t.y + 105, t.x + 880, t.y + 135)) > 20, true); t.key('F4', 4); t.wait(400);
 t.launch('controllers'); t.wait(300); t.shot('settings'); var page = area(t.x + 200, t.y + 20, t.x + 500, t.y + 220); t.h.stick(0, 'B Up'); t.wait(200); t.shot('settings-lit'); t.check('Settings shows what is pressed and does nothing else', [differs(page, area(t.x + 200, t.y + 20, t.x + 500, t.y + 220)) > 200, differs(page, area(t.x + 200, t.y + 20, t.x + 500, t.y + 220)) < 9000], [true, true]); t.h.stick(0, '');
 t.done();

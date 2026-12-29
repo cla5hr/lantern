@@ -86,4 +86,30 @@ t.key('F4', 4); t.wait(300);
 
 t.start(); t.wait(300); t.check('the next start leaves changed files alone', t.file('/home/Documents/Read me.txt'), readme + 'Hm.');
 t.check('and does not bring back deleted ones', names('/home').indexOf('Moths.tlw'), -1);
+
+// what is easy to get wrong with the wastebasket. The places on the left: Home, Documents, Pictures, Music, Downloads, System, Temporary, Wastebasket
+function place(n) { t.click(80, 60 + 32 * n); t.wait(300); }
+function pick(s) { t.wait(1000); t.type(s); }
+function at_home(n, data) { t.h.m.give(Buffer.from(n), new Uint8Array(Buffer.from(data)), t.x + 500, t.y + 300); t.wait(300); }
+var began = Date.now() / 1000; t.h.m.o.unix = function () { return Math.floor(began + t.h.now() / 1000); };      // the clock on the wall goes as fast as the machine's
+t.key('Escape'); t.wait(300); t.launch('files'); place(7); if (Object.keys(basket()).length) { t.key('a', 2); t.key('Delete', 1); t.wait(200); t.key('Enter'); t.wait(400); } t.check('Shift+Delete in the wastebasket, too', Object.keys(basket()), []);
+place(1); place(7); t.key('ArrowLeft', 4); t.wait(300); t.key('End'); t.key('Delete'); t.wait(300); t.check('back from the wastebasket the folder has its own order again', Object.keys(basket()).join(), /^x{51}\.txt$/); t.key('z', 2); t.wait(300);
+place(0); at_home('gone/a.txt', 'A'); pick('gone'); t.key('Enter'); t.wait(300); t.key('Backspace'); t.wait(300); t.key('Delete'); t.wait(300); t.check('the folder one was in is thrown away', names('/home').indexOf('gone'), -1);
+t.key('ArrowLeft', 4); t.wait(300); t.key('Enter'); t.wait(200); t.key('N', 3); t.wait(300); t.check('going back to it says so and leads nowhere', names('/home').indexOf('New folder') >= 0, true); t.key('Delete'); t.wait(300);
+// the numbers in the basket are used again: Ctrl+Z must not bring back what somebody else threw away
+at_home('mine.txt', 'mine'); at_home('other.txt', 'other'); place(7); t.key('a', 2); t.key('Delete'); t.wait(200); t.key('Enter'); t.wait(300); place(0); pick('mine'); t.key('Delete'); t.wait(300); var first = [t.x, t.y];
+t.launch('files'); place(7); t.key('a', 2); t.key('Delete'); t.wait(200); t.key('Enter'); t.wait(1200); place(0); pick('other'); t.key('Delete'); t.wait(300); t.key('F4', 4); t.wait(300);
+t.x = first[0]; t.y = first[1]; t.key('z', 2); t.wait(300); t.shot('not-mine'); t.check('undo leaves alone what another window threw away', [names('/home').indexOf('other.txt'), basket()['other.txt']], [-1, 5]); t.key('Enter'); t.wait(200);
+// names as long as names can be, and paths
+var long = 'n'.repeat(53) + 'é.txt'; at_home('long.txt', 'first'); pick('long'); t.key('F2'); t.key('a', 2); t.type(long); t.key('Enter'); t.wait(300); t.key('Delete'); t.wait(300); at_home('long.txt', 'second'); pick('long'); t.key('F2'); t.key('a', 2); t.type(long); t.key('Enter'); t.wait(300);
+place(7); pick('nnn'); t.click(740 - 84 - 60, 60); t.wait(300); t.shot('long'); t.check('a very long name that is taken gets a number all the same', names('/home').filter(function (n) { return /^nnn/.test(n); }).map(function (n) { return t.file('/home/' + n); }).sort(), ['first', 'second']); t.key('Escape');
+var deep = []; for (var i = 0; i < 8; i++) deep.push('level' + i + 'q'.repeat(49)); place(0); at_home(deep.join('/') + '/' + 'z'.repeat(50), 'deep'); t.wait(300); t.check('a very long path', t.file('/home/' + deep.join('/') + '/' + 'z'.repeat(50)), 'deep');
+pick('level'); t.key('Delete'); t.wait(300); place(7); t.click(740 - 50, 60); t.wait(300); t.key('Enter'); t.wait(500); t.check('can be emptied out of the wastebasket', names('/home/.basket'), []); t.key('Escape');
+// two pictures with the same name
+var png = require('../../host/png.js').png; function plain(k) { var b = Buffer.alloc(40 * 40 * 4, 255); for (var i = 0; i < b.length; i += 4) b[i + k] = 0; return png(b, 40, 40); }
+place(0); at_home('same.png', plain(0)); pick('same'); t.key('Delete'); t.wait(300); at_home('same.png', plain(2)); pick('same'); t.key('Delete'); t.wait(300); place(7); t.click(740 - 21, 22); t.wait(600); t.shot('same'); t.check('two of the same name in the wastebasket each show their own picture', t.pixel(146 + 6 + 50, 44 + 46 + 6 + 34) !== t.pixel(146 + 6 + 50 + 106, 44 + 46 + 6 + 34), true); t.click(740 - 53, 22); t.wait(200);
+place(0); at_home('same.png', plain(1)); pick('same'); t.key('Delete'); t.wait(300); t.key('N', 3); t.wait(300); t.shot('older'); t.click(414, 466); t.wait(300); t.check('Undo beside an older message does not undo something newer', names('/home').indexOf('New folder') >= 0, true); t.key('z', 2); t.wait(300);
+// where there is no wastebasket: made there, written since, so it stays
+place(6); t.click(500, 300, 2); t.wait(200); t.key('ArrowDown'); t.key('ArrowDown'); t.key('ArrowDown'); t.key('Enter'); t.wait(300); t.shot('tmp-text'); t.wait(1100); t.key('Enter'); t.wait(900); t.type('a whole page'); t.key('s', 2); t.wait(400); t.key('F4', 4); t.wait(400);
+t.key('z', 2); t.wait(300); t.shot('tmp-undo'); t.key('Enter'); t.wait(200); t.key('a', 2); t.key('x', 2); place(0); t.key('v', 2); t.wait(400); t.check('undo throws nothing away for good that was changed since', t.file('/home/New text.txt'), 'a whole page'); t.key('F4', 4); t.wait(300);
 t.done();

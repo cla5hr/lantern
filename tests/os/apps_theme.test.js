@@ -36,6 +36,10 @@ function pass(ms) { t.h.wait(ms); }
 // covered by a window as large as the screen it rests
 file('welcome=off\nplanted=yes\nwallpaper=snow\n'); t.launch('calc'); function wakes(ms) { var n = 0, end = t.h.m.time() + ms; while (t.h.m.time() < end) { var r; do { r = t.h.m.run(5); } while (r === 0); n++; t.h.skip += Math.min(Math.max(r, 0) + 1, end - t.h.m.time() + 1); } return n; }
 var free = wakes(1500); t.key('F4', 4); t.launch('files'); t.key('ArrowUp', 6); t.key('ArrowUp', 6); t.key('ArrowUp', 6); t.wait(300); t.shot('covered'); var covered = wakes(1500); t.check('it moves while there is something to see of it, and rests while a window covers it all', [free > 10, covered < 5], [true, true]); t.key('F4', 4); t.wait(300);
+t.h.click(700, 400, 2); t.wait(300); t.shot('menu'); var seen = t.h.presented; t.h.wait(1500); t.check('it rests behind a menu, too', t.h.presented - seen, 0); t.key('Escape'); t.wait(300);
+// letters on what stands out: white can't be read on a light accent
+file('welcome=off\nplanted=yes\ntheme=own\ntheme.paper=383838\ntheme.accent=eaeda1\n'); function white(x0, y0, x1, y1) { var n = 0; for (var y = y0; y < y1; y++) for (var x = x0; x < x1; x++) if (bright(t.h.pixel(x, y)) > 250) n++; return n; }
+var plain = [white(43, 664, 100, 692), white(950, 664, 1004, 692)]; t.h.key(' ', 2); t.wait(400); var lit = white(43, 664, 100, 692); t.key('Escape'); t.wait(300); t.h.click(975, 678); t.wait(400); t.shot('light-accent'); t.check('the letters of the bar are dark on a light accent', [plain[0] > 9, plain[1] > 9, lit, white(950, 664, 1004, 692)], [true, true, 0, 0]); t.h.click(975, 678); t.wait(300);
 file('welcome=off\nplanted=yes\nwallpaper=dusk\n'); var s = area(140, 0, 1024, 650); pass(700); t.check('a still one stays still', differs(s, area(140, 0, 1024, 650)), 0);
 t.start(opts); t.wait(300); t.check('the next start has the same wallpaper', differs(s, area(140, 0, 1024, 650)) < 3000, true);
 t.done();

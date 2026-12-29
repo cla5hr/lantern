@@ -42,4 +42,5 @@ t.key('F4', ALT); t.wait(300);
 var fresh = noise(400000), old = Buffer.alloc(400000, 'old '); drop('two/new.bin', fresh); drop('new.bin', old); t.wait(500); t.check('two large files, and little room', [raw(D + 'two/new.bin').length, raw(D + 'new.bin').length], [400000, 400000]);
 t.launch('files'); t.type('dow'); t.key('Enter'); t.wait(500); t.type('two'); t.key('Enter'); t.wait(400); t.type('new'); t.key('c', CTRL); t.key('Backspace'); t.wait(400); t.key('v', CTRL); t.wait(500); t.key('Enter'); t.wait(1500); t.shot('instead');
 t.check('it takes the place of the old one', [raw(D + 'new.bin').equals(fresh), raw(D + 'two/new.bin').equals(fresh)], [true, true]); t.key('Escape');
+var calm = t.pixel(600, 440); t.key('z', CTRL); t.wait(500); t.shot('undo'); t.check('undo says that the old one can not come back', [t.pixel(600, 440) !== calm, raw(D + 'new.bin')], [true, null]); t.key('Enter');
 t.done();
