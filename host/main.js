@@ -18,6 +18,7 @@ function source() {
   var out = '<!DOCTYPE html>\n<html lang="en">\n<head>\n', e, k;
   if (!document.getElementById('system').textContent) return null;
   for (k = 0; k < ours.length; k++) {
+    if (/^site-/.test(ours[k].id)) continue;           // what tools/site.js and tools/apk.js put in
     e = ours[k].cloneNode(true);
     if (e.id === 'screen') { while (e.attributes.length) e.removeAttribute(e.attributes[0].name); e.id = 'screen'; }
     if (e.id === 'note') { e.removeAttribute('style'); e.textContent = 'Starting…'; }
@@ -28,6 +29,7 @@ function source() {
   return out + '</body>\n</html>\n';
 }
 if (file) visit = guest.begin(file);
+var app = require('./app.js').create(window);          // installed, or able to be
 var k = data('kernel'), system = require('./inflate.js').inflate(data('system'), info.systemBytes);
 // The other Lantern (host/wire.js). Not in a visit, and nothing happens before the user wants it. Browsers without WebRTC, and Moth: it says so.
 var wire = visit ? null : require('./wire.js').create({ RTC: typeof RTCPeerConnection === 'function' ? RTCPeerConnection : null, base: link.base(window.location), now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); } });
@@ -43,14 +45,16 @@ window.addEventListener('hashchange', function () { // another address in the sa
   var now = String(window.location.hash || '');
   if (visit ? now !== hash : now.slice(0, 3) === '#p=') window.location.reload();
   else if (!visit && now.slice(0, 3) === '#m=') { bare(); wire.invited(now); }
+  else if (!visit && now.slice(0, 3) === '#a=') { bare(); wire.take(now.slice(1)); }        // the answer to our invitation, shared with the Android app
 });
 function go() { window.lantern = shell.start({
-  canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: Jit ? 268435456 : 134217728, disk: 'lantern-home',
+  canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: /[?&]small(&|$)/.test(window.location.search) ? 67108864 : Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
   system: system, net: require('./net.js').create({ relay: !visit && info.relay || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
-  outside: !visit && info.outside || null, visit: visit, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire,
+  outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire,
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
 }); }
+if (hash.slice(0, 3) === '#a=') bare();                // an answer, but nobody here has asked
 if (visit || hash.slice(0, 3) !== '#m=') go();
 else { // an invitation: for the Lantern in another tab, if there is one
   bare();

@@ -19,6 +19,7 @@ requests by itself.
 | JavaScript engine | Flit | `flit/` | Tallow |
 | Built-in internet | | `web/`, `host/sites.js` | HTML |
 | Helper for live web sites and for games of your own | | `relay/` | JavaScript (Node) |
+| The app for phones | | `phone/`, `host/app.js`, `tools/site.js`, `tools/apk.js` | JavaScript, Android's assembly language |
 
 ## Use it
 
@@ -52,8 +53,9 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * Add `?interp` to the address to run without WebAssembly. Everything works, more slowly.
 * The browser's zoom (Ctrl and +) makes everything larger if it is too small for you.
 * **On a phone or tablet** a tap is a click, holding a finger still is the right button, and lists, texts and web pages move with the finger. A tap on a text field brings the keyboard.
-  Windows fill a small screen. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides. "Add to home screen" in the browser's menu
-  makes Lantern open without the browser's bars, but there it may have a disk of its own.
+  Windows fill a small screen. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides.
+* **As an app:** the web site can be installed, on Android, on an iPhone and on a computer, and then starts without the internet, too. For Android there is also a file, `lantern.apk`. [phone.md](phone.md) says how, and where
+  your files are then.
 
 ## Build it
 
@@ -66,6 +68,8 @@ node tools/boot.js --shot build/x.png -e "h.wait(2000)"      # starts the machin
 node tools/tlw.js run FILE.tlw                                # runs one Tallow program without the operating system
 node tools/cc.js run FILE.c                                   # the same for one C program
 node tools/togo.js                                            # makes build/lantern-to-go/, a folder to take to another computer
+node tools/site.js                                            # makes build/site/, the web site that can be installed as an app
+node tools/apk.js                                             # makes build/lantern.apk, the app for Android, with a key for tests
 ```
 
 Where to begin reading, if you know C: the tutorial (`share/tallow/tutorial.txt`), `spec/language.md`, a small tool (`bin/wc.tlw`), the core

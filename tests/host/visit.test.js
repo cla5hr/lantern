@@ -134,6 +134,10 @@ async function meeting() {
   // In the tab of one's own Lantern
   wire(own).act(4); own.loc.hash = link; own.loc.href = SITE + link; own.fire(own.win, 'hashchange'); check('address changed: it waits, and the page stays', (wire(own).flags() & 8) !== 0 && !own.gone && own.loc.href === SITE, [own.gone, own.loc.href]);
   wire(own).act(4); own.loc.hash = link.slice(0, 40); own.fire(own.win, 'hashchange'); check('not whole: it is told', (wire(own).flags() & 40) === 32 && !own.gone, wire(own).flags()); check('and still nothing has begun', reached(own) === 0); own.close();
+  // The answer to one's own invitation in the address: the Android app puts it there when it is shared with it
+  own = b.open(SITE + '#a=1nothing'); await ready(own); await H.wait(300); check('an answer nobody asked for: gone from the address, no harm', own.loc.href === SITE && wire(own).state() === W.IS.IDLE, own.loc.href);
+  wire(own).act(1); await H.until(function () { return wire(own).state() === W.IS.INVITED; }, 5000); w = W.create(air.cfg('chrome')); w.take(wire(own).text()); w.act(3); await H.until(function () { return w.state() === W.IS.ANSWERED; }, 5000);
+  own.loc.hash = '#' + w.text(); own.loc.href = SITE + own.loc.hash; own.fire(own.win, 'hashchange'); check('the answer in the address: joined', await H.until(function () { return w.state() === W.IS.CONNECTED && wire(own).state() === W.IS.CONNECTED; }, 5000) && own.loc.href === SITE && !own.gone, [w.state(), wire(own).state()]); own.close();
   // In a visit there is no wire, and an invitation leads out of it
   t = b.open(SITE + LINK); await ready(t); check('visit: no wire', !wire(t)); t.loc.hash = link; t.fire(t.win, 'hashchange'); check('visit: an invitation starts the page anew', !!t.gone); t.close();
   // A browser that can't do it still starts
