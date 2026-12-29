@@ -1,10 +1,15 @@
 # Status
 
-Updated 2026-12-28.
+Updated 2026-12-29.
 
 ## In short
-- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 28 December: `node tests/run.js`, 125 of 125 test programs in 411 s.
+- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 124 of 126 test programs in 424 s; the two others stumbled over one new line in `host/shell.js`. It was changed, and all tests that use that file pass.
 - Not tried: sound by ear, a real phone, Safari and Firefox, two Lanterns in two different networks, the chip on a board.
+
+## Since 1.1
+- What the mouse lights up (29 December): in the launcher, in menus and in the level lists of Neap and Taper two entries could be lit at once, because the light moved while the list was being drawn. Now it moves before.
+  And the page tells the system when the mouse has left it, so nothing stays lit. `tests/os/apps_hover.test.js`; seen in Chrome, old and new side by side.
+- `tests/host/disk.test.js` waited 20 ms for the stand-in database, too short on a busy computer. It waits for the result now.
 
 ## Joined (23 December, morning)
 - All nine parts are joined into one page of 3.6 MB (the system disk is packed with deflate, `host/inflate.js`).
