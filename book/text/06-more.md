@@ -48,11 +48,11 @@ The safest thing to do with a stranger's program isn't to check it but to give i
 :::
 
 @chapter wire Two tins and a string
-> Two Lanterns can talk to each other, straight from browser to browser. The hard part is saying hello.
+> Lanterns can talk to each other, straight from browser to browser. The hard part is saying hello.
 
-![tincan w=62](The program Tin Can. The file was offered, and taken.)
+![tincan w=62](The program Tin Can, with four people in it.)
 
-Children tie a string between two tins and whisper into them. That's how the program **Tin Can** works. You write to a friend, send files, and play Bluster against each other, and all of it goes straight from one browser to the other.
+Children tie a string between two tins and whisper into them. That's how the program **Tin Can** works. You write to friends, send files, draw on one sheet, and play against each other, and all of it goes straight from one browser to the other.
 
 Browsers can do that. The technique is called *WebRTC*, and it's what video calls use. It has one catch.
 
@@ -80,6 +80,24 @@ It has a price. A step may only happen when the keys of *both* are known. So eac
 
 ![wire2 w=100](One match in two browsers. Each worked out its own picture; only keys travelled between them.)
 
+## Three, four, six
+
+Two tins need one string. How many do six people need, if everybody wants to talk to everybody? The first has five strings to the others, the second four more, then three, two, one: fifteen. And each of them would have to be tied by hand, with a link one way and a code back.
+
+Tin Can takes a shortcut. Whoever invites is in the middle and has a string to each of the others: five are enough. If Jonas writes to Lea, his browser gives the message to Mira, who's in the middle, with a note on it: "for number 3". Mira's browser passes it on without a word. Neither the chat program nor a game notices any of this. For them, five people are there, and each has a line of their own.
+
+A shortcut has a price, and it's fair to name it. Everything goes through Mira's browser, so Mira could read it, if she built herself a Lantern that does so. And when Mira hangs up, it's over for all.
+
+## Who was first?
+
+![sheet w=74](One sheet, drawn on by three. The little flags show where the others' pens are.)
+
+Tin Can also has a sheet of paper that everybody draws on at once. That sounds simple: whoever draws a stroke sends it to the others. But say you draw a red line and Lea, in the same moment, a blue one across it. Your browser knows of your red one first, and paints the blue one over it. For Lea it's the other way round. Now each of you sees a different picture, and it stays that way.
+
+Clocks don't help, since no two computers agree on the time. But nobody needs to know which was *really* first. It's enough that all agree. So the sheet counts: each stroke gets a number that is one higher than the highest its maker has seen so far. If two have the same number, a second one decides, which each program drew at random when it started. Everybody sorts the strokes by these numbers and paints them in that order. If a stroke comes late, it is slid in underneath, and that part of the sheet is painted again.
+
+The trick is old and famous, and big companies use it to keep computers on three continents in agreement. It's called a *logical clock*: a clock that doesn't know what time it is, only what came after what.
+
 ## The other end is a stranger too
 
 Over the string comes what the other side sends, and the other side could be anybody, with a Lantern they've changed. So everything that arrives is treated the way Moth treats web pages. Is the message as long as it says? Does it name a channel that exists? Is it more than we allowed? A text is freed of letters that can't be seen or that reverse the direction of writing. A file name can't contain a path. A file is written only after you've said "Take", and is never opened. Whoever breaks the rules is cut off.
@@ -91,7 +109,7 @@ Your friend's browser starts looking as soon as the code is made. But you haven'
 Not every pair of networks can be joined. In offices and on mobile phones, routers are often so strict that only a server in the middle would help. Lantern has none, so after forty seconds it says that it didn't work, and what the reason may be.
 
 ::: word In one sentence
-Two computers can talk directly; they only need two people to introduce them, and sometimes somebody outside who tells them their own address.
+Computers can talk directly; they only need two people to introduce them, and to agree on an order they don't need a clock, only a way of counting.
 :::
 
 @chapter cc The other language

@@ -17,6 +17,8 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 6 MB; nothing gets installed, and what you save stays in your browser.
 
+It works on phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons.
+
 To keep it, download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That works without the internet too.
 
 Then:
@@ -75,11 +77,11 @@ Drop the two files it makes onto Lantern's desktop and double-click `doom`. [doo
 
 For C programs of your own, write `hello.c` in the editor and press <kbd>F5</kbd>. An example to start with: `cc run /sys/share/c/examples/pond.c` in the terminal.
 
-## Two Lanterns on a string
+## Up to six Lanterns on strings
 
-<p align="center"><img src="book/img/wire2.png" width="760" alt="One game in two browsers"></p>
+<p align="center"><img src="book/img/sheet.png" width="760" alt="Three people draw on one sheet, each in their own browser"></p>
 
-**Tin Can** connects two Lanterns, from browser to browser: chat, files, and a match of Bluster. You send your friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
+**Tin Can** connects Lanterns from browser to browser, up to six people: chat, files, one sheet to draw on together, and games against each other. You send a friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
 network, your browser asks two public servers how its address looks from outside, and only then. Some networks don't let two computers talk directly; Tin Can says so if that happens.
 
 ## The processor as a chip

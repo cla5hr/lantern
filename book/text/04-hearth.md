@@ -257,6 +257,16 @@ fn main(args: []str) -> i32 {
 Type this program in the editor and press F5. Then add a second button that sets `n` back to 0.
 :::
 
+## Ten fingers instead of one mouse
+
+![fingers w=100](The same game on a phone, upright and on its side. The buttons are keys, drawn by the game.)
+
+On a phone there's no mouse, no wheel and no keyboard. There is glass, and there are fingers. Lantern was written for a mouse, so the page has to translate. A tap becomes a click. A finger that stays where it is becomes the right button. But what does it mean when a finger *moves*? On a list, people want to push the list. On a drawing, they want to draw.
+
+The page can't know that, and it doesn't have to. A program tells the system all the time which shape the mouse pointer should have at the moment: an arrow, a hand, a bar for text. Now it can add one thing to that: "here, up and down means pushing." So as soon as a finger comes down, the page already knows what the program would like. If you flick quickly and let go, the page keeps pushing for a moment, a little less each time, like a sheet of paper that slides on across the table.
+
+Games that need keys paint some, and tell the system where they are. That's the one thing where a mouse is poorer than a hand: a mouse is in one place, but two thumbs can walk and jump at the same time.
+
 ::: word In one sentence
 Each program paints into its own memory, and the window manager lays these pictures over each other like sheets of paper and passes on the clicks.
 :::
