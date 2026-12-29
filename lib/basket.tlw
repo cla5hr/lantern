@@ -1,0 +1,136 @@
+// The wastebasket: what is thrown away waits here and can be put back.
+//   /home/.basket/7/Notes.txt     the thing itself, moved as a whole, so that it takes no time and no room
+//   /home/.basket/7.from          when that was (seconds since 1970, UTC), a newline, and its old path
+// Only what is in /home can go in; other places are other disks. `rm` in the terminal does not use it.
+import "lib/ui_files.tlw";
+
+const BASKET = "/home/.basket";
+const BASKET_DAYS = 30;                                  // after that the desktop empties it, bit by bit
+struct Thrown { id: i32, name: str, path: str, from: str, time: i32, dir: bool }      // path: where it lies now; from: where it was, "" = nobody knows
+
+// ---- whole folders ------------------------------------------------------------------------------------
+fn tree_delete(p: str) -> i32 { return _tree_delete(p, 0); }       // for good
+fn _tree_delete(p: str, depth: i32) -> i32 {
+    if ui_is_dir(p) {
+        if depth > 30 { return Err.BadArg; }
+        var v: Vec<DirEntry>;
+        dir_list(p, &v);
+        var r = 0;
+        for &e in v.items() { if r < 0 { break; } let a = ui_path_join(p, e.name); r = _tree_delete(a, depth + 1); free(a); }
+        dir_free(&v);
+        if r < 0 { return r; }
+    }
+    return file_remove(p);
+}
+fn tree_size(p: str, files: *i32) -> i32 { return _tree_size(p, files, 0); }
+fn _tree_size(p: str, files: *i32, depth: i32) -> i32 {
+    var st: Stat;
+    file_stat(p, &st);
+    if st.kind != 2 { *files = *files + 1; return st.size; }
+    var n = 0;
+    var v: Vec<DirEntry>;
+    if depth < 30 { dir_list(p, &v); }
+    for &e in v.items() { let a = ui_path_join(p, e.name); n += _tree_size(a, files, depth + 1); free(a); }
+    dir_free(&v);
+    return n;
+}
+fn folder_make(path: str) {                              // with all that are above it
+    for i in 1..path.len { if path[i] == '/' { file_mkdir(path[..i]); } }
+    file_mkdir(path);
+}
+
+// ---- throwing away and putting back -------------------------------------------------------------------
+fn _slot(id: i32, end: str) -> str { var sb: StrBuf; format(&sb, BASKET, "/", id, end); return sb.str(); }
+fn _slot_of(name: str) -> i32 {                          // "7" and "7.from" -> 7; anything else 0
+    var n = 0;
+    for i, c in name { if !is_digit(c) { return i > 0 && name[i..] == ".from" ? n : 0; } if i > 8 { return 0; } n = n * 10 + c - '0'; }
+    return n;
+}
+fn basket_takes(path: str) -> bool { return str_starts(path, "/home/") && path.len > 6 && path != BASKET && !str_starts(path, "/home/.basket/"); }
+// Its number in the basket, or an error: Err.NoSpace when not even its old path can be written down, Err.Denied when a program has it open.
+fn basket_put(path: str) -> i32 {
+    if !basket_takes(path) { return Err.BadArg; }
+    file_mkdir(BASKET);
+    var id = 1;
+    var v: Vec<DirEntry>;
+    if dir_list(BASKET, &v) < 0 { return Err.NoSpace; }
+    for &e in v.items() { id = max(id, _slot_of(e.name) + 1); }
+    dir_free(&v);
+    let note = _slot(id, ".from"); let box = _slot(id, "");
+    var sb: StrBuf; var c: [2]i32; clock(&c);
+    format(&sb, c[0], "\n", path);
+    var r = file_write(note, sb.str());
+    if r >= 0 { r = file_mkdir(box); }
+    if r >= 0 { let to = ui_path_join(box, ui_path_name(path)); r = file_rename(path, to); free(to); }
+    if r < 0 { file_remove(box); file_remove(note); }
+    sb.free(); free(note); free(box);
+    return r < 0 ? r : id;
+}
+fn _read_slot(id: i32, t: *Thrown) -> bool {             // false: nothing is in it
+    let box = _slot(id, ""); let note = _slot(id, ".from");
+    var v: Vec<DirEntry>;
+    dir_list(box, &v);
+    let some = v.len > 0;
+    if some {
+        let e = v.at(0); var err = 0;
+        let s = file_read(note, &err); let k = str_find_char(s, 10, 0);
+        *t = Thrown { id: id, name: str_dup(e.name), path: ui_path_join(box, e.name), dir: e.dir, from: str_dup(k >= 0 && basket_takes(s[k + 1..]) ? s[k + 1..] : ""), time: k > 0 ? parse_int(s[..k], null) : 0 };
+        free(s);
+    }
+    dir_free(&v); free(box); free(note);
+    return some;
+}
+fn thrown_free(t: *Thrown) { free(t.name); free(t.path); free(t.from); }
+fn basket_list(out: *Vec<Thrown>) {
+    var v: Vec<DirEntry>;
+    dir_list(BASKET, &v);
+    for &e in v.items() { let id = e.dir ? _slot_of(e.name) : 0; var t: Thrown; if id > 0 && _read_slot(id, &t) { out.push(t); } }
+    dir_free(&v);
+}
+fn basket_count() -> i32 {
+    var v: Vec<DirEntry>; var n = 0;
+    dir_list(BASKET, &v);
+    for &e in v.items() { if e.dir && _slot_of(e.name) > 0 { n++; } }
+    dir_free(&v);
+    return n;
+}
+fn _clear_slot(id: i32) { let box = _slot(id, ""); let note = _slot(id, ".from"); if file_remove(box) >= 0 || !file_exists(box) { file_remove(note); } free(box); free(note); }
+// Puts it back where it was, under another name if that one is taken, and tells where that is (the caller frees *at). 0 or an error.
+fn basket_back(id: i32, at: *str) -> i32 {
+    var t: Thrown;
+    if !_read_slot(id, &t) { _clear_slot(id); return Err.NotFound; }
+    let dir = t.from.len > 0 ? ui_path_dir(t.from) : "/home";
+    folder_make(dir);
+    let to = ui_path_free(ui_is_dir(dir) ? dir : "/home", t.from.len > 0 ? ui_path_name(t.from) : t.name);
+    let r = file_rename(t.path, to);
+    if r >= 0 { _clear_slot(id); }
+    thrown_free(&t);
+    if r >= 0 && at != null { *at = to; } else { free(to); }
+    return min(r, 0);
+}
+fn basket_drop(id: i32) -> i32 {                         // for good
+    let box = _slot(id, ""); let r = tree_delete(box); free(box);
+    if r >= 0 { _clear_slot(id); }
+    return min(r, 0);
+}
+fn basket_empty() -> i32 {
+    var v: Vec<DirEntry>; var r = 0;
+    dir_list(BASKET, &v);
+    for &e in v.items() { let p = ui_path_join(BASKET, e.name); let k = tree_delete(p); free(p); if k < 0 { r = k; } }
+    dir_free(&v);
+    return r;
+}
+// Boxes that were emptied by moving the thing somewhere else, and what is older than so many days (0: only the empty boxes). How many things were lost with that.
+fn basket_tidy(days: i32) -> i32 {
+    var v: Vec<DirEntry>; var c: [2]i32; var n = 0;
+    clock(&c); dir_list(BASKET, &v);
+    for &e in v.items() {
+        let id = _slot_of(e.name); if id == 0 { continue; }
+        var t: Thrown;
+        if !_read_slot(id, &t) { _clear_slot(id); continue; }
+        if days > 0 && t.time > 0 && c[0] - t.time > days * 86400 && basket_drop(id) >= 0 { n++; }
+        thrown_free(&t);
+    }
+    dir_free(&v);
+    return n;
+}
