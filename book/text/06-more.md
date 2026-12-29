@@ -206,6 +206,127 @@ Doom isn't part of Lantern. It belongs to others and has its own licence. To get
 The best test for something new is something old that never heard of it.
 :::
 
+@chapter python The friendly language
+> Ask a teacher which language to begin with, and you'll probably hear "Python". So Lantern should have it.
+
+In the Christmas holidays of 1989 a Dutch programmer was bored and began to write a language. He wanted one that reads almost like a sentence. He named it after *Monty Python*, a group of English comedians, not after the snake. Nobody remembers that, and everybody draws a snake. Lantern does, too.
+
+Open **Python** from the start menu and type:
+
+```python
+>>> 6 * 7
+42
+>>> for word in ["moth", "lamp"]:
+...     print(word, len(word))
+...
+moth 4
+lamp 4
+```
+
+There's no `fn main`, no `i32`, no curly bracket. What belongs together is moved in by four spaces, and that's all. In Tallow you tell the machine exactly what you mean. In Python you say it roughly, and somebody else works out the rest. This chapter is about that somebody.
+
+## Drawers and labels
+
+In Tallow, `var x: i32` is a drawer with a certain shape: 32 switches, a whole number, for ever. In Python `x = 5` ties a label to a five. One line later you may write `x = "five"`. Then the label hangs on a text, and nobody complains. So the label doesn't know what it hangs on. The *thing* has to know.
+
+That also explains what every beginner stumbles over once:
+
+```python
+>>> a = [1, 2]
+>>> b = a
+>>> b.append(3)
+>>> a
+[1, 2, 3]
+```
+
+`b = a` doesn't make a second list. It ties a second label to the same one.
+
+It isn't free. For a simple `a + b`, Tallow writes one order, `add`. Python must first look what hangs there. Two numbers? Add them. Two texts? Join them. A number and a text? Then it's a mistake, and the program must be told so politely. If every little number were a thing in memory with a tag on it, all counting would crawl.
+
+So there's a trick, and it's an old one. A value is a single word of 32 switches. Things in memory always begin at an address that can be divided by four, so the last switch of an address is always 0. That switch is free, and it becomes a sign. If it's 1, the word isn't an address at all. It *is* the number, in the other 31.
+
+![art:tagged](Two words. The last switch says how to read the rest.)
+
+Now adding is quick again. Look at two switches, and if both are 1, add. Nothing has to be fetched from memory.
+
+## Numbers that don't end
+
+31 switches reach to about a thousand million. What if a number gets larger? In Tallow it starts again from the other end ({page:numbers}). Python promises that this never happens:
+
+```python
+>>> 2 ** 100
+1267650600228229401496703205376
+```
+
+When a number no longer fits, it becomes a thing in memory after all: a row of "digits" that don't go from 0 to 9 but from 0 to 4,294,967,295. They're added and multiplied as you learned it at school, from right to left, carry one.
+
+For very long numbers school is too slow. Twice as many digits mean four times the work. For thousands of years everybody took it for granted that there's no better way. In 1960 a famous mathematician said so in his seminar in Moscow, and a week later a student of 23 came back with a better one. You cut both numbers in half. That would normally give four smaller multiplications, but with some adding and taking away, three are enough. Lantern's Python does the same as soon as both numbers have more than 40 of those large digits.
+
+## One loop does it all
+
+Your program becomes a tree first, as on {page:compiler}, and then a list of orders. But they aren't for Wick. They're for a machine that exists nowhere, with about 130 orders that are just right for Python: "add these two, whatever they are", "make a list of the next five", "fetch the attribute called *colour*". A loop written in Tallow goes through that list, looks at each order and does it. This kind of program is called an **interpreter**.
+
+Here is what came out, in thousandths of a second. The other Python is the usual one, version 3.12, and it runs directly on the same laptop. Lantern's runs on a processor that is itself only pretended.
+
+| | On Lantern | The usual Python |
+|---|---|---|
+| a function that calls itself 2.7 million times | 131 | 141 |
+| adding in a loop, 3 million times | 43 | 151 |
+| making 500,000 small objects | 142 | 124 |
+| counting 300,000 words | 279 | 88 |
+| 200,000 mistakes, raised and caught | 249 | 59 |
+| sums with numbers of 60,000 digits | 375 | 19 |
+
+I didn't expect the first two lines. The loop is written so that the page's translator ({page:fast}) can take the most common orders in one piece, and what is rare stands somewhere else. In the last lines, thirty years of polishing win, as they should.
+
+## Mistakes that explain themselves
+
+Good languages are recognised by what they say when you're wrong.
+
+```plain
+Traceback (most recent call last):
+  File "lamp.py", line 8, in <module>
+    Lamp("green").shine()
+  File "lamp.py", line 6, in shine
+    print("It shines", self.color)
+                       ^^^^^^^^^^
+AttributeError: 'Lamp' object has no attribute 'color'.
+Did you mean: 'colour'?
+```
+
+You read it from the bottom. What's wrong, in which line, in which place of the line, and who had called that. For the last question the interpreter compares the name with all names that the thing has, and counts how many letters you would have to change. In the editor, F5 runs the program, and after a mistake the cursor already stands in the right line.
+
+## A turtle
+
+In the sixties, a mathematician in America wanted children to discover geometry for themselves. He gave them a turtle, a small robot on the floor with a pen in its belly. "Forward 100. Right 90." If you say that four times, you have a square, and you've understood something about corners. The robot became a picture on the screen, and today it's part of every Python.
+
+```python
+from turtle import *
+for i in range(36):
+    circle(80)
+    left(10)
+```
+
+![python w=78](The four lines, typed into the prompt, and what the turtle made of them.)
+
+## How do you know that it's right?
+
+There's a judge: the real Python. 42 programs were run there once, and every line they print is stored, more than five thousand. Lantern's Python must print the same, letter by letter. So must 554 small programs with a mistake in them, because the explanation counts as well. And since nobody thinks of everything, another program invents programs, thousands of senseless ones, and both have to agree about the nonsense.
+
+::: story What went wrong
+All those programs passed. Then somebody wrote one more, quite an ordinary one: an object that remembers a function, and calls it. The first call was fine. The second one crashed. The reason was a note. To be quick, the interpreter writes down beside each order where it found a name last time, the trick from {page:objects}. When it fetches something to *call*, the note must say something different from when it only fetches it. In this one case the first call left the wrong kind of note, and the second one believed it. None of the stored programs had called such a function twice from the same line. Now one does.
+:::
+
+It isn't all of Python. There are no complex numbers, no `async`, no threads, and of the hundreds of modules only the forty or so that beginners meet. `spec/python.md` has the list.
+
+::: try Try it
+Open Python and type `import turtle`, then `turtle.forward(100)`. Then leave Python with `exit()` and type `cp /sys/share/python/examples/spiral.py .` and `editor spiral.py`. Press F5. Change the 59 in it to 61, 89, 119 or 144 and press F5 again. It's only one number, and each time it's another pattern.
+:::
+
+::: word In one sentence
+A language is friendly to people when somebody else does the bookkeeping, and quick when that somebody writes good notes.
+:::
+
 @chapter linux A guest from the real world
 > Hearth is Lantern's own system. But could somebody else's system live here, one that millions of computers use?
 

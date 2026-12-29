@@ -36,3 +36,9 @@ D.depth = function () { // a post near by and the same post twice as far: half a
     O(ex, eye, 8, { fill: C.ink }), T(ex, eye + 28, 'eye', { size: 14, at: 'middle', bold: true }), T(gx, 22, 'screen', { size: 14, at: 'middle', bold: true, color: C.sky }),
     T(ex + d1, 200, '1 step away', { size: 14, at: 'middle', color: C.rust }), T(ex + d2, 200, '2 steps away', { size: 14, at: 'middle', color: C.sky }), T(ex + d1, 40, 'height 1', { size: 13, at: 'middle', color: C.grey }), T(ex + d2, 40, 'height 1', { size: 13, at: 'middle', color: C.grey }), T(gx - 14, 184, 'the blue one is half as high', { size: 13, at: 'end', color: C.grey })]);
 };
+D.tagged = function () { // two words of 32 switches: the last one says whether the rest is a number or an address
+  function word(y, bits, c, end) { return bits.split('').map(function (b, i) { var last = i === 31, x = 20 + i * 14.4; return R(x, y, 13, 24, { fill: last ? end : c, stroke: last ? C.ink : C.line, r: 2 }) + mono(x + 6.5, y + 17, b, { size: 11.5, at: 'middle', bold: last }); }).join(''); }
+  function pad(n, last) { var s = n.toString(2); while (s.length < 31) s = '0' + s; return s + last; }
+  return S(196, [T(20, 24, 'a small number', { size: 14, bold: true }), word(34, pad(42, '1'), C.lamp, C.ember), T(500, 51, '1: the rest is the number, 42', { size: 14 }),
+    T(20, 110, 'anything else', { size: 14, bold: true }), word(120, pad(0x2A61C80 / 2, '0'), C.ice, C.white), T(500, 104, '0: all of it is an address', { size: 14 }), A(482, 132, 528, 132, { color: C.sky, sw: 2 }), B(534, 114, 172, 38, "'lantern'", { fill: C.mist, stroke: C.ink, size: 14 }), T(620, 172, 'text, 7 letters', { size: 13, at: 'middle', color: C.grey })]);
+};

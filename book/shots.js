@@ -57,6 +57,9 @@ var shots = {
     function at(t) { return [b[0] + 58 + (t.charCodeAt(0) - 97) * 80, b[1] + 90 + (56 - t.charCodeAt(1)) * 80]; }
     'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8 f1e1 a7a6 a2a4 c5a7 h2h3 h7h6 b1d2 f8e8 d1b3 c8e6 c4e6 e8e6'.split(' ').forEach(function (m) { var p = at(m.slice(0, 2)), q = at(m.slice(2)); h.click(p[0], p[1]); h.wait(60); h.click(q[0], q[1]); h.wait(400); }); h.wait(500);
   }],
+  python: [{ w: 1240, h: 720 }, function (h) {
+    function place(x, y) { var b = title(h); h.drag(b[0] + 90, b[1] + 14, b[0] + 90 + x - b[0], b[1] + 14 + y - b[1]); h.wait(500); }
+    open(h, 'python'); h.wait(1500); place(20, 40); h.type('2 ** 100\nfrom turtle import *\nfor i in range(36):\ncircle(80)\nleft(10)\n\n'); h.wait(25000); h.click(h.m.width - 1240 + 120, 640); h.wait(300); place(400, 60); h.wait(300); }],
   burrow: [{}, function (h) { // only where Linux is (tools/linux.js --fetch)
     var file = require('../tools/linux.js').find(); if (!file) { console.log('no Linux here: the old picture stays'); return false; }
     open(h, 'burrow'); h.m.give(Buffer.from('linux.zip'), new Uint8Array(fs.readFileSync(file)), 640, 400); h.wait(5000); h.type('clear; uname -a; ls /; cat /proc/cpuinfo; echo "Hello, Lantern"\n'); h.wait(1500);
