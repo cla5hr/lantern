@@ -245,11 +245,18 @@ fn s_isidentifier(a: []V) -> V { let s = txt(a[0]); if s.n == 0 || !c_id_start(a
 fn s_format(a: []V) -> V { return str_format(txt(a[1]), a[2..], a[0]); }       // ** first, then self and the others
 fn s_format_map(a: []V) -> V { return str_format(txt(a[0]), null, a[1]); }
 fn _run(s: *Text, i: i32, most: i32) -> i32 { var j = i + 1; while j < s.n && at(s, j) >= most { j++; } return j; }
+fn _put_unit(t: *Tx, c: i32, two: bool, big: bool) { let n = two ? 2 : 4; for i in 0..n { t.ch(c >> (big ? n - 1 - i : i) * 8 & 255); } }
 fn s_encode(a: []V) -> V {
     let s = txt(a[0]); var kind = 0; if !encoding_of(a[1], &kind) { return null; }
     let how = a[2] == null ? 0 : text_is(a[2], "ignore") ? 1 : text_is(a[2], "replace") ? 2 : text_is(a[2], "xmlcharrefreplace") ? 3 : text_is(a[2], "backslashreplace") ? 4 : 0;
     if kind == 0 { for i in 0..s.n { let c = at(s, i); if c >= 0xD800 && c < 0xE000 && how == 0 { return raise(exc_new(&x_encode, tup_of([str_v("utf-8"), a[0], vi(i), vi(i + 1), str_v("surrogates not allowed")])) as V); } } var sb: StrBuf; text_utf8(s, &sb); let r = bytes_from(sb.str()); sb.free(); return r; }
     let most = kind == 1 ? 127 : 255; var t: Tx;
+    if kind == 9 { let r = s_encode([a[0], null, a[2]]); if r == null { return null; } return binary(Op.Add, bytes_from("\xEF\xBB\xBF"), r, false); }
+    if kind > 2 {
+        let two = kind < 6; let big = kind == 5 || kind == 8; if kind == 3 || kind == 6 { _put_unit(&t, 0xFEFF, two, false); }
+        for i in 0..s.n { let c = at(s, i); if two && c > 0xFFFF { _put_unit(&t, 0xD7C0 + (c >> 10), true, big); _put_unit(&t, 0xDC00 | (c & 1023), true, big); } else { _put_unit(&t, c, two, big); } }
+        let v = t.done(); return bytes_from(latin(txt(v)));
+    }
     for i in 0..s.n {
         let c = at(s, i);
         if c <= most { t.ch(c); continue; }
@@ -258,20 +265,40 @@ fn s_encode(a: []V) -> V {
     }
     let v = t.done(); return bytes_from(latin(txt(v)));
 }
-fn encoding_of(v: V, kind: *i32) -> bool {        // 0 UTF-8, 1 ASCII, 2 Latin-1
+fn encoding_of(v: V, kind: *i32) -> bool {        // 0 UTF-8, 1 ASCII, 2 Latin-1, 3 to 5 UTF-16, 6 to 8 UTF-32 (with a mark, little, big), 9 UTF-8 with a mark
     if v == null || v == none() { *kind = 0; return true; }
     if !is_str(v) { format(eb(), "encoding must be a string, not ", tname(v)); err(&x_type); return false; }
     var b: StrBuf; for c in utf(v) { b.add_byte(c == '_' || c == ' ' ? '-' : to_lower(c)); }
-    match b.str() { "utf-8", "utf8", "u8", "utf-8-sig" => *kind = 0, "ascii", "us-ascii", "646" => *kind = 1, "latin-1", "latin1", "iso-8859-1", "l1", "8859", "cp1252" => *kind = 2, else => { format(eb(), "unknown encoding: ", utf(v)); err(&x_lookup); b.free(); return false; } }
+    match b.str() { "utf-8", "utf8", "u8" => *kind = 0, "utf-8-sig" => *kind = 9, "utf-16", "utf16", "u16" => *kind = 3, "utf-16-le", "utf-16le" => *kind = 4, "utf-16-be", "utf-16be" => *kind = 5, "utf-32", "utf32", "u32" => *kind = 6, "utf-32-le", "utf-32le" => *kind = 7, "utf-32-be", "utf-32be" => *kind = 8, "ascii", "us-ascii", "646" => *kind = 1, "latin-1", "latin1", "iso-8859-1", "l1", "8859", "cp1252" => *kind = 2, else => { format(eb(), "unknown encoding: ", utf(v)); err(&x_lookup); b.free(); return false; } }
     b.free();
     return true;
 }
+fn _unit(p: []u8, i: i32, n: i32, big: bool) -> i32 { var c = 0; for k in 0..n { c |= (p[i + k] as i32) << (big ? n - 1 - k : k) * 8; } return c; }
 fn decode(s: *Text, enc: V, errors: V) -> V {
     var kind = 0; if !encoding_of(enc, &kind) { return null; }
     let how = errors == null ? 0 : text_is(errors, "ignore") ? 1 : text_is(errors, "replace") ? 2 : text_is(errors, "backslashreplace") ? 4 : 0;
-    let p = latin(s);
+    var p = latin(s);
     if kind == 2 { return str_latin(p); }
     var t: Tx; var i = 0;
+    if kind == 9 { kind = 0; if p.len >= 3 && p[..3] == "\xEF\xBB\xBF" { i = 3; } }
+    if kind > 2 {
+        let n = kind < 6 ? 2 : 4; var big = kind == 5 || kind == 8;
+        if kind == 3 || kind == 6 { if p.len >= n && _unit(p, 0, n, false) == 0xFEFF { i = n; } else if p.len >= n && _unit(p, 0, n, true) == 0xFEFF { i = n; big = true; } }
+        while i < p.len {
+            var why = ""; var c = 0; var len = n;
+            if i + n > p.len { why = "truncated data"; len = p.len - i; } else {
+                c = _unit(p, i, n, big);
+                if n == 2 && c >= 0xDC00 && c < 0xE000 { why = "illegal encoding"; }
+                else if n == 2 && c >= 0xD800 && c < 0xDC00 {
+                    if i + 4 > p.len { why = "unexpected end of data"; len = p.len - i; } else { let d = _unit(p, i + 2, 2, big); if d < 0xDC00 || d >= 0xE000 { why = "illegal UTF-16 surrogate"; } else { c = (c - 0xD7C0 << 10) + (d & 1023); len = 4; } }
+                } else if n == 4 && (c < 0 || c > 0x10FFFF) { why = "code point not in range(0x110000)"; }
+            }
+            if why.len > 0 { if how == 0 { t.drop(); return raise(exc_new(&x_decode, tup_of([str_v(n == 2 ? big ? "utf-16-be" : "utf-16-le" : big ? "utf-32-be" : "utf-32-le"), s as V, vi(i), vi(i + len), str_v(why)])) as V); } if how != 1 { t.ch(0xFFFD); } }
+            else { t.ch(c); }
+            i += len;
+        }
+        return t.done();
+    }
     while i < p.len {
         let c = p[i] as i32;
         if c < 128 { t.ch(c); i++; continue; }

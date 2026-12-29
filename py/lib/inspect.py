@@ -1,12 +1,17 @@
 """Looks at functions and classes: which parameters, what is written about them"""
 import types as _types
+from enum import IntEnum as _IntEnum
 class _Empty:
     pass
+class _Kind(_IntEnum):
+    POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, VAR_POSITIONAL, KEYWORD_ONLY, VAR_KEYWORD = range(5)
+    def __str__(self): return self.name
+_Kind.__name__ = _Kind.__qualname__ = "_ParameterKind"
 class Parameter:
     empty = _Empty
-    POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, VAR_POSITIONAL, KEYWORD_ONLY, VAR_KEYWORD = range(5)
+    POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, VAR_POSITIONAL, KEYWORD_ONLY, VAR_KEYWORD = _Kind
     def __init__(self, name, kind, *, default=_Empty, annotation=_Empty):
-        self.name, self.kind, self.default, self.annotation = name, kind, default, annotation
+        self.name, self.kind, self.default, self.annotation = name, _Kind(kind), default, annotation
     def __str__(self):
         s = ("", "", "*", "", "**")[self.kind] + self.name
         if self.annotation is not _Empty:
@@ -29,14 +34,19 @@ class Signature:
         self.parameters = {p.name: p for p in parameters or ()}
         self.return_annotation = return_annotation
     def __str__(self):
-        out, star = [], False
+        out, star, only = [], False, False
         for p in self.parameters.values():
+            if only and p.kind != 0:
+                out.append("/")
+            only = p.kind == 0
             if p.kind == 2:
                 star = True
             elif p.kind == 3 and not star:
                 out.append("*")
                 star = True
             out.append(str(p))
+        if only:
+            out.append("/")
         s = "(" + ", ".join(out) + ")"
         if self.return_annotation is not _Empty:
             s += " -> " + _type_name(self.return_annotation)
@@ -50,7 +60,7 @@ def _of(f):
     out = []
     for i in range(n):
         d = defaults[i - n + len(defaults)] if i >= n - len(defaults) else _Empty
-        out.append(Parameter(names[i], 1, default=d, annotation=notes.get(names[i], _Empty)))
+        out.append(Parameter(names[i], 0 if i < code.co_posonlyargcount else 1, default=d, annotation=notes.get(names[i], _Empty)))
     at = n + k
     if code.co_flags & 4:
         out.append(Parameter(names[at], 2, annotation=notes.get(names[at], _Empty)))

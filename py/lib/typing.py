@@ -65,9 +65,11 @@ class TypeVar:
 class ParamSpec(TypeVar):
     args = kwargs = None
 class TypeVarTuple(TypeVar): pass
+class _Class(_Name):
+    def __repr__(self): return f"{self.__origin__.__module__}.{self._name}"
 class Generic:
     __slots__ = ()
-    def __class_getitem__(cls, a): return _Of(_Name(cls.__qualname__, cls), a if isinstance(a, tuple) else (a,)) if cls not in (Generic, Protocol) else cls
+    def __class_getitem__(cls, a): return _Of(_Class(cls.__qualname__, cls), a if isinstance(a, tuple) else (a,)) if cls not in (Generic, Protocol) else cls
 from abc import ABCMeta as _M
 class Protocol(Generic): pass
 class SupportsInt(Protocol): _needs_ = ("__int__",)
