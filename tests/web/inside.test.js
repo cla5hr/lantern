@@ -16,8 +16,10 @@ if (a[0] !== '--one') {
   var H = require('../../host/headless.js').Headless, page = fs.readFileSync(path.join(ROOT, 'build/lantern.html'), 'utf8').replace('<body>', '<body><!--' + 'x'.repeat(+a[1]) + '-->'), i, x, y, n, end = Date.now() + 240000;
   var h = new H(img, { log: null, width: 1280, height: 800, net: require('../../host/net.js').create({ system: img.system, storage: null, page: function () { return page; } }) });
   function greeting() { for (n = 0, y = 430; y < 560; y += 5) for (x = 480; x < 860; x += 5) if ((h.pixel(x, y) & 0xffffff) === 0xeff7fb) n++; return n > 1000; }      // the large window of the inner one, mostly paper
+  function paper(x, y) { return (h.pixel(x, y) & 0xffffff) === 0xeff7fb; }
+  function asked() { return paper(560, 385) && paper(720, 385) && !paper(560, 240) && !paper(560, 450); }     // a small bright box in the middle
   h.wait(2500); h.key('Escape'); h.wait(400); h.click(60, 778); h.wait(300); h.type('moth'); h.wait(250); h.key('Enter'); h.wait(2100); h.key('l', 2); h.wait(100); h.type('lantern.example/computer.html\n');
-  for (i = 0; i < 300 && !greeting() && Date.now() < end; i++) { h.wait(500); if ((h.pixel(700, 22) & 0xffffff) !== 0xeff7fb) h.key('Escape'); }      // on a slow computer Moth asks whether to go on waiting, and all else is dimmed; Escape means yes
+  for (i = 0; i < 300 && !greeting() && Date.now() < end; i++) { h.wait(500); if (asked()) h.key('Escape'); }      // on a slow computer Moth asks whether to go on waiting; Escape means yes
   h.wait(1000); if (dir) h.shot(path.join(dir, 'inside-' + a[1] + '.png'));
   if (!greeting()) { console.log('no greeting after ' + i / 2 + ' s'); process.exitCode = 1; }
   if (h.halted) { console.log(h.output.slice(-10).join('\n')); process.exitCode = 1; }
