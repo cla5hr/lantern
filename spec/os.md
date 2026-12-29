@@ -51,7 +51,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 **Input events**: type 1 key down, 2 key up: a = key code, b = character code point (0 if
 none), c = modifiers (1 shift, 2 ctrl, 4 alt, 8 meta, 16 auto-repeat). Type 3 mouse move,
 4 button down, 5 button up: a = x, b = y, c = button (0 left, 1 middle, 2 right) or buttons
-held for moves, plus modifiers << 8. Type 6 wheel: a = x, b = y, c = distance in pixels (positive scrolls down).
+held for moves, plus modifiers << 8; a move to −32768, −32768 says that the mouse has left the page. Type 6 wheel: a = x, b = y, c = distance in pixels (positive scrolls down).
 Type 7: the host clipboard changed (read it through
 ports 0x70–0x72). Type 8: the display now has size a × b. Type 9: files from the computer around us
 wait at the ports 0x80–0x86; a, b = where they were dropped, -1, -1 = chosen in a dialog.

@@ -31,6 +31,9 @@ function touch(n) { var l = []; for (var i = 1; i < arguments.length; i += 2) l.
 (async function () {
   await until(/^ready/); check('it starts', news(), /ready 20/);                     // can be whole, forgets: there is no database here
   canvas.fire('mousedown', { clientX: 10, clientY: 300, button: 0, shiftKey: true }); page.fire('mouseup', { clientX: 12, clientY: 300, button: 0 }); await rest(100); check('the mouse', news(), 'down 10 300 0 1|let 12 300 0');
+  page.fire('mousemove', { clientX: 20, clientY: 300 }); page.fire('mouseout', { relatedTarget: canvas }); page.fire('mouseout', { relatedTarget: null, buttons: 1 }); await rest(100); check('the mouse goes from one thing to another, or out with a button held', news(), 'move 20 300 0');
+  page.fire('mouseout', { relatedTarget: null }); await rest(100); check('it leaves the page', news(), 'gone');
+  canvas.fire('mousedown', { clientX: 10, clientY: 300, button: 0 }); await rest(50); page.fire('mouseup', { clientX: -5, clientY: 300, button: 0 }); await rest(100); check('it lets go outside', news(), 'down 10 300 0 0|let 0 300 0|gone');
   page.fire('keydown', { key: 'Q', shiftKey: true }); page.fire('keyup', { key: 'q' }); page.fire('keydown', { key: 'F5' }); await rest(100); check('keys, F5 too', news(), 'key 113 81 1|up 113|key 275 0 0');
   check('Ctrl+R stays with the browser', page.fire('keydown', { key: 'r', ctrlKey: true }).stopped, false); await rest(50); news();
   touch('touchstart', 200, 300); touch('touchend'); await rest(100); check('a tap clicks', news(), /down 200 300 0 0\|let 200 300 0$/); check('no keyboard there', keys.focused, false);

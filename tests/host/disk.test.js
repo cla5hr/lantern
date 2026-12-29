@@ -5,6 +5,8 @@ var shell = require('../../host/shell.js'), Store = require('../../host/machine.
 function check(what, ok) { if (ok) good++; else { bad++; console.log('FAIL ' + what); } }
 function later(f) { setTimeout(f, 0); }
 function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+// Waits until it is so, two seconds at the most: on a busy computer a fixed short time is sometimes too short.
+async function until(f) { for (var end = Date.now() + 2000; !f() && Date.now() < end;) await wait(2); }
 
 // ---- stand-ins ----
 function Locks() { this.held = {}; }
@@ -89,16 +91,16 @@ function stateOf(db) { var o = {}; Object.keys(db.kept).map(Number).sort(functio
   var db = new Database(), s = await open(db), m = new Model(s), troubles = [];
   check('ready to save', s.persistent === true);
   s.onTrouble = function () { troubles.push(s.persistent); };
-  m.write(1, [0, 1, 2]); m.write(2, [0, 3]); m.write(3, [0, 1]); await wait(20);
+  m.write(1, [0, 1, 2]); m.write(2, [0, 3]); m.write(3, [0, 1]); await until(function () { return stateOf(db) === JSON.stringify(m.now); });
   check('all commits are stored', stateOf(db) === JSON.stringify(m.now));
-  db.fail = 1; m.write(4, [0, 5]); await wait(20);
+  db.fail = 1; m.write(4, [0, 5]); await until(function () { return troubles.length; });
   check('a failed commit changes nothing', stateOf(db) === m.states[3] && troubles.join() === 'false');
-  m.write(5, [0, 6]); await wait(20);
+  m.write(5, [0, 6]); await until(function () { return troubles.length > 1; });
   check('it goes along with the next one', stateOf(db) === JSON.stringify(m.now) && troubles.join() === 'false,true' && s.persistent);
   var again = await open(db), b = new Uint8Array(512); again.io(false, 5 * 128, b, 0, 1);
   check('read back after a reload', b[0] === 4);
-  db.closed = true; m.write(6, [0, 7]); await wait(20);
-  check('a database that is gone is noticed', !s.persistent); db.closed = false; m.write(7, [0]); await wait(20);
+  db.closed = true; m.write(6, [0, 7]); await until(function () { return !s.persistent; });
+  check('a database that is gone is noticed', !s.persistent); db.closed = false; m.write(7, [0]); await until(function () { return s.persistent; });
   check('and used again when it is back', s.persistent && stateOf(db) === JSON.stringify(m.now));
   // at random: whatever fails and however the commits overlap, the stored disk is one that existed
   for (var seed = 1; seed <= 60; seed++) {

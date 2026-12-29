@@ -325,8 +325,11 @@ function start(cfg) {
   function pos(e) { var r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(canvas.width - 1, Math.floor((e.clientX - r.left) * canvas.width / r.width))), Math.max(0, Math.min(canvas.height - 1, Math.floor((e.clientY - r.top) * canvas.height / r.height)))]; }
   function held(e) { return (e.buttons & 1) | (e.buttons & 4 ? 2 : 0) | (e.buttons & 2 ? 4 : 0) | mods(e) << 8; }
   window.addEventListener('mousemove', function (e) { var p = pos(e); send(3, p[0], p[1], held(e)); });
+  // The mouse has left the page: far outside, so that nothing stays lit. While a button is held it still belongs to us.
+  function gone(e) { if (!e.buttons) send(3, -32768, -32768, held(e)); }
+  window.addEventListener('mouseout', function (e) { if (!e.relatedTarget) gone(e); });
   canvas.addEventListener('mousedown', function (e) { var p = pos(e); sound.unlock(); if (touched) { touched = false; look(); } if (off) { off(); return; } send(4, p[0], p[1], e.button | mods(e) << 8); e.preventDefault(); });
-  window.addEventListener('mouseup', function (e) { var p = pos(e); send(5, p[0], p[1], e.button | mods(e) << 8); if (e.button === 0 && machine) { machine.run(10); machine.run(10); } });      // what the click does to the clipboard has to happen while the browser still knows of the click
+  window.addEventListener('mouseup', function (e) { var p = pos(e); send(5, p[0], p[1], e.button | mods(e) << 8); if (e.clientX < 0 || e.clientY < 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) gone(e); if (e.button === 0 && machine) { machine.run(10); machine.run(10); } });      // what the click does to the clipboard has to happen while the browser still knows of the click
   canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   canvas.addEventListener('wheel', function (e) { var p = pos(e), d = e.deltaY || 0; if (e.deltaMode === 1) d *= 30; else if (e.deltaMode === 2) d *= 400; send(6, p[0], p[1], Math.round(d)); e.preventDefault(); }, { passive: false });
   var down = {}; // keys held: let go of them when the page loses the keyboard, nobody tells us later
