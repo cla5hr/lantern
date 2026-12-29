@@ -1,7 +1,7 @@
 'use strict';
 // Random keys, clicks, drags, window sizes and lost focus for one or all games.
 //   node tests/os/games_random.js GAME SEED SECONDS [check|interp]      repeats one run and prints its steps on failure
-var G = require('./games_run.js');
+var G = require('./games_run.js'), SLOW = { vesper: 4, switchback: 6 };
 function script(game, seed, n, small, count) {
   var s = seed; function r(k) { s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff; return (s >> 8) % k; }
   var W = G.SIZE[game][0], H = G.SIZE[game][1], ev = [], keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Enter', ' ', ' ', 'Escape', 'Tab', 'Backspace', 'Delete', 'F1', 'Home', 'PageDown'].concat(Array.from('xxffhhzznrlmptcwud1234567890-.qQ'));
@@ -19,7 +19,7 @@ function script(game, seed, n, small, count) {
 }
 function go(game, seed, secs, how) { // two sittings: the second one finds what the first one saved
   var dir = G.root('rnd_' + (how || 'jit') + '_' + game), count = { n: 0 }, r;
-  for (var part = game === 'vesper' && how ? 1 : 0; part < 2; part++) { // the island takes long to make when every step is checked
+  for (var part = SLOW[game] && how ? 1 : 0; part < 2; part++) { // the island and the roads take long to make when every step is checked
     r = G.play(game, script(game, seed + part * 1000, 4000, !!how, count).slice(0, part ? undefined : how ? 60 : 500).concat([{ close: true }]), { root: dir, limit: secs * (part ? 600 : 400), check: how === 'check', interp: how === 'interp', seed: seed, args: game === 'thaw' && how ? ['1'] : [] });
     if (r.error && r.error !== 'time limit reached') return { n: count.n, error: game + ', seed ' + seed + ', sitting ' + (part + 1) + ', after ' + count.n + ' inputs: ' + r.error + '\n  ' + r.trace.join('\n  ') };
   }
@@ -27,7 +27,7 @@ function go(game, seed, secs, how) { // two sittings: the second one finds what 
 }
 function all(secs, how, seeds, name) {
   var total = 0, bad = 0, each = [];
-  Object.keys(G.GAMES).forEach(function (g) { var sum = 0; seeds.forEach(function (s) { var r = go(g, s, secs / seeds.length * (g === 'vesper' && how ? 4 : 1), how); sum += r.n; if (r.error) { bad++; console.log('FAIL ' + r.error); } }); total += sum; each.push(g + ' ' + sum); });
+  Object.keys(G.GAMES).forEach(function (g) { var sum = 0; seeds.forEach(function (s) { var r = go(g, s, secs / seeds.length * (SLOW[g] && how ? SLOW[g] : 1), how); sum += r.n; if (r.error) { bad++; console.log('FAIL ' + r.error); } }); total += sum; each.push(g + ' ' + sum); });
   console.log(total + ' random inputs ' + name + ' with ' + bad + ' failures (' + each.join(', ') + ')'); process.exit(bad || !total ? 1 : 0);
 }
 module.exports = { all: all };

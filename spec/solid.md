@@ -67,7 +67,7 @@ very rough land).
 
 ## Speed
 `Sizer` finds the size at which pictures are ready in time: `z.canvas(w, h)`, draw into it, `z.took(ms)`, then `stretch(g, 0, 0, w, h, c)`.
-`z.goal` is 9 ms unless set. The size changes by one hundredth at a time, or by seven when it is far too slow.
+`z.goal` is 9 ms unless set, `z.least` the smallest part of the width (0.3). The size changes by one hundredth at a time, or by seven when it is far too slow.
 
 What costs: pixels first (a textured, lit pixel about 4 ns, with mist 8 ns in a current browser), then faces (about 0.5 µs). Draw near
 things first and ask `covered` before large bodies.

@@ -3,7 +3,7 @@
 // when nobody looks at them, closed, and opened again.
 var B = require('../../tools/build.js'), H = require('../../host/headless.js').Headless, n = 0, bad = 0, talk = process.argv[2] === '-v';
 function ok(c, m) { n++; if (!c) { bad++; console.log('FAIL ' + m); } }
-var NAMES = ['taper', 'lariat', 'thaw', 'sootfall', 'vesper', 'weather jar', 'glim', 'neap', 'bluster', 'holm', 'laurels'], PLAY = { taper: ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'], lariat: ['ArrowLeft', ' '], thaw: ['1', '2', '3', '4'], sootfall: ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'f'], vesper: ['ArrowUp', ' '], 'weather jar': ['3', '9'], glim: ['ArrowRight', ' ', 'h'], neap: ['ArrowRight', ' ', 'x', 'ArrowRight'], bluster: ['ArrowUp', ' ', 'ArrowDown'], holm: ['2', 'Enter', 'e'], laurels: ['ArrowDown', 'ArrowDown'] };
+var NAMES = ['taper', 'lariat', 'thaw', 'sootfall', 'vesper', 'weather jar', 'glim', 'neap', 'bluster', 'switchback', 'holm', 'laurels'], PLAY = { switchback: ['Enter', 'ArrowLeft', 'ArrowRight', ' '], taper: ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'], lariat: ['ArrowLeft', ' '], thaw: ['1', '2', '3', '4'], sootfall: ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'f'], vesper: ['ArrowUp', ' '], 'weather jar': ['3', '9'], glim: ['ArrowRight', ' ', 'h'], neap: ['ArrowRight', ' ', 'x', 'ArrowRight'], bluster: ['ArrowUp', ' ', 'ArrowDown'], holm: ['2', 'Enter', 'e'], laurels: ['ArrowDown', 'ArrowDown'] };
 B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   if (err) { console.log(err.message); process.exit(1); }
   var h = new H(img, { log: null }), M;
@@ -35,5 +35,5 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   h.m.send(10, 0, 0, 0); h.wait(300); h.key('F4', 4); h.wait(300);
   open('sootfall'); var again = sum(200, 60, 900, 640); ok(again !== wall, 'Sootfall did not open again'); if (talk) h.shot('build/tmp-games/os_again.png'); // goes on without its first card
   ok(!quiet().length, quiet().join('\n'));
-  console.log((n - bad) + ' of ' + n + ' checks passed with all ten games and Laurels open; 10 s of rest cost ' + spent + ' ms of work'); process.exit(bad ? 1 : 0);
+  console.log((n - bad) + ' of ' + n + ' checks passed with all eleven games and Laurels open; 10 s of rest cost ' + spent + ' ms of work'); process.exit(bad ? 1 : 0);
 });
