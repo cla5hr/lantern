@@ -1,7 +1,7 @@
 @plain before Before you start
 > This is a book about one computer. It begins with a light switch and ends with that computer running inside itself.
 
-The computer is called **Lantern**. It isn't made of metal. It is one file, about nine and a half megabytes, that opens in a web browser. Inside that file there is a processor that nobody had designed before, a programming language made for it, compilers for that language and for C, an operating system with windows and files, a terminal, seventeen programs, twelve games, the language Python, a web browser, and inside the browser a JavaScript engine. Even the letters on the screen were drawn for it. No part was taken from somewhere else.
+The computer is called **Lantern**. It isn't made of metal. It is one file, almost ten megabytes, that opens in a web browser. Inside that file there is a processor that nobody had designed before, a programming language made for it, compilers for that language and for C, an operating system with windows and files, a terminal, seventeen programs, twelve games, the language Python, a web browser, and inside the browser a JavaScript engine. Even the letters on the screen were drawn for it. No part was taken from somewhere else.
 
 You asked how it works and how it was built, "from basics, from A to Z". So that is what this book does. It assumes that you know nothing about computers except how to use one. No chapter needs anything that an earlier chapter didn't explain.
 
