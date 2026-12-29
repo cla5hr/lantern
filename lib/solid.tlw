@@ -1,0 +1,743 @@
+// Solid bodies with depth, drawn by the processor alone: textures in true perspective, light, mist, glass and glow, and wide land.
+//
+//   var s: Solid; solid_open(&s);
+//   let crate = body_new(); crate.box(-1, -1, -1, 1, 1, 1); crate.done();
+//   each frame:
+//       s.begin(&surface);                                    // a window's surface or a canvas; everything in it is drawn anew
+//       s.look(0, 2, -6, 0, -0.3, 0, 1.2);                    // the eye: place, turned right, up, tilted; how wide it sees
+//       s.draw(crate, pose(0, 0, 0, turn, 0, 0));             // bodies, near ones first if that is easy to do
+//       s.finish(rgb(40, 30, 60));                            // glass and glow, and a colour (or s.sky before it) behind it all
+//
+// Axes: x to the right, y up, z away from the eye. Angles in radians. A face is seen from the side where its corners run counterclockwise.
+// A Skin is a picture for faces, a Body is made of corners and faces, a Pose says where and how turned it stands. More in spec/solid.md,
+// a first program in share/tallow/examples/crate.tlw.
+//
+// How it works: corners are moved in front of the eye and cut at a plane close to it; each face becomes rows, each row is cut into pieces of
+// 16 pixels. Texture and mist are exact at the ends of a piece and run evenly in between. 1/z decides what hides what. Nothing here
+// trusts its input: rows and columns are held inside the picture and texture places inside the skin, whatever the numbers are.
+import "lib/game.tlw";
+
+const SOLID_NEAR = 0.12;                                       // nothing closer than this is seen
+const _DEEP = 134217728.0;                                     // 1/z = 1 in the depth buffer
+const _TURN = 16777216.0;                                      // one repeat of a skin
+enum How {
+    Solid,                                                     // hides what lies behind
+    Cut,                                                       // pixels of the skin without colour (alpha 0) stay open: leaves, fences
+    Glass,                                                     // mixed with what is behind it, by the skin's alpha and s.glass
+    Glow                                                       // light, added to what is behind it
+}
+
+// ---- skins: pictures with sides of 4, 8 … 2048 pixels, repeated for ever, and smaller copies for far away ---------------------------------
+struct Skin { px: *u32, sw: i32, sh: i32, mips: i32, at: [12]i32, soft: bool, bias: i32 }      // sw, sh: powers of two; soft: smooth when close; bias: +1, +2 blur sooner
+fn _power(n: i32) -> i32 { var k = 2; while k < 11 && 1 << k < n { k++; } return k; }
+fn skin_new(w: i32, h: i32) -> *Skin {
+    let s = new Skin { sw: _power(w), sh: _power(h), mips: 1, soft: true, bias: 1 };
+    while s.sw + s.sh > 20 { s.sw--; }
+    var n = 0; var k = 0;
+    while k < 11 && s.sw - k >= 2 && s.sh - k >= 2 { s.at[k] = n; n += 1 << s.sw - k + s.sh - k; k++; }
+    s.px = rt_alloc(n * 4) as *u32;
+    return s;
+}
+fn skin_free(s: *Skin) { rt_free(s.px as *u8); free(s); }
+impl Skin {
+    fn w(self) -> i32 { return 1 << self.sw; }
+    fn h(self) -> i32 { return 1 << self.sh; }
+    fn surface(self) -> Surface { return Surface { px: self.px, w: 1 << self.sw, h: 1 << self.sh, stride: 1 << self.sw }; }      // to paint on
+    fn done(self) {                                            // after painting: makes the smaller copies
+        self.mips = 1;
+        while self.mips < 11 && self.sw - self.mips >= 2 && self.sh - self.mips >= 2 {
+            let k = self.mips; let w = 1 << self.sw - k; let h = 1 << self.sh - k; let from = self.px + self.at[k - 1]; let to = self.px + self.at[k];
+            for y in 0..h { for x in 0..w {
+                let a = from[y * 2 * w * 2 + x * 2]; let b = from[y * 2 * w * 2 + x * 2 + 1]; let c = from[(y * 2 + 1) * w * 2 + x * 2]; let d = from[(y * 2 + 1) * w * 2 + x * 2 + 1];
+                let n = (a >> 24) + (b >> 24) + (c >> 24) + (d >> 24);
+                if n == 1020 { to[y * w + x] = 0xFF000000 | ((a & 0xFF00FF) + (b & 0xFF00FF) + (c & 0xFF00FF) + (d & 0xFF00FF) + 0x20002 >> 2 & 0xFF00FF) | ((a & 0xFF00) + (b & 0xFF00) + (c & 0xFF00) + (d & 0xFF00) >> 2 & 0xFF00); continue; }
+                if n == 0 { to[y * w + x] = 0; continue; }     // colours count as much as they cover
+                var r: u32 = 0; var g: u32 = 0; var l: u32 = 0;
+                let q: [4]u32 = [a, b, c, d]; for p in q { let k = p >> 24; r += (p & 255) * k; g += (p >> 8 & 255) * k; l += (p >> 16 & 255) * k; }
+                to[y * w + x] = (n + 2 >> 2) << 24 | l / n << 16 | g / n << 8 | r / n;
+            } }
+            self.mips++;
+        }
+    }
+}
+
+// ---- where a body stands: the directions its x, y and z point to, and its place -------------------------------------------------------------
+struct Pose { ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, x: f64, y: f64, z: f64 }
+// yaw turns it to the right (seen from above), pitch lifts its front, roll tips it to the right
+fn pose(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, roll: f64) -> Pose {
+    let sy = gm_sin(yaw); let ky = gm_cos(yaw); let sp = gm_sin(pitch); let kp = gm_cos(pitch); let sr = gm_sin(roll); let kr = gm_cos(roll);
+    return Pose { ax: ky * kr + sy * sp * -sr, ay: -kp * sr, az: -sy * kr - ky * sp * sr,
+        bx: ky * sr - sy * sp * kr, by: kp * kr, bz: -sy * sr - ky * sp * kr,
+        cx: sy * kp, cy: sp, cz: ky * kp, x: x, y: y, z: z };
+}
+// A pose given inside another one: a wheel on a cart.
+fn pose_in(p: *Pose, q: *Pose) -> Pose {
+    var r: Pose;
+    r.ax = p.ax * q.ax + p.bx * q.ay + p.cx * q.az; r.ay = p.ay * q.ax + p.by * q.ay + p.cy * q.az; r.az = p.az * q.ax + p.bz * q.ay + p.cz * q.az;
+    r.bx = p.ax * q.bx + p.bx * q.by + p.cx * q.bz; r.by = p.ay * q.bx + p.by * q.by + p.cy * q.bz; r.bz = p.az * q.bx + p.bz * q.by + p.cz * q.bz;
+    r.cx = p.ax * q.cx + p.bx * q.cy + p.cx * q.cz; r.cy = p.ay * q.cx + p.by * q.cy + p.cy * q.cz; r.cz = p.az * q.cx + p.bz * q.cy + p.cz * q.cz;
+    r.x = p.ax * q.x + p.bx * q.y + p.cx * q.z + p.x; r.y = p.ay * q.x + p.by * q.y + p.cy * q.z + p.y; r.z = p.az * q.x + p.bz * q.y + p.cz * q.z + p.z;
+    return r;
+}
+fn pose_scaled(p: *Pose, k: f64) -> Pose { var r = *p; r.ax *= k; r.ay *= k; r.az *= k; r.bx *= k; r.by *= k; r.bz *= k; r.cx *= k; r.cy *= k; r.cz *= k; return r; }
+
+// ---- bodies ---------------------------------------------------------------------------------------------------------------------------------
+struct Corner { x: f32, y: f32, z: f32, u: f32, v: f32, nx: i8, ny: i8, nz: i8, own: u8, c: u32 }        // own: 255 shines by itself, light doesn't matter
+struct Part { skin: *Skin, how: How, from: i32, count: i32 }                                          // faces with the same skin; from counts places in `faces`
+// Corners and faces are added with a pen that has a colour, a skin and a pose of its own. fixed: the body never moves and its colours are
+// the light that falls on it (then only lamps are added); otherwise colours are its own and the light of the scene is worked out each time.
+struct Body { corners: Vec<Corner>, faces: Vec<u16>, parts: Vec<Part>, fixed: bool, x: f64, y: f64, z: f64, r: f64, ink: u32, own: i32, at: Pose, _nx: f64, _ny: f64, _nz: f64 }
+fn body_new() -> *Body { let b = new Body { ink: 0xFFFFFFFF }; b.at = pose(0, 0, 0, 0, 0, 0); return b; }
+fn body_free(b: *Body) { b.corners.free(); b.faces.free(); b.parts.free(); free(b); }
+impl Body {
+    fn skin(self, s: *Skin, how: How) {                        // for all faces that follow; null: only the colour
+        if self.parts.len > 0 { let p = self.parts.at(self.parts.len - 1); if p.skin == s && p.how == how { return; } if p.count == 0 { p.skin = s; p.how = how; return; } }
+        self.parts.push(Part { skin: s, how: how, from: self.faces.len, count: 0 });
+    }
+    fn normal(self, x: f64, y: f64, z: f64) {                  // where the next corners look to
+        let l = sqrt(x * x + y * y + z * z); let k = l > 0 ? 126 / l : 0.0; let a = &self.at;
+        let nx = (a.ax * x + a.bx * y + a.cx * z) * k; let ny = (a.ay * x + a.by * y + a.cy * z) * k; let nz = (a.az * x + a.bz * y + a.cz * z) * k;
+        let m = sqrt(nx * nx + ny * ny + nz * nz); let j = m > 0 ? 126 / m : 0.0; self._nx = nx * j; self._ny = ny * j; self._nz = nz * j;
+    }
+    fn corner(self, x: f64, y: f64, z: f64, u: f64, v: f64) -> i32 {        // → its number
+        if self.corners.len >= 65535 { return 0; }
+        let a = &self.at;
+        self.corners.push(Corner { x: a.ax * x + a.bx * y + a.cx * z + a.x, y: a.ay * x + a.by * y + a.cy * z + a.y, z: a.az * x + a.bz * y + a.cz * z + a.z, u: u, v: v,
+            nx: self._nx as i32, ny: self._ny as i32, nz: self._nz as i32, own: self.own, c: self.ink });
+        return self.corners.len - 1;
+    }
+    fn face(self, a: i32, b: i32, c: i32) {                    // counterclockwise, seen from outside
+        if self.parts.len == 0 { self.skin(null, How.Solid); }
+        self.faces.push(a); self.faces.push(b); self.faces.push(c); self.parts.at(self.parts.len - 1).count += 3;
+    }
+    // A flat piece with four corners, counterclockwise from the lower left; the skin covers it u × v times.
+    fn quad(self, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, u: f64, v: f64) {
+        let px = cx - ax; let py = cy - ay; let pz = cz - az; let qx = bx - dx; let qy = by - dy; let qz = bz - dz;
+        self.normal(py * qz - pz * qy, pz * qx - px * qz, px * qy - py * qx);
+        let a = self.corner(ax, ay, az, 0, v); let b = self.corner(bx, by, bz, u, v); let c = self.corner(cx, cy, cz, u, 0); let d = self.corner(dx, dy, dz, 0, 0);
+        self.face(a, b, c); self.face(a, c, d);
+    }
+    fn box(self, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) { self.box_uv(x0, y0, z0, x1, y1, z1, 0); }
+    // per: how many units one repeat of the skin covers; 0: each side shows it once
+    fn box_uv(self, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, per: f64) {
+        let w = per > 0 ? (x1 - x0) / per : 1.0; let h = per > 0 ? (y1 - y0) / per : 1.0; let d = per > 0 ? (z1 - z0) / per : 1.0;
+        self.quad(x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, w, h); self.quad(x1, y0, z1, x0, y0, z1, x0, y1, z1, x1, y1, z1, w, h);
+        self.quad(x0, y0, z1, x0, y0, z0, x0, y1, z0, x0, y1, z1, d, h); self.quad(x1, y0, z0, x1, y0, z1, x1, y1, z1, x1, y1, z0, d, h);
+        self.quad(x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1, w, d); self.quad(x0, y0, z1, x1, y0, z1, x1, y0, z0, x0, y0, z0, w, d);
+    }
+    // Turned on a lathe around the y axis: pairs (radius, height) from the bottom up. The skin goes round u times and from top to bottom once.
+    fn turned(self, line: []f64, sides: i32, u: f64) {
+        let n = max(3, min(sides, 64)); let rows = line.len / 2; if rows < 2 { return; }
+        let from = self.corners.len; let y0 = line[1]; let y1 = line[rows * 2 - 1]; let tall = abs(y1 - y0) < 1e-6 ? 1.0 : y1 - y0;
+        for j in 0..rows - 1 {                                 // each ring twice: edges stay sharp unless they are slight
+            for e in 0..2 {
+                let k = j + e; var dr = line[j * 2 + 2] - line[j * 2]; var dy = line[j * 2 + 3] - line[j * 2 + 1];
+                let o = e == 0 ? j - 1 : j + 1;
+                if o >= 0 && o < rows - 1 { let er = line[o * 2 + 2] - line[o * 2]; let ey = line[o * 2 + 3] - line[o * 2 + 1]; let p = sqrt((dr * dr + dy * dy) * (er * er + ey * ey)); if p > 0 && (dr * er + dy * ey) / p > 0.6 { let a = sqrt(dr * dr + dy * dy); let b = sqrt(er * er + ey * ey); dr = dr / a + er / b; dy = dy / a + ey / b; } }
+                for i in 0..=n { let t = i * 2 * PI / n; let s = gm_sin(t); let c = gm_cos(t); self.normal(c * dy, -dr, s * dy); self.corner(c * line[k * 2], line[k * 2 + 1], s * line[k * 2], u * i / n, 1 - (line[k * 2 + 1] - y0) / tall); }
+            }
+        }
+        let up = y1 >= y0;
+        for j in 0..rows - 1 { for i in 0..n {
+            let a = from + j * 2 * (n + 1) + i; let b = a + n + 1;
+            if line[j * 2] != 0 { if up { self.face(a + 1, a, b); } else { self.face(a, a + 1, b); } }
+            if line[j * 2 + 2] != 0 { if up { self.face(a + 1, b, b + 1); } else { self.face(a + 1, b + 1, b); } }
+        } }
+    }
+    fn ball(self, x: f64, y: f64, z: f64, r: f64, sides: i32) { self.egg(x, y, z, r, r, r, sides); }
+    fn egg(self, x: f64, y: f64, z: f64, rx: f64, ry: f64, rz: f64, sides: i32) {
+        let n = max(4, min(sides, 48)); let m = max(3, n / 2); let from = self.corners.len;
+        for j in 0..=m { let e = -PI / 2 + PI * j / m; let ky = gm_sin(e); let kr = gm_cos(e);
+            for i in 0..=n { let t = i * 2 * PI / n; let kx = kr * gm_cos(t); let kz = kr * gm_sin(t); self.normal(kx / max(rx, 1e-6), ky / max(ry, 1e-6), kz / max(rz, 1e-6)); self.corner(x + kx * rx, y + ky * ry, z + kz * rz, i as f64 / n, 1 - j as f64 / m); } }
+        for j in 0..m { for i in 0..n { let a = from + j * (n + 1) + i; let b = a + n + 1; if j > 0 { self.face(a + 1, a, b); } if j < m - 1 { self.face(a + 1, b, b + 1); } } }
+    }
+    // A round bar from one point to another, thick r0 and r1 at its ends, both closed.
+    fn bar(self, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, r0: f64, r1: f64, sides: i32) {
+        let dx = x1 - x0; let dy = y1 - y0; let dz = z1 - z0; let l = sqrt(dx * dx + dy * dy + dz * dz); if l < 1e-9 { return; }
+        let was = self.at; let h = sqrt(dx * dx + dz * dz);
+        var p: Pose; p.bx = dx / l; p.by = dy / l; p.bz = dz / l;
+        if h < 1e-6 * l { p.ax = 1; p.cz = dy > 0 ? 1.0 : -1.0; } else { p.ax = dz / h; p.az = -dx / h; p.cx = p.ay * p.bz - p.az * p.by; p.cy = p.az * p.bx - p.ax * p.bz; p.cz = p.ax * p.by - p.ay * p.bx; }
+        p.x = x0; p.y = y0; p.z = z0; self.at = pose_in(&was, &p);
+        let line: [8]f64 = [0.0, 0.0, r0, 0.0, r1, l, 0.0, l]; self.turned(line[..], sides, 1);
+        self.at = was;
+    }
+    fn done(self) {                                            // after the last face: finds the ball around it all
+        if self.corners.len == 0 { return; }
+        var lo: [3]f64 = [1e300, 1e300, 1e300]; var hi: [3]f64 = [-1e300, -1e300, -1e300];
+        for &c in self.corners.items() { lo[0] = min(lo[0], c.x); hi[0] = max(hi[0], c.x); lo[1] = min(lo[1], c.y); hi[1] = max(hi[1], c.y); lo[2] = min(lo[2], c.z); hi[2] = max(hi[2], c.z); }
+        self.x = (lo[0] + hi[0]) / 2; self.y = (lo[1] + hi[1]) / 2; self.z = (lo[2] + hi[2]) / 2; var d = 0.0;
+        for &c in self.corners.items() { let x = c.x - self.x; let y = c.y - self.y; let z = c.z - self.z; d = max(d, x * x + y * y + z * z); }
+        self.r = sqrt(d) + 1e-6;
+    }
+}
+
+// ---- wide land: heights on a grid, seen in less detail the farther away it lies --------------------------------------------------------------
+const _BLOCK = 16;                                             // cells along the side of a block
+struct _Block { lo: f32, hi: f32, step: i32, seen: bool }
+struct Ground {
+    nx: i32, nz: i32, cell: f64, x: f64, z: f64,               // points along x and z (blocks of 16 cells and one more), size of a cell, place of the first point
+    high: []f32, light: []u32, kind: []u8,                     // at each point: height and colour; for each cell, by its first point: which skin, 255 = a hole
+    skins: [8]*Skin, per: i32,                                 // per: how many cells one repeat of the skin covers: 1, 2, 4, 8 or 16
+    fine: f64, _b: []_Block, _bx: i32, _bz: i32                // fine: up to this distance in full detail, then half of it up to twice as far, and so on
+}
+fn ground_new(blocks_x: i32, blocks_z: i32, cell: f64, x: f64, z: f64) -> *Ground {
+    let bx = max(1, min(blocks_x, 64)); let bz = max(1, min(blocks_z, 64)); let nx = bx * _BLOCK + 1; let nz = bz * _BLOCK + 1;
+    let g = new Ground { nx: nx, nz: nz, cell: cell, x: x, z: z, per: 2, fine: 90, _bx: bx, _bz: bz };
+    g.high = new [nx * nz]f32; g.light = new [nx * nz]u32; g.kind = new [nx * nz]u8; g._b = new [bx * bz]_Block;
+    return g;
+}
+fn ground_free(g: *Ground) { free(g.high); free(g.light); free(g.kind); free(g._b); free(g); }
+impl Ground {
+    fn done(self) {                                            // after the heights have changed
+        for j in 0..self._bz { for i in 0..self._bx {
+            var lo = 1e300; var hi = -1e300;
+            for z in j * _BLOCK..=(j + 1) * _BLOCK { for x in i * _BLOCK..=(i + 1) * _BLOCK { let h = self.high[z * self.nx + x] as f64; lo = min(lo, h); hi = max(hi, h); } }
+            let b = &self._b[j * self._bx + i]; b.lo = lo; b.hi = hi;
+        } }
+    }
+    fn at(self, x: f64, z: f64) -> f64 {                       // the height at a place, as it is drawn close by
+        let fx = clamp((x - self.x) / self.cell, 0, self.nx - 1.001); let fz = clamp((z - self.z) / self.cell, 0, self.nz - 1.001);
+        let i = fx as i32; let j = fz as i32; let u = fx - i; let v = fz - j; let h = self.high.ptr + (j * self.nx + i);
+        let a = h[0] as f64; let d = h[self.nx + 1] as f64;
+        return u > v ? a + (h[1] - a) * u + (d - h[1]) * v : a + (h[self.nx] - a) * v + (d - h[self.nx]) * u;
+    }
+}
+
+// ---- the scene -----------------------------------------------------------------------------------------------------------------------------
+struct Lamp { x: f64, y: f64, z: f64, r: f64, cr: f64, cg: f64, cb: f64 }          // lights things up to r away; colours 0..1 and more
+struct _Pt { x: f64, y: f64, w: f64, u: f64, v: f64, r: f64, g: f64, b: f64, ex: f64, ey: f64, ez: f64, tu: f64, tv: f64, code: i32, _pad: i32 }     // x, y: on the screen; w = 1/z; u, v: times w; e…: before the eye
+struct _Late { key: f64, p: [3]_Pt, skin: *Skin, how: How, kind: i32, glass: i32 }                                                            // glass and glow wait for the end. kind 0 face, 1 upright picture, 2 halo
+struct _Face {                                                 // what runs evenly over the face being drawn: value at pixel 0, 0, change to the right, change downwards
+    w: f64, wx: f64, wy: f64, u: f64, ux: f64, uy: f64, v: f64, vx: f64, vy: f64, r: f64, rx: f64, ry: f64, g: f64, gx: f64, gy: f64, b: f64, bx: f64, by: f64, size: f64
+}
+struct Solid {
+    to: Surface, w: i32, h: i32, mx: f64, my: f64, f: f64,     // the picture, its middle, and how many pixels one unit has at distance 1
+    x: f64, y: f64, z: f64, eye: Pose,                         // the eye; eye.a… points right, b… up, c… ahead
+    below: [3]f64, above: [3]f64, sun: [3]f64, sun_x: f64, sun_y: f64, sun_z: f64,              // light from below, from above, and from one side (its direction: sun_aim)
+    lamps: Vec<Lamp>,
+    haze: [256]u32,                                            // colour of the mist in each 16 pixels from left to right
+    glass: i32,                                                // 0..256: how much glass covers
+    faces: i32, spent: i32,                                    // faces drawn in this picture
+    _mist: [1025]i32, _mist_k: f64, _off: i32, _deep: []i32, _pts: []_Pt, _late: []_Late, _lates: i32, _order: []i32,
+    _sx: f64, _sy: f64, _near: Vec<*Lamp>, _t: _Face
+}
+fn solid_open(s: *Solid) {
+    memfill(s, 0, sizeof(Solid));
+    s._late = new [1200]_Late; s._order = new [1200]i32; s._pts = new [4096]_Pt; s.glass = 256;
+    for i in 0..3 { s.below[i] = 0.3; s.above[i] = 0.55; s.sun[i] = 0.5; }
+    s.sun_aim(-0.5, 0.7, -0.5); s.mist(0, 0);
+}
+fn solid_close(s: *Solid) { free(s._late); free(s._order); free(s._pts); free(s._deep); s.lamps.free(); s._near.free(); }
+const _SHARE: [17]f64 = [0.0, 1.0, 0.5, 0.3333333333333333, 0.25, 0.2, 0.16666666666666666, 0.14285714285714285, 0.125, 0.1111111111111111, 0.1, 0.09090909090909091, 0.08333333333333333, 0.07692307692307693, 0.07142857142857142, 0.06666666666666667, 0.0625];
+
+impl Solid {
+    fn sun_aim(self, x: f64, y: f64, z: f64) { let l = max(1e-9, sqrt(x * x + y * y + z * z)); self.sun_x = x / l; self.sun_y = y / l; self.sun_z = z / l; }        // where that light comes from
+    // Mist hides everything beyond `far` completely and nothing up to `from`; far 0: no mist.
+    fn mist(self, from: f64, far: f64) {
+        self._mist_k = far > 0 ? 1024 / far : 0.0;
+        for i in 0..1025 { let t = far > 0 ? clamp((i / 1024.0 * far - from) / max(far - from, 1e-6), 0, 1) : 0.0; self._mist[i] = (t * t * (1.9 - 0.9 * t * t) * 65280) as i32; }
+        self._mist[1024] = far > 0 ? 65280 : 0;
+    }
+    fn mist_colour(self, c: u32) { memfill32(&self.haze, c, 256); }
+    fn begin(self, to: *Surface) {
+        self.to = *to; self.w = min(to.w, 4096); self.h = to.h;
+        let need = to.stride * to.h;
+        if self._deep.len < need { free(self._deep); self._deep = new [need]i32; } else { memfill32(self._deep.ptr, 0, need); }
+        self._off = ((self._deep.ptr as i32) - (to.px as i32)) >> 2;       // from a pixel to its depth
+        self.mx = self.w / 2.0; self.my = self.h / 2.0; self.f = self.w as f64; self._lates = 0; self.faces = 0; self.spent = 0; self.lamps.clear();
+        self.eye = pose(0, 0, 0, 0, 0, 0);
+    }
+    // The eye: where it is, how far it is turned right, up and tipped; and the width of what it sees one unit away (1.2 is usual). In a
+    // picture that is taller than wide it sees as much from top to bottom.
+    fn look(self, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, roll: f64, wide: f64) {
+        self.x = x; self.y = y; self.z = z; self.eye = pose(x, y, z, yaw, pitch, roll);
+        self.f = max(self.w, self.h) / clamp(wide, 0.01, 50);
+        self._sx = 1 / sqrt(self.f * self.f + self.mx * self.mx); self._sy = 1 / sqrt(self.f * self.f + self.my * self.my);
+    }
+    // Could anything of this ball be seen?
+    fn sees(self, x: f64, y: f64, z: f64, r: f64) -> bool {
+        let e = &self.eye; let dx = x - self.x; let dy = y - self.y; let dz = z - self.z; let cz = dx * e.cx + dy * e.cy + dz * e.cz;
+        if cz < SOLID_NEAR - r { return false; }
+        let cx = abs(dx * e.ax + dy * e.ay + dz * e.az); let cy = abs(dx * e.bx + dy * e.by + dz * e.bz);
+        return (cx * self.f - cz * self.mx) * self._sx <= r && (cy * self.f - cz * self.my) * self._sy <= r;
+    }
+    // Where a point is on the picture; false if it is behind the eye.
+    fn spot(self, x: f64, y: f64, z: f64, sx: *f64, sy: *f64, away: *f64) -> bool {
+        let e = &self.eye; let dx = x - self.x; let dy = y - self.y; let dz = z - self.z; let cz = dx * e.cx + dy * e.cy + dz * e.cz;
+        *away = cz; if !(cz > SOLID_NEAR) { return false; }
+        *sx = self.mx + (dx * e.ax + dy * e.ay + dz * e.az) * self.f / cz; *sy = self.my - (dx * e.bx + dy * e.by + dz * e.bz) * self.f / cz; return true;
+    }
+    fn lamp(self, x: f64, y: f64, z: f64, r: f64, cr: f64, cg: f64, cb: f64) { if self.sees(x, y, z, r) { self.lamps.push(Lamp { x: x, y: y, z: z, r: r, cr: cr, cg: cg, cb: cb }); } }
+    fn _lamps_near(self, x: f64, y: f64, z: f64, r: f64) { self._near.clear(); for &l in self.lamps.items() { let dx = l.x - x; let dy = l.y - y; let dz = l.z - z; let d = r + l.r; if dx * dx + dy * dy + dz * dz < d * d { self._near.push(l); } } }
+
+    // ---- bodies ----
+    fn draw(self, b: *Body, at: Pose) { self.draw_at(b, &at); }
+    fn draw_at(self, b: *Body, p: *Pose) {
+        let size = b.fixed ? 1.0 : sqrt(max(p.ax * p.ax + p.ay * p.ay + p.az * p.az, max(p.bx * p.bx + p.by * p.by + p.bz * p.bz, p.cx * p.cx + p.cy * p.cy + p.cz * p.cz)));
+        let mx = p.ax * b.x + p.bx * b.y + p.cx * b.z + p.x; let my = p.ay * b.x + p.by * b.y + p.cy * b.z + p.y; let mz = p.az * b.x + p.bz * b.y + p.cz * b.z + p.z; let r = b.r * size;
+        if b.faces.len == 0 || !self.sees(mx, my, mz, r) { return; }
+        if self._pts.len < b.corners.len { free(self._pts); self._pts = new [b.corners.len + 64]_Pt; }
+        self._lamps_near(mx, my, mz, r); self._corners(b, p, 1 / max(size, 1e-9));
+        let pts = self._pts.ptr;
+        for &q in b.parts.items() {
+            let f = b.faces.data + q.from; let end = f + q.count; var i = f;
+            while i < end { self._face(pts + i[0], pts + i[1], pts + i[2], q.skin, q.how); i += 3; }
+        }
+    }
+    fn _corners(self, b: *Body, p: *Pose, shrink: f64) {
+        let e = &self.eye;
+        // body → eye in one step
+        let ax = p.ax * e.ax + p.ay * e.ay + p.az * e.az; let ay = p.ax * e.bx + p.ay * e.by + p.az * e.bz; let az = p.ax * e.cx + p.ay * e.cy + p.az * e.cz;
+        let bx = p.bx * e.ax + p.by * e.ay + p.bz * e.az; let by = p.bx * e.bx + p.by * e.by + p.bz * e.bz; let bz = p.bx * e.cx + p.by * e.cy + p.bz * e.cz;
+        let cx = p.cx * e.ax + p.cy * e.ay + p.cz * e.az; let cy = p.cx * e.bx + p.cy * e.by + p.cz * e.bz; let cz = p.cx * e.cx + p.cy * e.cy + p.cz * e.cz;
+        let tx = p.x - self.x; let ty = p.y - self.y; let tz = p.z - self.z;
+        let ox = tx * e.ax + ty * e.ay + tz * e.az; let oy = tx * e.bx + ty * e.by + tz * e.bz; let oz = tx * e.cx + ty * e.cy + tz * e.cz;
+        let to = self._pts.ptr; let from = b.corners.data; let n = b.corners.len; let some = self._near.len > 0;
+        let nk = shrink / 126; let lit = !b.fixed;
+        for i in 0..n {
+            let c = from + i; let q = to + i; let x = c.x as f64; let y = c.y as f64; let z = c.z as f64;
+            self._place(q, ax * x + bx * y + cx * z + ox, ay * x + by * y + cy * z + oy, az * x + bz * y + cz * z + oz);
+            q.tu = c.u; q.tv = c.v; q.u = c.u * q.w; q.v = c.v * q.w;
+            var r = (c.c & 255) as f64; var g = (c.c >> 8 & 255) as f64; var l = (c.c >> 16 & 255) as f64;
+            if c.own != 255 && (lit || some) {
+                let hx = c.nx * nk; let hy = c.ny * nk; let hz = c.nz * nk;
+                let nx = p.ax * hx + p.bx * hy + p.cx * hz; let ny = p.ay * hx + p.by * hy + p.cy * hz; let nz = p.az * hx + p.bz * hy + p.cz * hz;
+                var kr = 1.0; var kg = 1.0; var kb = 1.0;
+                if lit {
+                    let t = ny * 0.5 + 0.5; let s = max(0.0, nx * self.sun_x + ny * self.sun_y + nz * self.sun_z);
+                    kr = self.below[0] + (self.above[0] - self.below[0]) * t + self.sun[0] * s; kg = self.below[1] + (self.above[1] - self.below[1]) * t + self.sun[1] * s; kb = self.below[2] + (self.above[2] - self.below[2]) * t + self.sun[2] * s;
+                }
+                if some {
+                    let wx = p.ax * x + p.bx * y + p.cx * z + p.x; let wy = p.ay * x + p.by * y + p.cy * z + p.y; let wz = p.az * x + p.bz * y + p.cz * z + p.z;
+                    for o in self._near.items() {
+                        let dx = o.x - wx; let dy = o.y - wy; let dz = o.z - wz; let d = dx * dx + dy * dy + dz * dz; let t = 1 - d / (o.r * o.r);
+                        if t <= 0 { continue; }
+                        let k = t * t * (0.3 + 0.7 * max(0.0, (dx * nx + dy * ny + dz * nz) / sqrt(d + 0.01)));
+                        if lit { kr += o.cr * k; kg += o.cg * k; kb += o.cb * k; } else { r += o.cr * k * 170; g += o.cg * k * 170; l += o.cb * k * 170; }
+                    }
+                }
+                r *= kr; g *= kg; l *= kb;
+            }
+            q.r = r * 256; q.g = g * 256; q.b = l * 256;
+        }
+    }
+    // From places before the eye to the picture.
+    fn _place(self, q: *_Pt, ex: f64, ey: f64, ez: f64) {
+        q.ex = ex; q.ey = ey; q.ez = ez;
+        if ez >= SOLID_NEAR {
+            let w = 1 / ez; let k = self.f * w; let x = self.mx + ex * k; let y = self.my - ey * k;
+            q.w = w; q.x = x; q.y = y; q.code = (x < 0 ? 1 : 0) | (x > self.w ? 2 : 0) | (y < 0 ? 4 : 0) | (y > self.h ? 8 : 0);
+        } else { q.w = 1; q.x = 0; q.y = 0; q.code = 16; }
+    }
+    fn _face(self, a: *_Pt, b: *_Pt, c: *_Pt, skin: *Skin, how: How) {
+        if (a.code & b.code & c.code) != 0 { return; }
+        if ((a.code | b.code | c.code) & 16) != 0 { self._cut(a, b, c, skin, how); return; }
+        if (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y) >= 0 { return; }      // seen from behind
+        if how >= How.Glass { self._wait(a, b, c, skin, how); return; }
+        self._fill(a, b, c, skin, how);
+    }
+    // Cuts a face at the plane before the eye; one or two are left.
+    fn _cut(self, a: *_Pt, b: *_Pt, c: *_Pt, skin: *Skin, how: How) {
+        let p: [3]*_Pt = [a, b, c]; var q: [4]_Pt; var n = 0;
+        for i in 0..3 {
+            let u = p[i]; let v = p[(i + 1) % 3]; let ui = u.ez >= SOLID_NEAR; let vi = v.ez >= SOLID_NEAR;
+            if ui && n < 4 { q[n] = *u; n++; }
+            if ui != vi && n < 4 {
+                let t = (SOLID_NEAR - u.ez) / (v.ez - u.ez); let o = &q[n]; n++;
+                self._place(o, u.ex + (v.ex - u.ex) * t, u.ey + (v.ey - u.ey) * t, SOLID_NEAR);
+                o.tu = u.tu + (v.tu - u.tu) * t; o.tv = u.tv + (v.tv - u.tv) * t; o.u = o.tu * o.w; o.v = o.tv * o.w;
+                o.r = u.r + (v.r - u.r) * t; o.g = u.g + (v.g - u.g) * t; o.b = u.b + (v.b - u.b) * t;
+            }
+        }
+        for i in 2..n { self._face(&q[0], &q[i - 1], &q[i], skin, how); }
+    }
+    fn _wait(self, a: *_Pt, b: *_Pt, c: *_Pt, skin: *Skin, how: How) {
+        if self._lates >= self._late.len { return; }
+        let l = &self._late[self._lates]; self._order[self._lates] = self._lates; self._lates++;
+        l.p[0] = *a; l.p[1] = *b; l.p[2] = *c; l.skin = skin; l.how = how; l.kind = 0; l.glass = self.glass; l.key = a.ez + b.ez + c.ez;
+    }
+    fn _fill(self, a: *_Pt, b: *_Pt, c: *_Pt, skin: *Skin, how: How) {
+        let abx = b.x - a.x; let aby = b.y - a.y; let acx = c.x - a.x; let acy = c.y - a.y; let area = abx * acy - acx * aby;
+        if !(area < -1e-7) { return; }
+        // rows
+        var top = a; var mid = b; var low = c; var t: *_Pt;
+        if mid.y < top.y { t = mid; mid = top; top = t; } if low.y < mid.y { t = low; low = mid; mid = t; } if mid.y < top.y { t = mid; mid = top; top = t; }
+        let y0 = max(ceil(top.y - 0.5), 0.0) as i32; let y1 = min(ceil(low.y - 0.5), self.h as f64) as i32;
+        if y0 >= y1 { return; }
+        self.faces++;
+        let k = 1 / area; let f = &self._t;
+        let kbx = acy * k; let kcx = -aby * k; let kby = -acx * k; let kcy = abx * k;       // change of a value = (its change to b) * kb + (to c) * kc
+        let ox = a.x - 0.5; let oy = a.y - 0.5;
+        var db = b.w - a.w; var dc = c.w - a.w; f.wx = db * kbx + dc * kcx; f.wy = db * kby + dc * kcy; f.w = a.w - ox * f.wx - oy * f.wy;
+        db = b.r - a.r; dc = c.r - a.r; f.rx = db * kbx + dc * kcx; f.ry = db * kby + dc * kcy; f.r = a.r - ox * f.rx - oy * f.ry;
+        db = b.g - a.g; dc = c.g - a.g; f.gx = db * kbx + dc * kcx; f.gy = db * kby + dc * kcy; f.g = a.g - ox * f.gx - oy * f.gy;
+        db = b.b - a.b; dc = c.b - a.b; f.bx = db * kbx + dc * kcx; f.by = db * kby + dc * kcy; f.b = a.b - ox * f.bx - oy * f.by;
+        if skin != null {
+            db = b.u - a.u; dc = c.u - a.u; f.ux = db * kbx + dc * kcx; f.uy = db * kby + dc * kcy; f.u = a.u - ox * f.ux - oy * f.uy;
+            db = b.v - a.v; dc = c.v - a.v; f.vx = db * kbx + dc * kcx; f.vy = db * kby + dc * kcy; f.v = a.v - ox * f.vx - oy * f.vy;
+            // how many of the skin's pixels fall on one of the picture: this times z³
+            f.size = abs(a.u * (f.vx * f.wy - f.vy * f.wx) - a.v * (f.ux * f.wy - f.uy * f.wx) + a.w * (f.ux * f.vy - f.uy * f.vx)) * (1 << skin.sw + skin.sh);
+        }
+        // the long edge runs from top to low, the two others share the other side
+        let ls = (low.x - top.x) / (low.y - top.y); let long_left = (mid.y - top.y) * ls + top.x < mid.x;
+        let ym = max(y0 as f64, min(ceil(mid.y - 0.5), y1 as f64)) as i32;
+        var lx = top.x + (y0 + 0.5 - top.y) * ls;
+        for half in 0..2 {
+            let from = half == 0 ? y0 : ym; let to = half == 0 ? ym : y1; if from >= to { continue; }
+            let p = half == 0 ? top : mid; let q = half == 0 ? mid : low; let ss = (q.x - p.x) / (q.y - p.y); var sx = p.x + (from + 0.5 - p.y) * ss;
+            for y in from..to {
+                let l = long_left ? lx : sx; let r = long_left ? sx : lx; lx += ls; sx += ss;
+                let x0 = max(ceil(l - 0.5), 0.0) as i32; let x1 = min(ceil(r - 0.5), self.w as f64) as i32;
+                if x0 < x1 { if skin != null { self._row_skin(x0, x1 - x0, y, skin, how); } else { self._row_plain(x0, x1 - x0, y, how); } }
+            }
+        }
+    }
+    fn _row_skin(self, x: i32, n: i32, y: i32, skin: *Skin, how: How) {
+        let f = &self._t; let mist = &self._mist[0]; let mk = self._mist_k;
+        var w = f.w + x * f.wx + y * f.wy; var u = f.u + x * f.ux + y * f.uy; var v = f.v + x * f.vx + y * f.vy;
+        var r = f.r + x * f.rx + y * f.ry; var g = f.g + x * f.gx + y * f.gy; var b = f.b + x * f.bx + y * f.by;
+        var z = 1 / max(w, 1e-9); var iu = (u * z * _TURN) as i32; var iv = (v * z * _TURN) as i32; var iw = (w * _DEEP) as i32;
+        var fg = mist[max(0, min(1024, (z * mk) as i32))];
+        var ir = max(256, min(65279, r as i32)); var ig = max(256, min(65279, g as i32)); var ib = max(256, min(65279, b as i32));
+        var d = self.to.px + (y * self.to.stride + x); var left = n; var at = x; let off = self._off; let sw = skin.sw; let sh = skin.sh; let most = skin.mips - 1;
+        while left > 0 {
+            let m = min(left, 16); let k = left > 16 ? 16 : m - 1; let share = _SHARE[k];
+            w += k * f.wx; u += k * f.ux; v += k * f.vx; r += k * f.rx; g += k * f.gx; b += k * f.bx;
+            z = 1 / max(w, 1e-9);
+            let ju = (u * z * _TURN) as i32; let jv = (v * z * _TURN) as i32; let jw = (w * _DEEP) as i32; let jf = mist[max(0, min(1024, (z * mk) as i32))];
+            let jr = max(256, min(65279, r as i32)); let jg = max(256, min(65279, g as i32)); let jb = max(256, min(65279, b as i32));
+            let du = ((ju - iu) * share) as i32; let dv = ((jv - iv) * share) as i32; let dw = ((jw - iw) * share) as i32;
+            let drb = (((jr - ir) * share) as i32 << 16) + ((jb - ib) * share) as i32; let dgf = (((jg - ig) * share) as i32 << 16) + ((jf - fg) * share) as i32;
+            // the size of the smaller copy from the exponent of (pixels of the skin per pixel)
+            let e = (f64_hi(f.size * z * z * z) >> 20) as i32 - 1023; let lod = max(0, min(most, e + skin.bias >> 1));
+            let tw = sw - lod; let th = sh - lod; let su = 24 - tw; let sv = 24 - th - tw; let mu = (1 << tw) - 1; let mv = (1 << th) - 1 << tw; let tex = skin.px + skin.at[lod];
+            let rb = (ir << 16) + ib; let gf = (ig << 16) + fg; let fog = self.haze[at >> 4];
+            if how == How.Solid {
+                if skin.soft && e < 2 { _px_soft(d, m, off, iw, dw, iu - (1 << su - 1), du, iv - (1 << 23 - th), dv, rb, drb, gf, dgf, tex, su, mu, sv, mv, fog); }
+                else if (fg | jf) >= 256 { _px_mist(d, m, off, iw, dw, iu, du, iv, dv, rb, drb, gf, dgf, tex, su, mu, sv, mv, fog); }
+                else { _px_skin(d, m, off, iw, dw, iu, du, iv, dv, rb, drb, gf, dgf, tex, su, mu, sv, mv); }
+            }
+            else if how == How.Cut { _px_cut(d, m, off, iw, dw, iu, du, iv, dv, rb, drb, gf, dgf, tex, su, mu, sv, mv, fog); }
+            else if how == How.Glass { _px_glass(d, m, off, iw, dw, iu, du, iv, dv, rb, drb, gf, dgf, tex, su, mu, sv, mv, fog, self.glass as u32); }
+            else { _px_glow(d, m, off, iw, dw, iu, du, iv, dv, rb, drb, gf, dgf, tex, su, mu, sv, mv); }
+            iu = ju; iv = jv; iw = jw; fg = jf; ir = jr; ig = jg; ib = jb; d += m; at += m; left -= m;
+        }
+    }
+    fn _row_plain(self, x: i32, n: i32, y: i32, how: How) {
+        let f = &self._t; let mist = &self._mist[0]; let mk = self._mist_k;
+        var w = f.w + x * f.wx + y * f.wy; var r = f.r + x * f.rx + y * f.ry; var g = f.g + x * f.gx + y * f.gy; var b = f.b + x * f.bx + y * f.by;
+        var iw = (w * _DEEP) as i32; var fg = mist[max(0, min(1024, (mk / max(w, 1e-9)) as i32))];
+        var ir = max(256, min(65279, r as i32)); var ig = max(256, min(65279, g as i32)); var ib = max(256, min(65279, b as i32));
+        var d = self.to.px + (y * self.to.stride + x); var left = n; var at = x; let off = self._off;
+        while left > 0 {
+            let m = min(left, 16); let k = left > 16 ? 16 : m - 1; let share = _SHARE[k];
+            w += k * f.wx; r += k * f.rx; g += k * f.gx; b += k * f.bx;
+            let jw = (w * _DEEP) as i32; let jf = mist[max(0, min(1024, (mk / max(w, 1e-9)) as i32))];
+            let jr = max(256, min(65279, r as i32)); let jg = max(256, min(65279, g as i32)); let jb = max(256, min(65279, b as i32));
+            let dw = ((jw - iw) * share) as i32; let drb = (((jr - ir) * share) as i32 << 16) + ((jb - ib) * share) as i32; let dgf = (((jg - ig) * share) as i32 << 16) + ((jf - fg) * share) as i32;
+            _px_plain(d, m, off, iw, dw, (ir << 16) + ib, drb, (ig << 16) + fg, dgf, self.haze[at >> 4], how, self.glass as u32);
+            iw = jw; fg = jf; ir = jr; ig = jg; ib = jb; d += m; at += m; left -= m;
+        }
+    }
+
+    // ---- pictures that always face the eye: trees, smoke, sparks ----
+    // x, y, z is the middle of its lower edge; c the light on it; flip shows it mirrored.
+    fn sprite(self, skin: *Skin, how: How, x: f64, y: f64, z: f64, w: f64, h: f64, c: u32, flip: bool) {
+        var q: _Pt; let e = &self.eye; let dx = x - self.x; let dy = y - self.y; let dz = z - self.z; let ez = dx * e.cx + dy * e.cy + dz * e.cz;
+        if !(ez > 0.4) || skin == null { return; }
+        let k = self.f / ez; q.w = 1 / ez; q.x = self.mx + (dx * e.ax + dy * e.ay + dz * e.az) * k - w * k / 2; q.y = self.my - (dx * e.bx + dy * e.by + dz * e.bz) * k; q.ex = w * k; q.ey = h * k * clamp(e.by, 0.3, 1);
+        if !(q.x < self.w && q.x + q.ex > 0 && q.y > 0 && q.y - q.ey < self.h && q.ex > 0.3 && q.ey > 0.3) { return; }
+        q.r = (c & 255) as f64; q.g = (c >> 8 & 255) as f64; q.b = (c >> 16 & 255) as f64; q.ez = ez; q.code = flip ? 1 : 0;
+        if how < How.Glass { self._stand(&q, skin, how, 256); return; }
+        if self._lates >= self._late.len { return; }
+        let l = &self._late[self._lates]; self._order[self._lates] = self._lates; self._lates++;
+        l.p[0] = q; l.skin = skin; l.how = how; l.kind = 1; l.glass = self.glass; l.key = ez * 3;
+    }
+    fn _stand(self, q: *_Pt, skin: *Skin, how: How, glass: i32) {
+        self.faces++;
+        let x0 = max(0.0, ceil(q.x - 0.5)) as i32; let x1 = min(self.w as f64, ceil(q.x + q.ex - 0.5)) as i32; let y0 = max(0.0, ceil(q.y - q.ey - 0.5)) as i32; let y1 = min(self.h as f64, ceil(q.y - 0.5)) as i32;
+        if x0 >= x1 || y0 >= y1 { return; }
+        var lod = 0; let need = min((1 << skin.sw) / q.ex, (1 << skin.sh) / q.ey); while lod < skin.mips - 1 && (1 << lod) * 1.5 < need { lod++; }
+        let tw = skin.sw - lod; let th = skin.sh - lod; let tex = skin.px + skin.at[lod]; let wide = 1 << tw; let tall = 1 << th;
+        let du = min(65536.0 * wide / q.ex, 1e9) as i32; let u0 = ((x0 + 0.5 - q.x) / q.ex * wide * 65536) as i32; let iw = (q.w * _DEEP) as i32;
+        let fg = self._mist[max(0, min(1024, (q.ez * self._mist_k) as i32))] >> 8;
+        for y in y0..y1 {
+            let v = max(0, min(tall - 1, ((y + 0.5 - (q.y - q.ey)) / q.ey * tall) as i32)); let row = tex + (v << tw); let d = self.to.px + (y * self.to.stride + x0);
+            if how == How.Cut || how == How.Solid { _px_leaf(d, x1 - x0, self._off, iw, u0, du, row, wide - 1, q.code != 0, q.r as u32, q.g as u32, q.b as u32, fg as u32, self.haze[(x0 + x1 >> 1) >> 4]); }
+            else { _px_puff(d, x1 - x0, self._off, iw, u0, du, row, wide - 1, q.code != 0, q.r as u32, q.g as u32, q.b as u32, fg as u32, self.haze[(x0 + x1 >> 1) >> 4], how == How.Glow, glass as u32); }
+        }
+    }
+    // A round soft light in the air; what stands before it hides it. strength 0..256
+    fn halo(self, x: f64, y: f64, z: f64, r: f64, c: u32, strength: i32) {
+        let e = &self.eye; let dx = x - self.x; let dy = y - self.y; let dz = z - self.z; let ez = dx * e.cx + dy * e.cy + dz * e.cz;
+        if !(ez > 0.3) || self._lates >= self._late.len { return; }
+        let k = self.f / ez; let px = self.mx + (dx * e.ax + dy * e.ay + dz * e.az) * k; let py = self.my - (dx * e.bx + dy * e.by + dz * e.bz) * k; let pr = r * k;
+        if !(px + pr > 0 && px - pr < self.w && py + pr > 0 && py - pr < self.h && pr > 0.4) { return; }
+        let l = &self._late[self._lates]; self._order[self._lates] = self._lates; self._lates++; let q = &l.p[0];
+        q.x = px; q.y = py; q.ex = pr; q.w = 1 / max(ez - r * 0.3, 0.2); q.ez = ez; q.code = c as i32; l.kind = 2; l.key = ez * 3;
+        l.glass = strength * (65280 - self._mist[max(0, min(1024, (ez * self._mist_k) as i32))]) / 65280;
+    }
+    fn _shine(self, q: *_Pt, strength: i32) {
+        let r = q.ex; let x0 = max(0.0, floor(q.x - r)) as i32; let x1 = min(self.w as f64, ceil(q.x + r)) as i32; let y0 = max(0.0, floor(q.y - r)) as i32; let y1 = min(self.h as f64, ceil(q.y + r)) as i32;
+        let ir = 1 / (r * r); let iw = (q.w * _DEEP) as i32; let c = q.code as u32; let off = self._off;
+        for y in y0..y1 {
+            let dy = y + 0.5 - q.y; let a = 1 - dy * dy * ir; if a <= 0 { continue; }
+            let half = sqrt(a) * r; let s = max(x0 as f64, floor(q.x - half)) as i32; let t = min(x1 as f64, ceil(q.x + half)) as i32; let row = self.to.px + y * self.to.stride;
+            for x in s..t { if row[x + off] as i32 >= iw { continue; } let dx = x + 0.5 - q.x; let k = a - dx * dx * ir; if k > 0 { row[x] = add_sat(row[x], scale_rgb(c, (k * k * strength) as u32)); } }
+        }
+    }
+
+    // ---- land ----
+    fn ground(self, g: *Ground) {
+        let bx = g._bx; let side = _BLOCK * g.cell; let e = &self.eye; let half = side * 0.7072;
+        for j in 0..g._bz { for i in 0..bx {                   // how much detail, and whether it can be seen
+            let b = &g._b[j * bx + i]; let x = g.x + (i + 0.5) * side; let z = g.z + (j + 0.5) * side; let hy = (b.hi - b.lo) * 0.5; let y = b.lo + hy;
+            let dx = max(0.0, abs(x - self.x) - side / 2); let dz = max(0.0, abs(z - self.z) - side / 2); let dy = max(0.0, abs(y - self.y) - hy); let d = sqrt(dx * dx + dy * dy + dz * dz);
+            b.step = d < g.fine ? 1 : d < g.fine * 2 ? 2 : d < g.fine * 4 ? 4 : 8;
+            b.seen = self.sees(x, y, z, sqrt(half * half + hy * hy)) && (self._mist_k == 0 || d * self._mist_k < 1024);
+        } }
+        // near blocks first: they hide the others
+        let ci = max(0, min(bx - 1, ((self.x - g.x) / side) as i32)); let cj = max(0, min(g._bz - 1, ((self.z - g.z) / side) as i32));
+        for ring in 0..max(bx, g._bz) { for j in cj - ring..=cj + ring { for i in ci - ring..=ci + ring {
+            if max(abs(i - ci), abs(j - cj)) != ring || i < 0 || j < 0 || i >= bx || j >= g._bz { continue; }
+            if g._b[j * bx + i].seen { self._block(g, i, j); }
+        } } }
+    }
+    fn _block(self, g: *Ground, bi: i32, bj: i32) {
+        let b = &g._b[bj * g._bx + bi]; let step = b.step; let n = _BLOCK / step; let e = &self.eye; let pts = self._pts.ptr; let nx = g.nx; let wide = n + 1;
+        let first = bj * _BLOCK * nx + bi * _BLOCK; let high = g.high.ptr + first; let light = g.light.ptr + first;
+        let side = _BLOCK * g.cell; let wx = g.x + bi * side; let wz = g.z + bj * side; let dx = wx - self.x; let dz = wz - self.z; let cs = g.cell * step; let tile = step as f64 / max(1, min(16, g.per));
+        self._lamps_near(wx + side / 2, (b.lo + b.hi) / 2, wz + side / 2, side * 0.7072 + (b.hi - b.lo) / 2); let some = self._near.len > 0;
+        // steps of the neighbours: where they are coarser, points on the common edge lie on the line between theirs
+        let up = bj > 0 ? g._b[(bj - 1) * g._bx + bi].step : 1; let down = bj < g._bz - 1 ? g._b[(bj + 1) * g._bx + bi].step : 1;
+        let left = bi > 0 ? g._b[bj * g._bx + bi - 1].step : 1; let right = bi < g._bx - 1 ? g._b[bj * g._bx + bi + 1].step : 1;
+        for j in 0..wide { for i in 0..wide {
+            let gi = i * step; let gj = j * step; let q = pts + (j * wide + i); let o = gj * nx + gi;
+            var h = high[o] as f64; var c = light[o];
+            let s = j == 0 ? up : j == n ? down : 1; let t = i == 0 ? left : i == n ? right : 1;
+            if s > step && gi % s != 0 { let r = gi % s; let a = o - r; let k = r as f64 / s; h = high[a] + (high[a + s] - high[a]) * k; c = mix(light[a], light[a + s], (k * 256) as i32); }
+            else if t > step && gj % t != 0 { let r = gj % t; let a = o - r * nx; let k = r as f64 / t; h = high[a] + (high[a + t * nx] - high[a]) * k; c = mix(light[a], light[a + t * nx], (k * 256) as i32); }
+            let x = dx + i * cs; let y = h - self.y; let z = dz + j * cs;
+            self._place(q, x * e.ax + y * e.ay + z * e.az, x * e.bx + y * e.by + z * e.bz, x * e.cx + y * e.cy + z * e.cz);
+            q.tu = i * tile; q.tv = j * tile; q.u = q.tu * q.w; q.v = q.tv * q.w;
+            var r = (c & 255) as f64; var gr = (c >> 8 & 255) as f64; var l = (c >> 16 & 255) as f64;
+            if some { let px = x + self.x; let pz = z + self.z; for o in self._near.items() { let ax = o.x - px; let ay = o.y - h; let az = o.z - pz; let d = ax * ax + ay * ay + az * az; let t = 1 - d / (o.r * o.r); if t > 0 { let k = t * t * 120; r += o.cr * k; gr += o.cg * k; l += o.cb * k; } } }
+            q.r = r * 256; q.g = gr * 256; q.b = l * 256;
+        } }
+        let kind = g.kind.ptr + first;
+        for j in 0..n { for i in 0..n {
+            let k = kind[j * step * nx + i * step] as i32; if k == 255 && step == 1 { continue; }
+            let a = pts + (j * wide + i); let c = a + wide + 1; let skin = g.skins[k & 7];
+            self._face(a, a + 1, c, skin, How.Solid); self._face(a, c, a + wide, skin, How.Solid);
+        } }
+    }
+
+    // ---- behind it all ----
+    // A picture of the whole horizon: its width goes once around, its height from `low` to `high` (tangents of the angles, -0.2 and 1.2, say). It
+    // fills what is still empty. turn: moves it round.
+    fn sky(self, p: *Skin, turn: f64, low: f64, high: f64) {
+        let e = &self.eye; let w = 1 << p.sw; let h = 1 << p.sh; let px = p.px; let off = self._off; let tall = h / max(high - low, 1e-6);
+        // the picture is taken to be upright: right for eyes that look up or down a little
+        let flat = sqrt(e.cx * e.cx + e.cz * e.cz); let yaw = gm_atan2(e.cx, e.cz); let tilt = e.cy / max(flat, 0.2);
+        let hor = self.my + tilt * self.f; let cols = new [self.w * 2]i32; defer free(cols);
+        for x in 0..self.w {
+            let s = (x + 0.5 - self.mx) / self.f; let a = (yaw + turn + gm_atan2(s, 1)) / (2 * PI); let t = a - floor(a);
+            cols[x * 2] = (t * w * 256) as i32; cols[x * 2 + 1] = (65536 / sqrt(1 + s * s)) as i32;
+        }
+        let mw = w - 1;
+        for y in 0..self.h {
+            let row = self.to.px + y * self.to.stride; let k = ((hor - y - 0.5) / self.f * tall * 256) as i32; let base = (h + low * tall) as i32 * 256;
+            for x in 0..self.w {
+                if row[x + off] != 0 { continue; }
+                let u = cols[x * 2]; let vv = base - (((k >> 4) * (cols[x * 2 + 1] >> 4)) >> 8); let v = max(0, min((h - 1 << 8) - 1, vv));
+                let r = px + ((v >> 8) << p.sw); let i = u >> 8 & mw; let j = i + 1 & mw; let fx = (u >> 4 & 15) as u32; let fy = (v >> 4 & 15) as u32;
+                let k3 = fx * fy; let k2 = (fy << 4) - k3; let k1 = (fx << 4) - k3; let k0 = 256 - k1 - k2 - k3; let a = r[i]; let b = r[j]; let c = r[i + w]; let d = r[j + w];
+                row[x] = 0xFF000000 | ((a & 0xFF00FF) * k0 + (b & 0xFF00FF) * k1 + (c & 0xFF00FF) * k2 + (d & 0xFF00FF) * k3 >> 8 & 0xFF00FF) | ((a & 0xFF00) * k0 + (b & 0xFF00) * k1 + (c & 0xFF00) * k2 + (d & 0xFF00) * k3 >> 8 & 0xFF00);
+            }
+        }
+    }
+    // Takes the colour of the mist from that picture, at the height t (a tangent): land then fades into the sky behind it.
+    fn sky_mist(self, p: *Skin, turn: f64, low: f64, high: f64, t: f64) {
+        let w = 1 << p.sw; let h = 1 << p.sh; let yaw = gm_atan2(self.eye.cx, self.eye.cz); let v = clamp(h - (t - low) / max(high - low, 1e-6) * h, 0, h - 1) as i32; let row = p.px + (v << p.sw);
+        for i in 0..256 { let a = (yaw + turn + gm_atan2((i * 16 + 8 - self.mx) / self.f, 1)) / (2 * PI); let x = ((a - floor(a)) * w) as i32; self.haze[i] = mix(row[x & w - 1], row[x + 4 & w - 1], 128); }
+    }
+    // Draws glass and glow, far ones first. empty: the colour where nothing is; 0 leaves it as it is.
+    fn finish(self, empty: u32) {
+        if empty != 0 { for y in 0..self.h { let row = self.to.px + y * self.to.stride; let off = self._off; for x in 0..self.w { if row[x + off] == 0 { row[x] = empty; } } } }
+        let o = self._order; let n = self._lates; let l = self._late.ptr;
+        var gap = 1; while gap < n { gap = gap * 3 + 1; }
+        while gap > 0 { for i in gap..n { let v = o[i]; let k = l[v].key; var j = i; while j >= gap && l[o[j - gap]].key < k { o[j] = o[j - gap]; j -= gap; } o[j] = v; } gap /= 3; }
+        let was = self.glass;
+        for i in 0..n { let q = l + o[i]; self.glass = q.glass; if q.kind == 0 { self._fill(&q.p[0], &q.p[1], &q.p[2], q.skin, q.how); } else if q.kind == 1 { self._stand(&q.p[0], q.skin, q.how, q.glass); } else { self._shine(&q.p[0], q.glass); } }
+        self.glass = was; self._lates = 0;
+    }
+    fn hidden(self, x: i32, y: i32, z: f64) -> bool { return x >= 0 && y >= 0 && x < self.w && y < self.h && self._deep[y * self.to.stride + x] > (_DEEP / max(z, SOLID_NEAR)) as i32; }      // is something before a point at this distance?
+}
+
+// ---- pixels ---------------------------------------------------------------------------------------------------------------------------------
+// d: the first pixel, n: how many, off: from a pixel to its depth. w 1/z, u and v the place on the skin, rb red and blue light, gf green light and mist: two
+// numbers of 8.8 bits each in one. d… is what each grows by to the right. su, mu, sv, mv: shift and mask that make u and v an index.
+fn _px_skin(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32;
+    while d < end {
+        if w > d[off] as i32 {
+            let t = tex[(v >> sv & mv) | (u >> su & mu)]; d[off] = w as u32;
+            *d = 0xFF000000 | (t & 255) * (rb >> 24) >> 8 | ((t >> 16 & 255) * (rb >> 8 & 255) & 0xFF00) << 8 | (t >> 8 & 255) * (gf >> 24) & 0xFF00;
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+fn _px_mist(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32, fog: u32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32; let frb = fog & 0xFF00FF; let fgr = fog & 0xFF00;
+    while d < end {
+        if w > d[off] as i32 {
+            let t = tex[(v >> sv & mv) | (u >> su & mu)]; d[off] = w as u32;
+            let x = (t & 255) * (rb >> 24) >> 8 | ((t >> 16 & 255) * (rb >> 8 & 255) & 0xFF00) << 8; let g = (t >> 8 & 255) * (gf >> 24) & 0xFF00; let f = gf >> 8 & 255;
+            *d = 0xFF000000 | (x + ((frb - x) * f >> 8) & 0xFF00FF) | (g + ((fgr - g) * f >> 8) & 0xFF00);
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+// Close by: four pixels of the skin mixed.
+fn _px_soft(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32, fog: u32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32; let vstep = mu + 1 << sv; let ustep = 1 << su; let fs = su - 4; let vs = 31 - clz(vstep as u32) - 4;
+    while d < end {
+        if w > d[off] as i32 {
+            d[off] = w as u32;
+            let a = v >> sv & mv; let b = v + vstep >> sv & mv; let c = u >> su & mu; let e = u + ustep >> su & mu; let fx = (u >> fs & 15) as u32; let fy = (v >> vs & 15) as u32;
+            let p = tex[a | c]; let q = tex[a | e]; let r = tex[b | c]; let s = tex[b | e]; let k3 = fx * fy; let k2 = (fy << 4) - k3; let k1 = (fx << 4) - k3; let k0 = 256 - k1 - k2 - k3;
+            let trb = (p & 0xFF00FF) * k0 + (q & 0xFF00FF) * k1 + (r & 0xFF00FF) * k2 + (s & 0xFF00FF) * k3; let tg = (p & 0xFF00) * k0 + (q & 0xFF00) * k1 + (r & 0xFF00) * k2 + (s & 0xFF00) * k3;
+            let x = (trb >> 8 & 255) * (rb >> 24) >> 8 | ((trb >> 24) * (rb >> 8 & 255) & 0xFF00) << 8; let g = (tg >> 16) * (gf >> 24) & 0xFF00; let f = gf >> 8 & 255;
+            *d = 0xFF000000 | (x + (((fog & 0xFF00FF) - x) * f >> 8) & 0xFF00FF) | (g + (((fog & 0xFF00) - g) * f >> 8) & 0xFF00);
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+fn _px_cut(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32, fog: u32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32; let frb = fog & 0xFF00FF; let fgr = fog & 0xFF00;
+    while d < end {
+        if w > d[off] as i32 {
+            let t = tex[(v >> sv & mv) | (u >> su & mu)];
+            if t >> 31 != 0 {
+                d[off] = w as u32;
+                let x = (t & 255) * (rb >> 24) >> 8 | ((t >> 16 & 255) * (rb >> 8 & 255) & 0xFF00) << 8; let g = (t >> 8 & 255) * (gf >> 24) & 0xFF00; let f = gf >> 8 & 255;
+                *d = 0xFF000000 | (x + ((frb - x) * f >> 8) & 0xFF00FF) | (g + ((fgr - g) * f >> 8) & 0xFF00);
+            }
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+fn _px_glass(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32, fog: u32, glass: u32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32; let frb = fog & 0xFF00FF; let fgr = fog & 0xFF00;
+    while d < end {
+        if w > d[off] as i32 {
+            let t = tex[(v >> sv & mv) | (u >> su & mu)]; let k = ((t >> 24) + (t >> 31)) * glass >> 8;
+            if k != 0 {
+                let x = (t & 255) * (rb >> 24) >> 8 | ((t >> 16 & 255) * (rb >> 8 & 255) & 0xFF00) << 8; let g = (t >> 8 & 255) * (gf >> 24) & 0xFF00; let f = gf >> 8 & 255;
+                *d = blend(*d, (x + ((frb - x) * f >> 8) & 0xFF00FF) | (g + ((fgr - g) * f >> 8) & 0xFF00), k);
+            }
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+fn _px_glow(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, u0: i32, du: i32, v0: i32, dv: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, tex: *u32, su: i32, mu: i32, sv: i32, mv: i32) {
+    var d = d0; let end = d + n; var w = w0; var u = u0; var v = v0; var rb = rb0 as u32; var gf = gf0 as u32;
+    while d < end {
+        if w > d[off] as i32 {
+            let t = tex[(v >> sv & mv) | (u >> su & mu)];
+            if t & 0xFFFFFF != 0 { let c = (t & 255) * (rb >> 24) >> 8 | ((t >> 16 & 255) * (rb >> 8 & 255) & 0xFF00) << 8 | (t >> 8 & 255) * (gf >> 24) & 0xFF00; *d = add_sat(*d, scale_rgb(c, 256 - (gf >> 8 & 255))); }
+        }
+        d += 1; w += dw; u += du; v += dv; rb += drb as u32; gf += dgf as u32;
+    }
+}
+fn _px_plain(d0: *u32, n: i32, off: i32, w0: i32, dw: i32, rb0: i32, drb: i32, gf0: i32, dgf: i32, fog: u32, how: How, glass: u32) {
+    var d = d0; let end = d + n; var w = w0; var rb = rb0 as u32; var gf = gf0 as u32; let frb = fog & 0xFF00FF; let fgr = fog & 0xFF00;
+    if how >= How.Glass {
+        while d < end {
+            if w > d[off] as i32 {
+                let x = rb >> 24 | (rb & 0xFF00) << 8; let g = gf >> 16 & 0xFF00; let f = gf >> 8 & 255;
+                if how == How.Glow { *d = add_sat(*d, scale_rgb(x | g, 256 - f)); } else { *d = blend(*d, (x + ((frb - x) * f >> 8) & 0xFF00FF) | (g + ((fgr - g) * f >> 8) & 0xFF00), glass); }
+            }
+            d += 1; w += dw; rb += drb as u32; gf += dgf as u32;
+        }
+        return;
+    }
+    while d < end {
+        if w > d[off] as i32 {
+            d[off] = w as u32; let x = rb >> 24 | (rb & 0xFF00) << 8; let g = gf >> 16 & 0xFF00; let f = gf >> 8 & 255;
+            *d = 0xFF000000 | (x + ((frb - x) * f >> 8) & 0xFF00FF) | (g + ((fgr - g) * f >> 8) & 0xFF00);
+        }
+        d += 1; w += dw; rb += drb as u32; gf += dgf as u32;
+    }
+}
+// Upright pictures: one row of the skin, one distance, one light.
+fn _px_leaf(d0: *u32, n: i32, off: i32, w: i32, u0: i32, du: i32, row: *u32, mask: i32, flip: bool, r: u32, g: u32, b: u32, f: u32, fog: u32) {
+    var d = d0; let end = d + n; var u = u0; let turn = flip ? mask : 0; let frb = (fog & 0xFF00FF) * f; let fgr = (fog & 0xFF00) * f; let k = 256 - f; let kr = r * k >> 8; let kg = g * k >> 8; let kb = b * k >> 8;
+    while d < end {
+        let t = row[(u >> 16 ^ turn) & mask];
+        if t >> 31 != 0 && w > d[off] as i32 { d[off] = w as u32; *d = 0xFF000000 | ((t & 255) * kr | ((t >> 16 & 255) * kb & 0xFFFF) << 16) + 0 >> 8 & 0xFF00FF; *d = *d + (frb >> 8 & 0xFF00FF) + ((t >> 8 & 255) * kg + (fgr >> 8) & 0xFF00); }
+        d += 1; u += du;
+    }
+}
+fn _px_puff(d0: *u32, n: i32, off: i32, w: i32, u0: i32, du: i32, row: *u32, mask: i32, flip: bool, r: u32, g: u32, b: u32, f: u32, fog: u32, glow: bool, glass: u32) {
+    var d = d0; let end = d + n; var u = u0; let turn = flip ? mask : 0;
+    while d < end {
+        let t = row[(u >> 16 ^ turn) & mask]; let a = ((t >> 24) + (t >> 31)) * glass >> 8;
+        if a != 0 && w > d[off] as i32 {
+            let c = (t & 255) * r >> 8 | ((t >> 16 & 255) * b & 0xFF00) << 8 | (t >> 8 & 255) * g & 0xFF00;
+            if glow { *d = add_sat(*d, scale_rgb(c, a * (256 - f) >> 8)); } else { *d = blend(*d, blend(c, fog, f), a); }
+        }
+        d += 1; u += du;
+    }
+}
+
+// ---- pictures as large as the computer can manage ---------------------------------------------------------------------------------------------
+// Draw into a smaller canvas and stretch it over the window:
+//   var z: Sizer;                               // z.goal: ms for one picture, 9 if it isn't set
+//   let c = z.canvas(win_w, win_h);             // as large as the last pictures allow
+//   …time_us() before and after drawing into c…;  z.took(ms);  stretch(g, 0, 0, win_w, win_h, c);
+// The size changes in steps too small to see.
+struct Sizer { goal: f64, k: f64, ms: f64, _all: Surface, _now: Surface, _n: i32, _w: i32, _h: i32 }
+impl Sizer {
+    fn canvas(self, w: i32, h: i32) -> *Surface {
+        if self.goal <= 0 { self.goal = 9; }
+        if self.k <= 0 { self.k = 1; }
+        if w != self._w || h != self._h || self._all.px == null {
+            canvas_free(&self._all); self._all = canvas_new(max(1, w), max(1, h)); self._w = w; self._h = h; self._n = 0;
+            self.k = min(self.k, sqrt(700000.0 / max(1, w * h)));       // a guess to begin with
+        }
+        let nw = max(min(w, 160), min(w, (w * self.k + 4) as i32 & ~7)); let nh = max(1, min(h, (nw as f64 * h / max(1, w) + 0.5) as i32));
+        self._now = Surface { px: self._all.px, w: nw, h: nh, stride: nw };
+        return &self._now;
+    }
+    fn full(self) -> bool { return self._now.w == self._w; }
+    fn took(self, ms: f64) {
+        self._n++;
+        if self._n < 3 { self.ms = ms; return; }              // the first ones also pay for the translation of the program
+        self.ms += (min(ms, self.ms * 3 + 1) - self.ms) * 0.12;
+        if self.ms > self.goal * 2 && self._n > 6 { self.k *= 0.93; self.ms *= 0.88; } else if self.ms > self.goal { self.k *= 0.99; self.ms *= 0.985; } else if self.ms < self.goal * 0.72 && self.k < 1 { self.k = min(1.0, self.k * 1.004); }
+        self.k = clamp(self.k, 0.3, 1);
+    }
+}
+// Draws src over w × h pixels at x, y; in between its pixels are mixed.
+fn stretch(g: *Gfx, x: i32, y: i32, w: i32, h: i32, src: *Surface) {
+    let c = rect_and(g.clip, rect(x + g.ox, y + g.oy, w, h)); if c.w <= 0 || c.h <= 0 || src.w <= 0 || src.h <= 0 { return; }
+    if src.w == w && src.h == h { g.blit(x, y, src, rect(0, 0, w, h)); return; }
+    let ox = c.x - x - g.ox; let oy = c.y - y - g.oy;
+    let at = new [c.w]i32; let line = new [c.w * 2]u32; defer free(at); defer free(line);
+    for i in 0..c.w { at[i] = max(0, min((src.w - 1) * 256, ((i + ox + 0.5) * src.w / w * 256 - 128) as i32)); }
+    var have: [2]i32 = [-1, -1]; let last = src.w - 1;
+    for j in 0..c.h {
+        let v = max(0, min((src.h - 1) * 256, ((j + oy + 0.5) * src.h / h * 256 - 128) as i32)); let r = v >> 8; let fv = (v & 255) as u32;
+        for k in 0..2 {                                        // two rows of src, stretched; each stays for as long as it is needed
+            let q = min(src.h - 1, r + k); let slot = q & 1; if have[slot] == q { continue; }
+            have[slot] = q; _wide(line.ptr + slot * c.w, src.px + q * src.stride, at.ptr, c.w, last);
+        }
+        let a = line.ptr + (r & 1) * c.w; let b = line.ptr + (min(src.h - 1, r + 1) & 1) * c.w; let d = g.s.px + ((c.y + j) * g.s.stride + c.x); let iv = 256 - fv;
+        if fv < 8 { memcopy(d, a, c.w * 4); continue; }
+        for i in 0..c.w { let p = a[i]; let q = b[i]; d[i] = 0xFF000000 | ((p & 0xFF00FF) * iv + (q & 0xFF00FF) * fv >> 8 & 0xFF00FF) | ((p & 0xFF00) * iv + (q & 0xFF00) * fv >> 8 & 0xFF00); }
+    }
+}
+fn _wide(d: *u32, s: *u32, at: *i32, n: i32, last: i32) {
+    for i in 0..n { let u = at[i]; let k = u >> 8; let f = (u & 255) as u32; let p = s[k]; let q = s[min(k + 1, last)]; let e = 256 - f; d[i] = ((p & 0xFF00FF) * e + (q & 0xFF00FF) * f >> 8 & 0xFF00FF) | ((p & 0xFF00) * e + (q & 0xFF00) * f >> 8 & 0xFF00); }
+}

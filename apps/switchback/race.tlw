@@ -1,0 +1,235 @@
+// The race itself: how a cart runs, slides and flies, and how the rivals drive. 60 steps a second, each with one byte of keys per cart, and nothing else
+// counts: the same keys always give the same race. That is what a ghost and a match over the wire live on. Nothing here draws.
+//
+// Carts have no engine. The hill pulls; bends, rough ground and air hold back. What a driver can do about it: keep a good line, keep low (Up), stay behind
+// others where the air is thin, land straight, and drift. In a drift the lantern flares; let go while it burns white and it gives a push.
+import "apps/switchback/road.tlw";
+
+const GRAV = 13.0;                                             // the hill pulls a little harder than at home
+const CARTS = 5; const GO = 210;                               // steps until the start
+const AIR = 0.00165;                                           // resistance of the air
+const WHITE = 0.92; const SPENT = 1.24;                        // the flame of the lantern: white from here to there, then it goes out
+enum Press { Low = 16, Brake = 32, Slide = 64 }                // the lower four bits steer: 0…7 right, 15…9 left (-1…-7)
+enum Tell { Hop, Push, White, Out, Land, Hit, Knock, Fall, Back, Go, Goal, Early, Slip }
+struct Tale { kind: Tell, who: i32, much: f64 }
+struct Cart {
+    x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, yaw: f64, spin: f64, steer: f64, squat: f64,         // squat: weight, + on the front wheels
+    at: Spot, m: f64, high: f64, along: f64, across: f64,      // m: metres down the road; high: the ground under it; along, across: how it slopes
+    air: i32, slide: i32, flame: f64, push: i32, tow: f64, slip: f64, rough: f64,           // air: steps since it left the ground; slide: -1, 1 in a drift; push: steps left
+    soil: i32, keys: i32, was: i32, gone: i32, fell: i32, fx: f64, fy: f64, fz: f64,        // gone: steps until the moth lets go; fell: steps in a fall
+    done: i32, place: i32, early: i32, kicked: i32, whites: i32, falls: i32, hits: i32, flown: i32,         // done: the step it crossed the line
+    mind: i32, plan: i32, lane: f64, luck: f64, wait: i32      // of the rivals; mind -1: a person
+}
+struct Race { road: *Road, cart: [CARTS]Cart, n: i32, step: i32, hard: i32, wind: f64, gusty: bool, goal: f64, rng: Rng, tale: [48]Tale, tales: i32, left: i32 }
+// How somebody drives. fast: of what the grip allows; edge: m away from the best line; bold: brakes so much later; drift: from which speed over the limit he slides,
+// true_: how well he meets the white flame; cuts: how often he takes a short cut; low: keeps low on straights; dodge: goes round others
+struct Mind { name: str, fast: f64, edge: f64, bold: f64, drift: f64, true_: f64, cuts: f64, low: f64, dodge: f64 }
+const DRIVERS: [6]Mind = [
+    Mind { name: "Nan Quill", fast: 0.93, edge: 0.0, bold: 0.92, drift: 9.0, true_: 0.4, cuts: 0.0, low: 1.0, dodge: 0.2 },        // an armchair, never in a hurry, never wrong
+    Mind { name: "Olm the baker", fast: 0.98, edge: 0.9, bold: 1.12, drift: 1.10, true_: 0.55, cuts: 0.3, low: 1.0, dodge: 1.0 },   // brakes too late and laughs about it
+    Mind { name: "Tilda Soot", fast: 0.95, edge: -0.4, bold: 1.0, drift: 0.90, true_: 0.85, cuts: 1.0, low: 0.8, dodge: 1.0 },      // slides wherever she can, knows each short cut
+    Mind { name: "Professor Pell", fast: 1.0, edge: 0.0, bold: 1.0, drift: 1.0, true_: 0.7, cuts: 0.0, low: 1.0, dodge: 0.7 },      // drives what he has calculated
+    Mind { name: "The moth", fast: 1.02, edge: 0.0, bold: 1.04, drift: 0.94, true_: 1.0, cuts: 1.0, low: 1.0, dodge: 1.0 },         // the scripted run that gold is measured by
+    Mind { name: "A beginner", fast: 0.72, edge: 0.5, bold: 0.8, drift: 9.0, true_: 0.0, cuts: 0.0, low: 0.0, dodge: 0.0 }          // the one for bronze
+];
+const _SKILL: [3]f64 = [0.86, 0.94, 1.0];                      // three difficulties: only how well the rivals drive
+
+fn _tell(r: *Race, kind: Tell, who: i32, much: f64) { if r.tales < 48 { r.tale[r.tales] = Tale { kind: kind, who: who, much: much }; r.tales++; } }
+// people: how many of the first carts are driven by keys from outside; the others get the rivals' minds.
+fn race_begin(r: *Race, road: *Road, n: i32, people: i32, hard: i32, seed: u32) {
+    memfill(r, 0, sizeof(Race)); r.road = road; r.n = max(1, min(CARTS, n)); r.hard = max(0, min(2, hard)); r.rng = rng_new(seed); r.goal = road.long - 40; r.left = r.n;
+    for i in 0..road.way[0].n { if road.way[0].b[i].ml < -12 { r.gusty = true; } }
+    for i in 0..r.n {
+        let c = &r.cart[i]; let spot = r.n == 1 ? 2 : i < people ? r.n - 1 - (people - 1 - i) : i - people;       // people start at the back
+        c.mind = i < people ? -1 : i - people; c.luck = r.rng.range(-1, 1); c.plan = -1;
+        let k = 10 - spot * 2; let b = &road.way[0].b[k]; let d = r.n == 1 ? 0.0 : (spot & 1 == 0 ? -1.0 : 1.0) * min(2.0, b.half - 1.2);
+        c.x = b.x + b.dz * d; c.z = b.z - b.dx * d; c.yaw = gm_atan2(b.dx, b.dz); c.at.i = k; _stand(r, c); c.y = c.high; c.place = spot + 1;
+    }
+}
+fn race_steer(k: i32) -> i32 { let s = k & 15; return s > 7 ? s - 16 : s; }
+fn race_keys(steer: i32, more: i32) -> i32 { return max(-7, min(7, steer)) & 15 | more; }
+fn race_white(c: *Cart) -> bool { return c.slide != 0 && c.flame >= WHITE && c.flame < SPENT; }
+fn _none(e: i32) -> bool { return e == Edge.Cliff || e == Edge.Bare; }
+
+// Where the cart is on the road, how high the ground is and how it slopes.
+fn _stand(r: *Race, c: *Cart) {
+    let road = r.road; road_find(&road.way[c.at.way], c.at.i, c.x, c.z, &c.at);
+    if road.ways > 1 {                                         // is another way closer?
+        let mine = max(0.0, road_beside(&road.way[c.at.way], &c.at)); var best = mine - 0.6; let from = c.at.way; let i = c.at.i;
+        for w in 0..road.ways {
+            if w == from { continue; }
+            var s = Spot { way: w }; let cut = &road.way[from == 0 ? w : from]; let k = from == 0 ? i : cut.from + (cut.to - cut.from) * i / (cut.n - 1);
+            if from != 0 && w != 0 { continue; }
+            let start = abs(k - cut.from) <= 9; let end = abs(k - cut.to) <= 9; if !start && !end { continue; }
+            s.i = from == 0 ? (start ? min(cut.n - 2, max(0, k - cut.from)) : max(0, cut.n - 2 - max(0, cut.to - k))) : (start ? cut.from + i : cut.to - (cut.n - 1 - i));
+            road_find(&road.way[w], s.i, c.x, c.z, &s);
+            if w != 0 && (s.i == 0 && s.t == 0 || s.i == road.way[w].n - 2 && s.t == 1) { continue; }
+            let there = max(0.0, road_beside(&road.way[w], &s)); if there < best || (mine > 0 && there == 0) { best = there; c.at = s; }
+        }
+    }
+    let way = &road.way[c.at.way]; let a = &way.b[c.at.i]; let b = &way.b[c.at.i + 1]; let d = c.at.d;
+    let ya = a.y + road_side(a, d); let yb = b.y + road_side(b, d); c.high = ya + (yb - ya) * c.at.t; c.along = (yb - ya) / STEP;
+    let beside = road_beside(way, &c.at); c.across = beside < 0 ? a.lean : 0.0; let e = d < 0 ? a.el : a.er;
+    c.soil = beside < 0.3 || e == Edge.Wall || e == Edge.Rail || e == Edge.House || e == Edge.Bare || e == Edge.Rock ? a.soil : e == Edge.Drift ? Soil.Deep : road.verge;
+    c.m = road_m(road, &c.at);
+}
+fn _over(r: *Race, c: *Cart) -> f64 { return road_beyond(&r.road.way[c.at.way], &c.at); }
+
+fn _roll(r: *Race, who: i32) {
+    let c = &r.cart[who]; let dt = 1 / 60.0; let k = c.keys; let hit = k & ~c.was; c.was = k;
+    if c.gone > 0 { _carried(r, c, who); return; }
+    let low = (k & Press.Low) != 0; let brake = (k & Press.Brake) != 0; let want = race_steer(k) / 7.0;
+    let rate = (want * c.steer <= 0 ? 9.0 : 5.0) * dt; c.steer += clamp(want - c.steer, -rate, rate);
+    let feel = &FEEL[c.soil]; let v = sqrt(c.vx * c.vx + c.vz * c.vz);
+    c.squat += ((brake && c.air == 0 ? 0.55 : low ? -0.25 : 0.0) - c.squat) * dt * 7;
+    if c.push > 0 { c.push--; }
+    c.slip = 0; c.rough = c.air > 0 ? 0.0 : feel.shake * min(1.0, v / 12);
+    if c.air == 0 {
+        let a = &r.road.way[c.at.way].b[c.at.i]; let grip = feel.grip * GRAV;
+        // the slope pulls, along the road and across it
+        c.vx -= GRAV * (a.dx * c.along + a.dz * c.across) * dt; c.vz -= GRAV * (a.dz * c.along - a.dx * c.across) * dt;
+        if r.wind != 0 && !a.tube && a.el != Edge.Wall && a.el != Edge.House { c.vx += a.dz * r.wind * dt; c.vz -= a.dx * r.wind * dt; }
+        // a drift begins with a hop
+        if c.slide == 0 && (hit & Press.Slide) != 0 && abs(want) > 0.25 && v > 6.5 && c.fell == 0 { c.slide = want < 0 ? -1 : 1; c.flame = 0; c.vy = max(c.vy, 0.0) + 1.3; c.air = 1; c.y += 0.02; _tell(r, Tell.Hop, who, v); }
+        if c.slide != 0 {
+            let into = c.steer * c.slide;                      // 1: into the bend, -1: against it
+            if (k & Press.Slide) == 0 || v < 4.5 {
+                let f = c.flame; if v >= 4.5 { if f >= WHITE && f < SPENT { c.push = max(c.push, 54); c.whites++; _tell(r, Tell.Push, who, 1); } else if f >= 0.45 && f < WHITE { c.push = max(c.push, 20); _tell(r, Tell.Push, who, 0.4); } }
+                c.kicked = 16; c.slide = 0; c.flame = 0;
+            } else {
+                let turn = c.slide * min(grip * (0.95 + 0.45 * into) / max(v, 4), v / 7.5) * dt; let s = gm_sin(turn); let q = gm_cos(turn);      // the way turns, and the cart looks further in
+                let vx = c.vx * q + c.vz * s; c.vz = c.vz * q - c.vx * s; c.vx = vx;
+                let scrub = 1 - (0.55 + 0.75 * max(into, 0.0)) * dt / max(v, 4); c.vx *= scrub; c.vz *= scrub;
+                let aim = gm_atan2(c.vx, c.vz) + c.slide * (0.40 + 0.15 * into); c.spin = turn_to(c.yaw, aim) * 9; c.yaw += c.spin * dt; c.slip = 5 + into * 2;
+                let was = c.flame; c.flame += dt * (0.62 + 0.24 * into) * clamp(v / 14, 0.6, 1.15);
+                if was < WHITE && c.flame >= WHITE { _tell(r, Tell.White, who, 0); }
+                if was < SPENT && c.flame >= SPENT { _tell(r, Tell.Out, who, 0); c.flame = 0.12; }
+            }
+        }
+        if c.slide == 0 {
+            if c.kicked > 0 { c.kicked--; let turn = turn_to(gm_atan2(c.vx, c.vz), c.yaw) * 0.10; let s = gm_sin(turn); let q = gm_cos(turn); let vx = c.vx * q + c.vz * s; c.vz = c.vz * q - c.vx * s; c.vx = vx; c.yaw -= turn * 0.8; }
+            let front = 1 + 0.45 * c.squat; let rear = 1 - 0.55 * max(0.0, c.squat) - 0.15 * min(0.0, c.squat); let ahead = c.vx * gm_sin(c.yaw) + c.vz * gm_cos(c.yaw);
+            let turn = c.steer * clamp(ahead * 0.19, -0.5, grip * front * 1.04 / max(v, 3)); c.spin += (turn - c.spin) * min(1.0, dt * 9); c.yaw += c.spin * dt;
+            let fx = gm_sin(c.yaw); let fz = gm_cos(c.yaw); let side = c.vx * fz - c.vz * fx; let most = grip * rear * dt; let pull = clamp(-side, -most, most); c.vx += fz * pull; c.vz -= fx * pull; c.slip = abs(side);
+        }
+        // along: rolling, air, brakes, feet on the ground, and the push of the lantern
+        let fx = gm_sin(c.yaw); let fz = gm_cos(c.yaw); let ahead = c.vx * fx + c.vz * fz; let vv = max(0.01, sqrt(c.vx * c.vx + c.vz * c.vz)); let deep = c.push > 0 && feel.roll > 0.05 ? 0.4 : 1.0;
+        var hold = feel.roll * GRAV * deep + (c.push > 0 ? 0.0 : AIR * (low ? 0.80 : 1.0) * (1 - 0.42 * c.tow) * vv * vv);
+        if brake && c.slide == 0 { hold += 9.5 * feel.grip; }
+        if c.done > 0 { hold += 5; }
+        let less = max(0.0, 1 - hold * dt / vv); if r.step >= GO || c.done > 0 { c.vx *= less; c.vz *= less; }
+        var go = 0.0; if c.push > 0 { go += 7.0; }
+        if !brake && c.done == 0 && ahead < (low ? 8.0 : 4.5) { go += 3.4 * (1 - max(ahead, 0.0) / 9); }
+        if brake && ahead < 0.6 && c.done == 0 { go -= 14; if ahead < -2 { go = 0; } }                                  // backwards, out of a hedge
+        c.vx += fx * go * dt; c.vz += fz * go * dt;
+    } else {
+        c.spin += (c.steer * 0.7 - c.spin) * dt * 4; c.yaw += c.spin * dt; let less = 1 - AIR * 0.6 * v * dt; c.vx *= less; c.vz *= less; c.flown++;
+    }
+    // on
+    let from = c.y; c.x += c.vx * dt; c.z += c.vz * dt; c.vy -= GRAV * dt; c.y += c.vy * dt; _stand(r, c);
+    let e = _over(r, c); let way = &r.road.way[c.at.way]; let a = &way.b[c.at.i]; let edge = c.at.d < 0 ? a.el : a.er;
+    if e > 0 && !_none(edge) && c.fell == 0 {                  // against the edge
+        let s = c.at.d < 0 ? -1.0 : 1.0; let nx = a.dz * s; let nz = -a.dx * s; let out = c.vx * nx + c.vz * nz; c.x -= nx * e; c.z -= nz * e;
+        if out > 0 {
+            let soft = edge == Edge.Hedge || edge == Edge.Open || edge == Edge.Drift; c.vx -= nx * out * (soft ? 1.1 : 1.3); c.vz -= nz * out * (soft ? 1.1 : 1.3);
+            let less = 1 - min(0.5, out * (soft ? 0.030 : 0.042)); c.vx *= less; c.vz *= less; let along = gm_atan2(a.dx, a.dz); if abs(turn_to(c.yaw, along)) < 1.6 { c.yaw += turn_to(c.yaw, along) * min(0.35, 0.05 + out * 0.03); }
+            if out > 1.6 { _tell(r, Tell.Hit, who, out); c.hits++; if out > 3.5 { c.slide = 0; c.flame = 0; c.push = 0; } }
+        }
+        _stand(r, c);
+    }
+    let lost = e > 0.1 && _none(edge) || c.fell > 0;
+    if lost { if c.fell == 0 { _tell(r, Tell.Fall, who, v); } c.fell++; c.air++; if c.fell > 80 || c.y < c.high - 9 { _lift(r, c, who); } return; }
+    if c.air > 0 || c.y > c.high + 0.07 {
+        c.air++;
+        if c.y <= c.high {
+            let hard = c.along * (c.vx * a.dx + c.vz * a.dz) - c.vy; c.y = c.high; c.vy = 0;
+            if c.air > 14 { let off = abs(turn_to(c.yaw, gm_atan2(c.vx, c.vz))); _tell(r, Tell.Land, who, hard); if c.air > 24 && c.slide == 0 { if off < 0.22 { c.push = max(c.push, 14); } else { c.vx *= 0.93; c.vz *= 0.93; } } }
+            c.air = 0;
+        }
+    } else { c.vy = (c.high - from) / dt; c.vy = clamp(c.vy, -12, 12); c.y = c.high; }
+}
+fn _lift(r: *Race, c: *Cart, who: i32) {                       // somebody large and soft carries it back
+    c.gone = 96; c.falls++; c.slide = 0; c.flame = 0; c.push = 0; c.fx = c.x; c.fy = c.y; c.fz = c.z; c.vx = 0; c.vy = 0; c.vz = 0; _tell(r, Tell.Back, who, 0);
+}
+fn _carried(r: *Race, c: *Cart, who: i32) {
+    c.gone--; let way = &r.road.way[c.at.way]; var i = min(way.n - 3, c.at.i); while i > 0 && c.at.way == 0 && _none(way.b[i].el) && _none(way.b[i].er) && way.b[i].up > 0.1 { i--; }
+    let b = &way.b[i]; let t = 1 - max(0, c.gone - 20) / 76.0; let s = t * t * (3 - 2 * t); let y = b.y + road_side(b, 0);
+    c.x = c.fx + (b.x - c.fx) * s; c.z = c.fz + (b.z - c.fz) * s; c.y = c.fy + (y - c.fy) * s + gm_sin(t * PI) * 3 + (c.gone > 20 ? 1.4 : c.gone * 0.07); c.yaw += turn_to(c.yaw, gm_atan2(b.dx, b.dz)) * 0.12; c.spin = 0; c.steer = 0;
+    if c.gone == 0 { c.at.i = i; c.x = b.x; c.z = b.z; _stand(r, c); c.y = c.high; c.vy = 0; c.air = 0; c.fell = 0; c.vx = b.dx * 7; c.vz = b.dz * 7; }
+}
+fn _meet(r: *Race) {                                           // carts against each other, and the thin air behind them
+    for i in 0..r.n { let a = &r.cart[i]; var tow = 0.0; let fx = gm_sin(a.yaw); let fz = gm_cos(a.yaw);
+        for j in 0..r.n {
+            if i == j { continue; }
+            let b = &r.cart[j]; let dx = b.x - a.x; let dz = b.z - a.z; let dy = b.y - a.y; if abs(dy) > 1.6 || a.gone > 0 || b.gone > 0 { continue; }
+            let d2 = dx * dx + dz * dz; if d2 > 256 { continue; }
+            let along = dx * fx + dz * fz; let beside = abs(dx * fz - dz * fx); if along > 2 && along < 15 && beside < 0.8 + along * 0.07 && b.vx * fx + b.vz * fz > 9 { tow = 1; }
+            if j > i && d2 < 1.75 * 1.75 {
+                let d = max(0.05, sqrt(d2)); let nx = dx / d; let nz = dz / d; let push = (1.75 - d) / 2; a.x -= nx * push; a.z -= nz * push; b.x += nx * push; b.z += nz * push;
+                let rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz;
+                if rel < 0 { let k = rel * 0.68; a.vx += nx * k; a.vz += nz * k; b.vx -= nx * k; b.vz -= nz * k; if rel < -1.2 { _tell(r, Tell.Knock, i, -rel); } }
+            }
+        }
+        a.tow += (tow - a.tow) * (tow > a.tow ? 0.035 : 0.012);
+    }
+}
+// One step; keys: a byte for each cart that a person drives. The others think for themselves.
+fn race_step(r: *Race, keys: []i32) {
+    r.step++;
+    if r.step < GO {                                           // waiting; who pushes off just in time gets away better, who is too early stumbles
+        for i in 0..r.n { let c = &r.cart[i]; let k = c.mind < 0 && i < keys.len ? keys[i] : 0; if (k & Press.Low) != 0 { c.early++; } else { c.early = 0; } c.was = k; }
+        return;
+    }
+    if r.step == GO { _tell(r, Tell.Go, 0, 0); for i in 0..r.n { let c = &r.cart[i]; let good = c.mind < 0 ? c.early > 0 && c.early < 22 : r.rng.unit() < 0.25 + 0.2 * r.hard; if good { c.push = 34; _tell(r, Tell.Push, i, 0.6); } else if c.early >= 60 { c.wait = 40; _tell(r, Tell.Early, i, 0); } } }
+    r.wind = 0; if r.gusty { let t = (r.step - GO) / 60.0; let g = gm_sin(t * 0.9) + gm_sin(t * 0.53 + 1.7) * 0.8; r.wind = g > 0.55 ? (g - 0.55) * 5.5 : g < -1.1 ? (g + 1.1) * 3.5 : 0.0; }
+    for i in 0..r.n {
+        let c = &r.cart[i]; var k = c.mind < 0 && c.done == 0 ? (i < keys.len ? keys[i] & 127 : 0) : race_think(r, i); if c.wait > 0 && c.mind < 0 { c.wait--; k = Press.Brake; }
+        c.keys = k; _roll(r, i);
+    }
+    _meet(r);
+    for i in 0..r.n { let c = &r.cart[i]; if c.done == 0 && c.m >= r.goal { c.done = r.step - GO; r.left--; _tell(r, Tell.Goal, i, c.done); } }
+    for i in 0..r.n { let c = &r.cart[i]; var p = 1; for j in 0..r.n { let o = &r.cart[j]; if j != i && (o.done > 0 ? c.done == 0 || o.done < c.done || o.done == c.done && j < i : c.done == 0 && (o.m > c.m || o.m == c.m && j < i)) { p++; } } c.place = p; }
+}
+fn race_sum(r: *Race) -> u32 { var s: u32 = 2166136261; for i in 0..r.n { let c = &r.cart[i]; for v in [c.x, c.y, c.z, c.vx, c.vz, c.yaw, c.flame, c.m] { s = _mix(s, v); } } return s; }
+fn _mix(sum: u32, v: f64) -> u32 { let w = slice_of((&v) as *u32, 2); return ((sum ^ w[0]) * 16777619 ^ w[1]) * 16777619; }
+
+// ---- the rivals ------------------------------------------------------------------------------------------------------------------------------
+// They see the road ahead as a person does, and press the same keys.
+fn race_think(r: *Race, who: i32) -> i32 {
+    let c = &r.cart[who]; let road = r.road; let own = c.mind < 0; let mind = &DRIVERS[own ? 0 : min(5, c.mind)]; let skill = own ? 0.8 : c.mind >= 4 ? 1.0 : _SKILL[r.hard]; let way = &road.way[c.at.way];
+    let v = sqrt(c.vx * c.vx + c.vz * c.vz); var more = 0; if c.gone > 0 { return 0; }
+    // a short cut ahead?
+    if c.at.way == 0 { for w in 1..road.ways { let q = &road.way[w]; let far = q.from - c.at.i; if far == 14 || (far < 14 && far > 0 && c.plan / 8 != w) { c.plan = w * 8 + (r.rng.unit() < mind.cuts * (0.55 + 0.2 * r.hard) || mind.cuts >= 1 && c.mind >= 4 ? 1 : 0); } } }
+    let cut = c.at.way == 0 && c.plan >= 8 && c.plan & 1 == 1 && c.at.i >= road.way[c.plan / 8].from - 5 && c.at.i < road.way[c.plan / 8].from + 8 ? c.plan / 8 : 0;
+    // the place to steer for
+    let ahead = 3.2 + v * (c.slide != 0 ? 0.40 : 0.36); var tx = 0.0; var tz = 0.0; var limit = 60.0;
+    if cut > 0 || c.at.way != 0 {
+        let q = &road.way[cut > 0 ? cut : c.at.way]; var i = cut > 0 ? max(0, c.at.i - q.from) : c.at.i; i += (ahead / STEP) as i32; 
+        if i >= q.n { let m = &road.way[0].b[min(road.way[0].n - 1, q.to + i - q.n + 1)]; tx = m.x; tz = m.z; } else { tx = q.b[i].x; tz = q.b[i].z; }
+        var turn = 0.0; for k in 0..10 { turn = max(turn, abs(q.b[max(0, min(q.n - 1, i - 2 + k))].bend)); } limit = sqrt(FEEL[q.b[min(q.n - 1, i)].soil].grip * GRAV / max(turn, 0.002)) * 1.05;
+    } else {
+        let k = c.at.i + c.at.t + ahead / STEP; let i = max(0, min(way.n - 2, k as i32)); let t = clamp(k - i, 0, 1); let a = &way.b[i]; let b = &way.b[i + 1];
+        var lane = mind.edge * (a.bend > 0.01 ? -1 : a.bend < -0.01 ? 1 : 0) + c.luck * 0.5;
+        // round somebody slower
+        for j in 0..r.n { let o = &r.cart[j]; if j == who || o.gone > 0 { continue; } let dm = o.m - c.m; if dm > 0.5 && dm < 9 && abs(o.at.d - c.at.d) < 1.9 && sqrt(o.vx * o.vx + o.vz * o.vz) < v + 0.3 { lane += (c.at.d >= o.at.d ? 2.2 : -2.2) * mind.dodge; } }
+        c.lane += (lane - c.lane) * 0.05; let room = max(0.3, min(a.half, b.half) - 1.0); let d = clamp(road.line[i] + (road.line[i + 1] - road.line[i]) * t + c.lane, -room, room);
+        tx = a.x + (b.x - a.x) * t + a.dz * d; tz = a.z + (b.z - a.z) * t - a.dx * d; limit = road.fast[max(0, min(way.n - 1, c.at.i + (v * 0.10) as i32))];
+    }
+    limit *= mind.fast * skill; let to = turn_to(gm_atan2(c.vx, c.vz), gm_atan2(tx - c.x, tz - c.z)); let head = turn_to(c.yaw, gm_atan2(tx - c.x, tz - c.z));
+    // how much the road turns in the next few metres, and at which place it is tightest
+    var sum = 0.0; var tight = 0.0; let reach = (4 + v * 0.55) as i32; if c.at.way == 0 { for k in 1..reach { let b = &way.b[min(way.n - 1, c.at.i + k)]; sum += b.bend * STEP; tight = max(tight, abs(b.bend)); } }
+    var steer = 0.0; let grip = FEEL[c.soil].grip * GRAV;
+    if c.slide != 0 {
+        let turn = 2 * gm_sin(clamp(to, -1.4, 1.4)) * v / ahead * c.slide; let into = clamp((turn * max(v, 4) / grip - 0.95) / 0.45, -1, 1); steer = into * c.slide; more = Press.Slide;
+        let true_ = own ? 0.5 : mind.true_ * (0.7 + 0.15 * r.hard); let aim = WHITE + 0.06 + (1 - true_) * c.luck * 0.35; let ends = abs(sum) < 0.16 && into < 0.3;
+        if c.flame > aim && c.flame < SPENT || c.flame > 0.5 && ends && c.flame < WHITE - 0.25 || c.flame <= 0.5 && ends && into < -0.7 { more = 0; c.luck = r.rng.range(-1, 1); c.wait = 10; }
+        return race_keys(rint(steer * 7) as i32, more);
+    }
+    if c.wait > 0 { c.wait--; }
+    steer = clamp(2 * gm_sin(clamp(head, -1.4, 1.4)) / ahead / max(0.02, min(0.19, grip / max(v * v, 9))), -1, 1);
+    let limit_now = limit * (mind.bold > 1 ? mind.bold : 1.0);
+    let wants = mind.drift < 5 && c.at.way == 0 && cut == 0 && abs(sum) > 0.75 && tight > 0.02 && v > 8 && v > sqrt(grip / max(tight, 0.001)) * mind.drift * 0.92 && c.wait == 0 && way.b[c.at.i].bend * sum > 0 && abs(way.b[min(way.n - 1, c.at.i + 2)].bend) > 0.012;
+    if wants && steer * sum > 0 { return race_keys(sum > 0 ? 7 : -7, Press.Slide); }
+    if v > limit_now * (mind.drift < 5 && abs(sum) > 0.75 ? 1.17 : 1.0) + 0.3 && v > 5 { more |= Press.Brake; } else if abs(steer) < 0.75 && c.done == 0 && mind.low > 0.5 { more |= Press.Low; }
+    return race_keys(rint(steer * 7) as i32, more);
+}
