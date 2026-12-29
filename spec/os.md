@@ -180,6 +180,7 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 68 | `file_watch(slot, path, len)` | FILES comes when something in this directory changes; four slots |
 | 69 | `desk_set(n, win)` | workspaces 0–2: n -1 asks → the shown one \| their number << 8; n, 0 shows it; n, win takes a window there |
 | 70 | `sound(voice, wave, volume, freq16)` | |
+| 95 | `theme_get(out: *[40]u32)` / `theme_set(t)` | the colours of all windows, places `Tint` in `lib/sys_types.tlw` → 1, or 0 if nobody has chosen any. Setting them sends THEME to every window. `lib/theme.tlw` works them out, the desktop sets them |
 | 90 | `pcm_open(rate, kind)` | → a stream of samples (port 0x65), -9 = all are taken. It ends with the program |
 | 91 | `pcm_write(stream, ptr, bytes)` | plays them after what waits already → bytes taken, all or 0 |
 | 92 | `pcm_level(stream, volume, place)` | 0–255 each, 128 = middle |
@@ -224,7 +225,8 @@ close the window), 8 RESIZE (x,y = new size; the surface was replaced), 9 FOCUS,
 11 TIMER, 12 NET (x = connection), 13 PAINT (redraw everything), 14 MOUSE_LEAVE, 15 DROP_FILE (files wait at `drop_next`; x, y = where they were dropped, -1 if chosen),
 16 WINDOWS (sent to docks: the window list changed), 17 PIPE (x = handle: data or end arrived on a
 pipe this process reads), 18 NOTE (to docks: a message waits), 19 FILES (x = slot of `file_watch`),
-20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed).
+20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed),
+21 THEME (the colours of the windows changed: ask for them with `theme_get` and draw everything).
 Coordinates are relative to the window's surface. Mouse events keep coming to a window
 while a button pressed inside it is held.
 
