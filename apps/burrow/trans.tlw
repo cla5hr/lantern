@@ -2,8 +2,9 @@
 // around us translates once more. hart.tlw interprets everything else and comes here when a place is hot.
 //
 // One piece ("region") is all that can be reached from its first instruction by branches and jumps, up to MOST instructions;
-// calls, returns and what is rare lead out of it. It becomes one function fn(h: *Hart) -> i32 that uses no stack and calls nobody:
+// what is rare leads out of it. It becomes one function fn(h: *Hart) -> i32 that uses no stack and calls nobody:
 //
+//   calls of small functions are followed, too, and a return compares where it leads to with the places after them
 //   the registers that the guest uses most live in ours from beginning to end, the others stay in h.x
 //   an access to memory adds and compares once; accesses near the same register in one row share that (_near)
 //   whatever is not plain memory, and every fault, leaves with 1: the interpreter does that instruction. So a trap is always exact
@@ -14,6 +15,9 @@
 import "apps/burrow/hart.tlw";
 
 const MOST = 400;                                // instructions in a region
+const CALLS = 12;                                // calls it follows
+const SMALL = 64;                                // instructions of a function that is taken into the region of who calls it
+const RETURN: u32 = 0x8067;
 const _PAGES = 8;                                // pages it may touch
 const _ROOM = 3 << 20;                           // bytes of translations; then we begin anew
 const _CHUNK = 262144;
@@ -31,6 +35,7 @@ struct _Block { pc: u32, n: i32, end: _K, loop_: bool, heavy: i32, at: i32 }    
 const _END = -1000000;
 struct _Fix { at: i32, to: i32 }                 // the branch at `at` goes to block `to`, or to way out ~to, or to what they all end with
 struct _Out { pc: u32, one: i32, back: i32, at: i32 }                              // one: what _spin (hart.tlw) gives back; back: instructions counted too many
+struct _Call { to: u32, back: u32 }              // a call that the region follows, and where it comes back to
 struct _Region { pc: u32, at: i32, pages: [_PAGES]i32, n: i32 }
 struct Trans {
     regions: Vec<_Region>, copies: []*u8, used: Vec<i32>,                          // copies: of pages; used: which have one
@@ -39,6 +44,7 @@ struct Trans {
 }
 var _t: *Trans; var _h: *Hart;
 var _o: Vec<u32>; var _fix: Vec<_Fix>; var _outs: Vec<_Out>; var _bl: Vec<_Block>; var _todo: Vec<u32>;
+var _calls: Vec<_Call>;
 var _seen: [2048]u32; var _seen_n: i32;          // a table of the instructions found: address | 1 if a block begins there
 var _pages: [_PAGES]i32; var _npages: i32;
 var _use: [32]i32; var _written: u32; var _reg: [32]u8; var _own: i32;               // how much a register is used, where it lives (0: in h.x), how many of the pool
@@ -80,7 +86,7 @@ fn _kind(w: u32, pc: u32) -> _K {
         0x2F => { let k = (w >> 27) as i32; return f == 2 && (k < 5 && (k != 2 || (w >> 20 & 31) == 0) || k > 4 && (k & 3) == 0) ? _K.Plain : _K.Hard; }
         0x33 => return h7 < 2 || h7 == 32 && (f == 0 || f == 5) ? _K.Plain : _K.Hard,
         0x63 => return f == 2 || f == 3 || (_target(w, pc) & 3) != 0 ? _K.Hard : _K.Branch,
-        0x67 => return _K.Away,                  // JALR does not look at its bits 12 to 14 here, as in the interpreter
+        0x67 => return f != 0 ? _K.Hard : _K.Away,
         0x6F => return (_target(w, pc) & 3) != 0 ? _K.Hard : _K.Jump,
         0x73 => {
             let n = (w >> 20) as i32; let rs = (w >> 15 & 31) as i32;
@@ -98,10 +104,33 @@ fn _page_ok(pc: u32) -> bool {
     _pages[_npages] = k; _npages++;
     return true;
 }
+// Is there a function at pc that has, with all it calls, at most SMALL instructions?
+fn _small(pc: u32) -> bool {
+    var way: [8]u32; var n = 1; var past: [SMALL]u32; var k = 0; way[0] = pc;
+    while n > 0 {
+        n--; var at = way[n];
+        loop {
+            var old = false; for i in 0..k { if past[i] == at { old = true; } }
+            if old { break; }
+            if k == SMALL || at - RAM_AT >= _h.size { return false; }
+            past[k] = at; k++;
+            let w = _insn(at);
+            match _kind(w, at) {
+                _K.Hard => break,
+                _K.Away => { if w != RETURN { return false; } break; }
+                _K.Jump => { if (w >> 7 & 31) != 0 { if n == 8 { return false; } way[n] = at + 4; n++; } at = _target(w, at); continue; }
+                _K.Branch => { if n == 8 { return false; } way[n] = _target(w, at); n++; }
+                else => {}
+            }
+            at += 4;
+        }
+    }
+    return true;
+}
 fn _leader(pc: u32) { if !_starts(pc) { _mark(pc, 1); _todo.push(pc); } }
 fn _find(entry: u32) {
     for &s in _seen[..] { *s = 0; }
-    _npages = 0; _todo.clear(); _bl.clear();
+    _npages = 0; _todo.clear(); _bl.clear(); _calls.clear();
     var n = 0; var starts: Vec<u32>;
     _leader(entry);
     for var i = 0; i < _todo.len; i++ {          // in the order of the ways, the nearest first
@@ -112,7 +141,11 @@ fn _find(entry: u32) {
             if k == _K.Hard { break; }
             _mark(pc, 2); n++;
             if k == _K.Branch { _leader(pc + 4); _leader(_target(w, pc)); break; }
-            if k == _K.Jump { if (w >> 7 & 31) == 0 { _leader(_target(w, pc)); } break; }
+            if k == _K.Jump {
+                let to = _target(w, pc); let d = w >> 7 & 31;
+                if d == 0 { _leader(to); } else if d == 1 && _calls.len < CALLS && _small(to) { _calls.push(_Call { to: to, back: pc + 4 }); _leader(to); _leader(pc + 4); }
+                break;
+            }
             if k == _K.Away { break; }
             pc += 4;
         }
@@ -124,15 +157,22 @@ fn _find(entry: u32) {
         var pc = b.pc; b.end = _K.Plain;
         while _is_seen(pc) && (pc == b.pc || !_starts(pc)) { b.end = _kind(_insn(pc), pc); b.n++; pc += 4; if b.end != _K.Plain { break; } }
     }
-    for i in 0.._bl.len {                        // jumps backwards: what lies between is a loop
-        let b = _bl.at(i); let last = b.pc + ((b.n - 1) * 4) as u32;
+    for i in 0.._bl.len {                        // jumps backwards: what lies between is a loop. There is no way in circles without one
+        let b = _bl.at(i); let last = b.pc + ((b.n - 1) * 4) as u32; let w = _insn(last);
+        if b.end == _K.Away && w == RETURN { for c in _calls.items() { let k = _block_at(c.back); if k >= 0 && c.back <= last && _back_from(last, &c, entry) { _bl.at(k).loop_ = true; } } }
         if b.end != _K.Branch && b.end != _K.Jump { continue; }
-        let to = _target(_insn(last), last);
-        if to > last || b.end == _K.Jump && (_insn(last) >> 7 & 31) != 0 { continue; }
+        let to = _target(w, last); if to > last { continue; }
         let k = _block_at(to); if k < 0 { continue; }
         _bl.at(k).loop_ = true;
+        if b.end == _K.Jump && (w >> 7 & 31) != 0 { continue; }
         for j in k..=i { let x = _bl.at(j); if x.heavy < 512 { x.heavy *= 8; } }
     }
+}
+// Can the return at pc be the one of call c? A guess: of the functions called here the one that begins last before it. It is compared when it runs.
+fn _back_from(pc: u32, c: *_Call, entry: u32) -> bool {
+    if c.to > pc || entry <= pc && entry > c.to { return false; }
+    for x in _calls.items() { if x.to <= pc && x.to > c.to { return false; } }
+    return true;
 }
 fn _before(a: *u32, b: *u32) -> bool { return *a < *b; }
 fn _block_at(pc: u32) -> i32 {
@@ -321,9 +361,10 @@ fn _write_all(entry: u32) {
             next = pc + 4;
         } else if b.end == _K.Jump {
             let w = _insn(pc); let d = (w >> 7 & 31) as i32; next = _target(w, pc);
-            if d != 0 { _is(d, pc + 4); _go(_way_out(next, 0, 0)); continue; }
+            if d != 0 { _is(d, pc + 4); }
         } else if b.end == _K.Away {
             let w = _insn(pc); let d = (w >> 7 & 31) as i32;
+            if w == RETURN { for c in _calls.items() { let k = _block_at(c.back); if k >= 0 && _back_from(pc, &c, entry) { let a = _r(1, _T); _const(_U, c.back); _if(_W.Beq, a, _U, k); } } }
             _abc(_W.Addi, _T, _r((w >> 15 & 31) as i32, _T), w as i32 >> 20); _abc(_W.Andi, _T, _T, -2); _abc(_W.Andi, _U, _T, 3); _if(_W.Bne, _U, 0, _way_out(pc, 1, 1));
             if d != 0 { if _reg[d] != 0 { _const(_reg[d], pc + 4); } else { _const(_U, pc + 4); _abc(_W.Sw, _U, _H, d * 4); } }
             _go(_END); continue;

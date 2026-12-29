@@ -75,7 +75,7 @@ P.exec = function () {
     case 0x37: r = w & 0xfffff000; break;
     case 0x17: r = pc + (w & 0xfffff000); break;
     case 0x6f: t = ((w | 0) >> 31 << 20) | (w & 0xff000) | (w >>> 20 & 1) << 11 | (w >>> 21 & 0x3ff) << 1; r = next; next = jump(pc + t); break;
-    case 0x67: r = next; next = jump((a + imm) & ~1); break;
+    case 0x67: if (f3) throw new Trap(2, w); r = next; next = jump((a + imm) & ~1); break;
     case 0x63:
       switch (f3) { case 0: t = a === b; break; case 1: t = a !== b; break; case 4: t = a < b; break; case 5: t = a >= b; break; case 6: t = (a >>> 0) < (b >>> 0); break; case 7: t = (a >>> 0) >= (b >>> 0); break; default: throw new Trap(2, w); }
       if (t) next = jump(pc + (((w | 0) >> 31 << 12) | (w >>> 7 & 1) << 11 | (w >>> 25 & 63) << 5 | (w >>> 8 & 15) << 1));
