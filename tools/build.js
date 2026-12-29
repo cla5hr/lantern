@@ -24,8 +24,9 @@ function programs() {
 function fresh(p, tools) { try { var m = JSON.parse(fs.readFileSync(p.base + '.json', 'utf8')); return m.tools === tools && m.files.every(function (f) { return stamp(f.slice(0, f.indexOf(':'))) === f; }) && fs.existsSync(p.base + '.bin'); } catch (e) { return false; } }
 // Compiles one program into build/obj: .bin (kernel: raw parts; program: .lx) and .json (symbols, inputs).
 function one(p) {
-  var C = require('../toolchain/compile.js'), img = C.compile(p.src, { entry: p.entry }), tools = toolStamp();
-  var files = Array.from(new Set(img.files.concat(img.embeds || []))).map(stamp), bin, meta;
+  var C = require('../toolchain/compile.js'), img = C.compile(p.src, { entry: p.entry }), tools = toolStamp(), inside = [];
+  img.files.forEach(function (f) { fs.readFileSync(abs(f), 'utf8').replace(/\bembed\("([^"]+)"\)/g, function (m, e) { inside.push(e); }); });     // a file inside the program counts as well
+  var files = Array.from(new Set(img.files.concat(inside))).map(stamp), bin, meta;
   if (p.entry) {
     var r = C.relocate(img, 0x11000, 0x810000); bin = Buffer.concat([Buffer.from(r.code.buffer, r.code.byteOffset, r.code.byteLength), Buffer.from(r.data)]);
     meta = { codeBytes: r.code.byteLength, bss: img.bss, entry: img.entry };
@@ -59,9 +60,10 @@ function systemImage(files) { // files: [{path: 'apps/x.lx', data: Buffer}]
   files.slice().sort(function (a, b) { return a.path < b.path ? -1 : 1; }).forEach(function (f) { add(f.path, 1, f.data); });
   var at = 16 + ents.length * 32 + nameLen; at = (at + 511) & -512; var head = Buffer.alloc(at), parts = [head], start = at;
   head.writeUInt32LE(0x5359534C, 0); head.writeUInt32LE(ents.length, 4); head.writeUInt32LE(nameLen, 8); head.writeUInt32LE(start, 12);
+  var there = new Map(); // two names for the same data
   ents.forEach(function (e, i) {
-    var o = 16 + i * 32; [e.parent, e.no, e.nl, e.kind, e.data ? at : 0, e.data ? e.data.length : 0, now, 0].forEach(function (v, k) { head.writeInt32LE(v, o + k * 4); });
-    if (e.data) { parts.push(e.data); at += e.data.length; var pad = -at & 511; if (pad) { parts.push(Buffer.alloc(pad)); at += pad; } }
+    var o = 16 + i * 32, old = there.get(e.data); [e.parent, e.no, e.nl, e.kind, e.data ? old || at : 0, e.data ? e.data.length : 0, now, 0].forEach(function (v, k) { head.writeInt32LE(v, o + k * 4); });
+    if (e.data && !old) { there.set(e.data, at); parts.push(e.data); at += e.data.length; var pad = -at & 511; if (pad) { parts.push(Buffer.alloc(pad)); at += pad; } }
   });
   Buffer.concat(names).copy(head, 16 + ents.length * 32);
   return Buffer.concat(parts);
@@ -70,6 +72,7 @@ function walk(dir, pre, out) { if (fs.existsSync(dir)) fs.readdirSync(dir, { wit
 function load(all) { // what a host needs to start the machine
   var k = all[0], bin = fs.readFileSync(k.base + '.bin'), m = JSON.parse(fs.readFileSync(k.base + '.json', 'utf8')).meta;
   var files = all.slice(1).map(function (p) { return { path: p.dest, data: fs.readFileSync(p.base + '.bin') }; });
+  var py = files.filter(function (f) { return f.path === 'bin/python.lx'; })[0]; if (py) files.push({ path: 'bin/py.lx', data: py.data }); // its short name
   walk(abs('web'), 'web/', files); walk(abs('share'), 'share/', files);
   walk(abs('lib'), 'share/tallow/lib/', files); walk(abs('tlw'), 'share/tallow/tlw/', files); // the sources, for the compiler on the machine
   walk(abs('cc'), 'share/tallow/cc/', files);

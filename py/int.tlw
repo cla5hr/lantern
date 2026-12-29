@@ -1,0 +1,366 @@
+// Whole numbers of any size. Small ones (31 bits) are in the V itself, the others are an Int: sign and digits of 32 bits.
+// Multiplying goes digit by digit (Karatsuba for long ones), dividing sees the same memory as digits of 16 bits.
+import "py/text.tlw";
+
+struct Dg { p: *u32, n: i32, neg: bool, t: u32 }  // a number taken apart; n = 0: zero
+fn dg(v: V, d: *Dg) {                             // d must stay where it is: small numbers live in d.t
+    if small(v) { let i = iv(v); d.neg = i < 0; d.t = (i < 0 ? 0 - i : i) as u32; d.p = &d.t; d.n = i != 0 ? 1 : 0; return; }
+    if v.kind == K.Bool { d.t = v.aux; d.p = &d.t; d.n = v.aux; d.neg = false; return; }
+    let o = v as *Int;
+    d.p = (o + 1) as *u32; d.n = abs(o.n); d.neg = o.n < 0;
+}
+fn is_int(v: V) -> bool { return (v as i32 & 1) != 0 || v.kind == K.Int || v.kind == K.Bool; }
+fn int_v(i: i32) -> V {
+    if i << 1 >> 1 == i { return vi(i); }
+    let o = gc_alloc(K.Int, 16) as *Int;
+    o.o.ty = &ty_int; o.n = i < 0 ? -1 : 1; *((o + 1) as *u32) = (i < 0 ? 0 - i : i) as u32;
+    return o as V;
+}
+fn uint_v(u: u32) -> V {
+    if u < 0x40000000 { return vi(u as i32); }
+    let o = gc_alloc(K.Int, 16) as *Int;
+    o.o.ty = &ty_int; o.n = 1; *((o + 1) as *u32) = u;
+    return o as V;
+}
+fn long_v(lo: u32, hi: i32) -> V {                // a number of 64 bits with sign
+    if hi == lo as i32 >> 31 { return int_v(lo as i32); }
+    let o = int_new(2); let p = (o + 1) as *u32;
+    if hi < 0 { let l = 0 - lo; p[0] = l; p[1] = ~(hi as u32) + (l == 0 ? 1 : 0); } else { p[0] = lo; p[1] = hi as u32; }
+    return int_done(o, 2, hi < 0);
+}
+fn int_new(n: i32) -> *Int { if n > 0x3FFFFF0 { mem_fail(); } let o = gc_alloc(K.Int, 12 + n * 4) as *Int; o.o.ty = &ty_int; return o; }
+fn int_done(o: *Int, n0: i32, neg: bool) -> V {   // sets the length of the number that stands in o
+    let p = (o + 1) as *u32; var n = n0;
+    while n > 0 && p[n - 1] == 0 { n--; }
+    if n == 0 { return vi(0); }
+    if n == 1 && p[0] < 0x40000000 { return vi(neg ? 0 - p[0] as i32 : p[0] as i32); }
+    if n == 1 && neg && p[0] == 0x40000000 { return vi(-0x40000000); }
+    o.n = neg ? 0 - n : n;
+    return o as V;
+}
+fn int_plain(v: V) -> V {                         // of bool or a subclass: the number alone
+    if small(v) || v.kind == K.Int && v.ty == &ty_int { return v; }
+    if v.kind == K.Bool { return vi(v.aux); }
+    var d: Dg; dg(v, &d);
+    let o = int_new(d.n); memcopy(o + 1, d.p, d.n * 4);
+    return int_done(o, d.n, d.neg);
+}
+fn int_fits(v: V, out: *i32) -> bool {            // as i32
+    if small(v) { *out = iv(v); return true; }
+    var d: Dg; dg(v, &d);
+    if d.n == 0 { *out = 0; return true; }
+    if d.n > 1 || d.p[0] > 0x7FFFFFFF { if d.n == 1 && d.neg && d.p[0] == 0x80000000 { *out = 1 << 31; return true; } return false; }
+    *out = d.neg ? 0 - d.p[0] as i32 : d.p[0] as i32;
+    return true;
+}
+fn int_clip(v: V) -> i32 { var i = 0; if int_fits(v, &i) { return i; } return int_neg(v) ? 1 << 31 : 0x7FFFFFFF; }     // the nearest i32
+fn int_neg(v: V) -> bool { if small(v) { return iv(v) < 0; } return v.kind == K.Int && (v as *Int).n < 0; }
+fn int_zero(v: V) -> bool { return small(v) ? iv(v) == 0 : v.kind == K.Bool ? v.aux == 0 : (v as *Int).n == 0; }
+
+// ---- digits ------------------------------------------------------------------------------------------------------
+fn _cmp_dg(a: *u32, an: i32, b: *u32, bn: i32) -> i32 {
+    if an != bn { return an < bn ? -1 : 1; }
+    for var i = an - 1; i >= 0; i-- { if a[i] != b[i] { return a[i] < b[i] ? -1 : 1; } }
+    return 0;
+}
+fn _add_dg(r: *u32, a: *u32, an: i32, b: *u32, bn: i32) -> u32 {        // r = a + b, an >= bn; the carry
+    var c: u32 = 0;
+    for i in 0..bn { let x = a[i]; let s = x + b[i]; let t = s + c; c = (s < x ? 1 : 0) + (t < s ? 1 : 0); r[i] = t; }
+    for i in bn..an { let t = a[i] + c; c = t < c ? 1 : 0; r[i] = t; }
+    return c;
+}
+fn _sub_dg(r: *u32, a: *u32, an: i32, b: *u32, bn: i32) {               // r = a - b, a >= b
+    var c: u32 = 0;
+    for i in 0..bn { let x = a[i]; let y = b[i]; let s = x - y; let t = s - c; c = (x < y ? 1 : 0) + (s < c ? 1 : 0); r[i] = t; }
+    for i in bn..an { let x = a[i]; let t = x - c; c = x < c ? 1 : 0; r[i] = t; }
+}
+fn _mul_dg(r: *u32, a: *u32, an: i32, b: *u32, bn: i32) {               // r has an + bn digits, all are written
+    if an < bn { _mul_dg(r, b, bn, a, an); return; }
+    if bn > 40 { _karatsuba(r, a, an, b, bn); return; }
+    memfill32(r, 0, an + bn);
+    for i in 0..bn {
+        let m = b[i]; var c: u32 = 0; let q = r + i;
+        if m == 0 { continue; }
+        for k in 0..an {
+            let x = a[k]; let lo = x * m; var hi = mulhu(x, m);
+            let s = lo + c; if s < c { hi += 1; }
+            let t = q[k] + s; if t < s { hi += 1; }
+            q[k] = t; c = hi;
+        }
+        q[an] = c;
+    }
+}
+fn _add_to(r: *u32, rn: i32, a: *u32, an: i32) {  // r += a
+    var c: u32 = 0;
+    for i in 0..an { let x = r[i]; let s = x + a[i]; let t = s + c; c = (s < x ? 1 : 0) + (t < s ? 1 : 0); r[i] = t; }
+    var i = an;
+    while c != 0 && i < rn { let t = r[i] + 1; r[i] = t; c = t == 0 ? 1 : 0; i++; }
+}
+fn _karatsuba(r: *u32, a: *u32, an: i32, b: *u32, bn: i32) {             // an >= bn > 40
+    if an >= bn * 2 {                             // cut a into pieces as long as b
+        memfill32(r, 0, an + bn);
+        let t = new [bn * 2]u32;
+        var i = 0;
+        while i < an { let k = min(bn, an - i); _mul_dg(t.ptr, a + i, k, b, bn); _add_to(r + i, an + bn - i, t.ptr, k + bn); i += k; }
+        free(t);
+        return;
+    }
+    let h = (an + 1) / 2;
+    if bn <= h { let t = new [h * 2 + 2]u32; _mul_dg(r, a, h, b, bn); memfill32(r + h + bn, 0, an - h); _mul_dg(t.ptr, a + h, an - h, b, bn); _add_to(r + h, an + bn - h, t.ptr, an - h + bn); free(t); return; }
+    let t = new [h * 4 + 8]u32;
+    let sa = t.ptr; let sb = sa + h + 1; let m = sb + h + 1;           // sums of the halves, their product
+    sa[h] = _add_dg(sa, a, h, a + h, an - h); sb[h] = _add_dg(sb, b, h, b + h, bn - h);
+    _mul_dg(m, sa, h + 1, sb, h + 1);
+    _mul_dg(r, a, h, b, h); _mul_dg(r + h * 2, a + h, an - h, b + h, bn - h);
+    _sub_in(m, h * 2 + 2, r, h * 2); _sub_in(m, h * 2 + 2, r + h * 2, an + bn - h * 2);
+    var mn = h * 2 + 2; while mn > 0 && m[mn - 1] == 0 { mn--; }
+    _add_to(r + h, an + bn - h, m, mn);
+    free(t);
+}
+fn _sub_in(r: *u32, rn: i32, a: *u32, an: i32) { var c: u32 = 0; for i in 0..rn { let y = i < an ? a[i] : 0; let x = r[i]; let s = x - y; r[i] = s - c; c = (x < y ? 1 : 0) + (s < c ? 1 : 0); } }
+// a / b with digits of 16 bits: q gets an - bn + 1 of them, a (an + 1 digits, the last 0) keeps the rest. b's highest digit isn't 0, bn > 1
+fn _div16(q: *u16, a: *u16, an: i32, b0: *u16, bn: i32) {
+    let sh = clz(b0[bn - 1] as u32) - 16;
+    let bb = new [bn]u16; let b = bb.ptr;
+    if sh > 0 {
+        for var i = bn - 1; i > 0; i-- { b[i] = (b0[i] << sh) | (b0[i - 1] >> (16 - sh)); } b[0] = b0[0] << sh;
+        a[an] = a[an - 1] >> (16 - sh); for var i = an - 1; i > 0; i-- { a[i] = (a[i] << sh) | (a[i - 1] >> (16 - sh)); } a[0] = a[0] << sh;
+    } else { memcopy(b, b0, bn * 2); a[an] = 0; }
+    let top = b[bn - 1] as u32; let sec = b[bn - 2] as u32;
+    for var j = an - bn; j >= 0; j-- {
+        let w = a + j;
+        let hi = (w[bn] as u32 << 16) | w[bn - 1];
+        var g = hi / top; var r = hi - g * top;
+        while g > 0xFFFF || r <= 0xFFFF && g * sec > ((r << 16) | w[bn - 2]) { g -= 1; r += top; if r > 0xFFFF { break; } }
+        var c: u32 = 0; var br: u32 = 0;
+        for i in 0..bn { let p = g * b[i] + c; c = p >> 16; let d = w[i] as u32 - (p & 0xFFFF) - br; w[i] = d; br = d >> 31; }
+        let d = w[bn] as u32 - c - br; w[bn] = d;
+        if d >> 31 != 0 { g -= 1; c = 0; for i in 0..bn { let s = w[i] as u32 + b[i] + c; w[i] = s; c = s >> 16; } w[bn] = w[bn] + c; }
+        q[j] = g;
+    }
+    if sh > 0 { for i in 0..bn { a[i] = (a[i] >> sh) | (a[i + 1] << (16 - sh)); } }
+    free(bb);
+}
+fn _div_small(q: *u32, a: *u32, n: i32, m: u32) -> u32 {                 // by m < 65536; the rest
+    var r: u32 = 0;
+    for var i = n - 1; i >= 0; i-- { let x = a[i]; let h = (r << 16) | (x >> 16); let qh = h / m; let l = ((h - qh * m) << 16) | (x & 0xFFFF); let ql = l / m; r = l - ql * m; q[i] = (qh << 16) | ql; }
+    return r;
+}
+
+// ---- arithmetic ----------------------------------------------------------------------------------------------------
+fn int_add(a: V, b: V) -> V { return _sum(a, b, false); }
+fn int_sub(a: V, b: V) -> V { return _sum(a, b, true); }
+fn _sum(a: V, b: V, minus: bool) -> V {
+    if small(a) && small(b) { return int_v(minus ? iv(a) - iv(b) : iv(a) + iv(b)); }
+    var x: Dg; var y: Dg; dg(a, &x); dg(b, &y);
+    let yneg = y.neg != minus;
+    if x.neg == yneg {
+        let n = max(x.n, y.n); let o = int_new(n + 1); let r = (o + 1) as *u32;
+        r[n] = x.n >= y.n ? _add_dg(r, x.p, x.n, y.p, y.n) : _add_dg(r, y.p, y.n, x.p, x.n);
+        return int_done(o, n + 1, x.neg);
+    }
+    let c = _cmp_dg(x.p, x.n, y.p, y.n);
+    if c == 0 { return vi(0); }
+    let n = max(x.n, y.n); let o = int_new(n);
+    if c > 0 { _sub_dg((o + 1) as *u32, x.p, x.n, y.p, y.n); return int_done(o, n, x.neg); }
+    _sub_dg((o + 1) as *u32, y.p, y.n, x.p, x.n);
+    return int_done(o, n, yneg);
+}
+fn int_mul(a: V, b: V) -> V {
+    if small(a) && small(b) { let x = iv(a); let y = iv(b); return long_v((x * y) as u32, mulh(x, y)); }
+    var x: Dg; var y: Dg; dg(a, &x); dg(b, &y);
+    if x.n == 0 || y.n == 0 { return vi(0); }
+    let o = int_new(x.n + y.n);
+    _mul_dg((o + 1) as *u32, x.p, x.n, y.p, y.n);
+    return int_done(o, x.n + y.n, x.neg != y.neg);
+}
+// a // b and a % b, rounded down; b isn't 0. q or r may be null
+fn int_divmod(a: V, b: V, q: *V, r: *V) {
+    if small(a) && small(b) {
+        let x = iv(a); let y = iv(b);
+        var d = x / y; var m = x - d * y;
+        if m != 0 && (m ^ y) < 0 { d--; m += y; }
+        if q != null { *q = int_v(d); } if r != null { *r = vi(m); }
+        return;
+    }
+    var x: Dg; var y: Dg; dg(a, &x); dg(b, &y);
+    var quo: V; var rem: V;
+    if _cmp_dg(x.p, x.n, y.p, y.n) < 0 { quo = vi(0); rem = int_plain(a); }
+    else if y.n == 1 && y.p[0] < 65536 {
+        let o = int_new(x.n);
+        let m = _div_small((o + 1) as *u32, x.p, x.n, y.p[0]);
+        quo = int_done(o, x.n, x.neg != y.neg); rem = vi(x.neg ? 0 - m as i32 : m as i32);
+    } else {
+        let an = x.n * 2; let bn = y.n * 2 - (y.p[y.n - 1] < 65536 ? 1 : 0);
+        let o = int_new(x.n - y.n + 2); let w = int_new(x.n + 1);
+        memcopy(w + 1, x.p, x.n * 4);
+        _div16((o + 1) as *u16, (w + 1) as *u16, an, y.p as *u16, bn);
+        let wp = (w + 1) as *u32; wp[x.n] = 0;
+        let k = (bn + 1) / 2; if (bn & 1) != 0 { wp[k - 1] = wp[k - 1] & 0xFFFF; }
+        quo = int_done(o, x.n - y.n + 2, x.neg != y.neg); rem = int_done(w, k, x.neg);
+    }
+    if !int_zero(rem) && x.neg != y.neg { if q != null { quo = int_sub(quo, vi(1)); } rem = int_add(rem, b); }
+    if q != null { *q = quo; } if r != null { *r = rem; }
+}
+fn int_floordiv(a: V, b: V) -> V { var q: V; int_divmod(a, b, &q, null); return q; }
+fn int_mod(a: V, b: V) -> V { var r: V; int_divmod(a, b, null, &r); return r; }
+fn int_minus(a: V) -> V { return int_sub(vi(0), a); }
+fn int_abs(a: V) -> V { return int_neg(a) ? int_minus(a) : int_plain(a); }
+fn int_cmp(a: V, b: V) -> i32 {
+    if small(a) && small(b) { return a as i32 < b as i32 ? -1 : a == b ? 0 : 1; }
+    var x: Dg; var y: Dg; dg(a, &x); dg(b, &y);
+    if x.neg != y.neg && (x.n != 0 || y.n != 0) { return x.neg ? -1 : 1; }
+    let c = _cmp_dg(x.p, x.n, y.p, y.n);
+    return x.neg ? 0 - c : c;
+}
+fn int_bits(v: V) -> i32 { var d: Dg; dg(v, &d); return d.n == 0 ? 0 : d.n * 32 - clz(d.p[d.n - 1]); }
+fn int_shl(a: V, k: i32) -> V {                   // k >= 0
+    var x: Dg; dg(a, &x);
+    if x.n == 0 { return vi(0); }
+    let w = k >> 5; let s = k & 31; let o = int_new(x.n + w + 1); let r = (o + 1) as *u32 + w;
+    if s == 0 { memcopy(r, x.p, x.n * 4); }
+    else { var c: u32 = 0; for i in 0..x.n { let d = x.p[i]; r[i] = (d << s) | c; c = d >> (32 - s); } r[x.n] = c; }
+    return int_done(o, x.n + w + 1, x.neg);
+}
+fn int_shr(a: V, k: i32) -> V {                   // rounds down
+    if small(a) { return vi(k > 31 ? (iv(a) < 0 ? -1 : 0) : iv(a) >> min(k, 31)); }
+    var x: Dg; dg(a, &x);
+    let w = k >> 5; let s = k & 31;
+    if w >= x.n { return vi(x.neg ? -1 : 0); }
+    var lost: u32 = 0;
+    if x.neg { for i in 0..w { lost |= x.p[i]; } if s != 0 { lost |= x.p[w] << (32 - s); } }
+    let n = x.n - w; let o = int_new(n); let r = (o + 1) as *u32; let p = x.p + w;
+    if s == 0 { memcopy(r, p, n * 4); } else { for i in 0..n { r[i] = (p[i] >> s) | (i + 1 < n ? p[i + 1] << (32 - s) : 0); } }
+    let v = int_done(o, n, x.neg);
+    return lost != 0 ? int_sub(v, vi(1)) : v;
+}
+// which: '&' '|' '^'. Negative numbers count as two's complement
+fn int_logic(a: V, b: V, which: i32) -> V {
+    if small(a) && small(b) { let x = iv(a); let y = iv(b); return vi(which == '&' ? x & y : which == '|' ? x | y : x ^ y); }
+    var x: Dg; var y: Dg; dg(a, &x); dg(b, &y);
+    let n = max(x.n, y.n) + 1; let o = int_new(n); let r = (o + 1) as *u32;
+    var cx: u32 = 1; var cy: u32 = 1;
+    for i in 0..n {
+        var d: u32 = i < x.n ? x.p[i] : 0; var e: u32 = i < y.n ? y.p[i] : 0;
+        if x.neg { d = ~d + cx; cx = d == 0 && cx != 0 ? 1 : 0; }
+        if y.neg { e = ~e + cy; cy = e == 0 && cy != 0 ? 1 : 0; }
+        r[i] = which == '&' ? d & e : which == '|' ? d | e : d ^ e;
+    }
+    let neg = r[n - 1] >> 31 != 0;
+    if neg { var c: u32 = 1; for i in 0..n { let d = ~r[i] + c; c = d == 0 && c != 0 ? 1 : 0; r[i] = d; } }
+    return int_done(o, n, neg);
+}
+fn int_pow(a: V, k0: i32) -> V {                  // k >= 0
+    var r = vi(1); var b = int_plain(a); var k = k0;
+    if small(b) { if iv(b) == 2 { return int_shl(vi(1), k); } if iv(b) == 1 || iv(b) == 0 && k > 0 { return b; } }
+    if k as f64 * (int_bits(b) - 1) as f64 > 2e9 { mem_fail(); }
+    while k > 0 { if (k & 1) != 0 { r = int_mul(r, b); } k >>= 1; if k > 0 { b = int_mul(b, b); } }
+    return r;
+}
+fn int_powmod(a: V, e: V, m: V) -> V {            // e >= 0, m != 0
+    var r = int_mod(vi(1), m); var b = int_mod(a, m);
+    let bits = int_bits(e); var d: Dg; dg(e, &d);
+    for i in 0..bits { if (d.p[i >> 5] >> (i & 31) & 1) != 0 { r = int_mod(int_mul(r, b), m); } if i + 1 < bits { b = int_mod(int_mul(b, b), m); } }
+    return r;
+}
+fn int_sqrt(a: V) -> V {                          // the root, rounded down
+    if small(a) { return vi(sqrt(iv(a) as f64) as i32); }
+    var x = int_shl(vi(1), (int_bits(a) + 1) / 2);
+    loop { let y = int_shr(int_add(x, int_floordiv(a, x)), 1); if int_cmp(y, x) >= 0 { return x; } x = y; }
+}
+
+// ---- floats ----------------------------------------------------------------------------------------------------------
+fn int_f64(v: V, ok: *bool) -> f64 {              // the nearest, ties to even; *ok false: too large
+    if small(v) { return iv(v) as f64; }
+    var d: Dg; dg(v, &d);
+    if d.n == 0 { return 0.0; }
+    let bits = d.n * 32 - clz(d.p[d.n - 1]);
+    if bits > 1024 { *ok = false; return 0.0; }
+    var x: f64;
+    if bits <= 53 { x = (d.n > 1 ? d.p[1] as f64 * 4294967296.0 : 0.0) + d.p[0] as f64; }
+    else {                                        // 54 bits, the lowest says whether there was more
+        let k = bits - 55; let w = k >> 5; let s = k & 31;
+        var lost: u32 = 0;
+        for i in 0..w { lost |= d.p[i]; } if s != 0 { lost |= d.p[w] << (32 - s); }
+        let a = d.p[w]; let b = w + 1 < d.n ? d.p[w + 1] : 0; let c = w + 2 < d.n ? d.p[w + 2] : 0;
+        var lo = s == 0 ? a : (a >> s) | (b << (32 - s)); let hi = s == 0 ? b : (b >> s) | (c << (32 - s));
+        // 55 bits in hi:lo. Round to 53 by hand
+        let half = lo & 3; let odd = (lo >> 2) & 1;
+        lo = lo & 0xFFFFFFFC;
+        x = hi as f64 * 4294967296.0 + lo as f64;
+        if half > 2 || half == 2 && (lost != 0 || odd != 0) || half == 3 { x += 4.0; }
+        x = f64_scale(x, k);
+        if x > 1.7976931348623157e308 { *ok = false; return 0.0; }
+    }
+    return d.neg ? -x : x;
+}
+fn f64_scale(x: f64, k0: i32) -> f64 {            // x * 2^k
+    var k = k0; var v = x;
+    while k > 1000 { v *= 1.0715086071862673e301; k -= 1000; }
+    while k < -1000 { if k > -1074 && abs(v) < 1e10 { break; } v *= 9.332636185032189e-302; k += 1000; }
+    if k < -1022 { return v * f64_make(0, (k + 1023 + 60) as u32 << 20) * 8.673617379884035e-19; }
+    return v * f64_make(0, (k + 1023) as u32 << 20);
+}
+fn f64_int(d: f64) -> V {                         // the whole number d (finite, no fraction)
+    if abs(d) < 1073741824.0 { return vi(d as i32); }
+    let hi = f64_hi(d); let e = (hi >> 20 & 0x7FF) as i32 - 1075;
+    let o = int_new(2); let p = (o + 1) as *u32;
+    p[0] = f64_lo(d); p[1] = hi & 0xFFFFF | 0x100000;
+    let m = int_done(o, 2, hi >> 31 != 0);
+    return e >= 0 ? int_shl(m, e) : int_shr(m, 0 - e);
+}
+fn int_hash(v: V) -> u32 {
+    if small(v) { return iv(v) as u32; }
+    var d: Dg; dg(v, &d);
+    var h: u32 = 0;
+    if d.n == 1 { h = d.p[0]; } else { for i in 0..d.n { h = rotl(h, 5) * 0x9E3779B1 + d.p[i]; } }
+    return d.neg ? 0 - h : h;
+}
+
+// ---- text --------------------------------------------------------------------------------------------------------------
+fn int_text(v: V, base: i32, sb: *StrBuf) {       // appends the digits with a minus
+    if small(v) && base == 10 { sb.add_int(iv(v)); return; }
+    var d: Dg; dg(v, &d);
+    if d.neg { sb.add_byte('-'); }
+    if d.n == 0 { sb.add_byte('0'); return; }
+    if popcount(base as u32) == 1 {
+        let k = ctz(base as u32); let bits = d.n * 32 - clz(d.p[d.n - 1]);
+        for var i = (bits + k - 1) / k - 1; i >= 0; i-- {
+            let b = i * k; let w = b >> 5; let s = b & 31;
+            var x = d.p[w] >> s; if s + k > 32 && w + 1 < d.n { x |= d.p[w + 1] << (32 - s); }
+            let c = (x & (base - 1) as u32) as i32;
+            sb.add_byte(c < 10 ? '0' + c : 'a' + c - 10);
+        }
+        return;
+    }
+    // several digits at a time, from the end
+    var unit: u32 = base as u32; var per = 1;
+    while unit * base as u32 < 65536 { unit *= base as u32; per++; }
+    let w = new [d.n]u32; memcopy(w, d.p, d.n * 4);
+    var n = d.n; let at0 = sb.len;
+    while n > 0 {
+        var r = _div_small(w.ptr, w.ptr, n, unit);
+        while n > 0 && w[n - 1] == 0 { n--; }
+        for i in 0..per { let c = (r % base as u32) as i32; sb.add_byte(c < 10 ? '0' + c : 'a' + c - 10); r /= base as u32; if n == 0 && r == 0 { break; } }
+    }
+    free(w);
+    var i = at0; var j = sb.len - 1;
+    while i < j { let c = sb.data[i]; sb.data[i] = sb.data[j]; sb.data[j] = c; i++; j--; }
+}
+fn int_digits10(v: V) -> i32 { return (int_bits(v) as f64 * 0.30102999566398120) as i32; }      // about how many
+fn int_parse(s: str, base: i32) -> V {            // only digits; the caller has looked
+    if s.len <= 9 && base == 10 { var r = 0; for c in s { r = r * 10 + (c - '0'); } return int_v(r); }
+    var unit: u32 = base as u32; var per = 1;
+    while unit * base as u32 < 65536 { unit *= base as u32; per++; }
+    let bits = 32 - clz(base as u32 - 1);
+    let o = int_new(s.len / 32 * bits + (s.len % 32) * bits / 32 + 2); let p = (o + 1) as *u32;
+    var n = 0; var i = 0;
+    while i < s.len {
+        var m: u32 = 1; var x: u32 = 0;
+        for k in 0..per { if i == s.len { break; } let c = s[i] as i32; let d = c <= '9' ? c - '0' : (c | 32) - 'a' + 10; x = x * base as u32 + d as u32; m *= base as u32; i++; }
+        var c = x;
+        for k in 0..n { let lo = p[k] * m; var hi = mulhu(p[k], m); let t = lo + c; if t < c { hi += 1; } p[k] = t; c = hi; }
+        if c != 0 { p[n] = c; n++; }
+    }
+    return int_done(o, n, false);
+}

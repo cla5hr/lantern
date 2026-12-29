@@ -1,0 +1,112 @@
+// Finding modules: those written here in Tallow, those written in Python (in lib_py), and the files beside the program.
+import "py/trace.tlw";
+
+struct _Known { name: str, f: fn(*Dict) }
+var _known: Vec<_Known>; struct _Lib { name: str, text: str }
+var _py: Vec<_Lib>;    // name and text of the ones in Python
+var modules: *Dict;                               // sys.modules
+var mod_paths: *List;                             // sys.path
+var _sys: *Dict; var _missing_ok: bool;
+fn known_modules() -> *Vec<_Known> { return &_known; }
+fn mod_add(name: str, f: fn(*Dict)) { _known.push(_Known { name: name, f: f }); }
+fn lib_names(l: *List) { for &p in _py.items() { list_push(l, str_v(p.name)); } }
+fn mod_add_py(name: str, text: str) { _py.push(_Lib { name: name, text: text }); }
+fn module_known(name: V) -> bool { let s = utf(name); for &k in _known.items() { if k.name == s && s[0] != '_' { return true; } } for &k in _py.items() { if k.name == s && s[0] != '_' { return true; } } return false; }
+fn module_new(name: V) -> *Module {
+    let m = new_ob(&ty_module, K.Module, sizeof(Module)) as *Module; m.name = name; m.dict = dict_new(); m.dict.o.fl |= Fl.Watched;
+    dict_sets(m.dict, nm[N.name], name); dict_sets(m.dict, nm[N.doc], none()); dict_sets(m.dict, nm[N.package], str_empty);
+    return m;
+}
+fn module_named(name: str) -> V { return load_module(intern_lit(name)); }
+fn sys_stream(name: str) -> V { if _sys == null { return name == "stdout" ? std_out : name == "stderr" ? std_err : std_in; } let v = dict_gets(_sys, intern_lit(name)); return v == null ? throw(&x_runtime, name == "stdout" ? "lost sys.stdout" : "lost sys.stream") : v; }
+fn _run_module(m: *Module, name: V, text: V, file: V) -> V {
+    dict_sets(modules, name, m as V);
+    let c = compile_or_raise(text, file, Mode.File);
+    if c == null || frame_run(func_new(c, m.dict), null) == null { dict_del(modules, name); return null; }
+    let now = dict_get(modules, name);
+    return now == null ? m as V : now;
+}
+fn _path_of(name: V, dir: V, end: str) -> str {   // dir/a/b.py for a.b
+    var sb: StrBuf; if dir != null && is_str(dir) && txt(dir).n > 0 { text_utf8(txt(dir), &sb); if sb.data[sb.len - 1] != '/' { sb.add_byte('/'); } }
+    for i in 0..txt(name).n { let c = at(txt(name), i); sb.add_char(c == '.' ? '/' : c); }
+    sb.add(end);
+    return sb.str();
+}
+fn _from_file(name: V, path: str, dirs: V) -> V {
+    var bad = 0; let data = file_read(path, &bad);
+    if bad < 0 { return null; }
+    let t = decode(txt(bytes_from(data)), null, null); free(data);
+    if t == null { return null; }
+    let m = module_new(name); let p = str_v(path); dict_sets(m.dict, nm[N.file], p);
+    if dirs != null { dict_sets(m.dict, nm[N.path], list_of([dirs]) as V); dict_sets(m.dict, nm[N.package], name); } else { var k = txt(name).n; while k > 0 && at(txt(name), k - 1) != '.' { k--; } dict_sets(m.dict, nm[N.package], intern(sub_v(txt(name), 0, max(0, k - 1)))); }
+    return _run_module(m, name, t, p);
+}
+fn _frozen(name: str) -> V { format(eb(), "<frozen ", name, ">"); return str_v(eb_text()); }
+fn load_module(name: V) -> V {                    // by its full name; null with an exception if there is none
+    let there = dict_get(modules, name);
+    if there != null { return there == none() ? _none_such(name) : there; }
+    let s = utf(name);
+    for &k in _known.items() {
+        if k.name == s { let m = module_new(name); dict_sets(modules, name, m as V); if s == "builtins" { m.dict = vm_builtins; } if s == "sys" { _sys = m.dict; } k.f(m.dict); return m as V; }
+    }
+    let dir_list = _dirs_for(name); var short = name;
+    if dir_list != mod_paths { var k = txt(name).n; while k > 0 && at(txt(name), k - 1) != '.' { k--; } short = sub_v(txt(name), k, txt(name).n); }
+    if dir_list != null { for i in 0..dir_list.n {
+        let d = dir_list.p[i]; if !is_str(d) { continue; }
+        var p = _path_of(short, d, ".py"); var st: Stat;
+        if file_stat(p, &st) >= 0 && st.kind == 1 { let m = _from_file(name, p, null); free(p); return m; }
+        free(p); p = _path_of(short, d, "/__init__.py");
+        if file_stat(p, &st) >= 0 && st.kind == 1 { let m = _from_file(name, p, str_v(p[..p.len - 12])); free(p); return m; }
+        free(p);
+    } }
+    for &k in _py.items() { if k.name == s { let m = module_new(name); if str_find_char(s, '.', 0) < 0 { dict_sets(m.dict, nm[N.package], str_empty); } return _run_module(m, name, str_v(k.text), _frozen(k.name)); } }
+    return _none_such(name);
+}
+fn _dirs_for(name: V) -> *List {                  // for a.b: where the package a is
+    var k = txt(name).n; while k > 0 && at(txt(name), k - 1) != '.' { k--; }
+    if k == 0 { return mod_paths; }
+    let p = dict_get(modules, intern(sub_v(txt(name), 0, k - 1))); if p == null || !is_k(p, K.Module) { return null; }
+    let l = dict_gets((p as *Module).dict, nm[N.path]);
+    return l != null && is_k(l, K.List) ? L(l) : null;
+}
+fn _none_such(name: V) -> V {
+    var k = txt(name).n; while k > 0 && at(txt(name), k - 1) != '.' { k--; }
+    if k > 1 && !(_dirs_for(name) != null) { let p = sub_v(txt(name), 0, k - 1); format(eb(), "No module named '", utf(name), "'; '", utf(p), "' is not a package"); } else { format(eb(), "No module named '", utf(name), "'"); }
+    let e = exc_new(&x_nomodule, tup1(str_v(eb_text()))); exc_set(e, "name", name);
+    return raise(e as V);
+}
+fn _load_dotted(name: V, last: bool) -> V {       // a.b.c: all of them one after the other; the last or the first
+    var first: V = null; var up: V = null; var i = 0; let t = txt(name);
+    while i <= t.n {
+        if i == t.n || at(t, i) == '.' {
+            let full = intern(sub_v(t, 0, i)); let m = load_module(full);
+            if m == null { return null; }
+            if up != null && is_k(up, K.Module) { var k = i; while k > 0 && at(t, k - 1) != '.' { k--; } dict_sets((up as *Module).dict, intern(sub_v(t, k, i)), m); }
+            if first == null { first = m; }
+            up = m;
+        }
+        i++;
+    }
+    return last ? up : first;
+}
+fn import_name(name: V, dots: i32, last: bool, globals: *Dict) -> V {
+    var full = name;
+    if dots > 0 {
+        let p = dict_gets(globals, nm[N.package]); var t: Tx;
+        if p == null || !is_str(p) || txt(p).n == 0 { return throw(&x_import, "attempted relative import with no known parent package"); }
+        var n = txt(p).n; for i in 1..dots { while n > 0 && at(txt(p), n - 1) != '.' { n--; } if n == 0 { return throw(&x_import, "attempted relative import beyond top-level package"); } n--; }
+        t.part(txt(p), 0, n); if txt(name).n > 0 { t.ch('.'); t.add(name); }
+        full = intern(t.done());
+        return _load_dotted(full, true);
+    }
+    if txt(name).n == 0 { return throw(&x_value, "Empty module name"); }
+    return _load_dotted(full, last);
+}
+fn import_sub(pack: V, name: V) -> V {            // from package import module
+    var t: Tx; t.add(pack); t.ch('.'); t.add(name); let full = intern(t.done());
+    let m = load_module(full);
+    if m == null { if is_a(vm_exc, &x_nomodule) { let n = exc_attr(vm_exc as *Exc, "name"); if n == full { vm_exc = null; } } return null; }
+    let p = dict_get(modules, pack); if p != null && is_k(p, K.Module) { dict_sets((p as *Module).dict, name, m); }
+    return m;
+}
+fn modules_init() { modules = dict_new(); gc_root((&modules) as *V); mod_paths = list_new(0); gc_root((&mod_paths) as *V); }

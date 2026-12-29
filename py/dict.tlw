@@ -1,0 +1,281 @@
+// Dictionaries and sets. A dictionary keeps its entries in the order they came, with a table of positions beside them once there are
+// more than eight. A set is laid out as in CPython, so that it is gone through in the same order: programs show that.
+import "py/int.tlw";
+
+var dict_epoch: u32 = 1;                          // changes when a watched dictionary (variables of a module) gets or loses a key
+
+fn same_key(a: V, b: V) -> i32 {                  // 1 equal, 0 not, -1 exception; the hashes are equal
+    if a == b { return 1; }
+    if small(a) && small(b) { return 0; }
+    if is_str(a) && is_str(b) && a.ty == &ty_str && b.ty == &ty_str { return text_eq(txt(a), txt(b)) ? 1 : 0; }
+    return v_eq(a, b);
+}
+fn dict_new() -> *Dict { return new_ob(&ty_dict, K.Dict, sizeof(Dict)) as *Dict; }
+fn _pos_in(d: *Dict, h: u32, e: i32) -> i32 {     // where in idx entry e is noted
+    var i = h as i32 & d.mask;
+    while d.idx[i] != e + 1 { i = (i + 1) & d.mask; }
+    return i;
+}
+fn dict_find(d: *Dict, k: V, h: u32) -> *Ent {    // null: not there, or an exception (vm_exc)
+    if d.idx == null {
+        var e = d.e;
+        for i in 0..d.used {
+            if e.hash == h && e.key != null {
+                if e.key == k { return e; }
+                let base = d.e; let r = same_key(e.key, k);
+                if r < 0 { return null; }
+                if d.e != base { return dict_find(d, k, h); }
+                if r == 1 { return e; }
+            }
+            e += 1;
+        }
+        return null;
+    }
+    var i = h as i32 & d.mask;
+    loop {
+        let x = d.idx[i];
+        if x == 0 { return null; }
+        if x > 0 {
+            let e = d.e + (x - 1);
+            if e.hash == h {
+                if e.key == k { return e; }
+                let base = d.e; let r = same_key(e.key, k);
+                if r < 0 { return null; }
+                if d.e != base { return dict_find(d, k, h); }
+                if r == 1 { return e; }
+            }
+        }
+        i = (i + 1) & d.mask;
+    }
+}
+fn dict_name(d: *Dict, k: V) -> *Ent {            // the same for a name (interned string): never an exception
+    let h = text_hash(txt(k));
+    if d.idx == null {
+        var e = d.e;
+        for i in 0..d.used { if e.key == k || e.hash == h && e.key != null && is_str(e.key) && text_eq(txt(e.key), txt(k)) { return e; } e += 1; }
+        return null;
+    }
+    var i = h as i32 & d.mask;
+    loop {
+        let x = d.idx[i];
+        if x == 0 { return null; }
+        if x > 0 { let e = d.e + (x - 1); if e.key == k || e.hash == h && is_str(e.key) && text_eq(txt(e.key), txt(k)) { return e; } }
+        i = (i + 1) & d.mask;
+    }
+}
+fn _rebuild(d: *Dict, cap: i32) {
+    let raw = gc_alloc(K.Ents, 8 + cap * 12) as *Raw; raw.n = cap * 12;
+    let e = (raw + 1) as *Ent; var n = 0;
+    for i in d.head..d.used { let x = d.e + i; if x.key != null { e[n] = *x; n++; } }
+    var idx: *i32 = null; var mask = 0;
+    if cap > 8 {
+        var size = 16; while size * 2 < cap * 3 { size *= 2; }
+        let r = raw_new(size * 4); idx = (r + 1) as *i32; mask = size - 1;
+        for i in 0..n { var j = e[i].hash as i32 & mask; while idx[j] != 0 { j = (j + 1) & mask; } idx[j] = i + 1; }
+    }
+    d.e = e; d.used = n; d.cap = cap; d.idx = idx; d.mask = mask; d.head = 0;
+    if (d.o.fl & Fl.Watched) != 0 { dict_epoch++; }
+}
+fn dict_room(d: *Dict, n: i32) { if n > d.cap { var c = max(d.cap, 4); while c < n { c *= 2; } _rebuild(d, c); } }
+fn _append(d: *Dict, k: V, h: u32, v: V) {        // k isn't there
+    if d.used == d.cap { _rebuild(d, d.n * 2 >= d.cap ? (d.cap < 4 ? 4 : d.cap * 2) : max(d.cap, 4)); }
+    let e = d.e + d.used;
+    e.key = k; e.hash = h; e.val = v;
+    d.used++; d.n++;
+    if d.idx != null { var j = h as i32 & d.mask; while d.idx[j] > 0 { j = (j + 1) & d.mask; } d.idx[j] = d.used; }
+    if (d.o.fl & Fl.Watched) != 0 { dict_epoch++; }
+}
+fn dict_put(d: *Dict, k: V, h: u32, v: V) -> bool {
+    let e = dict_find(d, k, h);
+    if e != null { e.val = v; return true; }
+    if vm_exc != null { return false; }
+    _append(d, k, h, v);
+    return true;
+}
+fn dict_set(d: *Dict, k: V, v: V) -> bool { var h: u32 = 0; if !v_hash(k, &h) { return false; } return dict_put(d, k, h, v); }
+fn dict_get(d: *Dict, k: V) -> V {                // null: not there, or an exception
+    var h: u32 = 0;
+    if !v_hash(k, &h) { return null; }
+    let e = dict_find(d, k, h);
+    return e == null ? null : e.val;
+}
+fn dict_sets(d: *Dict, name: V, v: V) { let e = dict_name(d, name); if e != null { e.val = v; } else { _append(d, name, text_hash(txt(name)), v); } }
+fn dict_gets(d: *Dict, name: V) -> V { let e = dict_name(d, name); return e == null ? null : e.val; }
+fn dict_lit(d: *Dict, name: str, v: V) { dict_sets(d, intern_lit(name), v); }
+fn dict_drop(d: *Dict, e: *Ent) {                 // removes an entry
+    let i = ((e as i32) - (d.e as i32)) / 12;
+    if d.idx != null { d.idx[_pos_in(d, e.hash, i)] = -1; }
+    e.key = null; e.val = null; e.hash = 0;
+    d.n--;
+    if i == d.head { var h = i + 1; while h < d.used && d.e[h].key == null { h++; } d.head = h; }
+    if d.n == 0 { d.used = 0; d.head = 0; if d.idx != null { memfill32(d.idx, 0, d.mask + 1); } }
+    else if i == d.used - 1 && d.idx == null { d.used--; }
+    if (d.o.fl & Fl.Watched) != 0 { dict_epoch++; }
+}
+fn dict_del(d: *Dict, k: V) -> i32 {              // 1 removed, 0 not there, -1 exception
+    var h: u32 = 0;
+    if !v_hash(k, &h) { return -1; }
+    let e = dict_find(d, k, h);
+    if e == null { return vm_exc != null ? -1 : 0; }
+    dict_drop(d, e);
+    return 1;
+}
+fn dict_clear(d: *Dict) { d.e = null; d.idx = null; d.n = 0; d.used = 0; d.cap = 0; d.mask = 0; d.head = 0; if (d.o.fl & Fl.Watched) != 0 { dict_epoch++; } }
+fn dict_copy_into(d: *Dict, s: *Dict) -> bool {   // d.update(s)
+    if d.n == 0 && s != d { dict_room(d, s.n); for i in s.head..s.used { let e = s.e + i; if e.key != null { _append(d, e.key, e.hash, e.val); } } return true; }
+    for var i = s.head; i < s.used; i++ { let e = s.e + i; if e.key != null && !dict_put(d, e.key, e.hash, e.val) { return false; } }
+    return true;
+}
+fn dict_copy(s: *Dict) -> *Dict { let d = dict_new(); dict_copy_into(d, s); return d; }
+fn dict_next(d: *Dict, i: *i32) -> *Ent {         // for var i = 0; … dict_next(d, &i): the entries one by one, null at the end
+    var k = max(*i, d.head);
+    while k < d.used { let e = d.e + k; k++; if e.key != null { *i = k; return e; } }
+    *i = k;
+    return null;
+}
+
+// ---- sets ------------------------------------------------------------------------------------------------------------
+// hash 1 with key null: something was removed there
+fn set_new(ty: *Ty) -> *Set { let s = new_ob(ty, K.Set, sizeof(Set)) as *Set; if ty == &ty_frozenset { s.o.fl |= Fl.Frozen; } return s; }
+fn _keys_new(size: i32) -> *SKey { let r = gc_alloc(K.Keys, 8 + size * 8) as *Raw; r.n = size * 8; return (r + 1) as *SKey; }
+fn _turn(p: u32, k: V) -> u32 { return small(k) && iv(k) < 0 ? (p as i32 >> 5) as u32 : p >> 5; }
+fn _set_clean(t: *SKey, mask: i32, k: V, h: u32) {
+    var i = h as i32 & mask; var p = h;
+    loop {
+        for var j = i; j <= (i + 9 <= mask ? i + 9 : i); j++ { if t[j].key == null { t[j].key = k; t[j].hash = h; return; } }
+        p = _turn(p, k);
+        i = (i * 5 + 1 + p as i32) & mask;
+    }
+}
+fn set_find(s: *Set, k: V, h: u32) -> *SKey {     // null: not there, or an exception
+    if s.tab == null { return null; }
+    var i = h as i32 & s.mask; var p = h;
+    loop {
+        for var j = i; j <= (i + 9 <= s.mask ? i + 9 : i); j++ {
+            let e = s.tab + j;
+            if e.key == null { if e.hash == 0 { return null; } continue; }
+            if e.hash == h {
+                if e.key == k { return e; }
+                let base = s.tab; let r = same_key(e.key, k);
+                if r < 0 { return null; }
+                if s.tab != base { return set_find(s, k, h); }
+                if r == 1 { return e; }
+            }
+        }
+        p = _turn(p, k);
+        i = (i * 5 + 1 + p as i32) & s.mask;
+    }
+}
+fn _set_resize(s: *Set, used: i32) {
+    var size = 8; while size <= used { size <<= 1; }
+    let t = _keys_new(size);
+    if s.tab != null { for i in 0..=s.mask { let e = s.tab + i; if e.key != null { _set_clean(t, size - 1, e.key, e.hash); } } }
+    s.tab = t; s.mask = size - 1; s.fill = s.n;
+}
+fn set_put(s: *Set, k: V, h: u32) -> bool {
+    if s.tab == null { s.tab = _keys_new(8); s.mask = 7; }
+    var i = h as i32 & s.mask; var p = h;
+    loop {
+        for var j = i; j <= (i + 9 <= s.mask ? i + 9 : i); j++ {
+            let e = s.tab + j;
+            if e.key == null {
+                if e.hash != 0 { continue; }
+                e.key = k; e.hash = h; s.fill++; s.n++;
+                if s.fill * 5 >= s.mask * 3 { _set_resize(s, s.n > 50000 ? s.n * 2 : s.n * 4); }
+                return true;
+            }
+            if e.hash == h {
+                let base = s.tab; let r = same_key(e.key, k);
+                if r < 0 { return false; }
+                if r == 1 { return true; }
+                if s.tab != base { return set_put(s, k, h); }
+            }
+        }
+        p = _turn(p, k);
+        i = (i * 5 + 1 + p as i32) & s.mask;
+    }
+}
+fn set_add(s: *Set, k: V) -> bool { var h: u32 = 0; if !v_hash(k, &h) { return false; } return set_put(s, k, h); }
+fn set_drop(s: *Set, e: *SKey) { e.key = null; e.hash = 1; s.n--; }
+fn set_del(s: *Set, k: V) -> i32 {                // 1 removed, 0 not there, -1 exception
+    var h: u32 = 0;
+    if !v_hash(k, &h) { return -1; }
+    let e = set_find(s, k, h);
+    if e == null { return vm_exc != null ? -1 : 0; }
+    set_drop(s, e);
+    return 1;
+}
+fn set_has(s: *Set, k: V) -> i32 { var h: u32 = 0; if !v_hash(k, &h) { return -1; } if set_find(s, k, h) != null { return 1; } return vm_exc != null ? -1 : 0; }
+fn set_clear(s: *Set) { s.tab = null; s.mask = 0; s.n = 0; s.fill = 0; s.finger = 0; }
+fn set_next(s: *Set, i: *i32) -> *SKey {
+    if s.tab == null { return null; }
+    var k = *i;
+    while k <= s.mask { let e = s.tab + k; k++; if e.key != null { *i = k; return e; } }
+    *i = k;
+    return null;
+}
+fn set_merge(s: *Set, o: *Set) -> bool {          // s |= o
+    if s == o || o.n == 0 { return true; }
+    if s.tab == null { s.tab = _keys_new(8); s.mask = 7; }
+    if (s.fill + o.n) * 5 >= s.mask * 3 { _set_resize(s, (s.n + o.n) * 2); }
+    if s.fill == 0 && s.mask == o.mask && o.fill == o.n { memcopy(s.tab, o.tab, (s.mask + 1) * 8); s.n = o.n; s.fill = o.n; return true; }
+    if s.fill == 0 {
+        for i in 0..=o.mask { let e = o.tab + i; if e.key != null { _set_clean(s.tab, s.mask, e.key, e.hash); } }
+        s.n = o.n; s.fill = o.n;
+        return true;
+    }
+    for var i = 0; i <= o.mask; i++ { let e = o.tab + i; if e.key != null && !set_put(s, e.key, e.hash) { return false; } }
+    return true;
+}
+fn set_copy(o: *Set, ty: *Ty) -> *Set { let s = set_new(ty); set_merge(s, o); return s; }
+
+// ---- lists and tuples ----------------------------------------------------------------------------------------------------
+fn list_new(n: i32) -> *List {                    // n places, all null: fill them
+    let l = new_ob(&ty_list, K.List, sizeof(List)) as *List;
+    if n > 0 { l.p = arr(arr_new(n)); l.cap = n; l.n = n; }
+    return l;
+}
+fn L(v: V) -> *List { return v as *List; }
+fn list_items(l: *List) -> []V { return slice_of(l.p, l.n); }
+fn list_room(l: *List, n: i32) {
+    if n <= l.cap { return; }
+    let cap = max(n, l.cap < 1 << 24 ? l.cap + (l.cap >> 1) + 4 : l.cap + (1 << 23));
+    let p = arr(arr_new(cap));
+    memcopy(p, l.p, l.n * 4);
+    l.p = p; l.cap = cap; l.o.fl &= ~Fl.Hold;
+}
+fn list_push(l: *List, v: V) { if l.n == l.cap { list_room(l, l.n + 1); } l.p[l.n] = v; l.n++; }
+fn list_of(xs: []V) -> *List { let l = list_new(xs.len); memcopy(l.p, xs.ptr, xs.len * 4); return l; }
+fn list_cut(l: *List, a: i32, b: i32) {           // removes a..b
+    if b <= a { return; }
+    memcopy(l.p + a, l.p + b, (l.n - b) * 4);
+    memfill32((l.p + (l.n - (b - a))) as *u32, 0, b - a);
+    l.n -= b - a;
+}
+fn list_shift(l: *List) -> V {                    // takes the first item, without moving the others
+    let v = l.p[0];
+    l.p[0] = null; l.p += 1; l.n--; l.cap--; l.o.fl |= Fl.Hold;
+    if l.n == 0 { l.p = null; l.cap = 0; l.o.fl &= ~Fl.Hold; }
+    return v;
+}
+fn list_front(l: *List, v: V) {                   // puts one before the first, for deques
+    if (l.o.fl & Fl.Hold) == 0 || l.p == null {
+        let room = max(8, l.n / 2 + 4); let p = arr(arr_new(room + l.n + 8));
+        memcopy(p + room, l.p, l.n * 4);
+        l.p = p + room; l.cap = l.n + 8; l.o.fl |= Fl.Hold;
+    }
+    l.p = l.p - 1; l.cap++; l.n++; l.p[0] = v;
+    if (l.p as i32 & 15) == 8 { let a = gc_find(l.p as i32); if a as i32 + 8 == l.p as i32 { l.o.fl &= ~Fl.Hold; } }
+}
+fn list_open(l: *List, i: i32, k: i32) {          // makes room for k items at i
+    list_room(l, l.n + k);
+    memcopy(l.p + i + k, l.p + i, (l.n - i) * 4);
+    l.n += k;
+}
+var tup_empty: V;
+fn tup_new(n: i32) -> *Tup { let t = new_ob(&ty_tuple, K.Tuple, n > 0x1FFFFFF0 ? -1 : sizeof(Tup) + n * 4) as *Tup; t.n = n; return t; }
+fn tup_of(xs: []V) -> V { if xs.len == 0 { return tup_empty; } let t = tup_new(xs.len); memcopy(tup(t), xs.ptr, xs.len * 4); return t as V; }
+fn tup1(a: V) -> V { let t = tup_new(1); tup(t)[0] = a; return t as V; }
+fn tup2(a: V, b: V) -> V { let t = tup_new(2); let p = tup(t); p[0] = a; p[1] = b; return t as V; }
+fn tup3(a: V, b: V, c: V) -> V { let t = tup_new(3); let p = tup(t); p[0] = a; p[1] = b; p[2] = c; return t as V; }
+fn TU(v: V) -> *Tup { return v as *Tup; }

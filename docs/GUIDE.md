@@ -110,6 +110,12 @@ and can't do stands in `spec/c.md`.
 It is good enough for Doom. The game is not in this project; `node tools/doom.js` makes it out of its free source, and
 [doom/README.md](../doom/README.md) says step by step how to get and play it, also for somebody who has never done such a thing.
 
+## Python
+
+`python` in the terminal gives a prompt, `python hello.py` runs a program, and F5 in the editor does the same for a `.py` file. It is Python 3 written for
+Lantern, with the usual modules and with `turtle` for drawing; `/sys/share/python/examples` has some programs to begin with. What it has and how it
+differs from the Python everybody else has stands in `spec/python.md`.
+
 ## Linux
 
 Burrow is a small RISC-V computer inside Lantern, with 64 MB of memory, a clock and a line for text. On it runs a real Linux 6.1, made by the project mini-rv32ima-images on GitHub. It isn't part of Lantern and
@@ -138,7 +144,7 @@ of that Linux that Burrow works around.
 5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
    is one.
 
-The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `python.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 
 ## The chip
 

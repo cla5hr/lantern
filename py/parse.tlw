@@ -1,0 +1,604 @@
+// Tokens into a tree. Straight descent; what is wrong is told in the words of CPython 3.12 as far as possible. After the first mistake
+// p.t() only gives Eof, so that everything comes to its end quickly; what is returned then is never null.
+import "py/tree.tlw";
+import "py/ops.tlw";
+
+struct P { x: Lex, i: i32, ar: *Arena, bad: *Mistake, sub: bool, top: *P, last: *Nd, last_i: i32, depth: i32, paren: *Nd }       // sub: inside of an f-string, top: the parser of the file then. last: the expression that ended before token last_i. paren: the last one in parentheses
+var _eof: Tok; var _dummy: Nd;
+impl P {
+    fn t(self) -> *Tok { if self.bad.on || self.i >= self.x.out.len { return self._end(); } return self.x.out.data + self.i; }
+    fn _end(self) -> *Tok {
+        _eof = Tok { k: T.Eof, line: self.x.line, eline: self.x.line };
+        if self.x.out.len > 0 { let l = self.x.out.last(); if l.k == T.Newline || l.k == T.Dedent { _eof.line = l.line + 1; _eof.col = 0; } else { _eof.line = l.eline; _eof.col = l.ecol; } _eof.eline = _eof.line; _eof.ecol = _eof.col; }
+        return &_eof;
+    }
+    fn k(self) -> i32 { return self.t().k; }
+    fn k2(self) -> i32 { if self.bad.on || self.i + 1 >= self.x.out.len { return T.Eof; } return self.x.out.data[self.i + 1].k; }
+    fn before(self) -> *Tok { return self.i > 0 ? self.x.out.data + (min(self.i, self.x.out.len) - 1) : self._end(); }
+    fn eat(self, k: i32) -> bool { if self.t().k == k { self.i++; return true; } return false; }
+}
+fn _nd(p: *P, k: i32, t: *Tok) -> *Nd { let n = arena_new(p.ar, null as *Nd); n.k = k; n.line = t.line; n.col = t.col; n.eline = t.eline; n.ecol = t.ecol; return n; }
+fn _from(p: *P, k: i32, a: *Nd) -> *Nd { let n = arena_new(p.ar, null as *Nd); n.k = k; n.line = a.line; n.col = a.col; n.eline = a.eline; n.ecol = a.ecol; return n; }
+fn _to(p: *P, n: *Nd) -> *Nd { let t = p.before(); n.eline = t.eline; n.ecol = t.ecol; return n; }          // ends where the last token ended
+// What the lexer found wrong anywhere counts more than what the parser says, and so does a bracket that was opened further up and never closed. ecol -1: a place without ^
+fn mistake(p: *P, kind: i32, line: i32, col: i32, eline: i32, ecol: i32, msg: str) -> *Nd {
+    if !p.bad.on {
+        let m = p.top != null ? p.top : p; let l = m.x.out.len > 0 ? m.x.out.last() : null;
+        if l != null && l.k == T.Error { return _wrong_token(p, l); }
+        if m.x.opens.len > 0 && max(line, m.t().line) > m.x.opens.last().line { return _never_closed(m); }
+        *p.bad = Mistake { on: true, kind: kind, line: line, col: col, eline: eline, ecol: ecol, msg: str_v(msg) }; }
+    return &_dummy;
+}
+fn _bad_nodes(p: *P, a: *Nd, b: *Nd, msg: str) -> *Nd { return mistake(p, 0, a.line, a.col, b.eline, b.ecol, msg); }
+fn _bad_tok(p: *P, t: *Tok, msg: str) -> *Nd { if t.k == T.Error { return _wrong_token(p, t); } return mistake(p, 0, t.line, t.col, t.eline, t.ecol, msg); }
+fn _wrong_token(p: *P, t: *Tok) -> *Nd { if !p.bad.on { *p.bad = Mistake { on: true, kind: t.pre, line: t.line, col: t.col, eline: t.eline, ecol: t.ecol, msg: t.v, more: p.x.more }; } return &_dummy; }
+fn _never_closed(p: *P) -> *Nd {
+    let o = p.x.opens.last(); format(eb(), "'", ch(o.c), "' was never closed");
+    if !p.bad.on { *p.bad = Mistake { on: true, line: o.line, col: o.col, eline: o.line, ecol: o.col + 1, msg: str_v(eb_text()), more: p.x.more }; }
+    return &_dummy;
+}
+fn at_end(p: *P) -> *Tok {                       // the end of the last line, if only the end of the file follows
+    for q in p.i..p.x.out.len { if p.x.out.data[q].k != T.Dedent { return null; } }
+    var i = min(p.i, p.x.out.len) - 1; while i >= 0 && p.x.out.data[i].k == T.Dedent { i--; }
+    return i >= 0 && p.x.out.data[i].k == T.Newline ? p.x.out.data + i : null;
+}
+fn wrong(p: *P) -> *Nd {                          // something else was expected here
+    if p.bad.on { return &_dummy; }
+    let t = p.t();
+    if t.k == T.Error { return _wrong_token(p, t); }
+    if p.last != null && p.last_i == p.i && (t.level > 0 || p.sub) && t.k != T.Eof && !(p.last.k == A.Name && t.k == T.Str) && !_legacy(p.last) {      // two expressions side by side
+        let a = p.last; let save = p.i; let b = _try_expr(p);
+        if b != null { let lv = p.before().level; p.i = save; if (lv > 0 || p.sub) && b.k != 0 { return _bad_nodes(p, a, b, "invalid syntax. Perhaps you forgot a comma?"); } }
+        p.i = save;
+    }
+    if p.sub && t.level == 0 {
+        let f = p.x.out.len > 0 ? p.x.out.data : t;
+        if p.i <= 1 && t.k == T.Eof || p.i == 0 { return _bad_tok(p, f, "f-string: expecting a valid expression after '{'"); }
+        let q = t.k == T.Eof || p.last_i != p.i ? p.before() : t;
+        return _bad_tok(p, q, "f-string: expecting '=', or '!', or ':', or '}'");
+    }
+    if t.k == T.Eof && p.x.opens.len > 0 { return _never_closed(p); }
+    if t.k == T.Indent { return mistake(p, 1, t.line, t.col, t.eline, -1, "unexpected indent"); }
+    let e = t.k == T.Eof || t.k == T.Dedent ? at_end(p) : null;
+    if e != null { return mistake(p, t.k == T.Dedent ? 1 : 0, e.line, e.col, e.line, -1, t.k == T.Dedent ? "unexpected unindent" : "invalid syntax"); }
+    if t.k == T.Dedent { return mistake(p, 1, t.line, t.col, t.eline, t.ecol, "unexpected unindent"); }
+    let l = p.x.out.last();
+    if l.k == T.Error { return _wrong_token(p, l); }
+    if p.x.opens.len > 0 && t.line > p.x.opens.last().line { return _never_closed(p); }
+    let r = mistake(p, 0, t.line, t.col, t.eline, max(t.ecol, t.col + (t.k == T.Newline ? 0 : 1)), "invalid syntax");
+    if t.k == T.Eof { p.bad.more = true; }
+    return r;
+}
+fn _legacy(n: *Nd) -> bool { return n.k == A.Name && (text_is(n.s, "print") || text_is(n.s, "exec")); }
+fn _try_expr(p: *P) -> *Nd {                      // an expression, or null without complaint
+    let keep = *p.bad; let li = p.last_i; let l = p.last;
+    p.last = null;
+    let n = _expr(p);
+    let ok = !p.bad.on;
+    *p.bad = keep; p.last = l; p.last_i = li;
+    return ok ? n : null;
+}
+fn _want(p: *P, k: i32) -> bool { if p.eat(k) { return true; } wrong(p); return false; }
+fn _close(p: *P, k: i32) -> bool { return _want(p, k); }
+fn _name(p: *P) -> V { let t = p.t(); if t.k == T.Name { p.i++; return t.v; } wrong(p); return nm[N.underscore]; }
+
+// ---- expressions -------------------------------------------------------------------------------------------------------------------
+fn _starts(k: i32) -> bool {                      // can an expression begin with that?
+    match k { T.Name, T.Num, T.Str, T.FStr, T.LPar, T.LSq, T.LBr, T.Minus, T.Plus, T.Tilde, T.Dots, T.None, T.True, T.False, T.Not, T.Lambda, T.Await, T.Star, T.Yield => return true, else => return false, }
+}
+fn _exprs(p: *P) -> *Nd {                         // a, *b, c: a tuple if there is a comma
+    let t0 = p.t(); let first = _star_plain(p);
+    if p.k() != T.Comma { return first; }
+    var l: NdList; l.add(first);
+    let n = _nd(p, A.Tuple, t0);
+    while p.eat(T.Comma) { if !_starts(p.k()) || p.k() == T.Yield { break; } l.add(_star_plain(p)); }
+    let e = l.last; if e.k != A.Name && e.k != A.Attr && e.k != A.Index && e.k != A.Star { _single_equal(p, e); }
+    n.a = l.first;
+    return _to(p, n);
+}
+fn _star_plain(p: *P) -> *Nd { return p.k() == T.Star ? _star_expr(p) : _expr(p); }        // := only within brackets
+fn _star_expr(p: *P) -> *Nd {
+    if p.k() == T.Star { let n = _nd(p, A.Star, p.t()); p.i++; _bare_star(p); n.a = _binary(p, 1); return _to(p, n); }
+    return _named(p);
+}
+fn _bare_star(p: *P) { let k = p.k(); if k == T.Comma && p.t().level > 0 || k == T.RPar || k == T.RSq || k == T.RBr { let t = p.t(); mistake(p, 0, t.line, t.col, t.eline, t.ecol, "Invalid star expression"); } }
+fn _yield_or(p: *P) -> *Nd { return p.k() == T.Yield ? _yield(p) : _exprs(p); }
+fn _yield(p: *P) -> *Nd {
+    let n = _nd(p, A.Yield, p.t()); p.i++;
+    if p.eat(T.From) { n.k = A.YieldFrom; n.a = _expr(p); return _to(p, n); }
+    if _starts(p.k()) { n.a = _exprs(p); _to(p, n); }
+    return n;
+}
+fn _named(p: *P) -> *Nd {                         // an expression, or name := expression
+    if p.k() == T.Name && p.k2() == T.Walrus {
+        let t = p.t(); let n = _nd(p, A.Walrus, t); let v = _nd(p, A.Name, t); v.s = t.v; p.i += 2;
+        n.a = v; n.b = _expr(p);
+        return _to(p, n);
+    }
+    let e = _expr(p);
+    if p.k() == T.Walrus { format(eb(), "cannot use assignment expressions with ", expr_name(e)); return _bad_nodes(p, e, e, eb_text()); }
+    return e;
+}
+fn _cond(p: *P) -> *Nd {                          // of if and while: a single = is a common mistake
+    let e = _named(p);
+    _single_equal(p, e);
+    return e;
+}
+fn _single_equal(p: *P, e: *Nd) {
+    if p.k() != T.Equal || p.bad.on { return; }
+    if e.k == A.Name || !(e.k == A.List || e.k == A.Tuple || e.k == A.GenExp || _named_const(e)) && _below_not(e) {
+        let save = p.i; p.i++;
+        let keep = *p.bad; let b = _binary(p, 1); let ok = !p.bad.on; *p.bad = keep;
+        let k = p.k(); p.i = save;
+        if ok && k != T.Equal && k != T.Walrus {
+            if e.k == A.Name { _bad_nodes(p, e, b, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"); return; }
+            format(eb(), "cannot assign to ", expr_name(e), " here. Maybe you meant '==' instead of '='?"); _bad_nodes(p, e, e, eb_text());
+        }
+    }
+}
+fn _named_const(e: *Nd) -> bool { return e.k == A.Const && (e.s == none() || e.s == vtrue() || e.s == vfalse()); }
+fn _below_not(e: *Nd) -> bool { return e.k != A.Bool && e.k != A.Compare && e.k != A.If_ && e.k != A.Lambda && !(e.k == A.Un && e.n == Un.Not); }
+fn _expr(p: *P) -> *Nd {
+    if p.k() == T.Lambda { return _lambda(p); }
+    if p.depth > 180 || deep() { p.depth = 0; return _bad_tok(p, p.t(), "too many nested parentheses"); }
+    p.depth++;
+    let t0 = p.t(); let a = _or(p);
+    p.depth--;
+    p.last = a; p.last_i = p.i;
+    if _legacy(a) && _starts(p.k()) && p.k() != T.LPar && p.k() != T.Minus && p.k() != T.Plus && p.k() != T.Star && !p.bad.on {
+        let save = p.i; let keep = *p.bad; let b = _exprs(p); let ok = !p.bad.on; *p.bad = keep; p.i = save;
+        if ok { format(eb(), "Missing parentheses in call to '", utf(a.s), "'. Did you mean ", utf(a.s), "(...)?"); return _bad_nodes(p, a, b, eb_text()); }
+    }
+    if p.k() == T.If {
+        p.i++;
+        let n = _nd(p, A.If_, t0);
+        n.b = a; n.a = _or(p);
+        if p.k() != T.Else { if p.k() != T.Colon && !p.bad.on { return _bad_nodes(p, a, n.a, "expected 'else' after 'if' expression"); } wrong(p); return n; }
+        p.i++;
+        n.c = _expr(p);
+        p.last = n; p.last_i = p.i;
+        return _to(p, n);
+    }
+    return a;
+}
+fn _or(p: *P) -> *Nd {
+    let t0 = p.t(); let a = _and(p);
+    if p.k() != T.Or { return a; }
+    let n = _nd(p, A.Bool, t0); n.n = T.Or; var l: NdList; l.add(a);
+    while p.eat(T.Or) { let b = _and(p); l.add(b); _to(p, n); }
+    n.a = l.first;
+    return n;
+}
+fn _and(p: *P) -> *Nd {
+    let t0 = p.t(); let a = _not(p);
+    if p.k() != T.And { return a; }
+    let n = _nd(p, A.Bool, t0); n.n = T.And; var l: NdList; l.add(a);
+    while p.eat(T.And) { let b = _not(p); l.add(b); _to(p, n); }
+    n.a = l.first;
+    return n;
+}
+fn _not(p: *P) -> *Nd {
+    if p.k() == T.Not { let n = _nd(p, A.Un, p.t()); if p.depth > 180 { return _bad_tok(p, p.t(), "too many nested parentheses"); } p.i++; p.depth++; n.n = Un.Not; n.a = _not(p); p.depth--; return _to(p, n); }
+    let t0 = p.t(); let a = _binary(p, 1);
+    var l: NdList;
+    loop {
+        var op = p.k();
+        match op {
+            T.EqEq, T.NotEq, T.Less, T.LessEq, T.Greater, T.GreaterEq, T.In => p.i++,
+            T.Is => { p.i++; if p.eat(T.Not) { op = T.Is + 1000; } }
+            T.Not => { if p.k2() != T.In { if p.k2() != T.Eof { p.i++; p.last = null; } break; } p.i += 2; op = T.In + 1000; }
+            else => break,
+        }
+        let c = _nd(p, A.Part, p.t()); c.n = op; c.a = _binary(p, 1); l.add(_to(p, c));
+    }
+    if l.n == 0 { return a; }
+    let n = _nd(p, A.Compare, t0); n.a = a; n.b = l.first;
+    return _to(p, n);
+}
+fn _level(k: i32) -> i32 {
+    match k { T.VBar => return 1, T.Caret => return 2, T.Amper => return 3, T.LShift, T.RShift => return 4, T.Plus, T.Minus => return 5, T.Star, T.Slash, T.DSlash, T.Percent, T.At => return 6, else => return 0, }
+}
+fn op_of(k: i32) -> i32 {
+    match k {
+        T.VBar, T.VBarEq => return Op.Or, T.Caret, T.CaretEq => return Op.Xor, T.Amper, T.AmperEq => return Op.And, T.LShift, T.LShiftEq => return Op.Shl, T.RShift, T.RShiftEq => return Op.Shr,
+        T.Plus, T.PlusEq => return Op.Add, T.Minus, T.MinusEq => return Op.Sub, T.Star, T.StarEq => return Op.Mul, T.Slash, T.SlashEq => return Op.Div, T.DSlash, T.DSlashEq => return Op.FloorDiv,
+        T.Percent, T.PercentEq => return Op.Mod, T.At, T.AtEq => return Op.MatMul, T.StarStar, T.StarStarEq => return Op.Pow, else => return -1,
+    }
+}
+fn _binary(p: *P, least: i32) -> *Nd {
+    let t0 = p.t(); var a = _factor(p);
+    loop {
+        let t = p.t(); let lv = _level(t.k);
+        if lv < least || lv == 0 { return a; }
+        let op = op_of(t.k); let opa = t.col; let opb = t.ecol;
+        p.i++;
+        let b = _binary(p, lv + 1);
+        let n = _nd(p, A.Bin, t0); n.n = op; n.a = a; n.b = b;
+        a = _to(p, n); if n.eline == n.line { n.opa = opa; n.opb = opb; }
+    }
+}
+fn _factor(p: *P) -> *Nd {
+    let t = p.t();
+    if t.k == T.Minus || t.k == T.Plus || t.k == T.Tilde {
+        if p.depth > 180 { return _bad_tok(p, t, "too many nested parentheses"); }
+        let n = _nd(p, A.Un, t); n.n = t.k == T.Minus ? Un.Neg : t.k == T.Plus ? Un.Pos : Un.Invert; p.i++; p.depth++;
+        n.a = _factor(p); p.depth--;
+        if n.n == Un.Neg && n.a.k == A.Const && !p.bad.on && is_num(n.a.s) && !is_k(n.a.s, K.Bool) && n.a.n == 0 { let c = _nd(p, A.Const, t); c.s = unary(Un.Neg, n.a.s); c.n = 1; return _to(p, c); }
+        return _to(p, n);
+    }
+    let a = _primary(p);
+    if p.k() == T.StarStar {
+        let o = p.t(); let n = _nd(p, A.Bin, t); n.n = Op.Pow;
+        p.i++; n.a = a; n.b = _factor(p); _to(p, n);
+        if n.eline == n.line { n.opa = o.col; n.opb = o.ecol; }
+        return n;
+    }
+    return a;
+}
+fn _primary(p: *P) -> *Nd {
+    if p.k() == T.Await { let n = _nd(p, A.Await, p.t()); p.i++; n.a = _primary(p); return _to(p, n); }
+    let t0 = p.t(); var a = _atom(p);
+    loop {
+        let t = p.t();
+        if t.k == T.Dot { p.i++; let n = _nd(p, A.Attr, t0); n.a = a; let q = p.t(); n.opa = q.col; n.s = _name(p); a = _to(p, n); }
+        else if t.k == T.LPar { let n = _nd(p, A.Call, t0); n.a = a; n.opa = t.col; p.i++; n.b = _args(p, a); _close(p, T.RPar); a = _to(p, n); }
+        else if t.k == T.LSq {
+            let n = _nd(p, A.Index, t0); n.a = a; n.opa = t.col; p.i++;
+            if p.k() == T.RSq { return wrong(p); }
+            let t1 = p.t(); let first = _slice(p);
+            if p.k() == T.Comma || first.k == A.Star { var l: NdList; l.add(first); let u = _nd(p, A.Tuple, t1); while p.eat(T.Comma) { if p.k() == T.RSq { break; } l.add(_slice(p)); } u.a = l.first; n.b = _to(p, u); }
+            else { n.b = first; }
+            _close(p, T.RSq); a = _to(p, n); if n.line == n.eline { n.opb = 1; }
+        }
+        else { return a; }
+    }
+}
+fn _slice(p: *P) -> *Nd {
+    if p.k() == T.Star { return _star_expr(p); }
+    let t = p.t(); var a: *Nd = null;
+    if t.k != T.Colon { a = _named(p); if p.k() != T.Colon { return a; } }
+    let n = _nd(p, A.Slice, t);
+    n.a = a; p.i++;
+    if p.k() != T.Colon && p.k() != T.RSq && p.k() != T.Comma { n.b = _expr(p); }
+    if p.eat(T.Colon) { if p.k() != T.RSq && p.k() != T.Comma { n.c = _expr(p); } }
+    return _to(p, n);
+}
+fn _args(p: *P, f: *Nd) -> *Nd {                  // up to the closing bracket
+    var l: NdList; var named = false; var doubled = false; var late = 0;
+    while p.k() != T.RPar && !p.bad.on {
+        let t = p.t();
+        if t.k == T.Star { let n = _nd(p, A.Star, t); p.i++; _bare_star(p); n.a = _expr(p); l.add(_to(p, n)); if doubled && !p.bad.on { mistake(p, 0, n.line, n.col - 2, n.eline, n.ecol, "iterable argument unpacking follows keyword argument unpacking"); } }
+        else if t.k == T.StarStar { let n = _nd(p, A.Double, t); p.i++; n.a = _expr(p); l.add(_to(p, n)); named = true; doubled = true; }
+        else if t.k == T.Name && p.k2() == T.Equal {
+            let n = _nd(p, A.Keyword, t); n.s = t.v; p.i += 2;
+            if p.k() == T.Comma || p.k() == T.RPar { _bad_tok2(p, t, p.before(), "expected argument value expression"); break; }
+            n.a = _expr(p); named = true;
+            for var x = l.first; x != null; x = x.next { if x.k == A.Keyword && x.s == n.s && !p.bad.on { format(eb(), "keyword argument repeated: ", utf(n.s)); _bad_nodes(p, n, _to(p, n), eb_text()); } }
+            l.add(_to(p, n));
+            if p.k() == T.For || p.k() == T.Async { let q = p.before(); mistake(p, 0, t.line, t.col, t.line, p.x.out.data[p.i - 2].ecol, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"); }
+        }
+        else {
+            let e = _named(p);
+            if p.k() == T.For || p.k() == T.Async {
+                let g = _from(p, A.GenExp, e); g.a = e; g.c = _comps(p); _to(p, g);
+                if (l.n > 0 || p.k() == T.Comma && p.k2() != T.RPar) && !p.bad.on { _bad_nodes(p, g, g, "Generator expression must be parenthesized"); }
+                l.add(g); g.n = l.n == 1 ? 1 : 0;
+            } else {
+                if p.k() == T.Equal && !p.bad.on {
+                    if _named_const(e) { format(eb(), "cannot assign to ", expr_name(e)); let q = p.t(); mistake(p, 0, e.line, e.col, q.eline, q.ecol, eb_text()); }
+                    else { let q = p.t(); mistake(p, 0, e.line, e.col, q.eline, q.ecol, "expression cannot contain assignment, perhaps you meant \"==\"?"); }
+                }
+                if named && late == 0 { late = doubled ? 2 : 1; }
+                l.add(e);
+            }
+        }
+        if !p.eat(T.Comma) { break; }
+    }
+    if late != 0 && !p.bad.on && p.k() == T.RPar { _bad_tok(p, p.t(), late == 2 ? "positional argument follows keyword argument unpacking" : "positional argument follows keyword argument"); }
+    return l.first;
+}
+fn _bad_tok2(p: *P, a: *Tok, b: *Tok, msg: str) -> *Nd { return mistake(p, 0, a.line, a.col, b.eline, b.ecol, msg); }
+fn _comps(p: *P) -> *Nd {                         // for a in b if c …
+    var l: NdList;
+    while p.k() == T.For || p.k() == T.Async && p.k2() == T.For {
+        let n = _nd(p, A.Comp, p.t());
+        if p.eat(T.Async) { return _bad_tok(p, p.before(), "asynchronous comprehension outside of an asynchronous function"); }
+        p.i++;
+        n.a = _targets(p);
+        if !_want(p, T.In) { return l.first; }
+        n.b = _or(p); p.last = n.b; p.last_i = p.i;
+        if p.k() == T.If && false {}
+        var c: NdList;
+        while p.eat(T.If) { let e = _or(p); _single_equal(p, e); c.add(e); }
+        n.c = c.first;
+        l.add(_to(p, n));
+    }
+    return l.first;
+}
+fn _targets(p: *P) -> *Nd {                       // of for: up to `in`
+    let t = p.t(); var l: NdList; var comma = false;
+    loop {
+        if p.k() == T.Star { let n = _nd(p, A.Star, p.t()); p.i++; n.a = _primary_t(p); l.add(_to(p, n)); } else { l.add(_primary_t(p)); }
+        if !p.eat(T.Comma) { break; }
+        comma = true;
+        if p.k() == T.In || p.k() == T.Equal { break; }
+    }
+    let first = l.first;
+    if !comma { check_target(p, first, 2); return first; }
+    let n = _nd(p, A.Tuple, t); n.a = first;
+    _to(p, n); check_target(p, n, 2);
+    return n;
+}
+fn _primary_t(p: *P) -> *Nd { let a = _binary(p, 1); return a; }
+fn _params(p: *P, end: i32) -> *Nd {              // of def and lambda, up to `end`
+    let all = _nd(p, A.Params, p.t()); var l: NdList; var kind = 1; var had = false; var star = false; let lam = end == T.Colon;
+    while p.k() != end && !p.bad.on {
+        let t = p.t();
+        if t.k == T.Slash {
+            if star { return _bad_tok(p, t, "/ must be ahead of *"); }
+            if l.n == 0 { return _bad_tok(p, t, "at least one argument must precede /"); }
+            for var x = l.first; x != null; x = x.next { if x.n == 0 { return _bad_tok(p, t, "/ may appear only once"); } }
+            p.i++; for var x = l.first; x != null; x = x.next { x.n = 0; }
+            if !p.eat(T.Comma) { break; }
+            continue;
+        }
+        if t.k == T.Star {
+            if star { return _bad_tok(p, t, "* argument may appear only once"); }
+            p.i++; star = true;
+            if p.k() == T.Comma { p.i++; kind = 3; if p.k() == end || p.k() == T.StarStar { return _bad_tok(p, p.x.out.data + (p.i - 2), "named arguments must follow bare *"); } continue; }
+            if p.k() == end { return _bad_tok(p, t, "named arguments must follow bare *"); }
+        } else if t.k == T.StarStar { p.i++; }
+        let q = p.t(); let n = _nd(p, A.Param, q);
+        if q.k == T.LPar && !p.bad.on {           // (b, c) is no parameter
+            var i = p.i; var level = 0; let o = p.x.out.data;
+            while i < p.x.out.len { if o[i].k == T.LPar { level++; } else if o[i].k == T.RPar { level--; if level == 0 { break; } } i++; }
+            if i < p.x.out.len { return _bad_tok2(p, q, o + i, lam ? "Lambda expression parameters cannot be parenthesized" : "Function parameters cannot be parenthesized"); }
+        }
+        if q.k != T.Name { wrong(p); break; }
+        p.i++; n.s = q.v;
+        n.n = t.k == T.Star ? 2 : t.k == T.StarStar ? 4 : kind;
+        if t.k == T.Star { kind = 3; }
+        if !lam && p.eat(T.Colon) { n.a = t.k == T.Star && p.k() == T.Star ? _star_expr(p) : _expr(p); }
+        if p.k() == T.Equal {
+            if n.n == 2 { return _bad_tok(p, p.t(), "var-positional argument cannot have default value"); } if n.n == 4 { return _bad_tok(p, p.t(), "var-keyword argument cannot have default value"); }
+            p.i++; if p.k() == T.Comma || p.k() == end { return _bad_tok(p, p.before(), "expected default value expression"); }
+            n.b = _expr(p); if n.n < 2 { had = true; }
+        } else if had && n.n < 2 { return _bad_nodes(p, n, n, "parameter without a default follows parameter with a default"); }
+        for var x = l.first; x != null; x = x.next { if x.s == n.s && !p.bad.on { format(eb(), "duplicate argument '", utf(n.s), "' in function definition"); return _bad_nodes(p, n, n, eb_text()); } }
+        l.add(n);
+        if !p.eat(T.Comma) { break; }
+        if t.k == T.StarStar && p.k() != end { return _bad_tok(p, p.t(), "arguments cannot follow var-keyword argument"); }
+    }
+    all.a = l.first;
+    return all;
+}
+fn _lambda(p: *P) -> *Nd {
+    if p.depth > 180 || deep() { return _bad_tok(p, p.t(), "too many nested parentheses"); }
+    p.depth++; let n = _lambda_in(p); p.depth--; return n;
+}
+fn _lambda_in(p: *P) -> *Nd {
+    let n = _nd(p, A.Lambda, p.t()); p.i++;
+    n.a = _params(p, T.Colon);
+    if p.k() != T.Colon { return wrong(p); }
+    p.i++;
+    n.b = _expr(p);
+    return _to(p, n);
+}
+fn _atom(p: *P) -> *Nd {
+    let t = p.t();
+    match t.k {
+        T.Name => { let n = _nd(p, A.Name, t); n.s = t.v; p.i++; return n; }
+        T.Num => { let n = _nd(p, A.Const, t); n.s = t.v; p.i++; return n; }
+        T.None, T.True, T.False, T.Dots => { let n = _nd(p, A.Const, t); n.s = t.k == T.None ? none() : t.k == T.True ? vtrue() : t.k == T.False ? vfalse() : &ob_dots; p.i++; return n; }
+        T.Str, T.FStr => return _strings(p),
+        T.LPar => {
+            p.i++;
+            if p.k() == T.RPar { let n = _nd(p, A.Tuple, t); p.i++; return _to(p, n); }
+            if p.k() == T.Yield { let y = _yield(p); _close(p, T.RPar); return y; }
+            let e = _star_expr(p);
+            if p.k() == T.For || p.k() == T.Async { let n = _nd(p, A.GenExp, t); if e.k == A.Star { return _bad_nodes(p, e, e, "iterable unpacking cannot be used in comprehension"); } n.a = e; n.c = _comps(p); _close(p, T.RPar); return _to(p, n); }
+            if p.k() != T.Comma {
+                if e.k == A.Star && p.k() == T.RPar { return _bad_nodes(p, e, e, "cannot use starred expression here"); }
+                _single_equal(p, e);
+                _close(p, T.RPar);
+                // the brackets belong to it for messages, but not for ~~^~~
+                p.paren = e;
+                return e;
+            }
+            var l: NdList; l.add(e); let n = _nd(p, A.Tuple, t);
+            while p.eat(T.Comma) { if p.k() == T.RPar { break; } l.add(_star_expr(p)); }
+            _close(p, T.RPar);
+            n.a = l.first; n.n = 1;
+            return _to(p, n);
+        }
+        T.LSq => {
+            p.i++; let n = _nd(p, A.List, t); var l: NdList;
+            if p.k() != T.RSq {
+                let e = _star_expr(p);
+                if p.k() == T.For || p.k() == T.Async { if e.k == A.Star { return _bad_nodes(p, e, e, "iterable unpacking cannot be used in comprehension"); } n.k = A.ListComp; n.a = e; n.c = _comps(p); _close(p, T.RSq); return _to(p, n); }
+                _single_equal(p, e);
+                l.add(e); while p.eat(T.Comma) { if p.k() == T.RSq { break; } l.add(_star_expr(p)); }
+                if l.n > 1 && p.k() == T.For && !p.bad.on { return _bad_nodes(p, l.first, l.last, "did you forget parentheses around the comprehension target?"); }
+            }
+            _close(p, T.RSq); n.a = l.first;
+            return _to(p, n);
+        }
+        T.LBr => return _braces(p),
+        T.Lambda => return _lambda(p),
+        else => return wrong(p),
+    }
+}
+fn _braces(p: *P) -> *Nd {
+    let t = p.t(); let n = _nd(p, A.Dict, t); p.i++; var l: NdList;
+    if p.eat(T.RBr) { return _to(p, n); }
+    var dict = false; var first = true;
+    while p.k() != T.RBr && !p.bad.on {
+        if p.k() == T.StarStar && (first || dict) {
+            let q = _nd(p, A.Pair, p.t()); p.i++; q.b = _binary(p, 1); l.add(_to(p, q)); dict = true;
+            if p.k() == T.For { return mistake(p, 0, q.line, q.col, q.line, q.col + 2, "dict unpacking cannot be used in dict comprehension"); }
+        }
+        else {
+            let e = _star_expr(p);
+            if first && p.k() == T.Colon { dict = true; }
+            if dict {
+                if p.k() != T.Colon { if p.k() != T.Error && !p.bad.on { return _bad_nodes_at(p, e, "':' expected after dictionary key"); } return wrong(p); }
+                let c = p.t(); p.i++;
+                if p.k() == T.Comma || p.k() == T.RBr { return _bad_tok(p, c, "expression expected after dictionary key and ':'"); }
+                if p.k() == T.Star { let y = _star_expr(p); return _bad_nodes(p, y, y, "cannot use a starred expression in a dictionary value"); }
+                let q = _from(p, A.Pair, e); q.a = e; q.b = _expr(p); _to(p, q);
+                if first && (p.k() == T.For || p.k() == T.Async) { n.k = A.DictComp; n.a = e; n.b = q.b; n.c = _comps(p); _close(p, T.RBr); return _to(p, n); }
+                l.add(q);
+            } else {
+                if first && (p.k() == T.For || p.k() == T.Async) { n.k = A.SetComp; n.a = e; n.c = _comps(p); _close(p, T.RBr); return _to(p, n); }
+                l.add(e);
+            }
+        }
+        first = false;
+        if !p.eat(T.Comma) { break; }
+    }
+    _close(p, T.RBr);
+    n.k = dict ? A.Dict : A.Set; n.a = l.first;
+    return _to(p, n);
+}
+fn _bad_nodes_at(p: *P, e: *Nd, msg: str) -> *Nd { return mistake(p, 0, e.eline, e.ecol - 1, e.eline, e.ecol, msg); }
+
+// ---- strings side by side, f-strings -----------------------------------------------------------------------------------------------
+fn _strings(p: *P) -> *Nd {
+    let t = p.t(); var parts: NdList; var text: Tx; var bytes = false; var some = false; var f = false; let first = _nd(p, A.Const, t);
+    while (p.k() == T.Str || p.k() == T.FStr) && !p.bad.on {
+        let q = p.t(); p.i++;
+        if q.k == T.Str {
+            if q.v == null { return _wrong_token(p, p.x.out.last()); }
+            let b = q.v.kind == K.Bytes;
+            if some && b != bytes { return mistake(p, 0, t.line, t.col, q.eline, q.ecol, "cannot mix bytes and nonbytes literals"); }
+            bytes = b; some = true;
+            if b { for i in 0..txt(q.v).n { text.ch(txt(q.v).p[i]); } } else { text.add(q.v); }
+            continue;
+        }
+        if some && bytes { return mistake(p, 0, t.line, t.col, q.eline, q.ecol, "cannot mix bytes and nonbytes literals"); }
+        some = true; f = true;
+        let three = (q.pre & PR.Triple) != 0; var a = q.a; while p.x.s[a] != '"' && p.x.s[a] != '\'' { a++; }
+        a += three ? 3 : 1;
+        _fstring(p, q, a, q.b - (three ? 3 : 1), &parts, &text, false);
+    }
+    if !f { first.s = bytes ? bytes_of_tx(&text) : text.done(); return _to(p, first); }
+    _flush(p, first, &parts, &text);
+    first.k = A.Joined; first.a = parts.first;
+    return _to(p, first);
+}
+fn _flush(p: *P, at0: *Nd, parts: *NdList, text: *Tx) { if text.n > 0 { let c = _from(p, A.Const, at0); c.s = text.done(); parts.add(c); } }
+fn _pos_of(p: *P, q: *Tok, i: i32, line: *i32, start: *i32) { var l = q.line; var st = q.a - q.col; for k in q.a..i { if p.x.s[k] == 10 { l++; st = k + 1; } } *line = l; *start = st; }
+// The text between a and b: pieces and values in braces. spec: it is what stands after a : (there {{ means nothing)
+fn _fstring(p: *P, q: *Tok, a0: i32, b: i32, parts: *NdList, text: *Tx, spec: bool) {
+    let s = p.x.s; var i = a0; var from = a0;
+    let here = _nd(p, A.Const, q);
+    while i <= b && !p.bad.on {
+        let c = i < b ? s[i] as i32 : -1;
+        if c == '\\' && (q.pre & PR.Raw) == 0 { if i + 2 < b && s[i + 1] == 'N' && s[i + 2] == '{' { while i < b && s[i] != '}' { i++; } } else { i += 2; } continue; }
+        if c >= 0 && c != '{' && c != '}' { i++; continue; }
+        if i > from {                             // the piece before
+            let v = unescape(&p.x, from, min(i, b), q.pre & (PR.Raw | PR.Triple), q.line);
+            if v == null { _wrong_token(p, p.x.out.last()); return; }
+            text.add(v);
+        }
+        if c < 0 { return; }
+        var line = 0; var start = 0; _pos_of(p, q, i, &line, &start);
+        if c == '}' {
+            if !spec && i + 1 < b && s[i + 1] == '}' { text.ch('}'); i += 2; from = i; continue; }
+            mistake(p, 0, line, i - start, line, i - start + 1, "f-string: single '}' is not allowed");
+            return;
+        }
+        if !spec && i + 1 < b && s[i + 1] == '{' { text.ch('{'); i += 2; from = i; continue; }
+        // a value
+        var x: Lex; x.s = s; x.i = i + 1; x.end = b; x.line = line; x.start = start;
+        var fd: Field;
+        if !lex_field(&x, 0, true, 0, &fd) { *p.bad = _of_tok(x.out.last()); return; }
+        let end = fd.bang >= 0 ? fd.bang : fd.colon >= 0 ? fd.colon : fd.end;
+        var k = i + 1; while k < end && (is_space(s[k])) { k++; }
+        if k >= end {
+            let e = end; let c2 = e < b ? s[e] as i32 : -1;
+            if !fd.shut && c2 < 0 { mistake(p, 0, line, end - start, line, end - start + 1, "f-string: expecting '}'"); return; }
+            format(eb(), "f-string: valid expression required before '", ch(c2), "'");
+            mistake(p, 0, line, e - start, line, e - start + 1, eb_text());
+            return;
+        }
+        var sub = P { ar: p.ar, bad: p.bad, sub: true, top: p.top != null ? p.top : p, depth: p.depth + 5 };
+        var l2 = 0; var s2 = 0; _pos_of(p, q, i + 1, &l2, &s2);
+        var y: Lex; lex_all(&y, s, i + 1, end, l2, s2, true); sub.x = y;
+        let n = _nd(p, A.Fmt, q); n.line = line; n.col = i - start;
+        if sub.k() == T.Lambda { let t = sub.t(); mistake(p, 0, t.line, t.col, line, end - start + (fd.colon == end ? 1 : 0), "f-string: lambda expressions are not allowed without parentheses"); lex_free(&sub.x); return; }
+        n.a = _yield_or(&sub);
+        var show = false; var eq = -1;
+        if !p.bad.on && sub.k() == T.Equal && sub.i + 1 >= sub.x.out.len { show = true; eq = end; sub.i++; }        // {x=}
+        if !p.bad.on && sub.k() == T.Equal { sub.i++; _bad_tok(&sub, sub.t(), "f-string: expecting '!', or ':', or '}'"); }
+        if !p.bad.on && sub.k() != T.Eof { if sub.k() == T.Error { _wrong_token(p, sub.t()); } else { wrong(&sub); } }
+        if p.bad.on { lex_free(&sub.x); return; }
+        lex_free(&sub.x);
+        if !fd.shut { _pos_of(p, q, fd.end, &l2, &s2); mistake(p, 0, l2, fd.end - s2, l2, fd.end - s2 + 1, fd.colon >= 0 ? "f-string: expecting '}', or format specs" : "f-string: expecting '}'"); return; }
+        if show { text.utf8(s[i + 1..eq]); if fd.bang < 0 && fd.colon < 0 { n.n = 'r'; } }
+        if fd.bang >= 0 {
+            var e = fd.bang + 1; let stop = fd.colon >= 0 ? fd.colon : fd.end;
+            let w = s[e..stop];
+            if w.len == 0 || !is_alpha(w[0]) { mistake(p, 0, line, e - start, line, e - start + 1, "f-string: conversion type must come right after the exclamation mark"); if w.len == 0 { p.bad.msg = str_v("f-string: missing conversion character"); } return; }
+            let t2 = str_trim(w);
+            var u = 0; while u < t2.len && is_alnum(t2[u]) { u++; }
+            if u < t2.len { while is_space(t2[u]) { u++; } mistake(p, 0, line, e - start + u, line, e - start + u + 1, "f-string: expecting ':' or '}'"); return; }
+            if t2 != "r" && t2 != "s" && t2 != "a" { format(eb(), "f-string: invalid conversion character '", t2, "': expected 's', 'r', or 'a'"); mistake(p, 0, line, e - start, line, e - start + t2.len, eb_text()); return; }
+            n.n = t2[0];
+        }
+        if fd.colon >= 0 {
+            var sp: NdList; var st: Tx;
+            _fstring(p, q, fd.colon + 1, fd.end, &sp, &st, true);
+            _flush(p, here, &sp, &st);
+            let j = _nd(p, A.Joined, q); j.a = sp.first; n.b = j;
+        }
+        _flush(p, here, parts, text);
+        n.eline = line; n.ecol = fd.end + 1 - start;
+        parts.add(n);
+        i = fd.end + 1; from = i;
+    }
+}
+fn _of_tok(t: *Tok) -> Mistake { return Mistake { on: true, kind: t.pre, line: t.line, col: t.col, eline: t.eline, ecol: t.ecol, msg: t.v }; }
+
+// ---- what can be assigned to -------------------------------------------------------------------------------------------------------
+fn expr_name(n: *Nd) -> str {
+    match n.k {
+        A.Name => return "name", A.Joined, A.Fmt => return "f-string expression", A.Bin, A.Un, A.Bool => return "expression", A.Compare => return "comparison", A.Call => return "function call", A.Star => return "starred",
+        A.Attr => return "attribute", A.Index => return "subscript", A.List => return "list", A.Tuple => return "tuple", A.Set => return "set display", A.Dict => return "dict literal", A.ListComp => return "list comprehension",
+        A.SetComp => return "set comprehension", A.DictComp => return "dict comprehension", A.GenExp => return "generator expression", A.Lambda => return "lambda", A.If_ => return "conditional expression",
+        A.Yield, A.YieldFrom => return "yield expression", A.Await => return "await expression", A.Walrus => return "named expression",
+        A.Const => return n.s == none() ? "None" : n.s == vtrue() ? "True" : n.s == vfalse() ? "False" : n.s == &ob_dots ? "ellipsis" : "literal",
+        else => return "expression",
+    }
+}
+fn check_target(p: *P, n: *Nd, mode: i32) -> bool {              // mode 0 assign, 1 del, 2 for and with
+    if p.bad.on { return false; }
+    match n.k {
+        A.Name, A.Attr, A.Index => return true,
+        A.List, A.Tuple => { for var x = n.a; x != null; x = x.next { if !check_target(p, x, mode) { return false; } } return true; }
+        A.Star => if mode != 1 { return check_target(p, n.a, mode); },
+        else => {}
+    }
+    format(eb(), mode == 1 ? "cannot delete " : "cannot assign to ", expr_name(n));
+    _bad_nodes(p, n, n, eb_text());
+    return false;
+}
+
+// for parse_s.tlw
+fn _setup() { _dummy.k = A.Const; _dummy.s = none(); }
+fn exprs(p: *P) -> *Nd { return _exprs(p); }
+fn expr(p: *P) -> *Nd { return _expr(p); }
+fn named(p: *P) -> *Nd { return _named(p); }
+fn cond(p: *P) -> *Nd { return _cond(p); }
+fn targets(p: *P) -> *Nd { return _targets(p); }
+fn target1(p: *P) -> *Nd { return _primary(p); }
+fn params(p: *P, end: i32) -> *Nd { return _params(p, end); }
+fn args_of(p: *P, f: *Nd) -> *Nd { return _args(p, f); }
+fn name_of(p: *P) -> V { return _name(p); }
+fn deletable(p: *P) -> *Nd { return _star_plain(p); }
+fn binary5(p: *P) -> *Nd { return _binary(p, 5); }
+fn yield_expr(p: *P) -> *Nd { return _yield(p); }
+fn yield_or(p: *P) -> *Nd { return _yield_or(p); }
+fn single_equal(p: *P, e: *Nd) { _single_equal(p, e); }
+fn exprs_from(p: *P, first: *Nd) -> *Nd { var last = first; while p.eat(T.Comma) { if !_starts(p.k()) { break; } last = _expr(p); } return last; }
+fn parse_setup() { _setup(); }

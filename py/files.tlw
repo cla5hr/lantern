@@ -1,0 +1,255 @@
+// Files: what open() gives, standard input and output, texts in memory (io.StringIO).
+//
+// Reading takes the whole file when the first piece is asked for. Writing goes to a buffer that is emptied now and then, at the end, and
+// before any other file is opened, so that a program that forgets close() finds what it has written.
+import "py/coll.tlw";
+import "lib/cli.tlw";
+
+enum Ff { Read = 1, Write = 2, Bin = 4, Mem = 8, Closed = 16, Append = 32, Std = 64, Dirty = 128, Asis = 256 }          // Asis: newline=""
+struct Out { sb: StrBuf }
+var std_out: V; var std_err: V; var std_in: V;    // as the program was started
+var _open: Vec<*File>; var _obuf: StrBuf; var _otime: i32; var out_col: i32;
+fn os_error(e: i32, name: V) -> V {               // the exception for an Err of the system
+    var t = &x_os; var n = 5; var s = "Input/output error";
+    match e {
+        Err.NotFound => { t = &x_nofile; n = 2; s = "No such file or directory"; } Err.Exists => { t = &x_exists; n = 17; s = "File exists"; } Err.IsDir => { t = &x_isdir; n = 21; s = "Is a directory"; }
+        Err.NotDir => { t = &x_notdir; n = 20; s = "Not a directory"; } Err.ReadOnly, Err.Denied => { t = &x_perm; n = 13; s = "Permission denied"; } Err.NoSpace => { n = 28; s = "No space left on device"; }
+        Err.NotEmpty => { n = 39; s = "Directory not empty"; } Err.BadArg => { n = 22; s = "Invalid argument"; } Err.TooMany => { n = 24; s = "Too many open files"; } Err.Closed => { n = 32; s = "Broken pipe"; }
+        else => {}
+    }
+    return raise(exc_new(t, name == null ? tup2(vi(n), str_v(s)) : tup3(vi(n), str_v(s), name)) as V);
+}
+// ---- standard output: a buffer of its own -------------------------------------------------------------------------------------------------------------
+fn out_flush() { if _obuf.len > 0 { let s = _obuf.str(); var at0 = 0; while at0 < s.len { let k = sys_write(1, s[at0..]); if k <= 0 { break; } at0 += k; } _obuf.clear(); } _otime = time_ms(); }
+fn out_text(v: V) {
+    let s = txt(v);
+    text_utf8(s, &_obuf);
+    if s.n > 0 { var k = s.n; while k > 0 && at(s, k - 1) != 10 { k--; } out_col = k > 0 ? s.n - k : out_col + s.n; }
+    if _obuf.len > 6000 { out_flush(); }
+}
+fn out_str(s: str) { _obuf.add(s); if _obuf.len > 6000 { out_flush(); } }
+fn out_poll() { if _obuf.len > 0 && time_ms() - _otime > 30 { out_flush(); } }
+fn err_out(s: str) { out_flush(); var at0 = 0; while at0 < s.len { let k = sys_write(2, s[at0..]); if k <= 0 { break; } at0 += k; } }
+
+// ---- standard input ------------------------------------------------------------------------------------------------------------------------------------------
+var _ibuf: StrBuf; var _iat: i32; var _iend: bool;
+var in_broken: bool;                              // Ctrl+C came while waiting for a line
+var in_told: bool;                                // and the system isn't asked about it again
+fn in_end() { _iend = true; }
+var on_ask: fn() -> bool; var on_rest: fn(); var on_end: fn() -> bool; var at_prompt: bool; var in_prompt: bool;        // for turtle: Python waits for a line (false: Ctrl+C), sleeps, is done
+fn _in_more() -> bool {                           // waits for more; false: that was all
+    if _iend { _iend = pipe_mark(0, -1) <= 0; if _iend { return false; } }
+    out_flush(); if on_ask != null && !on_ask() { in_broken = true; in_told = true; return false; }
+    if _iat > 0 { memcopy(_ibuf.data, _ibuf.data + _iat, _ibuf.len - _iat); _ibuf.len -= _iat; _iat = 0; }
+    _ibuf.reserve(4096);
+    let n = sys_read(0, slice_of(_ibuf.data + _ibuf.len, 4096));
+    if n == Err.Again { in_broken = true; return false; }
+    if n <= 0 { _iend = true; return false; }
+    _ibuf.len += n;
+    return true;
+}
+fn in_line(out: *StrBuf) -> bool {                // the next line with its end; false: nothing came any more
+    var from = _iat;
+    loop {
+        var i = from; while i < _ibuf.len && _ibuf.data[i] != 10 { i++; }
+        if i < _ibuf.len { out.add(slice_of(_ibuf.data + _iat, i + 1 - _iat)); _iat = i + 1; return true; }
+        let seen = i - _iat;
+        if !_in_more() { if _ibuf.len > _iat { out.add(slice_of(_ibuf.data + _iat, _ibuf.len - _iat)); _iat = _ibuf.len; return true; } return false; }
+        from = _iat + seen;
+    }
+}
+fn input_line(prompt: V) -> V {                   // input()
+    if prompt != null { let s = v_str(prompt); if s == null { return null; } let o = sys_stream("stdout"); if o == null || !file_write_v(o, s) { return null; } }
+    let i = sys_stream("stdin");
+    if i != null && i != std_in { let f = getattr(i, nm[N.readline]); if f == null { return null; } let l = call0(f); if l == null { return null; } if !is_str(l) { return throw(&x_type, "object.readline() returned non-string"); } if txt(l).n == 0 { return throw(&x_eof, "EOF when reading a line"); } let s = txt(l); return at(s, s.n - 1) == 10 ? sub_v(s, 0, s.n - 1) : l; }
+    out_flush();
+    var sb: StrBuf;
+    if !in_line(&sb) { if vm_poll != null && !vm_poll() { sb.free(); return null; } return throw(&x_eof, "EOF when reading a line"); }
+    if vm_poll != null && !vm_poll() { sb.free(); return null; }
+    var s = sb.str(); if s.len > 0 && s[s.len - 1] == 10 { s = s[..s.len - 1]; } if s.len > 0 && s[s.len - 1] == 13 { s = s[..s.len - 1]; }
+    let v = str_v(s); sb.free(); out_col = 0;
+    return v;
+}
+
+// ---- files -----------------------------------------------------------------------------------------------------------------------------------------------------
+fn F(v: V) -> *File { return v as *File; }
+fn file_new(name: V, mode: V, h: i32, fl: i32) -> *File { let f = new_ob(&ty_file, K.File, sizeof(File)) as *File; f.name = name; f.mode = mode; f.h = h; f.fl = fl; return f; }
+fn _empty_of(f: *File) -> V { return (f.fl & Ff.Bin) != 0 ? bytes_new(0) as V : str_empty; }
+fn _load(f: *File) -> bool {                      // the whole contents into f.buf
+    if f.buf != null { return true; }
+    if f == F(std_in) { var sb: StrBuf; while in_line(&sb) {} f.buf = str_v(sb.str()); sb.free(); f.at = 0; return true; }
+    var sb: StrBuf; file_seek(f.h, 0, 0);
+    loop { sb.reserve(16384); let k = sys_read(f.h, slice_of(sb.data + sb.len, sb.cap - sb.len)); if k <= 0 { break; } sb.len += k; }
+    let b = bytes_from(sb.str()); sb.free();
+    if (f.fl & Ff.Bin) != 0 { f.buf = b; return true; }
+    let v = decode(txt(b), null, null);
+    if v == null { return false; }
+    f.buf = (f.fl & Ff.Asis) != 0 ? v : _newlines(v);
+    return true;
+}
+fn _newlines(v: V) -> V {                         // \r\n and \r become \n
+    let s = txt(v); var some = false; for i in 0..s.n { if at(s, i) == 13 { some = true; break; } }
+    if !some { return v; }
+    var t: Tx; t.room(s.n, wide(s));
+    for i in 0..s.n { let c = at(s, i); if c == 13 { t.ch(10); } else if c != 10 || i == 0 || at(s, i - 1) != 13 { t.ch(c); } }
+    return t.done();
+}
+fn _ready(f: *File, what: i32) -> bool {
+    if (f.fl & Ff.Closed) != 0 { throw(&x_value, "I/O operation on closed file."); return false; }
+    if (f.fl & what) == 0 { let e = exc_new(&x_os, tup1(str_v(what == Ff.Read ? "not readable" : "not writable"))); raise(e as V); return false; }
+    return true;
+}
+fn file_sync_one(f: *File) -> bool {              // empties its buffer
+    if f.out == null || f.out.n == 0 { return true; }
+    let t = f.out; var sb: StrBuf;
+    if (f.fl & Ff.Bin) != 0 { for i in 0..t.n { sb.add_byte(t.get(i)); } } else { for i in 0..t.n { sb.add_char(t.get(i)); } }
+    t.n = 0;
+    if (f.fl & Ff.Append) == 0 { file_seek(f.h, f.pos, 0); }
+    let r = write_all(f.h, sb.str()); let n = sb.len; sb.free();
+    f.pos += n;
+    if r < 0 { os_error(r, null); return false; }
+    return true;
+}
+fn files_sync() { for f in _open.items() { file_sync_one(f); } }
+fn _drop(f: *File) { for i, g in _open.items() { if g == f { _open.remove(i); return; } } }
+fn file_close_one(f: *File) -> bool {
+    if (f.fl & Ff.Closed) != 0 { return true; }
+    let ok = (f.fl & Ff.Mem) != 0 || file_sync_one(f);
+    f.fl |= Ff.Closed; f.buf = null;
+    if f.out != null { f.out.drop(); free(f.out); f.out = null; }
+    if f.h > 2 { file_close(f.h); }
+    _drop(f);
+    return ok;
+}
+fn file_forget(f: *File) { if (f.fl & Ff.Closed) == 0 && (f.fl & Ff.Std) == 0 { let e = vm_exc; file_close_one(f); vm_exc = e; } }        // nobody has it any more
+fn file_open_v(name0: V, mode0: V, bin_enc: V, newline: V) -> V {
+    var name = name0;
+    if small(name) { format(eb(), "expected str, bytes or os.PathLike object, not ", tname(name)); return err(&x_type); }
+    if asks(name) { let g = ty_find(name.ty, nm[N.fspath]); if g != null { name = call_method(name, g, null); if name == null { return null; } } }
+    if !is_str(name) { format(eb(), "expected str, bytes or os.PathLike object, not ", tname(name)); return err(&x_type); }
+    let mode = mode0 == null ? intern_lit("r") : mode0; if !is_str(mode) { format(eb(), "open() argument 'mode' must be str, not ", tname(mode)); return err(&x_type); }
+    var kind = 0; var plus = false; var bin = false; var text = false;
+    for i in 0..txt(mode).n { let c = at(txt(mode), i); if c == '+' { plus = true; } else if c == 'b' { bin = true; } else if c == 't' { text = true; } else if (c == 'r' || c == 'w' || c == 'a' || c == 'x') && kind == 0 { kind = c; } else if c == 'r' || c == 'w' || c == 'a' || c == 'x' { return throw(&x_value, "must have exactly one of create/read/write/append mode"); } else { format(eb(), "invalid mode: '", utf(mode), "'"); return err(&x_value); } }
+    if kind == 0 { return throw(&x_value, "Must have exactly one of create/read/write/append mode and at most one plus"); }
+    if bin && text { return throw(&x_value, "can't have text and binary mode at once"); }
+    files_sync();
+    let path = utf8_of(name); var st: Stat; let there = file_stat(path, &st);
+    var h = 0;
+    for turn in 0..2 {
+        if there >= 0 && st.kind == 2 { h = Err.IsDir; }
+        else if kind == 'r' { h = there < 0 ? there : file_open(path, plus ? 3 : 1); }
+        else if kind == 'x' { h = there >= 0 ? Err.Exists as i32 : file_open(path, plus ? 3 : 2); }
+        else if kind == 'w' { if plus { h = file_open(path, 2); if h > 0 { file_close(h); h = file_open(path, 3); } } else { h = file_open(path, 2); } }
+        else { h = file_open(path, plus ? 3 : 4); }
+        if h != Err.TooMany as i32 && h != Err.Denied as i32 { break; } gc_tidy();       // files that nobody knows any more are still open
+    }
+    free(path);
+    if h < 0 { return os_error(h, name); }
+    let f = file_new(name, mode, h, (kind == 'r' || plus ? Ff.Read as i32 : 0) | (kind != 'r' || plus ? Ff.Write as i32 : 0) | (bin ? Ff.Bin as i32 : 0) | (kind == 'a' && !plus ? Ff.Append as i32 : 0) | (newline != null && is_str(newline) ? Ff.Asis as i32 : 0));
+    if kind == 'a' { f.pos = st.size; if there < 0 { f.pos = 0; } }
+    _open.push(f);
+    return f as V;
+}
+fn _write_mem(f: *File, v: V) {                   // io.StringIO: at the place where it stands
+    if f.out == null { f.out = new Tx; }
+    let s = txt(v);
+    if f.at == f.out.n { f.out.part(s, 0, s.n); f.at = f.out.n; f.buf = null; return; }
+    let old = _mem_text(f); f.out.n = 0;
+    f.out.part(txt(old), 0, min(f.at, txt(old).n)); for i in txt(old).n..f.at { f.out.ch(0); } f.out.part(s, 0, s.n); f.at += s.n;
+    if f.at < txt(old).n { f.out.part(txt(old), f.at, txt(old).n); }
+    f.buf = null;
+}
+fn _mem_text(f: *File) -> V {                     // everything it holds
+    if f.buf != null { return f.buf; }
+    if f.out == null { f.buf = _empty_of(f); return f.buf; }
+    var t: Tx; for i in 0..f.out.n { t.ch(f.out.get(i)); }
+    let v = t.done(); f.buf = (f.fl & Ff.Bin) != 0 ? bytes_from(latin(txt(v))) : v;
+    return f.buf;
+}
+fn file_write_v(o: V, v: V) -> bool {             // o.write(v) for anything
+    if o == std_out && !small(v) && v.kind == K.Str && (F(o).fl & Ff.Closed) == 0 { out_text(v); return true; }
+    if !is_k(o, K.File) { let g = getattr(o, nm[N.write]); return g != null && call1(g, v) != null; }
+    let f = F(o);
+    if !_ready(f, Ff.Write) { return false; }
+    if (f.fl & Ff.Bin) != 0 { if !is_k(v, K.Bytes) { format(eb(), "a bytes-like object is required, not '", tname(v), "'"); err(&x_type); return false; } }
+    else if !is_str(v) { format(eb(), "write() argument must be str, not ", tname(v)); err(&x_type); return false; }
+    if o == std_err { let s = utf8_of(v); err_out(s); free(s); return true; }
+    if (f.fl & Ff.Mem) != 0 { _write_mem(f, v); return true; }
+    if f.buf != null { f.pos = _bytes_upto(f); f.buf = null; }
+    if f.out == null { f.out = new Tx; }
+    f.out.part(txt(v), 0, txt(v).n);
+    return f.out.n < 32000 || file_sync_one(f);
+}
+fn _bytes_upto(f: *File) -> i32 { if (f.fl & Ff.Bin) != 0 { return f.at; } var n = 0; let s = txt(f.buf); for i in 0..min(f.at, s.n) { let c = at(s, i); n += c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4; } return n; }
+fn _reading(f: *File) -> bool {                   // f.buf and f.at are ready
+    if !_ready(f, Ff.Read) { return false; }
+    if (f.fl & Ff.Mem) != 0 { _mem_text(f); return true; }
+    if f.out != null && f.out.n > 0 { if !file_sync_one(f) { return false; } f.buf = null; }
+    if f.buf == null { let p = f.pos; if !_load(f) { return false; } if (f.fl & Ff.Write) != 0 { if p > 0 { f.at = min(p, txt(f.buf).n); } } }
+    return true;
+}
+fn _piece(f: *File, a: i32, b: i32) -> V { let s = txt(f.buf); if (f.fl & Ff.Bin) != 0 { let r = bytes_new(max(0, b - a)); if b > a { memcopy(r.p, s.p + a, b - a); } return r as V; } return sub_v(s, a, b); }
+fn file_line(f: *File) -> V {                     // the next line, null: the end or an exception
+    if f == F(std_in) && f.buf == null && (f.fl & Ff.Closed) == 0 { var sb: StrBuf; if !in_line(&sb) { return null; } let v = str_v(sb.str()); sb.free(); return v; }
+    if !_reading(f) { return null; }
+    let s = txt(f.buf); if f.at >= s.n { return null; }
+    var i = f.at; if wide(s) { while i < s.n && at(s, i) != 10 { i++; } } else { let p = s.p; let n = s.n; while i < n && p[i] != 10 { i++; } }
+    let v = _piece(f, f.at, min(i + 1, s.n)); f.at = min(i + 1, s.n);
+    return v;
+}
+fn f_read(a: []V) -> V {
+    let f = F(a[0]); var n = -1; if a[1] != null && a[1] != none() && !int_arg(a[1], &n) { return null; }
+    if !_reading(f) { return null; }
+    let from = min(f.at, txt(f.buf).n); f.at = n < 0 ? txt(f.buf).n : min(txt(f.buf).n, from + n);
+    let v = _piece(f, from, f.at);
+    if f == F(std_in) && f.at >= txt(f.buf).n { f.buf = null; f.at = 0; }
+    return v;
+}
+fn f_readline(a: []V) -> V { let v = file_line(F(a[0])); return v == null && vm_exc == null ? _empty_of(F(a[0])) : v; }
+fn f_readlines(a: []V) -> V { let l = list_new(0); loop { let v = file_line(F(a[0])); if v == null { return vm_exc == null ? l as V : null; } list_push(l, v); } }
+fn f_write(a: []V) -> V { return file_write_v(a[0], a[1]) ? vi(txt(a[1]).n) : null; }
+fn f_writelines(a: []V) -> V { var w: Walk; if !walk(&w, a[1]) { return null; } loop { let x = step(&w); if x == null { return vm_exc == null ? none() : null; } if !file_write_v(a[0], x) { return null; } } }
+fn f_close(a: []V) -> V { let f = F(a[0]); if (f.fl & Ff.Std) != 0 { out_flush(); return none(); } return file_close_one(f) ? none() : null; }
+fn f_flush(a: []V) -> V { let f = F(a[0]); if (f.fl & Ff.Std) != 0 { out_flush(); return none(); } if (f.fl & Ff.Closed) != 0 { return throw(&x_value, "I/O operation on closed file."); } return (f.fl & Ff.Mem) != 0 || file_sync_one(f) ? none() : null; }
+fn f_enter(a: []V) -> V { if (F(a[0]).fl & Ff.Closed) != 0 { return throw(&x_value, "I/O operation on closed file."); } return a[0]; }
+fn f_exit(a: []V) -> V { return f_close(a[..1]) == null ? null : none(); }
+fn f_seek(a: []V) -> V {
+    let f = F(a[0]); var to = 0; var how = 0; if !int_arg(a[1], &to) || a[2] != null && !int_arg(a[2], &how) { return null; }
+    if (f.fl & Ff.Closed) != 0 { return throw(&x_value, "I/O operation on closed file."); }
+    if (f.fl & Ff.Read) != 0 { if !_reading(f) { return null; } let n = txt(f.buf).n; f.at = max(0, how == 0 ? to : how == 1 ? f.at + to : n + to); f.pos = f.at; return vi(f.at); }
+    if !file_sync_one(f) { return null; }
+    f.pos = file_seek(f.h, how == 1 ? f.pos + to : to, how == 1 ? 0 : how);
+    return vi(f.pos);
+}
+fn f_tell(a: []V) -> V { let f = F(a[0]); if (f.fl & Ff.Closed) != 0 { return throw(&x_value, "I/O operation on closed file."); } if f.buf != null || (f.fl & Ff.Mem) != 0 { return vi(f.at); } return vi(f.pos + (f.out == null ? 0 : f.out.n)); }
+fn f_truncate(a: []V) -> V {
+    let f = F(a[0]); if (f.fl & Ff.Mem) != 0 { var n = f.at; if a[1] != null && a[1] != none() && !int_arg(a[1], &n) { return null; } _mem_text(f); if f.out != null { f.out.n = min(f.out.n, n); } f.buf = null; return vi(n); }
+    return throw(&x_os, "truncate() is not possible here");
+}
+fn f_getvalue(a: []V) -> V { let f = F(a[0]); if (f.fl & Ff.Mem) == 0 { return no_attr(a[0], intern_lit("getvalue")); } if (f.fl & Ff.Closed) != 0 { return throw(&x_value, "I/O operation on closed file"); } return _mem_text(f); }
+fn f_closed(a: []V) -> V { return vb((F(a[0]).fl & Ff.Closed) != 0); }
+fn f_name(a: []V) -> V { let v = F(a[0]).name; return v == null ? none() : v; }
+fn f_mode(a: []V) -> V { let v = F(a[0]).mode; return v == null ? none() : v; }
+fn f_encoding(a: []V) -> V { return str_v("utf-8"); }
+fn f_readable(a: []V) -> V { return vb((F(a[0]).fl & Ff.Read) != 0); }
+fn f_writable(a: []V) -> V { return vb((F(a[0]).fl & Ff.Write) != 0); }
+fn f_isatty(a: []V) -> V { let f = F(a[0]); return vb((f.fl & Ff.Std) != 0 && pipe_mark(f.h, -1) > 0); }
+fn f_fileno(a: []V) -> V { return vi(F(a[0]).h); }
+var ty_stringio: Ty; var ty_bytesio: Ty;
+fn mem_make(a: []V) -> V {                        // StringIO(text), BytesIO(bytes)
+    let t = a[0] as *Ty; let bin = is_sub(t, &ty_bytesio);
+    let f = file_new(null, null, -1, Ff.Read | Ff.Write | Ff.Mem | (bin ? Ff.Bin as i32 : 0)); f.o.ty = t;
+    if a[1] != null && a[1] != none() { if bin ? !is_k(a[1], K.Bytes) : !is_str(a[1]) { format(eb(), bin ? "a bytes-like object is required, not '" : "initial_value must be str or None, not ", tname(a[1]), bin ? "'" : ""); return err(&x_type); } _write_mem(f, a[1]); f.at = 0; }
+    return f as V;
+}
+fn files_init() {
+    let t = &ty_file;
+    def(t, "read", f_read, "self size?"); def(t, "readline", f_readline, "self size?"); def(t, "readlines", f_readlines, "self hint?"); def(t, "write", f_write, "self text"); def(t, "writelines", f_writelines, "self lines");
+    def(t, "close", f_close, "self"); def(t, "flush", f_flush, "self"); def(t, "__enter__", f_enter, "self"); def(t, "__exit__", f_exit, "self *"); def(t, "seek", f_seek, "self offset whence?"); def(t, "tell", f_tell, "self");
+    def(t, "truncate", f_truncate, "self size?"); def(t, "getvalue", f_getvalue, "self"); def_get(t, "closed", f_closed); def_get(t, "name", f_name); def_get(t, "mode", f_mode); def_get(t, "encoding", f_encoding);
+    def(t, "readable", f_readable, "self"); def(t, "writable", f_writable, "self"); def(t, "seekable", f_readable, "self"); def(t, "isatty", f_isatty, "self"); def(t, "fileno", f_fileno, "self");
+    type_setup(&ty_stringio, "StringIO", &ty_file, K.File); type_setup(&ty_bytesio, "BytesIO", &ty_file, K.File);
+    def_make(&ty_stringio, mem_make, "cls initial_value? newline?"); def_make(&ty_bytesio, mem_make, "cls initial_bytes?");
+    std_out = file_new(str_v("<stdout>"), str_v("w"), 1, Ff.Write | Ff.Std) as V; std_err = file_new(str_v("<stderr>"), str_v("w"), 2, Ff.Write | Ff.Std) as V; std_in = file_new(str_v("<stdin>"), str_v("r"), 0, Ff.Read | Ff.Std) as V;
+    gc_root(&std_out); gc_root(&std_err); gc_root(&std_in);
+}

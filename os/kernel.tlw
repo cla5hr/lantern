@@ -34,7 +34,7 @@ struct Proc {
     ctx: [64]i32,                         // first: pc, r1..r31, then f0..f15
     pid: i32, state: i32, stopped: bool,  // state: 0 free, 1 ready, 2 waiting
     wait: i32, wake: i32, retry: bool, polled: i32,
-    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, behind: bool, unsaved: bool, wire: bool,        // wire: tell it when the connection to the other Lantern changes
+    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, own: bool, behind: bool, unsaved: bool, wire: bool,        // wire: tell it when the connection to the other Lantern changes
     code: i32, code_size: i32,
     h: [MAX_HANDLE]Handle,
     cwd: str, watch: [4]str,              // directories whose changes it wants to hear of
@@ -443,7 +443,15 @@ fn _under(p: *Proc, pid: i32, front: bool) -> bool {
     return false;
 }
 fn _is_behind(p: *Proc) -> bool { var q = p; while q != null { if q.behind { return true; } q = proc_of(q.parent); } return false; }
-fn _end_family(pid: i32, but: *Proc, front: bool) { for i in 0..MAX_PROC { let q = procs[i]; if q != null && q != but && _under(q, pid, front) { proc_end(q, 130); } } }
+// true: one of them deals with interruptions itself (Job.Own) and was told; if it hasn't looked since the last one, it ends like the others.
+fn _end_family(pid: i32, but: *Proc, front: bool) -> bool {
+    var told = false;
+    for i in 0..MAX_PROC {
+        let q = procs[i]; if q == null || q == but || !_under(q, pid, front) { continue; }
+        if front && q.own && !q.intr { q.intr = true; told = true; if q.state == 2 && (q.wait & Wait.Pipe) != 0 { q.state = 1; } } else { proc_end(q, 130); }
+    }
+    return told;
+}
 fn _silence(p: *Proc) {
     for v in 0..4 { if _voice[v] == p.pid { _voice[v] = 0; port_out(0x60, v); port_out(0x62, 0); } }
     for v in 0..16 { if _pcm[v] == p.pid { port_out(0x64, v); port_out(0x68, 0); } }
@@ -633,14 +641,17 @@ fn _syscall(p: *Proc, n: i32) {
                 else if h.kind == H.PipeRead {
                     let q = h.pipe;
                     if q.mark != 0 && c > 0 && _is_behind(p) { p.stopped = true; _wake(Wait.Proc); _block(p, Wait.Pipe, -1); return; }      // the keys belong to what runs in front
-                    if q.len == 0 && q.writers > 0 && c > 0 && !q.end { _block(p, Wait.Pipe, -1); return; }
-                    if q.len == 0 { q.end = false; }
-                    r = min(c, q.len);
-                    let k = min(r, PIPE - q.at);
-                    memcopy(b as *u8, &q.buf[q.at], k);
-                    if r > k { memcopy(b as *u8 + k, &q.buf[0], r - k); }
-                    q.at = (q.at + r) & (PIPE - 1); q.len -= r;
-                    if r > 0 { _wake(Wait.Pipe); }
+                    if q.len == 0 && p.own && p.intr { r = Err.Again; }
+                    else {
+                        if q.len == 0 && q.writers > 0 && c > 0 && !q.end { _block(p, Wait.Pipe, -1); return; }
+                        if q.len == 0 { q.end = false; }
+                        r = min(c, q.len);
+                        let k = min(r, PIPE - q.at);
+                        memcopy(b as *u8, &q.buf[q.at], k);
+                        if r > k { memcopy(b as *u8 + k, &q.buf[0], r - k); }
+                        q.at = (q.at + r) & (PIPE - 1); q.len -= r;
+                        if r > 0 { _wake(Wait.Pipe); }
+                    }
                 }
                 else if a != 0 && h.kind != H.Null { r = Err.BadArg; }
             }
@@ -760,8 +771,8 @@ fn _syscall(p: *Proc, n: i32) {
                 let q = proc_of(a);
                 if q == null { r = Err.NotFound; }
                 else {
-                    _end_family(a, p, b == Job.Interrupt);
-                    if b == Job.Interrupt { q.intr = true; } else if q != p { proc_end(q, 130); }
+                    let told = _end_family(a, p, b == Job.Interrupt);
+                    if b == Job.Interrupt { if !told { q.intr = true; } } else if q != p { proc_end(q, 130); }
                 }
             }
             Job.Detach => { let q = proc_of(a); if q == null { r = Err.NotFound; } else { q.parent = 0; } }
@@ -783,6 +794,7 @@ fn _syscall(p: *Proc, n: i32) {
                 else { r = _exit_of(a); }
             }
             Job.Alive => { if proc_of(a) == null { r = Err.NotFound; } }
+            Job.Own => p.own = true,
             Job.Interrupted => { r = p.intr ? 1 : 0; p.intr = false; }
             Job.Fell => { if a != _fell_pid || a == 0 { r = Err.NotFound; } else if !_ok(c, 1024) { r = Err.BadArg; } else { memcopy(c as *u8, &_fell[0] as *u8, 1024); } }
             else => r = Err.BadArg,
