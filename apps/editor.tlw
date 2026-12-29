@@ -4,7 +4,7 @@
 import "lib/ui_share.tlw";
 import "lib/ui_text.tlw";
 
-enum Lang { None, Tallow, Js, Css, Html, Json, Shell, C }
+enum Lang { None, Tallow, Js, Css, Html, Json, Shell, C, Py }
 struct Leaf { t: *UiText, path: str, lang: i32, crlf: bool, time: i32, size: i32 }     // a text in a tab; of the one shown only t is right
 var _leaves: Vec<Leaf>; var _now: i32;
 var t: *UiText;                      // the one shown, and what belongs to it:
@@ -25,6 +25,8 @@ const C_WORDS: str = " if else while for do switch case default return break con
 const C_TYPES: str = " char short int long float double void signed unsigned bool _Bool FILE NULL size_t ssize_t int8_t uint8_t int16_t uint16_t int32_t uint32_t int64_t uint64_t intptr_t uintptr_t wchar_t va_list time_t ";
 const TLW_TYPES: str = " i8 u8 i16 u16 i32 u32 f32 f64 int bool str void ";
 const SH_WORDS: str = " if then else elif fi while until for in do done case esac function return exit read cd echo set unset export alias local shift break continue true false test ";
+const PY_WORDS: str = " False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield ";
+const PY_TYPES: str = " int float str bool list dict set tuple bytes object type self range Exception ";
 const JSON_WORDS: str = " true false null ";
 fn has_word(list: str, w: str) -> bool {
     if w.len < 2 { return false; }
@@ -162,20 +164,61 @@ fn lex_shell(s: str, state: i32, ink: *u8) -> i32 {      // 0 text, 4 and 5 in q
     }
     return 0;
 }
+// Python. 2 a note, 4 and 5 in "text" and 'text' that goes on in the next row, 6 and 7 in """text""" and \'\'\'text\'\'\'
+fn py_end(s: str, from: i32, q: i32, open: *bool) -> i32 {
+    var i = from;
+    while i < s.len { if s[i] == '\\' { i += 2; continue; } if s[i] == q && i + 2 < s.len && s[i + 1] == q && s[i + 2] == q { *open = false; return i + 3; } i++; }
+    *open = true; return s.len;
+}
+fn lex_py(s: str, state: i32, ink: *u8) -> i32 {
+    var i = 0; let ended = s.len > 0 && s[s.len - 1] == 10; var open = false; var named = false;       // named: behind def and class
+    match state {
+        2 => { paint(ink, 0, s.len, Ink.Note); return ended ? 0 : 2; }
+        4, 5 => { i = string_end(s, 0, state == 4 ? '"' : '\'', &open); paint(ink, 0, i, Ink.Str); if open { return ended && !(s.len > 1 && s[s.len - 2] == '\\') ? 0 : state; } }
+        6, 7 => { i = py_end(s, 0, state == 6 ? '"' : '\'', &open); paint(ink, 0, i, Ink.Str); if open { return state; } }
+        else => {}
+    }
+    var first = state == 0;
+    while i < s.len {
+        let c = s[i] as i32; var e = i;
+        if is_space(c) { i++; continue; }
+        if c == '#' { paint(ink, i, s.len, Ink.Note); return ended ? 0 : 2; }
+        while e < s.len && e < i + 2 && str_find_char("rRbBfFuU", s[e], 0) >= 0 { e++; }                    // r"…", f"…"
+        if e < s.len && (s[e] == '"' || s[e] == '\'') {
+            let q = s[e] as i32; let three = e + 2 < s.len && s[e + 1] == q && s[e + 2] == q;
+            e = three ? py_end(s, e + 3, q, &open) : string_end(s, e + 1, q, &open); paint(ink, i, e, Ink.Str);
+            if open { return three ? (q == '"' ? 6 : 7) : ended && !(s.len > 1 && s[s.len - 2] == '\\') ? 0 : q == '"' ? 4 : 5; }
+            i = e; first = false; continue;
+        }
+        if is_digit(c) { e = i; while e < s.len && (is_alnum(s[e]) || s[e] == '_' || (s[e] == '.' && e + 1 < s.len && is_digit(s[e + 1]))) { e++; } paint(ink, i, e, Ink.Num); i = e; first = false; continue; }
+        if c == '@' && first { e = i + 1; while e < s.len && (is_alnum(s[e]) || s[e] == '_' || s[e] == '.') { e++; } paint(ink, i, e, Ink.Tag); i = e; continue; }
+        if is_alpha(c) || c == '_' || c >= 128 {
+            e = i; while e < s.len && (is_alnum(s[e]) || s[e] == '_' || s[e] >= 128) { e++; }
+            let w = s[i..e]; let line = str_trim(s); let dotted = i > 0 && s[i - 1] == '.';
+            let soft = first && (w == "match" || w == "case") && line.len > 0 && line[line.len - 1] == ':' && e < s.len && (s[e] == ' ' || s[e] == '(' || s[e] == '[');
+            if !dotted && (soft || has_word(PY_WORDS, w)) { paint(ink, i, e, Ink.Word); named = w == "def" || w == "class"; i = e; first = false; continue; }
+            if named || !dotted && has_word(PY_TYPES, w) { paint(ink, i, e, Ink.Name); } else if e < s.len && s[e] == '(' { paint(ink, i, e, Ink.Mark); }
+            named = false; i = e; first = false; continue;
+        }
+        first = false; i++;
+    }
+    return 0;
+}
 fn lex(s: str, state: i32, ink: *u8) -> i32 {
-    match _lang { Lang.Shell => return lex_shell(s, state, ink), Lang.Css => return lex_css(s, state, ink), Lang.Html => return lex_html(s, state, ink), else => return lex_code(s, state, ink, _lang), }
+    match _lang { Lang.Shell => return lex_shell(s, state, ink), Lang.Css => return lex_css(s, state, ink), Lang.Html => return lex_html(s, state, ink), Lang.Py => return lex_py(s, state, ink), else => return lex_code(s, state, ink, _lang), }
 }
 fn lang_of(path: str) -> i32 {
     let e = ui_path_ext(path);
     if ui_ext_in(e, "tlw") { return Lang.Tallow; }
     if ui_ext_in(e, "c h") { return Lang.C; }
     if ui_ext_in(e, "js") { return Lang.Js; }
+    if ui_ext_in(e, "py") { return Lang.Py; }
     if ui_ext_in(e, "css") { return Lang.Css; }
     if ui_ext_in(e, "html htm svg xml") { return Lang.Html; }
     if ui_ext_in(e, "sh") { return Lang.Shell; }
     return ui_ext_in(e, "json") ? Lang.Json : Lang.None;
 }
-fn lang_name() -> str { match _lang { Lang.Tallow => return "Tallow", Lang.C => return "C", Lang.Js => return "JavaScript", Lang.Css => return "Style sheet", Lang.Html => return "Web page", Lang.Json => return "JSON", Lang.Shell => return "Shell script", else => return "Plain text", } }
+fn lang_name() -> str { match _lang { Lang.Tallow => return "Tallow", Lang.C => return "C", Lang.Py => return "Python", Lang.Js => return "JavaScript", Lang.Css => return "Style sheet", Lang.Html => return "Web page", Lang.Json => return "JSON", Lang.Shell => return "Shell script", else => return "Plain text", } }
 
 // ---- tabs -------------------------------------------------------------------------------------
 fn stow() { let k = _leaves.at(_now); k.path = _path; k.lang = _lang; k.crlf = _crlf; k.time = _seen_time; k.size = _seen_size; }
@@ -264,8 +307,12 @@ fn lex_out(s: str, state: i32, ink: *u8) -> i32 {
     else if str_starts(s, "Uncaught") || str_starts(s, "panic") || (str_find(s, "Error: ", 0) > 0 && str_find_char(s, 32, 0) > str_find(s, "Error: ", 0)) { paint(ink, 0, s.len, Ink.Word); }
     return 0;
 }
-// A place in a text, written NAME.EXT:LINE or NAME.EXT:LINE:COLUMN: where it stands and which line it means.
+// A place in a text, written NAME.EXT:LINE, NAME.EXT:LINE:COLUMN or as in Python: where it stands and which line it means.
 fn spot(s: str, a: *i32, b: *i32, line: *i32) -> bool {
+    if str_starts(s, "  File \"") {                      // as Python writes it: File "NAME", line N
+        let e = str_find(s, "\", line ", 8);
+        if e > 0 { var k = e + 8; var n = 0; while k < s.len && is_digit(s[k]) && n < 1000000 { n = n * 10 + s[k] - '0'; k++; } *a = 8; *b = k; *line = n; return true; }
+    }
     var i = 1;
     while i + 1 < s.len {
         if s[i] != ':' || !is_digit(s[i + 1]) || !is_alnum(s[i - 1]) { i++; continue; }
@@ -286,8 +333,8 @@ fn follow(ui: *Ui, s: str) -> bool {                    // opens the place named
     if !spot(s, &a, &b, &line) { return false; }
     var from = 0;
     while from < s.len && s[from] == ' ' { from++; }
-    let end = str_find_char(s, ':', a);
-    var col = 0; let c = str_find_char(s[..b], ':', end + 1);
+    let py = a == 8 && s[7] == '"'; let end = str_find_char(s, py ? '"' : ':', a);
+    var col = 0; let c = py ? -1 : str_find_char(s[..b], ':', end + 1);
     if c >= 0 { col = max(parse_int(s[c + 1..b], null) - 1, 0); }
     for k in 0..4 {                                      // names with spaces start further left
         let nm = s[(k & 1) == 0 ? a : min(from, a)..end];
@@ -301,11 +348,20 @@ fn follow(ui: *Ui, s: str) -> bool {                    // opens the place named
     }
     return false;
 }
-fn runs() -> bool { return _lang == Lang.Tallow || (_lang == Lang.C && !str_ends(_path, ".h")) || _lang == Lang.Js || _lang == Lang.Shell || _lang == Lang.Html; }
+fn runs() -> bool { return _lang == Lang.Tallow || (_lang == Lang.C && !str_ends(_path, ".h")) || _lang == Lang.Js || _lang == Lang.Py || _lang == Lang.Shell || _lang == Lang.Html; }
+fn asks_you() -> bool {                                 // a Python program with input() needs a keyboard, so it goes to a terminal
+    let s = t.text(); var i = str_find(s, "input(", 0);
+    while i >= 0 {
+        var a = i; while a > 0 && s[a - 1] != 10 { a--; }
+        if (i == 0 || !is_alnum(s[i - 1]) && s[i - 1] != '_' && s[i - 1] != '.') && str_find_char(s[a..i], '#', 0) < 0 { return true; }
+        i = str_find(s, "input(", i + 1);
+    }
+    return false;
+}
 fn halt() { if _pid > 0 { proc_job(_pid, Job.End); } }
 fn quote_for_shell(sb: *StrBuf, s: str) { sb.add_byte(39); for c in s { if c == 39 { sb.add("'\\''"); } else { sb.add_byte(c); } } sb.add_byte(39); }
 fn start_it(ui: *Ui, apart: bool) {                     // apart: in a terminal, for programs that read the keyboard
-    if !runs() { ui_tell(ui, "This can't be run", "Programs end in .tlw (Tallow), .c (C), .js (JavaScript) or .sh (for the shell); web pages in .html open in Moth. Save the text under such a name first."); return; }
+    if !runs() { ui_tell(ui, "This can't be run", "Programs end in .tlw (Tallow), .c (C), .py (Python), .js (JavaScript) or .sh (for the shell); web pages in .html open in Moth. Save the text under such a name first."); return; }
     stow();
     let back = _now;                                     // what it imports may stand in the other tabs
     for k in 0.._leaves.len { if k != back && _leaves.at(k).t.changed() && _leaves.at(k).path.len > 0 { bring(k); let ok = save(ui, false); stow(); if !ok { return; } } }
@@ -313,10 +369,10 @@ fn start_it(ui: *Ui, apart: bool) {                     // apart: in a terminal,
     if (t.changed() || _path.len == 0) && !(t.readonly && _path.len > 0) && !save(ui, false) { return; }
     if _lang == Lang.Html { ui_run("moth", _path); return; }
     let is_c = _lang == Lang.C;
-    let prog = is_c ? "/sys/bin/cc.lx" : _lang == Lang.Tallow ? "/sys/bin/tlw.lx" : _lang == Lang.Js ? "/sys/bin/flit.lx" : "/sys/bin/sh.lx";
-    if apart {
+    let prog = is_c ? "/sys/bin/cc.lx" : _lang == Lang.Tallow ? "/sys/bin/tlw.lx" : _lang == Lang.Js ? "/sys/bin/flit.lx" : _lang == Lang.Py ? "/sys/bin/python.lx" : "/sys/bin/sh.lx";
+    if apart || _lang == Lang.Py && asks_you() {
         var sb: StrBuf;
-        sb.add("cd "); quote_for_shell(&sb, ui_path_dir(_path)); sb.add(is_c ? "; cc run " : _lang == Lang.Tallow ? "; tlw run " : _lang == Lang.Js ? "; flit " : "; sh ");
+        sb.add("cd "); quote_for_shell(&sb, ui_path_dir(_path)); sb.add(is_c ? "; cc run " : _lang == Lang.Tallow ? "; tlw run " : _lang == Lang.Js ? "; flit " : _lang == Lang.Py ? "; python " : "; sh ");
         quote_for_shell(&sb, ui_path_name(_path));
         ui_run("terminal", sb.str());
         sb.free();
@@ -330,7 +386,9 @@ fn start_it(ui: *Ui, apart: bool) {                     // apart: in a terminal,
     let args: [3]str = [_lang == Lang.Tallow || is_c ? "run" : _path, "--plain", _path];
     chdir(_ran.str());
     _began = time_ms();
+    if _lang == Lang.Py { handle_copy(b[1], 2); }         // its messages come here as well
     _pid = proc_spawn(prog, args[..][.._lang == Lang.Tallow || is_c ? 3 : 1], a[0], b[1]);
+    if _lang == Lang.Py { handle_copy(-1, 2); }
     file_close(a[0]); file_close(a[1]); file_close(b[1]);      // it finds nothing to read
     _pipe = b[0];
     if _pid < 0 { file_close(_pipe); _pid = 0; format(&_done, "It can't be started: ", ui_path_name(prog), file_exists(prog) ? "" : " is not on this disk"); return; }
@@ -352,9 +410,18 @@ fn drain(ui: *Ui) {                                     // takes what the progra
         _out.caret(_out.buf.len, false);
         if time_ms() - t0 > 12 { ui.soon(1); return; }
     }
+    if more && _lang == Lang.Py { finish(); if _bad { blame(ui); } return; }
     if more { finish(); if _bad && _out.buf.len > 0 { let e = _out.line_end(0); if str_find(_out.text()[..e], ": error: ", 0) > 0 { let s = str_dup(_out.text()[..e]); follow(ui, s); free(s); _out.caret(0, false); } } }
 }
 var _bad: bool;
+fn blame(ui: *Ui) {                                     // the last place in a traceback that is in a file of ours
+    let s = _out.text(); var e = s.len;
+    while e > 0 {
+        var a = e - 1; while a > 0 && s[a - 1] != 10 { a--; }
+        if str_starts(s[a..e], "  File \"") && s[a + 8] != '<' { let l = str_dup(s[a..e]); follow(ui, l); free(l); return; }
+        e = a;
+    }
+}
 fn clean(s: []u8) -> str {                              // without colours and other codes for a terminal
     var n = 0; var i = 0;
     while i < s.len {
@@ -416,7 +483,7 @@ fn set_path(p: str) {                                   // takes over p
     _path = p;
     if old.len > 0 && old.ptr != p.ptr { free(old); }
     let l = lang_of(p);
-    if l != _lang || t.fnt == null { _lang = l; t.numbers = l != Lang.None; t.wrap = l == Lang.None; look(); }
+    if l != _lang || t.fnt == null { _lang = l; t.numbers = l != Lang.None; t.wrap = l == Lang.None; t.colon = l == Lang.Py; look(); }
 }
 fn load(ui: *Ui, p: str) -> bool {                      // takes over p
     var err = 0;
@@ -637,7 +704,7 @@ fn run(ui: *Ui, what: str) -> bool {                    // false: quit
         "Duplicate line" => { var e = Event { kind: Ev.KeyDown, key: 'd', mods: Mod.Ctrl }; t.key(&e); }
         "Comment lines" => {
             if t.readonly { return true; }
-            match _lang { Lang.Tallow, Lang.C, Lang.Js => t.shift_lines(false, "//"), Lang.Shell => t.shift_lines(false, "#"), Lang.Css => t.enclose("/*", "*/"), Lang.Html => t.enclose("<!--", "-->"), else => {} }
+            match _lang { Lang.Tallow, Lang.C, Lang.Js => t.shift_lines(false, "//"), Lang.Shell, Lang.Py => t.shift_lines(false, "#"), Lang.Css => t.enclose("/*", "*/"), Lang.Html => t.enclose("<!--", "-->"), else => {} }
         }
         "Wrap lines" => { t.wrap = !t.wrap; look(); }
         "Line numbers" => t.numbers = !t.numbers,

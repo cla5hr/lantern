@@ -220,7 +220,7 @@ def help(*what):
     help("for")       a word of the language; help("words") lists them
     help("random")    a module; help("modules") lists them
     dir(something)    only the names
-More: /share/python/examples has programs to read, change and run.""")
+More: /sys/share/python/examples has programs to read, change and run.""")
         return
     x = what[0]
     out = []
