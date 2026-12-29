@@ -30,6 +30,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * Sixteen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
+* **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
 * **Send a program to a friend:** "Share as a link…" in the Editor (menu File) or in Files (right click), or `share party.tlw` in the terminal. The link is then
   on the clipboard. The whole file is inside it, so nothing is uploaded and nobody needs an account; for the same reason it can't be taken back. Texts, pictures and tunes work as well.
@@ -109,6 +110,20 @@ and can't do stands in `spec/c.md`.
 It is good enough for Doom. The game is not in this project; `node tools/doom.js` makes it out of its free source, and
 [doom/README.md](../doom/README.md) says step by step how to get and play it, also for somebody who has never done such a thing.
 
+## Linux
+
+Burrow is a small RISC-V computer inside Lantern, with 64 MB of memory, a clock and a line for text. On it runs a real Linux 6.1, made by the project mini-rv32ima-images on GitHub. It isn't part of Lantern and
+not in this repository; you fetch it once:
+
+1. Open Burrow, press "Copy the address", and open that address in a new tab. A zip file of 1.5 MB arrives.
+2. Drop it on Burrow's window, or press "Choose the file…". Burrow checks that it is the right one and keeps it in `/home/Burrow`.
+
+It logs in by itself. "Put a file in…" and "Get a file out…" carry files between Lantern and Linux, 24 MB at most, while the shell waits at an empty line. Closing the window asks whether Linux should sleep; then it
+goes on at the same place next time. After "Switch off" its files are gone, because it has no disk. In Lantern's terminal, `linux 'uname -a'` runs one command, and `ls | linux 'wc -l'` sends it something.
+
+There is no network, no picture and no floating point in it, and a program that is running doesn't notice when the window changes its size. `spec/linux.md` has the details, also the one mistake
+of that Linux that Burrow works around.
+
 ## How the layers fit
 
 1. `host/main.js` unpacks the kernel and the system disk from the page and starts a `Machine`: 256 MB of memory in one typed
@@ -123,7 +138,7 @@ It is good enough for Doom. The game is not in this project; `node tools/doom.js
 5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
    is one.
 
-The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 
 ## The chip
 
@@ -158,7 +173,8 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
 * **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks
   from outside. Lantern asks nobody anything before you choose this. Send the link and the code by a way you trust: whoever carries both could exchange them and sit in between. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
-* **One friend at a time,** and only Bluster and Switchback can be played. A tab in the background is slowed down by the browser: files then take longer, and a match waits.
+* **Six people at most,** and the browser of whoever invited passes everything on: that person could read it with a changed Lantern, and when they leave, all are apart. Bluster, Chess and Switchback are for two.
+  A tab in the background is slowed down by the browser: files then take longer, and a match waits.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
@@ -166,4 +182,4 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
 * **Security of Moth:** same-origin rules, cookie rules and certificate checks are there and were tested against hostile pages, but not the
   way a real browser is. X-Frame-Options and Content-Security-Policy are ignored. Don't enter passwords in it.
 * **Sound** needs a click first, as in every web page.
-* Without WebAssembly large pages and some games are slow.
+* Without WebAssembly large pages and some games are slow. Switchback then draws a smaller, coarser picture.

@@ -1,7 +1,7 @@
 <h1 align="center">Lantern</h1>
 
 <p align="center"><b>A whole computer, built from nothing, in one web page.</b><br>
-Its own processor. Its own programming language. Its own operating system.<br>Its own web browser, with its own JavaScript engine. Ten games. Even the letters.</p>
+Its own processor. Its own programming language. Its own operating system.<br>Its own web browser, with its own JavaScript engine. Twelve games. Even the letters.</p>
 
 <p align="center"><img src="book/img/lantern.gif" width="768" alt="Lantern: the desktop, a terminal, two games and the web browser"></p>
 
@@ -53,15 +53,16 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 | ![Paint](book/img/paint.png) | ![The Music box](book/img/music.png) |
 | ![The Dusk Courier, a newspaper in the built-in internet](book/img/courier.png) | ![A museum about the machine](book/img/museum.png) |
 
-### Ten games
+### Twelve games
+
+<p align="center"><img src="book/img/switchback.png" width="720" alt="Switchback: carts race down a mountain at dusk"><br><b>Switchback</b>: race down a mountain at night. Real 3D, without a graphics card: the processor works out every dot</p>
 
 | | | |
 |---|---|---|
 | ![Vesper](book/img/vesper.png) **Vesper**: glide over an island at dusk | ![Holm](book/img/holm.png) **Holm**: keep an island dry for 28 days | ![Sootfall](book/img/sootfall.png) **Sootfall**: eight dark floors and one lamp |
 | ![Neap](book/img/neap.png) **Neap**: jump, and steer the tide | ![Weather Jar](book/img/weatherjar.png) **Weather Jar**: a world in a glass | ![Thaw](book/img/thaw.png) **Thaw**: a solitaire of fire and frost |
 | ![Taper](book/img/taper.png) **Taper**: a flame that lasts three steps | ![Glim](book/img/glim.png) **Glim**: a puzzle with moths | ![Bluster](book/img/bluster.png) **Bluster**: a duel of bellows, alone or for two |
-
-...and **Lariat**: a spark that never stops, and loops of light.
+| ![Chess](book/img/chess.png) **Chess**: against four players in the machine, or a friend | ![Lariat](book/img/lariat.png) **Lariat**: a spark that never stops, and loops of light | |
 
 ## Does it run Doom?
 
@@ -76,6 +77,13 @@ node tools/doom.js --fetch
 Drop the two files it makes onto Lantern's desktop and double-click `doom`. [doom/README.md](doom/README.md) explains every step.
 
 For C programs of your own, write `hello.c` in the editor and press <kbd>F5</kbd>. An example to start with: `cc run /sys/share/c/examples/pond.c` in the terminal.
+
+## Does it run Linux?
+
+<p align="center"><img src="book/img/burrow.png" width="560" alt="Linux in a window of Lantern"></p>
+
+That, too. **Burrow** is a second, smaller computer inside this one, with a RISC-V processor, and a real Linux 6.1 runs on it. Linux isn't part of this project: when you open Burrow for the first time, it tells you
+where to get it (one free file, 1.5 MB). Drop it on the window, and about a second later there's a shell with `vi` and `top`. Close the window, and Linux sleeps until you come back.
 
 ## Up to six Lanterns on strings
 

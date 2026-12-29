@@ -27,6 +27,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 * What comes in a link or over the wire is a stranger's: check every length, name and number, and never touch the visitor's own disk before they press Keep.
 * The processor exists three times: `host/cpu.js` (the reference), `host/jit.js`, `chip/`. A new instruction goes into all three and into `spec/cpu.md`.
 * `doom/` holds only our own few hundred lines between Doom and Lantern. Doom's text and data are fetched into `vendor/` and never committed.
+* The same with Linux: `apps/burrow/` is the machine, Linux itself is fetched (`node tools/linux.js --fetch`) into `vendor/linux/`, never committed and not in the page. No test may need it.
 * Files in `host/` also run inside Lantern's own browser: plain, conservative JavaScript there.
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.
