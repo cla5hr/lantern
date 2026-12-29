@@ -50,7 +50,7 @@ var bodies = [];
   check('joined', await join(), [wire.state(), you.state(), wire.why()]);
   // everything at once: he sends, and here somebody clicks everywhere and writes
   for (n = 0; n < (checked ? 60 : 500) && !crashed(); n++) {
-    honest(n % 40 - 20); if (n % 40 < 20) { for (i = rnd(12); i > 0; i--) chat(); for (i = rnd(6); i > 0; i--) piece(); }      // a storm, then a while of quiet, in which whoever sits here goes through the buttons
+    honest(n % 40 - 20); if (n % 40 < 20) { for (i = rnd(12); i > 0; i--) chat(); for (i = rnd(6); i > 0; i--) piece(); if (n % 5 === 0) say([13 + n / 5 % 3].concat(n % 2 ? [] : text(n % 9))); }      // a storm, then a while of quiet, in which whoever sits here goes through the buttons
     else { for (i = 0; i < 6; i++) h.wheel(X + 200, Y + 200, 1200); for (i = 0; i < 3; i++) h.click(X + 262, Y + 500 - (n % 10 * 3 + i) * 15); }
     if (n % 40 < 20) { if (rnd(3) === 0) h.click(X + 262, Y + 60 + rnd(450)); if (rnd(9) === 0) h.click(X + 350, Y + 60 + rnd(450)); if (rnd(6) === 0) h.type('hello\n'); if (rnd(20) === 0) h.key('Escape'); if (rnd(4) === 0) h.wheel(X + 200, Y + 200, rnd(2) ? -300 : 300); }
     if (slot('bluster') >= 0) for (i = rnd(5); i > 0; i--) move({ round: 1, next: 0 });

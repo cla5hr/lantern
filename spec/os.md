@@ -334,7 +334,7 @@ turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`
 other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster is the example (Chess sends whole moves instead); Tin Can names the game in its question.
 
 **A race for up to six** (`apps/switchback/crowd.tlw`, channel `carts`) can't wait for the slowest line of all. Each side reckons the whole race, but only its own cart for good; whoever invited also reckons
-the machine's rivals, chooses the road and passes everything on. Fifteen times a second a note of 30 bytes says where a cart is, how fast it goes and which keys are down, together about 13 KB a second for six people
+the machine's rivals, chooses the road and passes everything on. Fifteen times a second a note of 30 bytes says where a cart is, how fast it goes and which keys are down, together about 12 KB a second for six people
 at the one in the middle. A note is some steps old when it arrives: the cart is driven on from there up to now, and what was wrong with the guess slips away in the picture only. All count the same clock. Who hasn't been
 heard for a second and a half is drawn as a mere light and touches nobody; who leaves is replaced by one of the machine's drivers; when the one in the middle leaves, everybody is told and finishes alone; who comes during a race
 waits for the next. The messages are listed at the top of the file, and every number in them is checked: nonsense from a guest ends only the line to that guest. In Tin Can the one in the middle opens the race for
