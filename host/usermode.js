@@ -27,10 +27,19 @@ function run(img, opts) {
   function text(p, n) { return Buffer.from(bytes(p, n)).toString('utf8'); }
   function copy(part, p) { if (part.length) U8.set(part, p - B); } // a null pointer is fine when there is nothing to copy
   function put(p, s) { var b = Buffer.from(s); U8.set(b, p - B); return b.length; }
+  function join(n) { // nothing left: puts free pieces that lie side by side together and cuts one of n bytes off, as the kernel can
+    var l = [], r = [], i, best = -1; freed.forEach(function (a, size) { a.forEach(function (p) { l.push([p, size]); }); }); l.sort(function (a, b) { return a[0] - b[0]; });
+    l.forEach(function (x) { var q = r[r.length - 1]; if (q && q[0] + q[1] === x[0]) q[1] += x[1]; else r.push(x); });
+    if (r.length && r[r.length - 1][0] + r[r.length - 1][1] === heapAt) { i = heapAt; heapAt = r.pop()[0]; U8.fill(0, heapAt - B, i - B); }
+    for (i = 0; i < r.length; i++) if (r[i][1] >= n && (best < 0 || r[i][1] < r[best][1])) best = i;
+    if (heapAt + n > B + cpu.ram - 8192 && best >= 0 && r[best][1] > n) { r.push([r[best][0] + n, r[best][1] - n]); r[best][1] = n; }
+    freed.clear(); r.forEach(function (x) { if (!freed.has(x[1])) freed.set(x[1], []); freed.get(x[1]).push(x[0]); });
+    return heapAt + n <= B + cpu.ram - 8192 || best >= 0;
+  }
   function get(n) {
     if (n <= 0 || n > cpu.ram) return 0;
     n = (n + 4095) & -4096; var f = freed.get(n), p;
-    if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192) return 0; p = heapAt; heapAt += n; }
+    if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192 && !join(n)) return 0; f = freed.get(n); if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { p = heapAt; heapAt += n; } }
     sizes.set(p, n); if (shadow) shadow.pages(p - B, n, 0xFF); return p;
   }
   function file(p) { p = path.posix.resolve(cwd, p); return opts.path ? opts.path(p) : path.resolve(root, '.' + p); }
