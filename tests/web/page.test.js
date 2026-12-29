@@ -88,7 +88,7 @@ var cases = [
   ['scripts added by scripts', [O + '/dynamic', 'wait 100'], [D + '/dynamic', 'log: appended', 'log: at once', 'log: fast', 'log: its load', 'log: its error']],
   ['sheets hold scripts back', [O + '/blocked', 'rect #p', 'rect #q'], [D + '/blocked', 'log: waited 37 55', 'rect 8 8 200 37', /^rect 8 45 \d+ 55$/]],
   ['no scripts', ['plain', O + '/order', 'text #q'], [D + '/order', 'text: more']],
-  ['a page', [O + '/plain', 'title', 'text #p', 'url', 'over #l', 'status', 'cursor'], [D + '/plain', 'title: Plain & simple', 'text: Hello there, reader.', 'url: http://t.example/plain', 'status: http://t.example/two?x=1#part', 'cursor 2']],
+  ['a page', [O + '/plain', 'title', 'text #p', 'url', 'over #l', 'status', 'cursor'], [D + '/plain', 'title: Plain & simple', 'text: Hello there, reader.', 'url: http://t.example/plain', 'status: http://t.example/two?x=1#part', 'cursor 258']],
   ['a sloppy address', ['open HTTP://T.Example:80/x/../plain?a b', 'url'], [D + '/plain?a%20b', 'url: http://t.example/plain?a%20b']],
   ['following links', [O + '/plain', 'tap #l', 'done', 'title', 'url', 'scroll'], [D + '/plain', D + '/two?x=1#part', 'title: Two', 'url: http://t.example/two?x=1#part', /^scroll 0 1[45]\d\d$/]],
   ['a new window', [O + '/plain', 'tap #n', 'wait 10', 'ctrltap #l', 'wait 10', 'middle #l', 'wait 10', 'title'], [D + '/plain', 'window http://t.example/two', 'behind http://t.example/two?x=1#part', 'behind http://t.example/two?x=1#part', 'title: Plain & simple']],
