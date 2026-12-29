@@ -1,0 +1,347 @@
+// Chess: the mind of the computer. It looks at the moves one after the other, deeper and deeper, and keeps its place in the tree in a list
+// of its own instead of in calls: so it can stop after any slice of a few thousandths of a second and go on in the next frame.
+//   mind_begin(q, &bout, level, seed);  each frame: if mind_think(q, 11000) { play q.best }
+// It works on a copy of the board. Whoever wants something else in the meantime just forgets it.
+import "apps/chess/rules.tlw";
+
+// depth: moves it looks ahead, before it follows the exchanges to their end; nodes, ms: where it stops at the latest (0: nowhere); haze: by
+// how much it misjudges a position, in hundredths of a pawn; blind: how many of a hundred answers it overlooks.
+struct Level { name: str, what: str, depth: i32, nodes: i32, ms: i32, haze: i32, blind: i32 }
+const LEVELS: [4]Level = [
+    Level { name: "Glowworm", what: "sees little and forgets things", depth: 1, nodes: 4000, ms: 300, haze: 70, blind: 21 },
+    Level { name: "Candle", what: "sees what is near", depth: 1, nodes: 20000, ms: 500, haze: 40, blind: 7 },
+    Level { name: "Lantern", what: "plays a solid game", depth: 3, nodes: 60000, ms: 900, haze: 26, blind: 3 },
+    Level { name: "Lighthouse", what: "sees far", depth: 60, nodes: 0, ms: 1500, haze: 3, blind: 0 } ];
+const HINT = Level { name: "", what: "", depth: 60, nodes: 0, ms: 700, haze: 0, blind: 0 };
+
+const WORTH: [8]i32 = [0, 92, 328, 344, 505, 985, 9000, 0];       // what a man is worth when it comes to an exchange
+const HUGE = 32000; const MATE = 30000; const SURE = 29000;        // a mate in n half-moves is worth MATE - n; more than SURE is a mate
+const DEEP = 72; const ROOM = 9000; const CELLS = 262144;
+
+// ---- what a position is worth --------------------------------------------------------------------
+var _mid: [2048]i32; var _late: [2048]i32; var _weighed: bool;      // man << 7 | square: worth with many men on the board, and with few; Black's are negative
+fn _weigh() {
+    if _weighed { return; } _weighed = true;
+    let push: [8]i32 = [0, 0, 3, 7, 15, 30, 52, 0]; let push2: [8]i32 = [0, 5, 9, 17, 32, 58, 95, 0];
+    let nest: [8]i32 = [24, 34, 14, -8, 2, -12, 38, 24];             // where a king feels at home on the first rank
+    for s in 0..128 {
+        if s & 0x88 { continue; }
+        let f = s & 7; let r = s >> 4; let x = min(f, 7 - f); let y = min(r, 7 - r); let c = x + y;       // c: 0 in a corner, 6 in the middle
+        for man in 1..7 {
+            var a = 0; var z = 0;
+            match man as Man {
+                Man.Pawn => { a = 84 + push[r] + (x == 3 ? (r == 1 ? -17 : r == 2 ? 6 : r == 3 ? 21 : r == 4 ? 24 : 8) : x == 2 && r > 2 ? 7 : x == 0 ? -7 : 0); z = 104 + push2[r]; }
+                Man.Knight => { a = 296 + c * 8 + (r == 4 || r == 5 ? 7 : 0) - (x == 0 ? 12 : 0) - (r == 0 ? 10 : 0); z = 276 + c * 7; }
+                Man.Bishop => { a = 326 + c * 3 - (r == 0 ? 13 : 0) + (x == 1 && r == 1 ? 9 : 0); z = 306 + c * 2; }
+                Man.Rook => { a = 470 + x * 3 + (r == 6 ? 15 : 0); z = 536 + (r == 6 ? 8 : 0); }
+                Man.Queen => { a = 978 + c * 2 - (r > 1 && r < 5 ? 5 : 0); z = 950 + c * 7; }
+                Man.King => { a = r == 0 ? nest[f] : r == 1 ? -14 - x * 6 : -26 - r * 13; z = c * 11 - 34; }
+                else => {}
+            }
+            _mid[man << 7 | s] = a; _late[man << 7 | s] = z; _mid[(man | BLACK) << 7 | s ^ 0x70] = -a; _late[(man | BLACK) << 7 | s ^ 0x70] = -z;
+        }
+    }
+}
+const _DANGER: [16]i32 = [0, 0, 6, 14, 26, 42, 62, 86, 114, 146, 180, 216, 250, 280, 304, 320];
+const _FREE: [8]i32 = [0, 6, 10, 22, 42, 74, 118, 0];              // a pawn that no other pawn can stop, by its rank
+const _FREE_MID: [8]i32 = [0, 2, 4, 9, 20, 40, 66, 0];
+fn _apart(a: i32, b: i32) -> i32 { return max(abs((a & 7) - (b & 7)), abs((a >> 4) - (b >> 4))); }
+// In hundredths of a pawn, for the side that moves.
+fn board_worth(b: *Board) -> i32 {
+    _weigh();
+    var mid = 0; var late = 0; var heavy = 0; var men = 0;
+    var pawns: [20]i32; var rear: [20]i32; var bishops: [2]i32; var force: [2]i32;       // pawns by side * 10 + file + 1; rear: the rank of the hindmost one, seen from its own side
+    var list: [16]i32;
+    for i in 0..20 { rear[i] = 8; }
+    for i in 0..32 {
+        if i & 15 >= b.n[i >> 4] { continue; }
+        let s = b.list[i] as i32; let k = b.on[s] as i32; let man = k & 7; let c = k >> 3;
+        mid += _mid[k << 7 | s]; late += _late[k << 7 | s];
+        if man == Man.Pawn { let f = c * 10 + (s & 7) + 1; pawns[f]++; rear[f] = min(rear[f], c == 0 ? s >> 4 : 7 - (s >> 4)); if men < 16 { list[men] = s; } men++; }
+        else if man != Man.King { force[c] += WORTH[man]; heavy += man == Man.Queen ? 4 : man == Man.Rook ? 2 : 1; if man == Man.Bishop { bishops[c]++; } }
+    }
+    for c in 0..2 { let sign = c == 0 ? 1 : -1; if bishops[c] > 1 { mid += sign * 31; late += sign * 47; } }
+    for i in 0..men {
+        let s = i < 16 ? list[i] : 0; if i >= 16 { break; }
+        let c = b.on[s] >> 3 as i32; let sign = c == 0 ? 1 : -1; let f = c * 10 + (s & 7) + 1; let g = f + (c == 0 ? 10 : -10); let r = c == 0 ? s >> 4 : 7 - (s >> 4); let up = c == 0 ? 16 : -16;
+        if pawns[f - 1] + pawns[f + 1] == 0 { mid -= sign * 13; late -= sign * 16; }
+        else if s - up - 1 & 0x88 == 0 && b.on[s - up - 1] == b.on[s] || s - up + 1 & 0x88 == 0 && b.on[s - up + 1] == b.on[s] { mid += sign * (5 + r * 2); late += sign * (3 + r * 2); }
+        else if rear[f - 1] > r && rear[f + 1] > r { mid -= sign * 8; late -= sign * 9; }      // nobody can protect it any more
+        if pawns[f] > 1 && rear[f] < r { mid -= sign * 7; late -= sign * 19; }
+        if 7 - rear[g - 1] <= r && 7 - rear[g] <= r && 7 - rear[g + 1] <= r {       // nobody of the others in front of it
+            var z = _FREE[r]; let own = b.list[c * 16] as i32; let other = b.list[16 - c * 16] as i32;
+            if r > 2 { z += (_apart(other, s + up) * 5 - _apart(own, s + up) * 2) * (r - 2); if b.on[s + up] != 0 { z -= z / 3; } if force[1 - c] == 0 { let goal = c == 0 ? 0x70 | s & 7 : s & 7; if _apart(other, goal) - (b.turn == c ? 0 : 1) > 7 - r { z += 500; } } }
+            mid += sign * _FREE_MID[r]; late += sign * z;
+        }
+    }
+    for c in 0..2 {
+        let sign = c == 0 ? 1 : -1; let prey = b.list[16 - c * 16] as i32; let own = c << 3; var near = 0; var hunters = 0; var m = 0; var z = 0;
+        let foe = Man.Pawn | (own ^ BLACK); let up = c == 0 ? 16 : -16;
+        for i in c * 16 + 1..c * 16 + b.n[c] {
+            let s = b.list[i] as i32; let man = b.on[s] & 7; if man == Man.Pawn { continue; }
+            var n = 0; var at = 0;
+            if man == Man.Knight {
+                for d in LEAPS { let t = s + d; if t & 0x88 { continue; } let o = b.on[t]; if o != 0 && o >> 3 == c { continue; } if t + up + 1 & 0x88 == 0 && b.on[t + up + 1] == foe || t + up - 1 & 0x88 == 0 && b.on[t + up - 1] == foe { continue; } n++; if way_who[t - prey + 119] & 1 << Man.King { at++; } }
+                m += n * 5 - 20; z += n * 5 - 20;
+            } else {
+                for k in (man == Man.Rook ? 4 : 0)..(man == Man.Bishop ? 4 : 8) {
+                    let d = DIRS[k]; var t = s + d;
+                    while t & 0x88 == 0 { let o = b.on[t]; if way_who[t - prey + 119] & 1 << Man.King { at++; } if o != 0 { if o >> 3 != c { n++; } break; } n++; t += d; }
+                }
+                if man == Man.Bishop { m += n * 5 - 30; z += n * 5 - 30; }
+                else if man == Man.Queen { m += n * 2 - 22; z += n * 3 - 34; }
+                else {
+                    m += n * 3 - 20; z += n * 5 - 34; let f = c * 10 + (s & 7) + 1;
+                    if pawns[f] == 0 { if pawns[11 - c * 10 + (s & 7)] == 0 { m += 25; z += 11; } else { m += 12; z += 6; } }
+                }
+            }
+            if at > 0 { hunters++; near += at + (man == Man.Queen ? 4 : man == Man.Rook ? 2 : 1); }
+        }
+        if hunters > 1 && force[c] > 800 { m += _DANGER[min(15, near * 2 / 3)]; } else { m += near * 2; }
+        // the wall before one's own king
+        let king = b.list[c * 16] as i32;
+        if force[1 - c] > 1200 {
+            let r = c == 0 ? king >> 4 : 7 - (king >> 4);
+            for f in max(0, (king & 7) - 1)..min(7, (king & 7) + 1) + 1 { let q = rear[c * 10 + f + 1]; let gap = q == 8 || q < r ? 5 : q - r; m -= gap == 5 ? 23 : gap > 1 ? (gap - 1) * 8 : gap == 0 ? 4 : 0; if pawns[11 - c * 10 + f] == 0 { m -= 8; } }
+        }
+        mid += sign * m; late += sign * z;
+    }
+    let all = min(heavy, 24); var v = (mid * all + late * (24 - all)) / 24;
+    // the last men: without pawns a small lead wins nothing, a large one has to drive the other king to the edge
+    let ahead = v > 0 ? 0 : 1; let behind = 1 - ahead; let lead = force[ahead] - force[behind];
+    var some = 0; for f in 1..9 { some += pawns[ahead * 10 + f]; }
+    if some == 0 {
+        if lead < 420 { v /= force[ahead] < 420 ? 16 : 5; }
+        else { let k = b.list[behind * 16] as i32; let f = k & 7; let r = k >> 4; let edge = 6 - min(f, 7 - f) - min(r, 7 - r); let push = edge * 14 + (8 - _apart(k, b.list[ahead * 16])) * 8; v += ahead == 0 ? push : -push; }
+    }
+    return (b.turn == 0 ? v : -v) + 9;
+}
+// What an exchange on one square brings, if both sides always take with the least man.
+fn _least(b: *Board, s: i32, by: i32) -> i32 {
+    var best = -1; var worth = HUGE; let from = by * 16;
+    for i in from..from + b.n[by] {
+        let a = b.list[i] as i32; let r = way_who[s - a + 119] as i32; if r == 0 { continue; }
+        let k = b.on[a] as i32; let man = k & 7; if man == 0 || r & (k == Man.Pawn ? 1 : 1 << man) == 0 || WORTH[man] >= worth { continue; }
+        if man >= Man.Bishop && man <= Man.Queen { let w = way_step[s - a + 119] as i32; var t = a + w; while t != s && b.on[t] == 0 { t += w; } if t != s { continue; } }
+        best = a; worth = WORTH[man]; if man == Man.Pawn { break; }
+    }
+    return best;
+}
+fn board_gain(b: *Board, m: i32) -> i32 {
+    let from = m & 255; let to = m >> 8 & 255; let man = b.on[from] & 7; var gains: [34]i32; var at: [34]i32; var who: [34]u8; var n = 0; var by = 1 - b.turn;
+    gains[0] = man == Man.Pawn && to == b.ep ? WORTH[Man.Pawn] : WORTH[b.on[to] & 7]; var stands = WORTH[man];
+    if m >> 16 { gains[0] += WORTH[m >> 16] - WORTH[Man.Pawn]; stands = WORTH[m >> 16]; }
+    at[0] = from; who[0] = b.on[from]; b.on[from] = 0;
+    while n < 32 {
+        let a = _least(b, to, by); if a < 0 { break; }
+        n++; gains[n] = stands - gains[n - 1]; at[n] = a; who[n] = b.on[a]; stands = WORTH[b.on[a] & 7]; b.on[a] = 0; by = 1 - by;
+        if max(-gains[n - 1], gains[n]) < 0 { break; }
+    }
+    for i in 0..=n { b.on[at[i]] = who[i]; }
+    while n > 0 { gains[n - 1] = -max(-gains[n - 1], gains[n]); n--; }
+    return gains[0];
+}
+
+// ---- the search --------------------------------------------------------------------------------------
+enum _Do { Enter, Next, Passed, Thin, Slim, Full }                // what comes next at a place in the tree; the last four wait for the value from below
+enum _Is { None, Exact, Least, Most }
+struct Cell { key: u32, m: i32, v: i16, depth: i8, is: u8 }          // what was found out about a position before
+struct Ply { step: _Do, alpha: i32, beta: i32, low: i32, depth: i32, best: i32, best_m: i32, worth: i32, from: i32, n: i32, i: i32, m: i32, tried: i32, known: i32, back: Back, check: bool, passed: bool, wide: bool, dull: bool, killer: [2]i32 }
+struct Mind {
+    b: Board, on: bool, best: i32, value: i32, depth: i32, nodes: i32, spent: i32, slices: i32, longest: i32,       // spent: µs so far; longest: of a slice
+    lv: Level, seed: u32, _look: i32, _low: i32, _high: i32, _d: i32, _back: i32, _top: i32, _base: i32,
+    _ply: [DEEP]Ply, _moves: [ROOM]i32, _rank: [ROOM]i32, _taste: [2048]i32, _key: [DEEP + 112]u32, _key2: [DEEP + 112]u32,
+    _table: []Cell, _table_of: u32
+}
+fn mind_new() -> *Mind { let q = new Mind; q._table = new [CELLS]Cell; return q; }
+fn mind_free(q: *Mind) { free(q._table); free(q); }
+fn mind_begin(q: *Mind, g: *Bout, lv: *Level, seed: u32) {
+    _weigh(); q.b = g.b; q.lv = *lv; q.seed = seed; q.best = 0; q.value = 0; q.nodes = 0; q.spent = 0; q.slices = 0; q.longest = 0; q._look = 0; q.on = true;
+    let of = seed * 31 + lv.haze * 7 + lv.blind + 1;
+    if q._table_of != of { q._table_of = of; memfill(q._table.ptr, 0, CELLS * sizeof(Cell)); }
+    for &t in q._taste[..] { *t /= 4; } for &p in q._ply[..] { p.killer[0] = 0; p.killer[1] = 0; }
+    let n = min(min(g.said.len, q.b.half), 104); q._base = n;       // the positions since something was taken: none of them should come again
+    for i in 0..n { let u = &g.said.at(g.said.len - n + i).back; q._key[i] = u.key; q._key2[i] = u.key2; }
+    q._key[n] = q.b.key; q._key2[n] = q.b.key2;
+    var l: [MOST]i32; let k = board_legal(&q.b, l); if k == 0 { q.on = false; return; }
+    q.best = l[0]; if k == 1 { q.on = false; return; }
+    let m = _first(g, seed); if m != 0 && board_allows(&q.b, m) { q.best = m; q.on = false; return; }
+    q._again(1, -HUGE, HUGE);
+}
+// The first move of each side is a matter of taste.
+fn _first(g: *Bout, seed: u32) -> i32 {
+    if g.first != 0 || g.said.len > 1 { return 0; }
+    let own: [6]str = ["e2e4", "d2d4", "e2e4", "g1f3", "d2d4", "c2c4"]; let r = (seed >> 7) % 6;
+    if g.said.len == 0 { return move_read(own[r]); }
+    let e4: [6]str = ["e7e5", "c7c5", "e7e5", "e7e6", "c7c6", "e7e5"]; let d4: [6]str = ["d7d5", "g8f6", "d7d5", "g8f6", "e7e6", "d7d5"];
+    let m = g.said.at(0).m; return m == move_of(0x14, 0x34, 0) ? move_read(e4[r]) : m == move_of(0x13, 0x33, 0) ? move_read(d4[r]) : 0;
+}
+impl Mind {
+    fn _again(self, depth: i32, low: i32, high: i32) {       // from the root once more
+        self.depth = depth; self._low = low; self._high = high; self._d = 0; self._top = 0;
+        let f = &self._ply[0]; f.step = _Do.Enter; f.alpha = low; f.beta = high; f.depth = depth; f.passed = false;
+    }
+    fn _judge(self) -> i32 {
+        let v = board_worth(&self.b); let h = self.lv.haze; if h == 0 { return v; }
+        return v + (((self.b.key ^ self.seed) * 0x9E3779B1 >> 16) as i32 * (2 * h + 1) >> 16) - h;
+    }
+    fn _twice(self, d: i32) -> bool {                       // a circle: the position was here before in this line of thought, or twice in the game
+        let at = self._base + d; let b = &self.b; var i = at - 4; let end = max(0, at - b.half); var n = 0;
+        while i >= end { if self._key[i] == b.key && self._key2[i] == b.key2 { n++; if i >= self._base || n > 1 { return true; } } i -= 2; }
+        return false;
+    }
+    fn _overlooks(self, m: i32) -> bool { return ((self.b.key ^ self.seed * 77 ^ m as u32 * 0x01000193) * 0x9E3779B1 >> 16) as i32 * 100 >> 16 < self.lv.blind; }
+    // Puts the moves in an order: what was best before, then takes that gain something, then what was good elsewhere.
+    fn _order(self, from: i32, n: i32, known: i32, k0: i32, k1: i32) {
+        let b = &self.b;
+        for i in from..from + n {
+            let m = self._moves[i]; let a = m & 255; let to = m >> 8 & 255; let k = b.on[a] as i32; let v = b.on[to] & 7; var r = 0;
+            if m == known { r = 1 << 30; }
+            else if v != 0 || m >> 16 || k & 7 == Man.Pawn && to == b.ep {
+                let w = v == 0 ? 92 : WORTH[v]; r = (1 << 24) + w * 16 - WORTH[k & 7] / 8 + (m >> 16) * 64;
+                if v != 0 && WORTH[k & 7] > w && board_gain(b, m) < 0 { r = -(1 << 24) + w; }
+            }
+            else if m == k0 { r = (1 << 23) + 1; } else if m == k1 { r = 1 << 23; }
+            else { r = self._taste[k << 7 | to]; }
+            self._rank[i] = r;
+        }
+    }
+    fn _pick(self, i: i32, end: i32) -> i32 {               // brings the best of the rest to place i
+        var at = i; var r = self._rank[i];
+        for j in i + 1..end { if self._rank[j] > r { r = self._rank[j]; at = j; } }
+        let m = self._moves[at]; self._moves[at] = self._moves[i]; self._rank[at] = self._rank[i]; self._moves[i] = m; self._rank[i] = r;
+        return m;
+    }
+    fn _calm(self, low: i32, beta: i32, d: i32) -> i32 {    // follows the exchanges until it is quiet
+        let b = &self.b; var alpha = low; self.nodes++;
+        let check = board_check(b); let top = self._top; var best = -MATE + d; var stand = 0;
+        if d >= DEEP - 1 || top + MOST > ROOM { return self._judge(); }
+        if !check { stand = self._judge(); if stand >= beta { return stand; } best = stand; alpha = max(alpha, stand); }
+        let n = board_moves(b, slice_of(&self._moves[top], MOST), !check); self._order(top, n, 0, 0, 0); self._top = top + n; var u: Back;
+        for i in top..top + n {
+            let m = self._pick(i, top + n);
+            if !check {
+                if self._rank[i] < 0 { break; }
+                if m >> 16 == 0 && stand + WORTH[b.on[m >> 8 & 255] & 7] + 170 <= alpha { continue; }
+                if self.lv.blind > 0 && self._overlooks(m) { continue; }
+            }
+            if !board_make(b, m, &u, !check) { continue; }
+            let v = -self._calm(-beta, -alpha, d + 1); board_back(b, &u);
+            if v > best { best = v; if v > alpha { alpha = v; if v >= beta { break; } } }
+        }
+        self._top = top;
+        return best;
+    }
+}
+// Thinks for about `us` µs; true when it has finished: then q.best is the move.
+fn mind_think(q: *Mind, us: i32) -> bool {
+    if !q.on { return true; }
+    let begin = time_us(); let b = &q.b; var d = q._d; var ret = q._back; let limit = q.lv.ms * 1000; q.slices++; q._look = q.nodes + 60;
+    loop {
+        if d < 0 {                                        // a round is over
+            if ret <= q._low && ret > -SURE { q._again(q.depth, max(-HUGE, ret - 160), q._high); d = 0; continue; }
+            if ret >= q._high && ret < SURE { q._again(q.depth, q._low, min(HUGE, ret + 160)); d = 0; continue; }
+            q.value = ret; let so_far = q.spent + time_us() - begin;
+            if q.depth >= q.lv.depth || abs(ret) > SURE && MATE - abs(ret) + 3 <= q.depth || limit > 0 && so_far > limit * 6 / 10 || q.lv.nodes > 0 && q.nodes > q.lv.nodes { return _enough(q, begin); }
+            let next = q.depth + 1; if next < 5 || abs(ret) > SURE { q._again(next, -HUGE, HUGE); } else { q._again(next, ret - 28, ret + 28); }
+            d = 0;
+        }
+        if q.nodes >= q._look {
+            let t = time_us() - begin; q._look = q.nodes + 60;
+            if limit > 0 && q.spent + t >= limit || q.lv.nodes > 0 && q.nodes > q.lv.nodes * 2 { return _enough(q, begin); }
+            if t >= us { q.spent += t; q.longest = max(q.longest, t); q._d = d; q._back = ret; return false; }
+        }
+        let f = &q._ply[d]; var v = 0;
+        match f.step {
+            _Do.Enter => {
+                if d > 0 {
+                    if b.half >= 100 || b.half >= 4 && q._twice(d) || b.n[0] + b.n[1] <= 4 && board_bare(b) { ret = 0; d--; continue; }
+                    f.alpha = max(f.alpha, d - MATE); f.beta = min(f.beta, MATE - d - 1); if f.alpha >= f.beta { ret = f.alpha; d--; continue; }
+                }
+                f.check = board_check(b); if f.check && d < q.depth * 2 && q.lv.depth > 2 { f.depth++; }
+                if f.depth <= 0 || d >= DEEP - 2 || q._top + MOST > ROOM { ret = q._calm(f.alpha, f.beta, d); d--; continue; }
+                q.nodes++; f.wide = f.beta - f.alpha > 1; f.low = f.alpha; f.known = 0;
+                let c = &q._table[b.key & CELLS - 1];
+                if c.key == b.key2 && c.is != _Is.None {
+                    f.known = c.m;
+                    if d > 0 && !f.wide && c.depth >= f.depth {
+                        let w = c.v > SURE ? c.v - d : c.v < -SURE ? c.v + d : c.v as i32;
+                        if c.is == _Is.Exact || c.is == _Is.Least && w >= f.beta || c.is == _Is.Most && w <= f.alpha { ret = w; d--; continue; }
+                    }
+                }
+                f.worth = f.check ? -HUGE : q._judge(); f.dull = false;
+                if !f.wide && !f.check && abs(f.beta) < SURE && d > 0 {
+                    if f.depth <= 5 && f.worth - 82 * f.depth >= f.beta { ret = f.worth; d--; continue; }
+                    if f.depth >= 3 && !f.passed && f.worth >= f.beta && _has_force(b) {      // so good that even two moves of the other side don't change it?
+                        let w = &q._ply[d + 1]; board_pass(b, &f.back); f.step = _Do.Passed; w.step = _Do.Enter; w.passed = true; w.alpha = -f.beta; w.beta = 1 - f.beta; w.depth = f.depth - 3 - f.depth / 4 - min(2, (f.worth - f.beta) / 180);
+                        q._key[q._base + d + 1] = b.key; q._key2[q._base + d + 1] = b.key2; d++; continue;
+                    }
+                }
+                if f.known == 0 && f.depth >= 5 { f.depth--; }
+                _open(q, f);
+                continue;
+            }
+            _Do.Passed => {
+                board_unpass(b, &f.back); v = -ret;
+                if v >= f.beta { ret = v > SURE ? f.beta : v; d--; continue; }
+                _open(q, f);
+                continue;
+            }
+            _Do.Next => {
+                if f.i >= f.n { ret = _close(q, f, d); q._top = f.from; d--; continue; }
+                let m = q._pick(f.from + f.i, f.from + f.n); let rank = q._rank[f.from + f.i]; f.i++; let to = m >> 8 & 255; let quiet = b.on[to] == 0 && m >> 16 == 0;
+                if q.lv.blind > 0 && d < 3 && f.i > 1 && !(d == 0 && f.tried == 0) && q._overlooks(m) { f.dull = true; continue; }
+                if d > 0 && f.tried > 0 && !f.check && f.best > -SURE && abs(f.alpha) < SURE {      // not when a mate is in sight: there every move counts
+                    if quiet && f.depth <= 4 && (!f.wide && f.tried > 4 + f.depth * f.depth * 2 || f.worth + 70 + 80 * f.depth <= f.alpha) && !_gives_check(b, m) { f.best = max(f.best, min(f.alpha, f.worth + 70 + 80 * f.depth)); continue; }
+                    if !quiet && rank < 0 && f.depth <= 4 && board_gain(b, m) < -60 * f.depth { continue; }
+                }
+                if !board_make(b, m, &f.back, !f.check) { continue; }
+                f.m = m; f.tried++; q._key[q._base + d + 1] = b.key; q._key2[q._base + d + 1] = b.key2;
+                let w = &q._ply[d + 1]; w.step = _Do.Enter; w.passed = false; w.depth = f.depth - 1; w.beta = -f.alpha;
+                if f.tried == 1 { w.alpha = -f.beta; f.step = _Do.Full; }
+                else {
+                    var less = 0;                         // late moves are rarely the best: a shorter look first
+                    if f.depth >= 3 && f.tried > (f.wide ? 4 : 2) && quiet && !f.check && q.lv.depth > 2 && abs(f.alpha) < SURE { let k = f.depth * f.tried; less = 1 + (k >= 30 ? 1 : 0) + (k >= 100 ? 1 : 0) + (k >= 260 ? 1 : 0) - (f.wide ? 1 : 0) - (rank >= 1 << 23 ? 1 : 0); less = max(0, min(less, f.depth - 2)); }
+                    w.alpha = -f.alpha - 1; w.depth -= less; f.step = less > 0 ? _Do.Thin : _Do.Slim;
+                }
+                d++; continue;
+            }
+            _Do.Thin => { v = -ret; if v > f.alpha { let w = &q._ply[d + 1]; w.step = _Do.Enter; w.passed = false; w.depth = f.depth - 1; w.beta = -f.alpha; w.alpha = -f.alpha - 1; f.step = _Do.Slim; d++; continue; } }
+            _Do.Slim => { v = -ret; if v > f.alpha && v < f.beta { let w = &q._ply[d + 1]; w.step = _Do.Enter; w.passed = false; w.depth = f.depth - 1; w.beta = -f.alpha; w.alpha = -f.beta; f.step = _Do.Full; d++; continue; } }
+            else => v = -ret,
+        }
+        // the value of a move is known
+        board_back(b, &f.back); f.step = _Do.Next;
+        if v <= f.best { continue; }
+        f.best = v; if v <= f.alpha { continue; }
+        f.alpha = v; f.best_m = f.m; if d == 0 { q.best = f.m; }
+        if v < f.beta { continue; }
+        let m = f.m; let to = m >> 8 & 255;
+        if b.on[to] == 0 && m >> 16 == 0 {                // a quiet move that settled it: worth a try in other places, more than those before it
+            if f.killer[0] != m { f.killer[1] = f.killer[0]; f.killer[0] = m; }
+            let w = min(f.depth * f.depth, 400);
+            for i in f.from..f.from + f.i { let o = q._moves[i]; let t = o >> 8 & 255; if b.on[t] != 0 || o >> 16 { continue; } let h = &q._taste[b.on[o & 255] as i32 << 7 | t]; *h += o == m ? w * 16 - *h * w / 1024 : -(w * 16) - *h * w / 1024; }
+        }
+        ret = _close(q, f, d); q._top = f.from; d--;
+    }
+}
+fn _enough(q: *Mind, begin: i32) -> bool { let t = time_us() - begin; q.spent += t; q.longest = max(q.longest, t); q.on = false; return true; }
+fn _gives_check(b: *Board, m: i32) -> bool {                // by the one who moves; not by one behind him
+    let from = m & 255; let to = m >> 8 & 255; let k = b.on[from] as i32; let man = k & 7; let king = b.list[16 - b.turn * 16] as i32;
+    if way_who[king - to + 119] & (k == Man.Pawn ? 1 : 1 << man) == 0 { return false; }
+    if man == Man.Pawn || man == Man.Knight { return true; } let w = way_step[king - to + 119] as i32; var t = to + w; while t != king && (b.on[t] == 0 || t == from) { t += w; } return t == king;
+}
+fn _has_force(b: *Board) -> bool { for i in b.turn * 16 + 1..b.turn * 16 + b.n[b.turn] { if b.on[b.list[i]] & 7 != Man.Pawn { return true; } } return false; }
+fn _open(q: *Mind, f: *Ply) {                               // lists the moves at this place
+    f.from = q._top; f.i = 0; f.tried = 0; f.best = -HUGE; f.best_m = 0; f.step = _Do.Next;
+    f.n = board_moves(&q.b, slice_of(&q._moves[q._top], MOST), false); q._order(f.from, f.n, f.known, f.killer[0], f.killer[1]); q._top += f.n;
+}
+fn _close(q: *Mind, f: *Ply, d: i32) -> i32 {               // all moves were tried, or one was good enough
+    let b = &q.b;
+    if f.tried == 0 { return f.dull ? q._judge() : f.check ? d - MATE : 0; }
+    let v = f.best; let c = &q._table[b.key & CELLS - 1];
+    if c.key != b.key2 || f.depth + 2 >= c.depth || v > f.low && v < f.beta {
+        c.m = f.best_m != 0 || c.key != b.key2 ? f.best_m : c.m; c.key = b.key2; c.v = v > SURE ? v + d : v < -SURE ? v - d : v; c.depth = f.depth; c.is = v >= f.beta ? _Is.Least : v > f.low ? _Is.Exact : _Is.Most;
+    }
+    return v;
+}
