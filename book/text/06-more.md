@@ -393,7 +393,7 @@ return-void
 
 Put a text into pocket 0. Call `tell` with it. Go home. That's the back button of the phone, which tells Lantern that it was pressed. Lantern takes it for the Escape key.
 
-There are 900 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 180 lines make the box, and it weighs 6.7 megabytes.
+There are 900 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 180 lines make the box, and it weighs less than seven megabytes.
 
 ## A seal, and why it matters
 
