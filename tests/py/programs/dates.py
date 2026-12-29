@@ -1,0 +1,20 @@
+from datetime import datetime, date, time, timedelta, timezone
+import datetime as d
+a = datetime(2024, 2, 29, 13, 5, 7, 123456)
+print(a, repr(a), a.date(), a.time(), a.isoformat(), a.isoformat(' ', 'minutes'), a.weekday(), a.isoweekday(), a.isocalendar())
+print(a.strftime('%Y-%m-%d %H:%M:%S.%f %a %A %b %B %d %j %U %W %w %y %I %p %% %x %X %c'))
+print(a + timedelta(days=1, hours=5), a - timedelta(weeks=2), a - datetime(2023, 1, 1), (a - datetime(2025, 1, 1)))
+t = timedelta(days=-1, hours=3, seconds=5, milliseconds=7); print(t, repr(t), t.days, t.seconds, t.microseconds, t.total_seconds(), abs(t), -t, t * 2, t / 2, t // 3, t / timedelta(hours=1), t % timedelta(hours=5), divmod(t, timedelta(hours=5)))
+print(timedelta(1) > timedelta(0, 5), timedelta(1) == timedelta(hours=24), hash(timedelta(1)) == hash(timedelta(hours=24)), bool(timedelta()), sum([timedelta(1), timedelta(2)], timedelta()))
+print(date(2024, 12, 25) - date(2024, 1, 1), date(2024, 12, 25).strftime('%d.%m.%Y'), date.fromisoformat('2020-01-02'), date(2020,1,2).replace(year=2021), date(2020,1,2).toordinal(), date.fromordinal(737425), date.min, date.max)
+print(datetime.strptime('2023-07-04 15:30', '%Y-%m-%d %H:%M'), datetime.strptime('4 Jul 23 3:05 PM', '%d %b %y %I:%M %p'), datetime.fromisoformat('2023-07-04T15:30:01'), datetime.fromisoformat('2023-07-04'))
+for bad in [lambda: datetime(2023, 2, 30), lambda: date(2023, 13, 1), lambda: time(25), lambda: datetime.strptime('x', '%Y'), lambda: datetime.strptime('2020x', '%Y'), lambda: date.fromisoformat('hello'), lambda: datetime(2020, 1), lambda: date(2020,1,1) + 5, lambda: date(2020,1,1) < 5, lambda: datetime.fromisoformat('abc'), lambda: datetime.strptime('2020-02-30', '%Y-%m-%d')]:
+    try: print(bad())
+    except Exception as e: print(type(e).__name__, e)
+print(time(5, 6), repr(time(5, 6, 7)), time(1,2) < time(1,3), time(12, 30).strftime('%H:%M'), time.min, time.max, time(5,6,7,8).isoformat())
+print(datetime.combine(date(2020,1,1), time(5)), a.replace(hour=0), a.timetuple()[:6], a == datetime(2024, 2, 29, 13, 5, 7, 123456), {a: 1}[a], a.timestamp() > 0)
+print(datetime(2020,1,1, tzinfo=timezone.utc), repr(datetime(2020,1,1, tzinfo=timezone.utc)), timezone(timedelta(hours=5, minutes=30)), datetime(2020,1,1,tzinfo=timezone.utc).timestamp(), datetime(2020,1,1,12,tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=2))))
+print(sorted([date(2020,5,1), date(2019,5,1)]), max(date(2020,5,1), date(2019,5,1)), str(date(5,1,1)), f'{a:%H:%M}', f'{a}', '{:%d/%m}'.format(a), format(date(2020,1,1), ''))
+print(datetime.fromtimestamp(0, timezone.utc), datetime.max, datetime.min, isinstance(a, date), date(2020,2,29) + timedelta(365), d.MINYEAR, d.MAXYEAR)
+print(timedelta(days=1.5), timedelta(seconds=0.1), timedelta(microseconds=1), timedelta(days=100, hours=1), str(timedelta(days=2)), repr(timedelta()), timedelta.max)
+print(datetime(2020,1,1).ctime(), date(2020,1,5).ctime(), (datetime(2020,1,1) + timedelta(hours=1)).hour, date(2020,1,1).isocalendar().week, datetime(2020,1,1).tzinfo, a.utcoffset())

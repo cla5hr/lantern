@@ -12,7 +12,7 @@ def format_exception(exc=_same, /, value=_same, tb=_same, limit=None, chain=True
     return _text(e).splitlines(True)
 def format_exception_only(exc=_same, /, value=_same):
     e = _exc(exc, value)
-    return [_text(e, True)]
+    return _text(e, True).splitlines(True) if isinstance(e, SyntaxError) else [_text(e, True)]
 def print_exception(exc=_same, /, value=_same, tb=_same, limit=None, file=None, chain=True):
     print("".join(format_exception(exc, value, tb)), file=file or _s.stderr, end="")
 def print_exc(limit=None, file=None, chain=True): print("".join(format_exception()), file=file or _s.stderr, end="")

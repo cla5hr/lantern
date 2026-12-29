@@ -1,5 +1,6 @@
 """Warnings"""
 import sys as _s
+from _traceback import quiet as _quiet
 from linecache import getline as _line
 filters = []
 _seen = set()
@@ -13,7 +14,10 @@ def _add(f, append):
     if f in filters: filters.remove(f)
     filters.append(f) if append else filters.insert(0, f)
     _seen.clear()
-def resetwarnings(): filters.clear()
+    _quiet(any(f[0] == "ignore" and f[2] in (Warning, SyntaxWarning) and f[1] is None for f in filters[:1]))
+def resetwarnings():
+    filters.clear()
+    _quiet(False)
 def formatwarning(message, category, filename, lineno, line=None):
     line = (_line(filename, lineno) if line is None else line).strip()
     return f"{filename}:{lineno}: {category.__name__}: {message}\n" + (f"  {line}\n" if line else "")
