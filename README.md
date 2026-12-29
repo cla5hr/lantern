@@ -17,7 +17,13 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 7 MB; nothing gets installed, and what you save stays in your browser.
 
-It is made for phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons. So far that was tried with the engines of Chrome, Firefox and Safari in the size of a phone, not with a real one. If something is odd on yours, please open an issue.
+It is made for phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons. **And it can be an app**, with an icon of its own, that starts without the internet:
+
+- **Android:** get `lantern.apk` from the [latest release](../../releases/latest), or choose *Install* in Lantern's Settings under Storage.
+- **iPhone and iPad:** open the web site in Safari, tap *Share*, then *Add to Home Screen*.
+- **Computer:** *Install* in Settings, or the sign in the address bar of Chrome or Edge.
+
+All of this was tested in browsers the size of a phone and in a stand-in for Android, but not on a real phone yet. If something is odd on yours, please open an issue. [More about phones](docs/phone.md)
 
 To keep it, download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That works without the internet too.
 
@@ -161,7 +167,7 @@ has the honest list.
 ## Where to look
 
 `host/` processor and devices · `toolchain/` and `tlw/` the two compilers · `os/` the system · `lib/` libraries and letters · `apps/` programs and games ·
-`moth/` the browser · `flit/` the JavaScript engine · `cc/` the C compiler · `py/` Python · `chip/` the processor as a chip · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
+`moth/` the browser · `flit/` the JavaScript engine · `cc/` the C compiler · `py/` Python · `chip/` the processor as a chip · `web/` the built-in internet · `relay/` the helper · `phone/` the Android app · `spec/` how everything is meant to work · `tests/`
 
 ## License
 

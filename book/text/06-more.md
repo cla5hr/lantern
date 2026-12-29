@@ -366,6 +366,61 @@ Type `cat /proc/cpuinfo` in Linux, and see what it takes itself for. Then type `
 A system doesn't notice what it runs on, as long as every order does what the document says.
 :::
 
+@chapter app An app without a factory
+> Lantern is a page. A phone wants apps, with an icon, in the whole screen, without the internet. What's an app, really?
+
+There are two ways to become one, and Lantern goes both.
+
+The first is short. A web site may say: "I'd like to live on your phone." For that it needs a note with its name, its colours and its picture, and a small helper called a *service worker*. The browser keeps this helper even when the page is closed. It sits at the door, and when somebody asks for the page, it hands out the copy it has kept, without asking the internet. On an iPhone this is the only way, since Apple allows no other.
+
+Such a helper has one great danger. If it ever keeps a broken page, it hands out the broken page for ever, and nobody can get past it. So ours carries the *check sum* of its page, a number that comes out differently if only one letter is different. What doesn't match is never put on the shelf.
+
+The second way is a file that you can give to somebody: an **APK**, an app for Android.
+
+## What's in the box
+
+Take any app for Android, change the end of its name to `.zip`, and open it. An APK is a box with a few things in it: a list that says what the app is called and what it may do, the pictures, and the program. In our box lies the whole page as well.
+
+Usually such boxes come out of a factory. You load a few gigabytes of tools from Google, write the program in Kotlin or Java, and out comes the file. But the rule in this house is: from nothing. So what does the factory do? It writes bytes into a file, and which ones is written down for everybody to read.
+
+The program inside is for a machine that doesn't exist, just like Wick. It's called *Dalvik*, it has registers and jumps, and every Android phone pretends to be one. Whoever has read {page:instructions} will recognize most of this:
+
+```plain
+const-string v0, "back"
+invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->tell(Ljava/lang/String;)V
+return-void
+```
+
+Put a text into pocket 0. Call `tell` with it. Go home. That's the back button of the phone, which tells Lantern that it was pressed. Lantern takes it for the Escape key.
+
+There are 900 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 180 lines make the box, and it weighs 6.7 megabytes.
+
+## A seal, and why it matters
+
+Before a phone takes the box, it looks at the seal. Every app is *signed*. For that there are two keys that belong together, two very long numbers. With the first, the secret one, you can make a seal. With the second, which lies in the box for everybody to see, anyone can check it, but nobody can make one. And the seal fits only this box: change one byte, and it breaks.
+
+The seal doesn't say that the app is good. It says only: *this comes from the same person as the last one.* If you have Lantern on your phone and somebody sends you a "newer" one with a different seal, the phone refuses it.
+
+So the secret key is the most valuable part of an app, and it isn't in the project. If it's lost, nobody who has the app will ever get a newer one. If it's stolen, somebody else can make boxes that pass for yours.
+
+And because the box doesn't come from Google's shop, Android warns you when you open it. It's right to do that. It can't know who we are.
+
+::: story How do you test an app without a phone?
+By pretending, once again. First, a second program takes the finished box apart, written without a look at the one that makes it. Then it walks through the 900 lines and asks at each one what Android asks before it starts a program: is there really a text in pocket 0, does this call exist, and did it exist already in the oldest Android that we promise? Each call was compared with Google's own list, and one of them was younger than we thought. To see whether the examiner itself is awake, 23 mistakes were built in on purpose. It found all of them.
+
+Then the program runs, and around it stands a theatre: a phone made of cardboard that says "back was pressed", "the file can't be saved there", "your memory is needed, goodbye".
+
+It's a good theatre. But it's no phone, and whether everything fits on a real one, only a real one can say.
+:::
+
+::: try Try it
+Open Lantern's web site in Chrome, then in Lantern the *Settings*, *Storage*, and click *Install*. Then pull out the network cable, or switch the wireless off, and start it from its new icon. For the other way, the guide `docs/phone.md` says how.
+:::
+
+::: word In one sentence
+An app is a box with a list, a program and a seal, and everything a factory puts in it can also be written by hand.
+:::
+
 @chapter chip A processor made of wires
 > Everything so far was a program that pretends to be a processor. Can Wick become a real one?
 

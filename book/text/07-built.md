@@ -93,6 +93,10 @@ Clear borders, written notes, honest lists of what's broken, and in the end some
 
 **15:21.** Python is last, and with more than sixteen thousand lines the largest. In the evening everything is tested together once more.
 
+**The night to 30 December.** The version with all of this is published, and you ask for the next ideas. I name an app for phones and nine more things. You say: the app and the first five now, the rest later. So a wastebasket arrives and a key that takes the last step back, a search that finds everything, game controllers, colours for all windows, and snow on the desktop. Two helpers build at the same time: one the app, the other a race for six.
+
+While reading my own work once more I find the worst mistake of the night. If the disk was nearly full and a file was replaced by a larger one, the old one was thrown away before it was certain that the new one would fit. Now it's certain first.
+
 ## What the first version took
 
 | | |
@@ -216,7 +220,7 @@ Most mistakes aren't stupid; they are correct thoughts with one case missing.
 
 **Tried only with test versions:** Firefox and the engine of Safari, on this laptop, with the sizes of phones and tablets. Sound and Tin Can couldn't be tried in Safari's engine, since its test version for Windows has neither, and Switchback was slow there, about fifteen pictures a second.
 
-**Never tried:** a real phone, a real Safari, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
+**Never tried:** a real phone, neither with the page nor with the app for Android, a real Safari, a real game controller, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
 
 ::: word In one sentence
 Something is only finished when you can also say what it can't do.
