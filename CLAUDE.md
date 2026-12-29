@@ -13,6 +13,8 @@ node book/make.js                        # the book: book/text/*.md -> book/lant
 node relay/relay.js                      # helper for real web sites; prints the address to open
 node relay/relay.js --shelf FOLDER       # the same, and lists the browser games and programs in FOLDER in the window "Porthole"
 node tools/togo.js                      # build/lantern-to-go/: a folder for another computer, with an empty shelf
+node tools/site.js                      # build/site/: the web site (index.html, sw.js, manifest, icons), which can be installed as an app (docs/phone.md)
+node tools/apk.js --key FILE            # build/lantern.apk, the Android app; without --key signed with a key for tests only
 node tools/cc.js run FILE.c             # a C program without the operating system; `cc` in Lantern's terminal is the same compiler
 node tools/doom.js --fetch              # gets Doom's source and Freedoom, makes the two files to drop onto Lantern (doom/README.md)
 node chip/boot.js --ms 5000 --shot d.png   # the processor as a chip, simulated: starts the real system, takes minutes (chip/README.md)
@@ -22,7 +24,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 
 ## Rules
 
-* Nothing from outside goes into the page: no libraries, fonts, pictures or copied code. `lantern.html` makes no requests by itself. The one exception is the user's own choice in Tin Can to join somebody in another network.
+* Nothing from outside goes into the page: no libraries, fonts, pictures or copied code. `lantern.html` makes no requests by itself; what the web site needs more is put in by `tools/site.js` only. The one exception is the user's own choice in Tin Can to join somebody in another network.
 * `toolchain/` and `tlw/` are the same compiler twice. Change both in one step; the `lang/self` tests compare their bytes.
 * What comes in a link or over the wire is a stranger's: check every length, name and number, and never touch the visitor's own disk before they press Keep.
 * The processor exists three times: `host/cpu.js` (the reference), `host/jit.js`, `chip/`. A new instruction goes into all three and into `spec/cpu.md`.
@@ -32,8 +34,9 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 * Files in `host/` also run inside Lantern's own browser: plain, conservative JavaScript there.
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.
-* A release has three files, made from the tagged commit: `lantern.html`, `lantern-to-go.zip` (from `tools/togo.js`, with forward slashes in it) and `lantern-book.pdf`.
-* The web address https://cla5hr.github.io/lantern/ shows the branch `gh-pages`: only `index.html`, which is `build/lantern.html` of the release, and an empty `.nojekyll`. Renew it with every release.
+* A release has four files, made from the tagged commit: `lantern.html`, `lantern-to-go.zip` (from `tools/togo.js`, with forward slashes in it), `lantern-book.pdf` and `lantern.apk` (from `tools/apk.js`, with the owner's real key, never the one for tests).
+* The key of the Android app belongs to the owner and lies outside of this folder. Never put it into the repository, never make a new one in its place: phones take a newer app only with the same key. The address `https://lantern.localhost/` in `phone/app.smali` never changes either, the files of the users hang on it.
+* The web address https://cla5hr.github.io/lantern/ shows the branch `gh-pages`: exactly the files that `node tools/site.js` makes from `build/lantern.html` of the release, all of them together (`sw.js` knows the check sum of `index.html`). Renew it with every release.
 * No names, mail addresses or folder names of a person in any file.
 
 ---
