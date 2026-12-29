@@ -166,7 +166,7 @@ Note that `a & 1 == 0` means `(a & 1) == 0`.
 | `print(a, b, ...)`, `println(...)` | to standard output; each argument may be an integer, f64, bool, str, char via `ch(c)`, pointer (hex) |
 | `format(sb, a, b, ...)` | the same into a `*StrBuf` |
 | `hash_of(x)` | u32 hash of an integer, pointer, enum or str |
-| `sys(n, a, b, ...)` | raw system call → i32 |
+| `sys(n, a, b, ...)` | raw system call → i32; `n` is a constant from 0 to 65535 |
 | `embed("file")` | file contents as a constant `[]u8`; path as for `import` |
 
 `hex(x)` inside `print`/`format` prints 8 hex digits.

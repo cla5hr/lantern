@@ -684,7 +684,7 @@ X.builtin = function (name, e, want) {
       if (!isInt(v.t) && v.t.k !== 'ptr' && v.t.k !== 'bool') this.fail('cannot hash a ' + v.t.name, a[0]);
       r = this.op3('mul', this.reg(v), this.li(0x9E3779B1 | 0)); return { t: U32, k: 'r', r: this.op3('xor', r, this.opi('shri', r, 15)) };
     case 'sys':
-      var n = this.constant(a[0] || e); if (!n) this.fail('the system call number must be constant', e);
+      var n = this.constant(a[0] || e); if (!n) this.fail('the system call number must be constant', e); if ((n.v | 0) < 0 || (n.v | 0) > 65535) this.fail('the number of a system call goes from 0 to 65535', e);
       v = a.slice(1).reduce(function (o, x) { var q = self.expr(x); if (q.t.k === 'array') q = self.coerce(q, slice(q.t.of), x); if (q.k === 's') o.push(q.p, q.n); else if (q.t.k === 'float' || isAgg(q.t)) self.fail('system calls take integers, pointers and slices', x); else o.push(self.reg(q)); return o; }, []);
       if (v.length > 8) this.fail('too many system call arguments', e);
       r = this.v('i'); this.emit({ op: 'call', sys: n.v, ia: v, fa: [], r0: r, r1: -1, rf: -1 }); return { t: I32, k: 'r', r: r };

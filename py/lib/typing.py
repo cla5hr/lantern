@@ -1,4 +1,5 @@
 """Names for annotations. Nothing is checked"""
+import sys
 class _Name:
     def __init__(self, name, origin=None): self._name, self.__origin__ = name, origin
     def __getitem__(self, a): return _Of(self, a if isinstance(a, tuple) else (a,))
@@ -109,11 +110,16 @@ def no_type_check(f): return f
 def runtime_checkable(c):
     c._needs_ = tuple(n for n in c.__dict__ if callable(getattr(c, n)) and n not in ("__init__", "__class_getitem__"))
     return c
-def get_type_hints(o, *a, **k):
+def get_type_hints(o, globalns=None, localns=None, include_extras=False):
+    def there(notes, names):          # a type may stand there as a text
+        names = names if globalns is None else globalns
+        return {k: type(None) if v is None else eval(v, names, localns) if isinstance(v, str) else v for k, v in notes.items()}
+    if not isinstance(o, type):
+        while hasattr(o, "__wrapped__"): o = o.__wrapped__
+        return there(getattr(o, "__annotations__", {}), getattr(o, "__globals__", None) or getattr(o, "__dict__", {}))
     r = {}
-    if isinstance(o, type):
-        for c in reversed(o.__mro__): r.update(c.__dict__.get("__annotations__", {}))
-    else: r.update(getattr(o, "__annotations__", {}))
+    for c in reversed(o.__mro__):
+        r.update(there(c.__dict__.get("__annotations__", {}), vars(sys.modules[c.__module__]) if c.__module__ in sys.modules else {}))
     return r
 def get_origin(t): return getattr(t, "__origin__", None)
 def get_args(t): return getattr(t, "__args__", ())
