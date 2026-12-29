@@ -698,16 +698,16 @@ class Turtle:
     def towards(self, x, y=None):
         self._there()
         x, y = self._place(x, y)
-        return self._outside(round(_deg(_atan2(y - self._y, x - self._x)), 10))
+        return self._outside(_deg(_atan2(y - self._y, x - self._x)))
     def _outside(self, a):
         """from degrees counterclockwise to what the program calculates with"""
-        return (((90.0 - a if _screen._mode == "logo" else a) % 360.0) * self._full / 360.0) % self._full
+        return round((round(90.0 - a if _screen._mode == "logo" else a, 11) % 360.0) * self._full / 360.0, 10) % self._full
     def _inside(self, a):
         a = a * 360 / self._full
         return 90.0 - a if _screen._mode == "logo" else a
     def heading(self):
         self._there()
-        return self._outside(round(self._h, 10))
+        return self._outside(self._h)
     def degrees(self, fullcircle=360.0):
         self._ready()
         self._full = float(fullcircle)
