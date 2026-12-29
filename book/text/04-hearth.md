@@ -433,12 +433,12 @@ E in the fourth octave, six steps long; C sharp in the fifth, two steps; B, eigh
 Music here means telling four simple tone generators, at the right moments, how high and how loud.
 :::
 
-@chapter games Ten games and how they think
+@chapter games Twelve games and how they think
 > A game is a loop that runs sixty times a second and asks each time: what has changed?
 
 ## The loop
 
-All ten games have the same skeleton:
+All twelve games have the same skeleton:
 
 ![art:gameloop w=84](One round of a game. At sixty rounds a second there are about sixteen milliseconds for everything.)
 
@@ -485,6 +485,20 @@ Glim makes a new garden each time you ask for one. It hides lamps at random, put
 ![bluster w=66](**Bluster.** A duel of bellows across a pond.)
 
 **Bluster** has a computer opponent. It looks at the pond every now and then, gives each boat a mark for how much it matters, goes to the most important one, and blows to where the boat will be when the wind arrives. Its three strengths differ in things like how often it looks and by how much it misses. A computer that always aims perfectly is no fun.
+
+## If I go there, you go there
+
+![chess w=74](**Chess.** Against the computer, against somebody beside you, or against a friend far away.)
+
+How does a machine play **chess**? It knows no plans and feels no danger. It can do two things: count and try out.
+
+*Counting* means giving a position a number. A pawn is worth 100, a knight about 330, a queen nearly 1,000. Then come small extras: a knight in the middle is worth more than one at the edge, a king behind his pawns more than one out in the open. Add up my side, take away yours, and you have a number that says who is better off. It's a rough number, and it's often wrong.
+
+*Trying out* makes up for that. "If I go there, you go there, then I go there." For each of my thirty or so moves the machine looks at your thirty answers, then at my thirty answers to those, and it takes for granted that you always choose what is best for you. After four steps that's 810,000 positions, after eight it's 656 billion. Nobody has time for that.
+
+So the most important part of a chess program is leaving things out. Say I've found a move after which I keep everything. Now I look at a second one, and the very first answer to it takes my queen. Then I needn't look at the other twenty-nine answers. Perhaps one is even worse for me; that makes no difference, the move is out. If the machine always looked at the best answer first, 656 billion would become about 1.6 million. It doesn't know which one is best, but it can guess: moves that take something first, then those that were good a moment ago in a similar position.
+
+In a second and a half, the strongest of the four players looks about twelve steps ahead. The weakest one looks a single step ahead, misjudges things on purpose, and doesn't see one answer in five at all. That was harder to build than the strong one: a weak player should make mistakes that look like yours, and not simply throw away the queen.
 
 **Vesper** draws mountains in three dimensions without a graphics card. The island is a map of 512 × 512 heights with a colour for each place. For each column of the screen the game walks away from you across the map, step by step, from near to far. At each step it asks how high the land is there and where that would be on the screen. If it's higher than everything drawn before in this column, it paints the piece that sticks out. What's lower is hidden behind it. With haste and a bit of haze in the distance this makes an evening over the sea, about thirty times a second.
 

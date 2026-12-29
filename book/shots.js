@@ -51,6 +51,11 @@ var shots = {
   glim: [{}, function (h) { open(h, 'glim'); h.key('Enter'); h.wait(700); }],
   neap: [{}, function (h) { open(h, 'neap'); h.key('Enter'); h.wait(700); h.m.send(1, 257, 0, 0); h.wait(1300); h.m.send(2, 257, 0, 0); h.wait(100); }],
   bluster: [{}, function (h) { open(h, 'bluster'); h.key('Enter'); h.wait(6000); }],
+  chess: [{}, function (h) { // two at one board, twelve moves each
+    open(h, 'chess'); h.key('Tab'); for (var i = 0; i < 4; i++) { h.key('Enter'); h.wait(100); } h.key('Tab', 1); h.key('Enter'); h.wait(500); var b = title(h);
+    function at(t) { return [b[0] + 58 + (t.charCodeAt(0) - 97) * 80, b[1] + 90 + (56 - t.charCodeAt(1)) * 80]; }
+    'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8 f1e1 a7a6 a2a4 c5a7 h2h3 h7h6 b1d2 f8e8 d1b3 c8e6 c4e6 e8e6'.split(' ').forEach(function (m) { var p = at(m.slice(0, 2)), q = at(m.slice(2)); h.click(p[0], p[1]); h.wait(60); h.click(q[0], q[1]); h.wait(400); }); h.wait(500);
+  }],
   pond: [{ front: [482, 352] }, function (h) { open(h, 'terminal'); h.type('cc build /sys/share/c/examples/pond.c -o /tmp/pond.lx; /tmp/pond.lx & exit\n'); h.wait(2500); [[560, 330], [760, 440], [650, 380]].forEach(function (p) { h.click(p[0], p[1]); h.wait(260); }); }],
   holm: [{}, function (h) { open(h, 'holm'); h.key('Enter'); h.wait(700); }],
   laurels: [{}, function (h) { open(h, 'laurels'); h.wait(500); }],
