@@ -156,9 +156,10 @@ fn _ex(g: *G, sc: *Scope, n: *Nd, d: i32) {
             _mark(g, &no); _ex(g, sc, n.c, d); _load(g, &s);
             _mark(g, &done);
         }
-        A.Call => _call(g, sc, n, d),
+        A.Call => { _warn_call(n); _call(g, sc, n, d); }
         A.Attr => { let r = _rv(g, sc, n.a); _at(g, n); _op(g, B.GetAttr, d, r, 0); _attr_words(g, mangle(sc, n.s)); }
         A.Index => {
+            _warn_index(n);
             let r = _rv(g, sc, n.a); var i = 0;
             if _small_const(n.b, -128, 127, &i) { _index_pos(g, n); _op(g, B.GetItemI, d, r, i); }
             else { let k = _rv(g, sc, n.b); _index_pos(g, n); _op(g, B.GetItem, d, r, k); }
@@ -249,6 +250,7 @@ fn _cmp_op(k: i32) -> i32 {
     match k { T.Less => return B.Lt, T.LessEq => return B.Le, T.Greater => return B.Gt, T.GreaterEq => return B.Ge, T.EqEq => return B.Eq, T.NotEq => return B.Ne, T.Is => return B.Is, T.In => return B.In, else => return k == T.Is + 1000 ? B.IsNot as i32 : B.NotIn as i32, }
 }
 fn _compare(g: *G, sc: *Scope, n: *Nd, d: i32) {
+    _warn_is(n);
     var a = _rv(g, sc, n.a); var done: Label; let one = n.b.next == null;
     let t = one ? d : _tmp(g);
     for var x = n.b; x != null; x = x.next {
@@ -271,6 +273,7 @@ fn _cond(g: *G, sc: *Scope, n: *Nd, sense: bool, l: *Label) {
         return;
     }
     if n.k == A.Compare && n.b.next == null {
+        _warn_is(n);
         let a = _rv(g, sc, n.a); let x = n.b; let op = _cmp_op(x.n); let s = sense ? 1 : 0; var i = 0;
         if (op == B.Is || op == B.IsNot) && x.a.k == A.Const && x.a.s == none() { _op(g, B.JNone, a, (op == B.Is) == sense ? 1 : 0, 0); _ref(g, l); g.top = m; return; }
         if op <= B.Ne && _small_const(x.a, -16000, 16000, &i) { _at(g, n); _opk(g, B.JLtI + (op - B.Lt), a, (i << 1 | s) & 0xFFFF); _ref(g, l); g.top = m; return; }
@@ -667,7 +670,7 @@ fn _st(g: *G, sc: *Scope, n: *Nd) {
             else { let a = _rv(g, sc, n.a); let b = n.b == null ? 255 : _rv(g, sc, n.b); _at(g, n); _op(g, B.Raise, a, b, 1); }
         }
         A.Assert => {
-            if n.a.k == A.Tuple && n.a.a != null {}
+            if n.a.k == A.Tuple && n.a.a != null { warn_about(n.line, "assertion is always true, perhaps remove parentheses?"); }
             var ok: Label; _cond(g, sc, n.a, true, &ok);
             var r = 255; if n.b != null { r = _rv(g, sc, n.b); }
             _at(g, n.a); _op(g, B.Assert, r, 0, 0); _mark(g, &ok);
@@ -684,7 +687,7 @@ fn _st(g: *G, sc: *Scope, n: *Nd) {
             let r = _tmp(g); _at(g, n);
             _op(g, B.Import, r, 1, 0); _word(g, _k(g, n.s == null ? str_empty : n.s)); _word(g, 1); _word(g, n.n);
             if n.a == null { _op(g, B.ImportStar, r, 0, 0); g.top = m; return; }
-            for var x = n.a; x != null; x = x.next { let t = _tmp(g); _at(g, x); _op(g, B.ImportFrom, t, r, 0); _word(g, _k(g, x.s)); _set(g, sc, x, x.t != null ? x.t : x.s, t); g.top = t; }
+            for var x = n.a; x != null; x = x.next { let t = _tmp(g); _at(g, n); _op(g, B.ImportFrom, t, r, 0); _word(g, _k(g, x.s)); _set(g, sc, x, x.t != null ? x.t : x.s, t); g.top = t; }
         }
         A.Global, A.Nonlocal => {}
         A.Match => _match(g, sc, n),
@@ -727,7 +730,7 @@ fn _class(g: *G, sc: *Scope, n: *Nd) {
     if !kw { _op(g, B.NewCell, f + 3, 1, 0); }
     _load_const(g, n.s, f + 1);
     g.top = m;
-    _at(g, n); _op(g, B.Class, f, 0, 0);
+    _pos(g, Pos { at: g.ops.len, line: n.line, col: min(n.col, 32000), end: -1 }); _op(g, B.Class, f, 0, 0);
     _decorate(g, n.c, r, decos, f);
     _set(g, sc, n, n.s, f);
 }
@@ -877,8 +880,34 @@ fn _pat(g: *G, sc: *Scope, p: *Nd, v: i32, no: *Label) {         // jumps to no 
 // ---- the way in ----------------------------------------------------------------------------------------------------------------------------------------
 enum Mode { File, Eval, Prompt, Names, EvalNames }        // Names: for exec and eval with a dictionary of local names
 // The code of a text (UTF-8), or null: *bad says what is wrong
+var vm_warn: fn(*Ty, V, i32, *Src);
+// Things like (1, 2) (3, 4), where most likely a comma is missing
+fn _kind_text(n: *Nd) -> str {
+    match n.k {
+        A.Const => return tname(n.s), A.Tuple => return "tuple", A.List, A.ListComp => return "list", A.Dict, A.DictComp => return "dict", A.Set, A.SetComp => return "set", A.GenExp => return "generator", A.Joined, A.Fmt => return "str", A.Lambda => return "function",
+        else => return "",
+    }
+}
+fn _warn_call(n: *Nd) { if n.a.k == A.Lambda { return; } let t = _kind_text(n.a); if t.len > 0 { var sb: StrBuf; format(&sb, "'", t, "' object is not callable; perhaps you missed a comma?"); warn_about(n.line, sb.str()); sb.free(); } }
+fn _warn_index(n: *Nd) {
+    let t = _kind_text(n.a); if t.len == 0 { return; } var sb: StrBuf;
+    if t == "set" || t == "generator" || t == "function" || n.a.k == A.Const && !is_str(n.a.s) && !is_k(n.a.s, K.Bytes) { format(&sb, "'", t, "' object is not subscriptable; perhaps you missed a comma?"); warn_about(n.line, sb.str()); }
+    else if t != "dict" {
+        let k = _kind_text(n.b);
+        if k.len > 0 && k != "int" && k != "bool" { format(&sb, t, " indices must be integers or slices, not ", k, "; perhaps you missed a comma?"); warn_about(n.line, sb.str()); }
+    }
+    sb.free();
+}
+fn _warn_is(n: *Nd) {
+    var a = n.a;
+    for var x = n.b; x != null; x = x.next {
+        if x.n == T.Is || x.n == T.Is + 1000 { for y in [a, x.a] { if y.k == A.Const && !small_name(y.s) { var sb: StrBuf; format(&sb, x.n == T.Is ? "\"is\"" : "\"is not\"", " with '", tname(y.s), "' literal. Did you mean \"", x.n == T.Is ? "==" : "!=", "\"?"); warn_about(n.line, sb.str()); sb.free(); break; } } }
+        a = x.a;
+    }
+}
+fn small_name(v: V) -> bool { return v == none() || v == vtrue() || v == vfalse() || v == &ob_dots; }
 fn compile_text(s: str, file: V, mode: i32, bad: *Mistake) -> *Code {
-    gc_off++;
+    gc_off++; warnings_on = true; warned.clear();
     var ar: Arena;
     _file = file; _oops = bad;
     let src = new_ob(&ty_code, K.Special, sizeof(Special)) as *Src; src.text = str_v(s); src.file = file; _src = src;
@@ -905,7 +934,8 @@ fn compile_text(s: str, file: V, mode: i32, bad: *Mistake) -> *Code {
         }
         scopes_free();
     }
-    ar.free();
+    ar.free(); warnings_on = false;
+    if warned.len > 0 && !bad.on { for i in 0..warned.len { let w = warned.data[i]; vm_warn(&x_synwarn, w.msg, w.line, src); } }
     gc_off--;
     return bad.on ? null : c;
 }
