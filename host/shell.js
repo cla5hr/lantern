@@ -116,7 +116,7 @@ Sound.prototype.set = function (i, wave, vol, hz16) {
   v.gain.gain.setTargetAtTime(vol / 255 * (wave === 1 || wave === 4 ? 1 : 0.5), t, 0.004);
 };
 
-// cfg: {visit: from host/visit.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
+// cfg: {visit: from host/visit.js, or nothing; app: from host/app.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
 function start(cfg) {
   var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
   var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer (Cursor); unit: how large one of our pixels is on the page
@@ -284,7 +284,7 @@ function start(cfg) {
   }
   function choose(kind) { // 1 files, 2 a folder, 3 one file
     var f = document.createElement('input'), m = machine, open = 1; m.coming++; // while the question is open something may still come
-    f.type = 'file'; f.multiple = kind === 1; if (kind === 2) f.webkitdirectory = true; f.style.display = 'none';
+    f.type = 'file'; f.multiple = kind === 1 || kind === 2 && inside; if (kind === 2 && !inside) f.webkitdirectory = true; f.style.display = 'none';
     function gone() { m.coming -= open; open = 0; if (f.parentNode) f.parentNode.removeChild(f); }
     f.onchange = function () { var l = [], i; for (i = 0; i < f.files.length; i++) l.push([f.files[i].webkitRelativePath || f.files[i].name, f.files[i]]); bring(l, -1, -1); gone(); };
     f.oncancel = gone;
@@ -292,6 +292,7 @@ function start(cfg) {
     document.body.appendChild(f); f.click();
   }
   function offer(name, parts) {
+    if (cfg.app && cfg.app.save(name, parts)) return;
     var a = document.createElement('a'), u = window.URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
     a.href = u; a.download = name; a.style.display = 'none';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
@@ -304,9 +305,10 @@ function start(cfg) {
   // ---- the page itself ----
   if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
-  var root = document.documentElement;
-  function look() { if (machine) machine.look = (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
-  function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved
+  var root = document.documentElement, inside = !!(cfg.app && cfg.app.native);      // inside: the Android app around us, always in the whole screen
+  if (cfg.app) { cfg.app.changed = look; cfg.app.back = function () { if (off) { off(); return; } send(1, 27, 0, 0); send(2, 27, 0, 0); }; if (inside) sound.unlock(); } // its back button is Escape, and it lets sound begin without a tap
+  function look() { if (machine) machine.look = (cfg.app && !cfg.visit ? cfg.app.bits() : 0) | (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit && !inside ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
+  function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved, 6 offer to install Lantern as an app
     var r = null;
     if (cfg.visit && what !== 2 && what !== 3) return; // a visit asks for nothing but the keyboard
     if (what === 1 && root.requestFullscreen) r = root.requestFullscreen();
@@ -314,6 +316,7 @@ function start(cfg) {
     else if (what === 2 && cfg.keys) { cfg.keys.blur(); cfg.keys.focus({ preventScroll: true }); }
     else if (what === 3 && cfg.keys) cfg.keys.blur();
     else if (what === 4 || what === 5) unsaved = what === 4;
+    else if (what === 6 && cfg.app) cfg.app.install();
     if (r && r.catch) r.catch(function () { });
   }
   document.addEventListener('fullscreenchange', function () {
