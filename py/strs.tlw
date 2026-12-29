@@ -351,7 +351,7 @@ fn b_make(a: []V) -> V {
     else if is_k(v, K.Bytes) { r = bytes_from(latin(txt(v))) as *Text; }
     else {
         if asks(v) { let f = ty_find(v.ty, nm[N.bytes_]); if f != null { return call_method(v, f, null); } }
-        let l = list_from(v); if l == null { if is_a(vm_exc, &x_type) { vm_exc = null; format(eb(), "cannot convert '", tname(v), "' object to bytes"); err(&x_type); } return null; }
+        let l = list_from(v); if l == null { if is_a(vm_exc, &x_type) { vm_exc = null; format(eb(), "cannot convert '", tname(v), "' object to ", utf(t.name)); err(&x_type); } return null; }
         r = bytes_new(l.n);
         for i, x in list_items(l) { if !is_int(x) { format(eb(), "'", tname(x), "' object cannot be interpreted as an integer"); return err(&x_type); } let k = int_clip(x); if k as u32 > 255 { return throw(&x_value, t == &ty_bytearray ? "byte must be in range(0, 256)" : "bytes must be in range(0, 256)"); } r.p[i] = k; }
     }
@@ -366,8 +366,77 @@ fn b_fromhex(a: []V) -> V {
     while i < s.n { if c_space(at(s, i)) { i++; continue; } let x = at(s, i) < 128 ? hex_digit(at(s, i)) : -1; let y = i + 1 < s.n && at(s, i + 1) < 128 ? hex_digit(at(s, i + 1)) : -1; if x < 0 || y < 0 { t.drop(); format(eb(), "non-hexadecimal number found in fromhex() arg at position ", x < 0 ? i : i + 1); return err(&x_value); } t.ch(x * 16 + y); i += 2; }
     let v = t.done(); return bytes_from(latin(txt(v)));
 }
-fn ba_append(a: []V) -> V { var k = 0; if !int_arg(a[1], &k) { return null; } if k as u32 > 255 { return throw(&x_value, "byte must be in range(0, 256)"); } let s = txt(a[0]); let r = raw_new((s.n + 1) + s.n / 2); memcopy(r + 1, s.p, s.n); s.own = r as *Ob; s.p = (r + 1) as *u8; s.p[s.n] = k; s.n += 1; return none(); }
-fn ba_extend(a: []V) -> V { let r = binary(Op.Add, a[0], is_k(a[1], K.Bytes) ? a[1] : b_make([&ty_bytes as V, a[1], null, null]), true); return r == null ? null : none(); }
+// A bytearray grows in a raw block of its own (s.own). Here [from, to) becomes m bytes of p
+fn ba_splice(s: *Text, from: i32, to: i32, p: *u8, m: i32) {
+    let n = s.n - (to - from) + m;
+    if s.own == null || n > (s.own as *Raw).n || m > 0 && p >= s.p && p < s.p + s.n {
+        let room = n + n / 2 + 16; let r = raw_new(room); let q = (r + 1) as *u8;
+        memcopy(q, s.p, from); memcopy(q + from, p, m); memcopy(q + from + m, s.p + to, s.n - to);
+        s.own = r as *Ob; s.p = q; s.n = n; return;
+    }
+    memcopy(s.p + from + m, s.p + to, s.n - to); memcopy(s.p + from, p, m); s.n = n;
+}
+fn _ba_byte(v: V, k: *i32) -> bool {
+    if !int_arg(v, k) { return false; }
+    if *k as u32 > 255 { throw(&x_value, "byte must be in range(0, 256)"); return false; }
+    return true;
+}
+fn _ba_place(o: V, k: V, i: *i32) -> bool {
+    if !is_int(k) && !asks(k) { format(eb(), "bytearray indices must be integers or slices, not ", tname(k)); err(&x_type); return false; }
+    if !int_arg(k, i) { return false; }
+    if *i < 0 { *i += txt(o).n; }
+    if *i as u32 >= txt(o).n as u32 { throw(&x_index, "bytearray index out of range"); return false; }
+    return true;
+}
+fn _ba_from(v: V) -> *Text {                      // the bytes in v, whatever it is
+    if is_k(v, K.Bytes) { return txt(v); }
+    if is_int(v) || is_str(v) { throw(&x_type, "can assign only bytes, buffers, or iterables of ints in range(0, 256)"); return null; }
+    let r = b_make([&ty_bytearray as V, v, null, null]); return r == null ? null : txt(r);
+}
+fn ba_set(o: V, k: V, v: V) -> bool {
+    let s = txt(o); var i = 0; var b = 0;
+    if !is_k(k, K.Slice) { if !_ba_place(o, k, &i) || !_ba_byte(v, &b) { return false; } s.p[i] = b; return true; }
+    var c: Cut; if !cut(k as *Slice, s.n, &c) { return false; }
+    let src = _ba_from(v); if src == null { return false; }
+    if !cut(k as *Slice, s.n, &c) { return false; }
+    if c.step == 1 { ba_splice(s, c.a, c.a + c.n, src.p, src.n); return true; }
+    if src.n != c.n { format(eb(), "attempt to assign bytes of size ", src.n, " to extended slice of size ", c.n); err(&x_value); return false; }
+    let from = src == s ? txt(bytes_from(latin(s))) : src;
+    for q in 0..c.n { s.p[c.a + q * c.step] = from.p[q]; }
+    return true;
+}
+fn ba_del(o: V, k: V) -> bool {
+    let s = txt(o); var i = 0;
+    if !is_k(k, K.Slice) { if !_ba_place(o, k, &i) { return false; } ba_splice(s, i, i + 1, null, 0); return true; }
+    var c: Cut; if !cut(k as *Slice, s.n, &c) { return false; }
+    if c.step == 1 { ba_splice(s, c.a, c.a + c.n, null, 0); return true; }
+    if c.step < 0 { c.a = c.a + (c.n - 1) * c.step; c.step = 0 - c.step; }
+    for q in 0..c.n { let at0 = c.a + q * (c.step - 1); ba_splice(s, at0, at0 + 1, null, 0); }
+    return true;
+}
+fn ba_append(a: []V) -> V { var k = 0; if !_ba_byte(a[1], &k) { return null; } var c: [1]u8; c[0] = k; let s = txt(a[0]); ba_splice(s, s.n, s.n, &c[0], 1); return none(); }
+fn ba_insert(a: []V) -> V { var i = 0; var k = 0; if !int_arg(a[1], &i) || !_ba_byte(a[2], &k) { return null; } let s = txt(a[0]); if i < 0 { i = max(0, i + s.n); } i = min(i, s.n); var c: [1]u8; c[0] = k; ba_splice(s, i, i, &c[0], 1); return none(); }
+fn ba_extend(a: []V) -> V {
+    let v = a[1]; let s = txt(a[0]);
+    if is_int(v) { format(eb(), "can't extend bytearray with ", tname(v)); return err(&x_type); }
+    if is_str(v) { return throw(&x_type, txt(v).n > 0 ? "'str' object cannot be interpreted as an integer" : "expected iterable of integers; got: 'str'"); }
+    let r = _ba_from(v); if r == null { return null; }
+    ba_splice(s, s.n, s.n, r.p, r.n); return none();
+}
+fn ba_pop(a: []V) -> V {
+    let s = txt(a[0]); var i = -1; if a[1] != null && !int_arg(a[1], &i) { return null; }
+    if s.n == 0 { return throw(&x_index, "pop from empty bytearray"); }
+    if i < 0 { i += s.n; } if i as u32 >= s.n as u32 { return throw(&x_index, "pop index out of range"); }
+    let r = s.p[i] as i32; ba_splice(s, i, i + 1, null, 0); return vi(r);
+}
+fn ba_remove(a: []V) -> V {
+    var k = 0; if !_ba_byte(a[1], &k) { return null; }
+    let s = txt(a[0]); for i in 0..s.n { if s.p[i] as i32 == k { ba_splice(s, i, i + 1, null, 0); return none(); } }
+    return throw(&x_value, "value not found in bytearray");
+}
+fn ba_reverse(a: []V) -> V { let s = txt(a[0]); for i in 0..s.n / 2 { let c = s.p[i]; s.p[i] = s.p[s.n - 1 - i]; s.p[s.n - 1 - i] = c; } return none(); }
+fn ba_clear(a: []V) -> V { txt(a[0]).n = 0; return none(); }
+fn ba_copy(a: []V) -> V { let r = bytes_from(latin(txt(a[0]))); r.ty = &ty_bytearray; return r; }
 
 fn _both(t: *Ty) {
     def(t, "find", s_find, "self sub start? end?"); def(t, "rfind", s_rfind, "self sub start? end?"); def(t, "index", s_index, "self sub start? end?"); def(t, "rindex", s_rindex, "self sub start? end?");
@@ -386,5 +455,6 @@ fn strs_init() {
     def(t, "format", s_format, "self * **"); def(t, "format_map", s_format_map, "self mapping"); def(t, "encode", s_encode, "self encoding? errors?"); def(t, "translate", s_translate, "self table"); def_static(t, "maketrans", s_maketrans, "x y? z?");
     def_make(t, s_make, "cls object? encoding? errors?");
     for b in [&ty_bytes, &ty_bytearray] { def(b, "decode", b_decode, "self encoding? errors?"); def(b, "hex", b_hex, "self sep?"); def_class(b, "fromhex", b_fromhex, "cls string"); def_make(b, b_make, "cls source? encoding? errors?"); }
-    def(&ty_bytearray, "append", ba_append, "self item"); def(&ty_bytearray, "extend", ba_extend, "self items");
+    def(&ty_bytearray, "append", ba_append, "self item"); def(&ty_bytearray, "extend", ba_extend, "self items"); def(&ty_bytearray, "insert", ba_insert, "self index item"); def(&ty_bytearray, "pop", ba_pop, "self index?");
+    def(&ty_bytearray, "remove", ba_remove, "self value"); def(&ty_bytearray, "reverse", ba_reverse, "self"); def(&ty_bytearray, "clear", ba_clear, "self"); def(&ty_bytearray, "copy", ba_copy, "self");
 }
