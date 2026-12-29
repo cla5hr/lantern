@@ -1,4 +1,4 @@
-@part 7:dusk Four more ideas
+@part 7:dusk More ideas
 > The computer was finished. Then came the question that always comes: what else could it do?
 
 @chapter link A program in a link
@@ -204,6 +204,45 @@ Doom isn't part of Lantern. It belongs to others and has its own licence. To get
 
 ::: word In one sentence
 The best test for something new is something old that never heard of it.
+:::
+
+@chapter linux A guest from the real world
+> Hearth is Lantern's own system. But could somebody else's system live here, one that millions of computers use?
+
+**Linux** began in 1991, when a student in Helsinki wrote a small system for his own computer and gave it away. Today it's in most phones, in most computers that send you web pages, in television sets and in routers. Thousands of people have written it together. It would be nice to have it as a guest.
+
+There's only one difficulty. Linux doesn't speak Wick. Every kernel is made for certain processors, and nobody on earth has made one for ours.
+
+So the guest gets a computer of its own. The program **Burrow** pretends to be one, just as the page pretends to be Lantern. Inside it is a processor called **RISC-V** (say "risk five"). It comes from a university in California, and what's special about it is that its orders belong to nobody: they stand in a document that everybody may read and use. There are real chips of it, and there's a Linux for them.
+
+![burrow w=74](Burrow. Linux says what it is, and what it thinks it's running on.)
+
+## What a kernel needs to be happy
+
+Surprisingly little. About seventy different orders. 64 megabytes of memory. A clock that knocks a hundred times a second. And a line over which letters come and go, one after the other, as with the machines of the seventies that were a typewriter at the end of a cable. This Linux has no picture, no mouse and no disk, only that line. Burrow puts a terminal at its end.
+
+But how does the guest know what's in the room? When you switch the light on in a hotel room, you look around. A kernel can't do that. If it touched every address to find out what is there, it might switch something off by mistake. So the machine writes it a letter: "You have 64 megabytes, they begin here. The clock is there. If a letter comes in, I'll ring bell number ten." The kernel reads it first thing. This is called a *device tree*, and most phones have one.
+
+Then it runs, and prints line after line about what it has found. After 44 million orders, about a second, it asks who you are. Burrow types `root` by itself, and there it is: a shell that isn't ours, with programs that never heard of Lantern.
+
+## Four computers in a row
+
+Now count. The processor in your laptop is real. On it runs the browser, which runs Wick. On Wick runs Burrow, which pretends to be a RISC-V. And on that runs Linux with its programs. If you start `vi` there and press a key, that key goes down through four floors and up again.
+
+Each floor costs time. The simple way, "read an order, see what it is, do it", costs many of our orders for one of theirs. About a hundred million a second is all that comes out. So Burrow does what the page does ({page:fast}): it counts, and what has been needed two thousand times it translates into Wick orders. The page notices those, because they're needed often, and translates them for the browser. The browser translates them once more, for the real processor. Three translators who know nothing of each other, one behind the other, and at the end up to a thousand million orders a second come out in Chrome.
+
+::: story What went wrong
+You could write a text in `vi`, save it, and then the file had four gigabytes. On a machine with 64 megabytes. The search began where it always begins, with our own mistakes: is an order wrong? But the processor was compared with two others, order by order, over a million and a half of them, and it was right. The mistake is in that Linux itself. Its programs hand over the length of a file in two halves, and its kernel looks for them one pocket further on. It happens on every machine with this Linux. Burrow doesn't change the guest. But when that call comes by, it moves the number to where the kernel looks for it, like a porter who knows that this guest always reads the room number upside down.
+:::
+
+Linux isn't part of Lantern, for the same reason as Doom: it belongs to others. The first time you open Burrow, it tells you an address. You fetch one small file, 1.5 megabytes, drop it on the window, and Burrow checks that it's the right one and keeps it. What you do in Linux is gone when you switch it off, since it has no disk. But when you close the window, it can *sleep*: everything it is at that moment, its memory, its registers, the half-finished line, goes into a file of three megabytes. Next week you open Burrow, and the cursor stands where you left it.
+
+::: try Try it
+Type `cat /proc/cpuinfo` in Linux, and see what it takes itself for. Then type `top` and look who else is there. Or stay in Lantern's own terminal and type `linux 'uname -a'`.
+:::
+
+::: word In one sentence
+A system doesn't notice what it runs on, as long as every order does what the document says.
 :::
 
 @chapter chip A processor made of wires

@@ -82,7 +82,7 @@ On the laptop where it was made (other work was running, so these are the better
 subshell, and so on until the memory is full. `stty` with the size and `date` are typed when the shell waits at an empty line, and what they print is not shown; after another
 size they are typed again. A program that runs meanwhile does not hear of the new size. "Tell Linux the size" in the menu types it for all to see.
 
-Keys as in a VT100; Ctrl+C copies if something is selected and is sent otherwise, Shift+Page up looks back (3000 lines). Dropped files go into the directory where the shell is
+Keys as in a VT100, on a phone with a row of those its keyboard lacks; what is typed before the first prompt waits until then. Ctrl+C copies if something is selected and is sent otherwise, Shift+Page up looks back (3000 lines). Dropped files go into the directory where the shell is
 (`head -c SIZE > 'name'` in raw mode, fed in pieces of 2 KB whenever Linux waits), "Get a file out…" brings one to Downloads over the second line. Both need the shell to wait at an empty line; 24 MB at most.
 
 Closing asks if something was typed: *Sleep* writes `/home/Burrow/asleep`: all registers, the devices, the glass with 200 lines of its past, and all pieces of memory that are not empty, packed. The next start goes on there.

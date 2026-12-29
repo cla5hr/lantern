@@ -56,6 +56,10 @@ var shots = {
     function at(t) { return [b[0] + 58 + (t.charCodeAt(0) - 97) * 80, b[1] + 90 + (56 - t.charCodeAt(1)) * 80]; }
     'e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8 f1e1 a7a6 a2a4 c5a7 h2h3 h7h6 b1d2 f8e8 d1b3 c8e6 c4e6 e8e6'.split(' ').forEach(function (m) { var p = at(m.slice(0, 2)), q = at(m.slice(2)); h.click(p[0], p[1]); h.wait(60); h.click(q[0], q[1]); h.wait(400); }); h.wait(500);
   }],
+  burrow: [{}, function (h) { // only where Linux is (tools/linux.js --fetch)
+    var file = require('../tools/linux.js').find(); if (!file) { console.log('no Linux here: the old picture stays'); return false; }
+    open(h, 'burrow'); h.m.give(Buffer.from('linux.zip'), new Uint8Array(fs.readFileSync(file)), 640, 400); h.wait(5000); h.type('clear; uname -a; ls /; cat /proc/cpuinfo; echo "Hello, Lantern"\n'); h.wait(1500);
+  }],
   pond: [{ front: [482, 352] }, function (h) { open(h, 'terminal'); h.type('cc build /sys/share/c/examples/pond.c -o /tmp/pond.lx; /tmp/pond.lx & exit\n'); h.wait(2500); [[560, 330], [760, 440], [650, 380]].forEach(function (p) { h.click(p[0], p[1]); h.wait(260); }); }],
   holm: [{}, function (h) { open(h, 'holm'); h.key('Enter'); h.wait(700); }],
   laurels: [{}, function (h) { open(h, 'laurels'); h.wait(500); }],
@@ -72,7 +76,7 @@ B.build({ programs: true, quiet: true }, function (err, img) {
   Object.keys(shots).filter(function (n) { return !only.length || only.indexOf(n) >= 0; }).forEach(function (n) {
     var o = shots[n][0], h, bare, t = Date.now(), sys = Buffer.from(img.system || []);
     h = new H(img, { log: null, width: o.w || 1280, height: o.h || 800, net: require('../host/net.js').create({ system: img.system, storage: null, page: o.page ? function () { return fs.readFileSync(path.join(__dirname, '../build/lantern.html'), 'utf8'); } : null }), outside: o.outside });
-    h.wait(2500); if (!o.keep) { h.key('Escape'); h.wait(400); h.move(700, 5); h.wait(100); } bare = grab(h); shots[n][1](h); if (!o.keep) { h.move(3, 3); h.wait(200); }
+    h.wait(2500); if (!o.keep) { h.key('Escape'); h.wait(400); h.move(700, 5); h.wait(100); } bare = grab(h); if (shots[n][1](h) === false) return; if (!o.keep) { h.move(3, 3); h.wait(200); }
     var f = o.front && title(h); save(h, n, f ? [f[0], f[1], f[0] + o.front[0], f[1] + o.front[1]] : o.full ? [0, 0, h.m.width, h.m.height] : box(h, bare)); console.log(n, Date.now() - t, 'ms', h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).join(' '));
   });
 });
