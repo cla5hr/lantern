@@ -1,0 +1,284 @@
+// Chess: the rules, without any drawing. Board is a position, Bout a whole game from its first move on. A Bout changes only through
+// play(), which refuses every move that is not allowed, and through back(). The mind (mind.tlw) works on a Board of its own, with the
+// quicker board_make and board_back.
+//   A square is rank * 16 + file: a1 is 0, h8 is 0x77. One step over the edge shows in the bits 0x88.
+//   A move is from | to << 8 | man << 16, where man is what a pawn becomes on the last rank, else 0.
+import "lib/std.tlw";
+
+enum Man { None, Pawn, Knight, Bishop, Rook, Queen, King }        // + BLACK for a black one
+enum Right { ShortW = 1, LongW = 2, ShortB = 4, LongB = 8 }
+enum Over { No, Mate, Stale, Thrice, Fifty, Bare, Resigned, Agreed }      // Bare: nobody has enough left to mate
+const BLACK = 8;
+const MOST = 256;                                         // more moves than any position has
+const DIRS: [8]i32 = [15, 17, -15, -17, 1, -1, 16, -16];  // bishops go the first four ways, rooks the last four
+const LEAPS: [8]i32 = [14, 18, 31, 33, -14, -18, -31, -33];
+const LETTERS = ".PNBRQK";
+struct Board {
+    on: [128]u8, nr: [128]u8,                             // who stands on a square, and his place in the list
+    list: [32]u8, n: [2]i32,                              // squares of White from 0 on, of Black from 16 on; the first one is the king's
+    turn: i32, rights: i32, ep: i32, half: i32, count: i32,      // turn: 0 White; ep: the square a pawn has just jumped over, if one can be taken there, else -1; half: moves since a pawn moved or something was taken; count: moves so far
+    key: u32, key2: u32                                   // two numbers that differ for different positions
+}
+struct Back { m: i32, took: i32, nr: i32, rights: i32, ep: i32, half: i32, key: u32, key2: u32 }      // what is needed to take a move back
+fn move_of(from: i32, to: i32, man: i32) -> i32 { return from | to << 8 | man << 16; }
+
+// ---- tables ----
+var way_who: [240]u8; var way_step: [240]i8; var _keep: [128]u8;       // by the difference of two squares + 119: who can go that way (1 << man, a white pawn is 1 << 0), and in which steps
+var _salt: [2048]u32; var _salt2: [2048]u32; var _more: [64]u32; var _ready: bool;
+fn _tables() {
+    if _ready { return; } _ready = true;
+    var x: u32 = 0x4C616E74;                              // the same numbers every time
+    for i in 0..4096 + 64 { x ^= x << 13; x ^= x >> 17; x ^= x << 5; let v = x * 0x9E3779B1 ^ x >> 11; if i < 2048 { _salt[i] = v; } else if i < 4096 { _salt2[i - 2048] = v; } else { _more[i - 4096] = v; } }
+    for s in 0..128 {
+        _keep[s] = 15; if s & 0x88 { continue; }
+        for d in LEAPS { let t = s + d; if t & 0x88 == 0 { way_who[t - s + 119] |= 1 << Man.Knight; } }
+        for i in 0..8 { var t = s + DIRS[i]; while t & 0x88 == 0 { let d = t - s; way_who[d + 119] |= 1 << Man.Queen | (i < 4 ? 1 << Man.Bishop : 1 << Man.Rook) | (d == DIRS[i] ? 1 << Man.King : 0); way_step[d + 119] = DIRS[i]; t += DIRS[i]; } }
+    }
+    way_who[119 + 15] |= 1; way_who[119 + 17] |= 1; way_who[119 - 15] |= 2; way_who[119 - 17] |= 2;
+    _keep[0x00] = 13; _keep[0x07] = 14; _keep[0x04] = 12; _keep[0x70] = 7; _keep[0x77] = 11; _keep[0x74] = 3;      // who leaves or reaches these squares ends a right to castle
+}
+fn lines_up(a: i32, b: i32) -> bool { return way_who[b - a + 119] & 1 << Man.Queen != 0; }      // on one rank, file or diagonal
+
+// ---- a position ----
+fn _put(b: *Board, s: i32, k: i32) { let c = k >> 3; let i = c * 16 + b.n[c]; b.on[s] = k; b.nr[s] = i; b.list[i] = s; b.n[c]++; b.key ^= _salt[k << 7 | s]; b.key2 ^= _salt2[k << 7 | s]; }
+fn _outside(b: *Board) -> u32 { return _more[b.rights] ^ (b.ep < 0 ? 0 : _more[16 + (b.ep & 7)]) ^ (b.turn ? _more[24] : 0); }
+fn _outside2(b: *Board) -> u32 { return _more[32 + b.rights] ^ (b.ep < 0 ? 0 : _more[48 + (b.ep & 7)]) ^ (b.turn ? _more[56] : 0); }
+fn board_start(b: *Board) { board_read(b, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"); }
+// Reads a position in the usual notation of one line. false: it is none, or none that can come up (two kings, nobody in check who has just moved).
+fn board_read(b: *Board, text: str) -> bool {
+    _tables(); memfill(b, 0, sizeof(Board)); b.ep = -1;
+    var on: [128]u8; var x = 0; var y = 7; var i = 0; var kings: [2]i32; var men: [2]i32;
+    while i < text.len && text[i] != ' ' {
+        let c = text[i] as i32; i++;
+        if c == '/' { if x != 8 || y == 0 { return false; } x = 0; y--; continue; }
+        if c >= '1' && c <= '8' { x += c - '0'; if x > 8 { return false; } continue; }
+        let man = str_find_char(LETTERS, to_upper(c), 1); let side = c >= 'a' ? 1 : 0;
+        if man < 0 || x > 7 || man == Man.Pawn && (y == 0 || y == 7) { return false; }
+        on[y * 16 + x] = man | side << 3; x++; men[side]++; if man == Man.King { kings[side]++; }
+    }
+    if x != 8 || y != 0 || kings[0] != 1 || kings[1] != 1 || men[0] > 16 || men[1] > 16 { return false; }
+    for pass in 0..2 { for s in 0..128 { let k = on[s]; if k != 0 && (pass == 0) == (k & 7 == Man.King) { _put(b, s, k); } } }
+    var field = 0; var num: [2]i32; num[1] = 1; var file = -1;
+    while i < text.len {
+        let c = text[i] as i32; i++;
+        if c == ' ' { field++; if field >= 4 && field < 6 { num[field - 4] = 0; } continue; }
+        if field == 1 { b.turn = c == 'b' ? 1 : 0; }
+        else if field == 2 { let k = str_find_char("KQkq", c, 0); if k >= 0 { b.rights |= 1 << k; } }
+        else if field == 3 { if c >= 'a' && c <= 'h' { file = c - 'a'; } }
+        else if field < 6 && is_digit(c) { num[field - 4] = min(num[field - 4] * 10 + c - '0', 9999); }
+    }
+    for k in 0..4 { let home = k < 2 ? 0 : 0x70; let c = k < 2 ? 0 : BLACK; if b.on[home + 4] != (c | Man.King) || b.on[home + (k & 1 ? 0 : 7)] != (c | Man.Rook) { b.rights &= ~(1 << k); } }
+    if file >= 0 { let s = (b.turn ? 0x20 : 0x50) + file; if b.on[s] == 0 && b.on[s + (b.turn ? 16 : -16)] == (Man.Pawn | (b.turn ? 0 : BLACK)) && _beside(b, s + (b.turn ? 16 : -16), b.turn) { b.ep = s; } }
+    b.half = num[0]; b.count = max(0, num[1] - 1) * 2 + b.turn;
+    b.key ^= _outside(b); b.key2 ^= _outside2(b);
+    return !board_hit(b, b.list[(1 - b.turn) * 16], b.turn);
+}
+fn _beside(b: *Board, s: i32, side: i32) -> bool { let p = side << 3 | Man.Pawn; return s + 1 & 0x88 == 0 && b.on[s + 1] == p || s - 1 & 0x88 == 0 && b.on[s - 1] == p; }      // a pawn of that side next to s
+// Does side `by` attack square s?
+fn board_hit(b: *Board, s: i32, by: i32) -> bool {
+    let from = by * 16;
+    for i in from..from + b.n[by] {
+        let a = b.list[i] as i32; let r = way_who[s - a + 119] as i32; if r == 0 { continue; }
+        let k = b.on[a] as i32; let man = k & 7; if r & (k == Man.Pawn ? 1 : 1 << man) == 0 { continue; }
+        if man >= Man.Bishop && man <= Man.Queen { let w = way_step[s - a + 119] as i32; var t = a + w; while t != s && b.on[t] == 0 { t += w; } if t != s { continue; } }
+        return true;
+    }
+    return false;
+}
+fn board_check(b: *Board) -> bool { return board_hit(b, b.list[b.turn * 16], 1 - b.turn); }
+
+// Moves by the way the men go, without asking whether one's own king could be taken afterwards: board_make finds that out.
+// loud: only those that take something or make a queen. Returns how many; out needs room for MOST.
+fn board_moves(b: *Board, out: []i32, loud: bool) -> i32 {
+    var n = 0; let side = b.turn; let own = side << 3; let up = side == 0 ? 16 : -16;
+    for i in side * 16..side * 16 + b.n[side] {
+        let s = b.list[i] as i32; let man = b.on[s] & 7;
+        if man == Man.Pawn {
+            let last = (side == 0 ? s >> 4 == 6 : s >> 4 == 1);
+            for k in 0..2 {
+                let t = s + up + (k == 0 ? -1 : 1); if t & 0x88 { continue; }
+                let o = b.on[t] as i32; if o == 0 ? t != b.ep : o >> 3 == side { continue; }
+                if last { for var q = Man.Queen as i32; q >= (loud ? Man.Queen : Man.Knight); q-- { out[n] = s | t << 8 | q << 16; n++; } } else { out[n] = s | t << 8; n++; }
+            }
+            let t = s + up; if b.on[t] != 0 { continue; }
+            if last { for var q = Man.Queen as i32; q >= (loud ? Man.Queen : Man.Knight); q-- { out[n] = s | t << 8 | q << 16; n++; } continue; }
+            if loud { continue; }
+            out[n] = s | t << 8; n++;
+            if s >> 4 == (side == 0 ? 1 : 6) && b.on[t + up] == 0 { out[n] = s | (t + up) << 8; n++; }
+            continue;
+        }
+        if man == Man.Knight || man == Man.King {
+            for k in 0..8 { let t = s + (man == Man.Knight ? LEAPS[k] : DIRS[k]); if t & 0x88 { continue; } let o = b.on[t]; if o == 0 ? loud : o >> 3 == side { continue; } out[n] = s | t << 8; n++; }
+            if man == Man.King && !loud && b.rights & 3 << side * 2 {      // castling: the way is free, and the king neither stands in check nor passes through one
+                let home = side * 0x70; let r = b.rights >> side * 2;
+                if r & 1 && b.on[home + 5] == 0 && b.on[home + 6] == 0 && !board_hit(b, home + 4, 1 - side) && !board_hit(b, home + 5, 1 - side) { out[n] = s | (home + 6) << 8; n++; }
+                if r & 2 && b.on[home + 3] == 0 && b.on[home + 2] == 0 && b.on[home + 1] == 0 && !board_hit(b, home + 4, 1 - side) && !board_hit(b, home + 3, 1 - side) { out[n] = s | (home + 2) << 8; n++; }
+            }
+            continue;
+        }
+        for k in (man == Man.Rook ? 4 : 0)..(man == Man.Bishop ? 4 : 8) {
+            let d = DIRS[k]; var t = s + d;
+            while t & 0x88 == 0 { let o = b.on[t]; if o != 0 { if o >> 3 != side { out[n] = s | t << 8; n++; } break; } if !loud { out[n] = s | t << 8; n++; } t += d; }
+        }
+    }
+    return n;
+}
+// Makes one of the moves of board_moves. false: one's own king could be taken then, and nothing has changed. calm: the side to move is
+// known not to stand in check, which saves time.
+fn board_make(b: *Board, m: i32, u: *Back, calm: bool) -> bool {
+    let from = m & 255; let to = m >> 8 & 255; let side = b.turn; let k = b.on[from] as i32; let man = k & 7;
+    u.m = m; u.rights = b.rights; u.ep = b.ep; u.half = b.half; u.key = b.key; u.key2 = b.key2; u.took = 0;
+    var key = b.key ^ _outside(b); var key2 = b.key2 ^ _outside2(b); var odd = man == Man.King || !calm;
+    var gone = to; if man == Man.Pawn && to == b.ep { gone = side == 0 ? to - 16 : to + 16; odd = true; }
+    let t = b.on[gone] as i32; b.half++;
+    if t != 0 {                                           // the last one of the list takes the place of the one who goes
+        let i = b.nr[gone] as i32; let e = 1 - side; b.n[e]--; let l = b.list[e * 16 + b.n[e]] as i32; b.list[i] = l; b.nr[l] = i;
+        b.on[gone] = 0; u.took = t; u.nr = i; key ^= _salt[t << 7 | gone]; key2 ^= _salt2[t << 7 | gone]; b.half = 0;
+    }
+    let i = b.nr[from] as i32; let now = m >> 16 ? side << 3 | m >> 16 : k;
+    b.on[from] = 0; b.on[to] = now; b.nr[to] = i; b.list[i] = to;
+    key ^= _salt[k << 7 | from] ^ _salt[now << 7 | to]; key2 ^= _salt2[k << 7 | from] ^ _salt2[now << 7 | to];
+    b.ep = -1;
+    if man == Man.Pawn { b.half = 0; if abs(to - from) == 32 && _beside(b, to, 1 - side) { b.ep = from + to >> 1; } }
+    else if man == Man.King && abs(to - from) == 2 {
+        let a = to > from ? to + 1 : to - 2; let z = from + to >> 1; let r = side << 3 | Man.Rook; let j = b.nr[a] as i32;
+        b.on[a] = 0; b.on[z] = r; b.nr[z] = j; b.list[j] = z; key ^= _salt[r << 7 | a] ^ _salt[r << 7 | z]; key2 ^= _salt2[r << 7 | a] ^ _salt2[r << 7 | z];
+    }
+    b.rights &= _keep[from] & _keep[to]; b.turn = 1 - side; b.count++;
+    b.key = key ^ _outside(b); b.key2 = key2 ^ _outside2(b);
+    let king = b.list[side * 16] as i32;
+    if (odd || lines_up(king, from)) && board_hit(b, king, 1 - side) { board_back(b, u); return false; }
+    return true;
+}
+fn board_back(b: *Board, u: *Back) {
+    let from = u.m & 255; let to = u.m >> 8 & 255; let side = 1 - b.turn; let k = u.m >> 16 ? side << 3 | Man.Pawn : b.on[to] as i32; let i = b.nr[to] as i32;
+    b.turn = side; b.count--; b.rights = u.rights; b.ep = u.ep; b.half = u.half; b.key = u.key; b.key2 = u.key2;
+    b.on[to] = 0; b.on[from] = k; b.nr[from] = i; b.list[i] = from;
+    if k & 7 == Man.King && abs(to - from) == 2 { let a = to > from ? to + 1 : to - 2; let z = from + to >> 1; let j = b.nr[z] as i32; b.on[z] = 0; b.on[a] = side << 3 | Man.Rook; b.nr[a] = j; b.list[j] = a; }
+    if u.took != 0 {
+        let gone = k & 7 == Man.Pawn && to == u.ep ? (side == 0 ? to - 16 : to + 16) : to; let e = 1 - side; let l = b.list[u.nr];
+        b.list[e * 16 + b.n[e]] = l; b.nr[l] = e * 16 + b.n[e]; b.n[e]++; b.on[gone] = u.took; b.nr[gone] = u.nr; b.list[u.nr] = gone;
+    }
+}
+// The other side moves twice: only for the mind. ep, half and the keys come back with board_unpass.
+fn board_pass(b: *Board, u: *Back) { u.m = 0; u.ep = b.ep; u.half = b.half; u.key = b.key; u.key2 = b.key2; b.key ^= _outside(b); b.key2 ^= _outside2(b); b.ep = -1; b.half++; b.turn = 1 - b.turn; b.key ^= _outside(b); b.key2 ^= _outside2(b); }
+fn board_unpass(b: *Board, u: *Back) { b.turn = 1 - b.turn; b.ep = u.ep; b.half = u.half; b.key = u.key; b.key2 = u.key2; }
+
+// All moves that are really allowed.
+fn board_legal(b: *Board, out: []i32) -> i32 {
+    let all = board_moves(b, out, false); let calm = !board_check(b); var n = 0; var u: Back;
+    for i in 0..all { let m = out[i]; if board_make(b, m, &u, calm) { board_back(b, &u); out[n] = m; n++; } }
+    return n;
+}
+fn board_allows(b: *Board, m: i32) -> bool { var l: [MOST]i32; let n = board_legal(b, l); for i in 0..n { if l[i] == m { return true; } } return false; }
+fn board_count(b: *Board, depth: i32) -> i32 {            // how many games of that length there are from here
+    var l: [MOST]i32; let n = board_moves(b, l, false); let calm = !board_check(b); var sum = 0; var u: Back;
+    for i in 0..n { if !board_make(b, l[i], &u, calm) { continue; } sum += depth <= 1 ? 1 : board_count(b, depth - 1); board_back(b, &u); }
+    return sum;
+}
+fn board_bare(b: *Board) -> bool {                        // two kings and at most one light man, or only bishops on squares of one colour
+    if b.n[0] + b.n[1] <= 2 { return true; }
+    var knights = 0; var shades: [2]i32;
+    for i in 0..32 { if i & 15 >= b.n[i >> 4] || i & 15 == 0 { continue; } let s = b.list[i] as i32; match b.on[s] & 7 { Man.Knight => knights++, Man.Bishop => shades[(s >> 4) + s & 1]++, else => return false, } }
+    return knights + shades[0] + shades[1] <= 1 || knights == 0 && (shades[0] == 0 || shades[1] == 0);
+}
+
+// ---- notation ----
+fn square_name(sb: *StrBuf, s: i32) { sb.add_byte('a' + (s & 7)); sb.add_byte('1' + (s >> 4)); }
+// Nf3, exd5, O-O, e8=Q+, Qxf7#. The move must be allowed.
+fn move_name(b: *Board, m: i32, sb: *StrBuf) {
+    let from = m & 255; let to = m >> 8 & 255; let k = b.on[from] as i32; let man = k & 7;
+    if man == Man.King && abs(to - from) == 2 { sb.add(to > from ? "O-O" : "O-O-O"); }
+    else {
+        let takes = b.on[to] != 0 || man == Man.Pawn && to == b.ep;
+        if man == Man.Pawn { if takes { sb.add_byte('a' + (from & 7)); } }
+        else {
+            sb.add_byte(LETTERS[man]); var l: [MOST]i32; let n = board_legal(b, l); var other = false; var file = false; var rank = false;
+            for i in 0..n { let f = l[i] & 255; if l[i] >> 8 & 255 == to && f != from && b.on[f] == k { other = true; if f & 7 == from & 7 { file = true; } if f >> 4 == from >> 4 { rank = true; } } }
+            if other && (!file || rank) { sb.add_byte('a' + (from & 7)); } if file { sb.add_byte('1' + (from >> 4)); }
+        }
+        if takes { sb.add_byte('x'); }
+        square_name(sb, to);
+        if m >> 16 { sb.add_byte('='); sb.add_byte(LETTERS[m >> 16]); }
+    }
+    var u: Back; if !board_make(b, m, &u, false) { return; }
+    if board_check(b) { var l: [MOST]i32; sb.add_byte(board_legal(b, l) == 0 ? '#' : '+'); }
+    board_back(b, &u);
+}
+
+// ---- a whole game ----
+struct Said { m: i32, back: Back, name: [8]u8 }           // a move, how to take it back, and what it is called
+struct Bout { b: Board, said: Vec<Said>, over: Over, won: i32, first: i32 }      // won: 0 White, 1 Black, -1 nobody; first: b.count at the beginning
+impl Bout {
+    fn begin(self) { self.said.clear(); board_start(&self.b); self.first = 0; self.over = Over.No; self.won = -1; }
+    fn begin_at(self, text: str) -> bool { self.said.clear(); self.over = Over.No; self.won = -1; let ok = board_read(&self.b, text); self.first = self.b.count; if ok { self._judge(); } return ok; }
+    fn len(self) -> i32 { return self.said.len; }
+    fn turn(self) -> i32 { return self.b.turn; }
+    // The only way to move. false: not allowed, and nothing has changed.
+    fn play(self, m: i32) -> bool {
+        if self.over != Over.No || !board_allows(&self.b, m) { return false; }
+        return self._make(m);
+    }
+    fn _make(self, m: i32) -> bool {
+        var s: Said; var sb: StrBuf; s.m = m;
+        move_name(&self.b, m, &sb); for i in 0..min(sb.len, 8) { s.name[i] = sb.data[i]; } sb.free();
+        board_make(&self.b, m, &s.back, false);
+        if self.b.ep >= 0 && !self._ep_real() { let b = &self.b; b.key ^= _outside(b); b.key2 ^= _outside2(b); b.ep = -1; b.key ^= _outside(b); b.key2 ^= _outside2(b); }      // so that equal positions look equal
+        self.said.push(s); self._judge();
+        return true;
+    }
+    // A last move that crossed on the wire with the end of the game: it still counts on the board, and a mate counts more than words.
+    fn play_late(self, m: i32) -> bool {
+        if self.over != Over.Resigned && self.over != Over.Agreed || !board_allows(&self.b, m) { return false; }
+        let over = self.over; let won = self.won; self._make(m); if self.over == Over.No { self.over = over; self.won = won; }
+        return true;
+    }
+    fn _ep_real(self) -> bool { let b = &self.b; var l: [MOST]i32; let n = board_legal(b, l); for i in 0..n { if l[i] >> 8 & 255 == b.ep && b.on[l[i] & 255] & 7 == Man.Pawn { return true; } } return false; }
+    fn _judge(self) {
+        let b = &self.b; var l: [MOST]i32; self.over = Over.No; self.won = -1;
+        if board_legal(b, l) == 0 { if board_check(b) { self.over = Over.Mate; self.won = 1 - b.turn; } else { self.over = Over.Stale; } }
+        else if board_bare(b) { self.over = Over.Bare; } else if self.seen() >= 3 { self.over = Over.Thrice; } else if b.half >= 100 { self.over = Over.Fifty; }
+    }
+    fn seen(self) -> i32 {                                // how often the position has been on the board, this time included
+        let b = &self.b; var n = 1;
+        for var i = self.said.len - 2; i >= 0 && i >= self.said.len - b.half; i -= 2 { let u = &self.said.at(i).back; if u.key == b.key && u.key2 == b.key2 { n++; } }
+        return n;
+    }
+    fn back(self) -> bool { if self.said.len == 0 { return false; } var s = self.said.pop(); board_back(&self.b, &s.back); self.over = Over.No; self.won = -1; return true; }
+    fn resign(self, side: i32) { if self.over == Over.No { self.over = Over.Resigned; self.won = 1 - side; } }
+    fn agree(self) { if self.over == Over.No || self.over == Over.Resigned { self.over = Over.Agreed; self.won = -1; } }
+    fn name(self, i: i32) -> str { let s = self.said.at(i); var k = 0; while k < 8 && s.name[k] != 0 { k++; } return s.name[..k]; }
+    fn at(self, n: i32, out: *Board) { *out = self.b; for var i = self.said.len - 1; i >= n; i-- { var u = self.said.at(i).back; board_back(out, &u); } }      // the position after n moves
+    // The moves as e2e4 e7e8q …; reading takes only what is allowed and stops at the first thing that is not.
+    fn write(self, sb: *StrBuf) { for i in 0..self.said.len { let m = self.said.at(i).m; if i > 0 { sb.add_byte(' '); } square_name(sb, m & 255); square_name(sb, m >> 8 & 255); if m >> 16 { sb.add_byte(LETTERS[m >> 16] + 32); } } }
+    fn read(self, text: str) -> bool {
+        var i = 0;
+        while i < text.len {
+            if text[i] == ' ' || text[i] == '\n' { i++; continue; }
+            var j = i; while j < text.len && text[j] != ' ' && text[j] != '\n' { j++; }
+            let m = move_read(text[i..j]); if m < 0 || !self.play(m) { return false; }
+            i = j;
+        }
+        return true;
+    }
+    // The whole game as a text that other programs understand.
+    fn text(self, sb: *StrBuf, white: str, black: str) {
+        let end = self.over == Over.No ? "*" : self.won == 0 ? "1-0" : self.won == 1 ? "0-1" : "1/2-1/2";
+        format(sb, "[Event \"Chess in Lantern\"]\n[White \"", white, "\"]\n[Black \"", black, "\"]\n[Result \"", end, "\"]\n\n");
+        var line = 0; var w: StrBuf;
+        for i in 0..self.said.len + 1 {
+            w.clear(); let at = self.first + i;
+            if i == self.said.len { w.add(end); } else { if at & 1 == 0 { format(&w, at / 2 + 1, ". "); } else if i == 0 { format(&w, at / 2 + 1, "... "); } w.add(self.name(i)); }
+            if line > 0 { if line + w.len + 1 > 78 { sb.add("\n"); line = 0; } else { sb.add(" "); line++; } }
+            sb.add(w.str()); line += w.len;
+        }
+        sb.add("\n"); w.free();
+    }
+    fn free(self) { self.said.free(); }
+}
+fn move_read(t: str) -> i32 {                             // e2e4 or e7e8q, -1 if it is neither
+    if t.len != 4 && t.len != 5 { return -1; }
+    for i in 0..4 { let c = t[i] as i32; if i & 1 == 0 ? c < 'a' || c > 'h' : c < '1' || c > '8' { return -1; } }
+    var man = 0; if t.len == 5 { man = str_find_char(LETTERS, to_upper(t[4]), 2); if man < Man.Knight || man > Man.Queen { return -1; } }
+    return move_of((t[1] - '1') * 16 + t[0] - 'a', (t[3] - '1') * 16 + t[2] - 'a', man);
+}
