@@ -1,0 +1,329 @@
+// What the module turtle needs to draw: a window, a sheet of paper that remembers everything drawn on it (it can be taken back, and
+// painted anew in another size), the turtles on top, movement in time, keys and mouse. How turtles behave stands in py/lib/turtle.py.
+import "py/m_func.tlw";
+import "lib/gfx.tlw";
+
+enum _It { Nothing, Line, Poly, Dot, Text }
+struct _Item { id: i32, who: i32, kind: i32, color: u32, edge: u32, width: f64, x: f64, y: f64, x1: f64, y1: f64, pts: *f64, n: i32, text: str, size: i32, style: i32 }     // edge: the outline of a Poly, 0 = none. Text: x1 0 left, 1 middle, 2 right
+struct _Part { pts: *f64, n: i32, fill: u32, edge: u32 }           // a piece of a turtle's shape; colours 0: those of the turtle
+struct _Shape { parts: Vec<_Part> }
+struct _Sprite { on: bool, x: f64, y: f64, a: f64, b: f64, c: f64, d: f64, shape: i32, fill: u32, edge: u32, width: f64, was: Rect }      // was: where it stands in the window
+struct _Did { kind: i32, a: i32, who: i32, x: f64, y: f64 }        // 1 key, 2 key let go, 3 button, 4 drag, 5 let go, 6 close, 7 new size
+
+var _win: i32 = -1; var _ws: Surface; var _paper: Surface;         // the window, and what is drawn without the turtles
+var _items: Vec<_Item>; var _next_id: i32 = 1; var _shapes: Vec<_Shape>; var _sprites: Vec<_Sprite>;
+var _back: u32 = 0xFFFFFFFF; var _sx: f64 = 1.0; var _sy: f64 = 1.0; var _ox: f64; var _oy: f64;
+var _stale: bool; var _dirty: Rect; var _did: Vec<_Did>; var _held: i32; var _due: i32;
+var _tip: _Item; var _tip_on: bool;               // the line that is just being drawn
+
+fn _px(x: f64) -> f64 { return max(-1e6, min(1e6, x * _sx + _ox)); }
+fn _py(y: f64) -> f64 { return max(-1e6, min(1e6, _oy - y * _sy)); }
+fn _spoil(r: Rect) { _dirty = rect_or(_dirty, rect_and(r, rect(0, 0, _ws.w, _ws.h))); }
+fn _around(x0: f64, y0: f64, x1: f64, y1: f64, more: f64) -> Rect {
+    let a = floor(min(x0, x1) - more - 1.0) as i32; let b = floor(min(y0, y1) - more - 1.0) as i32;
+    return rect(a, b, ceil(max(x0, x1) + more + 1.0) as i32 - a, ceil(max(y0, y1) + more + 1.0) as i32 - b);
+}
+
+// ---- filling: four lines per row of pixels, exact at the sides --------------------------------------------------------------------------
+var _cross: Vec<_Cross>; struct _Cross { x: f64, up: i32 }
+fn _fill_poly(s: *Surface, clip: Rect, p: *f64, n: i32, c: u32) {
+    if n < 3 { return; }
+    var x0 = p[0]; var x1 = x0; var y0 = p[1]; var y1 = y0;
+    for i in 1..n { let x = p[i * 2]; let y = p[i * 2 + 1]; x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y); }
+    let r = rect_and(clip, _around(x0, y0, x1, y1, 0.0)); if r.w <= 0 || r.h <= 0 { return; }
+    let cover = new [r.w + 2]i32;
+    for j in r.y..r.y + r.h {
+        memfill(cover.ptr, 0, (r.w + 2) * 4); var any = false;
+        for k in 0..4 {
+            let y = j + (k + 0.5) / 4.0; _cross.clear();
+            for i in 0..n {
+                let h = i + 1 < n ? i + 1 : 0; let ya = p[i * 2 + 1]; let yb = p[h * 2 + 1];
+                if (ya <= y) == (yb <= y) { continue; }
+                let x = p[i * 2] + (y - ya) * (p[h * 2] - p[i * 2]) / (yb - ya) - r.x;
+                _cross.push(_Cross { x: x, up: ya <= y ? 1 : -1 });
+                var q = _cross.len - 1; let d = _cross.data; while q > 0 && d[q - 1].x > d[q].x { let t = d[q]; d[q] = d[q - 1]; d[q - 1] = t; q--; }
+            }
+            var turns = 0;
+            for i in 0.._cross.len {
+                let a = _cross.data[i]; if turns != 0 { _span(cover, r.w, _cross.data[i - 1].x, a.x); any = true; }
+                turns += a.up;
+            }
+        }
+        if !any { continue; }
+        let row = s.px + (j * s.stride + r.x); var v = 0;
+        for i in 0..r.w { v += cover[i]; let t = v >> 4; if t > 0 { row[i] = t >= 252 ? c : blend(row[i], c, t as u32); } }
+    }
+    free(cover);
+}
+fn _span(cover: []i32, w: i32, a0: f64, b0: f64) {                 // one line of four, from a0 to b0: 1024 for a full pixel. cover holds differences
+    let a = max(0.0, a0); let b = min(w as f64, b0); if b <= a { return; }
+    let i = floor(a) as i32; let j = floor(b) as i32;
+    if i == j { let t = ((b - a) * 1024.0) as i32; cover[i] += t; cover[i + 1] -= t; return; }
+    let l = ((i + 1 - a) * 1024.0) as i32; cover[i] += l; cover[i + 1] += 1024 - l;
+    let q = ((b - j) * 1024.0) as i32; cover[j] += q - 1024; cover[j + 1] -= q;
+}
+fn _stroke(s: *Surface, clip: Rect, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: u32) {        // with round ends
+    let h = max(width, 1.0) / 2.0; let dx = x1 - x0; let dy = y1 - y0; let len = sqrt(dx * dx + dy * dy);
+    if rect_and(clip, _around(x0, y0, x1, y1, h)).w <= 0 { return; }
+    var ux = 1.0; var uy = 0.0; if len > 1e-9 { ux = dx / len; uy = dy / len; }
+    var p: [72]f64; var n = 0; let k = h < 1.5 ? 0 : h < 4.0 ? 5 : h < 12.0 ? 9 : 16;
+    for side in 0..2 {
+        let cx = side == 0 ? x1 : x0; let cy = side == 0 ? y1 : y0; let vx = side == 0 ? ux : -ux; let vy = side == 0 ? uy : -uy;
+        if k == 0 { let e = h * 0.5; p[n] = cx + vx * e + vy * h; p[n + 1] = cy + vy * e - vx * h; p[n + 2] = cx + vx * e - vy * h; p[n + 3] = cy + vy * e + vx * h; n += 4; continue; }
+        for i in 0..=k { let w = -1.5707963267948966 + 3.141592653589793 * i / k; let co = m_cos(w) * h; let si = m_sin(w) * h; p[n] = cx + vx * co - vy * si; p[n + 1] = cy + vy * co + vx * si; n += 2; }
+    }
+    _fill_poly(s, clip, &p[0], n / 2, c);
+}
+fn _draw(s: *Surface, clip: Rect, q: *_Item) {
+    match q.kind {
+        _It.Line => _stroke(s, clip, _px(q.x), _py(q.y), _px(q.x1), _py(q.y1), q.width, q.color),
+        _It.Dot => { var g = gfx_on(s); g.clip = clip; g.disc(_px(q.x), _py(q.y), q.width / 2.0, q.color); }
+        _It.Poly => {
+            let t = new [q.n * 2]f64; for i in 0..q.n { t[i * 2] = _px(q.pts[i * 2]); t[i * 2 + 1] = _py(q.pts[i * 2 + 1]); }
+            if q.color != 0 { _fill_poly(s, clip, t.ptr, q.n, q.color); }
+            if q.edge != 0 { for i in 0..q.n { let j = i + 1 < q.n ? i + 1 : 0; _stroke(s, clip, t[i * 2], t[i * 2 + 1], t[j * 2], t[j * 2 + 1], q.width, q.edge); } }
+            free(t);
+        }
+        _It.Text => { var g = gfx_on(s); g.clip = clip; _lines(&g, q, null); }
+        else => {}
+    }
+}
+fn _lines(g: *Gfx, q: *_Item, r: *Rect) -> i32 {                   // the text stands on the point; returns its width
+    let f = font(q.size, q.style); var rows = 1; for c in q.text { if c == 10 { rows++; } }
+    var a = 0; var most = 0; var y = _py(q.y) as i32 - f.descent - (rows - 1) * f.line; var left = 1 << 20;
+    loop {
+        let e = str_find_char(q.text, 10, a); let t = q.text[a..(e < 0 ? q.text.len : e)]; let w = f.width(t); most = max(most, w);
+        let x = _px(q.x) as i32 - (q.x1 == 1.0 ? w / 2 : q.x1 == 2.0 ? w : 0); left = min(left, x);
+        if g != null { g.text(x, y, t, f, q.color); }
+        if e < 0 { break; } a = e + 1; y += f.line;
+    }
+    if r != null { *r = rect(left - 4, y - (rows - 1) * f.line - f.ascent - 4, most + 8, rows * f.line + f.descent + 8); }
+    return most;
+}
+fn _extent(q: *_Item) -> Rect {                   // where it can be seen
+    match q.kind {
+        _It.Line => return _around(_px(q.x), _py(q.y), _px(q.x1), _py(q.y1), q.width / 2.0 + 1.0),
+        _It.Dot => return _around(_px(q.x), _py(q.y), _px(q.x), _py(q.y), q.width / 2.0 + 1.0),
+        _It.Poly => { var r = rect(0, 0, 0, 0); for i in 0..q.n { r = rect_or(r, _around(_px(q.pts[i * 2]), _py(q.pts[i * 2 + 1]), _px(q.pts[i * 2]), _py(q.pts[i * 2 + 1]), q.width / 2.0 + 1.0)); } return r; }
+        _It.Text => { var r: Rect; _lines(null, q, &r); return r; }
+        else => return rect(0, 0, 0, 0),
+    }
+}
+fn _whole() -> Rect { return rect(0, 0, _ws.w, _ws.h); }
+fn _repaint() {
+    _stale = false;
+    for j in 0.._paper.h { memfill32(_paper.px + j * _paper.stride, _back, _paper.w); }
+    for &q in _items.items() { _draw(&_paper, _whole(), q); }
+    _dirty = _whole();
+}
+fn _put(q: *_Item) { _items.push(*q); if _win < 0 || _stale { return; } let r = _extent(q); _draw(&_paper, _whole(), q); _spoil(r); }
+
+// ---- the turtles ------------------------------------------------------------------------------------------------------------------------------
+fn _corner(t: *_Sprite, p: *f64, i: i32, x: *f64, y: *f64) { let u = p[i * 2]; let v = p[i * 2 + 1]; *x = _px(t.x) + u * t.a + v * t.b; *y = _py(t.y) - (u * t.c + v * t.d); }
+fn _bounds(t: *_Sprite) -> Rect {
+    var r = rect(0, 0, 0, 0); if !t.on { return r; }
+    for &q in _shapes.at(t.shape).parts.items() { for i in 0..q.n { var x = 0.0; var y = 0.0; _corner(t, q.pts, i, &x, &y); r = rect_or(r, _around(x, y, x, y, t.width / 2.0 + 1.0)); } }
+    return r;
+}
+fn _creature(t: *_Sprite, clip: Rect) {
+    if !t.on || rect_and(t.was, clip).w <= 0 { return; }
+    for &q in _shapes.at(t.shape).parts.items() {
+        let p = new [q.n * 2]f64; for i in 0..q.n { _corner(t, q.pts, i, &p[i * 2], &p[i * 2 + 1]); }
+        let f = q.fill != 0 ? q.fill : t.fill; if q.n > 2 && f != 0 { _fill_poly(&_ws, clip, p.ptr, q.n, f); }
+        let e = q.edge != 0 ? q.edge : t.edge;
+        for i in 0..e == 0 ? 0 : q.n { let j = i + 1 < q.n ? i + 1 : 0; if j != 0 || q.n > 2 { _stroke(&_ws, clip, p[i * 2], p[i * 2 + 1], p[j * 2], p[j * 2 + 1], t.width, e); } }
+        free(p);
+    }
+}
+fn _frame() {                                     // brings the window up to date
+    if _win < 0 { return; }
+    if _stale { _repaint(); }
+    for &t in _sprites.items() { let r = _bounds(t); if r.x != t.was.x || r.y != t.was.y || r.w != t.was.w || r.h != t.was.h || t.on { _spoil(t.was); _spoil(r); t.was = r; } }
+    if _dirty.w <= 0 { return; }
+    var g = gfx_on(&_ws); g.blit(_dirty.x, _dirty.y, &_paper, _dirty);
+    if _tip_on { _draw(&_ws, _dirty, &_tip); }
+    for &t in _sprites.items() { _creature(t, _dirty); }
+    sys(43, _win, _dirty.x, _dirty.y, _dirty.w, _dirty.h); _dirty = rect(0, 0, 0, 0);
+}
+fn _surface() {
+    sys(42, _win, &_ws); if _paper.px != null { rt_pages_free(_paper.px as *u8); }
+    _paper = Surface { px: rt_pages(_ws.w * _ws.h * 4) as *u32, w: _ws.w, h: _ws.h, stride: _ws.w };
+    if _paper.px == null { _shut_window(); mem_fail(); }
+    _stale = true;
+}
+fn _shut_window() { if _win >= 0 { sys(41, _win); _win = -1; } }
+
+// ---- what the user does -----------------------------------------------------------------------------------------------------------------------
+fn _under(x: i32, y: i32) -> i32 {                // which turtle is there? the upper one, -1: none
+    for var i = _sprites.len - 1; i >= 0; i-- {
+        let t = _sprites.at(i); if !t.on || !rect_has(&t.was, x, y) { continue; }
+        for &q in _shapes.at(t.shape).parts.items() {
+            var turns = 0; var ax = 0.0; var ay = 0.0; var bx = 0.0; var by = 0.0; _corner(t, q.pts, q.n - 1, &ax, &ay);
+            for k in 0..q.n { _corner(t, q.pts, k, &bx, &by); if (ay <= y) != (by <= y) && ax + (y - ay) * (bx - ax) / (by - ay) > x { turns += ay <= y ? 1 : -1; } ax = bx; ay = by; }
+            if turns != 0 { return i; }
+        }
+    }
+    return -1;
+}
+fn _heard(e: *Event) {
+    if e.win != _win { return; }
+    var d = _Did { who: -1, x: (e.x - _ox + 0.5) / _sx, y: (_oy - e.y - 0.5) / _sy };
+    match e.kind {
+        Ev.KeyDown, Ev.KeyUp => { d.kind = e.kind == Ev.KeyDown ? 1 : 2; d.a = e.ch > 32 && e.ch != 127 ? e.ch : e.key; if e.ch <= 32 && d.a >= 'a' && d.a <= 'z' && (e.mods & Mod.Shift) != 0 { d.a -= 32; } }
+        Ev.MouseDown => { d.kind = 3; d.a = e.button + 1; d.who = _under(e.x, e.y); _held = d.a; }
+        Ev.MouseUp => { d.kind = 5; d.a = e.button + 1; _held = 0; }
+        Ev.MouseMove => { if _held == 0 { return; } d.kind = 4; d.a = _held; if _did.len > 0 && _did.last().kind == 4 { _did.len--; } }
+        Ev.Close => { d.kind = 6; }
+        Ev.Resize => { let w = _ws.w; let h = _ws.h; _surface(); _ox += (_ws.w / 2 - w / 2) as f64; _oy += (_ws.h / 2 - h / 2) as f64; d.kind = 7; _frame(); }
+        Ev.Paint => { _dirty = _whole(); _frame(); return; }
+        else => return,
+    }
+    if _did.len < 1000 { _did.push(d); }
+}
+fn _pump(ms: i32) { var e: Event; if sys(45, &e, ms) != 1 { return; } _heard(&e); while sys(45, &e, 0) == 1 { _heard(&e); } }
+fn _pass(ms: i32) -> bool {                       // draws, then lets this much time pass since the last time. false: exception (Ctrl+C)
+    let now = time_ms(); if _due == 0 || now - _due > 100 { _due = now; }
+    _due += ms; if _due - now > 0 || now - _shown >= 14 { _frame(); _shown = now; }
+    loop { let left = _due - time_ms(); if left > 0 { sleep(min(left, 20)); } _pump(0); if left <= 0 { break; } if !vm_poll() { return false; } }
+    out_poll();
+    return vm_poll();
+}
+var _shown: i32;
+
+// ---- for Python ----------------------------------------------------------------------------------------------------------------------------------
+fn _num(v: V) -> f64 { var d = 0.0; if v != null { if small(v) { return iv(v) as f64; } if !float_arg(v, &d) { return 0.0; } } return d; }
+fn _int(v: V) -> i32 { var i = 0; if v != null { int_arg(v, &i); } return i; }
+fn _color(v: V) -> u32 { return v == null || v == none() ? 0 : hexc(_int(v)); }
+fn _points(v: V, n: *i32) -> *f64 {               // a list of x, y, x, y …
+    let l = is_k(v, K.List) ? list_items(L(v)) : items_t(TU(v)); let p = new [l.len + 2]f64; for i, x in l { p[i] = _num(x); } *n = l.len / 2; return p.ptr;
+}
+fn _fine() -> V { return vm_exc != null ? null : none(); }
+fn tu_open(a: []V) -> V {
+    if _win >= 0 { return none(); }
+    var scr: [2]i32; sys(48, &scr); let w = _num(a[1]); let h = _num(a[2]); if vm_exc != null { return null; }
+    let t = utf8_of(a[0]); _win = sys(40, max(80, min(w <= 1.0 ? (scr[0] * w) as i32 : w as i32, max(200, scr[0]))), max(60, min(h <= 1.0 ? (scr[1] * h) as i32 : h as i32, max(150, scr[1]))), t, WinFlag.Resizable); free(t);
+    if _win < 0 { return throw(&x_runtime, "there is no screen to open a window on"); }
+    _surface(); _ox = (_ws.w / 2) as f64 + 0.5; _oy = (_ws.h / 2) as f64 + 0.5; _sx = 1.0; _sy = 1.0; _held = 0; _did.clear(); _due = 0;
+    return none();
+}
+fn tu_close(a: []V) -> V { _shut_window(); for &q in _items.items() { _drop_item(q); } _items.clear(); _sprites.clear(); return none(); }
+fn tu_size(a: []V) -> V { return tup2(vi(_ws.w), vi(_ws.h)); }
+fn tu_resize(a: []V) -> V { if _win >= 0 { sys(47, _win, max(80, _int(a[0])), max(60, _int(a[1]))); _pump(0); } return _fine(); }
+fn tu_title(a: []V) -> V { let t = utf8_of(a[0]); if _win >= 0 { sys(44, _win, t); } free(t); return none(); }
+fn tu_paper(a: []V) -> V { _back = _color(a[0]); _stale = true; return _fine(); }
+fn tu_view(a: []V) -> V { _sx = _num(a[0]); _sy = _num(a[1]); _ox = _num(a[2]); _oy = _num(a[3]); _stale = true; return _fine(); }
+fn tu_where(a: []V) -> V { return tup_of([float_v(_sx), float_v(_sy), float_v(_ox), float_v(_oy)]); }
+fn tu_shape(a: []V) -> V {                        // list of (points, fill, edge) → number
+    var s: _Shape; for x in list_items(L(a[0])) { let t = tup(TU(x)); var p = _Part { fill: _color(t[1]), edge: _color(t[2]) }; p.pts = _points(t[0], &p.n); s.parts.push(p); }
+    _shapes.push(s); return vm_exc != null ? null : vi(_shapes.len - 1);
+}
+fn tu_sprite(a: []V) -> V { _sprites.push(_Sprite { a: 1.0, d: 1.0, width: 1.0 }); return vi(_sprites.len - 1); }
+fn tu_set(a: []V) -> V {                          // n, on, x, y, a, b, c, d, shape, fill, edge, width
+    let i = _int(a[0]); if i < 0 || i >= _sprites.len { return none(); }
+    let t = _sprites.at(i); t.on = a[1] == vtrue(); t.x = _num(a[2]); t.y = _num(a[3]); t.a = _num(a[4]); t.b = _num(a[5]); t.c = _num(a[6]); t.d = _num(a[7]);
+    t.shape = max(0, min(_int(a[8]), _shapes.len - 1)); t.fill = _color(a[9]); t.edge = _color(a[10]); t.width = _num(a[11]);
+    return _fine();
+}
+fn _item(who: V, kind: i32, color: V) -> _Item { let i = _next_id; _next_id++; return _Item { id: i, who: _int(who), kind: kind, color: _color(color) }; }
+fn tu_line(a: []V) -> V {                         // who, x0, y0, x1, y1, width, colour, turtle, ms: the turtle takes it along
+    var q = _item(a[0], _It.Line, a[6]); q.x = _num(a[1]); q.y = _num(a[2]); q.x1 = _num(a[3]); q.y1 = _num(a[4]); q.width = _num(a[5]); if vm_exc != null { return null; }
+    let ms = _int(a[8]); let pen = a[6] != none();
+    if ms > 0 && _win >= 0 && !_go(&q, _int(a[7]), ms, pen) { return null; }
+    if pen { _put(&q); } return vi(q.id);
+}
+fn _go(q: *_Item, turtle: i32, ms: i32, pen: bool) -> bool {       // the way in time
+    let t0 = _due != 0 && time_ms() - _due < 100 ? _due : time_ms(); _tip = *q; _tip_on = pen; _tip.x1 = q.x; _tip.y1 = q.y; var ok = true;
+    while ok {
+        let f = min(1.0, (time_ms() - t0 + 8) as f64 / ms); let x = q.x + (q.x1 - q.x) * f; let y = q.y + (q.y1 - q.y) * f;
+        if turtle < 0 || turtle >= _sprites.len { break; } let t = _sprites.at(turtle); t.x = x; t.y = y;
+        if pen { _spoil(_around(_px(_tip.x1), _py(_tip.y1), _px(x), _py(y), q.width / 2.0 + 1.0)); _tip.x1 = x; _tip.y1 = y; }
+        if f >= 1.0 { break; }
+        _due = time_ms(); ok = _pass(min(12, max(1, t0 + ms - _due)));
+    }
+    _tip_on = false; _due = t0 + ms; return ok;
+}
+fn tu_dot(a: []V) -> V { var q = _item(a[0], _It.Dot, a[4]); q.x = _num(a[1]); q.y = _num(a[2]); q.width = _num(a[3]); if vm_exc != null { return null; } _put(&q); return vi(q.id); }
+fn tu_hold(a: []V) -> V { var q = _item(a[0], _It.Nothing, null); _items.push(q); return vi(q.id); }       // keeps a place below what comes now
+fn _find(id: i32) -> *_Item { var a = 0; var b = _items.len; while a < b { let m = (a + b) / 2; if _items.at(m).id < id { a = m + 1; } else { b = m; } } return a < _items.len && _items.at(a).id == id ? _items.at(a) : null; }
+fn tu_poly(a: []V) -> V {                         // who, points, fill, edge, width, place
+    let id = a[5] == null || a[5] == none() ? 0 : _int(a[5]);
+    var q = _item(a[0], _It.Poly, a[2]); q.edge = _color(a[3]); q.width = _num(a[4]); q.pts = _points(a[1], &q.n); if vm_exc != null { return null; }
+    if id == 0 { _put(&q); return vi(q.id); }
+    let p = _find(id); if p == null { free(q.pts); return none(); }
+    q.id = id; *p = q; if _win < 0 || _stale { return a[5]; }
+    let r = rect_and(_extent(p), _whole()); _spoil(r);             // everything above it once more
+    for i in (p as i32 - _items.data as i32) / sizeof(_Item).._items.len { let z = _items.at(i); if rect_and(_extent(z), r).w > 0 { _draw(&_paper, r, z); } }
+    return a[5];
+}
+fn tu_text(a: []V) -> V {                         // who, x, y, text, align, size, style, colour → id, width
+    var q = _item(a[0], _It.Text, a[7]); q.x = _num(a[1]); q.y = _num(a[2]); q.x1 = _num(a[4]); q.size = _int(a[5]); q.style = _int(a[6]); if vm_exc != null { return null; }
+    q.text = utf8_of(a[3]); _put(&q); return tup2(vi(q.id), float_v(_lines(null, &q, null) / _sx));
+}
+fn _drop_item(q: *_Item) { if q.pts != null { free(q.pts); } if q.text.ptr != null { free(q.text); } }
+fn tu_erase(a: []V) -> V {                        // who, from which id, to which: takes them away
+    let who = _int(a[0]); let lo = _int(a[1]); let hi = _int(a[2]); var o = 0;
+    for i in 0.._items.len { let q = _items.at(i); if q.who == who && q.id >= lo && q.id <= hi { _drop_item(q); _stale = true; continue; } if o != i { _items.data[o] = *q; } o++; }
+    _items.len = o; return _fine();
+}
+fn tu_manual(a: []V) -> V { _manual = a[0] == vtrue(); return none(); }
+fn tu_hooks(a: []V) -> V { _idle = a[0]; _stay = a[1]; quiet_exit = a[2]; return none(); }
+fn tu_screen(a: []V) -> V { var s: [2]i32; sys(48, &s); return tup2(vi(s[0]), vi(s[1])); }
+fn tu_show(a: []V) -> V { _frame(); _shown = time_ms(); _pump(0); out_poll(); return vm_poll() ? none() : null; }
+fn tu_listen(a: []V) -> V {                       // waits for something to happen, so many ms, -1: for ever
+    let ms = _int(a[0]); let t0 = time_ms(); _frame(); out_flush();
+    while _win >= 0 && _did.len == 0 { let left = ms < 0 ? 50 : ms - (time_ms() - t0); if left <= 0 { break; } _pump(min(left, 50)); if !vm_poll() { return null; } }
+    return vm_poll() ? none() : null;
+}
+fn _rest() { if _win >= 0 && !_manual { _frame(); _shown = time_ms(); _pump(0); } }        // the program sleeps or calculates
+fn _asked() -> bool {                             // Python waits for a line: the window goes on. false: Ctrl+C
+    _frame(); if _asking || _win < 0 { return true; } _asking = true; var ok = true;
+    while _win >= 0 && pipe_ready(0) == 0 {
+        _pump(50); let r = at_prompt ? call0(_idle) : none(); if r == null { if is_a(vm_exc, &x_keyboard) { ok = false; vm_exc = null; break; } exc_print(vm_exc); vm_exc = null; }
+        if proc_job(0, Job.Interrupted) > 0 { ok = false; break; } if !at_prompt { _frame(); }
+    }
+    _asking = false; return ok;
+}
+var _manual: bool; var _idle: V; var _stay: V; var _asking: bool;
+fn _end() -> bool { return _win < 0 || _stay == null || call0(_stay) != null; }
+fn tu_mark(a: []V) -> V { return vi(_next_id); }
+fn tu_pass(a: []V) -> V { return _pass(_int(a[0])) ? vb(_did.len > 0) : null; }
+fn tu_did(a: []V) -> V {                          // what has happened: (kind, key or button, turtle, x, y)
+    let l = list_new(0); for &d in _did.items() { let k = d.kind < 3 && d.a >= 256 ? _key_name(d.a) : d.kind < 3 ? chr_v(d.a) : vi(d.a); list_push(l, tup_of([vi(d.kind), k, vi(d.who), float_v(d.x), float_v(d.y)])); }
+    _did.clear(); return l as V;
+}
+const _KEYS: []str = ["Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next", "Insert", "Shift_L", "Control_L", "Alt_L", "Super_L", "Print", "Menu"];
+fn _key_name(k: i32) -> V { if k >= Key.F1 && k <= Key.F12 { var t: Tx; t.ch('F'); t.int(k - Key.F1 + 1); return t.done(); } return str_v(k - 256 < _KEYS.len ? _KEYS[k - 256] : "?"); }
+fn tu_ask(a: []V) -> V {                          // title, question → text, or None. A little window of its own
+    let title = utf8_of(a[0]); let ask = utf8_of(a[1]); let f = font(14, 0); let wide = max(300, min(620, f.width(ask) + 40));
+    let w = sys(40, wide, 128, title, WinFlag.Centred | WinFlag.Top); if w < 0 { return none(); }
+    var s: Surface; sys(42, w, &s); var t: StrBuf; let t0 = utf8_of(a[2]); t.add(t0); free(t0); var r: V = null; var over = 0;
+    while r == null {
+        var g = gfx_on(&s); g.fill(0, 0, s.w, s.h, 0xFFF4F4F4); g.text(20, 32, ask, f, 0xFF202020); g.fill(20, 46, s.w - 40, 28, 0xFFFFFFFF); g.frame(20, 46, s.w - 40, 28, 0xFFB08040);
+        let tw = f.width(t.str()); let old = g.push_clip(rect(26, 48, s.w - 52, 24)); let x = 26 - max(0, tw - (s.w - 56)); g.text(x, 66, t.str(), f, 0xFF202020); g.fill(x + tw + 1, 51, 1, 18, 0xFF202020); g.clip = old;
+        for i in 0..2 { let bx = s.w - 190 + i * 90; g.round(bx, 86, 80, 28, 5, over == i + 1 ? 0xFFE0C8A8 : i == 0 ? 0xFFE8D8C0 : 0xFFE2E2E2); let n = i == 0 ? "OK" : "Cancel"; g.text(bx + 40 - f.width(n) / 2, 105, n, f, 0xFF202020); }
+        sys(43, w, 0, 0, s.w, s.h);
+        var e: Event; if sys(45, &e, 40) != 1 { if !vm_poll() { sys(41, w); t.free(); return null; } continue; }
+        if e.win != w { _heard(&e); continue; }
+        let on = e.y >= 86 && e.y < 114 ? (e.x >= s.w - 190 && e.x < s.w - 110 ? 1 : e.x >= s.w - 100 && e.x < s.w - 20 ? 2 : 0) : 0;
+        match e.kind {
+            Ev.KeyDown => {
+                if e.key == Key.Enter { r = str_v(t.str()); } else if e.key == Key.Escape { r = none(); }
+                else if e.key == Key.Backspace { while t.len > 0 { t.len--; if (t.data[t.len] & 0xC0) != 0x80 { break; } } }
+                else if (e.ch >= 32 && e.ch != 127) && (e.mods & Mod.Ctrl) == 0 { format(&t, ch(e.ch)); }
+            }
+            Ev.MouseMove => over = on, Ev.MouseUp => { if on == 1 { r = str_v(t.str()); } else if on == 2 { r = none(); } }
+            Ev.Close => r = none(),
+            Ev.Resize => sys(42, w, &s),
+            else => {}
+        }
+    }
+    sys(41, w); t.free(); free(title); free(ask); if _win >= 0 { sys(53, _win); } return r;
+}
+fn _turtle(d: *Dict) {
+    mdef(d, "open", tu_open, "title w h"); mdef(d, "close", tu_close, ""); mdef(d, "size", tu_size, ""); mdef(d, "resize", tu_resize, "w h"); mdef(d, "title", tu_title, "s"); mdef(d, "paper", tu_paper, "c");
+    mdef(d, "view", tu_view, "sx sy ox oy"); mdef(d, "where", tu_where, ""); mdef(d, "shape", tu_shape, "parts"); mdef(d, "sprite", tu_sprite, ""); mdef(d, "set", tu_set, "n on x y a b c d shape fill edge width");
+    mdef(d, "line", tu_line, "who x0 y0 x1 y1 width color turtle ms"); mdef(d, "dot", tu_dot, "who x y size color"); mdef(d, "hold", tu_hold, "who"); mdef(d, "poly", tu_poly, "who points fill edge width place?");
+    mdef(d, "text", tu_text, "who x y text align size style color"); mdef(d, "erase", tu_erase, "who a b"); mdef(d, "mark", tu_mark, ""); mdef(d, "wait", tu_pass, "ms"); mdef(d, "did", tu_did, ""); mdef(d, "ask", tu_ask, "title question text"); mdef(d, "manual", tu_manual, "on"); mdef(d, "hooks", tu_hooks, "idle stay end");
+    mdef(d, "screen", tu_screen, ""); mdef(d, "show", tu_show, ""); mdef(d, "listen", tu_listen, "ms"); on_rest = _rest; on_ask = _asked; on_end = _end;
+}
+fn turtle_init() { mod_add("_turtle", _turtle); gc_root((&_idle) as *V); gc_root((&_stay) as *V); }
