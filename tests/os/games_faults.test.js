@@ -15,7 +15,7 @@ function stage(dir, what) { var r = U.run(scene = scene || C.compile('tests/os/g
 function floor(dir) { return fs.readFileSync(path.join(dir, 'home/.games/sootfall.run')).readInt32LE(16); }
 [['Escape', 40, 1], ['Enter', 40, 2], ['2', 40, 2], ['2', 2, 1]].forEach(function (c) { d = G.root('fault_stairs'); stage(d, 'stairs'); run('sootfall', flat([[{ frames: c[1] }], key(c[0], 9), close]), { root: d }); ok(floor(d) === c[2], c[0] + ' on the landing after ' + c[1] + ' frames leads to floor ' + floor(d)); });
 // ---- Escape pauses every game, and it stays paused ----
-['taper', 'lariat', 'thaw', 'sootfall', 'vesper', 'weatherjar', 'glim', 'neap', 'bluster', 'holm', 'chess'].forEach(function (g) {
+['taper', 'lariat', 'thaw', 'sootfall', 'vesper', 'weatherjar', 'glim', 'neap', 'bluster', 'switchback', 'holm', 'chess'].forEach(function (g) {
   run(g, flat([[{ frames: 40 }], key('Enter', 60), [{ shot: tmp + 'a.png' }], key('Escape', 30), [{ shot: tmp + 'b.png' }], key('Enter', 20), [{ shot: tmp + 'c.png' }], close]), { root: G.root('fault_esc') });
   var a = pixels(tmp + 'a.png'), b = pixels(tmp + 'b.png'), c = pixels(tmp + 'c.png'); ok(differ(a, b) > 0.1 && differ(b, c) > 0.1, g + ': Escape does not pause, ' + differ(a, b).toFixed(2) + ' ' + differ(b, c).toFixed(2));
 });

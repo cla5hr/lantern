@@ -27,7 +27,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 
 * The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
 * `help` in the terminal lists the commands.
-* Fifteen programs and ten games are there, and Laurels, which keeps the results of the games.
+* Sixteen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
@@ -158,7 +158,7 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
 * **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks
   from outside. Lantern asks nobody anything before you choose this. Send the link and the code by a way you trust: whoever carries both could exchange them and sit in between. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
-* **One friend at a time,** and only Bluster can be played. A tab in the background is slowed down by the browser: files then take longer, and a match waits.
+* **One friend at a time,** and only Bluster and Switchback can be played. A tab in the background is slowed down by the browser: files then take longer, and a match waits.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are

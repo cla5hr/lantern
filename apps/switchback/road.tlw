@@ -1,0 +1,173 @@
+// The roads of Switchback: how a line of text becomes a road down a mountain. Nothing here draws; both sides of a match over the wire work this
+// out for themselves and must get the same, so there is no clock and no chance in it.
+//
+// A road is written as steps, each a letter with numbers (a comma between two): the rest of the letters change what comes after them.
+//   s40        40 m straight on              l90,20  r90,20   a bend: degrees, radius
+//   g8         goes down 8 m in each 100     w8               8 m wide
+//   uk ug …    what it is made of (Soil)     eoc              the edges, left and right (Edge)
+//   m12,-20    the land rises 12 m on the left and falls 20 m on the right, some 30 m from the road
+//   T1 T0      a tunnel begins, ends         B14 B0           a bridge, 14 m above the ground
+//   j1.2       a ramp that ends here, 1.2 m high              h0.4,3           waves 0.4 m high for the next 3 × 8 m
+//   z2         the kind of country (scenery)                  c-6              tilts the road: 6 cm in each metre, against the bends
+//   #a         a mark; then after a stroke the short cuts:    |ab,1,-1,0.8,4,gh   from mark a on the right to b on the left, how far
+//              it bulges, how wide, soil and edges
+import "lib/game.tlw";
+
+const STEP = 2.0;                                              // m between two points of a road
+const _MOST = 1700;
+enum Soil { Earth, Stone, Gravel, Snow, Ice, Plank, Grass, Sand, Deep, Stair, Wet }         // letters: e k g s i p a d - t w
+enum Edge { Open, Hedge, Wall, Rail, Cliff, House, Rock, Bare, Drift }                       // letters: o h w r c b k n s
+struct Bit {                                                   // one point of a road
+    x: f64, y: f64, z: f64, dx: f64, dz: f64,                  // place, direction (one long)
+    half: f64, lean: f64, up: f64, bend: f64,                  // half the width; rise per m to the right; height of ramps and waves; 1/radius, right is positive
+    vl: f64, vr: f64, el: i32, er: i32, soil: i32,             // how far one can drive beside the road, what is there, and what the road is
+    lift: f64, ml: f64, mr: f64, zone: i32, tube: bool, span: bool      // the land under it: above (tunnel) or below (bridge); beside it; kind of country
+}
+struct Way { b: []Bit, n: i32, from: i32, to: i32 }                              // a short cut leaves the main road at from and comes back at to
+struct Road { mark: [26]i32, way: [4]Way, ways: i32, line: []f64, fast: []f64, long: f64, verge: Soil }    // way 0: the main road; line: the best place from its middle, fast: m/s there
+// What a wheel feels: grip, resistance, how much it shakes.
+struct Feel { grip: f64, roll: f64, shake: f64 }
+const FEEL: [11]Feel = [
+    Feel { grip: 0.94, roll: 0.010, shake: 0.12 }, Feel { grip: 0.98, roll: 0.013, shake: 0.35 }, Feel { grip: 0.72, roll: 0.020, shake: 0.3 },
+    Feel { grip: 0.60, roll: 0.012, shake: 0.06 }, Feel { grip: 0.30, roll: 0.004, shake: 0.0 }, Feel { grip: 0.90, roll: 0.012, shake: 0.25 },
+    Feel { grip: 0.62, roll: 0.105, shake: 0.4 }, Feel { grip: 0.60, roll: 0.120, shake: 0.12 }, Feel { grip: 0.50, roll: 0.130, shake: 0.12 },
+    Feel { grip: 0.86, roll: 0.024, shake: 1.0 }, Feel { grip: 0.70, roll: 0.012, shake: 0.15 }];
+fn _soil(c: i32) -> i32 { let s = "ekgsipad-tw"; let i = str_find_char(s, c, 0); return i < 0 ? 0 : i; }
+fn _edge(c: i32) -> i32 { let s = "ohwrcbkns"; let i = str_find_char(s, c, 0); return i < 0 ? 0 : i; }
+fn edge_room(e: i32) -> f64 { let room: [9]f64 = [6.0, 2.2, 0.7, 1.0, 1.6, 0.9, 1.2, 0.05, 1.8]; return room[e]; }      // how far beside the road one can drive
+
+// ---- from text to points ----
+struct _Pen { s: str, i: i32 }
+fn _num(p: *_Pen) -> f64 {                                     // a number like -12.5; 0 if there is none
+    var v = 0.0; var neg = false; var k = 0.0;
+    while p.i < p.s.len { let c = p.s[p.i]; if c == '-' { neg = true; } else if c == '.' { k = 1; } else if is_digit(c) { v = v * 10 + (c - '0'); k *= 10; } else { break; } p.i++; }
+    if p.i < p.s.len && p.s[p.i] == ',' { p.i++; }
+    if k > 1 { v /= k; }
+    return neg ? -v : v;
+}
+struct _Raw { bend: f64, grade: f64, half: f64, lean: f64, lift: f64, ml: f64, mr: f64, vl: f64, vr: f64, up: f64, el: u8, er: u8, soil: u8, zone: u8, tube: bool, span: bool }
+fn _smooth(a: []_Raw, n: i32, which: i32, width: i32) {        // the mean of `width` points on both sides, for one of the numbers (all of them are f64 in a row)
+    let t = new [n]f64; let v = new [n]f64; defer free(t); defer free(v);
+    for i in 0..n { v[i] = ((&a[i]) as *f64)[which]; }
+    var sum = 0.0; for i in -width..=width { sum += v[max(0, min(n - 1, i))]; }
+    for i in 0..n { t[i] = sum / (2 * width + 1); sum += v[min(n - 1, i + width + 1)] - v[max(0, i - width)]; }
+    for i in 0..n { ((&a[i]) as *f64)[which] = t[i]; }
+}
+fn road_read(r: *Road, text: str, top: f64) {
+    for w in 0..r.ways { free(r.way[w].b); } free(r.line); free(r.fast); memfill(r, 0, sizeof(Road)); r.verge = Soil.Grass;
+    let raw = new [_MOST]_Raw; defer free(raw); var n = 0; var heading = 0.0;
+    var now = _Raw { half: 4, grade: 0.08, el: Edge.Open, er: Edge.Open }; var p = _Pen { s: text };
+    outer: while p.i < text.len {
+        let c = text[p.i] as i32; p.i++;
+        match c {
+            's' => { let k = max(1, (_num(&p) / STEP + 0.5) as i32); now.bend = 0; for i in 0..k { if n < _MOST { raw[n] = now; n++; } } }
+            'l', 'r' => { let deg = _num(&p); let rad = max(6.0, _num(&p)); let k = max(1, (deg * PI / 180 * rad / STEP + 0.5) as i32); now.bend = (c == 'l' ? -1 : 1) * deg * PI / 180 / (k * STEP); for i in 0..k { if n < _MOST { raw[n] = now; n++; } } }
+            'g' => now.grade = _num(&p) / 100,
+            'w' => now.half = _num(&p) / 2,
+            'c' => now.lean = _num(&p) / 100,
+            'u' => { if p.i < text.len { now.soil = _soil(text[p.i]); p.i++; } }
+            'e' => { if p.i + 1 < text.len { now.el = _edge(text[p.i]); now.er = _edge(text[p.i + 1]); p.i += 2; } }
+            '#' => { if p.i < text.len && text[p.i] >= 'a' && text[p.i] <= 'z' { r.mark[text[p.i] - 'a'] = n; p.i++; } }
+            '|' => break outer,
+            'm' => { now.ml = _num(&p); now.mr = _num(&p); }
+            'T' => { now.tube = _num(&p) > 0; now.lift = now.tube ? 16.0 : 0.0; }
+            'B' => { let d = _num(&p); now.span = d > 0; now.lift = -d; }
+            'z' => now.zone = _num(&p) as i32,
+            'j' => { let h = _num(&p); for i in 0..6 { if n - 1 - i >= 0 { let t = 1 - i / 6.0; raw[n - 1 - i].up += h * t * t; } } }
+            'h' => { let h = _num(&p); let k = (_num(&p) * 4) as i32; for i in 0..k { if n < _MOST { raw[n] = now; raw[n].bend = 0; raw[n].up = h * (0.5 - 0.5 * gm_cos(i * PI / 2)); n++; } } }
+            else => {}
+        }
+    }
+    for k in 0..2 { _smooth(raw, n, 0, 3); _smooth(raw, n, 1, 6); }
+    _smooth(raw, n, 2, 4); _smooth(raw, n, 3, 5); _smooth(raw, n, 4, 1); _smooth(raw, n, 5, 6); _smooth(raw, n, 6, 6);
+    for i in 0..n { let a = &raw[i]; a.vl = edge_room(a.el); a.vr = edge_room(a.er); } _smooth(raw, n, 7, 3); _smooth(raw, n, 8, 3);
+    let way = &r.way[0]; way.b = new [n]Bit; way.n = n; r.ways = 1; r.long = (n - 1) * STEP;
+    var x = 0.0; var z = 0.0; var y = top;
+    for i in 0..n {
+        let a = &raw[i]; let b = &way.b[i];
+        b.x = x; b.y = y; b.z = z; b.dx = gm_sin(heading); b.dz = gm_cos(heading);
+        b.half = a.half; b.bend = a.bend; b.up = a.up; b.el = a.el; b.er = a.er; b.vl = a.vl; b.vr = a.vr; b.soil = a.soil; b.zone = a.zone; b.tube = a.tube; b.span = a.span; b.lift = a.lift; b.ml = a.ml; b.mr = a.mr;
+        b.lean = clamp(-a.bend * 2.6, -0.1, 0.1) + a.lean * (a.bend > 0 ? 1 : a.bend < 0 ? -1 : 0);      // the outer side of a bend lies higher
+        heading += a.bend * STEP / 2; x += gm_sin(heading) * STEP; z += gm_cos(heading) * STEP; heading += a.bend * STEP / 2; y -= a.grade * STEP;
+    }
+    p.i--;
+    while p.i + 3 < text.len {                                 // the short cuts
+        if text[p.i] != '|' { p.i++; continue; }
+        let from = r.mark[text[p.i + 1] - 'a' & 31]; let to = r.mark[text[p.i + 2] - 'a' & 31]; p.i += 4;
+        let a = _num(&p); let b = _num(&p); let out = _num(&p); let wide = _num(&p); if p.i + 1 >= text.len { break; }
+        road_cut(r, from, a, to, b, out, wide, _soil(text[p.i]), _edge(text[p.i + 1]));
+    }
+}
+// A short cut from point `from` of the main road to point `to`: it leaves and comes back on the side a, b (-1 left, 1 right), and bulges: the larger
+// `out`, the longer it goes on straight at both ends.
+fn road_cut(r: *Road, from: i32, a: f64, to: i32, b: f64, out: f64, width: f64, soil: Soil, edge: Edge) -> *Way {
+    if r.ways >= 4 { return null; }
+    let m = r.way[0].b; let p = &m[max(0, min(from, m.len - 1))]; let q = &m[max(0, min(to, m.len - 1))]; let w = &r.way[r.ways]; r.ways++;
+    let ax = p.x + p.dz * a * (p.half - 1); let az = p.z - p.dx * a * (p.half - 1); let bx = q.x + q.dz * b * (q.half - 1); let bz = q.z - q.dx * b * (q.half - 1);
+    let ay = p.y + p.lean * a * (p.half - 1); let by = q.y + q.lean * b * (q.half - 1);
+    // first the length, then points at equal distances
+    let far = sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az)) * out; var long = 0.0; var lx = ax; var lz = az; let fine = new [401]f64; defer free(fine);
+    for i in 1..=400 { var x = 0.0; var z = 0.0; _curve(ax, az, p.dx * far, p.dz * far, bx, bz, q.dx * far, q.dz * far, i / 400.0, &x, &z); long += sqrt((x - lx) * (x - lx) + (z - lz) * (z - lz)); fine[i] = long; lx = x; lz = z; }
+    let n = max(4, (long / STEP + 0.5) as i32 + 1); w.b = new [n]Bit; w.n = n; w.from = from; w.to = to;
+    var k = 0;
+    for i in 0..n {
+        let want = long * i / (n - 1); while k < 399 && fine[k + 1] < want { k++; }
+        let t = (k + clamp((want - fine[k]) / max(1e-9, fine[k + 1] - fine[k]), 0, 1)) / 400; let c = &w.b[i];
+        _curve(ax, az, p.dx * far, p.dz * far, bx, bz, q.dx * far, q.dz * far, t, &c.x, &c.z);
+        let s = i as f64 / (n - 1); c.y = ay + (by - ay) * s * s * (3 - 2 * s) * 0.55 + (by - ay) * s * 0.45;
+        c.half = width / 2; c.vl = edge_room(edge); c.vr = c.vl; c.el = edge; c.er = edge; c.soil = soil; c.zone = p.zone;
+    }
+    for i in 0..n { let c = &w.b[i]; let d = &w.b[min(n - 1, i + 1)]; let e = &w.b[max(0, i - 1)]; let x = d.x - e.x; let z = d.z - e.z; let l = max(1e-9, sqrt(x * x + z * z)); c.dx = x / l; c.dz = z / l; }
+    for i in 1..n - 1 { let c = &w.b[i]; let d = &w.b[i + 1]; let e = &w.b[i - 1]; c.bend = (e.dz * d.dx - e.dx * d.dz) / (2 * STEP); }
+    return w;
+}
+fn _curve(ax: f64, az: f64, ux: f64, uz: f64, bx: f64, bz: f64, vx: f64, vz: f64, t: f64, x: *f64, z: *f64) {      // Hermite: ends with directions
+    let a = t * t * (2 * t - 3) + 1; let b = t * (t - 1) * (t - 1); let c = t * t * (3 - 2 * t); let d = t * t * (t - 1);
+    *x = ax * a + ux * b + bx * c + vx * d; *z = az * a + uz * b + bz * c + vz * d;
+}
+
+// ---- where something is on the road ----
+struct Spot { way: i32, i: i32, t: f64, d: f64 }                // way, point, how far to the next one (0..1), how far right of the middle
+// Finds the place near point `i` of a way.
+fn road_find(w: *Way, i: i32, x: f64, z: f64, s: *Spot) {
+    var k = max(0, min(w.n - 2, i));
+    for tries in 0..40 {
+        let b = &w.b[k]; let c = &w.b[k + 1]; let ex = c.x - b.x; let ez = c.z - b.z; let l = max(1e-9, ex * ex + ez * ez); let t = ((x - b.x) * ex + (z - b.z) * ez) / l;
+        if t < 0 && k > 0 && tries < 39 { let a = &w.b[k - 1]; if (x - b.x) * b.dx + (z - b.z) * b.dz < 0 || t < -0.5 { k--; continue; } }
+        if t > 1 && k < w.n - 2 && (x - c.x) * c.dx + (z - c.z) * c.dz > 0 { k++; continue; }
+        s.i = k; s.t = clamp(t, 0, 1); let px = b.x + ex * s.t; let pz = b.z + ez * s.t; let r = 1 / sqrt(l);
+        s.d = ((x - px) * ez - (z - pz) * ex) * r; return;
+    }
+}
+fn _lerp(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t; }
+fn road_half(w: *Way, s: *Spot) -> f64 { return _lerp(w.b[s.i].half, w.b[s.i + 1].half, s.t); }
+// How far beside the road the place is; negative: on it.
+fn road_beside(w: *Way, s: *Spot) -> f64 { return abs(s.d) - road_half(w, s); }
+// How far beyond what can be driven on.
+fn road_beyond(w: *Way, s: *Spot) -> f64 { let a = &w.b[s.i]; let b = &w.b[s.i + 1]; return abs(s.d) - road_half(w, s) - (s.d < 0 ? _lerp(a.vl, b.vl, s.t) : _lerp(a.vr, b.vr, s.t)); }
+fn road_side(b: *Bit, d: f64) -> f64 {                         // the height at d beside the middle, over the middle
+    let e = abs(d) - b.half; let h = b.lean * clamp(d, -b.half, b.half) + b.up; if e <= 0 { return h; }
+    let edge = d < 0 ? b.el : b.er; return h + (edge == Edge.Drift || edge == Edge.Rock ? min(e, 3.0) * 0.12 : edge == Edge.Open ? -min(e, 6.0) * 0.05 : 0.0);
+}
+fn road_high(w: *Way, s: *Spot) -> f64 { let a = &w.b[s.i]; let b = &w.b[s.i + 1]; return _lerp(a.y + road_side(a, s.d), b.y + road_side(b, s.d), s.t); }
+fn road_m(r: *Road, s: *Spot) -> f64 { let w = &r.way[s.way]; let k = s.i + s.t; return (s.way == 0 ? k : w.from + (w.to - w.from) * k / (w.n - 1)) * STEP; }      // metres along the main road
+
+// ---- the best line, and how fast it can be driven ----
+fn road_plan(r: *Road) {
+    let w = &r.way[0]; let n = w.n; r.line = new [n]f64; r.fast = new [n]f64; let o = r.line;
+    for k in 0..3 {
+        let far = k == 0 ? 8 : k == 1 ? 4 : 2;                 // first the large bends, then the small ones
+        for round in 0..(k == 0 ? 120 : 60) { for i in far..n - far {
+            let a = &w.b[i - far]; let b = &w.b[i]; let c = &w.b[i + far];
+            let mx = (a.x + a.dz * o[i - far] + c.x + c.dz * o[i + far]) / 2 - b.x; let mz = (a.z - a.dx * o[i - far] + c.z - c.dx * o[i + far]) / 2 - b.z;
+            let room = max(0.0, b.half - 1.2); o[i] = clamp(o[i] + (mx * b.dz - mz * b.dx - o[i]) * 0.7, -room, room);
+        } }
+    }
+    for i in 0..n {
+        let a = &w.b[max(0, i - 3)]; let b = &w.b[i]; let c = &w.b[min(n - 1, i + 3)]; let oa = o[max(0, i - 3)]; let oc = o[min(n - 1, i + 3)];
+        let ax = a.x + a.dz * oa; let az = a.z - a.dx * oa; let bx = b.x + b.dz * o[i]; let bz = b.z - b.dx * o[i]; let cx = c.x + c.dz * oc; let cz = c.z - c.dx * oc;
+        let ux = bx - ax; let uz = bz - az; let vx = cx - bx; let vz = cz - bz; let lu = max(1e-6, sqrt(ux * ux + uz * uz)); let lv = max(1e-6, sqrt(vx * vx + vz * vz));
+        let turn = abs(uz * vx - ux * vz) / (lu * lv) / ((lu + lv) / 2); r.fast[i] = min(60.0, sqrt(FEEL[b.soil].grip * 13 / max(turn, 1e-4)));
+    }
+    for var i = n - 2; i >= 0; i-- { r.fast[i] = min(r.fast[i], sqrt(r.fast[i + 1] * r.fast[i + 1] + 2 * 6.5 * FEEL[w.b[i].soil].grip * STEP)); }      // brakes in time
+}
