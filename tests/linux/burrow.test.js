@@ -12,7 +12,7 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   // all that is on the glass: a drag from its first to its last place, copied. The window is 80 x 25 in the middle of the screen.
   function text() { h.clip = ''; h.drag(229, 95, 868, 612); h.wait(100); h.key('c', 2); h.wait(200); return String(h.clip).replace(/ +$/gm, ''); }
   function fine() { ok(!h.halted && !h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).length, h.output.join('\n')); }
-  start(); open('burrow');
+  start(); open('linux');      // the start menu finds it by what it is
   h.click(780, 386); h.wait(200); ok(/^https:\/\/raw\.githubusercontent\.com\/.*\.zip$/.test(h.clip), 'the address is on the clipboard: ' + h.clip);
   var before = h.pixel(260, 520); give('letter.txt', Buffer.alloc(100000, 'no kernel ')); give('nothing', Buffer.alloc(0)); h.type('x'); h.wait(100); ok(!h.halted, 'files that are no kernel'); void before;
   give('Image', T.tiny()); h.key('Escape'); h.wait(300); h.clip = 'as it was'; h.drag(229, 95, 868, 612); h.key('c', 2); h.wait(200); ok(h.clip === 'as it was', 'not started without a yes');
@@ -27,12 +27,12 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   open('terminal'); h.type('linux ls; echo "said $?"\n'); h.wait(1500); fine();
   var file = L.find(), more = 'Linux itself is not here';
   if (file) {
-    start(); open('burrow'); give('linux.zip', fs.readFileSync(file)); h.wait(4000); ok(/buildroot login: root/.test(s = text()) && /~ #\n*$/.test(s), 'Linux starts: ' + JSON.stringify(s));
+    start(); open('burrow'); h.m.give(Buffer.from('linux.zip'), fs.readFileSync(file), 500, 400); h.wait(250); for (var j = 0; j < 12; j++) { h.type('echo early' + j + '\n'); h.wait(20); } h.wait(5000); s = text(); for (j = 0; j < 12; j++) if (s.indexOf('early' + j + '\nearly' + j + '\n') < 0) break; ok(j === 12, 'typed before it was ready, nothing lost: ' + j + JSON.stringify(s)); h.type('clear; exit\n'); h.wait(2500); ok(/buildroot login: root/.test(s = text()) && /~ #\n*$/.test(s), 'Linux starts: ' + JSON.stringify(s));
     h.type('clear; uname -a; echo $((6 * 7)); stty size; pwd; (echo inside)\n'); h.wait(1500); ok(/Linux buildroot 6\.1\.14 .*riscv32 GNU\/Linux\n42\n25 80\n\/root\ninside\n~ #/.test(s = text()), 'a shell: ' + JSON.stringify(s));
     give('some words.txt', Buffer.from('words from outside\n')); h.type('clear; cat some*; rev=$(date +%Y); [ $rev -gt 2023 ] && echo today\n'); h.wait(1500); ok(/words from outside\ntoday\n/.test(s = text()), 'a file goes in: ' + JSON.stringify(s));
     h.type('clear; sleep 1000\n'); h.wait(500); h.key('c', 2); h.wait(300); h.type('echo after $?\n'); h.wait(400); ok(/after 130/.test(s = text()), 'Ctrl+C: ' + JSON.stringify(s));
     h.type('echo one >a; echo "secon'); h.key('ArrowLeft'); h.key('ArrowRight'); h.type('d" >b; vi a\n'); h.wait(700); h.type('dd:r b\n'); h.wait(300); h.type(':wq\n'); h.wait(500); h.type('clear; cat a | wc; cat a\n'); h.wait(700); ok(/2 +1 +8\n\nsecond\n/.test(s = text()), 'vi: ' + JSON.stringify(s));
-    h.key('F4', 4); h.wait(500); h.key('Enter'); h.wait(3500); open('burrow'); h.wait(1200); h.type('clear; cat b; seq 20000 | md5sum\n'); h.wait(2500); ok(/^second\ne071f707df7bbeee2a6a1eb48011ddd0  -\n/.test(s = text()), 'slept with its files: ' + JSON.stringify(s)); fine();
+    h.key('F4', 4); h.wait(500); h.key('Enter'); h.wait(3500); open('burrow'); h.wait(1200); h.type('clear; cat b; seq 20000 | md5sum\n'); for (var i = 0; i < 20; i++) { h.wait(500); if (/  -\n/.test(text())) break; } ok(/^second\ne071f707df7bbeee2a6a1eb48011ddd0  -\n/.test(s = text()), 'slept with its files: ' + JSON.stringify(s)); fine();
     more = 'with Linux';
   }
   console.log('burrow: ' + (n - bad) + ' of ' + n + ' checks passed, ' + more); process.exitCode = bad ? 1 : 0;
