@@ -3,10 +3,10 @@
 Updated 2026-12-29.
 
 ## In short
-- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 124 of 126 test programs in 424 s; the two others stumbled over one new line in `host/shell.js`. It was changed, and all tests that use that file pass.
-- Not tried: sound by ear, a real phone, Safari and Firefox, two Lanterns in two different networks, the chip on a board.
+- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 146 of 146 test programs in 746 s, on a computer that was busy with other things.
+- Not tried: sound by ear, a real phone, a real Safari, two Lanterns in two different networks, the chip on a board.
 
-## Since 1.1.1 (29 December): fingers, six people, chess, Linux, 3D, Python
+## Version 1.2 (29 December): fingers, six people, chess, Linux, 3D, Python
 - **Fingers.** A finger scrolls, a long press is the right button, games show buttons (`win_pad`, call 88), several fingers at once. Seen in Chrome, Firefox 162 and WebKit (test builds for Windows) in five sizes from a phone held
   upright to a desktop. WebKit's build for Windows has neither sound nor WebRTC, so sound and Tin Can stay untried there.
 - **Tin Can for six** (`spec/os.md`, wire version 2): a star around whoever invites, a sheet to draw on together (`apps/slate.tlw`), Bluster for two on one tablet.
