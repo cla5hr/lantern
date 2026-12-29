@@ -5,7 +5,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><img src="book/img/lantern.gif" width="768" alt="Lantern: the desktop, a terminal, two games and the web browser"></p>
 
-<p align="center"><code>0 dependencies</code> &nbsp; <code>90,000 lines in its own language</code> &nbsp; <code>126 of 126 test programs pass</code> &nbsp; <code>1 HTML file, 8 MB</code></p>
+<p align="center"><code>0 dependencies</code> &nbsp; <code>108,000 lines in its own language</code> &nbsp; <code>126 of 126 test programs pass</code> &nbsp; <code>1 HTML file, 9.5 MB</code></p>
 
 <p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
 
@@ -15,7 +15,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 ## Try it
 
-Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 6 MB; nothing gets installed, and what you save stays in your browser.
+Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 7 MB; nothing gets installed, and what you save stays in your browser.
 
 It works on phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons.
 
@@ -37,6 +37,7 @@ Then:
 | 🔥 Processor | **Wick** | An original 32-bit instruction set. One engine interprets it, a second one translates it to WebAssembly while it runs |
 | 🕯️ Language | **Tallow** | A typed systems language. The compiler exists twice: in JavaScript, and in Tallow itself. Both make the same bytes |
 | 🧰 C | **cc** | A compiler for C with its library. It runs on the machine, and it compiles Doom |
+| 🐍 Python | | Python 3 with big numbers, classes, generators, more than forty modules, and the turtle. It is compared with the real one line by line |
 | 🏠 System | **Hearth** | Programs side by side, memory, windows, and a file system that survives a power cut |
 | 🦋 Browser | **Moth** | HTML, CSS, flexbox, grid, SVG, tabs, forms, frames, animations |
 | ⚡ JavaScript | **Flit** | Classes, modules, generators, garbage collection, and a translator of its own for hot code |
@@ -63,6 +64,13 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 | ![Neap](book/img/neap.png) **Neap**: jump, and steer the tide | ![Weather Jar](book/img/weatherjar.png) **Weather Jar**: a world in a glass | ![Thaw](book/img/thaw.png) **Thaw**: a solitaire of fire and frost |
 | ![Taper](book/img/taper.png) **Taper**: a flame that lasts three steps | ![Glim](book/img/glim.png) **Glim**: a puzzle with moths | ![Bluster](book/img/bluster.png) **Bluster**: a duel of bellows, alone or for two |
 | ![Chess](book/img/chess.png) **Chess**: against four players in the machine, or a friend | ![Lariat](book/img/lariat.png) **Lariat**: a spark that never stops, and loops of light | |
+
+## Python
+
+<p align="center"><img src="book/img/python.png" width="640" alt="Python and its turtle in windows of Lantern"></p>
+
+Open **Python** in the start menu, or write `hello.py` in the editor and press <kbd>F5</kbd>. It isn't a port: it was written for this machine, from the first letter on, and its answers are compared with those of CPython 3.12, error messages included.
+Loops and function calls run about as fast as there, or faster; most other things take two to six times as long. What is missing is listed in [`spec/python.md`](spec/python.md). For a start: `python /sys/share/python/examples/spiral.py` in the terminal.
 
 ## Does it run Doom?
 
@@ -127,7 +135,7 @@ node tests/run.js                       # all tests, about 7 minutes
 ```
 
 The tests run both processors against each other, both compilers against each other, the file system with the power cut at random moments, the
-JavaScript engine against Node, and the browser against parts of the public web platform tests:
+JavaScript engine against Node, Python against CPython, and the browser against parts of the public web platform tests:
 
 | Public tests | Passed |
 |---|---|
@@ -146,7 +154,7 @@ has the honest list.
 ## Where to look
 
 `host/` processor and devices · `toolchain/` and `tlw/` the two compilers · `os/` the system · `lib/` libraries and letters · `apps/` programs and games ·
-`moth/` the browser · `flit/` the JavaScript engine · `cc/` the C compiler · `chip/` the processor as a chip · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
+`moth/` the browser · `flit/` the JavaScript engine · `cc/` the C compiler · `py/` Python · `chip/` the processor as a chip · `web/` the built-in internet · `relay/` the helper · `spec/` how everything is meant to work · `tests/`
 
 ## License
 

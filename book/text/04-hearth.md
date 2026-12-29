@@ -251,7 +251,7 @@ fn main(args: []str) -> i32 {
 }
 ```
 
-`ui.button` paints a button into this rectangle, darker if the mouse is over it, and says `true` if it was clicked just now. That's a complete program with a window. All fifteen programs in Lantern are made this way.
+`ui.button` paints a button into this rectangle, darker if the mouse is over it, and says `true` if it was clicked just now. That's a complete program with a window. Every program with a window in Lantern is made this way.
 
 ::: try Try it
 Type this program in the editor and press F5. Then add a second button that sets `n` back to 0.
@@ -314,7 +314,7 @@ Chinese characters are put together from parts. In the file, 明 ("bright") is w
 Round things are made by dots that are partly coloured, and Lantern's letters are paths of a pen from which the machine makes every size and thickness.
 :::
 
-@chapter programs The fifteen programs
+@chapter programs The seventeen programs
 > A computer is what you can do with it. A walk through everything on the desktop, and what is clever inside.
 
 **The desktop** itself is a program like any other. It paints the wallpaper, keeps the icons and the bar at the bottom, and opens the launcher. If you type `12*(3+4)` in the launcher, it shows the result, because it uses the same arithmetic as the calculator.
@@ -331,7 +331,7 @@ You go through folders, copy, move, rename and delete (it asks first). If you dr
 
 ![editor w=78](The editor has run a program with F5. Below is what it printed.)
 
-Texts in tabs, colours for Tallow, C, JavaScript, web pages and shell scripts, search and replace, undo. You'd expect a clever structure behind a text editor so that inserting a letter at the front of a long text is quick. This one keeps the text as one long row of bytes and moves everything behind the cursor by one place. Moving a megabyte takes well under a millisecond. The simplest solution that's fast enough is the best one.
+Texts in tabs, colours for Tallow, C, Python, JavaScript, web pages and shell scripts, search and replace, undo. You'd expect a clever structure behind a text editor so that inserting a letter at the front of a long text is quick. This one keeps the text as one long row of bytes and moves everything behind the cursor by one place. Moving a megabyte takes well under a millisecond. The simplest solution that's fast enough is the best one.
 
 ## Calculator, Tally, Daybook
 
@@ -361,7 +361,7 @@ For **undo**, Paint keeps for each step only the piece of the picture that was c
 ![monitor w=46](The Monitor: what is running, and what it costs.)
 ![settings w=48](Settings. The seven skies are painted by the machine, not stored.)
 
-**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper and the clock and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with a friend; you'll find it in Part 7.
+**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper and the clock and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with friends, **Python** is a language to begin with, and **Burrow** is a small second computer that runs a real Linux. You'll find these three in Part 7.
 
 ::: word In one sentence
 Each of these programs is a loop: wait for an event, change something, paint the window.

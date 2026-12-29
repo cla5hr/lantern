@@ -85,6 +85,14 @@ Clear borders, written notes, honest lists of what's broken, and in the end some
 
 **In the afternoon.** Four fresh pairs of eyes, as in round three. They compare thousands of random C programs with what another compiler makes of them, and find 14 mistakes. They find six gaps through which a link or a friend could have been a nuisance, two moments in which the chip loses a click, and some twenty-five sentences in this book that were wrong or not clear. Everything is repaired, and in the end *125 of 125 test programs pass.*
 
+**29 December, in the morning.** You notice that in the start menu the light sometimes stays on a program after the mouse has left. It's repaired and published. You ask what else could be done. I name five things: make it good on phones, Python, a real Linux, 3D, more for two tins on a string. You say: all of them, one by one.
+
+**Until half past eleven.** Lantern learns to have fingers, and I try it in the engines of three browsers instead of one. Tin Can holds six people and a sheet to draw on. At the same time four helpers build in copies of their own: chess, a computer for Linux, a third dimension, and Python.
+
+**12:17, 12:38, 13:12.** Chess, Linux and 3D are joined, each with a chapter in this book. Linux and 3D each show a mistake in a real browser that no test had seen.
+
+**15:21.** Python is last, and with more than sixteen thousand lines the largest. In the evening everything is tested together once more.
+
 ## What the first version took
 
 | | |
@@ -114,6 +122,8 @@ The strongest idea in the whole project is to build something *twice* and compar
 | Flit | Node, a professional JavaScript engine, on the same scripts |
 | translated scripts | the same scripts, not translated |
 | the compiler for C | a famous one, on four recorded games of Doom |
+| Python | the usual Python, on programs people wrote and programs chance wrote |
+| the pretended RISC-V, on which Linux runs | two others, order by order |
 | the chip | the slow engine, after every single order |
 | the style of a page after a change | the style worked out afresh |
 | the fill level of the disk after a power cut | a simple model of what should be there |
@@ -167,6 +177,10 @@ Do it twice and compare, let chance ask the questions, take other people's exams
 
 **The test that was lucky.** If the simulated chip was told to start again while the card was sending something, the rest of it landed in the next request, and the chip claimed that there was no card. A test for exactly this had passed every time: its three moments happened to be harmless ones. Then the system grew by a few kilobytes, and the same moments weren't harmless any more. *A test that looks at three moments knows about three moments.*
 
+**The hairline in the night.** Switchback draws the parts of the picture that are far away a little coarser and then stretches them. In the finished rows one byte was missing that says how see-through a dot is. In every test the picture was perfect, because the tests don't look at that byte. In a browser there were fine lines across the mountain, white or black, depending on what lay behind. *If part of the answer isn't looked at, it isn't tested.*
+
+**The quick shell.** The editor opens a terminal and hands it a command. The terminal started the shell first and passed on the command then. The shell looks once whether something is waiting, and if so, it also shows it. Nearly always the command got there a hair earlier, and all was well. In one browser it came a hair later, and the program ran without its command ever being shown. *If the order matters, don't leave it to speed.*
+
 **The angry lamp.** The shop in the built-in internet sells a lamp that is meant to look sorry. In the first drawing the eyebrows were the wrong way round, and it glared at the customers. Two lines were moved by three units each. *Look at it.*
 
 ::: word In one sentence
@@ -190,13 +204,19 @@ Most mistakes aren't stupid; they are correct thoughts with one case missing.
 
 **C, but not all of it.** One program at a time, no threads, no network. What's missing is listed in `spec/c.md`.
 
+**Python, but not all of it.** No complex numbers, no `async`, no threads, and no packages from the internet. The list is in `spec/python.md`.
+
+**Linux without a disk, a picture or a network.** It's a guest in one room.
+
 **The chip has never been a chip.** It works in simulation.
 
 **Letters** are missing for some scripts and for rarer Chinese characters. There's a box with a number then.
 
 **A few known oddities** remain, for example: a web page that rebuilds itself all the time uses more and more memory until you leave it, and folders can be moved so deep into each other that the system can no longer name what's inside.
 
-**Never tried:** Safari, Firefox, a real phone, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
+**Tried only with test versions:** Firefox and the engine of Safari, on this laptop, with the sizes of phones and tablets. Sound and Tin Can couldn't be tried in Safari's engine, since its test version for Windows has neither.
+
+**Never tried:** a real phone, a real Safari, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
 
 ::: word In one sentence
 Something is only finished when you can also say what it can't do.
@@ -337,6 +357,6 @@ But the best way is always the same. Take something that exists, and change it. 
 
 ## The last page
 
-At the beginning stood a sentence: a computer can only fetch, add, compare, store and jump. Nothing was added to it since. The desktop, the ten games, the newspaper from the lamp-lit town, the second computer inside the first: all of it is made of that. Somewhere at the bottom there are switches that work switches, and somebody who arranged them patiently, one layer after the other, so that each needed to know only the one below.
+At the beginning stood a sentence: a computer can only fetch, add, compare, store and jump. Nothing was added to it since. The desktop, the twelve games, the newspaper from the lamp-lit town, the second computer inside the first: all of it is made of that. Somewhere at the bottom there are switches that work switches, and somebody who arranged them patiently, one layer after the other, so that each needed to know only the one below.
 
 There's no magic anywhere. I find that much better than magic.

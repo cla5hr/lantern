@@ -1,6 +1,6 @@
 # Lantern
 
-A whole computer in one web page, made from nothing: processor (Wick), language (Tallow), system (Hearth), browser (Moth), JavaScript engine (Flit), programs and games.
+A whole computer in one web page, made from nothing: processor (Wick), language (Tallow), system (Hearth), browser (Moth), JavaScript engine (Flit), a compiler for C (`cc/`), Python (`py/`), programs and games.
 Start with `README.md`; the technical side is in `docs/GUIDE.md`, the specifications in `spec/`, the rules for working on it in `spec/working.md`, what was tested when in `STATUS.md`.
 
 ## Commands
@@ -28,6 +28,7 @@ Node.js 20 or newer, no packages. The three `public` tests need `node tools/fetc
 * The processor exists three times: `host/cpu.js` (the reference), `host/jit.js`, `chip/`. A new instruction goes into all three and into `spec/cpu.md`.
 * `doom/` holds only our own few hundred lines between Doom and Lantern. Doom's text and data are fetched into `vendor/` and never committed.
 * The same with Linux: `apps/burrow/` is the machine, Linux itself is fetched (`node tools/linux.js --fetch`) into `vendor/linux/`, never committed and not in the page. No test may need it.
+* Python is written for Lantern, nothing in `py/` is copied from CPython. `tests/py/` holds what CPython 3.12 printed; only renewing that (`node tests/py/make.js`) needs a Python on this computer.
 * Files in `host/` also run inside Lantern's own browser: plain, conservative JavaScript there.
 * The helper in `relay/` listens on 127.0.0.1 only and refuses private addresses. Never loosen that.
 * Commit messages: a few words, no "Co-Authored-By" lines.

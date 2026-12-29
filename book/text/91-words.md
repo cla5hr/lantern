@@ -168,11 +168,11 @@ if p != null { p.wings = 4; }
 | System calls | 91 |
 | Programs that may run at once | 64 |
 | Your disk | 64 MB, at most 2,048 files and folders |
-| Programs, games, commands | 15, 10 (and Laurels), 56 |
+| Programs, games, commands | 17, 12 (and Laurels), 58 |
 | Sites in the built-in internet | 14 |
 | Chinese characters drawn | 1,771 |
-| Orders in the browser Moth | about 675,000 |
+| Orders in the browser Moth | about 680,000 |
 | Functions in it | about 5,700 |
-| Size of the page | 8 MB; unpacked, the system disk alone has 13.9 MB |
+| Size of the page | 9.5 MB; unpacked, the system disk alone has 16 MB |
 | From switching on to the greeting | about a quarter of a second on the machine itself |
 | Test programs | 125 |

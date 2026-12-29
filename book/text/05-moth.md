@@ -409,7 +409,7 @@ Go to `lantern.example` in Moth and press the button. For some seconds nothing m
 
 ## What exactly is happening
 
-Moth asks `lantern.example` for the page `computer.html`. What it gets is the very file you opened at the beginning, all eight megabytes. Lantern hands out its own source text.
+Moth asks `lantern.example` for the page `computer.html`. What it gets is the very file you opened at the beginning, all nine and a half megabytes. Lantern hands out its own source text.
 
 Moth reads it like any other page. It finds a drawing surface and a long script. The script is Lantern's processor, the 360 lines from Part 2. Flit takes the script and runs it. The script unpacks the kernel, puts it into a block of 128 megabytes, and moves the finger to the first order. Hearth starts. Hearth starts the desktop. The desktop paints a sky.
 
@@ -421,7 +421,7 @@ Every single layer of this book is in use, and all but the lowest are in use *tw
 
 ## Why bother?
 
-Because it's the hardest exam there is. The inner Lantern will only start if the outer browser gets everything right: the page of eight megabytes, the script, the arithmetic with whole numbers, the typed arrays, the drawing. If a single one of hundreds of millions of steps went wrong, the kernel in there would crash. It doesn't crash.
+Because it's the hardest exam there is. The inner Lantern will only start if the outer browser gets everything right: the page of more than nine megabytes, the script, the arithmetic with whole numbers, the typed arrays, the drawing. If a single one of hundreds of millions of steps went wrong, the kernel in there would crash. It doesn't crash.
 
 And it was the reason for many decisions. The engine of the processor is written in very simple JavaScript *because* one day it was to run in Moth. The translator in Flit was built *because* the inner machine was too slow without it. In the first version the inner machine managed about 11 million orders a second, afterwards about 34 million. That's like a personal computer from the early nineties. Enough for a desktop, a terminal, and a bit of pride.
 

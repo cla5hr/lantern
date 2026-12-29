@@ -27,7 +27,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 
 * The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
 * `help` in the terminal lists the commands.
-* Sixteen programs and twelve games are there, and Laurels, which keeps the results of the games.
+* Seventeen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
@@ -112,7 +112,7 @@ It is good enough for Doom. The game is not in this project; `node tools/doom.js
 
 ## Python
 
-`python` in the terminal gives a prompt, `python hello.py` runs a program, and F5 in the editor does the same for a `.py` file. It is Python 3 written for
+Python in the start menu, or `python` in the terminal, gives a prompt; `python hello.py` runs a program, and F5 in the editor does the same for a `.py` file. It is Python 3 written for
 Lantern, with the usual modules and with `turtle` for drawing; `/sys/share/python/examples` has some programs to begin with. What it has and how it
 differs from the Python everybody else has stands in `spec/python.md`.
 

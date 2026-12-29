@@ -67,7 +67,7 @@ translates a function anew for every place where it is entered again, so one big
 
 *Full memory.* `py_full` leaves the native code in one jump and makes a MemoryError; one MB is kept back for the way out. Native code that holds something of the ordinary heap at such a moment loses it, nothing worse. Endless recursion ends at 1000 calls, or earlier when the native stack (4 MB) runs short.
 
-*Speed.* Compared with CPython 3.12 on the same computer: calls of functions and simple loops 0.3 to 1 times its time, most things 0.5 to 4 times, exceptions 5, arithmetic with numbers of thousands of digits about 10.
+*Speed.* Compared with CPython 3.12 on the same computer (Node, best of five): calls of functions 1 times its time, simple loops 0.3, making small objects 1.2, most other things 2 to 6 (dictionaries 4, sorting 2 to 5, texts 5, exceptions 4), numbers of more than 31 bits 4, arithmetic with numbers of ten thousands of digits 10 to 20.
 
 *The terminal.* While it waits for a line Python asks the terminal for its prompt, indentation and history (call 39, code 6 to a terminal: `spec/os.md`), and takes Ctrl+C for itself (`Job.Own`).
 
