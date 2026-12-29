@@ -201,7 +201,8 @@ In `lib/`, on the machine in `/sys/share/tallow/lib`. Each file begins with an e
 | `cli.tlw` | command line tools: options, messages, reading lines, colours |
 | `gfx.tlw` | drawing and text on a surface |
 | `ui.tlw` | windows and controls; `ui_text.tlw`, `ui_files.tlw` for editing text and opening files |
-| `game.tlw` | the frame of a game: time, keys, sound, scores |
+| `game.tlw` | the frame of a game: time, keys, controllers, sound, scores |
+| `theme.tlw`, `basket.tlw`, `finder.tlw`, `wallmove.tlw` | the colours of all windows, the wastebasket, the search of the launcher, the wallpapers that move |
 
 What `new`, `str_dup`, `str_cat`, `file_read` and `StrBuf.copy` return belongs to the caller, who frees it. `items()`, `str()` and `get()` of a
 `Map` give views that end with the next change. `parse_int` stops at the largest and smallest `i32`. A small block that is freed twice ends the program ("free of a bad pointer");
