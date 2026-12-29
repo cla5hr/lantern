@@ -29,7 +29,7 @@ for (var i = 0; i < many; i++) {
     var p = rnd(t.length + 1), m = rnd(5), piece = Array.from(signs)[rnd(Array.from(signs).length)];
     if (m === 0) t.splice(p, 1 + rnd(8)); else if (m === 1) t.splice(p, 0, piece); else if (m === 2) t[p] = piece; else if (m === 3) t.splice(p, 0, ...t.slice(p, p + rnd(12))); else { var w = lines[rnd(lines.length)]; t.splice(p, rnd(3), ...Array.from(w.slice(rnd(w.length + 1)))); }
   }
-  parts.push(t.join(''));
+  parts.push(t.join('').replace(/\x01/g, ' '));
 }
 var driver = 'import sys, warnings\nwarnings.simplefilter("ignore")\nn = [0, 0]\nfor part in sys.stdin.read().split("\\x01"):\n    try: compile(part, "x", "exec"); n[0] += 1\n    except (SyntaxError, ValueError, RecursionError) as e: n[1] += 1; str(e); repr(e.text) if isinstance(e, SyntaxError) else 0\nprint(*n)\n';
 var r = T.text('broken.py', driver, { stdin: parts.join('\x01') }), got = r.out.trim().split(' ').map(Number);
