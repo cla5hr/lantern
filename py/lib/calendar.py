@@ -31,7 +31,7 @@ def prmonth(y, m, w=0, l=0): print(month(y, m, w, l), end="")
 def calendar(y, w=2, l=1, c=6, m=3):
     w = max(2, w)
     wide = 7 * (w + 1) - 1
-    out = [str(y).center(wide * m + c * (m - 1)).rstrip(), ""]
+    out = [str(y).center(wide * m + c * (m - 1)).rstrip()]
     for i in range(1, 13, m):
         row = range(i, min(i + m, 13))
         out += ["", (" " * c).join(month_name[k].center(wide) for k in row).rstrip(), (" " * c).join(weekheader(w) for k in row).rstrip()]

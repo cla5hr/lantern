@@ -78,7 +78,7 @@ def _make(cls, init, rep, eq, order, unsafe_hash, frozen, match_args, kw_only, s
                     space["_d_" + n] = f.default
                     text += f"=_d_{n}"
                 elif f.default_factory is not MISSING: text += "=_M"
-                elif had and not f.kw_only: raise TypeError(f"non-default argument {n!r} follows default argument {had!r}" if True else "")
+                elif had and not f.kw_only: raise TypeError(f"non-default argument {n!r} follows default argument")
                 if "=" in text and not f.kw_only: had = had or n
                 (later if f.kw_only else first).append(text)
             if n in extra: continue

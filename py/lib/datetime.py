@@ -137,9 +137,11 @@ def _strftime(format, t, us, off, name):
             out.append(c)
             i += 1
     return _time.strftime("".join(out), t)
-IsoCalendarDate = __import__("collections").namedtuple("IsoCalendarDate", "year week weekday", module="datetime")
+class IsoCalendarDate(__import__("collections").namedtuple("IsoCalendarDate", "year week weekday")):
+    def __repr__(self): return f"datetime.IsoCalendarDate(year={self[0]}, week={self[1]}, weekday={self[2]})"
 class date:
     def __new__(cls, year, month=None, day=None):
+        if day is None: raise TypeError("function missing required argument 'month' (pos 2)" if month is None else "function missing required argument 'day' (pos 3)")
         _check_date(year, month, day)
         o = object.__new__(cls)
         o._y, o._m, o._d = year, month, day
@@ -259,6 +261,7 @@ def _read_clock(s):
     return p + [0] * (3 - len(p)) + [int((f + "000000")[:6]) if dot else 0, tz]
 class datetime(date):
     def __new__(cls, year, month=None, day=None, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0):
+        if day is None: raise TypeError("function missing required argument 'month' (pos 2)" if month is None else "function missing required argument 'day' (pos 3)")
         _check_date(year, month, day)
         _check_time(hour, minute, second, microsecond)
         o = object.__new__(cls)
