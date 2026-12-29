@@ -7,15 +7,15 @@ _s.modules["collections.abc"] = abc
 class OrderedDict(dict):
     def move_to_end(self, key, last=True):
         if last:
-            v = self.pop(key)
-            self[key] = v
+            v = dict.pop(self, key)              # as dict: a class made from this one often calls us from its own __setitem__
+            dict.__setitem__(self, key, v)
         else:
             _front(self, key)
     def popitem(self, last=True):
         if last:
             return super().popitem()
         for k in self:
-            return k, self.pop(k)
+            return k, dict.pop(self, k)
         raise KeyError("dictionary is empty")
     def __eq__(self, other):
         if isinstance(other, OrderedDict):
