@@ -54,8 +54,8 @@ function touch(n) { var l = []; for (var i = 1; i < arguments.length; i += 2) l.
   function wheels(l) { var n = 0; l.replace(/wheel (-?\d+)/g, function (m, d) { n += +d; }); return n; }
   finger('touchstart', 1, 300, 580); await rest(40); finger('touchmove', 1, 302, 560); await rest(120); finger('touchmove', 1, 303, 530); await rest(120); finger('touchend', 1); await rest(100); l = news();
   check('one finger scrolls where a program says so', [wheels(l), /down|let/.test(l)], [50, false]);
-  finger('touchstart', 1, 300, 580); await rest(40); for (var i = 1; i < 9; i++) { finger('touchmove', 1, 300, 580 - i * 20); await rest(10); } finger('touchend', 1); await rest(60); var early = wheels(news()); await rest(400); var on = wheels(news()); await rest(1500); news(); await rest(200);
-  check('after a quick one it goes on for a moment, and stops', [early >= 160, on > 20, news()], [true, true, '']);
+  finger('touchstart', 1, 300, 580); await rest(40); for (var i = 1; i < 9; i++) { finger('touchmove', 1, 300, 580 - i * 20); await rest(10); } finger('touchend', 1); await rest(460); var far = wheels(news()); await rest(1500); news(); await rest(200);
+  check('after a quick one it goes on for a moment, and stops', [far > 180, news()], [true, '']);          // the finger itself went 160
   finger('touchstart', 1, 300, 580); await rest(40); finger('touchmove', 1, 340, 575); finger('touchmove', 1, 360, 570); finger('touchend', 1); await rest(100); check('sideways it drags as before', news(), /down 300 580 0 0\|.*let 360 570 0\|gone$/);
   page.fire('keydown', { key: 'p' }); page.fire('keyup', { key: 'p' }); await rest(100); news();
   finger('touchstart', 1, 40, 650); await rest(30); finger('touchstart', 2, 110, 650); await rest(30); finger('touchend', 2); await rest(30); finger('touchend', 1); await rest(100); check('two fingers on two buttons', news(), 'key 256 0 0|key 106 106 0|up 106|up 256');

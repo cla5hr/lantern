@@ -17,7 +17,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 7 MB; nothing gets installed, and what you save stays in your browser.
 
-It works on phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons.
+It is made for phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons. So far that was tried with the engines of Chrome, Firefox and Safari in the size of a phone, not with a real one. If something is odd on yours, please open an issue.
 
 To keep it, download `lantern.html` from the [latest release](../../releases/latest) and open it with a double click. That works without the internet too.
 

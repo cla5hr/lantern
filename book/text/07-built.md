@@ -214,7 +214,7 @@ Most mistakes aren't stupid; they are correct thoughts with one case missing.
 
 **A few known oddities** remain, for example: a web page that rebuilds itself all the time uses more and more memory until you leave it, and folders can be moved so deep into each other that the system can no longer name what's inside.
 
-**Tried only with test versions:** Firefox and the engine of Safari, on this laptop, with the sizes of phones and tablets. Sound and Tin Can couldn't be tried in Safari's engine, since its test version for Windows has neither.
+**Tried only with test versions:** Firefox and the engine of Safari, on this laptop, with the sizes of phones and tablets. Sound and Tin Can couldn't be tried in Safari's engine, since its test version for Windows has neither, and Switchback was slow there, about fifteen pictures a second.
 
 **Never tried:** a real phone, a real Safari, two Lanterns in two different houses. And I have never *heard* Lantern. The sounds are right by the numbers. Whether they're nice, only you can say.
 
