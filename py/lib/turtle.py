@@ -355,7 +355,7 @@ class TurtleScreen:
             n = [round(255.0 * x) if self._colormode == 1.0 else round(x) for x in (r, g, b)]
             if not all(0 <= x <= 255 for x in n):
                 raise TurtleGraphicsError("bad color sequence: %s" % str(c))
-        return (tuple(n) if self._colormode == 255 else tuple(v / 255.0 for v in n)), n[0] << 16 | n[1] << 8 | n[2]
+        return (tuple(float(v) for v in n) if self._colormode == 255 else tuple(v / 255.0 for v in n)), n[0] << 16 | n[1] << 8 | n[2]
     def _number(self, c):
         return None if c is None or c == "" else self._color((c,))[1]
     def bgcolor(self, *args):
@@ -502,6 +502,10 @@ class Turtle:
         self._visible = visible
         self._shown()
         s._moved(0.2)
+    def _there(self):
+        """for questions: they can be asked when the window is gone, too"""
+        if self._age == -1:
+            self._ready()
     def _begin(self):
         """everything as in the beginning, and what it drew is gone"""
         _t.erase(self._n, 0, 1 << 30)
@@ -672,14 +676,14 @@ class Turtle:
         self._speed = speed
     # where it is
     def position(self):
-        self._ready()
+        self._there()
         return Vec2D(self._x, self._y)
     pos = position
     def xcor(self):
-        self._ready()
+        self._there()
         return self._x
     def ycor(self):
-        self._ready()
+        self._there()
         return self._y
     def _place(self, x, y):
         if y is not None:
@@ -688,11 +692,11 @@ class Turtle:
             return x._x, x._y
         return x[0], x[1]
     def distance(self, x, y=None):
-        self._ready()
+        self._there()
         x, y = self._place(x, y)
         return _hypot(x - self._x, y - self._y)
     def towards(self, x, y=None):
-        self._ready()
+        self._there()
         x, y = self._place(x, y)
         return self._outside(round(_deg(_atan2(y - self._y, x - self._x)), 10))
     def _outside(self, a):
@@ -702,7 +706,7 @@ class Turtle:
         a = a * 360 / self._full
         return 90.0 - a if _screen._mode == "logo" else a
     def heading(self):
-        self._ready()
+        self._there()
         return self._outside(round(self._h, 10))
     def degrees(self, fullcircle=360.0):
         self._ready()
@@ -719,7 +723,7 @@ class Turtle:
         self._down = False
     pu = up = penup
     def isdown(self):
-        self._ready()
+        self._there()
         return self._down
     def pensize(self, width=None):
         self._ready()
@@ -780,7 +784,7 @@ class Turtle:
         self._done()
     # filling, stamps, words
     def filling(self):
-        self._ready()
+        self._there()
         return self._fill is not None
     def begin_fill(self):
         self._note()
@@ -878,7 +882,7 @@ class Turtle:
         return len(self._past)
     # the shape
     def isvisible(self):
-        self._ready()
+        self._there()
         return self._visible
     def showturtle(self):
         self._note()

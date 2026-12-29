@@ -9,7 +9,9 @@ process.on('exit', function () { fs.rmSync(dir, { recursive: true, force: true }
 function run(args, o) {
   o = o || {}; if (!img) img = image();
   var log = [], t = Date.now(), r = U.run(img, Object.assign({ path: function (p) { return dir + p; }, cwd: '/', limit: 60000, ram: 256 << 20, log: function (b) { log.push(Buffer.from(b)); } }, o, { args: args, stdin: o.stdin === undefined ? '' : o.stdin }));
-  return { out: Buffer.from(r.out, 'latin1').toString('utf8'), err: Buffer.concat(log).toString('utf8'), code: r.code, fault: r.error ? r.error + '\n    ' + r.trace.slice(0, 10).join('\n    ') : null, ms: Date.now() - t };
+  var w = r.last;                                 // what the window showed last, if o.shot names a file: the colour of a point, as rrggbb
+  function point(x, y) { var p = w.px - 65536 + (y * w.w + x) * 4, u = r.cpu.U8; return [u[p], u[p + 1], u[p + 2]].map(function (c) { return (c + 256).toString(16).slice(1); }).join(''); }
+  return { w: w && w.w, h: w && w.h, point: point, out: Buffer.from(r.out, 'latin1').toString('utf8'), err: Buffer.concat(log).toString('utf8'), code: r.code, fault: r.error ? r.error + '\n    ' + r.trace.slice(0, 10).join('\n    ') : null, ms: Date.now() - t };
 }
 // a program as text; it stands in a file of its own, for its name and lines are part of the messages
 function text(name, src, o) { fs.writeFileSync(path.join(dir, name), src); return run(calm(name).concat([name], o && o.args || []), o); }
