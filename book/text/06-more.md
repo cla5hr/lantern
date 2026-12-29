@@ -399,11 +399,11 @@ The program inside is for a machine that doesn't exist, just like Wick. It's cal
 
 ```plain
 const-string v0, "back"
-invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->tell(Ljava/lang/String;)V
+invoke-virtual {p0, v0}, Lio/github/cla5hr/lantern/Main;->post(Ljava/lang/String;)V
 return-void
 ```
 
-Put a text into pocket 0. Call `tell` with it. Go home. That's the back button of the phone, which tells Lantern that it was pressed. Lantern takes it for the Escape key.
+Put a text into pocket 0. Call `post` with it. Go home. That's the back button of the phone, which tells Lantern that it was pressed. Lantern takes it for the Escape key.
 
 There are 900 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 180 lines make the box, and it weighs less than seven megabytes.
 

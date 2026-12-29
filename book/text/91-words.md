@@ -165,7 +165,7 @@ if p != null { p.wings = 4; }
 | Orders the processor knows | 123 |
 | Registers | 32 for whole numbers, 16 for fractions |
 | Memory | 256 MB, of which 8 MB for programs |
-| System calls | 94 |
+| System calls | 96 |
 | Programs that may run at once | 64 |
 | Your disk | 64 MB, at most 2,048 files and folders |
 | Programs, games, commands | 17, 12 (and Laurels), 58 |
