@@ -45,7 +45,7 @@ var _gen: i32;
 var _exits: [512]i32;                     // pid, code pairs of the last programs that ended
 var _exit_at: i32;
 var _conns: [MAX_CONN]i32;                // owner pid, 0 = free
-var _wires: [8]i32;                       // the same for the channels to another Lantern
+var _wires: [40]i32;                      // the same for the channels to another Lantern
 var _clip: str;
 var _now: i32;
 var _shell: i32;                          // pid of the desktop
@@ -409,7 +409,7 @@ fn proc_end(p: *Proc, code: i32) {
     wm_close_all(p.pid);
     for i in 0..MAX_HANDLE { _close(&p.h[i]); }
     for i in 0..MAX_CONN { if _conns[i] == p.pid { port_out(0x50, i); port_out(0x58, 0); _conns[i] = 0; } }
-    for i in 0..8 { if _wires[i] == p.pid { port_out(0xB9, i); _wires[i] = 0; } }
+    for i in 0..40 { if _wires[i] == p.pid { port_out(0xB9, i); _wires[i] = 0; } }
     _pool_put_all(&_code, p.pid);
     _pool_put_all(&_mem, p.pid);
     _exits[_exit_at] = p.pid; _exits[_exit_at + 1] = code; _exit_at = (_exit_at + 2) & 511;
@@ -874,7 +874,7 @@ fn _syscall(p: *Proc, n: i32) {
             else { port_out(0xA1, a); r = max(0, min(d, port_in(0xA1) - b)); if r > 0 { var req: [3]i32 = [c, b, r]; port_out(0xA2, (&req[0]) as i32); } }
         }
         78 => { if port_in(0xA3) == 0 { r = Err.Denied; } else { port_out(0xA3, a); } }
-        80, 81, 82, 83, 84, 85, 86, 87 => r = _wire_call(p, n, a, b, c),
+        80, 81, 82, 83, 84, 85, 86, 87, 89 => r = _wire_call(p, n, a, b, c),
         73 => { let w = win_find(a); if w == null || !_ok(b, 16) { r = Err.BadArg; } else { *(b as *Rect) = wm_frame(w); } }
         72 => { let w = win_find(a); r = w == null ? Err.BadArg : wm_zone(w, b); }
         60 => {
@@ -987,9 +987,14 @@ fn _poll_net() {
     let news = port_in(0x59);
     for i in 0..MAX_CONN { if (news >> i & 1) != 0 && _conns[i] != 0 { var e = Event { kind: Ev.Net, x: i }; k_event(_conns[i], &e); } }
 }
-// The other Lantern (lib/wire.tlw, host/wire.js): 80 to 87.
+// The other Lanterns (lib/wire.tlw, host/wire.js): 80 to 87, and 89. A channel's number is person * 8 + its number there.
 fn _wire_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
-    var req: [3]i32;
+    var req: [6]i32;
+    if n == 89 {
+        if !_ok(b, sizeof(WirePerson)) || a as u32 >= WIRE_PEOPLE { return Err.BadArg; }
+        req[0] = a; port_out(0xBA, (&req[0]) as i32); p.wire = true; *(b as *WirePerson) = WirePerson { state: req[1], why: req[2], flags: req[3], rtt: req[4], serial: req[5] };
+        return req[1];
+    }
     if n == 80 {
         if !_ok(a, 20) { return Err.BadArg; }
         p.wire = true; *(a as *WireInfo) = WireInfo { state: port_in(0xB0), why: port_in(0xB1), flags: port_in(0xB2), rtt: port_in(0xB3), text: port_in(0xB4) };
@@ -1003,13 +1008,13 @@ fn _wire_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
         return k;
     }
     if n == 83 {
-        if !_ok(a, b) || b > 16 { return Err.BadArg; }
+        if !_ok(a, b) || b > 16 || c as u32 >= WIRE_PEOPLE { return Err.BadArg; }
         if port_in(0xB0) == WireIs.Absent { return Err.Denied; }
-        req[0] = a; req[1] = b; port_out(0xB5, (&req[0]) as i32); let r = port_in(0xB5);
+        req[0] = a; req[1] = b; req[2] = c; port_out(0xB5, (&req[0]) as i32); let r = port_in(0xB5);
         if r >= 0 { _wires[r] = p.pid; return r; }
         return r == -1 ? Err.Exists : r == -2 ? Err.BadArg : Err.TooMany;
     }
-    if a as u32 >= 8 || _wires[a] != p.pid || (n != 84 && n != 87 && !_ok(b, c)) { return Err.BadArg; }
+    if a as u32 >= 40 || _wires[a] != p.pid || (n != 84 && n != 87 && !_ok(b, c)) { return Err.BadArg; }
     if n == 84 { port_out(0xB9, a); _wires[a] = 0; return 0; }
     port_out(0xB6, a); req[0] = b; req[1] = c;
     if n == 87 { return port_in(0xB8); }
@@ -1019,9 +1024,11 @@ fn _wire_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
     return r < 0 ? Err.NoSpace : r;
 }
 fn _poll_wire() {
-    let news = port_in(0xB6);
-    for i in 0..8 { if (news >> i & 1) != 0 && _wires[i] != 0 { var e = Event { kind: Ev.Wire, x: i }; k_event(_wires[i], &e); } }
-    if news & 256 { for q in procs[..] { if q != null && q.wire { var e = Event { kind: Ev.Wire, x: -1 }; k_event(q.pid, &e); } } }
+    for k in 0..64 {
+        let news = port_in(0xB6); if news == 0 { return; }  // 1: how it stands; from 2: a channel
+        if news == 1 { for q in procs[..] { if q != null && q.wire { var e = Event { kind: Ev.Wire, x: -1 }; k_event(q.pid, &e); } } continue; }
+        if news - 2 < 40 && _wires[news - 2] != 0 { var e = Event { kind: Ev.Wire, x: news - 2 }; k_event(_wires[news - 2], &e); }
+    }
 }
 // Wakes sleepers; returns ms until the next deadline.
 fn _timers() -> i32 {

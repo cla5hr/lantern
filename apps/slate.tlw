@@ -1,0 +1,238 @@
+// Slate: one sheet that up to six people draw on at the same time, each in their own Lantern. Tin Can opens it. A stroke belongs to who draws it (author, a random
+// number of that program) and has a number and a time; everybody sorts the strokes by time, so that all see the same picture, no matter in which order things arrive.
+// Times are counters, not clocks: a new stroke is later than all that its author has seen. Wiping the sheet takes away what is not later than the wipe.
+//
+// Channel "slate", messages: 1 version, author (4), name | 2 author, number, time (4 each), colour, width (1), x, y (2) | 3 author, number, index of the first point (4 each), points (2 and 2)
+//   | 5 author, number: undone | 6 time (4): wiped | 7 x, y: where the pen is, 65535: away
+// Everybody sends their own strokes to all, and to somebody who comes later. The strokes of one who has left are sent by all who are left. What is there already is not taken twice.
+// The others may send anything: numbers, places and the amount are checked; what doesn't fit is left out.
+import "lib/ui_files.tlw";
+import "lib/ui_pict.tlw";
+import "lib/icons.tlw";
+import "lib/wire.tlw";
+
+const WIDE = 1600; const HIGH = 1000;                     // the sheet has its own measure; the window shows it larger or smaller
+const MARKS = 8000; const POINTS = 400000; const LONG = 2000; const INK = 40000000.0;      // the most there can be; ink: length times width, what it costs to draw all of it anew
+const RUBBER = 200; const VERSION = 1; const FAR = 100000;      // FAR: so much later than anything seen no time can be
+const PAPER = 0xFFF4FBFF;                                 // blue, green, red
+var COLOURS: [10]i32 = [0x2B2420, 0x7D7672, 0xC43B2E, 0xE8833A, 0xF2BE3E, 0x5E9B45, 0x2F8F92, 0x3B63C4, 0x7C55B8, 0xD8639A];
+var WIDTHS: [4]i32 = [4, 9, 20, 44];
+var TINTS: [5]i32 = [0xB5486B, 0x2F7F86, 0x7A5BB5, 0x4F8A3C, 0xB8651B];
+struct Mark { author: u32, n: i32, time: i32, colour: i32, width: i32, pts: Vec<i32>, gone: bool, box_: Rect, sent: [5]i32 }      // pts: x << 16 | y; sent: how many points each has got from us, ALL: nothing to send
+const ALL = 0x7FFFFFFF;
+struct Peer { ch: i32, here: bool, known: bool, author: u32, name: str, x: i32, y: i32, seen: i32, wiped: i32 }      // x -1: no pen; seen: when it moved last; wiped: the wipe that it knows of
+var _peers: [5]Peer; var _marks: Vec<*Mark>; var _me: u32; var _name: str; var _n: i32; var _clock: i32; var _wipe: i32; var _points: i32; var _ink: f64; var _full: bool;
+var _ui: *Ui; var _pic: Surface; var _k: f64; var _at: Rect; var _dirty: Rect; var _buf: []u8; var _mine: *Mark;      // _pic: the sheet as large as it is shown, _k pixels for one of its units, at _at in the window
+var _colour: i32; var _width: i32; var _rub: bool; var _changed: bool; var _px: i32; var _py: i32; var _pen_at: i32; var _news: bool;      // _px: where our pen was last told to be
+
+// ---- drawing ----------------------------------------------------------------------------------------------------
+fn colour_of(m: *Mark) -> u32 { return m.colour == RUBBER ? PAPER : hexc(COLOURS[m.colour]); }
+// A stroke with round ends; looks only at the pixels near it, however long and steep it is.
+fn segment(g: *Gfx, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: u32) {
+    let h = max(width / 2, 0.5); let dx = x1 - x0; let dy = y1 - y0; let len2 = dx * dx + dy * dy; let e = h + 1;
+    for j in max(floor(min(y0, y1) - e) as i32, g.clip.y)..min(ceil(max(y0, y1) + e) as i32, g.clip.y + g.clip.h) {
+        let py = j + 0.5 - y0; var a = 0.0; var b = 1.0;      // the part of the line that is near this row
+        if abs(dy) > 0.001 { let p = (py - e) / dy; let q = (py + e) / dy; a = max(0.0, min(p, q)); b = min(1.0, max(p, q)); if a > b { continue; } }
+        let xa = x0 + dx * a; let xb = x0 + dx * b;
+        for i in max(floor(min(xa, xb) - e) as i32, g.clip.x)..min(ceil(max(xa, xb) + e) as i32, g.clip.x + g.clip.w) {
+            let px = i + 0.5 - x0; let t = len2 > 0 ? max(0.0, min(1.0, (px * dx + py * dy) / len2)) : 0.0; let ex = px - t * dx; let ey = py - t * dy;
+            let k = h + 0.5 - sqrt(ex * ex + ey * ey); if k >= 1 { g.s.px[j * g.s.stride + i] = c; } else if k > 0 { g.dot(i, j, c, (k * 255) as i32); }
+        }
+    }
+}
+fn piece(g: *Gfx, m: *Mark, i: i32, k: f64) {            // from point i - 1 to point i
+    let b = m.pts.get(i); let a = i > 0 ? m.pts.get(i - 1) : b;
+    segment(g, (a >> 16) * k, (a & 0xFFFF) * k, (b >> 16) * k, (b & 0xFFFF) * k, WIDTHS[m.width] * k, colour_of(m));
+}
+fn seg_box(m: *Mark, i: i32) -> Rect {
+    let b = m.pts.get(i); let a = i > 0 ? m.pts.get(i - 1) : b; let h = WIDTHS[m.width] / 2 + 6;
+    let x0 = min(a >> 16, b >> 16) - h; let y0 = min(a & 0xFFFF, b & 0xFFFF) - h; return rect(x0, y0, max(a >> 16, b >> 16) + h - x0, max(a & 0xFFFF, b & 0xFFFF) + h - y0);
+}
+fn both(a: Rect, b: Rect) -> Rect { if a.w <= 0 { return b; } if b.w <= 0 { return a; } let x = min(a.x, b.x); let y = min(a.y, b.y); return rect(x, y, max(a.x + a.w, b.x + b.w) - x, max(a.y + a.h, b.y + b.h) - y); }
+fn touch(a: *Rect, b: *Rect) -> bool { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+fn paint(s: *Surface, k: f64, part: Rect) {              // everything in a part of the sheet
+    var g = gfx_on(s); let x = floor(part.x * k) as i32 - 1; let y = floor(part.y * k) as i32 - 1;
+    g.push_clip(rect(x, y, ceil(part.w * k) as i32 + 3, ceil(part.h * k) as i32 + 3)); g.fill(0, 0, s.w, s.h, PAPER);
+    for m in _marks.items() { if m.gone || !touch(&m.box_, &part) { continue; } for i in 0..m.pts.len { let r = seg_box(m, i); if touch(&r, &part) { piece(&g, m, i, k); } } }
+}
+fn drawn(m: *Mark, i: i32) {                              // point i is new: draws it, if nothing later lies over it
+    let r = seg_box(m, i); m.box_ = both(m.box_, r); _news = true;
+    var k = _marks.len - 1; while k >= 0 { let o = _marks.get(k); if o == m { break; } if !o.gone && touch(&o.box_, &r) { _dirty = both(_dirty, r); return; } k--; }
+    var g = gfx_on(&_pic); piece(&g, m, i, _k);
+}
+
+// ---- strokes ----------------------------------------------------------------------------------------------------
+fn find(author: u32, n: i32) -> *Mark { var k = _marks.len - 1; while k >= 0 { let m = _marks.get(k); if m.n == n && m.author == author { return m; } k--; } return null; }
+fn later(a: *Mark, b: *Mark) -> bool { return a.time != b.time ? a.time > b.time : a.author != b.author ? a.author > b.author : a.n > b.n; }
+fn add(author: u32, n: i32, time: i32, colour: i32, width: i32) -> *Mark {      // null: no room
+    if _marks.len >= MARKS { _full = true; return null; }
+    let m = new Mark; m.author = author; m.n = n; m.time = time; m.colour = colour; m.width = width; for i in 0..5 { m.sent[i] = author == _me ? 0 : ALL; }
+    var k = _marks.len; _marks.push(m); while k > 0 && later(_marks.get(k - 1), m) { _marks.set(k, _marks.get(k - 1)); k--; } _marks.set(k, m);
+    _clock = max(_clock, time); return m;
+}
+fn point(m: *Mark, x: i32, y: i32) -> bool {
+    let p = min(x, WIDE) << 16 | min(y, HIGH); var d = 0.0;
+    if m.pts.len > 0 { let o = m.pts.get(m.pts.len - 1); let dx = (p >> 16) - (o >> 16); let dy = (p & 0xFFFF) - (o & 0xFFFF); d = sqrt((dx * dx + dy * dy) as f64); }
+    d = (d + WIDTHS[m.width]) * WIDTHS[m.width];
+    if m.pts.len >= LONG || _points >= POINTS || _ink + d > INK { _full = _full || m.pts.len < LONG; return false; }
+    m.pts.push(p); _points++; _ink += d; drawn(m, m.pts.len - 1); return true;
+}
+fn away(m: *Mark) {                                       // undone; its number stays, so that it doesn't come back from somebody who hasn't heard of it yet
+    if m.gone { return; } m.gone = true; _points -= m.pts.len; m.pts.free(); _dirty = both(_dirty, m.box_); _news = true; if _mine == m { _mine = null; } _full = false; count();
+}
+fn count() { _ink = 0; for m in _marks.items() { for i in 1..m.pts.len { let r = seg_box(m, i); let h = WIDTHS[m.width] + 12; let dx = r.w - h; let dy = r.h - h; _ink += (sqrt((dx * dx + dy * dy) as f64) + WIDTHS[m.width]) * WIDTHS[m.width]; } } }
+fn wiped(t: i32) {
+    if t <= _wipe { return; } _wipe = t; _clock = max(_clock, t); var k = 0;
+    for m in _marks.items() { if m.time > t { _marks.set(k, m); k++; continue; } if _mine == m { _mine = null; } _points -= m.pts.len; m.pts.free(); free(m); }
+    _marks.len = k; _dirty = rect(0, 0, WIDE, HIGH); _news = true; _full = false; count();
+}
+
+// ---- the others -------------------------------------------------------------------------------------------------
+fn author_here(a: u32) -> bool { if a == _me { return true; } for i in 0..5 { if _peers[i].here && _peers[i].known && _peers[i].author == a { return true; } } return false; }
+fn heard(p: *Peer, d: []u8) {
+    var m = WireMsg { d: d };
+    match m.u8() {
+        1 => {
+            let v = m.u8(); let a = m.u32() as u32; let s = wire_clean(m.rest(), 24); if m.bad || v != VERSION { free(s); return; }
+            if p.name.len > 0 { free(p.name); } p.name = s; p.author = a; p.known = true; _news = true;
+        }
+        2 => {
+            let a = m.u32() as u32; let n = m.u32(); let t = m.u32(); let c = m.u8(); let w = m.u8(); let x = m.u8() | m.u8() << 8; let y = m.u8() | m.u8() << 8;
+            if m.bad || t <= _wipe || t - _clock > FAR || t < 1 || (c >= COLOURS.len && c != RUBBER) || w >= WIDTHS.len || a == _me || find(a, n) != null { return; }
+            let k = add(a, n, t, c, w); if k != null { point(k, x, y); }
+        }
+        3 => {
+            let a = m.u32() as u32; let n = m.u32(); let from = m.u32(); if m.bad || a == _me { return; }
+            let k = find(a, n); if k == null || k.gone || from < 1 || from > k.pts.len || m.left() % 4 != 0 { return; }
+            var i = from; while m.left() >= 4 { let x = m.u8() | m.u8() << 8; let y = m.u8() | m.u8() << 8; if i == k.pts.len { if !point(k, x, y) { return; } } i++; }
+        }
+        5 => { let a = m.u32() as u32; let n = m.u32(); if m.bad { return; } var k = find(a, n); if k == null && a != _me { k = add(a, n, _clock, 0, 0); } if k != null { away(k); } }
+        6 => { let t = m.u32(); if !m.bad && t > 0 && t - _clock <= FAR { p.wiped = max(p.wiped, t); wiped(t); } }
+        7 => { let x = m.u8() | m.u8() << 8; let y = m.u8() | m.u8() << 8; if m.bad { return; } p.x = x > WIDE ? -1 : x; p.y = min(y, HIGH); p.seen = time_ms(); _news = true; }
+        else => {}
+    }
+}
+fn put16(m: *Vec<u8>, v: i32) { m.push(v & 255); m.push(v >> 8 & 255); }
+fn put_point(m: *Vec<u8>, p: i32) { put16(m, p >> 16); put16(m, p & 0xFFFF); }
+// What this one hasn't got from us yet, as much as there is room for. true: all is on its way.
+fn catch_up(i: i32) -> bool {
+    let p = &_peers[i]; var room = 40; var m: Vec<u8>; defer m.free();
+    if p.wiped < _wipe { m.push(6); wire_put32(&m, _wipe); if wire_send(p.ch, m.items()) < 0 { return false; } p.wiped = _wipe; }
+    for k in _marks.items() {
+        if k.gone || k.sent[i] >= k.pts.len || k.pts.len == 0 { continue; }
+        while k.sent[i] < k.pts.len {
+            if room == 0 { return false; } room--; m.clear();
+            if k.sent[i] == 0 { m.push(2); wire_put32(&m, k.author as i32); wire_put32(&m, k.n); wire_put32(&m, k.time); m.push(k.colour); m.push(k.width); put_point(&m, k.pts.get(0)); if wire_send(p.ch, m.items()) < 0 { return false; } k.sent[i] = 1; continue; }
+            let to = min(k.pts.len, k.sent[i] + 1000); m.push(3); wire_put32(&m, k.author as i32); wire_put32(&m, k.n); wire_put32(&m, k.sent[i]); for j in k.sent[i]..to { put_point(&m, k.pts.get(j)); }
+            if wire_send(p.ch, m.items()) < 0 { return false; } k.sent[i] = to;
+        }
+    }
+    return true;
+}
+fn tell(d: []u8) { for i in 0..5 { if _peers[i].here { wire_send(_peers[i].ch, d); } } }
+fn look() {
+    let now = time_ms();
+    for i in 0..5 {
+        let p = &_peers[i]; let here = wire_peer(p.ch) == 1;
+        if here && !p.here {
+            p.here = true; p.known = false; p.x = -1; p.wiped = 0; for m in _marks.items() { m.sent[i] = m.author != _me && author_here(m.author) ? ALL : 0; }      // who is here sends their own
+            var m: Vec<u8>; m.push(1); m.push(VERSION); wire_put32(&m, _me as i32); for c in _name { m.push(c); } wire_send(p.ch, m.items()); m.free(); _news = true;
+        }
+        for k in 0..60 { let n = wire_recv(p.ch, _buf); if n < 0 { break; } heard(p, _buf[..n]); if k == 59 { _ui.soon(0); } }
+        if !here && p.here {
+            p.here = false; _news = true; if p.name.len > 0 { free(p.name); p.name = ""; }
+            if p.known { for m in _marks.items() { if m.author == p.author && !author_here(m.author) { for j in 0..5 { m.sent[j] = 0; } } } }      // perhaps not everybody got the last of it
+        }
+    }
+    // the pen: at most twenty times a second
+    let inside = rect_has(&_at, _ui.mx, _ui.my) && _k > 0; let x = inside ? max(0, min(WIDE, ((_ui.mx - _at.x) / _k) as i32)) : 65535; let y = inside ? max(0, min(HIGH, ((_ui.my - _at.y) / _k) as i32)) : 0;
+    if x != _px || y != _py { if now - _pen_at >= 50 { _px = x; _py = y; _pen_at = now; var m: Vec<u8>; m.push(7); put16(&m, x); put16(&m, y); tell(m.items()); m.free(); } else { _ui.soon(50 - (now - _pen_at)); } }
+    for i in 0..5 { if _peers[i].here && !catch_up(i) { _ui.soon(30); } }
+    if _dirty.w > 0 { paint(&_pic, _k, _dirty); _dirty = rect(0, 0, 0, 0); }
+    if _news { _news = false; _changed = _changed || _marks.len > 0; _ui.again = true; }
+}
+fn event(e: *Event) { if e.kind == Ev.Wire { _ui.soon(0); } }
+fn idle() -> i32 { look(); return 60; }
+
+// ---- what one does here -----------------------------------------------------------------------------------------
+fn begin(x: i32, y: i32) { _n++; let m = add(_me, _n, _clock + 1, _rub ? RUBBER : _colour, _width); if m != null { point(m, x, y); _mine = m; } }
+fn on_to(x: i32, y: i32) {
+    if _mine == null || _mine.pts.len == 0 { return; } let o = _mine.pts.get(_mine.pts.len - 1); if abs((o >> 16) - x) + abs((o & 0xFFFF) - y) < 2 { return; }
+    if _mine.pts.len >= LONG { let a = o >> 16; let b = o & 0xFFFF; begin(a, b); if _mine == null { return; } }      // a very long one goes on as a new one
+    point(_mine, x, y);
+}
+fn last_of_mine() -> *Mark { var k = _marks.len - 1; while k >= 0 { let m = _marks.get(k); if m.author == _me && !m.gone { return m; } k--; } return null; }
+fn undo() { let m = last_of_mine(); if m == null { return; } let n = m.n; away(m); var b: Vec<u8>; b.push(5); wire_put32(&b, _me as i32); wire_put32(&b, n); tell(b.items()); b.free(); }
+fn blank() -> bool { for m in _marks.items() { if !m.gone { return false; } } return true; }
+fn ask_wipe() {
+    var n = 0; for i in 0..5 { if _peers[i].here { n++; } }
+    if ui_ask(_ui, "Wipe the sheet?", n > 0 ? "It is gone for everybody then." : "What is on it is gone then.", "Wipe it|Leave it") != 0 { return; }
+    wiped(_clock + 1);                                    // catch_up tells it to the others
+}
+fn save() -> bool {
+    let to = ui_save_file(_ui, "Keep the drawing", "/home/Pictures/Sheet.png", "png|glow|bmp"); if to.len == 0 { return false; }
+    var s = pict_new(WIDE, HIGH); paint(&s, 1, rect(0, 0, WIDE, HIGH)); let r = pict_save(to, &s); free(s.px); free(to); if r < 0 { ui_tell(_ui, "It can't be saved", ui_error(r)); return false; }
+    _changed = false; return true;
+}
+
+// ---- the window -------------------------------------------------------------------------------------------------
+fn swatch(id: i32, r: Rect, c: u32, on: bool) -> bool {
+    let g = &_ui.g; let over = _ui.zone(id, r); if on { g.round(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 8, C_ACCENT); g.round(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 6, C_PANEL); }
+    g.round(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 5, c); if over { g.round_frame(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 5, C_INK); _ui.cursor(Cursor.Hand); } return _ui.press && over;
+}
+fn tools(y: i32, narrow: bool) {
+    let ui = _ui; let g = &ui.g; var x = 10;
+    for i in 0..COLOURS.len { if swatch(20 + i, rect(x, y + 8, 28, 28), hexc(COLOURS[i]), !_rub && _colour == i) { _colour = i; _rub = false; ui.again = true; } x += 34; }
+    var ty = y; if narrow { x = 10; ty = y + 42; } else { x += 10; }
+    for i in 0..WIDTHS.len { let r = rect(x, ty + 5, 34, 34); let over = ui.zone(40 + i, r); if _width == i { g.round(r.x, r.y, r.w, r.h, 7, C_SELECT); } else if over { g.round(r.x, r.y, r.w, r.h, 7, C_HOVER); } g.disc(r.x + 17.0, r.y + 17.0, 1.6 + i * 2.6, _rub ? C_DIM : hexc(COLOURS[_colour])); if ui.press && over { _width = i; ui.again = true; } x += 36; }
+    x += 8;
+    if ui.tool(rect(x, ty + 5, 34, 34), "eraser", "Rubber", _rub, true) { _rub = !_rub; ui.again = true; } x += 40;
+    if ui.tool(rect(x, ty + 5, 34, 34), "undo", "Take back your last stroke (Ctrl+Z)", false, last_of_mine() != null) { undo(); } x += 40;
+    if ui.tool(rect(x, ty + 5, 34, 34), "save", "Keep the drawing (Ctrl+S)", false, !blank()) { _then = 1; } x += 40;
+    if ui.button_is(rect(x, ty + 7, 62, 30), "Wipe…", false, !blank()) { _then = 2; }
+}
+var _then: i32;
+fn people(r: Rect) {
+    let ui = _ui; let g = &ui.g; var x = r.x + 10; var n = 0;
+    for i in 0..5 { let p = &_peers[i]; if !p.here { continue; } if n == 0 { x = ui.label(x, r.y + 5, "With you:") + 10; } n++; if x > r.x + r.w - 60 { continue; } g.disc(x + 5.0, r.y + r.h / 2.0, 5, hexc(TINTS[i])); let s = p.name.len > 0 ? p.name : "somebody"; ui.label_in(rect(x + 15, r.y, r.x + r.w - x - 25, r.h), s, ui.fnt, C_INK, 0); x += 15 + ui.fnt.width(s) + 14; }
+    if n == 0 { ui.label_in(rect(r.x + 10, r.y, r.w - 20, r.h), "Nobody else has the sheet open yet", ui.fnt, C_DIM, 0); }
+    if _full { ui.label_in(rect(r.x + r.w / 2, r.y, r.w / 2 - 10, r.h), "The sheet is full: wipe it", ui.bold, C_BAD, 2); }
+}
+fn to_front() -> i32 { var w: [64]WinInfo; let n = min(sys(52, &w, 64), 64); for i in 0..n { if str_starts(w[i].title[..], "Sheet") { sys(53, w[i].id); } } return 0; }
+fn main(args: []str) -> i32 {
+    _me = random() | 1; _colour = 0; _width = 1; _buf = new [WIRE_MOST]u8; _px = 65535;
+    for i in 0..5 { let c = wire_open("slate", i); if c == Err.Exists { return to_front(); } _peers[i].ch = c; _peers[i].x = -1; }
+    let me = setting_get("tincan", ""); _name = wire_clean(me, 24); free(me);
+    var room: [2]i32; sys(48, &room);
+    let ui = ui_open("Sheet", min(860, room[0] - 4), min(640, room[1] - 34), WinFlag.Centred | WinFlag.Resizable); _ui = ui; ui.other = event; ui.idle = idle; ui.keep_open = true; ui.always = true;
+    let g = &ui.g;
+    loop {
+        if !ui.next() { break; }
+        if ui.ev.kind == Ev.Close {
+            if _changed && !blank() { let k = ui_ask(ui, "Keep the drawing?", "The sheet is gone when all of you have closed it.", "Keep it|Don't keep|Go on"); if k == 2 || k < 0 || (k == 0 && !save()) { ui.again = true; continue; } }
+            break;
+        }
+        let narrow = ui.w < 660; let bar = narrow ? 88 : 46; let foot = 26;
+        let k = min((ui.w - 16) / (WIDE as f64), (ui.h - bar - foot - 16) / (HIGH as f64)); let w = max(16, (WIDE * k) as i32); let h = max(10, (HIGH * k) as i32);
+        if w != _pic.w || h != _pic.h { if _pic.px != null { free(_pic.px); } _pic = pict_new(w, h); _k = w / (WIDE as f64); _dirty = rect(0, 0, WIDE, HIGH); }
+        _at = rect((ui.w - w) / 2, bar + (ui.h - bar - foot - h) / 2, w, h);
+        let over = ui.zone(5, _at); let x = max(0, min(WIDE, ((ui.mx - _at.x) / _k) as i32)); let y = max(0, min(HIGH, ((ui.my - _at.y) / _k) as i32));
+        if ui.press && over { begin(x, y); } else if _mine != null && ui.down && ui.active == 5 { on_to(x, y); } if ui.release { _mine = null; }
+        if ui.ctrl('z') { undo(); ui.eat(); } else if ui.ctrl('s') { if !blank() { _then = 1; } ui.eat(); }
+        look();
+        ui.clear(); g.fill(0, bar, ui.w, ui.h - bar - foot, hexc(0xD8CDB8)); g.round(_at.x - 2, _at.y, w + 4, h + 4, 2, with_alpha(hexc(0x2B2420), 40));
+        g.blit(_at.x, _at.y, &_pic, rect(0, 0, w, h)); let old = g.push_clip(_at); let now = time_ms(); var waits = false;
+        for i in 0..5 {
+            let p = &_peers[i]; if !p.here || p.x < 0 || now - p.seen > 4000 { continue; } waits = true;
+            let px = _at.x + p.x * _k; let py = _at.y + p.y * _k; let c = hexc(TINTS[i]); g.disc(px, py, 5, 0xFFFFFFFF); g.disc(px, py, 3.6, c);
+            if p.name.len > 0 { let tw = font(13, Face.Bold).width(p.name); g.round(px as i32 + 8, py as i32 + 4, tw + 12, 18, 9, c); ui.label_in(rect(px as i32 + 8, py as i32 + 4, tw + 12, 18), p.name, font(13, Face.Bold), 0xFFFFFFFF, 1); }
+        }
+        if waits { ui.soon(500); }
+        g.clip = old;
+        g.fill(0, 0, ui.w, bar, C_PANEL); g.fill(0, bar - 1, ui.w, 1, C_LINE); tools(0, narrow);
+        g.fill(0, ui.h - foot, ui.w, foot, C_PANEL); g.fill(0, ui.h - foot, ui.w, 1, C_LINE); people(rect(0, ui.h - foot, ui.w, foot));
+        ui.done();
+        if _then != 0 { let t = _then; _then = 0; ui.eat(); ui.press = false; ui.release = false; if t == 1 { save(); } else { ask_wipe(); } ui.again = true; }
+    }
+    return 0;
+}

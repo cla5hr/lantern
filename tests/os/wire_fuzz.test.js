@@ -73,7 +73,7 @@ var bodies = [];
   h.key('Meta'); await pass(400); h.type('tin can'); await pass(300); h.key('Enter'); await pass(1200); var ends = {}, m, at, round;
   for (round = 0; round < (checked ? 4 : 30) && !crashed(); round++) {
     if (wire.state() !== 7 && !await join()) { check('joined for a match', false, [wire.state(), wire.why()]); break; }
-    you.close(ch.bluster); await pass(100); ch.bluster = you.open('bluster'); await pass(200); h.click(X + 430, Y + 22); await pass(400); say([8]); await pass(1500);
+    you.close(ch.bluster); await pass(100); ch.bluster = you.open('bluster'); await pass(200); h.click(X + 300, Y + 62); await pass(300); h.click(X + 300, Y + 96); await pass(300); say([8, 0]); await pass(1500);
     if (slot('bluster') < 0) { ends.none = (ends.none || 0) + 1; h.key('Escape'); h.key('Enter'); await pass(500); continue; }
     at = { round: 1, next: 0 }; you.send(ch.bluster, new Uint8Array([1, 1])); await pass(100);
     while ((m = you.recv(ch.bluster))) if (m[0] === 2) { at.round = m[1]; at.next = m[2]; }

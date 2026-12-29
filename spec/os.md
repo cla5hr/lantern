@@ -85,12 +85,13 @@ changed on the way, 4 it needs a newer page, 5 it holds too much; 9: this is no 
 0xA1 W chooses: 0 the file, 1 its name, 2 the address that links begin with; 0xA1 R: how many bytes that is. 0xA2 W address of
 `{ptr, position, len}`: copy a part of it. 0xA3 W 1 asks the user, outside of the machine, whether to keep the file; 0xA3 R: 1 if somebody can be asked.
 
-**The other Lantern** (section 8). 0xB0 R: how it stands (`WireIs`: 0 there is no wire here, 1 nothing yet, 2 making an invitation, 3 the link is ready, 4 making an
-answer, 5 the code is ready, 6 joining, 7 joined, 8 ended), 0xB1 R: why it ended (`WireWhy`), 0xB2 R: `WireFlag`, 0xB3 R: milliseconds there and back. 0xB0 W: 1 invite in the
-same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up. 0xB4 R: bytes of the link or code to pass on, 0xB4 W
-address of `{ptr, position, len}`: copy a part of it. 0xB1 W address of `{ptr, len}`: a text that was pasted. 0xB5 W address of `{ptr, len}`: open the channel of that name. 0xB6 W chooses
-a channel 0–7; for that one 0xB7 R: bytes of the next message, -1 none; 0xB7 W address of `{ptr, room}`: take it; 0xB8 R: 1 if it is open over there, too; 0xB8 W address of
-`{ptr, len}`: send. 0xB9 W closes the channel of that number. 0xB5 R: how the last of these went. 0xB6 R: bits of the channels with news, 256 = 0xB0 to 0xB4 changed; reading acknowledges the interrupt (bit 4).
+**The other Lanterns** (section 8). Up to five others can be there, person 0 to 4, each with eight channels; a channel's number is person × 8 + 0 to 7. 0xB0 R: how it stands (`WireIs`: 0 there is no wire here, 1 nothing yet, 2 making an invitation, 3 the link is ready, 4 making an
+answer, 5 the code is ready, 6 joining, 7 joined, 8 ended), 0xB1 R: why it ended (`WireWhy`), 0xB2 R: `WireFlag`, 0xB3 R: milliseconds there and back, for person 0. 0xB0 W: 1 invite in the
+same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up, 6 call off only what was begun last, from 16 on: the end with person 0, 1, … 0xB4 R: bytes of the link or code to pass on, 0xB4 W
+address of `{ptr, position, len}`: copy a part of it. 0xB1 W address of `{ptr, len}`: a text that was pasted. 0xB5 W address of `{ptr, len, person}`: open the channel of that name. 0xB6 W chooses
+a channel 0–39; for that one 0xB7 R: bytes of the next message, -1 none; 0xB7 W address of `{ptr, room}`: take it; 0xB8 R: 1 if it is open over there, too; 0xB8 W address of
+`{ptr, len}`: send. 0xB9 W closes the channel of that number. 0xB5 R: how the last of these went. 0xB6 R: what has news, one after the other: channel + 2, 1 = how it stands, 0 = nothing more, and the interrupt (bit 4) is over.
+0xBA W address of `{person, then room for state, why, flags, ms there and back, serial number}`: fills in the rest.
 
 ## 2. Program files (`.lx`)
 
@@ -192,15 +193,16 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 76 | `link_info(out: *LinkInfo)` | the file in the address of the page, `{state, size, bytes of its name}` → `LinkIs` (port 0xA0) |
 | 77 | `link_read(what, at, buf, len)` | 0 that file, 1 its name, 2 the address for links, from byte `at` → bytes |
 | 78 | `link_ask()` | asks the user whether to keep that file; the answer never comes in here. -12: this is no visit |
-| 80 | `wire_state(out: *WireInfo)` | the other Lantern: `{state, why, flags, rtt, bytes of the link or code}` → state (`WireIs`). Who asked once gets WIRE with x = -1 when it changes |
-| 81 | `wire_do(what)` / `wire_do(0, ptr, len)` | `WireDo`: 1 invite in the same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up → state; 0: a text that was pasted → `WireTook`: 1 an invitation, 2 the answer, below 0 what is wrong with it |
+| 80 | `wire_state(out: *WireInfo)` | the other Lanterns, all together: `{state, why, flags, rtt, bytes of the link or code}` → state (`WireIs`). Who asked once gets WIRE with x = -1 when it changes |
+| 81 | `wire_do(what)` / `wire_do(0, ptr, len)` | `WireDo`: 1 invite in the same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up, 6 call off what was begun last, 16 + n the end with person n → state; 0: a text that was pasted → `WireTook`: 1 an invitation, 2 the answer, below 0 what is wrong with it |
 | 82 | `wire_text(at, buf, len)` | the link or code to pass on, from byte `at` → bytes |
-| 83 | `wire_open(name, len)` | a channel; 1 to 16 of a–z, 0–9 and - → its number. -3 = a program here has it open, -9 = all eight are, -12 = no wire here |
+| 83 | `wire_open(name, len, who)` | a channel to person 0–4, whether somebody is there or not; 1 to 16 of a–z, 0–9 and - → its number. -3 = a program here has it open, -9 = all eight are, -12 = no wire here |
 | 84 | `wire_close(ch)` | the end of a program closes its channels |
 | 85 | `wire_send(ch, ptr, len)` | a message of up to 16,384 bytes, whole or not at all. -11 = too much is on its way (WIRE tells when to go on), -10 = nobody has it open over there |
 | 86 | `wire_recv(ch, buf, max)` | the next message → its length. -11 = none, -10 = none, and nobody has it open over there, -4 = it is larger than `max` and stays |
 | 87 | `wire_peer(ch)` | 1: a program over there has it open, too |
 | 88 | `win_pad(id, list: []PadKey)` | up to 16 places in the window that are keys for fingers while it is in front; none takes them away. `ui.pad` in `lib/ui.tlw` draws such buttons |
+| 89 | `wire_who(who, out: *WirePerson)` | about person 0–4: `{state, why, flags, ms there and back, serial}` → state: 7 is there, 8 not any more. The serial number changes when it is somebody else |
 
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
@@ -285,7 +287,7 @@ file". That needs a real click there. It hands over the text of the link, nothin
 through the page's `sessionStorage` to the one that starts next. There the link is checked again, its name is cleaned (no path, no invisible letters, not hidden,
 at most 55 bytes, never `.lx`), and it goes to `/home/Downloads` beside what is there. It is not started. `tests/host/visit.test.js` lets a ROM try all ports of a visit.
 
-## 8. Two Lanterns on a wire
+## 8. Lanterns on a wire
 
 Two people, each with a Lantern in a browser, are joined by a WebRTC data channel: straight from browser to browser, encrypted by them. No server of ours takes part. The two short
 texts that the browsers need to find each other are carried by the people: a link one way, a code the other. `host/wire.js` does all this; the program `Tin Can` puts it into words.
@@ -298,13 +300,20 @@ What browsers write for each other (SDP) is pages long; everything else in it is
 anything. "Over the internet" lets the browser ask two public servers (STUN: `stun.l.google.com:19302`, `stun.cloudflare.com:3478`) how its address looks from outside; they get nothing else. There is no
 relay, so some pairs of networks can't be joined. Before a choice was made not even the browser's part for it is created. In a visit (section 7) there is no wire at all.
 
+**More than two.** Who invites can invite again, each friend with an own link, up to five. That one is in the middle and has a data channel with each; the others have only the one with the middle, whose page
+passes on what they send each other. For programs there is no difference: `wire_who` tells of five persons, and each has channels. For a guest, person 0 is the one in the middle, who alone can invite. When the middle
+hangs up, it is over for all. The page in the middle could read what it passes on, and nobody else can.
+
 **Frames** on the data channel begin with their kind: 0 HELLO (`LW`, version), 1 OPEN (channel, counter, name), 2 CLOSE (channel, counter), 3 DATA (channel, counter, message), 4 CREDIT (channel,
-counter, bytes read so far), 5 PING and 6 PONG (4 bytes), 7 BYE. A channel works when both sides have opened the name; the numbers may differ. 131,072 bytes may be on their way in a channel, a message counts
+counter, bytes read so far), 5 PING and 6 PONG (4 bytes), 7 BYE, 8 GROUP (from the middle: your number, then the numbers of the other guests; again after each change), 9 VIA (a guest's number, then a frame of kind 1 to 7: from a guest to be passed on
+to that one, from the middle passed on from that one). A number is given again only after 255 others. A channel works when both sides have opened the name; the numbers may differ. 131,072 bytes may be on their way in a channel, a message counts
 for 8 more than it has, and only reading makes room: a slow program slows the other side down, and nobody can fill the other's memory. A frame that breaks these rules, or more than 4,000 in a
-second, ends the connection; so do 20 seconds in which the browsers don't hear each other.
+second, ends the connection; so do 20 seconds in which the browsers don't hear each other. A guest who breaks them towards another guest is not heard by that one any more; one who sends more than the middle can pass on is shown out.
 
 **The other side is a stranger.** `lib/wire.tlw` has what programs need for that: `WireMsg` reads a message and never past its end, `wire_clean` makes a text of one line without invisible or
-turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`. Tin Can writes a file only after a yes, beside what is in `/home/Downloads`, up to 16 MB if there is room, and doesn't open it.
+turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`. A program that keeps something about a person looks at the serial number, too. Tin Can writes a file only after a yes, beside what is in `/home/Downloads`, up to 16 MB if there is room, and doesn't open it.
+
+**The sheet** (`apps/slate.tlw`) is drawn on by all: each stroke has an author, a number and a counted time, and everybody sorts by these, so that all see the same, whatever comes first.
 
 **Games** use `lib/pair.tlw`: both sides run the same steps, and only keys are sent. A key counts some steps later (3 to 18 of 1/60 s, by the length of the way), a side that has not heard the
 other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster is the example. The tests join whole machines: `tests/os/wire*.test.js`,

@@ -92,7 +92,7 @@ async function hostile() {
   var kinds = {}, rounds = 0, n, i, air, p, a, b, dc, c, m, most = 0, t;
   async function victim() { air = new F.Air({ latency: 1 }); p = pair(air, 'chrome', 'chrome'); a = p[0]; b = p[1]; c = a.open('chat'); a.open('files'); await join(air, a, b, false); dc = air.peers[1].dc; air.peers[1].dc.onmessage = function () { }; }
   function put(l) { dc.send(new Uint8Array(l).buffer); }
-  var bad1 = [['a letter', function () { dc.send('hello'); }], ['nothing', function () { put([]); }], ['too long', function () { dc.send(new Uint8Array(16388).buffer); }], ['another kind', function () { put([9, 1, 1]); }], ['a second hello', function () { put([0, 76, 87, 1]); }], ['a channel beyond the last', function () { put([1, 8, 0, 97]); }], ['a bad name', function () { put([1, 0, 0, 46, 46, 47]); }], ['no name', function () { put([1, 0, 0]); }], ['opened twice', function () { put([1, 0, 0, 97]); put([1, 0, 1, 98]); }], ['one name twice', function () { put([1, 0, 0, 97]); put([1, 1, 1, 97]); }], ['closing what isn\'t open', function () { put([2, 5, 0]); }], ['a short ping', function () { put([5, 1]); }], ['credit for more than was sent', function () { put([1, 0, 0, 99, 104, 97, 116]); put([4, c, 1, 200, 0, 0, 0]); }], ['more than there is room for', function () { put([1, 0, 0, 99, 104, 97, 116]); m = new Uint8Array(16387); m[0] = 3; m[1] = c; m[2] = 1; for (var k = 0; k < 9; k++) dc.send(m.buffer); }], ['empty messages without end', function () { put([1, 0, 0, 99, 104, 97, 116]); for (var k = 0; k < 17000; k++) put([3, c, 1]); }], ['too many a second', function () { for (var k = 0; k < 4100; k++) put([6, 0, 0, 0, 0]); }], ['data for a channel he doesn\'t have', function () { put([3, c, 1, 5]); }]];
+  var bad1 = [['a letter', function () { dc.send('hello'); }], ['nothing', function () { put([]); }], ['too long', function () { dc.send(new Uint8Array(16388).buffer); }], ['another kind', function () { put([10, 1, 1]); }], ['a group that nobody asked for', function () { put([8, 1, 2]); }], ['something to pass on that can\'t be', function () { put([9, 1, 8, 1]); }], ['nothing to pass on', function () { put([9, 1]); }], ['a second hello', function () { put([0, 76, 87, 1]); }], ['a channel beyond the last', function () { put([1, 8, 0, 97]); }], ['a bad name', function () { put([1, 0, 0, 46, 46, 47]); }], ['no name', function () { put([1, 0, 0]); }], ['opened twice', function () { put([1, 0, 0, 97]); put([1, 0, 1, 98]); }], ['one name twice', function () { put([1, 0, 0, 97]); put([1, 1, 1, 97]); }], ['closing what isn\'t open', function () { put([2, 5, 0]); }], ['a short ping', function () { put([5, 1]); }], ['credit for more than was sent', function () { put([1, 0, 0, 99, 104, 97, 116]); put([4, c, 1, 200, 0, 0, 0]); }], ['more than there is room for', function () { put([1, 0, 0, 99, 104, 97, 116]); m = new Uint8Array(16387); m[0] = 3; m[1] = c; m[2] = 1; for (var k = 0; k < 9; k++) dc.send(m.buffer); }], ['empty messages without end', function () { put([1, 0, 0, 99, 104, 97, 116]); for (var k = 0; k < 17000; k++) put([3, c, 1]); }], ['too many a second', function () { for (var k = 0; k < 4100; k++) put([6, 0, 0, 0, 0]); }], ['data for a channel he doesn\'t have', function () { put([3, c, 1, 5]); }]];
   for (t of bad1) { await victim(); t[1](); await air.pass(50); check('hostile: ' + t[0], a.state() === 8 && a.why() === W.WHY.RULES && a.peer(c) === 0, [a.state(), a.why()]); }
   await victim(); put([7, 0]); await air.pass(50); check('goodbye', a.state() === 8 && a.why() === 2);
   // another version
@@ -111,8 +111,68 @@ async function hostile() {
   }
   check('fuzz: memory stays small', most <= 2 * 131072 + 1000, most); check('fuzz: the rules were broken, and kept', kinds['8:6'] > 50 && rounds > 3000, kinds); return rounds;
 }
+// More than two: one invites, and is in the middle.
+function all(l) { return l.every(function (x) { return x; }); }
+function text(s) { return new Uint8Array(Buffer.from(s)); }
+function heard(w, c) { return drain(w, c).map(function (b) { return Buffer.from(b).toString(); }).join('|'); }
+function people(w) { for (var i = 0, l = []; i < W.PEOPLE; i++) if (w.who(i)[0] === 7) l.push(i); return l; }
+async function party(n, latency) { // n Lanterns, all with "chat" open to everybody
+  var air = new F.Air({ latency: latency || 20 }), styles = ['chrome', 'firefox', 'safari', 'chrome', 'firefox', 'safari', 'chrome'], l = [], i, k, r;
+  for (i = 0; i < n; i++) { l.push(W.create(air.cfg(styles[i]))); for (k = 0; k < W.PEOPLE; k++) if (l[i].open('chat', k) !== k * 8) check('a channel for each', false, [i, k]); }
+  for (i = 1; i < n; i++) { r = await join(air, l[0], l[i], i % 2 === 0); if (r) check('party: ' + i + ' joins', false, r); }
+  await air.pass(300); return { air: air, l: l };
+}
+async function group() {
+  var p = await party(4), air = p.air, l = p.l, a = l[0], b = l[1], c = l[2], d = l[3], e, i, k, n, m, r, was, sent;
+  check('four: everybody sees everybody', all(l.map(function (w) { return people(w).length === 3; })), l.map(people)); check('four: and has the channel', all(l.map(function (w) { return w.peer(0) + w.peer(8) + w.peer(16) === 3 && w.peer(24) === 0; })));
+  check('guests know that they are guests', all([b, c, d].map(function (w) { return (w.flags() & 64) !== 0; })) && !(a.flags() & 64)); check('who is passed on is known', b.who(0)[2] === 0 && b.who(1)[2] === 64 && a.who(1)[2] === 0);
+  l.forEach(function (w, i) { for (var k = 0; k < 5; k++) if (w.peer(k * 8)) w.send(k * 8, text('from ' + i)); }); await air.pass(200);
+  r = l.map(function (w) { return [heard(w, 0), heard(w, 8), heard(w, 16)].sort().join(); }); check('each hears the three others', r.join(' ') === 'from 1,from 2,from 3 from 0,from 2,from 3 from 0,from 1,from 3 from 0,from 1,from 2', r);
+  await air.pass(9000); check('how long there and back, also past the middle', Math.abs(b.who(0)[3] - 40) < 5 && Math.abs(b.who(1)[3] - 80) < 5, [b.who(0), b.who(1)]);
+  // from guest to guest: in order, whole, and only as much as is read
+  b.open('files', 1); c.open('files', 1); await air.pass(200); n = 0; while (b.send(9, bytes(16384, n)) > 0) n++; await air.pass(500); check('a guest who doesn\'t read stops the other guest', n === 7 && b.send(9, bytes(16384)) === 0, n); check('and nobody else', b.send(8, text('x')) > 0 && b.send(0, text('y')) > 0);
+  await air.pass(200); m = drain(c, 9); check('all of it is there', m.length === 7 && m.every(function (x, i) { return x.length === 16384 && x[77] === i; })); await air.pass(200); check('and there is room again', b.send(9, bytes(16384)) > 0); heard(c, 8); heard(a, 0);
+  sent = []; r = []; for (i = 0; i < 300; i++) { m = bytes(rnd(900)); if (b.send(9, m) > 0) sent.push(m); if (rnd(4) === 0) { await air.pass(rnd(60)); r = r.concat(drain(c, 9)); } } await air.pass(500); r = r.concat(drain(c, 9)).slice(1); check('in order', r.length === sent.length && r.every(function (x, i) { return Buffer.compare(Buffer.from(x), Buffer.from(sent[i])) === 0; }), [r.length, sent.length]);
+  // who may invite, and how many there can be
+  b.act(1); await air.pass(3000); check('a guest can\'t invite', b.state() === 7 && b.text() === ''); was = c.who(1)[4];
+  for (i = 4; i < 6; i++) { e = W.create(air.cfg('chrome')); for (k = 0; k < 5; k++) e.open('chat', k); l.push(e); r = await join(air, a, e, false); check('one more', !r, r); }
+  await air.pass(300); check('six', all(l.map(function (w) { return people(w).length === 5; })), l.map(people)); check('no more than that', (a.flags() & 128) !== 0); a.act(1); await air.pass(3000); check('and no invitation either', a.state() === 7 && a.text() === '');
+  // one leaves, somebody else comes: the place is the same, the person isn't
+  i = 5; c.send(8, text('last words')); c.hangUp(); await air.pass(300); check('one leaves: all know', all([a, b, d, l[4], l[5]].map(function (w) { return people(w).length === 4; })) && c.state() === 8 && people(c).length === 0, l.map(people)); check('what it said is still there', heard(b, 8) === 'last words'); check('and why', b.who(1)[0] === 8 && b.who(1)[1] === W.WHY.LEFT);
+  was = b.who(1)[4]; e = W.create(air.cfg('safari')); for (k = 0; k < 5; k++) e.open('chat', k); a.act(1); await air.pass(3000); check('an invitation while others are there', a.state() === 3 && people(a).length === 4 && a.send(0, text('hm')) > 0); a.act(6); check('called off: the others stay', a.state() === 7 && people(a).length === 4);
+  r = await join(air, a, e, true); await air.pass(300); check('somebody else in that place', !r && b.who(1)[0] === 7 && b.who(1)[4] !== was && b.peer(8) === 1 && b.next(8) === -1, [r, b.who(1), was]); e.send(0, text('new here')); await air.pass(200); check('is heard', all([0, 1, 2, 3, 4].map(function (k) { return heard(a, k * 8) === (k === 1 ? 'new here' : ''); })));
+  // an invitation that leads to nothing doesn't disturb the others
+  a.act(16 + 1); await air.pass(300); check('shown out by the one in the middle', e.state() === 8 && e.why() === W.WHY.LEFT && people(a).length === 4 && people(b).length === 4); air.o.joined = false; r = await join(air, a, e, false); await air.pass(45000); check('no way to a sixth: the others stay', a.state() === 7 && people(a).length === 4 && a.who(1)[0] === 8 && a.who(1)[1] === W.WHY.NO_WAY, [a.state(), a.who(1)]); air.o.joined = true;
+  // not to be heard any more
+  b.act(16 + 2); await air.pass(200); check('one guest doesn\'t want another one', b.who(2)[0] === 8 && people(b).length === 3 && people(d).length === 3 && people(a).length === 4, [people(b), people(d)]);
+  a.hangUp(); await air.pass(300); check('the one in the middle leaves: it is over for all', all([b, d, l[4], l[5]].map(function (w) { return w.state() === 8 && w.why() === W.WHY.LEFT && people(w).length === 0; })), l.map(function (w) { return [w.state(), w.why()]; }));
+  b.act(1); await air.pass(3000); check('a guest from before can invite now', b.state() === 3); b.act(5); r = await join(air, d, b, false); await air.pass(200); check('and the other way round', !r && people(d).join() === '0' && people(b).join() === '0' && (b.flags() & 64) !== 0 && !(d.flags() & 64), [r, people(d), people(b)]);
+}
+// One guest is a stranger's program, and sends the others what it likes, past the middle.
+async function rude() {
+  var n, i, k, p, l, dc, m, t, ends = 0, sent = 0, muted = 0, ok = true;
+  for (n = 0; n < 160; n++) {
+    p = await party(4, 1); l = p.l; dc = p.air.peers[1].dc; p.air.peers[1].dc.onmessage = function () { };
+    for (i = 0; i < 80 && !dc.pc.closed; i++) { m = [9, rnd(5), rnd(30) ? 1 + rnd(7) : rnd(256), rnd(9), rnd(3)]; for (t = rnd(12) ? rnd(9) : rnd(9000); t > 0; t--) m.push(rnd(3) ? 97 + rnd(26) : rnd(256)); try { dc.send(new Uint8Array(m).buffer); sent++; } catch (e) { break; } if (rnd(5) === 0) await p.air.pass(2); }
+    await p.air.pass(20); if (l[0].who(0)[0] === 8) ends++; if (l[2].who(1)[0] === 8) muted++;
+    // the three others notice nothing
+    k = l[2].who(1)[0] === 7 && l[2].who(2)[0] !== 7 ? 1 : 2; for (i = 1; i < 5; i++) if (l[2].who(i)[0] === 7 && l[2].peer(i * 8)) l[2].send(i * 8, text('still here')); l[2].send(0, text('still here')); l[3].send(0, text('still here')); await p.air.pass(20);
+    if (heard(l[0], 8) !== 'still here' || heard(l[0], 16) !== 'still here' || l[2].state() !== 7 || l[3].state() !== 7 || [8, 16, 24].map(function (c) { return heard(l[3], c); }).join().indexOf('still here') < 0) ok = false;
+  }
+  check('rude: the others go on', ok); check('rude: such a guest is not heard any more, or shown out', ends > 20 && muted > 60, [ends, muted]);
+  // too much at once: the middle doesn't keep it
+  p = await party(3, 1); l = p.l; dc = p.air.peers[1].dc; Object.defineProperty(p.air.peers[2].dc, 'bufferedAmount', { value: 3500000 }); dc.send(new Uint8Array([9, 2, 3, 0, 1, 9]).buffer); await p.air.pass(20); check('rude: a full line to one is the end for the other', l[0].who(0)[0] === 8 && l[0].who(0)[1] === W.WHY.RULES && l[0].who(1)[0] === 7, [l[0].who(0), l[0].who(1)]);
+  // the one in the middle is the stranger
+  for (t of [[8], [8, 0], [8, 1, 1], [8, 1, 2, 2], [8, 1, 0], [8, 1, 2, 3, 4, 5, 6]]) { p = await party(2, 1); p.air.peers[0].dc.send(new Uint8Array(t).buffer); await p.air.pass(20); check('a group that can\'t be: ' + t, p.l[1].state() === 8 && p.l[1].why() === W.WHY.RULES, [p.l[1].state(), p.l[1].why()]); }
+  for (n = 0; n < 150; n++) {
+    p = await party(2, 1); l = p.l[1]; dc = p.air.peers[0].dc;
+    for (i = 0; i < 100 && l.state() === 7; i++) { m = rnd(6) ? [9, 1 + rnd(5), rnd(30) ? 1 + rnd(7) : rnd(256), rnd(9), rnd(3)] : [8, 1]; if (m[0] === 8) for (k = 2; k < 6; k++) { if (rnd(2)) m.push(k); } else for (t = rnd(9); t > 0; t--) m.push(97 + rnd(26)); dc.send(new Uint8Array(m).buffer); sent++; if (rnd(4) === 0) await p.air.pass(2); if (rnd(20) === 0) for (k = 0; k < 5; k++) { drain(l, k * 8); l.send(k * 8, bytes(20)); } }
+    await p.air.pass(10); if (l.state() !== 7 && l.state() !== 8) check('rude middle: state', false, l.state()); l.hangUp(); l.act(1); await p.air.pass(3000); if (l.state() !== 3) check('rude middle: usable afterwards', false, l.state());
+  }
+  return sent;
+}
 (async function () {
-  var n = 0; try { await meet(); await talk(); n = await hostile(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
+  var n = 0; try { await meet(); await talk(); await group(); n = await hostile() + await rude(); } catch (e) { bad++; console.log('FAIL ' + (e && e.stack || e)); }
   console.log('the wire: ' + good + ' of ' + (good + bad) + ' checks passed; ' + n + ' hostile messages');
   process.exit(bad ? 1 : 0);
 })();

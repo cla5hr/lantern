@@ -36,8 +36,8 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * **Open such a link,** and you are a visitor: a strip at the top of the page says so. The Lantern below it is an empty one, not yours. You can read what was sent, run it, and
   "Keep the file" puts it into Downloads in your own Lantern. Nothing is started unless you say so.
 * **Join a friend's Lantern:** open Tin Can and choose "Invite somebody in the same house" (you share one Wi-Fi) or "somewhere else". You get a link; send it by mail or chat. Your friend
-  opens it, says "Join", and gets a code to send back to you; paste it into Tin Can, and you are joined. Now you can write, send files up to 16 MB, and press "Play" for a match of
-  Bluster. The two browsers talk directly: no account, no server in between, nothing is kept. Both pages have to stay open. If your friend has Lantern open already, the link can be pasted into Tin Can there.
+  opens it, says "Join", and gets a code to send back to you; paste it into Tin Can, and you are joined. Now you can write, send files up to 16 MB, draw on one sheet, and play
+  against each other. Whoever invited can invite up to four more, each with a link of their own; then everybody hears everybody, through the browser of the one in the middle. No account, no server in between, nothing is kept. Both pages have to stay open. If your friend has Lantern open already, the link can be pasted into Tin Can there.
 * Moth starts at Wickfinder, the search page of the built-in internet. Alt+T, Alt+W and Alt+N open and close tabs and windows:
   the usual Ctrl+T, Ctrl+W and Ctrl+N belong to the browser around it, and Ctrl+W closes the whole computer.
 * **The computer inside the computer:** open `lantern.example` in Moth and press "Switch on the one inside". Moth loads the page

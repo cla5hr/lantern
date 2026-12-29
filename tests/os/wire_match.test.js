@@ -2,7 +2,7 @@
 // A whole match of Bluster between two Lanterns: asked and taken back, asked by both in the same moment, played to its end over a line
 // that is sometimes slow, and played again.    [-v] [--shots DIR]
 var fs = require('fs'), path = require('path'), K = require('./kernel_host.js'), W = require('../../host/wire.js'), F = require('../host/fake_rtc.js');
-var arg = process.argv.slice(2), verbose = arg.indexOf('-v') >= 0, dir = arg.indexOf('--shots') >= 0 ? arg[arg.indexOf('--shots') + 1] : null, good = 0, bad = 0, shots = 0, WD = 640, HT = 480, X = (WD - 560) / 2;
+var arg = process.argv.slice(2), verbose = arg.indexOf('-v') >= 0, dir = arg.indexOf('--shots') >= 0 ? arg[arg.indexOf('--shots') + 1] : null, good = 0, bad = 0, shots = 0, WD = 640, HT = 480, X = 0;
 var P = {}, files = {}; ['desktop', 'tincan', 'notice'].forEach(function (a) { P['apps/' + a + '.lx'] = 'apps/' + a + '.tlw'; }); P['apps/bluster.lx'] = 'apps/bluster/main.tlw'; ['apps.txt', 'games.txt'].forEach(function (f) { files['share/' + f] = fs.readFileSync(path.join(__dirname, '../../share', f)); });
 function check(what, ok, more) { if (ok) good++; else bad++; if (!ok || verbose) console.log((ok ? 'ok   ' : 'FAIL ') + what + (ok || more === undefined ? '' : ': ' + JSON.stringify(more).slice(0, 400))); }
 var air = new F.Air({ latency: 60 }), a = boot('a', 'chrome'), b = boot('b', 'safari'), all = [a, b];
@@ -15,11 +15,11 @@ function card(h) { return [[320, 240], [500, 200], [130, 240]].every(function (p
   var n, seed = 3, keys = [258, 259, 32, 32]; function rnd(m) { seed = Math.imul(seed, 1103515245) + 12345 | 0; return (seed >>> 8) % m; }
   await pass(1500, 20); all.forEach(function (h) { h.key('Escape'); h.key('Meta'); }); await pass(400); all.forEach(function (h) { h.type('tin can'); }); await pass(300); all.forEach(function (h) { h.key('Enter'); }); await pass(1200);
   a.wire.act(1); await pass(3000, 20); b.wire.take(a.wire.text()); b.wire.act(3); await pass(3000, 20); a.wire.take(b.wire.text()); await pass(1500); check('joined', a.wire.state() === 7 && b.wire.state() === 7, [a.wire.state(), b.wire.state()]);
-  shot('joined'); function play(h) { h.click(X + 430, 54); }
+  shot('joined'); function play(h) { h.click(X + (h === a ? 300 : 202), 94); h.wait(30); h.key('ArrowDown'); h.key('Enter'); }
   // asked, and taken back
   play(a); await pass(500); shot('asked'); check('nothing is started by being asked', slot(a) < 0 && slot(b) < 0);
-  a.click(X + 500, 156); await pass(300); shot('taken-back');
-  b.click(X + 285, 156); await pass(500); check('taken back: a yes that comes too late starts nothing', slot(a) < 0 && slot(b) < 0);
+  a.click(X + 576, 211); await pass(300); shot('taken-back');
+  b.click(X + 286, 211); await pass(500); check('taken back: a yes that comes too late starts nothing', slot(a) < 0 && slot(b) < 0);
   // both ask before they hear of each other
   play(a); play(b); await pass(2500); shot('both'); check('both at once: one match', slot(a) >= 0 && slot(b) >= 0, [slot(a), slot(b)]);
   for (n = 0; n < 1500; n++) { // until the end

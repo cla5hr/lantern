@@ -37,16 +37,16 @@ async function open(h, name) { h.key('Meta'); await pass(400); h.type(name); awa
   // ---- writing ----
   a.type('Hello Jonas!\n'); b.type('Hello Mira, this is a longer one, so that the lines have to break somewhere, and they should do that nicely.\n'); await pass(800); shot('chat');
   // ---- a file ----
-  async function send(name) { await press(a, 364, 22, 500); a.type('/home/Downloads/' + name); a.key('Enter'); await pass(500); }
+  async function send(name) { await press(a, 144, 62, 500); a.type('/home/Downloads/' + name); a.key('Enter'); await pass(500); }
   await send('letter.txt'); shot('offered'); check('nothing is written before the yes', !Object.keys(disk(b).files).some(function (k) { return /Downloads/.test(k); }));
-  check('take it', await seek(b, 262, 80, 500, function () { return !!disk(b).files['/home/Downloads/letter.txt']; })); await pass(500); f = disk(b).files['/home/Downloads/letter.txt']; check('a small file arrives', String(f) === 'Dear friend', String(f)); shot('small');
+  check('take it', await seek(b, 262, 100, 500, function () { return !!disk(b).files['/home/Downloads/letter.txt']; })); await pass(500); f = disk(b).files['/home/Downloads/letter.txt']; check('a small file arrives', String(f) === 'Dear friend', String(f)); shot('small');
   await send('big.bin'); await seek(b, 262, 120, 500, function () { return air.peers[0].dc.bytes > 60000; }); shot('going'); a.type('Still here while it goes\n');
   for (i = 0; i < 40 && !disk(b).files['/home/Downloads/big.bin']; i++) await pass(250); f = disk(b).files['/home/Downloads/big.bin']; check('a large file arrives whole', f && Buffer.compare(f, big) === 0, f && f.length); await pass(400); shot('arrived');
   await send('letter.txt'); await seek(b, 262, 200, 520, function () { return !!disk(b).files['/home/Downloads/letter 2.txt']; }); check('the same name again: beside it', !!disk(b).files['/home/Downloads/letter 2.txt'], Object.keys(disk(b).files).filter(function (k) { return /Down/.test(k); }));
   check('no leftovers', !Object.keys(disk(b).files).some(function (k) { return /\.part/.test(k); }));
 
   // ---- a match ----
-  await press(a, 430, 22, 500); shot('asks'); check('a match', await seek(b, 262, 200, 520, function () { return slot(b) >= 0; })); await pass(3000); shot('match');
+  await press(a, 300, 62, 500); await press(a, 300, 96, 500); shot('asks'); check('a match', await seek(b, 262, 200, 520, function () { return slot(b) >= 0; })); await pass(3000); shot('match');
   var keys = [258, 259, 32], seed = 11, was; function rnd(k) { seed = Math.imul(seed, 1103515245) + 12345 | 0; return (seed >>> 8) % k; }
   function finger(h) { h.m.send(rnd(2) ? 1 : 2, keys[rnd(3)], 0, 0); }
   function pond(h) { var l = [], x, y; for (y = 200; y < 560; y += 7) for (x = 60; x < 960; x += 7) l.push(h.pixel(x, y)); return l; }
