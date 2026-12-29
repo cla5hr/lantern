@@ -1,10 +1,20 @@
 # Status
 
-Updated 2026-12-29.
+Updated 2026-12-30.
 
 ## In short
 - Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 29 December: `node tests/run.js`, 146 of 146 test programs in 746 s, on a computer that was busy with other things.
-- Not tried: sound by ear, a real phone, a real Safari, two Lanterns in two different networks, the chip on a board.
+- Not tried: sound by ear, a real phone (neither the page nor the Android app), a real game controller, a real Safari, two Lanterns in two different networks, the chip on a board.
+
+## Version 1.3 (30 December): an app, six carts, controllers, search, wastebasket, colours
+- **App** (`docs/phone.md`). The web site can be installed (`tools/site.js`, `phone/sw.js`); in Chrome 159 it counts as installable and starts without a network. The Android app (`tools/apk.js`, `phone/app.smali`, `tools/dex.js`) is made without Android's tools and was
+  checked by a second reader, a type check of every instruction, a table of Android's calls and a stand-in for Android. **No Android has seen it yet.** The real key is made by the owner, once: `node tools/apk.js --new-key FILE`.
+- **Switchback** has twelve roads and a race for up to six (`apps/switchback/crowd.tlw`, `spec/os.md`): nobody waits, each side decides about its own cart. Tried with six machines in one test, not between six people.
+- **Controllers** (`os/joy.tlw`, calls 96 and 97, input event 12): a pointer everywhere, keys in games (`gm.buttons`). Tried with a made-up controller in Chrome; browsers give the buttons of Xbox and PlayStation controllers the same numbers ("standard mapping"), others may be mixed up.
+- **Search** (`lib/finder.tlw`): Ctrl+Space, or typing on the empty desktop. Names at once, then texts and pages some milliseconds at a time.
+- **Wastebasket and Ctrl+Z** in Files (`lib/basket.tlw`). What is thrown away moves as a whole, takes no more room, and goes after 30 days. `rm` in the terminal still deletes for good.
+- **Colours** (`lib/theme.tlw`, call 95): eight sets, own ones, dark in the evening; Moth tells pages (`prefers-color-scheme`). Six wallpapers that move (`lib/wallmove.tlw`): 2 to 4 % of one core in Chrome, nothing while a window covers them.
+- Found while reading it once more: a replaced file could get lost when the disk was nearly full (`tests/os/apps_full.test.js`).
 
 ## Version 1.2 (29 December): fingers, six people, chess, Linux, 3D, Python
 - **Fingers.** A finger scrolls, a long press is the right button, games show buttons (`win_pad`, call 88), several fingers at once. Seen in Chrome, Firefox 162 and WebKit (test builds for Windows) in five sizes from a phone held

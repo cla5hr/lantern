@@ -98,6 +98,18 @@ Clocks don't help, since no two computers agree on the time. But nobody needs to
 
 The trick is old and famous, and big companies use it to keep computers on three continents in agreement. It's called a *logical clock*: a clock that doesn't know what time it is, only what came after what.
 
+## Six on one mountain
+
+![coldfire w=74](Cold Fire, one of the twelve roads in Switchback.)
+
+Bluster, the duel, sends only the keys, and each side waits until it knows the other's. With two that's fine. With six, everybody would wait for the slowest line of all, sixty times a second, and the race would stutter for all as soon as somebody's Wi-Fi hiccups.
+
+So in Switchback nobody waits. Each Lantern works out the whole race, with all the carts, but only one of them counts: your own. Where *you* are, your computer decides. Fifteen times a second it tells the others in thirty bytes: here I am, this fast, and these keys are down.
+
+When this note arrives, it's already old, by a tenth of a second perhaps. At 60 kilometres an hour, Lea's cart has gone nearly two metres since then. So your Lantern doesn't put her where the note says. It puts her there in its thoughts, presses her keys for her, and drives her on to *now*. If she keeps steering as before, that's exactly right. If she has just braked, it's wrong by a hand's breadth, and the next note corrects it, gently enough that you don't see it.
+
+That means there are six slightly different races at the same time, and in each of them somebody is quite sure of having been first. That's why the time at the gate counts, and each measures their own. It isn't perfect. Every fast game that you can play over the internet lives with this, and hides it as well as it can.
+
 ## The other end is a stranger too
 
 Over the string comes what the other side sends, and the other side could be anybody, with a Lantern they've changed. So everything that arrives is treated the way Moth treats web pages. Is the message as long as it says? Does it name a channel that exists? Is it more than we allowed? A text is freed of letters that can't be seen or that reverse the direction of writing. A file name can't contain a path. A file is written only after you've said "Take", and is never opened. Whoever breaks the rules is cut off.

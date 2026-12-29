@@ -69,7 +69,11 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 
 With the keyboard, the mouse, a finger, or an Xbox or PlayStation controller.
 
-<p align="center"><img src="book/img/switchback.png" width="720" alt="Switchback: carts race down a mountain at dusk"><br><b>Switchback</b>: race down a mountain at night. Real 3D, without a graphics card: the processor works out every dot</p>
+<p align="center"><img src="book/img/switchback.png" width="720" alt="Switchback: carts race down a mountain at dusk"><br><b>Switchback</b>: race down a mountain at night, on twelve roads, alone or with up to five friends. Real 3D, without a graphics card: the processor works out every dot</p>
+
+| | |
+|---|---|
+| ![Cold Fire, a road over the glacier](book/img/coldfire.png) | ![Hundred Lights, a town after the rain](book/img/hundred.png) |
 
 | | | |
 |---|---|---|
@@ -110,7 +114,7 @@ where to get it (one free file, 1.5 MB). Drop it on the window, and about a seco
 
 <p align="center"><img src="book/img/sheet.png" width="760" alt="Three people draw on one sheet, each in their own browser"></p>
 
-**Tin Can** connects Lanterns from browser to browser, up to six people: chat, files, one sheet to draw on together, and games against each other. You send a friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
+**Tin Can** connects Lanterns from browser to browser, up to six people: chat, files, one sheet to draw on together, games for two, and a race for all six. You send a friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
 network, your browser asks two public servers how its address looks from outside, and only then. Some networks don't let two computers talk directly; Tin Can says so if that happens.
 
 ## The processor as a chip
