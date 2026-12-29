@@ -26,30 +26,30 @@ click(200, 205); click(563, 470); h.key('Enter'); h.wait(2500 * slow); shot('des
 check('the desktop comes back after it was stopped', h.output.filter(function (l) { return l[0] === '@'; }).length >= 5 && !h.halted && !h.power, true);
 
 start('/sys/apps/settings.lx\n'); h.wait(500 * slow);
-click(270, 220); check('wallpaper', setting('wallpaper'), 'meadow'); shot('meadow');
-click(90, 72); click(510, 195); check('12 hours', setting('clock'), '12'); shot('clock');
+click(270, 220); check('wallpaper', setting('wallpaper'), 'aurora'); shot('aurora');
+click(90, 114); click(510, 195); check('12 hours', setting('clock'), '12'); shot('clock');
 click(390, 195); check('24 hours', setting('clock'), '24');
-click(90, 156); click(208, 310); check('no hello', setting('welcome'), 'off'); shot('about');
-h.wait(300); check('the wallpaper is still kept', setting('wallpaper'), 'meadow');
-click(90, 114); shot('storage');
+click(90, 240); click(208, 310); check('no hello', setting('welcome'), 'off'); shot('about');
+h.wait(300); check('the wallpaper is still kept', setting('wallpaper'), 'aurora');
+click(90, 198); shot('storage');
 // a copy of everything: out and back
 var given = []; h.m.o.onFile = function (n, parts) { given.push([n, Buffer.concat(parts)]); };
 h.m.o.onAsk = function () { h.m.coming = 1; asked++; }; var asked = 0;
 click(270, COPY); shot('copied'); h.key('Enter'); h.wait(300 * slow);
 check('all of /home in one file', given.length + ' ' + (given[0] || [''])[0] + ' ' + (given[0] || ['', ''])[1].slice(0, 2), '1 lantern-home.zip PK');
 function back(data) { click(390, COPY); h.m.coming = 0; h.m.give(Buffer.from('copy.zip'), new Uint8Array(data), -1, -1); h.wait(600 * slow); }
-click(90, 30); click(400, 220); var now = setting('wallpaper'); check('another wallpaper meanwhile', now === 'meadow', false); click(90, 114);
+click(90, 30); click(400, 220); var now = setting('wallpaper'); check('another wallpaper meanwhile', now === 'aurora', false); click(90, 198);
 back(Buffer.from('this is not a copy')); shot('no-copy'); h.key('Enter'); h.wait(300 * slow); check('something else is refused', setting('wallpaper'), now);
 var hurt = Buffer.from(given[0][1]); hurt[60] ^= 1; back(hurt); h.key('Enter'); h.wait(300 * slow); check('so is a damaged copy', setting('wallpaper'), now);
 back(given[0][1]); shot('bring'); h.key('Escape'); h.wait(300 * slow); check('Cancel changes nothing', setting('wallpaper'), now);
 back(given[0][1]); h.key('Tab'); h.key('Enter'); h.wait(600 * slow); shot('added'); h.key('Enter'); h.wait(300 * slow); check('Add changes nothing that is there', setting('wallpaper'), now);
-back(given[0][1]); h.key('Enter'); h.wait(300 * slow); shot('sure'); h.key('Enter'); h.wait(600 * slow); h.key('Enter'); h.wait(300 * slow); check('Replace brings the old state back', [setting('wallpaper'), asked].join(), 'meadow,5');
+back(given[0][1]); h.key('Enter'); h.wait(300 * slow); shot('sure'); h.key('Enter'); h.wait(600 * slow); h.key('Enter'); h.wait(300 * slow); check('Replace brings the old state back', [setting('wallpaper'), asked].join(), 'aurora,5');
 click(240, 455); shot('erase'); h.key('Escape'); h.wait(300 * slow);
-check('Escape erases nothing', [setting('wallpaper'), h.power].join(), 'meadow,');
+check('Escape erases nothing', [setting('wallpaper'), h.power].join(), 'aurora,');
 click(240, 455); h.key('Enter'); h.wait(300 * slow); shot('word'); h.key('Enter'); h.wait(300 * slow); shot('told'); h.key('Enter'); h.wait(300 * slow);
-check('hasty Enter keys erase nothing', [setting('wallpaper'), h.power].join(), 'meadow,');
+check('hasty Enter keys erase nothing', [setting('wallpaper'), h.power].join(), 'aurora,');
 click(240, 455); h.key('Enter'); h.wait(300 * slow); h.type('eras'); h.key('Enter'); h.wait(300 * slow); h.key('Enter'); h.wait(300 * slow);
-check('nor does another word', [setting('wallpaper'), h.power].join(), 'meadow,');
+check('nor does another word', [setting('wallpaper'), h.power].join(), 'aurora,');
 click(240, 455); h.key('Enter'); h.wait(300 * slow); h.type('erase'); h.key('Enter'); h.wait(1500 * slow);
 check('the right word restarts the machine', h.power && h.power[0], 1);
 start('/sys/apps/settings.lx\n'); check('and all is gone', Object.keys(disk()).join(), ''); check('it runs again', count(), '@1 windows, 2 programs');

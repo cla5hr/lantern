@@ -221,6 +221,8 @@ Putting together a million dots takes a few milliseconds. If a cursor blinks som
 
 The same idea, touch only what has changed, returns in the web browser at every step. It's perhaps the most important trick for making things feel fast.
 
+Six of Lantern's wallpapers move, and they live on this trick. In the one with the snow, eighty flakes come down at a time. Painting the whole sky anew for each step would keep the processor busy all day, for a wallpaper. Instead the sky was painted once and put aside. For each step the desktop goes to the places where flakes were, puts the piece of sky back, and paints the flakes a little lower. That takes less than three thousandths of a second. Where a window covers the snow, nothing happens at all.
+
 ## Whose click is it?
 
 The mouse says: "left button, at 712, 340." The window manager goes through the windows from top to bottom and asks: are you there? The first one that says yes gets the click, converted into its own coordinates. For the program, the upper left corner of its window is always 0, 0.
@@ -266,6 +268,16 @@ On a phone there's no mouse, no wheel and no keyboard. There is glass, and there
 The page can't know that, and it doesn't have to. A program tells the system all the time which shape the mouse pointer should have at the moment: an arrow, a hand, a bar for text. Now it can add one thing to that: "here, up and down means pushing." So as soon as a finger comes down, the page already knows what the program would like. If you flick quickly and let go, the page keeps pushing for a moment, a little less each time, like a sheet of paper that slides on across the table.
 
 Games that need keys paint some, and tell the system where they are. That's the one thing where a mouse is poorer than a hand: a mouse is in one place, but two thumbs can walk and jump at the same time.
+
+## Two sticks and a cross
+
+![controllers w=60](Settings shows what a controller says. The arrow to the left and the button B are pressed.)
+
+A **game controller** is even stranger to a computer that was made for a mouse. It has no pointer, it only has two sticks that lean and seventeen buttons. The browser doesn't even say when one of them is pressed: somebody has to ask it, sixty times a second, "how do you stand now?" That's the page's job. It passes the answer on, and the machine decides what it means.
+
+And it means two different things. A game says to the system: in my window the button A is the space bar, and B is the letter Z. From then on the game doesn't have to know that there are controllers in the world. It gets keys, as always. In all other windows the left stick moves the pointer, and A clicks. A page isn't allowed to move the real pointer of your mouse, so Lantern paints one of its own as soon as you touch the stick, and hides it when the real one moves again.
+
+There's one detail you only notice when it's missing. A stick that is let go never comes back exactly to the middle. Without a small dead zone around it the pointer would creep across the screen like a snail, all by itself.
 
 ::: word In one sentence
 Each program paints into its own memory, and the window manager lays these pictures over each other like sheets of paper and passes on the clicks.
@@ -325,7 +337,19 @@ Round things are made by dots that are partly coloured, and Lantern's letters ar
 
 ![files w=78](Files. The side shows the places, the middle what is in them.)
 
-You go through folders, copy, move, rename and delete (it asks first). If you drop files from your real computer onto it, they arrive in this folder; "Save to your own computer" goes the other way. A double click on a zip file unpacks it. The program learned the hard way to be suspicious here: a zip file of a few kilobytes can claim to contain a file of many gigabytes.
+You go through folders, copy, move, rename and delete. Deleting asks nothing, because nothing is lost: the thing goes into the **wastebasket**, a hidden folder that keeps it for thirty days together with a note where it came from. And `Ctrl+Z` takes back the last step, whatever it was. A question before every deletion sounds safer, but after a week everybody answers it without reading. A way back is better than a question.
+
+If you drop files from your real computer onto it, they arrive in this folder; "Save to your own computer" goes the other way. A double click on a zip file unpacks it. The program learned the hard way to be suspicious here: a zip file of a few kilobytes can claim to contain a file of many gigabytes.
+
+## Finding things
+
+![find w=78](Five letters, and everything that has to do with moths: programs, files, and words inside of texts and pages.)
+
+Press Ctrl and the space bar, and type. The launcher looks through the names of all programs, settings and files, and it shows the best ones first: a name that *begins* with your letters is better than one that has them somewhere in the middle, and a short name is better than a long one. That usually takes less than a thousandth of a second. Your finger hasn't left the key yet.
+
+If you type `setitngs`, it finds the settings all the same. Two words count as almost the same if one letter is wrong, missing, too much, or if two letters have changed places. These four cover most of what fingers do wrong.
+
+Then it begins to read. It goes through all your texts, the pages of the built-in internet and the help, a hundred files or so, and looks for the word inside of them. That takes a tenth of a second, and a tenth of a second is long enough to feel sticky. So it reads for five thousandths, looks whether you've typed another letter, and reads on. Work in small bites is a very old recipe against waiting, and you've seen it already: the whole kernel is made that way.
 
 ## Editor
 
@@ -359,9 +383,19 @@ For **undo**, Paint keeps for each step only the piece of the picture that was c
 ## Music box, Monitor, Settings
 
 ![monitor w=46](The Monitor: what is running, and what it costs.)
-![settings w=48](Settings. The seven skies are painted by the machine, not stored.)
+![settings w=48](Settings. The skies are painted by the machine, not stored, and six of them move.)
 
-**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper and the clock and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with friends, **Python** is a language to begin with, and **Burrow** is a small second computer that runs a real Linux. You'll find these three in Part 7.
+**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper, the colours of all windows and the clock, shows what a game controller does, and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with friends, **Python** is a language to begin with, and **Burrow** is a small second computer that runs a real Linux. You'll find these three in Part 7.
+
+## Colours for everybody
+
+![night w=78](The same programs in the colours called Night.)
+
+Where does a window get its colours? In the first versions of Lantern they stood in the library for windows, as fixed numbers: this brown for letters, this cream for paper. Then somebody wants to work in the evening, and the cream shines like a lamp.
+
+Now the kernel keeps a table with forty colours that have names: paper, letters, a line, something that is chosen. Settings can write another table, and every open window gets a letter in its box: *the colours are different now, please paint yourself again.* There are eight tables, five for the day and three for the night.
+
+If you choose **your own**, you only pick two colours: the paper, and one that stands out. The other thirty-eight are calculated. The rule behind that is about reading: letters and paper have to be different enough in *brightness*, not in colour. Red letters on green paper are very different, and nobody can read them. So Lantern works out how bright both look to an eye, and pushes the letters towards black or white until the difference is large enough.
 
 ::: word In one sentence
 Each of these programs is a loop: wait for an event, change something, paint the window.

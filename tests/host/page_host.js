@@ -42,7 +42,7 @@ function Tab(browser, href, session) {
   this.doc = doc;
   var loc = { search: u.search, hash: u.hash, protocol: u.protocol, host: u.host, hostname: u.hostname, pathname: u.pathname, href: href, reload: function () { if (!self.gone) self.gone = loc.href; } };
   this.loc = loc;
-  Object.assign(win, { location: loc, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1, atob: atob, focus: function () { }, addEventListener: E.addEventListener, removeEventListener: E.removeEventListener,
+  Object.assign(win, { requestAnimationFrame: function (f) { timer(f, 16); }, location: loc, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1, atob: atob, focus: function () { }, addEventListener: E.addEventListener, removeEventListener: E.removeEventListener,
     history: { replaceState: function (a, b, to) { loc.href = to; loc.hash = ''; } }, URL: { createObjectURL: function () { reach('download'); return 'blob:'; }, revokeObjectURL: function () { } },
     open: function () { reach('window.open'); return null; } });
   function lazy(o, n, get) { Object.defineProperty(o, n, { get: function () { reach(n); return get(); } }); }
@@ -50,6 +50,7 @@ function Tab(browser, href, session) {
   Object.defineProperty(win, 'sessionStorage', { get: function () { if (browser.without.session) throw new Error('SecurityError'); return storage(self.session, self.touched, 'sessionStorage'); } });
   lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function () { return database(browser); } }; });
   var nav = { clipboard: { writeText: function (t) { reach('clipboard ' + t); return Promise.resolve(); } } };
+  if (browser.sticks) nav.getGamepads = function () { return browser.sticks; };
   lazy(nav, 'locks', function () { return { request: function (n, o, f) { return new Promise(function (yes) { setTimeout(function () { if (browser.held[n]) { f(null); yes(); return; } browser.held[n] = self; Promise.resolve(f({})).then(yes); }, 0); }); } }; });
   function Channel(name) { this.name = name; this.onmessage = null; this.tab = self; browser.ears.push(this); }
   Channel.prototype.postMessage = function (d) { var me = this; d = JSON.parse(JSON.stringify(d)); browser.ears.slice().forEach(function (c) { if (c !== me && c.name === me.name) setTimeout(function () { if (browser.ears.indexOf(c) >= 0 && c.onmessage) c.onmessage({ data: d }); }, 0); }); };

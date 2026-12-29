@@ -139,6 +139,8 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | 69 | `desk_set` | show one of the three workspaces, or put a window there |
 | 72, 73 | `win_zone win_rect` | snap to a half or a quarter; where is it now? |
 | 48, 67 | `screen screen_copy` | how big is the screen? A picture of a part of it |
+| 95 | `theme_get theme_set` | the colours of all windows |
+| 96, 97 | `joy_state win_joy` | how does the game controller stand? Its buttons shall be these keys |
 | 74, 75 | `win_hole outside_name` | the Porthole: show a page from outside, and what it's called |
 
 ## Between programs, and to the outside
@@ -254,7 +256,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 
 ## Everywhere
 
-- **Meta (the key beside Alt), or Alt+F1:** programs and files
+- **Meta (the key beside Alt), Ctrl+Space or Alt+F1:** find programs, files, settings, words in your texts
 - **Alt+Tab:** next window; Ctrl+` where your browser's computer keeps that for itself
 - **Alt+F4:** close the window (on Windows your browser takes this key and closes itself)
 - **Meta and an arrow, or Ctrl+Alt and an arrow:** the window takes half of the screen, a quarter, or all of it
@@ -271,7 +273,8 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 - **Backspace:** one folder up
 - **Alt+Left and Alt+Right:** back and forward
 - **F2:** rename
-- **Delete:** delete, after a question
+- **Delete:** into the wastebasket; with Shift for good, after a question
+- **Ctrl+Z:** take back the last step
 - **Ctrl+C, Ctrl+X, Ctrl+V:** copy, cut, paste
 - **Ctrl+A:** choose everything
 - **Shift+Ctrl+N:** new folder

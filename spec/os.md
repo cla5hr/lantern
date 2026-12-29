@@ -57,6 +57,10 @@ Type 7: the host clipboard changed (read it through
 ports 0x70–0x72). Type 8: the display now has size a × b. Type 9: files from the computer around us
 wait at the ports 0x80–0x86; a, b = where they were dropped, -1, -1 = chosen in a dialog.
 
+Type 12: how a game controller stands: a = its place 0–3 | its make << 4 (1 PlayStation, 2 Nintendo) | 256 if it is there, b = 17 buttons as bits
+(`Btn`) | left trigger << 17 | right trigger << 24, 0–127 each, c = both sticks as four signed bytes, left x, left y, right x, right y. It comes with every change, and about
+60 times a second as long as anything is held or leans.
+
 Key codes: printable keys use the unshifted ASCII code (letters lower case). Others:
 8 backspace, 9 tab, 13 enter, 27 escape, 127 delete, 256 left, 257 right, 258 up, 259 down,
 260 home, 261 end, 262 page up, 263 page down, 264 insert, 265 shift, 266 ctrl, 267 alt,
@@ -181,6 +185,8 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 69 | `desk_set(n, win)` | workspaces 0–2: n -1 asks → the shown one \| their number << 8; n, 0 shows it; n, win takes a window there |
 | 70 | `sound(voice, wave, volume, freq16)` | |
 | 95 | `theme_get(out: *[40]u32)` / `theme_set(t)` | the colours of all windows, places `Tint` in `lib/sys_types.tlw` → 1, or 0 if nobody has chosen any. Setting them sends THEME to every window. `lib/theme.tlw` works them out, the desktop sets them |
+| 96 | `joy_state(n, out: *Joy)` | how game controller n stands, counted from 0: `{on, kind, buttons (Btn), left, right, x, y, rx, ry}`; the triggers 0–127, the sticks −127–127, right and down positive → how many there are. For a program whose window has not the keyboard it is at rest |
+| 97 | `win_joy(id, map: *JoyMap)` | the buttons of controllers are keys in this window; null: a pointer as everywhere. `gm.buttons` in `lib/game.tlw` does it for games |
 | 90 | `pcm_open(rate, kind)` | → a stream of samples (port 0x65), -9 = all are taken. It ends with the program |
 | 91 | `pcm_write(stream, ptr, bytes)` | plays them after what waits already → bytes taken, all or 0 |
 | 92 | `pcm_level(stream, volume, place)` | 0–255 each, 128 = middle |
@@ -226,14 +232,20 @@ close the window), 8 RESIZE (x,y = new size; the surface was replaced), 9 FOCUS,
 16 WINDOWS (sent to docks: the window list changed), 17 PIPE (x = handle: data or end arrived on a
 pipe this process reads), 18 NOTE (to docks: a message waits), 19 FILES (x = slot of `file_watch`),
 20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed),
-21 THEME (the colours of the windows changed: ask for them with `theme_get` and draw everything).
+21 THEME (the colours of the windows changed: ask for them with `theme_get` and draw everything),
+22 JOY (for the dock: a game controller came or left, key = how many there are now).
 Coordinates are relative to the window's surface. Mouse events keep coming to a window
 while a button pressed inside it is held.
 
-**Keys the system keeps.** Meta alone, or Alt+F1: the launcher. Alt+Tab, Ctrl+\` or Alt+\`: the next window. Alt+F4 closes. Meta or
+**Keys the system keeps.** Meta alone, Ctrl+Space or Alt+F1: the launcher. Alt+Tab, Ctrl+\` or Alt+\`: the next window. Alt+F4 closes. Meta or
 Ctrl+Alt with an arrow: zones; with 1–3: workspaces, with Shift the window comes along. Print or Ctrl+Alt+P: a picture of the screen, with
 Alt or Shift of the window. Everything else goes to the focused window, F5 as well. Browsers keep Ctrl+W, Ctrl+N, Ctrl+T and Ctrl+Tab for
 themselves, on Windows also Alt+F4 (it closes the browser): programs need another way for what these do, and texts for users should not name them alone.
+
+**Game controllers** (`os/joy.tlw`). A window can have keys for the buttons (call 97): then the left stick and the four arrows are arrow keys unless the map says
+something else, an arrow that is held repeats, the right stick moves the pointer, and pressing it down clicks. In all other windows the left stick moves the pointer, A clicks
+(or is Enter, when the arrows were used last), X is the right button, B Escape, the right stick the wheel, Start the launcher, L and R page up and down. The page around the
+machine can't move its own pointer, so the system draws one until the mouse moves again. Player 1 is the first controller that is there, in the order of the browser.
 
 **Codes of the terminal** beyond the usual ones for colours and the cursor: `ESC]7;DIR;CODE BEL` the shell waits in DIR, the last command ended
 with CODE; `ESC]8;HZ;MS BEL` plays a note; `ESC]0;TEXT BEL` the title of the tab; `ESC]6;NAME;TEXT BEL` a program with a prompt of its own reads the next line: Up and Down go through what was typed there before (kept in

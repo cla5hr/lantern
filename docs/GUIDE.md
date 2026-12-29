@@ -25,12 +25,18 @@ requests by itself.
 Open `build/lantern.html` in a current browser (Chrome, Edge, Firefox or Safari, on a computer or a phone). Nothing has to be installed. Files you save stay in that browser, on that
 address: a copy of the page opened from somewhere else starts with an empty disk.
 
-* The lantern at the bottom left opens the launcher; type to find programs, files or the answer to a sum.
+* The lantern at the bottom left opens the launcher, and so does Ctrl+Space; type to find programs, files, settings, words inside your texts, pages of the built-in internet, or the answer to a sum.
+  Small mistakes in typing are forgiven. On the bare desktop you can simply start to type.
 * `help` in the terminal lists the commands.
 * Seventeen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
+* **Thrown away by mistake?** Ctrl+Z in Files takes back the last steps, and the wastebasket keeps what was deleted for 30 days. Only `rm` in the terminal and Shift+Delete delete at once.
+* **Colours and wallpapers:** right click on the desktop, or Settings. There are eight sets of colours for all windows, light and dark, and one of your own; the dark ones can come by themselves in the
+  evening. Six of the wallpapers move: snow, fireflies, rain, northern lights, clouds, sparks. They stand still while a window covers them.
+* **Game controllers:** connect an Xbox, PlayStation or similar controller to your computer and press one of its buttons. Browsers tell of it only then. The left stick moves the pointer, A clicks, Start
+  opens the launcher; in games the buttons are the game's own, and "How to play" lists them. Settings, Controllers shows what arrives. Two controllers are two players in Bluster.
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
 * **Send a program to a friend:** "Share as a link…" in the Editor (menu File) or in Files (right click), or `share party.tlw` in the terminal. The link is then
   on the clipboard. The whole file is inside it, so nothing is uploaded and nobody needs an account; for the same reason it can't be taken back. Texts, pictures and tunes work as well.

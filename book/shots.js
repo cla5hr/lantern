@@ -29,6 +29,13 @@ var shots = {
     web(h, 'duskcourier.example'); place(120, 28); open(h, 'holm'); h.key('Enter'); h.wait(500); place(668, 74); open(h, 'terminal'); h.type('say hello\n'); h.wait(600); place(48, 560);
     open(h, 'calculator'); h.type('6*7\n'); h.wait(300); place(1262, 410); open(h, 'vesper'); h.key('Enter'); h.wait(500); h.key(' '); h.wait(5000); place(470, 400); h.wait(500); }],
   finale: [{ page: true }, function (h) { web(h, 'lantern.example'); h.click(640, 655); h.wait(100); for (var i = 0; i < 80; i++) h.wait(500); }],
+  find: [{}, function (h) { h.key(' ', 2); h.wait(300); h.type('moths'); h.wait(1200); }],
+  controllers: [{}, function (h) { open(h, 'controllers'); h.stick(0, ''); h.wait(9000); h.stick(0, 'B', { x: -0.8 }, 32); h.stick(0, 'B Left'); h.wait(100); }],
+  night: [{ w: 1280, h: 800, full: true }, function (h) {
+    function place(x, y) { var b = title(h); h.drag(b[0] + 90, b[1] + 14, b[0] + 90 + x - b[0], b[1] + 14 + y - b[1]); h.wait(500); }
+    open(h, 'terminal'); h.type('echo theme=night >> .settings; echo wallpaper=aurora >> .settings; exit\n'); h.wait(2500); open(h, 'daybook'); h.type('Today the lamp stayed on.\n\nWrote a program, broke it, fixed it.\n'); place(130, 60);
+    open(h, 'files'); h.type('Pic'); h.key('Enter'); h.wait(300); place(470, 360); open(h, 'calculator'); h.type('6*7\n'); h.wait(300); place(940, 90); }],
+  snow: [{ w: 1280, h: 800, full: true }, function (h) { open(h, 'terminal'); h.type('echo wallpaper=snow >> .settings; exit\n'); h.wait(9000); }],
   terminal: [{}, function (h) { open(h, 'terminal'); h.type('ls -l Documents\ncat Documents/Keys.txt | grep Ctrl | wc -l\ncalc 2^32\nsay everything you see was made here\n'); h.wait(1500); }],
   flit: [{}, function (h) { open(h, 'terminal'); h.type('flit\n'); h.wait(500); h.type('[3,1,2].sort().map(x => x * x)\n'); h.wait(300); h.type('class Moth { constructor(n) { this.name = n } }\n'); h.wait(300); h.type('new Moth("Vesper")\n'); h.wait(500); }],
   calc: [{}, function (h) { open(h, 'calculator'); h.type('(1.5+2)*sqrt(2)\n'); h.wait(400); }],
