@@ -53,8 +53,15 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 | ![Writing a program](book/img/editor.png) | ![The terminal](book/img/terminal.png) |
 | ![Paint](book/img/paint.png) | ![The Music box](book/img/music.png) |
 | ![The Dusk Courier, a newspaper in the built-in internet](book/img/courier.png) | ![A museum about the machine](book/img/museum.png) |
+| ![Dark colours for all windows](book/img/night.png) | ![A wallpaper where it snows](book/img/snow.png) |
+
+- **Find anything:** press <kbd>Ctrl</kbd>+<kbd>Space</kbd> and type. It finds programs, settings, files, words inside your texts and pages of the built-in internet, and forgives `setitngs`.
+- **Nothing is lost by mistake:** <kbd>Ctrl</kbd>+<kbd>Z</kbd> in Files takes back the last step, and the wastebasket keeps things for thirty days.
+- **Make it yours:** eight sets of colours, light and dark, or two of your own; six wallpapers that move.
 
 ### Twelve games
+
+With the keyboard, the mouse, a finger, or an Xbox or PlayStation controller.
 
 <p align="center"><img src="book/img/switchback.png" width="720" alt="Switchback: carts race down a mountain at dusk"><br><b>Switchback</b>: race down a mountain at night. Real 3D, without a graphics card: the processor works out every dot</p>
 

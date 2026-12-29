@@ -34,7 +34,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
 * **Thrown away by mistake?** Ctrl+Z in Files takes back the last steps, and the wastebasket keeps what was deleted for 30 days. Only `rm` in the terminal and Shift+Delete delete at once.
 * **Colours and wallpapers:** right click on the desktop, or Settings. There are eight sets of colours for all windows, light and dark, and one of your own; the dark ones can come by themselves in the
-  evening. Six of the wallpapers move: snow, fireflies, rain, northern lights, clouds, sparks. They stand still while a window covers them.
+  evening. Six of the wallpapers move: snow, fireflies, rain, northern lights, clouds, sparks. They rest while a window covers all of them.
 * **Game controllers:** connect an Xbox, PlayStation or similar controller to your computer and press one of its buttons. Browsers tell of it only then. The left stick moves the pointer, A clicks, Start
   opens the launcher; in games the buttons are the game's own, and "How to play" lists them. Settings, Controllers shows what arrives. Two controllers are two players in Bluster.
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.

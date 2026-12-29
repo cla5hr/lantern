@@ -33,7 +33,9 @@ function pass(ms) { t.h.wait(ms); }
   // the places drawn anew must look as if all had been drawn at once: a menu makes the desktop draw everything
   var bar = t.h.pixel(500, 690); t.check('the bar stays', bar, noon === bar ? noon : bar);
 });
-// covered by a window as large as the screen it costs next to nothing
+// covered by a window as large as the screen it rests
+file('welcome=off\nplanted=yes\nwallpaper=snow\n'); t.launch('calc'); function wakes(ms) { var n = 0, end = t.h.m.time() + ms; while (t.h.m.time() < end) { var r; do { r = t.h.m.run(5); } while (r === 0); n++; t.h.skip += Math.min(Math.max(r, 0) + 1, end - t.h.m.time() + 1); } return n; }
+var free = wakes(1500); t.key('F4', 4); t.launch('files'); t.key('ArrowUp', 6); t.key('ArrowUp', 6); t.key('ArrowUp', 6); t.wait(300); t.shot('covered'); var covered = wakes(1500); t.check('it moves while there is something to see of it, and rests while a window covers it all', [free > 10, covered < 5], [true, true]); t.key('F4', 4); t.wait(300);
 file('welcome=off\nplanted=yes\nwallpaper=dusk\n'); var s = area(140, 0, 1024, 650); pass(700); t.check('a still one stays still', differs(s, area(140, 0, 1024, 650)), 0);
 t.start(opts); t.wait(300); t.check('the next start has the same wallpaper', differs(s, area(140, 0, 1024, 650)) < 3000, true);
 t.done();
