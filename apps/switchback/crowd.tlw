@@ -1,0 +1,211 @@
+// Up to six people in one race, each in their own Lantern. One of them is the captain: who made the invitations in Tin Can, and is in the middle of all lines. The others
+// hear only the captain, and the captain tells each of them about everybody.
+//
+// Nobody waits for anybody. Each side reckons the whole race by itself (race.tlw), but only its own cart for good: that one is reckoned where its driver sits, and the
+// rivals of the machine at the captain's. Of all others comes a note some fifteen times a second: where it was, how fast, and which keys were down. It is some
+// steps old, so the cart is driven on from there with these keys up to now. What was wrong with the guess slips away softly (Cart.ox).
+// A common clock counts the steps. Who stood still for a moment (a tab in the background) goes on where the others are in time, not in place.
+//
+// Nothing here draws, waits or calls the system: messages go in by crowd_heard and pile up in `out`, times are given. main.tlw joins it to the wire, tests/os/switchback_crowd.tlw joins six
+// of them in one program. A slot is a person: 0 the captain, 1 to 5 the others (their number at the captain's, plus one). In a race the people are the first carts, in the order of `seat`.
+//
+// Messages, the first byte tells the kind:                                          numbers of 2 and 4 bytes: the low byte first
+//   to the captain     Hello version, name | Ready round | At round, step (4), state
+//   from the captain   Plan version, your slot, what is on (0 choosing, 1 a race, 2 the table), road, hard, how many, then for each: slot, points (2), length of the name, name
+//                      Start round, road, hard, turn, seed (4), how many people, their slots | Go round | World round, step (4), how many, then for each: cart, state
+//                      Left slot | Over round, how many carts, for each: time (2), then for each person of the race: points (2)
+//   state (30)         x, y, z (4 each, 1/1000 m), speeds x, y, z (2 each, 1/100 m/s), direction (2, 1/10000), keys, way | bits (1 slides left, 2 right, 4 off the ground, 8 the machine drives, 16 nothing heard) << 2,
+//                      place on the way (2), flame (1/160), push, falls: steps (1), carried: steps (1), time at the gate (2, 0: not there yet)
+// The others may send anything: every number is checked. A captain who sends nonsense ends it all, somebody else only their own part.
+import "apps/switchback/race.tlw";
+import "apps/switchback/hills.tlw";
+import "lib/wire.tlw";
+
+const CROWD_VERSION = 1; const _STATE = 30; const _OFTEN = 4;      // _OFTEN: steps between two notes
+const CROWD_NAME = 24; const LAST_CALL = 45;                   // LAST_CALL: seconds for the others when the first is down
+const PRIZE: [CARTS]i32 = [10, 7, 5, 3, 2, 1];
+enum Cm { Hello = 1, Ready, At, Plan, Start, Go, World, Left, Over }
+enum Stage { Lobby, Build, Ride, Over }                        // Build: the roads are made; Over: the table hangs
+enum CrowdGone { No, Left, Rules, Version }
+struct Soul { on: bool, name: str, points: i32, ready: bool, left: bool }      // left: gone in the middle of the race
+struct Letter { to: i32, d: []u8 }                             // to: a slot
+struct _News { have: bool, step: i32, d: [_STATE]u8 }
+struct Crowd {
+    captain: bool, me: i32, soul: [CARTS]Soul, name: str, gone: CrowdGone, stage: Stage, waits: bool,      // me: my slot, -1: not known yet; waits: the others race without me
+    road: i32, hard: i32, round: i32, seed: u32, turn: i32, seat: [CARTS]i32, people: i32,      // hard: 3 is without rivals
+    race: *Race, out: Vec<Letter>, fresh: bool, went: bool, kick: i32, told: Vec<u8>,       // fresh: a new race; went: the clock runs; kick: a slot to be cut off, -1 nobody; told: slots that have just left
+    t0: f64, since: i32, rtt: i32, _news: [CARTS]_News, _heard: [CARTS]i32, _last: [CARTS]i32, _said: i32      // t0: when step 0 was, in ms; _heard: at which step something came last; _last: the step of the newest note
+}
+fn crowd_open(c: *Crowd, captain: bool, name: str, race: *Race) {
+    memfill(c, 0, sizeof(Crowd)); c.captain = captain; c.race = race; c.name = str_dup(name); c.me = captain ? 0 : -1; c.kick = -1; c.hard = 1; if captain { c.soul[0] = Soul { on: true, name: str_dup(name) }; }
+}
+fn crowd_close(c: *Crowd) { for &l in c.out.items() { free(l.d); } c.out.free(); c.told.free(); for &s in c.soul[..] { if s.name.len > 0 { free(s.name); } } if c.name.len > 0 { free(c.name); } memfill(c, 0, sizeof(Crowd)); c.kick = -1; }
+fn _send(c: *Crowd, to: i32, m: *Vec<u8>) { let d = new [m.len]u8; memcopy(d.ptr, m.data, m.len); c.out.push(Letter { to: to, d: d }); m.free(); }
+fn _send_all(c: *Crowd, m: *Vec<u8>) { for s in 1..CARTS { if c.soul[s].on { let d = new [m.len]u8; memcopy(d.ptr, m.data, m.len); c.out.push(Letter { to: s, d: d }); } } m.free(); }
+fn _put16(m: *Vec<u8>, v: i32) { m.push(v & 255); m.push(v >> 8 & 255); }
+fn _u16(m: *WireMsg) -> i32 { let a = m.u8(); return a | m.u8() << 8; }
+fn _s16(m: *WireMsg) -> i32 { let v = _u16(m); return v > 32767 ? v - 65536 : v; }
+fn _end(c: *Crowd, why: CrowdGone) { if c.gone == CrowdGone.No { c.gone = why; } }
+fn crowd_here(c: *Crowd) -> i32 { var n = 0; for &s in c.soul[..] { if s.on { n++; } } return n; }
+fn crowd_name(c: *Crowd, slot: i32) -> str { let s = &c.soul[slot]; return slot == c.me ? "You" : s.name.len > 0 ? s.name : slot == 0 ? "Your friend" : ui_part("Friend 1|Friend 2|Friend 3|Friend 4|Friend 5", slot - 1); }
+fn crowd_mine(c: *Crowd) -> i32 { for i in 0..c.people { if c.seat[i] == c.me { return i; } } return -1; }      // the number of my cart
+
+// ---- before the race ----
+fn _plan(c: *Crowd) {                                          // who is there, and what is meant to happen: to all, after each change
+    if !c.captain { return; }
+    for to in 1..CARTS { if !c.soul[to].on { continue; }
+        var m: Vec<u8>; m.push(Cm.Plan); m.push(CROWD_VERSION); m.push(to); m.push(c.stage == Stage.Build || c.stage == Stage.Ride ? 1 : c.stage == Stage.Over ? 2 : 0); m.push(c.road); m.push(c.hard); m.push(crowd_here(c));
+        for s in 0..CARTS { let q = &c.soul[s]; if !q.on { continue; } m.push(s); _put16(&m, q.points); m.push(q.name.len); for b in q.name { m.push(b); } } _send(c, to, &m); }
+}
+fn crowd_pick(c: *Crowd, road: i32, hard: i32) { if c.captain && (c.road != road || c.hard != hard) { c.road = road; c.hard = hard; if c.stage == Stage.Over { c.stage = Stage.Lobby; } _plan(c); } }
+fn crowd_lobby(c: *Crowd) { if c.captain && c.stage == Stage.Over { c.stage = Stage.Lobby; _plan(c); } }      // the captain chooses again, and the others see it
+fn crowd_start(c: *Crowd, seed: u32, now: i32) {              // the captain: off with everybody who is there
+    if !c.captain || c.gone != CrowdGone.No { return; } var m: Vec<u8>; c.round = c.round + 1 & 255; c.seed = seed; c.people = 0; for s in 0..CARTS { if c.soul[s].on { c.seat[c.people] = s; c.people++; } } c.turn = c.round % c.people;
+    m.push(Cm.Start); m.push(c.round); m.push(c.road); m.push(c.hard); m.push(c.turn); wire_put32(&m, seed as i32); m.push(c.people); for i in 0..c.people { m.push(c.seat[i]); } _send_all(c, &m); _begin(c, now);
+}
+fn _begin(c: *Crowd, now: i32) { c.stage = Stage.Build; c.fresh = true; c.went = false; c.waits = false; c.since = now; c._said = 0; for i in 0..CARTS { c._news[i].have = false; c._heard[i] = 0; c._last[i] = -1; c.soul[i].ready = false; c.soul[i].left = false; } }
+// When the road is there: puts the carts on it. The same on all sides.
+fn crowd_lay(c: *Crowd, road: *Road) {
+    let r = c.race; let p = c.people; let n = c.hard == 3 ? p : CARTS; race_begin(r, road, n, p, min(c.hard, 2), c.seed); var used: [CARTS]bool; let mine = crowd_mine(c);
+    for i in 0..p { let s = c.seat[i]; r.cart[i].look = s == 0 ? 0 : CARTS - s; used[r.cart[i].look] = true; }
+    for i in p..n { let b = &r.cart[i]; var k = b.mind + 1; if k > 4 { k = 0; } while used[k] { k = (k + 1) % CARTS; } b.look = k; used[k] = true; if b.mind > 3 { b.mind = 3; } }
+    if n > 1 { for i in 0..p { race_place(r, i, n - p + (i + c.turn) % p); } }      // who starts in front changes from race to race
+    for i in 0..n { r.cart[i].far = i != mine && (i < p || !c.captain); c._news[i].have = false; }
+    if c.captain { for i in 0..p { if c.soul[c.seat[i]].left { crowd_moth(c, i); } } }
+    c.soul[max(c.me, 0)].ready = true; if !c.captain { var m: Vec<u8>; m.push(Cm.Ready); m.push(c.round); _send(c, 0, &m); }
+}
+// The captain: when all are ready, or somebody lets the others wait too long, the clock starts.
+fn crowd_tick(c: *Crowd, now: i32) {
+    if !c.captain || c.stage != Stage.Build || !c.soul[0].ready || c.went { return; } var all = true; for i in 0..c.people { let s = &c.soul[c.seat[i]]; if s.on && !s.left && !s.ready { all = false; } }
+    if !all && now - c.since < 20000 { return; } var m: Vec<u8>; m.push(Cm.Go); m.push(c.round); _send_all(c, &m); c.went = true; c.t0 = now; c.stage = Stage.Ride;
+}
+fn crowd_waiting(c: *Crowd) -> i32 { for i in 0..c.people { let s = &c.soul[c.seat[i]]; if s.on && !s.left && !s.ready { return c.seat[i]; } } return -1; }      // for whom
+
+// ---- the clock ----
+// How many steps are to be made now, to stay with the others. acc: what is left over from before; dt: seconds since the last time.
+fn crowd_due(c: *Crowd, acc: f64, dt: f64, now: i32, helm: *Head) -> f64 {
+    let want = (now - c.t0) * 0.06 - c.race.step - acc; if want > 40 { crowd_skip(c, want as i32, helm); return 0; } if want < -40 { return acc; }
+    return acc + dt * 60 * (1 + clamp((want - dt * 60) * 0.03, -0.12, 0.12));
+}
+fn crowd_skip(c: *Crowd, n: i32, helm: *Head) {                // I was away: the machine's rivals drive on meanwhile, and my cart with them if there is somebody at the helm; the other people are where they say they are
+    let r = c.race; let mine = crowd_mine(c); var was: [CARTS]bool; var k: [CARTS]i32; for i in 0..c.people { was[i] = r.cart[i].away; if i != mine || helm == null { r.cart[i].away = true; } }
+    for i in 0..min(n, 3000) { if helm != null && mine >= 0 { k[mine] = race_think(r, mine, helm); } race_step(r, k[..]); r.tales = 0; } if n > 3000 { r.step += n - 3000; } for i in 0..c.people { r.cart[i].away = was[i]; c._heard[i] += n; }
+}
+
+// ---- where a cart is, in 30 bytes ----
+fn _pack(m: *Vec<u8>, k: *Cart) {
+    for v in [k.x, k.y, k.z] { wire_put32(m, rint(clamp(v, -90000, 90000) * 1000) as i32); } for v in [k.vx, k.vy, k.vz] { _put16(m, rint(clamp(v, -300, 300) * 100) as i32 & 0xFFFF); } _put16(m, rint(turn_to(0, k.yaw) * 10000) as i32 & 0xFFFF);
+    m.push(k.keys & 127); m.push(k.at.way | ((k.slide < 0 ? 1 : k.slide > 0 ? 2 : 0) | (k.air > 0 ? 4 : 0) | (k.mind >= 0 ? 8 : 0) | (k.away ? 16 : 0)) << 2); _put16(m, k.at.i); m.push(rint(clamp(k.flame, 0, 1.5) * 160) as i32); m.push(min(255, k.push)); m.push(min(255, k.fell)); m.push(min(255, k.gone)); _put16(m, min(65535, k.done));
+}
+// Puts what came about cart i in its place and drives it on up to the present step. false: it makes no sense.
+fn _unpack(c: *Crowd, i: i32, n: *_News) -> bool {
+    let r = c.race; let k = &r.cart[i]; let old = *k; var m = WireMsg { d: n.d[..] };
+    let x = m.u32() / 1000.0; let y = m.u32() / 1000.0; let z = m.u32() / 1000.0; let vx = _s16(&m) / 100.0; let vy = _s16(&m) / 100.0; let vz = _s16(&m) / 100.0; let yaw = _s16(&m) / 10000.0;
+    let keys = m.u8(); let bits = m.u8(); let spot = _u16(&m); let flame = m.u8() / 160.0; let push = m.u8(); let fell = m.u8(); let gone = m.u8(); let done = _u16(&m); let way = bits & 3;
+    if m.bad || way >= r.road.ways || spot > r.road.way[way].n - 2 || keys > 127 || abs(vx) > 90 || abs(vy) > 90 || abs(vz) > 90 || abs(yaw) > 3.2 || push > 60 || fell > 90 || gone > 96 { return false; }
+    let b = &r.road.way[way].b[spot]; if abs(x - b.x) > 60 || abs(z - b.z) > 60 || abs(y - b.y) > 80 { return false; }
+    if bits & 32 != 0 && k.mind < 0 { crowd_moth(c, i); }
+    k.away = bits & 64 != 0; if !k.away { c._heard[i] = r.step; }
+    if k.done > 0 { return true; }                            // it is down, and rolls out by itself
+    k.x = x; k.y = y; k.z = z; k.vx = vx; k.vy = vy; k.vz = vz; k.yaw = yaw; k.at = Spot { way: way, i: spot }; k.keys = keys; k.slide = bits & 4 != 0 ? -1 : bits & 8 != 0 ? 1 : 0; k.flame = flame; k.push = push; k.gone = gone; k.air = bits & 16 != 0 ? max(k.air, 1) : 0;
+    if fell > 0 && k.fell == 0 { race_tell(r, Tell.Fall, i, 0); } k.fell = fell; if gone > 0 && old.gone == 0 { k.fx = x; k.fy = y; k.fz = z; }
+    race_stand(r, k); if done > 0 { if done < 600 || done > r.step - GO + 120 || k.m < r.goal - 40 { *k = old; return false; } k.done = done; k.gone = 0; k.fell = 0; r.left--; race_tell(r, Tell.Goal, i, done); } if k.air == 0 && k.gone == 0 { k.y = k.high; } if r.step < GO { k.was = keys; }
+    let told = r.tales; let lag = max(0, min(36, r.step - n.step)); k.was = keys; if r.step >= GO && !k.away { for q in 0..min(lag, r.step - GO) { if k.mind >= 0 { k.keys = race_think(r, i, &r.head[i]); } race_roll(r, i); } } r.tales = told;
+    if n.step > r.step { let t = min(12, n.step - r.step) / 60.0; k.x -= k.vx * t; k.z -= k.vz * t; race_stand(r, k); if k.air == 0 { k.y = k.high; } }      // from somebody whose clock is a little ahead
+    k.ox += old.x - k.x; k.oy += old.y - k.y; k.oz += old.z - k.z; k.oa += turn_to(k.yaw, old.yaw); if k.ox * k.ox + k.oz * k.oz > 144 || abs(k.oy) > 6 || abs(k.oa) > 2 { k.ox = 0; k.oy = 0; k.oz = 0; k.oa = 0; }
+    return true;
+}
+fn crowd_moth(c: *Crowd, i: i32) { let r = c.race; let k = &r.cart[i]; if k.mind >= 0 { return; } k.mind = 4; race_head(&r.head[i], &DRIVERS[4], 0.85, c.seed + i as u32); k.away = false; if c.captain || c.gone != CrowdGone.No { k.far = false; } }      // somebody has left, and the moth takes the wheel
+
+// ---- the race ----
+fn crowd_take(c: *Crowd) {                                     // the notes that came, before the next step
+    let r = c.race; for i in 0..r.n { let n = &c._news[i]; if n.have { n.have = false; if !_unpack(c, i, n) && !c.captain { _end(c, CrowdGone.Rules); } } }
+}
+fn crowd_step(c: *Crowd, keys: i32) {                          // one step, with my keys
+    let r = c.race; let mine = crowd_mine(c); var k: [CARTS]i32; for i in 0..c.people { k[i] = i == mine ? keys : r.cart[i].keys; } race_step(r, k[..]); if r.step < GO && mine >= 0 { r.cart[mine].keys = keys; }
+    for i in 0..r.n { let q = &r.cart[i]; if q.ox != 0 || q.oz != 0 || q.oa != 0 { q.ox *= 0.9; q.oy *= 0.86; q.oz *= 0.9; q.oa *= 0.86; } if i < c.people && q.far && q.mind < 0 && q.done == 0 && c.stage == Stage.Ride && r.step - c._heard[i] > 90 { q.away = true; } }
+    if r.step - c._said < _OFTEN || c.gone != CrowdGone.No || c.stage != Stage.Ride { return; } c._said = r.step;
+    if !c.captain { if mine < 0 { return; } var m: Vec<u8>; m.push(Cm.At); m.push(c.round); wire_put32(&m, r.step); _pack(&m, &r.cart[mine]); _send(c, 0, &m); return; }
+    for to in 1..CARTS { if !c.soul[to].on || c.soul[to].left { continue; } var its = -1; for i in 0..c.people { if c.seat[i] == to { its = i; } } if its < 0 { continue; } var m: Vec<u8>; m.push(Cm.World); m.push(c.round); wire_put32(&m, r.step); m.push(r.n - 1); for i in 0..r.n { if i != its { m.push(i); _pack(&m, &r.cart[i]); } } _send(c, to, &m); }
+}
+fn crowd_first(c: *Crowd) -> i32 { var t = 0; for i in 0..c.people { let d = c.race.cart[i].done; if d > 0 && c.race.cart[i].mind < 0 && (t == 0 || d < t) { t = d; } } return t; }      // when the first of the people was down, 0: nobody yet
+fn crowd_left(c: *Crowd) -> i32 { let t = crowd_first(c); return t == 0 ? LAST_CALL : max(0, LAST_CALL - (c.race.step - GO - t) / 60); }      // seconds until the captain ends it
+// The captain, or who has been left alone: is it over? Then the times of the machine's rivals are worked out to the end, and everybody gets the table.
+fn crowd_watch(c: *Crowd) {
+    let r = c.race; if c.stage != Stage.Ride || !c.captain && c.gone == CrowdGone.No { return; } let now = r.step - GO; var all = true; var latest = 0; var here = 0;
+    for i in 0..c.people { let q = &r.cart[i]; if q.mind >= 0 { continue; } here++; latest = max(latest, q.done); if q.done == 0 && (c.seat[i] == c.me || r.step - c._heard[i] < 900) { all = false; } }
+    if !(here > 0 && all && now - latest > 80 || crowd_first(c) > 0 && crowd_left(c) == 0 || now > 25000) { return; }
+    var end = *r; var none: [1]i32; for i in 0..c.people { if end.cart[i].done == 0 && end.cart[i].mind < 0 { end.cart[i].away = true; } } for i in 0..7200 { var more = false; for j in 0..end.n { if end.cart[j].done == 0 && !end.cart[j].away { more = true; } } if !more { break; } race_step(&end, none[..]); end.tales = 0; }
+    for i in 0..r.n { r.cart[i].done = end.cart[i].done; } _places(r); c.stage = Stage.Over; if !c.captain { return; } var m: Vec<u8>; m.push(Cm.Over); m.push(c.round); m.push(r.n); for i in 0..r.n { _put16(&m, min(65535, r.cart[i].done)); }
+    for i in 0..c.people { let q = &r.cart[i]; let s = &c.soul[c.seat[i]]; if q.done > 0 && q.mind < 0 { s.points = min(60000, s.points + PRIZE[q.place - 1]); } _put16(&m, s.points); } _send_all(c, &m); for &s in c.soul[..] { s.left = false; } _plan(c);
+}
+fn _places(r: *Race) { for i in 0..r.n { let c = &r.cart[i]; var p = 1; for j in 0..r.n { let o = &r.cart[j]; if j != i && (o.done > 0 ? c.done == 0 || o.done < c.done || o.done == c.done && j < i : c.done == 0 && (o.m > c.m || o.m == c.m && j < i)) { p++; } } c.place = p; } }
+
+// ---- what comes in ----
+// slot: is somebody there? The captain calls it for 1 to 5, the others for 0.
+fn crowd_peer(c: *Crowd, slot: i32, here: bool, rtt: i32) {
+    if c.gone != CrowdGone.No { return; }
+    if !c.captain { c.rtt = rtt; if here && !c.soul[0].on { c.soul[0].on = true; var m: Vec<u8>; m.push(Cm.Hello); m.push(CROWD_VERSION); for b in c.name { m.push(b); } _send(c, 0, &m); } else if !here && c.soul[0].on { _alone(c); } return; }
+    if !here && c.soul[slot].on { _lost(c, slot); }
+}
+fn _lost(c: *Crowd, slot: i32) {                              // the captain: one of them has gone
+    let s = &c.soul[slot]; if !s.on { return; } s.on = false; c.told.push(slot);
+    if c.stage == Stage.Build || c.stage == Stage.Ride { for i in 0..c.people { if c.seat[i] == slot { s.left = true; if c.soul[0].ready { crowd_moth(c, i); } } } var m: Vec<u8>; m.push(Cm.Left); m.push(slot); _send_all(c, &m); } else { _plan(c); }
+}
+fn _alone(c: *Crowd) {                                         // a guest: the captain has gone, and with that everybody. The race can be driven to its end
+    c.gone = CrowdGone.Left; if c.stage != Stage.Ride && c.stage != Stage.Build { return; } let mine = crowd_mine(c); let r = c.race; if !c.soul[max(0, c.me)].ready { return; }
+    for i in 0..r.n { if i == mine { continue; } if i < c.people { crowd_moth(c, i); } r.cart[i].far = false; r.cart[i].away = false; }
+}
+fn crowd_heard(c: *Crowd, slot: i32, d: []u8, now: i32) {
+    if c.gone != CrowdGone.No { return; } var m = WireMsg { d: d }; let kind = m.u8();
+    if c.captain { if slot < 1 || slot >= CARTS || !_from_guest(c, slot, kind, &m) { c.kick = slot; if slot >= 1 && slot < CARTS { _lost(c, slot); } } }
+    else if !_from_captain(c, kind, &m, now) { _end(c, CrowdGone.Rules); _alone(c); c.gone = c.gone == CrowdGone.Left ? CrowdGone.Rules : c.gone; }
+}
+fn _from_guest(c: *Crowd, slot: i32, kind: i32, m: *WireMsg) -> bool {      // false: against the rules
+    let s = &c.soul[slot];
+    match kind {
+        Cm.Hello => {
+            let v = m.u8(); if m.bad { return false; } if s.on { _lost(c, slot); } if v != CROWD_VERSION { var a: Vec<u8>; a.push(Cm.Plan); a.push(CROWD_VERSION); _send(c, slot, &a); return true; }
+            if s.name.len > 0 { free(s.name); } let points = s.left ? s.points : 0; let was = s.left; *s = Soul { on: true, name: wire_clean(m.rest(), CROWD_NAME), points: points, left: was }; _plan(c);
+        }
+        Cm.Ready => { let round = m.u8(); if m.bad { return false; } if round == c.round && s.on { s.ready = true; } }
+        Cm.At => {
+            let round = m.u8(); let step = m.u32(); if m.bad || m.left() != _STATE { return false; } if round != c.round || c.stage != Stage.Ride || !s.on || s.left { return true; }
+            for i in 0..c.people { if c.seat[i] == slot && step > c._last[i] && step >= 0 && step < c.race.step + 600 { _note(c, i, step, m); break; } }
+        }
+        else => return kind > Cm.Over as i32,                 // something newer is left alone
+    }
+    return true;
+}
+fn _note(c: *Crowd, i: i32, step: i32, m: *WireMsg) { let n = &c._news[i]; n.have = true; n.step = step; c._last[i] = step; for k in 0.._STATE { n.d[k] = m.u8(); } }
+fn _from_captain(c: *Crowd, kind: i32, m: *WireMsg, now: i32) -> bool {
+    match kind {
+        Cm.Plan => {
+            if m.u8() != CROWD_VERSION { c.gone = CrowdGone.Version; return true; } let me = m.u8(); let racing = m.u8(); let road = m.u8(); let hard = m.u8(); let n = m.u8(); if m.bad || racing > 2 || me < 1 || me >= CARTS || road >= ROADS || hard > 3 || n < 1 || n > CARTS { return false; }
+            var seen: [CARTS]bool; var got: [CARTS]Soul;
+            for i in 0..n { let s = m.u8(); let points = _u16(m); let long = m.u8(); if m.bad || s >= CARTS || seen[s] || long > m.left() { for &q in got[..] { if q.name.len > 0 { free(q.name); } } return false; } seen[s] = true; let from = m.d[m.at..m.at + long]; m.at += long; got[s] = Soul { on: true, name: wire_clean(from, CROWD_NAME), points: points }; }
+            let ride = c.stage == Stage.Build || c.stage == Stage.Ride;
+            for s in 0..CARTS { let q = &c.soul[s]; if seen[s] { if q.name.len > 0 { free(q.name); } got[s].ready = q.ready; got[s].left = q.left; *q = got[s]; } else if s > 0 && !(ride && crowd_races(c, s)) { q.on = false; } }
+            c.me = me; c.road = road; c.hard = hard; c.waits = racing == 1 && !ride; if racing == 0 && c.stage == Stage.Over { c.stage = Stage.Lobby; }
+        }
+        Cm.Start => {
+            let round = m.u8(); let road = m.u8(); let hard = m.u8(); let turn = m.u8(); let seed = m.u32() as u32; let n = m.u8(); if m.bad || road >= ROADS || hard > 3 || n < 1 || n > CARTS || m.left() != n || turn >= n { return false; }
+            var seat: [CARTS]i32; var seen: [CARTS]bool; var mine = false; for i in 0..n { let s = m.u8(); if s >= CARTS || seen[s] { return false; } seen[s] = true; seat[i] = s; if s == c.me { mine = true; } } if !mine { c.waits = true; return true; }
+            c.round = round; c.road = road; c.hard = hard; c.turn = turn; c.seed = seed; c.people = n; c.seat = seat; _begin(c, now);
+        }
+        Cm.Go => { let round = m.u8(); if m.bad { return false; } if round == c.round && c.stage == Stage.Build { c.went = true; c.stage = Stage.Ride; c.t0 = now - c.rtt / 2.0; } }
+        Cm.World => {
+            let round = m.u8(); let step = m.u32(); let n = m.u8(); if m.bad || n >= CARTS || m.left() != n * (_STATE + 1) || step < 0 || step > 1 << 24 { return false; } if round != c.round || c.stage != Stage.Ride || !c.soul[max(0, c.me)].ready { return true; }
+            let t = now - c.rtt / 2.0 - step / 0.06; c.t0 += (t - c.t0) * (abs(t - c.t0) > 1500 ? 1.0 : t < c.t0 ? 0.3 : 0.03);      // the note that was quickest tells the time best
+            for q in 0..n { let i = m.u8(); if i >= c.race.n || i == crowd_mine(c) || step < c._last[i] { return false; } _note(c, i, step, m); }
+        }
+        Cm.Left => { let s = m.u8(); if m.bad || s >= CARTS || s == 0 { return false; } if s != c.me && c.soul[s].on { c.soul[s].on = false; c.soul[s].left = true; c.told.push(s); } }
+        Cm.Over => {
+            let round = m.u8(); let n = m.u8(); if m.bad || round != c.round || c.stage != Stage.Ride && c.stage != Stage.Build { return !m.bad; } if !c.soul[max(0, c.me)].ready { c.stage = Stage.Lobby; return true; } let r = c.race; if n != r.n || m.left() != n * 2 + c.people * 2 { return false; }
+            for i in 0..n { r.cart[i].done = _u16(m); } _places(r); for i in 0..c.people { c.soul[c.seat[i]].points = _u16(m); } c.stage = Stage.Over; c.waits = false;
+        }
+        else => return kind > Cm.Over as i32,
+    }
+    return true;
+}
+fn crowd_races(c: *Crowd, slot: i32) -> bool { for i in 0..c.people { if c.seat[i] == slot { return true; } } return false; }

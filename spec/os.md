@@ -330,6 +330,15 @@ turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`
 
 **The sheet** (`apps/slate.tlw`) is drawn on by all: each stroke has an author, a number and a counted time, and everybody sorts by these, so that all see the same, whatever comes first.
 
-**Games** use `lib/pair.tlw`: both sides run the same steps, and only keys are sent. A key counts some steps later (3 to 18 of 1/60 s, by the length of the way), a side that has not heard the
-other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster and Switchback are the examples; Tin Can names the game in its question. The tests join whole machines: `tests/os/wire*.test.js`,
+**Games for two** use `lib/pair.tlw`: both sides run the same steps, and only keys are sent. A key counts some steps later (3 to 18 of 1/60 s, by the length of the way), a side that has not heard the
+other's keys waits, and each second both compare a sum of their state. The game may depend on nothing but the keys and the common seed. Bluster is the example (Chess sends whole moves instead); Tin Can names the game in its question.
+
+**A race for up to six** (`apps/switchback/crowd.tlw`, channel `carts`) can't wait for the slowest line of all. Each side reckons the whole race, but only its own cart for good; whoever invited also reckons
+the machine's rivals, chooses the road and passes everything on. Fifteen times a second a note of 30 bytes says where a cart is, how fast it goes and which keys are down, together about 13 KB a second for six people
+at the one in the middle. A note is some steps old when it arrives: the cart is driven on from there up to now, and what was wrong with the guess slips away in the picture only. All count the same clock. Who hasn't been
+heard for a second and a half is drawn as a mere light and touches nobody; who leaves is replaced by one of the machine's drivers; when the one in the middle leaves, everybody is told and finishes alone; who comes during a race
+waits for the next. The messages are listed at the top of the file, and every number in them is checked: nonsense from a guest ends only the line to that guest. In Tin Can the one in the middle opens the race for
+all (`Say.Race`), and a guest can ask for one (`Say.Wish`).
+
+The tests join whole machines: `tests/os/wire*.test.js`,
 with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari.

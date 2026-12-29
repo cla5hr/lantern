@@ -189,8 +189,8 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
 * **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks
   from outside. Lantern asks nobody anything before you choose this. Send the link and the code by a way you trust: whoever carries both could exchange them and sit in between. Say yes only to people you know: Tin Can checks all that comes in, but it can't know what is in a file that you take and open.
-* **Six people at most,** and the browser of whoever invited passes everything on: that person could read it with a changed Lantern, and when they leave, all are apart. Bluster, Chess and Switchback are for two.
-  A tab in the background is slowed down by the browser: files then take longer, and a match waits.
+* **Six people at most,** and the browser of whoever invited passes everything on: that person could read it with a changed Lantern, and when they leave, all are apart. Bluster and Chess are for two; Switchback is for up to six,
+  and whoever invited opens the race, chooses the road and starts it. A tab in the background is slowed down by the browser: files then take longer, a match waits, and in a race the moth steers for you.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
