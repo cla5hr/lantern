@@ -1,10 +1,13 @@
-// The computer around the processor of hart.tlw: a clock with an alarm, two serial lines, the place where their interrupts
-// come together, a switch for "off", and the list of all this that a kernel reads when it starts (a "device tree").
-// Made after the public descriptions of the parts: CLINT, 16550, PLIC. A part that is not there gives an access fault.
+// The computer around the processor of hart.tlw: a clock with an alarm, a serial line, the place where interrupts come
+// together, a switch for "off", and the list of all this that a kernel reads when it starts (a "device tree"). Made after the
+// public descriptions of the parts: CLINT, 16550, PLIC. A part that is not there gives an access fault.
+// A second line, without any speed or interrupt, is two system registers: 0x139 written sends a byte, 0x140 read takes one, -1 = none.
+// Linux made for small emulators calls it /dev/hvc0. Files go in and out there.
 import "apps/burrow/hart.tlw";
 
 const CLINT: u32 = 0x11000000; const SERIAL: u32 = 0x10000000; const PLIC: u32 = 0x0C000000; const SWITCH: u32 = 0x11100000;
-const SERIAL_IRQ = 10;                           // the second line has the next one
+const SERIAL_IRQ = 10;
+const SEND = 0x139; const TAKE = 0x140;          // the second line
 const SPARE = 65536;                             // the last bytes of memory: for the device tree, Linux is told they are not there
 const PACE = 100;                                // instructions in a microsecond of the clock that counts instructions
 enum Power { On, Off, Restart }
@@ -23,7 +26,7 @@ struct Board {
 fn board_new(size: i32, counted: bool) -> *Board {
     let h = hart_new(size); if h == null { return null; }
     let b = new Board { h: h, counted: counted };
-    h.io = b; h.io_get = _get; h.io_put = _put; h.now = _now;
+    h.io = b; h.io_get = _get; h.io_put = _put; h.now = _now; h.more = _more;
     board_reset(b);
     return b;
 }
@@ -60,7 +63,7 @@ fn _best(b: *Board) -> i32 {                     // the source that is to be ser
 }
 fn _wire(b: *Board) {
     b.wires = 0;
-    for i, &l in b.line[..] { if (l.ier & 1) != 0 && l.at < l.keys.len || (l.ier & 2) != 0 && l.empty { b.wires |= 1 << (SERIAL_IRQ + i); } }
+    let l = &b.line[0]; if (l.ier & 1) != 0 && l.at < l.keys.len || (l.ier & 2) != 0 && l.empty { b.wires |= 1 << SERIAL_IRQ; }
     hart_ip(b.h, Irq.Outside, _best(b) != 0);
 }
 fn _plic_get(b: *Board, o: u32) -> u32 {
@@ -86,9 +89,17 @@ fn board_type(b: *Board, line: i32, text: []u8) {
     _wire(b);
 }
 fn board_waiting(b: *Board, line: i32) -> i32 { return b.line[line].keys.len - b.line[line].at; }       // typed, but not read yet
+fn _byte(l: *Line) -> i32 { if l.at >= l.keys.len { return -1; } let c = l.keys.get(l.at); l.at++; if l.at == l.keys.len { l.keys.clear(); l.at = 0; } return c; }
+fn _sent(l: *Line, c: i32) { if l.out.len < 1 << 20 { l.out.add_byte(c); } }          // who runs the board takes it away in time
+fn _more(h: *Hart, n: i32, v: *u32, put: bool) -> bool {
+    let l = &(h.io as *Board).line[1];
+    if n == SEND { if put { _sent(l, (*v & 255) as i32); } return true; }
+    if n == TAKE { if !put { *v = _byte(l) as u32; } return true; }
+    return false;
+}
 fn _serial_get(b: *Board, l: *Line, r: i32) -> i32 {
     match r {
-        0 => { if (l.lcr & 128) != 0 { return l.div & 255; } var c = 0; if l.at < l.keys.len { c = l.keys.get(l.at); l.at++; if l.at == l.keys.len { l.keys.clear(); l.at = 0; } _wire(b); } return c; }
+        0 => { if (l.lcr & 128) != 0 { return l.div & 255; } let c = _byte(l); _wire(b); return max(c, 0); }
         1 => return (l.lcr & 128) != 0 ? l.div >> 8 : l.ier,
         2 => {
             let f = (l.fcr & 1) != 0 ? 0xC0 : 0;
@@ -103,7 +114,7 @@ fn _serial_get(b: *Board, l: *Line, r: i32) -> i32 {
 }
 fn _serial_put(b: *Board, l: *Line, r: i32, v: i32) {
     match r {
-        0 => { if (l.lcr & 128) != 0 { l.div = (l.div & 0xFF00) | v; return; } if (l.mcr & 16) == 0 && l.out.len < 1 << 20 { l.out.add_byte(v); } l.empty = true; }
+        0 => { if (l.lcr & 128) != 0 { l.div = (l.div & 0xFF00) | v; return; } if (l.mcr & 16) == 0 { _sent(l, v); } l.empty = true; }
         1 => { if (l.lcr & 128) != 0 { l.div = (l.div & 255) | v << 8; return; } if (v & 2) != 0 && (l.ier & 2) == 0 { l.empty = true; } l.ier = v & 15; }
         2 => l.fcr = v, 3 => l.lcr = v, 4 => l.mcr = v & 31, 7 => l.scr = v, else => {}
     }
@@ -113,7 +124,7 @@ fn _serial_put(b: *Board, l: *Line, r: i32, v: i32) {
 // ---- all of it -----------------------------------------------------------------------------------------
 fn _get(h: *Hart, at: u32, n: i32) -> bool {
     let b = h.io as *Board;
-    if at >= SERIAL && at < SERIAL + 0x200 { if n != 1 || (at & 0xFF) > 7 { h.v = 0; return true; } h.v = _serial_get(b, &b.line[(at >> 8 & 1) as i32], (at & 7) as i32) as u32; return true; }
+    if at >= SERIAL && at < SERIAL + 0x100 { if n != 1 || (at & 0xF8) != 0 { h.v = 0; return true; } h.v = _serial_get(b, &b.line[0], (at & 7) as i32) as u32; return true; }
     if at >= PLIC && at < PLIC + 0x400000 { h.v = n == 4 ? _plic_get(b, at - PLIC) : 0 as u32; return true; }
     if at >= CLINT && at < CLINT + 0x10000 {
         h.v = 0;
@@ -128,7 +139,7 @@ fn _get(h: *Hart, at: u32, n: i32) -> bool {
 }
 fn _put(h: *Hart, at: u32, n: i32, v: u32) -> bool {
     let b = h.io as *Board;
-    if at >= SERIAL && at < SERIAL + 0x200 { if n == 1 && (at & 0xFF) < 8 { _serial_put(b, &b.line[(at >> 8 & 1) as i32], (at & 7) as i32, (v & 255) as i32); } return true; }
+    if at >= SERIAL && at < SERIAL + 0x100 { if n == 1 && (at & 0xF8) == 0 { _serial_put(b, &b.line[0], (at & 7) as i32, (v & 255) as i32); } return true; }
     if at >= PLIC && at < PLIC + 0x400000 { if n == 4 { _plic_put(b, at - PLIC, v); } return true; }
     if at >= CLINT && at < CLINT + 0x10000 {
         if n == 4 { match (at - CLINT) as i32 {
@@ -186,10 +197,8 @@ fn board_tree(b: *Board, args: str) -> u32 {
     _node("soc"); _num("#address-cells", 2); _num("#size-cells", 2); _prop("compatible", "simple-bus\0"); _prop("ranges", "");
     _node("clint@11000000"); _prop("compatible", "sifive,clint0\0riscv,clint0\0"); let a: [4]u32 = [0, CLINT, 0, 0x10000]; _nums("reg", a[..]); let i1: [4]u32 = [1, 3, 1, 7]; _nums("interrupts-extended", i1[..]); _end();
     _node("plic@c000000"); _prop("compatible", "sifive,plic-1.0.0\0riscv,plic0\0"); let p: [4]u32 = [0, PLIC, 0, 0x400000]; _nums("reg", p[..]); _num("#address-cells", 0); _num("#interrupt-cells", 1); _prop("interrupt-controller", ""); let i2: [2]u32 = [1, 11]; _nums("interrupts-extended", i2[..]); _num("riscv,ndev", 31); _num("phandle", 2); _end();
-    for i in 0..2 {
-        _node(i == 0 ? "serial@10000000" : "serial@10000100"); _prop("compatible", "ns16550a\0"); let s: [4]u32 = [0, SERIAL + (i * 256) as u32, 0, 0x100]; _nums("reg", s[..]);
-        _num("clock-frequency", 1843200); _num("interrupt-parent", 2); _num("interrupts", (SERIAL_IRQ + i) as u32); _end();
-    }
+    _node("serial@10000000"); _prop("compatible", "ns16550a\0"); let s: [4]u32 = [0, SERIAL, 0, 0x100]; _nums("reg", s[..]);
+    _num("clock-frequency", 1843200); _num("interrupt-parent", 2); _num("interrupts", SERIAL_IRQ as u32); _end();
     _node("switch@11100000"); _prop("compatible", "sifive,test1\0sifive,test0\0syscon\0"); let w: [4]u32 = [0, SWITCH, 0, 0x1000]; _nums("reg", w[..]); _num("phandle", 3); _end();
     _node("poweroff"); _prop("compatible", "syscon-poweroff\0"); _num("regmap", 3); _num("offset", 0); _num("value", 0x5555); _end();
     _node("reboot"); _prop("compatible", "syscon-reboot\0"); _num("regmap", 3); _num("offset", 0); _num("value", 0x7777); _end();
