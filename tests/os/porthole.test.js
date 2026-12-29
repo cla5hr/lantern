@@ -53,5 +53,5 @@ B.build({ programs: true, quiet: true, tolerant: true }, function (err, img) {
   h = new H(img, { log: null, outside: ['\u0935'.repeat(40)], width: 800, height: 600 }); h.wait(2500); h.key('Escape'); h.wait(200); open(h, 'porthole'); h.key('Enter'); h.wait(300); ok(h.hole && !h.output.filter(function (l) { return /crash|HALT|panic/i.test(l); }).length, 'one long foreign name: ' + h.output.join('\n'));
   // without a helper: an explanation, and no hole for anybody
   h = new H(img, { log: null }); h.wait(2500); h.key('Escape'); h.wait(200); var bare = h.pixel(500, 200); open(h, 'porthole'); ok(h.pixel(500, 200) !== bare, 'says what is missing'); h.key('Enter'); h.wait(300); ok(h.hole === null && h.pixel(500, 200) === bare, 'and closes');
-  console.log('porthole: ' + (n - bad) + ' of ' + n + ' checks passed'); process.exit(bad ? 1 : 0);
+  console.log('porthole: ' + (n - bad) + ' of ' + n + ' checks passed'); process.exitCode = bad ? 1 : 0; setTimeout(process.exit, 3000).unref();     // at once, Node on Windows sometimes falls over what it is still closing
 });

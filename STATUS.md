@@ -13,9 +13,9 @@ Updated 2026-12-29.
 - **Chess** (`apps/chess/`): rules counted against known numbers of positions, four strengths, by wire with a friend.
 - **Linux** (`apps/burrow/`, `spec/linux.md`): an RV32 with a translator into Wick orders, compared with two other processors over 1.5 million orders. The image isn't ours and is fetched by whoever wants it.
 - **3D** (`lib/solid.tlw`, `spec/solid.md`) and the game **Switchback**: 43 to 55 pictures a second in Chrome, 38 to 50 in Firefox. The one mistake only a real browser showed: rows with alpha 0. `Headless.holes()` looks for that now.
-- **Python** (`py/`, `spec/python.md`, `tests/py/`): 42 programs and 554 mistakes answered as CPython 3.12 does. Written close to the end, two ordinary programs still found a mistake each, so there will be a few more.
+- **Python** (`py/`, `spec/python.md`, `tests/py/`): 50 programs and 554 mistakes answered as CPython 3.12 does. Of the last eight programs, all ordinary ones, half found something (`OrderedDict` as a base class, `cell_contents`, `range(…)[x]` with `__index__`, types as texts in `get_type_hints`), so there will be a few more.
 - The launcher knows what programs are for ("spreadsheet", "chat", "learn"), and a terminal opened with a command always shows it.
-- Two tests depended on the speed of the computer (`games_chess_os`, `burrow`); they wait for results now. `games_switchback` is three files, for it took five minutes.
+- Two tests depended on the speed of the computer (`games_chess_os`, `burrow`); they wait for results now. `games_switchback` is three files, for it took five minutes. Time limits are four times as long as before (`LANTERN_PATIENCE`), since they said "failed" whenever something else kept the computer busy.
 - Not tried by a person: how hard chess and Switchback are.
 
 ## Version 1.1.1 (29 December)

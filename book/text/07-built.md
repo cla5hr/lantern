@@ -49,7 +49,7 @@ Clear borders, written notes, honest lists of what's broken, and in the end some
 :::
 
 @chapter diary The diary
-> From the first line to the last test: a day and a half, with a power cut in the middle.
+> From the first line to the first finished version: a day and a half, with a power cut in the middle. And what came after.
 
 ![art:timeline](When what was built. The grey stretch is the night when the laptop's battery was empty.)
 
@@ -325,8 +325,8 @@ There's a struct, a list, a loop over it, and the clock. That's the skeleton of 
 Everything about Lantern lies in one folder, and in your repository on GitHub. For building you need a free program called Node.js, nothing else.
 
 ```plain
-node tools/build.js         makes build/lantern.html, about 13 seconds
-node tests/run.js           runs all the tests, about 7 minutes
+node tools/build.js         makes build/lantern.html, about half a minute
+node tests/run.js           runs all the tests, about a quarter of an hour
 node tests/run.js os/       only those for the system
 ```
 

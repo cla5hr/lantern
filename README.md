@@ -5,7 +5,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><img src="book/img/lantern.gif" width="768" alt="Lantern: the desktop, a terminal, two games and the web browser"></p>
 
-<p align="center"><code>0 dependencies</code> &nbsp; <code>108,000 lines in its own language</code> &nbsp; <code>126 of 126 test programs pass</code> &nbsp; <code>1 HTML file, 9.5 MB</code></p>
+<p align="center"><code>0 dependencies</code> &nbsp; <code>108,000 lines in its own language</code> &nbsp; <code>146 of 146 test programs pass</code> &nbsp; <code>1 HTML file, 9.5 MB</code></p>
 
 <p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
 
@@ -109,7 +109,7 @@ instruction. By the numbers it fits into an FPGA that hobbyists can buy. Nobody 
 
 ## Read the book
 
-[**The Lantern Book**](book/lantern-book.pdf) (PDF, 148 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
+[**The Lantern Book**](book/lantern-book.pdf) (PDF, 164 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
 what a number is to a machine, what a processor does, how a language becomes instructions, how windows, files and web pages work, and how all of this was built and tested.
 
 <p align="center"><a href="book/lantern-book.pdf"><img src="book/img/pages.png" alt="Six pages of the book"></a></p>
@@ -130,8 +130,8 @@ It listens on your own computer only, and refuses to reach into your home networ
 ## Build and test
 
 ```
-node tools/build.js                     # everything into build/lantern.html, about 13 seconds
-node tests/run.js                       # all tests, about 7 minutes
+node tools/build.js                     # everything into build/lantern.html, about half a minute
+node tests/run.js                       # all tests, about a quarter of an hour
 ```
 
 The tests run both processors against each other, both compilers against each other, the file system with the power cut at random moments, the

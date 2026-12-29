@@ -100,7 +100,14 @@ function build(pages) {
 function browser() { return [process.env.CHROME, 'C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium'].filter(function (f) { return f && fs.existsSync(f); })[0]; }
 function print(to) {
   var dir = path.join(OUT, 'profile'); fs.rmSync(to, { force: true });
-  cp.execFileSync(browser(), ['--headless=new', '--disable-gpu', '--no-first-run', '--user-data-dir=' + dir, '--no-pdf-header-footer', '--generate-pdf-document-outline', '--virtual-time-budget=20000', '--print-to-pdf=' + to, 'file:///' + path.join(OUT, 'book.html').replace(/\\/g, '/')], { stdio: 'ignore', timeout: 100000 });
+  var p = cp.spawn(browser(), ['--headless=new', '--disable-gpu', '--no-first-run', '--user-data-dir=' + dir, '--no-pdf-header-footer', '--generate-pdf-document-outline', '--virtual-time-budget=20000', '--print-to-pdf=' + to, 'file:///' + path.join(OUT, 'book.html').replace(/\\/g, '/')], { stdio: 'ignore' }), end = Date.now() + 300000, size = 0;
+  for (;;) { // Chrome sometimes needs minutes to leave after its work is done, so it is the file that counts: whole, and no longer growing
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    var b = fs.existsSync(to) ? fs.readFileSync(to) : Buffer.alloc(0);
+    if (b.length && b.length === size && b.slice(-16).toString('latin1').indexOf('%%EOF') >= 0) break;
+    size = b.length; if (Date.now() > end) { p.kill(); throw new Error('the browser made no PDF in five minutes'); }
+  }
+  p.kill(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
 }
 build(null); if (process.argv[2] === '--html') process.exit();
 var first = path.join(OUT, 'first.pdf'), pages, round, order = chapters.map(function (c) { return c.id; }), given = {}, MEMO = path.join(OUT, 'tight.json'), memo = {};

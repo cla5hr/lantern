@@ -164,7 +164,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 @html </div>
 
 @plain app-shell All commands of the terminal
-> Fifty-six little programs, and what the shell can do by itself. `help NAME` tells more about each.
+> Fifty-eight little programs, and what the shell can do by itself. `help NAME` tells more about each.
 
 @html <div class="cols">
 
@@ -217,7 +217,9 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `sh` | runs a script |
 | `tlw` | compiles and runs Tallow programs |
 | `cc` | compiles and runs C programs |
+| `python` | runs Python programs, or asks for a line |
 | `flit` | runs JavaScript |
+| `linux` | runs one command in Linux, if you have fetched it |
 | `help` | shows these pages |
 | `shell` | how commands work together |
 | `jobs` | programs in the background |
