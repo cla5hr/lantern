@@ -27,7 +27,7 @@ if (fs.existsSync(path.join(dir, 'tutorial.html'))) {
 function run(f, o) { return U.run(C.compile('share/tallow/' + f), Object.assign({ root: L.ROOT, limit: 5000, check: true }, o)); }
 var r = run('examples/hello.tlw', { args: ['Ada'] }); check('hello', r.out === 'Hello, Ada!\n', r.out + r.error);
 r = run('examples/words.tlw', { args: ['share/tallow/tutorial.txt', '3'] }); check('words', !r.error && /^\d+ different words\n +\d+  =+ \w+\n( +\d+  =+ \w+\n){2}$/.test(r.out), r.out + r.error);
-['examples/clock.tlw', 'examples/mirrors.tlw', 'examples/fireflies.tlw', 'new/window.tlw'].forEach(function (f) {
+['examples/clock.tlw', 'examples/mirrors.tlw', 'examples/fireflies.tlw', 'examples/crate.tlw', 'new/window.tlw'].forEach(function (f) {
   r = run(f, { events: [{ frames: 2 }, { click: [240, 196] }, { drag: [100, 100, 200, 120] }, { move: [120, 130, 1] }, { frames: 3 }, { close: true }] }); check(f, !r.error && r.code === 0, r.error);
 });
 fs.unlinkSync(abs);
