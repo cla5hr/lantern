@@ -477,7 +477,7 @@ archive has nothing, and the two places where zip says the same thing have to ag
     needs: 1.4                    the oldest Lantern that can run it. `const LANTERN` in `lib/pack.tlw` is this one: raise it with each release
     words: ants colony nature     if it likes: the search finds these, too, up to 120
     runs: window                  or terminal
-    draw: disc 8a5a3c 12 21 9     its icon, if it likes, on 24 × 24: "box COLOUR x y w h r", "disc COLOUR x y r", "line COLOUR x0 y0 x1 y1 width", "poly COLOUR x y x y x y …"; one line each, all together
+    draw: disc 8a5a3c 12 21 9     its icon, if it likes, on 24 × 24: "box COLOUR x y w h r", "disc COLOUR x y r", "line COLOUR x0 y0 x1 y1 width", "poly COLOUR x y x y x y …" (without dents); one line each, all together
 
     and after an empty line the description, 20 to 1500 bytes.
 

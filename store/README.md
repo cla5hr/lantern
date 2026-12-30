@@ -32,7 +32,7 @@ The folder is called like the `id`. All of it together may have 1,500,000 bytes,
 
 * `group` is Everyday, Learning, Music, Games or Worlds. `needs` is the oldest Lantern that it runs on. `version` is a whole number and goes up with each change, or nobody gets the new one.
 * `words` are more words that the search finds it by. `runs` is `window` or `terminal`. Both can be left out.
-* `draw` lines are its icon, on 24 × 24, one shape each, the first at the bottom: `box COLOUR x y width height corner`, `disc COLOUR x y radius`, `line COLOUR x0 y0 x1 y1 width`, `poly COLOUR x y x y x y …`. Without them it gets its first letter.
+* `draw` lines are its icon, on 24 × 24, one shape each, the first at the bottom: `box COLOUR x y width height corner`, `disc COLOUR x y radius`, `line COLOUR x0 y0 x1 y1 width`, `poly COLOUR x y x y x y …` (a shape without dents; one with a dent is made of two). Without them it gets its first letter.
 * The whole of it, with all limits, is in `spec/os.md`, section 10.
 
 ## Rules
