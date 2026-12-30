@@ -9,7 +9,8 @@ var Jit = null, ours = [], i;
 for (i = 0; i < document.head.children.length; i++) ours.push(document.head.children[i]);
 var heads = ours.length;
 for (i = 0; i < document.body.children.length; i++) ours.push(document.body.children[i]);
-if (query.indexOf('interp') < 0 && typeof WebAssembly === 'object') Jit = require('./jit.js').Jit;
+// Moth has WebAssembly, too, but not the memory for a second machine and its translator.
+if (query.indexOf('interp') < 0 && typeof WebAssembly === 'object' && !/ Moth\//.test(navigator.userAgent)) Jit = require('./jit.js').Jit;
 // Without the translator this may be a page inside Moth, where memory is short: there the packed disk is not kept.
 function data(id) { var e = document.getElementById(id), t = e.textContent.trim(); if (!Jit) e.textContent = ''; return shell.fromBase64(t); }
 // The source of this page, for the machine's own internet (http://lantern.example/computer.html): only what came with

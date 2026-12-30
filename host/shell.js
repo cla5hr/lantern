@@ -172,10 +172,11 @@ function start(cfg) {
     for (k in more) opts[k] = more[k];
     machine = null; image = null; api.store = store;
     if (shot) { try { machine = thaw(opts, shot); } catch (e) { if (cfg.log) cfg.log('' + e); return false; } api.store = machine.o.user; cfg.status(''); }
-    while (!machine) { // first without the translator, then with less and less memory
+    while (!machine) { // too little memory for the translator: with less of it, down to 64 MB, for that is still many times faster than without. Then without it, and with less and less again
       try { machine = new Machine(opts); }
       catch (e) {
-        if (cfg.Jit) { cfg.Jit = null; opts.Jit = null; if (cfg.log) cfg.log('WebAssembly is not available: ' + e.message); }
+        if (cfg.Jit && e instanceof RangeError && opts.ram > 67108864) { opts.ram /= 2; if (cfg.log) cfg.log('not enough memory (' + e.message + '), trying ' + (opts.ram >> 20) + ' MB'); }
+        else if (cfg.Jit) { opts.ram = cfg.ram; cfg.Jit = null; opts.Jit = null; if (cfg.log) cfg.log('WebAssembly is not available: ' + e.message); }
         else if (opts.ram > 33554432) { opts.ram /= 2; if (cfg.log) cfg.log('not enough memory (' + e.message + '), trying ' + (opts.ram >> 20) + ' MB'); }
         else throw e;
       }

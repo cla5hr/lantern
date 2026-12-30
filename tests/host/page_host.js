@@ -52,7 +52,7 @@ function Tab(browser, href, session) {
   Object.defineProperty(win, 'sessionStorage', { get: function () { if (browser.without.session) throw new Error('SecurityError'); return storage(self.session, self.touched, 'sessionStorage'); } });
   lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function (name) { return database(browser, name); } }; });
   var nav = { clipboard: { writeText: function (t) { reach('clipboard ' + t); return Promise.resolve(); } } };
-  this.nav = nav; if (browser.persist) nav.storage = { persist: function () { reach('persist'); return Promise.resolve(true); } };
+  this.nav = nav; if (browser.agent) nav.userAgent = browser.agent; if (browser.persist) nav.storage = { persist: function () { reach('persist'); return Promise.resolve(true); } };
   if (browser.room) { win.MediaStream = browser.room.cfg().Stream; win.AudioContext = browser.room.cfg().Context; nav.mediaDevices = browser.room.cfg().media; }      // from fake_sound.js: this browser has sound tracks and a microphone
   if (browser.sticks) nav.getGamepads = function () { return browser.sticks; };
   lazy(nav, 'locks', function () { return { request: function (n, o, f) { return new Promise(function (yes) { setTimeout(function () { if (browser.held[n]) { f(null); yes(); return; } browser.held[n] = self; Promise.resolve(f({})).then(yes); }, 0); }); } }; });

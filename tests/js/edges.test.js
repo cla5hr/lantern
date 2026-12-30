@@ -12,7 +12,7 @@ var host = (function () {
   var file = path.join(ROOT, 'host/usermode.js'), s = text('host/usermode.js'), m = new Module(file + '#joined', module);
   s = put(s, 'var f = freed.get(n), p;\n    if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192 && !join(n)) return 0; f = freed.get(n); if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { p = heapAt; heapAt += n; } }',
     'var p = 0; if (!holes) holes = [[heapAt, B + cpu.ram - 8192]];\n    for (var q = 0; q < holes.length && !p; q++) if (holes[q][1] - holes[q][0] >= n) { p = holes[q][0]; holes[q][0] += n; }\n    if (!p) return 0; U8.fill(0, p - B, p - B + n);');
-  s = put(s, 'if (!freed.has(p)) freed.set(p, []); freed.get(p).push(a);', 'holes.push([a, a + p]); holes = holes.filter(function (h) { return h[0] < h[1]; }).sort(function (x, y) { return x[0] - y[0]; }).reduce(function (l, h) { var e = l[l.length - 1]; if (e && e[1] === h[0]) e[1] = h[1]; else l.push(h); return l; }, []);');
+  s = put(s, 'if (!freed.has(n)) freed.set(n, []); freed.get(n).push(a);', 'holes.push([a, a + n]); holes = holes.filter(function (h) { return h[0] < h[1]; }).sort(function (x, y) { return x[0] - y[0]; }).reduce(function (l, h) { var e = l[l.length - 1]; if (e && e[1] === h[0]) e[1] = h[1]; else l.push(h); return l; }, []);');
   s = put(s, 'var tp = heapAt;', 'var holes = null, tp = heapAt;');
   m.filename = file; m.paths = module.paths; m._compile(s, file); return m.exports;
 })();
