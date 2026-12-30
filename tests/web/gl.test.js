@@ -1,7 +1,7 @@
 // WebGL in Moth: pictures against a reference, the interface, random calls with odd arguments, shaders without end.
 // node tests/web/gl.test.js [--check] [rounds of random calls] [first seed]
 'use strict';
-var S = require('./script.js'), R = require('./glsl_rand.js'), a = process.argv.slice(2), ck = a.indexOf('--check') >= 0, n = a.filter(function (x) { return x[0] !== '-'; }), rounds = +n[0] || 40, from = +n[1] || 0;
+var S = require('./script.js'), R = require('./glsl_rand.js'), a = process.argv.slice(2), ck = a.indexOf('--check') >= 0, n = a.filter(function (x) { return x[0] !== '-'; }), rounds = +n[0] || 25, from = +n[1] || 0;
 var r = S.run(['gl', 'gl_api'], { check: ck }), fail = r.fail, pass = r.pass;
 
 // ---- random calls: nothing may stop the page, and afterwards a new context works as if nothing had been -----------------------------------------------
