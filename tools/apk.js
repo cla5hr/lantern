@@ -5,12 +5,14 @@
 //   node tools/apk.js [--key FILE] [--from build/lantern.html] [--out build/lantern.apk]
 //   node tools/apk.js --new-key FILE        makes the key for real releases: once, outside of this folder, and to be kept
 // Without --key the app is signed with a key for tests only (build/test-key.pem, made when it is missing).
-var fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib'), dex = require('./dex.js'), icon = require('./icon.js'), HOME = require('../host/link.js').HOME, ROOT = path.join(__dirname, '..');
+var fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib'), dex = require('./dex.js'), icon = require('./icon.js'), HOME = require('../host/link.js').HOME, addresses = require('../relay/addresses.js'), ROOT = path.join(__dirname, '..');
 var PACKAGE = 'io.github.cla5hr.lantern', MIN = 26, TARGET = 35;
 // What the page may do in there, said once more in the web's own words: its own code and pictures, and nothing from anywhere.
 var POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+// The blocks of addresses that are not public (relay/addresses.js), as letters in a string: see refuse4 in phone/app.smali.
+var BLOCKS = addresses.BLOCKS4.map(function (b) { return String.fromCharCode(b[0], b[1], b[2], b[3], b[4], b[5].length) + b[5]; }).join('');
 // Numbers of the attributes that Android's own programs look for, as its reference has them (android.R.attr).
-var ATTR = { theme: 0x01010000, label: 0x01010001, icon: 0x01010002, name: 0x01010003, exported: 0x01010010, launchMode: 0x0101001d, configChanges: 0x0101001f, value: 0x01010024, mimeType: 0x01010026, scheme: 0x01010027, host: 0x01010028, pathPrefix: 0x0101002b,
+var ATTR = { theme: 0x01010000, label: 0x01010001, icon: 0x01010002, name: 0x01010003, exported: 0x01010010, required: 0x0101028e, launchMode: 0x0101001d, configChanges: 0x0101001f, value: 0x01010024, mimeType: 0x01010026, scheme: 0x01010027, host: 0x01010028, pathPrefix: 0x0101002b,
   windowBackground: 0x01010054, drawable: 0x01010199, minSdkVersion: 0x0101020c, versionCode: 0x0101021b, versionName: 0x0101021c, windowSoftInputMode: 0x0101022b, targetSdkVersion: 0x01010270, allowBackup: 0x01010280, statusBarColor: 0x01010451, navigationBarColor: 0x01010452 };
 var THEME = 0x01030129;                                 // android.R.style.Theme_DeviceDefault_NoActionBar
 var NIGHT = 0xff0d0b14, ANDROID = 'http://schemas.android.com/apk/res/android';
@@ -78,7 +80,9 @@ function manifest(id, version) {
   if (n.length !== 3 || n.some(function (v) { return !(v >= 0 && v < 100); })) throw new Error('version ' + version);
   return ['manifest', { versionCode: { int: n[0] * 10000 + n[1] * 100 + n[2] }, versionName: version, package: PACKAGE },
     ['uses-sdk', { minSdkVersion: { int: MIN }, targetSdkVersion: { int: TARGET } }],
-    ['uses-permission', { name: 'android.permission.INTERNET' }],                       // for Tin Can, from browser to browser; the page itself is never loaded from there
+    ['uses-permission', { name: 'android.permission.INTERNET' }],                       // for Tin Can, from browser to browser, and for Moth; the page itself is never loaded from there
+    ['uses-permission', { name: 'android.permission.RECORD_AUDIO' }], ['uses-permission', { name: 'android.permission.MODIFY_AUDIO_SETTINGS' }],      // to talk in Tin Can. Android asks the user for the first; without the second, which nobody is asked for, web views find no microphone
+    ['uses-feature', { name: 'android.hardware.microphone', required: { bool: false } }],      // good without one, too
     ['application', { theme: { ref: id['style/app'] }, label: 'Lantern', icon: { ref: id['mipmap/lantern'] }, allowBackup: { bool: false } },      // no copy of somebody's files on a server of the phone's maker
       ['meta-data', { name: 'android.webkit.WebView.MetricsOptOut', value: { bool: true } }], ['meta-data', { name: 'android.webkit.WebView.EnableSafeBrowsing', value: { bool: false } }],      // nobody is told about the one address there is
       ['activity', { name: PACKAGE + '.Main', exported: { bool: true }, launchMode: { int: 2 }, configChanges: { hex: all }, windowSoftInputMode: { hex: 0x10 } },
@@ -91,12 +95,13 @@ var OLD = '<script id="site-old">\n(function () {\n  var m = /Chrome\\/(\\d+)/.e
   '    d.textContent = "The part of Android that shows Lantern is from long ago (version " + m[1] + "). Get the newest \\u201cAndroid System WebView\\u201d and \\u201cChrome\\u201d from the Play Store if something does not work. Tap here to go on.";\n' +
   '    d.style.cssText = "position: fixed; left: 0; right: 0; top: 0; padding: 16px; background: #f6c177; color: #241c3c; font: 16px sans-serif";\n    d.onclick = function () { document.body.removeChild(d); };\n    document.body.appendChild(d);\n  });\n})();\n</script>\n';
 function page(html) { var at = html.indexOf('</head>\n<body>'); if (at < 0 || html.indexOf('<canvas id="screen">') < 0 || /id="site-/.test(html.slice(0, at))) throw new Error('this is not the page that tools/build.js makes'); return html.slice(0, at) + OLD + html.slice(at); }
+function program() { return fs.readFileSync(path.join(ROOT, 'phone/app.smali'), 'utf8').replace('@POLICY@', POLICY).replace('"@BLOCKS@"', function () { return JSON.stringify(BLOCKS); }); }
 function parts(html, version) { // [name, bytes, packed?]
   var r = resources([['color', {}, [['night', { color: NIGHT }]]], ['drawable', { density: 640 }, [['back', 'res/back.png'], ['front', 'res/front.png'], ['ink', 'res/ink.png']]], ['mipmap', { density: 0xfffe, sdk: 26 }, [['lantern', 'res/lantern.xml']]],
     ['style', {}, [['app', { parent: THEME, items: { windowBackground: { ref: 'color/night' }, statusBarColor: { color: NIGHT }, navigationBarColor: { color: NIGHT } } }]]]]);
   function layer(n) { return { drawable: { ref: r.id['drawable/' + n] } }; }
   function picture(o) { return icon.png(icon.draw(432, o), 432, 432); }                 // 108 units in the finest grain; phones cut any shape out of the middle 72
-  return [['AndroidManifest.xml', xml(manifest(r.id, version)), true], ['classes.dex', dex.assemble(fs.readFileSync(path.join(ROOT, 'phone/app.smali'), 'utf8').replace('@POLICY@', POLICY)), true], ['resources.arsc', r.data, false],
+  return [['AndroidManifest.xml', xml(manifest(r.id, version)), true], ['classes.dex', dex.assemble(program()), true], ['resources.arsc', r.data, false],
     ['assets/index.html', Buffer.from(page(html)), true], ['res/lantern.xml', xml(['adaptive-icon', {}, ['background', layer('back')], ['foreground', layer('front')], ['monochrome', layer('ink')]]), true],
     ['res/back.png', picture({ back: 'full' }), false], ['res/front.png', picture({ lamp: 0.44, glow: true }), false], ['res/ink.png', picture({ lamp: 0.44, ink: 0xffffff }), false]];
 }
@@ -141,7 +146,7 @@ function readKey(pem) {
   return k;
 }
 function apk(html, version, pem) { var z = zip(parts(html, version)), block = sign(z, readKey(pem)), end = Buffer.from(z[2]); end.writeUInt32LE(z[0].length + block.length, 16); return Buffer.concat([z[0], block, z[1], end]); }       // what is signed says where the list would be without the block
-module.exports = { apk: apk, newKey: newKey, PACKAGE: PACKAGE, POLICY: POLICY };
+module.exports = { apk: apk, newKey: newKey, program: program, PACKAGE: PACKAGE, POLICY: POLICY };
 
 if (require.main === module) {
   var o = { from: path.join(ROOT, 'build/lantern.html'), out: path.join(ROOT, 'build/lantern.apk') }, a = process.argv.slice(2), i, test = path.join(ROOT, 'build/test-key.pem'), file;
