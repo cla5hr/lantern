@@ -26,5 +26,5 @@ t.h.click(700, 636); t.wait(200); t.key('F4', 4); t.wait(400); monitor(); t.shot
 choose('busy2'); inside(); held('one that is busy', 'Paused'); t.shot('busy'); var a = value('rounds'); t.key('F7'); held('one line', 'before line'); t.key('F4', 4); t.wait(500);
 monitor(); choose('busy2'); inside(); held('it went on when the Editor was closed', 'Paused'); t.check('and has worked', value('rounds') > a + 1000, true); t.key('F4', 4); t.wait(400);
 monitor(); choose('busy'); inside(); held('one without names', 'Paused'); t.wait(300); t.shot('nameless'); t.check('shows its instructions', [e('_it.k.known'), e('_it.tab')], [false, 1]);
-monitor(); inside(); t.wait(800); t.shot('taken'); t.check('nobody can look into it twice', e('_it.live'), false); t.key('Enter'); t.wait(300);
+monitor(); t.shot('list'); t.check('Monitor says that it is paused', m('_items', 2).filter(function (i) { return i.held; }).map(function (i) { return i.title; }), ['busy']); inside(); t.wait(800); t.shot('taken'); t.check('nobody can look into it twice', e('_it.live'), false); t.key('Enter'); t.wait(300);
 t.done();
