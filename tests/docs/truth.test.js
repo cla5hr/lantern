@@ -74,7 +74,7 @@ check('the sizes of crumbs in the Almanac', page('almanac.example/memory.html').
 check('more than 120 instructions', isa.byOp.filter(Boolean).length > 120);
 var lines = 0; ['apps', 'bin', 'flit', 'lib', 'moth', 'os', 'tlw', 'cc', 'py'].forEach(function (d) { all(d, /\.tlw$/).forEach(function (f) { lines += read(f).split('\n').length; }); }); check('more than a hundred thousand lines', lines > 100000 && lines < 125000, lines);
 var sentences = JSON.parse(read('web/longtable.example/_first.json')).rules.reduce(function (n, x) { return n + x[2].length; }, 0); check('about two dozen sentences', page('longtable.example/house.html').indexOf('two dozen') > 0 === (sentences > 20 && sentences < 29), sentences);
-if (fs.existsSync('build/lantern.html')) { var size = fs.statSync('build/lantern.html').size; check('nine and a half million letters', size > 9.2e6 && size < 9.8e6, size); }
+if (fs.existsSync('build/lantern.html')) { var size = fs.statSync('build/lantern.html').size; check('ten million letters', size > 9.6e6 && size < 10.4e6, size); }
 // The keys for tabs: the browser around Lantern closes the whole computer with Ctrl+W.
 var keys = page('almanac.example/moth.html'); check('no Ctrl+W, T, N, Tab in the table of keys', !/<kbd>Ctrl\+([WTN]|Tab|Page Down)</.test(keys)); ['T', 'W', 'N'].forEach(function (k) { check('Alt+' + k, keys.indexOf('<kbd>Alt+' + k + '<') > 0 && read('apps/moth/main.tlw').indexOf('Alt+' + k) > 0); });
 // The night bus at its own time of day.

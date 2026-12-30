@@ -60,7 +60,7 @@ drawImage, globalAlpha, save/restore, transforms.
 
 ## WebGL 1 (`moth/gl*.tlw`, `moth/glsl_*.tlw`, `moth/bind_gl.tlw`)
 
-There is no graphics card: Moth draws the triangles itself. Nothing of it runs or takes memory before a page asks for `getContext('webgl')`.
+There is no graphics card: Moth draws the triangles itself. Nothing of it runs or takes memory before a page asks a canvas for its `webgl` context.
 
 | File | |
 |---|---|
