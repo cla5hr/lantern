@@ -48,5 +48,11 @@ t.key('F7'); held('next', 'line 13'); t.key('F7', 1); held('into the call', 'lin
 t.key('F7'); held('on', 'line 14'); t.check('something for everybody', vars()._paid, '42'); t.key('F7'); held('it has printed', 'line 15'); t.wait(200); t.check('the output', p('_out.buf'), 'paid 42\n'); t.shot('output');
 t.key('F5'); held('a null pointer', 'one of those below is null'); t.check('which one', vars().last, 'null'); t.shot('null');
 t.key('F5', 1); t.wait(400); t.check('and it is over', [p('_it.live'), p('_pid'), p('_done')], [false, 0, p('_done')]); t.check('as a crash', p('_done'), /^Crashed after/);
-t.key('F7'); held('once more', 'line 12'); t.key('F4', 4); t.wait(600); t.shot('closed');
+t.key('F7'); held('once more', 'line 12');
+// the text is changed while the program stands still: what is shown stays beside its own line
+function to(n) { t.key('g', 2); t.wait(200); t.type(String(n)); t.key('Enter'); t.wait(200); } function here() { var a = p('t.cur'), b = p('t.buf'); return b.slice(b.lastIndexOf('\n', a - 1) + 1, (b + '\n').indexOf('\n', a)).trim(); }
+to(3); t.key('Enter'); t.key('Enter'); t.wait(200); t.check('two lines more above', p('_it.line'), 14); t.key('F7'); held('the next line', 'before line 15'); t.check('is the right one', [p('_it.line'), here()], [15, '_paid = total(items);']); t.shot('moved');
+t.key('F7', 1); held('in the call', 'before line 7'); t.check('also there', here(), 'var sum = 0;'); t.click(12, line(16) + 30, 2); t.shot('beside'); for (k = 0; k < 3; k++) t.key('ArrowDown'); t.key('Enter'); held('to a line', 'before line 16'); t.check('is the one that was meant', here(), 'println("paid ", _paid);');
+to(17); t.key('ArrowDown', 1); t.key('Backspace'); t.wait(200); t.key('F7'); held('the next one is gone', 'Paused.'); t.check('no other is shown for it', p('_it.line'), 0); t.key('F5'); held('the crash', 'below is null'); t.check('is told with the lines of now', [here(), p('_out.buf').split('\n').slice(-2)[0]], ['println(last.name);', 'sums.tlw:17: stopped in main']); t.shot('told');
+t.key('F4', 4); t.wait(600); t.shot('closed');
 t.done();
