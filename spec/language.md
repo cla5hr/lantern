@@ -200,6 +200,7 @@ In `lib/`, on the machine in `/sys/share/tallow/lib`. Each file begins with an e
 | `sys.tlw` | files: `file_read file_write file_exists file_open file_close file_stat dir_list`; time: `time_ms sleep clock`; programs: `proc_spawn proc_wait pipe`; `random`. The other calls: `os.md` |
 | `cli.tlw` | command line tools: options, messages, reading lines, colours |
 | `gfx.tlw` | drawing and text on a surface |
+| `bidi.tlw` | text from the right and from the left in one line, for Moth and Writer: `bidi_class bidi_mirror bidi_rtl bidi_text bidi_order` |
 | `ui.tlw` | windows and controls; `ui_text.tlw`, `ui_files.tlw` for editing text and opening files |
 | `game.tlw` | the frame of a game: time, keys, controllers, sound, scores |
 | `look.tlw`, `look_py.tlw`, `ui_look.tlw` | looking into another program: its calls, variables, one line after the other (`tlw build --look`, `os.md`) |

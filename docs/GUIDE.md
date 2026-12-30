@@ -30,7 +30,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * The lantern at the bottom left opens the launcher, and so does Ctrl+Space; type to find programs, files, settings, words inside your texts, pages of the built-in internet, or the answer to a sum.
   Small mistakes in typing are forgiven. On the bare desktop you can simply start to type.
 * `help` in the terminal lists the commands.
-* Nineteen programs and twelve games are there, and Laurels, which keeps the results of the games.
+* Twenty programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
@@ -74,6 +74,23 @@ address: a copy of the page opened from somewhere else starts with an empty disk
   Windows fill a small screen. When the screen gets smaller, a window that doesn't fit any more is pulled in, and goes back when there is room again. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides.
 * **As an app:** the web site can be installed, on Android, on an iPhone and on a computer, and then starts without the internet, too. For Android there is also a file, `lantern.apk`. [phone.md](phone.md) says how, and where
   your files are then.
+
+## Write a letter
+
+Writer is in the launcher; typing "letter" finds it, too. A new text is an empty page; "New…" in the menu File has four that are begun already: a letter, a report, an invitation and a list.
+
+* **Kinds of paragraphs.** The first box in the bar says what a paragraph is: text, title, heading, quote… "Styles…" in the menu Format changes how a kind looks, and with it every paragraph of that kind. If your headings are headings,
+  "Contents" in the menu Insert makes a table of contents that stays right by itself.
+* **Lists** begin by themselves: write `- `, `1. ` or `[] ` at the start of a line. Tab goes one step deeper, Shift+Tab back; Enter in an empty line ends the list. A click ticks a box.
+* **Pictures** come from the menu, from the clipboard (copy in Paint, paste here), from Files, or by dropping one on the window. Click it and pull its corner to scale it. **Tables** come from the menu or out of Tally; pull the lines between the columns, and Tab
+  goes to the next cell. The menu Table is there while you are in one.
+* **Pages** are A4 or Letter, upright or sideways: "Page…" in the menu Format, with margins, page numbers, and lines for the top and the bottom of each page. In a narrow window, on a phone for instance, Writer shows only the text; the sign with the lines at the lower edge changes between the two.
+* **Hebrew, Arabic and other texts from the right** begin at the right by themselves. The arrow keys go where they point.
+* **Finding:** Ctrl+F, and Ctrl+H to replace. The search of the launcher looks into your texts as well and opens them at the place.
+* **Files** end in `.leaf`. For others, the menu File makes a PDF, a `.docx`, a web page, Markdown or plain text; Writer opens the last four of these, too, and tells you if something could not be taken along.
+  When it saves such a text, it makes a `.leaf` file and leaves yours as it was.
+* **Printing** is not possible from inside the page. "Print…" gives your computer a PDF, which it can print; it looks just like the pages in Writer.
+* **If the light goes out,** Writer keeps a copy of unsaved work, a few seconds old, and offers it the next time you open it.
 
 ## Find a mistake: pause and look inside
 
@@ -216,7 +233,7 @@ of that Linux that Burrow works around.
 5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay or the
    Android app, if there is one.
 
-The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `python.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
+The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `python.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`, `leaf.md` (the files of Writer); `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 
 ## The chip
 

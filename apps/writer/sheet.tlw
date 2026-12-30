@@ -1,0 +1,445 @@
+// Where everything stands on paper: how wide letters are, where lines and pages end.
+//
+//   sheet_lay(&q, d);      only what has changed since the last time is worked out again
+//
+// All lengths are whole numbers of 1/100 pt, the same for the screen at every size and for a PDF, so that lines end at the same
+// place everywhere. A paragraph has strips (its lines), which know nothing of pages; a piece is some of its strips on one page.
+import "apps/writer/script.tlw";
+import "lib/bidi.tlw";
+
+// ---- letters ----------------------------------------------------------------------------------------------------------
+struct Wide { adv: i32, left: u8, right: u8, ready: bool }      // in 1/1000 of the size; the groups for glyph_kern
+var _wide: Map<i32, Wide>; var _quick: [16][128]Wide; var _ga: Glyph; var _gb: Glyph; var _em: Font; var _st: Vec<GlyphSeg>;
+fn is_sign(code: i32) -> bool { return wants_colour(code) || (code > 0x2300 && code < 0x3300 && !glyph_has(code)); }      // drawn in colours of its own
+fn _measure(style: i32, code: i32, w: *Wide) {
+    w.ready = true;
+    if code < 32 || is_unseen(code) { return; }
+    if is_sign(code) { w.adv = font(50, style).glyph(code).adv * 20; return; }
+    w.adv = strokes_of(style, code, &_st, &w.left, &w.right);
+}
+fn strokes_of(style: i32, code: i32, v: *Vec<GlyphSeg>, left: *u8, right: *u8) -> i32 {      // at 1000 to the em; shades are made of points, which would be too many then
+    v.clear(); let shade = code >= 0x2591 && code <= 0x2593; let adv = glyph_strokes(shade ? 20 : 1000, style, code, v, left, right);
+    if shade { for &q in v.items() { q.x0 *= 50; q.x1 *= 50; q.y0 *= 50; q.y1 *= 50; q.r *= 50; } return rint(adv * 50) as i32; }
+    return rint(adv) as i32;
+}
+fn wide_of(style: i32, code: i32) -> *Wide {
+    if code < 128 { let w = &_quick[style & 15][code]; if !w.ready { _measure(style, code, w); } return w; }
+    let w = _wide.slot(code << 4 | (style & 15)); if !w.ready { var t: Wide; _measure(style, code, &t); let q = _wide.slot(code << 4 | (style & 15)); *q = t; return q; }
+    return w;
+}
+fn kern_of(a: *Wide, b: *Wide) -> i32 { if a.right == 0 || b.left == 0 { return 0; } _em.size = 1000; _ga.right = a.right; _gb.left = b.left; return glyph_kern(&_em, &_ga, &_gb); }
+
+// How the letters of one hand in one kind of paragraph come out.
+struct Pen { style: i32, size: i32, full: i32, rise: i32, ink: u32, mark: u32, bits: i32, link: i32, inset: i32, w: i32, h: i32, line: i32 }     // full: the size before it was raised or lowered
+var _pens: Map<i32, *Pen>; var _pens_id: i32;
+fn pen_of(m: *Manner, p: *Para, n: i32) -> *Pen {
+    if _pens_id != m.id { for &e in _pens.entries() { if e.used { free(e.val); } } _pens.clear(); _pens_id = m.id; }
+    let key = (n * Kit.All + p.kit) * 2 + (is_head(p) ? 1 : 0); let had = _pens.get(key);
+    if had != null { return *had; }
+    let h = hand(n); let k = look_of(m, p); let face = h.face > 0 ? h.face : k.face;
+    let p = new Pen { style: (face == Typeface.Machine ? Face.Mono : face == Typeface.Serif ? Face.Serif : 0) | (hand_bold(h, k) ? Face.Bold : 0) | (hand_italic(h, k) ? Face.Italic : 0), full: h.size > 0 ? h.size : k.size, ink: h.ink != 0 ? h.ink : k.ink, mark: h.mark, bits: h.bits, link: h.link, inset: h.inset, w: h.w, h: h.h, line: k.line };
+    p.size = p.full;
+    if h.bits & (Hb.Up | Hb.Down) { p.size = p.full * 64 / 100; p.rise = h.bits & Hb.Up ? p.full * 34 / 100 : -p.full * 14 / 100; }
+    _pens.put(key, p);
+    return p;
+}
+fn pen_wide(p: *Pen, code: i32) -> i32 { return (wide_of(p.style, code).adv * p.size + 500) / 1000; }
+
+// ---- a paragraph into strips ------------------------------------------------------------------------------------------------
+const STEP = 1800; const TAB = 3600;             // how far a level goes in; the places where a tab leads to
+struct Cl { at: i32, code: i32, w: i32, pen: *Pen, cut: bool }      // a letter with all that belongs to it (glyph_next); cut: a line may end behind it
+var _cl: Vec<Cl>; var _tabs: bool;
+fn _blank(c: i32) -> bool { return c == ' ' || (c >= 0x2000 && c <= 0x200A && c != 0x2007) || c == 0x3000 || c == 9; }
+fn _east(c: i32) -> bool { return (c >= 0x2E80 && c < 0xA000) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF01 && c < 0xFF61) || (c >= 0x20000 && c < 0x40000); }
+fn _no_start(c: i32) -> bool { return (c >= 0x3001 && c <= 0x3002) || c == 0x3005 || c == 0x3009 || c == 0x300B || c == 0x300D || c == 0x300F || c == 0x3011 || c == 0x3015 || c == 0x30FC || c == 0x3063 || c == 0x30C3 || (c >= 0x3083 && c <= 0x3087 && (c & 1) != 0) || (c >= 0x30E3 && c <= 0x30E7 && (c & 1) != 0) || c == 0xFF01 || c == 0xFF09 || c == 0xFF0C || c == 0xFF0E || c == 0xFF1A || c == 0xFF1B || c == 0xFF1F || c == '.' || c == ',' || c == ')' || c == '!' || c == '?' || c == ':' || c == ';' || c == 0x201D; }
+fn _no_end(c: i32) -> bool { return c == 0x3008 || c == 0x300A || c == 0x300C || c == 0x300E || c == 0x3010 || c == 0x3014 || c == 0xFF08 || c == '(' || c == 0x201C; }
+fn _may_cut(a: i32, b: i32, before: i32) -> bool {
+    if a == ' ' { return b != ' '; }
+    if a < 0x80 { return a == '-' && b > 0x40 && before > 0x40 || a == 9 || _east(b) && !_no_start(b) && !_no_end(a); }
+    if _blank(a) { return !_blank(b); }
+    if a == 0xAD || a == 0x200B || a == 0x2010 || a == 0x2013 || a == 0x2014 || a == 0xFFFC || b == 0xFFFC && a != 0xA0 { return b != ' '; }
+    return (_east(a) || _east(b)) && !_no_start(b) && !_no_end(a) && b != ' ' && b != 0xA0 && a != 0xA0;
+}
+// How large a picture is where there is this much room.
+fn inset_size(p: *Pen, room: i32, w: *i32, h: *i32) {
+    *w = p.w; *h = p.h;
+    if *w > room { *h = (p.h as f64 * room / p.w) as i32; *w = room; }
+}
+fn _note_wide(t: *Inset, p: *Pen) -> i32 { var sb: StrBuf; sb.add_int(t.used); let w = words_wide(p.style & ~(Face.Bold | Face.Italic), p.full * 64 / 100, sb.str()); sb.free(); return w; }
+fn words_wide(style: i32, size: i32, s: str) -> i32 {      // of a text in one hand
+    var i = 0; var sum = 0; var l: Wide; 
+    while i < s.len { let w = *wide_of(style, glyph_next(s, &i)); if l.ready { sum += kern_of(&l, &w); } sum += w.adv; l = w; }
+    return (sum as f64 * size / 1000) as i32;
+}
+fn _letters(d: *Script, p: *Para, a: i32, b: i32, room: i32) {      // fills _cl with the letters from a to b
+    let s = p.text(); let m = d.manner; var i = a; var k = 0; var end = 0; var pen = pen_of(m, p, 0); var last: Wide; var lp: *Pen = null; var c1 = 0; var c2 = 0;
+    _cl.clear(); _tabs = false;
+    while i < b {
+        while i >= end && k < p.spans.len { let q = p.spans.at(k); end += q.n; k++; pen = pen_of(m, p, q.hand); }
+        let at = i; let c = glyph_next(s, &i); let n = _cl.len;
+        if n > 0 && _may_cut(c1, c < PIECE ? c & 0x1FFFFF : 0x4000, c2) { _cl.data[n - 1].cut = true; }
+        var w = 0;
+        if pen.inset != 0 && c == 0xFFFC { let t = inset(pen.inset); var h = 0; if t != null && t.kind == Is.Picture { inset_size(pen, room, &w, &h); } else if t != null { w = _note_wide(t, pen); } last.ready = false; }
+        else if c == 9 { _tabs = true; last.ready = false; }
+        else {
+            let q = wide_of(pen.style, c); w = (q.adv * pen.size + 500) / 1000;
+            if last.ready && last.right != 0 && q.left != 0 && lp == pen { _cl.data[n - 1].w += (kern_of(&last, q) * pen.size) / 1000; }
+            last = *q; lp = pen;
+        }
+        _cl.push(Cl { at: at, code: c, w: w, pen: pen });
+        c2 = c1; c1 = c < PIECE ? c & 0x1FFFFF : 0x4000;
+    }
+}
+fn _rtl(s: str) -> bool {                        // are there letters that run from right to left?
+    for i in 0..s.len { let b = s.ptr[i]; if b >= 0xD6 && (b <= 0xDF || b == 0xE2 && i + 2 < s.len && (s[i + 1] == 0x80 && (s[i + 2] == 0x8F || s[i + 2] == 0xAB || s[i + 2] == 0xAE) || s[i + 1] == 0x81 && s[i + 2] == 0xA7) || b == 0xE0 && i + 1 < s.len && s[i + 1] < 0xA4 || b == 0xEF && i + 1 < s.len && s[i + 1] >= 0xAC && s[i + 1] != 0xBF && s[i + 1] != 0xBC && s[i + 1] != 0xBD) { return true; } }
+    return false;
+}
+fn first_char(code: i32) -> i32 { if code < PIECE { return code & 0x1FFFFF; } var c: [CLUSTER]i32; cluster_parts(code, &c); return c[0] == 0x200D ? 0x1F600 : c[0]; }
+// The levels of the letters of one paragraph, by their place in the text; kept for the paragraph that was asked about last.
+var _lv: Vec<u8>; var _lv_of: *Para; var _codes: Vec<i32>; var _lvs: Vec<i32>;
+fn _levels_of(p: *Para) {
+    if _lv_of == p { return; }
+    _lv_of = p; _codes.clear();
+    let s = p.text(); var i = 0; var k = 0;
+    while i < s.len { _codes.push(first_char(glyph_next(s, &i))); }
+    bidi_text(_codes.items(), p.right ? 1 : 0, &_lvs);
+    _lv.resize(s.len + 1); i = 0;
+    while i < s.len { _lv.data[i] = _lvs.data[k]; k++; glyph_next(s, &i); }
+}
+struct _Best { cost: f64, from: i32, at: i32, end: i32 }      // at: the letter with which the next line begins, end: behind the last one that is seen
+var _bst: Vec<_Best>; var _sum: Vec<i32>; var _gap: Vec<i32>;
+fn para_left(d: *Script, p: *Para) -> i32 { return d.kit(p).left + p.level * STEP + (p.list != 0 ? STEP : 0); }
+fn _strip(p: *Para, a: i32, b: i32, room: i32, first: i32) {      // letters a to b (of _cl) are a line
+    var w = 0; var gaps = 0; var e = b; var s = Strip { at: a < _cl.len ? _cl.data[a].at : p.buf.len, end: b < _cl.len ? _cl.data[b].at : p.buf.len, x: first };
+    while e > a && (_blank(_cl.data[e - 1].code) || _cl.data[e - 1].code == 10) { e--; }
+    var above = 0; var below = 0; var was: *Pen = null;
+    for i in a..b {
+        let q = &_cl.data[i];
+        if i < e { if q.code == 9 { w = _tab_at(w + first) - first; gaps = 0; } else { w += q.w; if q.code == ' ' { gaps++; } } }
+        if q.pen == was && q.code != 0xFFFC { continue; }
+        was = q.pen; _tall(was, q.code == 0xFFFC, room, &above, &below);
+    }
+    if e > a && _cl.data[e - 1].code == 0xAD { w += pen_wide(_cl.data[e - 1].pen, '-'); }
+    s.w = w; s.gaps = gaps; s.base = above; s.h = above + below;
+    p.strips.push(s);
+}
+fn _tab_at(x: i32) -> i32 { return (x / TAB + 1) * TAB; }
+fn _tall(q: *Pen, inset_: bool, room: i32, above: *i32, below: *i32) {
+    if inset_ && q.inset != 0 { let t = inset(q.inset); if t != null && t.kind == Is.Picture { var w = 0; var h = 0; inset_size(q, room, &w, &h); *above = max(*above, h + 200); *below = max(*below, 250); return; } }
+    let up = q.full * 80 / 100; let down = q.full * 21 / 100; let half = (q.full * q.line / 100 - up - down) / 2;
+    *above = max(*above, up + half); *below = max(*below, down + half);
+}
+// Letters a to b as lines, each as full as can be.
+fn _greedy(p: *Para, a: i32, b: i32, room: i32, first: i32) {
+    var from = a; var k = a; var cut = -1; var ind = first; var x = ind;
+    while k < b {
+        let q = &_cl.data[k]; var w = q.w;
+        if q.code == 9 { w = _tab_at(x) - x; }
+        let hy = q.code == 0xAD ? pen_wide(q.pen, '-') : 0;
+        if x + w + hy > room && k > from && !(_blank(q.code) && q.code != 9) && q.code != 10 && q.code != 0xAD {
+            let c = cut > from ? cut : k;
+            _strip(p, from, c, room, ind); from = c; k = c; cut = -1; ind = 0; x = 0; continue;
+        }
+        x += w; k++;
+        if q.cut && x + hy <= room { cut = k; }
+        else if q.cut && _blank(q.code) { cut = k; }
+    }
+    _strip(p, from, b, room, ind);
+}
+// The same, so that the gaps of all lines together are as even as they can be: every way to cut the paragraph is weighed, the squares
+// of what is wrong with each line added up. false: there is no good way (a word longer than the line).
+fn _weigh(p: *Para, a: i32, b: i32, room: i32, first: i32) -> bool {
+    _sum.clear(); _gap.clear(); _bst.clear();
+    var x = 0; var g = 0;
+    for i in a..b { _sum.push(x); _gap.push(g); let q = &_cl.data[i]; x += q.w; if q.code == ' ' { g += q.w; } }
+    _sum.push(x); _gap.push(g);
+    _bst.push(_Best { at: a, end: a, from: -1 });
+    for i in a..b { if _cl.data[i].cut || i == b - 1 { var e = i + 1; while e > a && _blank(_cl.data[e - 1].code) { e--; } _bst.push(_Best { cost: 1e30, at: i + 1, end: e }); } }
+    let n = _bst.len;
+    for i in 0..n - 1 {
+        let s = _bst.data[i]; if s.cost >= 1e30 { continue; }
+        let space = i == 0 ? room - first : room;
+        for j in i + 1..n {
+            let t = &_bst.data[j]; if t.end <= s.at { if j == n - 1 && s.cost < t.cost { t.cost = s.cost; t.from = i; } continue; }
+            let hy = _cl.data[t.end - 1].code == 0xAD; let w = _sum.data[t.end - a] - _sum.data[s.at - a] + (hy ? pen_wide(_cl.data[t.end - 1].pen, '-') : 0); let gap = _gap.data[t.end - a] - _gap.data[s.at - a];
+            var bad = 0.0;
+            if w > space { let r = gap > 0 ? (w - space) / (gap * 0.2) : 9.0; if r > 1 { if w - gap / 5 > space { break; } continue; } bad = 100 * r * r * r; }
+            else if j < n - 1 { let r = gap > 0 ? (space - w) / (gap * 0.6) : 30.0; bad = min(100 * r * r * r, 20000.0); }
+            if hy { bad += 60; }
+            let cost = s.cost + (10 + bad) * (10 + bad);
+            if cost < t.cost { t.cost = cost; t.from = i; }
+        }
+    }
+    if _bst.data[n - 1].cost >= 1e30 { return false; }
+    var way: Vec<i32>; var k = n - 1;
+    while k > 0 { way.push(k); k = _bst.data[k].from; }
+    var from = a;
+    for var i = way.len - 1; i >= 0; i-- { let to = _bst.data[way.get(i)].at; _strip(p, from, to, room, from == a ? first : 0); from = to; }
+    way.free();
+    return true;
+}
+fn flush_of(d: *Script, p: *Para) -> i32 { let k = d.kit(p).align; return p.align != 0 ? p.align : p.right && k == Flush.Left ? Flush.Right : k; }
+// Lines of p for this width. The work of a key press.
+fn para_lay(d: *Script, p: *Para, wide: i32) {
+    if p.wide == wide { return; }
+    p.wide = wide; p.strips.clear(); if _lv_of == p { _lv_of = null; }
+    let s = p.text(); let k = d.kit(p);
+    p.turns = _rtl(s); p.right = p.way == 2;
+    if p.way == 0 && p.turns { var j = 0; while j < s.len { let c = utf8_next(s, &j); let q = bidi_class(c); if q == BidiC.L || q == BidiC.R || q == BidiC.AL { p.right = q != BidiC.L; break; } } }
+    if p.way == 2 { p.turns = true; }
+    let room = max(wide - para_left(d, p) - k.right, 1000);
+    if p.kind == Pk.Rule { p.strips.push(Strip { h: 1200, base: 600, w: room }); }
+    else if p.kind == Pk.Contents { let h = d.manner.kits[0].size * 160 / 100; let n = max(d.heads.len, 1); for i in 0..n { p.strips.push(Strip { h: h, base: h * 70 / 100, w: room }); } }
+    else {
+        _letters(d, p, 0, s.len, room);
+        if _cl.len == 0 { let q = pen_of(d.manner, p, p.spans.len > 0 ? p.spans.get(0).hand : 0); var above = 0; var below = 0; _tall(q, false, room, &above, &below); p.strips.push(Strip { base: above, h: above + below }); }
+        else {
+            let even = flush_of(d, p) == Flush.Full; var a = 0; var first = p.list != 0 ? 0 : k.first;
+            loop {                                       // from one forced end to the next
+                var b = a; while b < _cl.len && _cl.data[b].code != 10 { b++; }
+                let end = min(b + 1, _cl.len);
+                if !(even && !_tabs && end - a < 20000 && end > a && _weigh(p, a, end, room, first)) { _greedy(p, a, end, room, first); }
+                first = 0; a = end;
+                if a >= _cl.len { break; }
+            }
+            if s[s.len - 1] == 10 { _strip(p, _cl.len, _cl.len, room, 0); let l = p.strips.last(); if l.h == 0 { let o = p.strips.at(p.strips.len - 2); l.base = o.base; l.h = o.h; } }
+        }
+        let f = flush_of(d, p); let n = p.strips.len;
+        for i in 0..n {
+            let q = p.strips.at(i); let left = room - q.x - q.w; let forced = q.end > 0 && q.end <= s.len && s[q.end - 1] == 10;
+            q.extra = f == Flush.Full && q.gaps > 0 && (left < 0 || (i < n - 1 && !forced)) ? left : 0;
+            if q.extra != 0 { if p.right { q.x = 0; } }
+            else if f == Flush.Middle { q.x += left / 2; } else if f == Flush.Right || (f == Flush.Full && p.right) { q.x = p.right ? left : q.x + left; }
+        }
+    }
+    if p.line != 0 { for &q in p.strips.items() { let was = d.kit(p).line; let add = q.h * p.line / max(was, 1) - q.h; if p.kind == Pk.Text { q.h += add; q.base += add / 2; } } }
+    p.tall = 0; for &q in p.strips.items() { p.tall += q.h; }
+}
+
+// A letter where it stands. x from the left edge of the strip's room; lv odd: from right to left.
+struct Spot { at: i32, end: i32, code: i32, x: i32, w: i32, pen: *Pen, lv: i32 }
+var _ord: Vec<i32>; var _slv: Vec<i32>; var _tmp: Vec<Spot>;
+fn strip_spots(d: *Script, p: *Para, k: i32, out: *Vec<Spot>) {      // the letters of a strip as one sees them, from left to right
+    let s = p.strips.at(k); out.clear();
+    if p.kind != Pk.Text { return; }
+    let room = max(p.wide - para_left(d, p) - d.kit(p).right, 1000);
+    _letters(d, p, s.at, s.end, room);
+    var e = _cl.len; while e > 0 && (_blank(_cl.data[e - 1].code) || _cl.data[e - 1].code == 10) { e--; }
+    var gap = 0; var given = 0; var x = s.x; var last_tab = -1; if _tabs { for i in 0..e { if _cl.data[i].code == 9 { last_tab = i; } } }
+    let first = k == 0 && p.list == 0 ? d.kit(p).first : 0;
+    for i in 0.._cl.len {
+        let q = &_cl.data[i]; var w = q.w;
+        if q.code == 9 { w = _tab_at(x - s.x + first) - (x - s.x + first); }
+        else if q.code == ' ' && i < e && i > last_tab && s.gaps > 0 { gap++; let to = (s.extra as f64 * gap / s.gaps) as i32; w += to - given; given = to; }
+        else if q.code == 0xAD && i == e - 1 { w = pen_wide(q.pen, '-'); q.code = '-'; }
+        else if q.code == 10 { w = 0; }
+        out.push(Spot { at: q.at, end: i + 1 < _cl.len ? _cl.data[i + 1].at : s.end, code: q.code, x: x, w: w, pen: q.pen });
+        x += w;
+    }
+    if !p.turns { return; }
+    _levels_of(p); let base = p.right ? 1 : 0;
+    _slv.clear(); for i in 0..out.len { let q = out.at(i); q.lv = i >= e ? base : _lv.data[q.at]; _slv.push(q.lv); if (q.lv & 1) != 0 { q.code = bidi_mirror(q.code); } }
+    _ord.resize(out.len); bidi_order(_slv.items(), _ord.items());
+    _tmp.clear(); for &q in out.items() { _tmp.push(*q); }
+    x = s.x; if p.right { for i in e..out.len { x -= out.at(i).w; } }      // blanks at the end of a line from the right hang out on the left
+    for i in 0..out.len { var q = _tmp.get(_ord.get(i)); q.x = x; x += q.w; out.set(i, q); }
+}
+// The strip to which a place belongs, and where in it the caret stands. side as in Script.
+fn strip_of(p: *Para, at: i32, side: i32) -> i32 {
+    if side == 1 && at > 0 && p.text()[at - 1] != 10 { for i in 0..p.strips.len { if at <= p.strips.data[i].end { return i; } } }
+    for i in 0..p.strips.len { if at < p.strips.data[i].end { return i; } }
+    return p.strips.len - 1;
+}
+fn caret_x(d: *Script, p: *Para, k: i32, at: i32, side: i32, v: *Vec<Spot>) -> i32 {      // v: strip_spots of it
+    for turn in 0..2 {
+        for &q in v.items() { if (side == 1) == (turn == 0) ? q.end == at && q.code != 10 : q.at == at { return ((q.lv & 1) != 0) == ((side == 1) == (turn == 0)) ? q.x : q.x + q.w; } }
+    }
+    return p.strips.at(k).x;
+}
+fn strip_hit(v: *Vec<Spot>, p: *Para, k: i32, x: i32, at: *i32, side: *i32) {      // the place nearest to x
+    *at = p.strips.at(k).at; *side = 0;
+    if v.len == 0 { return; }
+    var i = 0; while i + 1 < v.len && x >= v.at(i).x + v.at(i).w { i++; }
+    while i > 0 && v.at(i).w == 0 && v.at(i - 1).w > 0 && x < v.at(i).x { i--; }
+    let q = v.at(i); let right = x >= q.x + q.w / 2; let odd = (q.lv & 1) != 0;
+    if q.code == 10 { *at = q.at; return; }
+    if right != odd { *at = q.end; *side = 1; } else { *at = q.at; }
+}
+
+// ---- pages ---------------------------------------------------------------------------------------------------------------------
+struct Piece { p: i32, s0: i32, s1: i32, page: i32, x: i32, y: i32, w: i32 }      // strips s0 to s1 of paragraph p; x, y of their corner on the page, w: the room
+struct RowBox { p: i32, row: i32, page: i32, y: i32, h: i32, x: i32, w: i32, board: *Board, top: bool }     // a row of a table on a page; p: its first paragraph; top: it begins here
+struct NoteAt { p: i32, inset: i32, page: i32, y: i32 }      // y from the first of the notes on its page
+struct PageAt { a: i32, b: i32, ra: i32, rb: i32, na: i32, nb: i32, foot: i32 }      // pieces a to b, rows ra to rb and notes na to nb have parts on it, among others; foot: how high its notes are
+struct Pour { page: i32, y: i32, foot: i32, gap: i32 }
+struct Paper { paged: bool, wide: i32, w: i32, h: i32, edge: [4]i32, text: i32, pieces: Vec<Piece>, pages: Vec<PageAt>, rows: Vec<RowBox>, notes: Vec<NoteAt>, id: i32, of: *Script, last: i32 }     // wide: of the window, when it is not in pages; last: how far the text goes there
+const PAD_X = 500; const PAD_Y = 260; const ENDLESS = 0x30000000;
+fn paper_size(m: *Manner, w: *i32, h: *i32) { let a = m.letter ? 61200 : 59528; let b = m.letter ? 79200 : 84189; *w = m.wide ? b : a; *h = m.wide ? a : b; }
+
+fn _numbers(d: *Script) {                        // of lists and notes, and which headings there are
+    var n: [LEVELS]i32; var note = 0; var heads = 0; var same = true; var o: *Para = null;
+    for i in 0..d.paras.len {
+        let p = d.paras.data[i];
+        if o != null && !p.same_cell(o) { for k in 0..LEVELS { n[k] = 0; } }
+        if p.list == 0 { if p.level == 0 && !(p.board == null && p.is_bare()) { for k in 0..LEVELS { n[k] = 0; } } }
+        else { if p.list == Li.Numbers { n[p.level] = p.start > 0 ? p.start : n[p.level] + 1; p.num = n[p.level]; } else { n[p.level] = 0; } for k in p.level + 1..LEVELS { n[k] = 0; } }
+        if p.kit >= Kit.Head1 && p.kit <= Kit.Head3 && p.kind == Pk.Text && p.board == null && p.buf.len > 0 { if heads < d.heads.len { d.heads.data[heads] = i; } else { d.heads.push(i); same = false; } heads++; }
+        for &s in p.spans.items() { if s.hand != 0 && hand(s.hand).inset != 0 { let t = inset(hand(s.hand).inset); if t != null && t.kind == Is.Note { note++; if (note > 9) != (t.used > 9) || (note > 99) != (t.used > 99) || t.used == 0 { p.wide = -1; d.low = min(d.low, i); } t.used = note; } } }
+        o = p;
+    }
+    if heads < d.heads.len { d.heads.len = heads; same = false; }
+    if !same { for i in 0..d.paras.len { let p = d.paras.data[i]; if p.kind == Pk.Contents { p.wide = -1; d.low = min(d.low, i); } } }
+}
+struct _Lay { q: *Paper, d: *Script, top: i32, bottom: i32 }
+impl _Lay {
+    fn turn(self, f: *Pour) {
+        let q = self.q; let g = q.pages.at(f.page); g.foot = max(g.foot, f.foot); f.page++; f.y = self.top; f.foot = 0; f.gap = 0;
+        while q.pages.len <= f.page { q.pages.push(PageAt { a: q.pieces.len, b: q.pieces.len, ra: q.rows.len, rb: q.rows.len, na: q.notes.len, nb: q.notes.len }); }
+    }
+    fn piece(self, p: i32, a: i32, b: i32, f: *Pour, x: i32, y: i32, w: i32) {
+        let k = self.q.pieces.len; self.q.pieces.push(Piece { p: p, s0: a, s1: b, page: f.page, x: x, y: y, w: w });
+        let g = self.q.pages.at(f.page); g.a = min(g.a, k); g.b = max(g.b, k + 1);
+    }
+    fn notes_of(self, p: *Para, s: *Strip) -> i32 {      // how high the notes are that this strip calls for
+        var h = 0; var at = 0;
+        for &q in p.spans.items() { if at < s.end && at + q.n > s.at && q.hand != 0 { let t = inset(hand(q.hand).inset); if t != null && t.kind == Is.Note { para_lay(self.d, t.note, self.q.text - 1400); h += t.note.tall + 200; } } at += q.n; }
+        return h;
+    }
+    fn note_in(self, i: i32, p: *Para, s: *Strip, f: *Pour) {
+        var at = 0;
+        for &q in p.spans.items() { if at < s.end && at + q.n > s.at && q.hand != 0 { let t = inset(hand(q.hand).inset); if t != null && t.kind == Is.Note { if f.foot == 0 { f.foot = 700; } let g = self.q.pages.at(f.page); g.na = min(g.na, self.q.notes.len); self.q.notes.push(NoteAt { p: i, inset: hand(q.hand).inset, page: f.page, y: f.foot }); g.nb = self.q.notes.len; f.foot += t.note.tall + 200; } } at += q.n; }
+    }
+    // Paragraph i from f on, in a column at x, w wide.
+    fn para(self, i: i32, f: *Pour, x: i32, w: i32, cell: bool) {
+        let p = self.d.at(i); let k = self.d.kit(p); let top = self.top + (cell ? PAD_Y : 0);
+        para_lay(self.d, p, w);
+        let next = i + 1 < self.d.paras.len ? self.d.at(i + 1) : null;
+        if p.fresh && !cell && f.y > top && self.q.paged { self.turn(f); }
+        var gap = f.y <= top ? 0 : max(f.gap, k.before); if cell && f.gap < 0 { gap = 0; }
+        if !cell && f.y > top && p.kit >= Kit.Title && p.kit <= Kit.Head3 && self.q.paged {      // a heading isn't left alone at the end of a page
+            var need = gap + p.tall; var j = i + 1; var last = k.after;
+            while j < self.d.paras.len && j < i + 4 {
+                let o = self.d.at(j); if o.board != null { need += last + 4000; break; }
+                para_lay(self.d, o, w); let ok = self.d.kit(o); need += max(last, ok.before); last = ok.after;
+                if o.kit >= Kit.Title && o.kit <= Kit.Head3 { need += o.tall; j++; continue; }
+                for m in 0..min(2, o.strips.len) { need += o.strips.at(m).h; } break;
+            }
+            if f.y + need > self.bottom - f.foot && need < (self.bottom - self.top) { self.turn(f); gap = 0; }
+        }
+        p.piece = self.q.pieces.len;
+        var s = 0; let n = p.strips.len; var y = f.y + gap; let noted = p.spans.len > 0 && str_find(p.text(), INSET, 0) >= 0;
+        loop {
+            var j = s; var yy = y; var foot = f.foot;
+            while j < n {
+                let t = p.strips.data + j; var nh = noted ? self.notes_of(p, t) : 0; if nh > 0 && foot == 0 { nh += 700; }
+                if self.q.paged && yy + t.h > self.bottom - foot - nh && !(j == s && yy <= top) { break; }
+                yy += t.h; foot += nh; j++;
+            }
+            if j < n {
+                if n - j == 1 && j - s >= 2 { j--; }                                              // never one line alone, neither here nor there
+                if j - s == 1 && s == 0 && y > top { j = s; }
+                if j == s && y <= top { j = s + 1; }
+            }
+            if j > s { self.piece(i, s, j, f, x, y, w); if noted { for m in s..j { self.note_in(i, p, p.strips.at(m), f); } } for m in s..j { y += p.strips.data[m].h; } }
+            s = j; if s >= n { break; }
+            self.turn(f); f.y = top; y = top;
+        }
+        f.y = y;
+        f.gap = p.list != 0 && next != null && next.list != 0 && next.same_cell(p) ? k.after / 5 : k.after;
+    }
+    fn board(self, a: i32, f: *Pour) -> i32 {      // the table that begins with paragraph a; returns the paragraph behind it
+        let t = self.d.at(a).board; var b = a; let n = self.d.paras.len; let x0 = self.q.edge[3]; let w0 = self.q.text;
+        if f.y > self.top { f.y += max(f.gap, 300); }
+        while b < n && self.d.at(b).board == t {
+            let row = self.d.at(b).row; var e = b; var tall = 0;
+            while e < n && self.d.at(e).board == t && self.d.at(e).row == row {                      // how high will it be?
+                let col = self.d.at(e).col; let w = max(w0 * t.w[col] / 1000 - 2 * PAD_X, 1000); var h = 2 * PAD_Y; var gap = 0;
+                while e < n && self.d.at(e).board == t && self.d.at(e).row == row && self.d.at(e).col == col { let p = self.d.at(e); para_lay(self.d, p, w); h += p.tall + gap; gap = p.list != 0 ? self.d.kit(p).after / 5 : self.d.kit(p).after; e++; }
+                tall = max(tall, h);
+            }
+            if self.q.paged && f.y > self.top && f.y + tall > self.bottom - f.foot && (tall <= self.bottom - self.top || f.y + 6000 > self.bottom - f.foot) { self.turn(f); }
+            var end = *f; end.y += tall; let first = self.q.rows.len; let from = *f; var x = x0; var k = b;
+            if self.q.paged && end.y > self.bottom - f.foot { end.y = f.y; }
+            for c in 0..t.cols {
+                var g = from; g.y += PAD_Y; g.gap = -1; let w = max(w0 * t.w[c] / 1000 - 2 * PAD_X, 1000);
+                g.foot = end.page == g.page ? end.foot : g.foot;
+                while k < e && self.d.at(k).col == c { self.para(k, &g, x + PAD_X, w, true); k++; }
+                g.y += PAD_Y;
+                if g.page > end.page || (g.page == end.page && g.y > end.y) { let foot = g.page == end.page ? max(g.foot, end.foot) : g.foot; end = g; end.foot = foot; } else if g.page == end.page { end.foot = max(end.foot, g.foot); }
+                x += w0 * t.w[c] / 1000;
+            }
+            for pg in from.page..=end.page {
+                let y0 = pg == from.page ? from.y : self.top; let y1 = pg == end.page ? end.y : self.bottom - self.q.pages.at(pg).foot;
+                let g = self.q.pages.at(pg); g.ra = min(g.ra, self.q.rows.len); g.rb = self.q.rows.len + 1;
+                self.q.rows.push(RowBox { p: b, row: row, page: pg, y: y0, h: y1 - y0, x: x0, w: w0, board: t, top: pg == from.page });
+            }
+            *f = Pour { page: end.page, y: end.y, foot: end.foot, gap: 0 };
+            for i in b..e { let p = self.d.at(i); p.end_page = f.page; p.end_y = f.y; p.end_foot = f.foot; p.end_gap = 700; }
+            b = e;
+        }
+        f.gap = 700;
+        return b;
+    }
+}
+// Brings the pages up to date. paged false: one endless sheet as wide as the window.
+fn sheet_lay(q: *Paper, d: *Script) {
+    let m = d.manner; var id = m.id * 2 + (q.paged ? 1 : 0);
+    if q.of != d || q.id != id || (!q.paged && q.w != q.wide) {
+        q.of = d; q.id = id; d.low = 0;
+        if q.paged { paper_size(m, &q.w, &q.h); q.edge = m.edge; } else { q.w = q.wide; q.h = ENDLESS; let e = q.w < 40000 ? 1100 : min(max(3000, (q.w - 52000) / 2), 200000); q.edge = [1400, e, 6000, e]; }
+        q.text = max(q.w - q.edge[1] - q.edge[3], 5000);
+    }
+    if d.low >= d.paras.len { return; }
+    _numbers(d);
+    var s = max(0, min(d.low, d.paras.len - 1));
+    // back to where nothing depends on what comes behind: before headings, and to the beginning of a table
+    while s > 0 { let p = d.at(s - 1); if p.board != null && p.board == d.at(s).board || (p.kit >= Kit.Title && p.kit <= Kit.Head3) || p.list != 0 { s--; } else { break; } }
+    if s > 0 { s--; while s > 0 && d.at(s).board != null && d.at(s - 1).board == d.at(s).board { s--; } }
+    var f = Pour { y: q.edge[0] };
+    if s > 0 { let p = d.at(s - 1); f = Pour { page: p.end_page, y: p.end_y, foot: p.end_foot, gap: p.end_gap }; }
+    while q.pieces.len > 0 && q.pieces.last().p >= s { q.pieces.len--; }
+    while q.rows.len > 0 && q.rows.last().p >= s { q.rows.len--; }
+    while q.notes.len > 0 && q.notes.last().p >= s { q.notes.len--; }
+    q.pages.len = min(q.pages.len, f.page + 1);
+    if q.pages.len == 0 { q.pages.push(PageAt {}); }
+    for &g in q.pages.items() { g.b = min(g.b, q.pieces.len); g.a = min(g.a, q.pieces.len); g.rb = min(g.rb, q.rows.len); g.ra = min(g.ra, q.rows.len); g.nb = min(g.nb, q.notes.len); g.na = min(g.na, q.notes.len); }
+    q.pages.at(f.page).foot = f.foot;
+    var l = _Lay { q: q, d: d, top: q.edge[0], bottom: q.h - q.edge[2] };
+    var i = s;
+    while i < d.paras.len {
+        let p = d.at(i);
+        if p.board != null { i = l.board(i, &f); continue; }
+        l.para(i, &f, q.edge[3], q.text, false);
+        p.end_page = f.page; p.end_y = f.y; p.end_foot = f.foot; p.end_gap = f.gap;
+        i++;
+    }
+    q.pages.at(f.page).foot = max(q.pages.at(f.page).foot, f.foot); q.last = f.y;
+    d.low = 0x7FFFFFFF;
+}
+fn piece_of(q: *Paper, d: *Script, p: i32, s: i32) -> *Piece {      // the piece with strip s of paragraph p
+    var k = d.at(p).piece; while k + 1 < q.pieces.len && q.pieces.data[k + 1].p == p && q.pieces.data[k].s1 <= s { k++; }
+    return q.pieces.at(k);
+}
+fn strip_y(d: *Script, g: *Piece, s: i32) -> i32 { let p = d.at(g.p); var y = g.y; for i in g.s0..s { y += p.strips.data[i].h; } return y; }      // its upper edge on the page
+fn piece_x(d: *Script, g: *Piece) -> i32 { let p = d.at(g.p); return g.x + (p.right ? d.kit(p).right : para_left(d, p)); }      // where its strips begin
+fn page_of(q: *Paper, d: *Script, p: i32) -> i32 { return q.pieces.at(d.at(p).piece).page; }
+
+// What stands before a paragraph of a list: "3.", "b.", "iv."
+fn number_text(p: *Para, sb: *StrBuf) {
+    if p.level % 3 == 0 { sb.add_int(p.num); }
+    else if p.level % 3 == 1 { var n = p.num; var t: [8]u8; var k = 8; while n > 0 && k > 0 { n--; k--; t[k] = 'a' + n % 26; n /= 26; } sb.add(t[k..]); }
+    else { roman(sb, p.num); }
+    sb.add_byte('.');
+}
+const _ROMAN: []str = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]; const _WORTH: [13]i32 = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+fn roman(sb: *StrBuf, v: i32) { if v > 4999 { sb.add_int(v); return; } var n = v; for i in 0..13 { while n >= _WORTH[i] { sb.add(_ROMAN[i]); n -= _WORTH[i]; } } }
+const DOT_SIGNS: [3]i32 = [0x2022, 0x25E6, 0x25AA];
+// Header and footer: "left|middle|right", or a single text, which stands at the left. # in it is the number of the page.
+fn margin_text(m: *Manner, page: i32, pages: i32, foot: bool, part: i32, sb: *StrBuf) {
+    if m.not_first && page == 0 { return; }
+    let t = foot ? m.foot : m.head; var a = 0;
+    for i in 0..part { let b = str_find_char(t, '|', a); if b < 0 { a = t.len; break; } a = b + 1; }
+    var e = str_find_char(t, '|', a); if e < 0 { e = t.len; }
+    for c in t[a..e] { if c == '#' { sb.add_int(page + 1); } else { sb.add_byte(c); } }
+    if sb.len == 0 && (foot ? (m.num == Num.Below && part == 1) || (m.num == Num.BelowRight && part == 2) : m.num == Num.Above && part == 2) { sb.add_int(page + 1); }
+}

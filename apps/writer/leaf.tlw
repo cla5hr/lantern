@@ -1,0 +1,213 @@
+// The files of Writer (.leaf), described in spec/leaf.md: lines of text that anybody can read, then the pictures as they are.
+//
+//   leaf_write(d, &out);      let d = leaf_read(bytes, &how);      null: it isn't one. how: what was wrong with it
+//
+// Whatever is in the file, what comes out is a script in order (script_mend).
+import "apps/writer/script.tlw";
+import "lib/inflate.tlw";
+
+const _KITS: []str = ["text", "title", "subtitle", "head1", "head2", "head3", "quote", "code", "small"];
+const _FACES: []str = ["", "plain", "serif", "machine"]; const _FLUSH: []str = ["", "left", "middle", "right", "full"]; const _LISTS: []str = ["", "dots", "numbers", "box", "ticked"];
+const _NUMS: []str = ["none", "below", "right", "above"]; const _BITS: []str = ["bold", "thin", "italic", "upright", "under", "strike", "up", "down"];
+enum LeafIs { Good, Damaged, Newer }             // Damaged: something is missing or was changed; what could be read is there
+var leaf_from: str; var leaf_was: str;           // a rescue copy says which file it belongs to; leaf_was: what the last one that was read said
+
+// ---- writing -----------------------------------------------------------------------------------------------------------------
+struct _Out { t: StrBuf, hands: Map<i32, i32>, nh: i32, boards: Map<i32, i32>, nb: i32, things: Map<i32, i32>, nt: i32, pics: Vec<*Inset> }
+fn _hex(sb: *StrBuf, v: u32, n: i32) { for var i = n - 1; i >= 0; i-- { sb.add_byte("0123456789abcdef"[((v >> (i * 4)) & 15) as i32]); } }
+fn _tint(sb: *StrBuf, key: str, c: u32) { if c == 0 { return; } format(sb, " ", key, "="); _hex(sb, (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), 6); }      // rrggbb
+fn _num(sb: *StrBuf, key: str, v: i32) { if v != 0 { format(sb, " ", key, "=", v); } }
+fn _name(sb: *StrBuf, key: str, names: []str, v: i32) { if v > 0 && v < names.len { format(sb, " ", key, "=", names[v]); } }
+fn _line(sb: *StrBuf, s: str) { for c in s { sb.add_byte(c == 10 || c == 13 || c == 0 ? ' ' : c as i32); } sb.add("\n"); }
+fn _words(sb: *StrBuf, s: str) { for c in s { if c == 10 { sb.add("\u{2028}"); } else { sb.add_byte(c); } } sb.add("\n"); }
+fn _hand_out(o: *_Out, n: i32) -> i32 {          // its number in the file; the first time it is written down
+    if n == 0 { return 0; }
+    let had = o.hands.get(n); if had != null { return *had; }
+    let h = hand(n); var thing = 0;
+    if h.inset != 0 {
+        let t = inset(h.inset); let was = o.things.get(h.inset);
+        if was != null { thing = *was; }
+        else if t != null {
+            o.nt++; thing = o.nt; o.things.put(h.inset, thing);
+            if t.kind == Is.Note { _spans_out(o, t.note); format(&o.t, "note ", thing, "\n: "); _words(&o.t, t.note.text()); _spans_line(o, t.note); }
+            else { format(&o.t, "picture ", thing, " w=", t.w, " h=", t.h, " bytes=", t.data.len, " crc="); _hex(&o.t, crc32(0, t.data), 8); o.t.add(" alt="); _line(&o.t, t.alt); o.pics.push(t); }
+        }
+    }
+    o.nh++; let id = o.nh; o.hands.put(n, id); let sb = &o.t;
+    format(sb, "hand ", id);
+    for i in 0..8 { if h.bits & (1 << i) { format(sb, " ", _BITS[i]); } }
+    _name(sb, "face", _FACES, h.face); _num(sb, "size", h.size); _tint(sb, "ink", h.ink); _tint(sb, "mark", h.mark);
+    if thing != 0 { format(sb, " thing=", thing); _num(sb, "w", h.w); _num(sb, "h", h.h); }
+    if h.link != 0 { sb.add(" link="); sb.add(link_text(h.link)); }
+    sb.add("\n");
+    return id;
+}
+fn _spans_out(o: *_Out, p: *Para) { for &s in p.spans.items() { _hand_out(o, s.hand); } }
+fn _spans_line(o: *_Out, p: *Para) {
+    if p.spans.len == 0 || (p.spans.len == 1 && p.spans.get(0).hand == 0) { return; }
+    o.t.add("+"); for &s in p.spans.items() { format(&o.t, " ", s.n, " ", _hand_out(o, s.hand)); } o.t.add("\n");
+}
+fn _para_out(o: *_Out, p: *Para) {
+    let sb = &o.t; var b = 0;
+    if p.board != null {
+        let k = p.board as i32; let had = o.boards.get(k);
+        if had != null { b = *had; }
+        else { o.nb++; b = o.nb; o.boards.put(k, b); format(sb, "table ", b, " widths="); for c in 0..p.board.cols { if c > 0 { sb.add(","); } sb.add_int(p.board.w[c]); } if p.board.head { sb.add(" head"); } if p.board.bare { sb.add(" bare"); } sb.add("\n"); }
+    }
+    _spans_out(o, p);
+    format(sb, "p ", _KITS[p.kit]);
+    if p.kind == Pk.Contents { sb.add(" contents"); } else if p.kind == Pk.Rule { sb.add(" rule"); }
+    _name(sb, "align", _FLUSH, p.align); _name(sb, "list", _LISTS, p.list); _num(sb, "level", p.level); _num(sb, "start", p.start); _num(sb, "line", p.line);
+    if p.fresh { sb.add(" fresh"); } if p.way == 1 { sb.add(" way=left"); } else if p.way == 2 { sb.add(" way=right"); }
+    if b != 0 { format(sb, " cell=", b, ",", p.row, ",", p.col); }
+    sb.add("\n");
+    if p.buf.len > 0 { sb.add(": "); _words(sb, p.text()); _spans_line(o, p); }
+}
+fn _done_out(o: *_Out, out: *Vec<u8>) {
+    var sb: StrBuf; format(&sb, "LEAF 1\ntext ", o.t.len, " "); _hex(&sb, crc32(0, o.t.str()), 8); sb.add("\n");
+    var n = sb.len + o.t.len; for t in o.pics.items() { n += t.data.len; }
+    out.reserve(out.len + n); _bytes(out, sb.str()); _bytes(out, o.t.str()); for t in o.pics.items() { _bytes(out, t.data); }
+    sb.free(); o.t.free(); o.hands.free(); o.boards.free(); o.things.free(); o.pics.free();
+}
+fn _bytes(out: *Vec<u8>, s: []u8) { out.reserve(out.len + s.len); memcopy(out.data + out.len, s.ptr, s.len); out.len += s.len; }
+fn leaf_paras(v: []*Para, out: *Vec<u8>) { var o: _Out; for p in v { _para_out(&o, p); } _done_out(&o, out); }      // for the clipboard: without the look
+fn leaf_write(d: *Script, out: *Vec<u8>) {
+    var o: _Out; let sb = &o.t; let m = d.manner;
+    if leaf_from.len > 0 { sb.add("from "); _line(sb, leaf_from); }
+    format(sb, "page ", m.letter ? "letter" : "a4", m.wide ? " wide" : "", " edges=", m.edge[0], ",", m.edge[1], ",", m.edge[2], ",", m.edge[3], " numbers=", _NUMS[m.num], m.not_first ? " not-first" : "", "\n");
+    if m.head.len > 0 { sb.add("head "); _line(sb, m.head); } if m.foot.len > 0 { sb.add("foot "); _line(sb, m.foot); }
+    for i in 0..Kit.All {
+        let k = &m.kits[i]; format(sb, "look ", _KITS[i]);
+        _name(sb, "face", _FACES, k.face); _num(sb, "size", k.size); if k.bold { sb.add(" bold"); } if k.italic { sb.add(" italic"); } _tint(sb, "ink", k.ink); _name(sb, "align", _FLUSH, k.align);
+        _num(sb, "line", k.line); _num(sb, "before", k.before); _num(sb, "after", k.after); _num(sb, "left", k.left); _num(sb, "right", k.right); _num(sb, "first", k.first); sb.add("\n");
+    }
+    for p in d.paras.items() { _para_out(&o, p); }
+    _done_out(&o, out);
+}
+
+// ---- reading -----------------------------------------------------------------------------------------------------------------
+struct _Words { s: str, i: i32, key: str, val: str }
+impl _Words {
+    fn next(self) -> bool {                      // the next "key" or "key=value"
+        while self.i < self.s.len && self.s[self.i] == ' ' { self.i++; }
+        if self.i >= self.s.len { return false; }
+        let a = self.i; while self.i < self.s.len && self.s[self.i] != ' ' { self.i++; }
+        let w = self.s[a..self.i]; let e = str_find_char(w, '=', 0);
+        self.key = e < 0 ? w : w[..e]; self.val = e < 0 ? "" : w[e + 1..];
+        if self.key == "link" || self.key == "alt" { self.val = self.s[a + e + 1..]; self.i = self.s.len; }      // these go on to the end of the line
+        return true;
+    }
+    fn int(self) -> i32 { return parse_int(self.val, null); }
+}
+fn _which(names: []str, s: str) -> i32 { for i, n in names { if n == s { return i; } } return 0; }
+fn _colour(s: str) -> u32 { var v: u32 = 0; if s.len != 6 { return 0; } for c in s { let h = hex_digit(c); if h < 0 { return 0; } v = v << 4 | h as u32; } return 0xFF000000 | (v & 255) << 16 | (v & 0xFF00) | (v >> 16); }
+fn _ints(s: str, out: []i32) -> i32 { var n = 0; var a = 0; while a <= s.len && n < out.len { var b = str_find_char(s, ',', a); if b < 0 { b = s.len; } out[n] = parse_int(s[a..b], null); n++; a = b + 1; } return n; }
+fn _within(v: i32, lo: i32, hi: i32) -> i32 { return max(lo, min(v, hi)); }
+struct _In { d: *Script, hands: Map<i32, i32>, boards: Map<i32, *Board>, things: Map<i32, i32>, pics: Vec<i32>, sizes: Vec<i32>, crcs: Vec<u32>, p: *Para, note: bool, bad: bool }
+fn _hand_in(o: *_In, w: *_Words, id: i32) {
+    var h: Hand; var thing = 0;
+    while w.next() {
+        let k = w.key; var flag = false;
+        for i, b in _BITS { if k == b { h.bits |= 1 << i; flag = true; } }
+        if flag { continue; }
+        match k { "face" => h.face = _which(_FACES, w.val), "size" => h.size = _within(w.int(), 300, 20000), "ink" => h.ink = _colour(w.val), "mark" => h.mark = _colour(w.val), "w" => h.w = _within(w.int(), 100, 200000), "h" => h.h = _within(w.int(), 100, 200000),
+            "thing" => thing = o.things.find(w.int(), 0), "link" => h.link = safe_link(w.val) ? link_of(w.val) : 0, else => {} }
+    }
+    if h.bits & Hb.Bold { h.bits &= ~Hb.Thin; } if h.bits & Hb.Italic { h.bits &= ~Hb.Upright; } if h.bits & Hb.Up { h.bits &= ~Hb.Down; }
+    h.inset = thing; if thing == 0 || inset(thing).kind != Is.Picture { h.w = 0; h.h = 0; } else { if h.w == 0 { h.w = 10000; } if h.h == 0 { h.h = 10000; } }
+    o.hands.put(id, hand_of(&h));
+}
+// Only addresses that lead somewhere, not ones that do something.
+fn safe_link(s: str) -> bool {
+    if s.len == 0 || s.len > 2000 { return false; }
+    for c in s { if c <= 32 || c == 127 || c == '"' || c == '<' || c == '>' { return false; } }
+    return str_starts(s, "http://") || str_starts(s, "https://") || str_starts(s, "mailto:") || str_starts(s, "/home/") || str_starts(s, "#");
+}
+// The text of a paragraph with its spans: "3 0 5 2 …", numbers of bytes and hands. A picture is only where both say so.
+fn _text_in(o: *_In, p: *Para, s: str, spans: str) {
+    var at = 0; var w = _Words { s: spans };
+    while at < s.len {
+        var n = s.len - at; var id = 0;
+        if spans.len > 0 { if w.next() { n = parse_int(w.key, null); if w.next() { id = parse_int(w.key, null); } } else { o.bad = true; } if n <= 0 || n > s.len - at { n = s.len - at; o.bad = true; } }
+        while at + n < s.len && (s[at + n] & 0xC0) == 0x80 { n++; }
+        let h = o.hands.find(id, 0); let t = hand(h).inset;
+        if t != 0 { var i = at; while i < at + n { if str_starts(s[i..], INSET) { if inset(t) != null { _inset_say(p, h); } i += 3; } else { i++; } } if o.note { o.bad = true; } }
+        else { para_say(p, s[at..at + n], h); }
+        at += n;
+    }
+}
+fn _inset_say(p: *Para, h: i32) { p.buf.add(INSET); p._span(INSET.len, h); p.stale(); }
+fn _unwords(s: str, sb: *StrBuf) { sb.clear(); var i = 0; while i < s.len { if s[i] == 0xE2 && i + 2 < s.len && s[i + 1] == 0x80 && s[i + 2] == 0xA8 { sb.add_byte(10); i += 3; } else { sb.add_byte(s[i]); i++; } } }
+fn is_leaf(b: []u8) -> bool { return b.len > 6 && str_starts(b, "LEAF ") && is_digit(b[5]); }
+fn leaf_read(b: []u8, how: *i32) -> *Script {
+    *how = LeafIs.Good; if leaf_was.len > 0 { free(leaf_was); leaf_was = ""; } if !is_leaf(b) { return null; }
+    var at = str_find_char(b, 10, 0); if at < 0 { return null; }
+    if parse_int(b[5..at], null) != 1 { *how = LeafIs.Newer; return null; }
+    let d = script_new(); d.paras.clear(); var o = _In { d: d }; at++;
+    var e = str_find_char(b, 10, at); if e < 0 { e = b.len; }
+    var w = _Words { s: b[at..e] }; var n = 0; w.next(); if w.key != "text" { o.bad = true; } w.next(); n = parse_int(w.key, null); w.next();
+    at = min(e + 1, b.len); if n < 0 || n > b.len - at { n = b.len - at; o.bad = true; }
+    let t = b[at..at + n]; var sum: StrBuf; _hex(&sum, crc32(0, t), 8); if sum.str() != w.key { o.bad = true; } sum.free();
+    var i = 0; var sb: StrBuf; let m = d.manner; var body = false; var some = false;
+    while i <= t.len {
+        var z = str_find_char(t, 10, i); if z < 0 { z = t.len; }
+        let l = t[i..z]; i = z + 1;
+        let first = l.len > 0 ? l[0] : 0;
+        if first == '+' && body { _text_in(&o, o.p, sb.str(), l[1..]); body = false; continue; }
+        if body { _text_in(&o, o.p, sb.str(), ""); body = false; }
+        if first == ':' { if o.p != null { _unwords(l[min(2, l.len)..], &sb); body = true; some = true; } continue; }
+        w = _Words { s: l }; if !w.next() { continue; }
+        let what = w.key;
+        match what {
+            "p" => {
+                if d.paras.len >= 400000 { o.bad = true; break; }
+                let p = para_new(w.next() ? _which(_KITS, w.key) : 0); o.p = p; o.note = false; d.paras.push(p); some = true;
+                while w.next() { match w.key {
+                    "contents" => p.kind = Pk.Contents, "rule" => p.kind = Pk.Rule, "align" => p.align = _which(_FLUSH, w.val), "list" => p.list = _which(_LISTS, w.val), "level" => p.level = w.int(), "start" => p.start = w.int(), "line" => p.line = w.int(), "fresh" => p.fresh = true,
+                    "way" => p.way = w.val == "right" ? 2 : w.val == "left" ? 1 : 0, "cell" => { var c: [3]i32; if _ints(w.val, c[..]) == 3 { p.board = o.boards.find(c[0], null); if p.board != null { p.row = c[1]; p.col = c[2]; } } } else => {} } }
+            }
+            "hand" => { if w.next() { let id = parse_int(w.key, null); _hand_in(&o, &w, id); } }
+            "note" => { if w.next() { let p = para_new(Kit.Small); let id = inset_add(new Inset { kind: Is.Note, note: p }); o.things.put(parse_int(w.key, null), id); o.p = p; o.note = true; } }
+            "picture" => {
+                if !w.next() { continue; }
+                let t = new Inset { kind: Is.Picture, bad: true }; let id = inset_add(t); o.things.put(parse_int(w.key, null), id); var len = 0; var crc: u32 = 0;
+                while w.next() { match w.key { "w" => t.w = _within(w.int(), 1, 32767), "h" => t.h = _within(w.int(), 1, 32767), "bytes" => len = max(w.int(), 0), "crc" => { for c in w.val { crc = crc << 4 | max(hex_digit(c), 0) as u32; } } "alt" => { var p = para_new(0); para_say(p, w.val, 0); t.alt = str_dup(p.text()); para_free(p); } else => {} } }
+                o.pics.push(id); o.sizes.push(len); o.crcs.push(crc);
+            }
+            "table" => {
+                if !w.next() { continue; } let id = parse_int(w.key, null); let q = new Board; q.cols = 1; var c: [32]i32;
+                while w.next() { match w.key { "widths" => { q.cols = max(_ints(w.val, c[..]), 1); for k in 0..q.cols { q.w[k] = _within(c[k], 1, 1000); } } "head" => q.head = true, "bare" => q.bare = true, else => {} } }
+                board_even(q); o.boards.put(id, q);
+            }
+            "page" => {
+                m.not_first = false; m.letter = false; m.wide = false; m.num = 0;
+                while w.next() { match w.key { "letter" => m.letter = true, "wide" => m.wide = true, "not-first" => m.not_first = true, "numbers" => m.num = _which(_NUMS, w.val), "edges" => { var c: [4]i32; if _ints(w.val, c[..]) == 4 { for k in 0..4 { m.edge[k] = _within(c[k], 0, 22000); } } } else => {} } }
+            }
+            "from" => { let was = leaf_was; leaf_was = str_dup(l[min(5, l.len)..]); if was.len > 0 { free(was); } }
+            "head", "foot" => { var p = para_new(0); para_say(p, l[min(5, l.len)..], 0); let s = str_dup(p.text()); para_free(p); if what == "head" { free(m.head); m.head = s; } else { free(m.foot); m.foot = s; } }
+            "look" => {
+                if !w.next() { continue; } let k = &m.kits[_which(_KITS, w.key)]; *k = KitLook { face: 1, size: 1100, align: Flush.Left, line: 140 };
+                while w.next() { match w.key { "face" => k.face = max(_which(_FACES, w.val), 1), "size" => k.size = _within(w.int(), 300, 20000), "bold" => k.bold = true, "italic" => k.italic = true, "ink" => k.ink = _colour(w.val), "align" => k.align = max(_which(_FLUSH, w.val), 1), "line" => k.line = _within(w.int(), 80, 400), "before" => k.before = _within(w.int(), 0, 20000), "after" => k.after = _within(w.int(), 0, 20000), "left" => k.left = _within(w.int(), 0, 20000), "right" => k.right = _within(w.int(), 0, 20000), "first" => k.first = _within(w.int(), 0, 20000), else => {} } }
+            }
+            else => {}
+        }
+    }
+    if body { _text_in(&o, o.p, sb.str(), ""); }
+    at += n;
+    for k, id in o.pics.items() {
+        let len = o.sizes.get(k); let t = inset(id);
+        if len > b.len - at { o.bad = true; break; }
+        let data = b[at..at + len]; at += len; if crc32(0, data) != o.crcs.get(k) { o.bad = true; }
+        if picture_kind(data) != 0 { let c = new [len]u8; memcopy(c.ptr, data.ptr, len); t.data = c; t.bad = false; }
+    }
+    if !some { o.bad = true; }
+    script_mend(d); if o.bad { *how = LeafIs.Damaged; }
+    sb.free(); o.hands.free(); o.boards.free(); o.things.free(); o.pics.free(); o.sizes.free(); o.crcs.free();
+    return d;
+}
+fn picture_kind(b: []u8) -> i32 {                // 1 PNG, 2 JPEG, 3 GIF: what is kept as it is. 0: something else
+    if b.len < 12 { return 0; }
+    if b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return 1; }
+    if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return 2; }
+    return str_starts(b, "GIF8") ? 3 : 0;
+}

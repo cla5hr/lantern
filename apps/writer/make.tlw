@@ -1,0 +1,61 @@
+// What the readers of foreign files build a script with: paragraphs one after the other, tables, pictures.
+import "apps/writer/script.tlw";
+import "moth/image.tlw";
+import "moth/canvas_png.tlw";
+import "apps/writer/leaf.tlw";
+struct Maker { v: Vec<*Para>, p: *Para, board: *Board, row: i32, col: i32, most: i32, pics: i32, lost: i32, tries: i32, px: f64, seen: Map<str, i32>, full: bool, gap: i32, down: [32]i32 }      // gap: columns that the open cell covers beside its own, down: rows for which a column is still covered from above; p: the paragraph that is being filled, or null; pics: bytes of pictures so far; lost: pictures that couldn't be read
+const MAKER_PARAS = 200000;
+impl Maker {
+    fn begin(self) -> *Para {                    // another paragraph, in the cell that is open
+        if self.v.len >= MAKER_PARAS { self.full = true; if self.p == null { self.p = self.v.get(self.v.len - 1); } return self.p; }
+        let p = para_new(0); p.board = self.board; p.row = self.row; p.col = self.col; self.v.push(p); self.p = p; return p;
+    }
+    fn here(self) -> *Para { return self.p != null ? self.p : self.begin(); }
+    fn say(self, s: str, h: i32) { let p = self.here(); if p.kind != Pk.Text { self.begin(); } para_say(self.p, s, h); }
+    fn end(self) { self.p = null; }
+    fn open_board(self) { if self.board != null { return; } self.board = new Board { cols: 1 }; self.row = -1; self.col = -1; self.most = 0; self.gap = 0; for c in 0..BOARD_COLS { self.down[c] = 0; } self.p = null; }
+    fn open_row(self) { if self.board == null { return; } self.row++; self.col = -1; self.gap = 0; for c in 0..BOARD_COLS { if self.down[c] > 0 { self.down[c]--; } } self.p = null; }
+    fn open_cell(self, across: i32, rows: i32) {      // across, rows: how many columns and rows it covers; those stay empty
+        if self.board == null { return; } if self.row < 0 { self.row = 0; } self.col += 1 + self.gap; while self.col < BOARD_COLS && self.down[self.col] > 0 { self.col++; } if self.col >= BOARD_COLS { self.col = BOARD_COLS - 1; }
+        self.gap = max(0, min(across - 1, BOARD_COLS - 1 - self.col)); for c in self.col..=self.col + self.gap { self.down[c] = max(1, min(rows, BOARD_ROWS)); } self.most = max(self.most, self.col + 1 + self.gap); self.p = null; self.begin();
+    }
+    fn close_board(self, widths: []i32) {        // widths: in any measure, or none
+        let t = self.board; if t == null { return; } self.board = null; self.p = null; t.cols = max(self.most, 1); var sum = 0.0;
+        for c in 0..t.cols { let w = c < widths.len ? max(widths[c], 0) : 0; sum += w; }
+        for c in 0..t.cols { t.w[c] = c < widths.len && sum > 0 ? max((max(widths[c], 0) as f64 * 1000 / sum + 0.5) as i32, 20) : 1000 / t.cols; } board_even(t); self.row = 0; self.col = 0;
+    }
+    fn script(self) -> *Script { let d = script_new(); paras_free(&d.paras); d.paras = self.v; for p in d.paras.items() { if p.way != 0 && (p.way == 2) == by_itself(p.text()) { p.way = 0; } } script_mend(d); return d; }
+}
+fn by_itself(s: str) -> bool { var i = 0; while i < s.len { let c = bidi_class(utf8_next(s, &i)); if c == BidiC.R || c == BidiC.AL { return true; } if c == BidiC.L { return false; } } return false; }      // the text says itself that it goes to the left
+// A picture from the bytes of a file: kept as it is if it is a PNG, JPEG or GIF, otherwise as a PNG.
+fn picture_make(b: []u8, alt: str) -> i32 {      // the number of the inset, 0: it isn't a picture
+    if b.len > 40 << 20 || b.len < 8 { return 0; }
+    let im = image_decode(b); if im.state != 1 || im.w <= 0 || im.h <= 0 { image_free(im); return 0; }
+    var a = para_new(0); para_say(a, alt[..min(alt.len, 400)], 0); let t = new Inset { kind: Is.Picture, w: im.w, h: im.h, alt: str_dup(a.text()) }; para_free(a); for i in 0..t.alt.len { if t.alt[i] < 32 { t.alt[i] = ' '; } }
+    if picture_kind(b) != 0 { let c = new [b.len]u8; memcopy(c.ptr, b.ptr, b.len); t.data = c; }
+    else { let px = image_pixels(im); if px == null { image_free(im); free(t.alt); free(t); return 0; } var o: Vec<u8>; png_encode(px, im.w, im.h, &o); let c = new [o.len]u8; memcopy(c.ptr, o.data, o.len); t.data = c; o.free(); }
+    t.im = im;
+    return inset_add(t);
+}
+fn picture_size(t: *Inset, room: i32, w: *i32, h: *i32) { *w = max(min(t.w * 75, room), 100); *h = max(((*w) as f64 * t.h / max(t.w, 1)) as i32, 100); let most = 60000; if *h > most { *w = max(((*w) as f64 * most / *h) as i32, 100); *h = most; } }      // 96 pixels are an inch
+impl Maker {
+    fn known(self, name: str) -> i32 { let k = self.seen.get(name); return k == null ? -1 : *k; }      // a picture that is in the text more than once: its number, 0 if it can't be read, -1: a new one
+    fn picture(self, b: []u8, alt: str, w: i32, h: i32, name: str) {      // w, h in 1/100 pt, 0: as large as it is; name: "" or what it is known by
+        var n = 0; self.tries++;
+        if self.pics <= 60 << 20 && self.tries <= 3000 && self.px < 2.0e8 { n = picture_make(b, alt); }      // a small file can have a huge picture in it
+        if name.len > 0 { self.seen.put(str_dup(name), n); } if n != 0 { let t = inset(n); self.pics += b.len; self.px += t.w as f64 * t.h; } self.put_picture(n, w, h);
+    }
+    fn put_picture(self, n: i32, w: i32, h: i32) {
+        if n == 0 { self.lost++; return; } let p = self.here(); if p.kind != Pk.Text { return; }
+        var ww = w; var hh = h; if ww <= 0 || hh <= 0 { let t = inset(n); picture_size(t, 45000, &ww, &hh); if w > 0 { ww = w; hh = max((w as f64 * t.h / max(t.w, 1)) as i32, 100); } } para_inset(p, n, ww, hh);
+    }
+}
+fn base64_in(s: str, out: *Vec<u8>) {
+    var v: u32 = 0; var n = 0;
+    for c in s { var k = -1; if c >= 'A' && c <= 'Z' { k = c - 'A'; } else if c >= 'a' && c <= 'z' { k = c - 'a' + 26; } else if c >= '0' && c <= '9' { k = c - '0' + 52; } else if c == '+' || c == '-' { k = 62; } else if c == '/' || c == '_' { k = 63; } if k < 0 { continue; } v = v << 6 | k as u32; n++; if n == 4 { out.push((v >> 16 & 255) as i32); out.push((v >> 8 & 255) as i32); out.push((v & 255) as i32); v = 0; n = 0; } }
+    if n == 3 { out.push((v >> 10 & 255) as i32); out.push((v >> 2 & 255) as i32); } else if n == 2 { out.push((v >> 4 & 255) as i32); }
+}
+fn base64_out(b: []u8, sb: *StrBuf) {
+    let t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; sb.reserve(b.len / 3 * 4 + 8);
+    for var i = 0; i < b.len; i += 3 { let v = b[i] as i32 << 16 | (i + 1 < b.len ? b[i + 1] as i32 << 8 : 0) | (i + 2 < b.len ? b[i + 2] as i32 : 0); sb.add_byte(t[v >> 18]); sb.add_byte(t[(v >> 12) & 63]); sb.add_byte(i + 1 < b.len ? t[(v >> 6) & 63] as i32 : '='); sb.add_byte(i + 2 < b.len ? t[v & 63] as i32 : '='); }
+}

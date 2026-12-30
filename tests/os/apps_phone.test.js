@@ -2,7 +2,7 @@
 // A phone's screen and fingers: windows fill it, their buttons are easier to hit, Neap and the terminal make buttons for
 // keys, and places that scroll say so.    [--check] [-v] [--shots DIR]
 var t = require('./apps_host.js')('phone'), pads = [], shape = 0;
-t.start({ width: 480, height: 816, programs: { 'apps/neap.lx': 'apps/neap/main.tlw', 'apps/bluster.lx': 'apps/bluster/main.tlw', 'apps/terminal.lx': 'apps/terminal.tlw', 'apps/settings.lx': 'apps/settings.tlw', 'bin/sh.lx': 'bin/sh.tlw' } });
+t.start({ width: 480, height: 816, programs: { 'apps/neap.lx': 'apps/neap/main.tlw', 'apps/bluster.lx': 'apps/bluster/main.tlw', 'apps/terminal.lx': 'apps/terminal.tlw', 'apps/writer.lx': 'apps/writer/main.tlw', 'apps/settings.lx': 'apps/settings.tlw', 'bin/sh.lx': 'bin/sh.tlw' } });
 var o = t.h.m.o; o.onPad = function (l) { pads = l; }; o.onCursor = function (n) { shape = n; }; t.h.m.look = 2;
 function open(name) { t.h.click(58, 794); t.wait(400); t.type(name); t.key('Enter'); t.wait(1200); }
 function keys() { return pads.map(function (p) { return p.key; }).join(); }
@@ -23,5 +23,10 @@ t.h.click(408, 392); t.wait(300);
 t.h.m.send(1, 119, 0, 0); t.h.m.send(1, 259, 0, 0); t.wait(500); t.h.m.send(2, 119, 0, 0); t.h.m.send(2, 259, 0, 0); t.shot('bluster-two'); t.key('F4', 4); t.wait(400); t.check('they go, too', pads.length, 0);
 open('terminal'); t.shot('terminal'); t.check('a row of keys in the terminal', [keys(), inside()], ['27,9,266,45,47,256,257,258,259', true]);
 t.type('echo made by hand > /home/x.txt\n'); t.wait(500); t.shot('typed'); t.check('and it works', t.file('/home/x.txt'), 'made by hand\n');
+t.key('F4', 4); t.wait(400);
+// Writer: a finger moves the text, a tap is for writing, and the caret stays in sight when the keyboard makes the screen lower
+open('writer'); for (i = 0; i < 40; i++) t.type('line ' + i + '\n'); t.wait(300); t.h.m.send(6, 200, 400, -500); t.wait(300); t.h.move(200, 400); t.wait(100); t.check('a finger moves the text of Writer, a tap is for writing', [shape & 255, shape >> 8], [1, 1]);
+function caret() { for (var k = 0; k < 40; k++) { t.h.wait(60); for (var x = 1; x < 12; x++) for (var y = 100; y < t.h.m.height - 74; y++) { for (var n = 0; n < 16 && (t.h.pixel(14 + x, y + n) & 0xffffff) < 0x505050; n++); if (n === 16) return y; } } return -1; }
+t.h.click(16, 660); t.wait(300); t.type('|||'); t.wait(200); t.h.m.resize(480, 420); t.wait(500); t.shot('writer-keyboard'); t.check('the line that is written stays above the keyboard', caret() > 90 && caret() < 350, true); t.h.m.resize(480, 816); t.wait(300);
 t.h.m.look = 0; t.h.move(200, 200); t.wait(200); t.check('with a mouse they are gone', pads.length, 0);
 t.done();

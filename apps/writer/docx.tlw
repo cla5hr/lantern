@@ -1,0 +1,312 @@
+// .docx, the files of the common word processors: a zip archive with XML in it. Written so that others can go on with the text, and read
+// as far as Writer has the same things. What is read is a stranger's: every number is bounded, every reference may lead nowhere.
+import "apps/writer/sheet.tlw";
+import "apps/writer/view.tlw";
+import "apps/writer/make.tlw";
+import "apps/writer/xml.tlw";
+import "apps/writer/web.tlw";
+import "lib/sys_zip.tlw";
+
+// ---- writing ---------------------------------------------------------------------------------------------------------------------------------
+// Lengths there: twips (1/20 pt), half points for letters, 1/12700 pt for pictures.
+const _NS = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"";
+const _XML = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"; const _REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const _IDS: [Kit.All]str = ["Normal", "Title", "Subtitle", "Heading1", "Heading2", "Heading3", "Quote", "Code", "SmallPrint"]; const _NAMES: [Kit.All]str = ["Normal", "Title", "Subtitle", "heading 1", "heading 2", "heading 3", "Quote", "Code", "Small Print"];
+const _LETTERS: []str = ["", "Arial", "Georgia", "Courier New"]; const _JC: []str = ["", "left", "center", "right", "both"];
+struct _Doc { sb: *StrBuf, d: *Script, rels: StrBuf, nrel: i32, pics: Vec<i32>, links: Map<i32, i32>, notes: Vec<i32>, nums: i32, starts: Vec<i32>, last: *Para, num: i32, drawn: i32 }
+const _BLACK: u32 = 0xFF000000;                    // said to be black, or without a colour: not the same as nothing said
+fn _tw(v: i32) -> i32 { return v >= 0 ? (v + 2) / 5 : (v - 2) / 5; }
+fn _rel(w: *_Doc, kind: str, to: str, outside: bool) -> i32 { w.nrel++; format(&w.rels, "<Relationship Id=\"rId", w.nrel, "\" Type=\"", _REL, "/", kind, "\" Target=\""); escape(to, &w.rels); w.rels.add(outside ? "\" TargetMode=\"External\"/>" : "\"/>"); return w.nrel; }
+fn _tint6(sb: *StrBuf, c: u32) { for i in 0..3 { let v = ((c >> (i * 8)) & 255) as i32; sb.add_byte("0123456789ABCDEF"[v >> 4]); sb.add_byte("0123456789ABCDEF"[v & 15]); } }
+fn _rpr(sb: *StrBuf, face: i32, bold: i32, ital: i32, h: *Hand, rtl: bool) {      // bold, ital: 0 nothing said, 1 on, -1 off. The order of these is fixed
+    if face != 0 { format(sb, "<w:rFonts w:ascii=\"", _LETTERS[face], "\" w:hAnsi=\"", _LETTERS[face], "\" w:cs=\"", _LETTERS[face], "\"/>"); }
+    if bold != 0 { sb.add(bold > 0 ? "<w:b/><w:bCs/>" : "<w:b w:val=\"0\"/><w:bCs w:val=\"0\"/>"); } if ital != 0 { sb.add(ital > 0 ? "<w:i/><w:iCs/>" : "<w:i w:val=\"0\"/><w:iCs w:val=\"0\"/>"); }
+    if h.bits & Hb.Strike { sb.add("<w:strike/>"); } if h.ink != 0 { sb.add("<w:color w:val=\""); _tint6(sb, h.ink); sb.add("\"/>"); } if h.size != 0 { format(sb, "<w:sz w:val=\"", (h.size + 25) / 50, "\"/><w:szCs w:val=\"", (h.size + 25) / 50, "\"/>"); }
+    if h.bits & Hb.Under { sb.add("<w:u w:val=\"single\"/>"); } if h.mark != 0 { sb.add("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\""); _tint6(sb, h.mark); sb.add("\"/>"); } if h.bits & Hb.Up { sb.add("<w:vertAlign w:val=\"superscript\"/>"); } if h.bits & Hb.Down { sb.add("<w:vertAlign w:val=\"subscript\"/>"); } if rtl { sb.add("<w:rtl/>"); }
+}
+fn _said_run(sb: *StrBuf, s: str) {              // text, tabs and breaks
+    var a = 0; for i in 0..=s.len { let c = i < s.len ? s[i] as i32 : 10; if c == 10 || c == 9 || (c == 0xC2 && i + 1 < s.len && s[i + 1] == 0xAD) { if i > a { sb.add("<w:t xml:space=\"preserve\">"); escape(s[a..i], sb); sb.add("</w:t>"); } if i < s.len { sb.add(c == 9 ? "<w:tab/>" : c == 10 ? "<w:br/>" : "<w:softHyphen/>"); } a = c == 0xC2 ? i + 2 : i + 1; } }
+}
+fn _doc_runs(w: *_Doc, p: *Para) {
+    let sb = w.sb; let s = p.text(); let look = w.d.kit(p); var at = 0; var link = 0;
+    for &q in p.spans.items() {
+        let h = *hand(q.hand); let t = s[at..at + q.n]; at += q.n;
+        if h.link != link { if link != 0 { sb.add("</w:hyperlink>"); } link = h.link; if link != 0 { var id = w.links.find(link, 0); if id == 0 { id = _rel(w, "hyperlink", link_text(link), true); w.links.put(link, id); } format(sb, "<w:hyperlink r:id=\"rId", id, "\">"); } }
+        if h.inset != 0 {
+            let n = inset(h.inset); if n == null { continue; } if n.kind == Is.Note { w.notes.push(h.inset); format(sb, "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteReference w:id=\"", w.notes.len + 1, "\"/></w:r>"); continue; }
+            let k = picture_kind(n.data); if k == 0 { continue; } var i = -1; for j, x in w.pics.items() { if x == h.inset { i = j; } }
+            if i < 0 { i = w.pics.len; w.pics.push(h.inset); var name: StrBuf; format(&name, "media/image", i + 1, ".", k == 1 ? "png" : k == 2 ? "jpeg" : "gif"); let id = _rel(w, "image", name.str(), false); name.free(); w.links.put(-h.inset, id); }
+            for z in 0..q.n / 3 { w.drawn++; let cx = h.w * 127; let cy = h.h * 127; format(sb, "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"", cx, "\" cy=\"", cy, "\"/><wp:docPr id=\"", w.drawn, "\" name=\"Picture ", w.drawn, "\" descr=\""); escape(n.alt, sb); format(sb, "\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"", w.drawn, "\" name=\"image", i + 1, "\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId", w.links.find(-h.inset, 0), "\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"", cx, "\" cy=\"", cy, "\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"); }
+            continue;
+        }
+        let bold = hand_bold(&h, look); let ital = hand_italic(&h, look); let plain = w.d.manner.kits[p.kit]; if h.link != 0 && h.ink == 0 { h.ink = 0xFFC16305; h.bits |= Hb.Under; }
+        var pr: StrBuf; _rpr(&pr, h.face, bold == plain.bold ? 0 : bold ? 1 : -1, ital == plain.italic ? 0 : ital ? 1 : -1, &h, p.right && bidi_rtl(t)); sb.add("<w:r>"); if pr.len > 0 { sb.add("<w:rPr>"); sb.add(pr.str()); sb.add("</w:rPr>"); } pr.free(); _said_run(sb, t); sb.add("</w:r>");
+    }
+    if link != 0 { sb.add("</w:hyperlink>"); }
+}
+fn _doc_para(w: *_Doc, p: *Para) {
+    let sb = w.sb; let d = w.d; let k = d.kit(p); sb.add("<w:p>"); var q: StrBuf; let o = w.last; w.last = p;
+    if p.kind == Pk.Rule { sb.add(p.fresh ? "<w:pPr><w:pageBreakBefore/><w:pBdr>" : "<w:pPr><w:pBdr>"); sb.add("<w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"808080\"/></w:pBdr></w:pPr></w:p>\n"); return; }
+    if p.kit != 0 { format(&q, "<w:pStyle w:val=\"", _IDS[p.kit], "\"/>"); } if p.fresh { q.add("<w:pageBreakBefore/>"); }
+    if p.list != 0 {
+        var id = p.list == Li.Dots ? 1 : p.list == Li.Box ? 2 : 3;
+        if p.list == Li.Numbers { if w.num == 0 || p.start > 0 || o == null || o.list == 0 && o.level == 0 || !o.same_cell(p) { w.starts.push(p.level << 24 | max(p.num, 1)); w.num = 3 + w.starts.len; } id = w.num; }
+        format(&q, "<w:numPr><w:ilvl w:val=\"", p.level, "\"/><w:numId w:val=\"", id, "\"/></w:numPr>");
+    }
+    if p.right { q.add("<w:bidi/>"); } else if p.way == 1 { q.add("<w:bidi w:val=\"0\"/>"); } if p.line != 0 { format(&q, "<w:spacing w:line=\"", (p.line * 240 + 59) / 118, "\" w:lineRule=\"auto\"/>"); }
+    if p.level > 0 && p.list == 0 { format(&q, "<w:ind w:left=\"", _tw(k.left + p.level * STEP), "\"/>"); } let f = flush_of(d, p);
+    if p.right ? f != (k.align == Flush.Left ? Flush.Right : k.align == Flush.Right ? Flush.Left : k.align) : p.align != 0 { format(&q, "<w:jc w:val=\"", _JC[p.right && f == Flush.Left ? Flush.Right : p.right && f == Flush.Right ? Flush.Left : f], "\"/>"); }      // in a paragraph from the right, "left" means the side where it begins
+    if q.len > 0 { sb.add("<w:pPr>"); sb.add(q.str()); sb.add("</w:pPr>"); } q.free();
+    if p.kind == Pk.Contents { sb.add("<w:r><w:fldChar w:fldCharType=\"begin\" w:dirty=\"true\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-3\" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"); for i, h in d.heads.items() { var t: StrBuf; plain_text(d.at(h).text(), &t); sb.add("<w:r>"); _said_run(sb, t.str()); sb.add(i + 1 < d.heads.len ? "<w:br/></w:r>" : "</w:r>"); t.free(); } sb.add("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"); }
+    else { _doc_runs(w, p); }
+    sb.add("</w:p>\n");
+}
+fn _doc_board(w: *_Doc, i: i32) -> i32 {         // the table that begins at i; returns what follows
+    let sb = w.sb; let d = w.d; let t = d.at(i).board; let q = d.manner; var pw = 0; var ph = 0; paper_size(q, &pw, &ph); let room = pw - q.edge[1] - q.edge[3]; var k = i; let line = t.bare ? "none" : "single";
+    format(sb, "<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblBorders>"); for e in ["top", "left", "bottom", "right", "insideH", "insideV"] { format(sb, "<w:", e, " w:val=\"", line, "\" w:sz=\"4\" w:space=\"0\" w:color=\"A8A8A8\"/>"); } format(sb, "</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblLook w:val=\"", t.head ? "0020" : "0000", "\" w:firstRow=\"", t.head ? 1 : 0, "\"/></w:tblPr><w:tblGrid>");
+    for c in 0..t.cols { format(sb, "<w:gridCol w:w=\"", _tw((room as f64 * t.w[c] / 1000) as i32), "\"/>"); } sb.add("</w:tblGrid>\n");
+    while k < d.paras.len && d.at(k).board == t {
+        let p = d.at(k); if p.col == 0 { sb.add(t.head && p.row == 0 ? "<w:tr><w:trPr><w:tblHeader/></w:trPr>" : "<w:tr>"); }
+        format(sb, "<w:tc><w:tcPr><w:tcW w:w=\"", _tw((room as f64 * t.w[p.col] / 1000) as i32), "\" w:type=\"dxa\"/>", t.head && p.row == 0 ? "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EFEFEF\"/>" : "", "</w:tcPr>"); while k < d.paras.len && d.at(k).board == t && d.at(k).same_cell(p) { _doc_para(w, d.at(k)); k++; } sb.add("</w:tc>"); if p.col == t.cols - 1 { sb.add("</w:tr>\n"); }
+    }
+    sb.add("</w:tbl>\n"); return k;
+}
+var _zip: *Vec<u8>; fn _zip_put(h: i32, d: []u8) -> i32 { let o = _zip; o.reserve(o.len + d.len); memcopy(o.data + o.len, d.ptr, d.len); o.len += d.len; return d.len; }
+fn _margin(sb: *StrBuf, m: *Manner, foot: bool) {      // header or footer, its three parts with tabs between them; # is a field
+    format(sb, _XML, foot ? "<w:ftr " : "<w:hdr ", _NS, "><w:p><w:pPr><w:pStyle w:val=\"SmallPrint\"/><w:tabs>"); var pw = 0; var ph = 0; paper_size(m, &pw, &ph); let room = pw - m.edge[1] - m.edge[3]; format(sb, "<w:tab w:val=\"center\" w:pos=\"", _tw(room / 2), "\"/><w:tab w:val=\"end\" w:pos=\"", _tw(room), "\"/></w:tabs></w:pPr>");
+    for part in 0..3 {
+        let t = foot ? m.foot : m.head; var a = 0; for i in 0..part { let b = str_find_char(t, '|', a); if b < 0 { a = t.len; break; } a = b + 1; } var e = str_find_char(t, '|', a); if e < 0 { e = t.len; } var s = t[a..e]; if s.len == 0 && (foot ? (m.num == Num.Below && part == 1) || (m.num == Num.BelowRight && part == 2) : m.num == Num.Above && part == 2) { s = "#"; }
+        if part > 0 { sb.add("<w:r><w:tab/></w:r>"); } var x = 0; loop { let k = str_find_char(s, '#', x); let z = k < 0 ? s.len : k; if z > x { sb.add("<w:r>"); _said_run(sb, s[x..z]); sb.add("</w:r>"); } if k < 0 { break; } sb.add("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"); x = k + 1; }
+    }
+    sb.add(foot ? "</w:p></w:ftr>" : "</w:p></w:hdr>");
+}
+fn docx_write(d: *Script, title: str, out: *Vec<u8>) {
+    var body: StrBuf; var w = _Doc { sb: &body, d: d }; let m = d.manner; var q: Paper; q.paged = true; d.low = 0; sheet_lay(&q, d);      // for the numbers of lists and the headings
+    _rel(&w, "styles", "styles.xml", false); _rel(&w, "numbering", "numbering.xml", false); _rel(&w, "footnotes", "footnotes.xml", false); _rel(&w, "header", "header1.xml", false); _rel(&w, "footer", "footer1.xml", false); _rel(&w, "settings", "settings.xml", false);
+    format(&body, _XML, "<w:document ", _NS, "><w:body>\n"); var i = 0; while i < d.paras.len { if d.at(i).board != null { i = _doc_board(&w, i); } else { _doc_para(&w, d.at(i)); i++; } }
+    var pw = 0; var ph = 0; paper_size(m, &pw, &ph); format(&body, "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId4\"/><w:footerReference w:type=\"default\" r:id=\"rId5\"/><w:pgSz w:w=\"", _tw(pw), "\" w:h=\"", _tw(ph), "\"", m.wide ? " w:orient=\"landscape\"" : "", "/><w:pgMar w:top=\"", _tw(m.edge[0]), "\" w:right=\"", _tw(m.edge[1]), "\" w:bottom=\"", _tw(m.edge[2]), "\" w:left=\"", _tw(m.edge[3]), "\" w:header=\"", _tw(m.edge[0] / 2), "\" w:footer=\"", _tw(m.edge[2] / 2), "\" w:gutter=\"0\"/>", m.not_first ? "<w:titlePg/>" : "", "</w:sectPr></w:body></w:document>");
+
+    var st: StrBuf; format(&st, _XML, "<w:styles ", _NS, "><w:docDefaults><w:rPrDefault><w:rPr>"); let base = &m.kits[0]; format(&st, "<w:rFonts w:ascii=\"", _LETTERS[base.face], "\" w:hAnsi=\"", _LETTERS[base.face], "\" w:cs=\"", _LETTERS[base.face], "\"/><w:sz w:val=\"", (base.size + 25) / 50, "\"/><w:szCs w:val=\"", (base.size + 25) / 50, "\"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>\n");
+    for k in 0..Kit.All {
+        let l = &m.kits[k]; format(&st, "<w:style w:type=\"paragraph\" ", k == 0 ? "w:default=\"1\" " : k >= Kit.Code ? "w:customStyle=\"1\" " : "", "w:styleId=\"", _IDS[k], "\"><w:name w:val=\"", _NAMES[k], "\"/>"); if k != 0 { st.add("<w:basedOn w:val=\"Normal\"/>"); if k <= Kit.Head3 { st.add("<w:next w:val=\"Normal\"/>"); } } st.add("<w:qFormat/><w:pPr>"); if k >= Kit.Title && k <= Kit.Head3 { st.add("<w:keepNext/>"); }
+        if k == Kit.Quote { st.add("<w:pBdr><w:left w:val=\"single\" w:sz=\"16\" w:space=\"9\" w:color=\"C4C4C4\"/></w:pBdr>"); } if k == Kit.Code { st.add("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F2F2\"/>"); } format(&st, "<w:spacing w:before=\"", _tw(l.before), "\" w:after=\"", _tw(l.after), "\" w:line=\"", (l.line * 240 + 59) / 118, "\" w:lineRule=\"auto\"/>"); if l.left != 0 || l.right != 0 || l.first != 0 || k != 0 { format(&st, "<w:ind w:left=\"", _tw(l.left), "\" w:right=\"", _tw(l.right), "\" w:firstLine=\"", _tw(l.first), "\"/>"); } if k == Kit.Quote || k == Kit.Code { st.add("<w:contextualSpacing/>"); } format(&st, "<w:jc w:val=\"", _JC[l.align], "\"/>");
+        if k >= Kit.Head1 && k <= Kit.Head3 { format(&st, "<w:outlineLvl w:val=\"", k - Kit.Head1, "\"/>"); } st.add("</w:pPr><w:rPr>"); let h = Hand { size: l.size, ink: l.ink == 0 && base.ink != 0 ? _BLACK : l.ink }; _rpr(&st, l.face, l.bold ? 1 : base.bold ? -1 : 0, l.italic ? 1 : base.italic ? -1 : 0, &h, false); st.add("</w:rPr></w:style>\n");
+    } st.add("</w:styles>");
+    var nu: StrBuf; format(&nu, _XML, "<w:numbering ", _NS, ">"); let marks: [3]str = ["•◦▪", "☐☐☐", "☑☑☑"];
+    for a in 0..4 { format(&nu, "<w:abstractNum w:abstractNumId=\"", a, "\"><w:multiLevelType w:val=\"hybridMultilevel\"/>"); for l in 0..LEVELS { format(&nu, "<w:lvl w:ilvl=\"", l, "\"><w:start w:val=\"1\"/><w:numFmt w:val=\"", a < 3 ? "bullet" : l % 3 == 0 ? "decimal" : l % 3 == 1 ? "lowerLetter" : "lowerRoman", "\"/><w:lvlText w:val=\""); if a < 3 { nu.add(marks[a][l % 3 * 3..l % 3 * 3 + 3]); } else { format(&nu, "%", l + 1, "."); } format(&nu, "\"/><w:lvlJc w:val=\"start\"/><w:pPr><w:ind w:start=\"", (l + 1) * _tw(STEP), "\" w:hanging=\"", _tw(STEP), "\"/></w:pPr>", a < 3 ? "<w:rPr><w:rFonts w:ascii=\"Arial\" w:hAnsi=\"Arial\" w:cs=\"Arial\"/></w:rPr>" : "", "</w:lvl>"); } nu.add("</w:abstractNum>\n"); }
+    for a in 0..3 { format(&nu, "<w:num w:numId=\"", a + 1, "\"><w:abstractNumId w:val=\"", a, "\"/></w:num>"); } for k, v in w.starts.items() { let lv = v >> 24; format(&nu, "<w:num w:numId=\"", k + 4, "\"><w:abstractNumId w:val=\"3\"/>"); for l in 0..LEVELS { format(&nu, "<w:lvlOverride w:ilvl=\"", l, "\"><w:startOverride w:val=\"", l == lv ? v & 0xFFFFFF : 1, "\"/></w:lvlOverride>"); } nu.add("</w:num>"); } nu.add("</w:numbering>");
+    var fo: StrBuf; format(&fo, _XML, "<w:footnotes ", _NS, "><w:footnote w:type=\"separator\" w:id=\"0\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type=\"continuationSeparator\" w:id=\"1\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"); w.sb = &fo; let keep = w.nrel; i = 0; while i < w.notes.len { let p = inset(w.notes.get(i)).note; format(&fo, "<w:footnote w:id=\"", i + 2, "\"><w:p><w:pPr><w:pStyle w:val=\"SmallPrint\"/></w:pPr><w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>"); let plain = p.dup(); for y in 0..plain.spans.len { var h = *hand(plain.spans.at(y).hand); h.link = 0; plain.spans.at(y).hand = hand_of(&h); } _doc_runs(&w, plain); para_free(plain); fo.add("</w:p></w:footnote>"); i++; } fo.add("</w:footnotes>");
+
+    var z: ZipOut; _zip = out; zip_begin(&z, _zip_put, 0); let now = now_unix_(); var t: StrBuf;
+    format(&t, _XML, "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>"); let parts: []str = ["document.main", "styles", "numbering", "footnotes", "header", "footer", "settings"]; let files: []str = ["document", "styles", "numbering", "footnotes", "header1", "footer1", "settings"];
+    for k in 0..7 { format(&t, "<Override PartName=\"/word/", files[k], ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.", parts[k], "+xml\"/>"); } t.add("</Types>"); zip_add(&z, "[Content_Types].xml", t.str(), now); t.clear();
+    format(&t, _XML, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"", _REL, "/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>"); zip_add(&z, "_rels/.rels", t.str(), now); t.clear();
+    format(&t, _XML, "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>"); escape(title, &t); t.add("</dc:title></cp:coreProperties>"); zip_add(&z, "docProps/core.xml", t.str(), now); t.clear();
+    zip_add(&z, "word/document.xml", body.str(), now); format(&t, _XML, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">", w.rels.str(), "</Relationships>"); zip_add(&z, "word/_rels/document.xml.rels", t.str(), now);
+    zip_add(&z, "word/styles.xml", st.str(), now); zip_add(&z, "word/numbering.xml", nu.str(), now); zip_add(&z, "word/footnotes.xml", fo.str(), now); t.clear(); _margin(&t, m, false); zip_add(&z, "word/header1.xml", t.str(), now); t.clear(); _margin(&t, m, true); zip_add(&z, "word/footer1.xml", t.str(), now);
+    t.clear(); format(&t, _XML, "<w:settings ", _NS, "><w:defaultTabStop w:val=\"", _tw(TAB), "\"/></w:settings>"); zip_add(&z, "word/settings.xml", t.str(), now); t.clear(); format(&t, _XML, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">", w.rels.str(), "</Relationships>"); zip_add(&z, "word/_rels/footnotes.xml.rels", t.str(), now);
+    for k, n in w.pics.items() { let p = inset(n); let kind = picture_kind(p.data); t.clear(); format(&t, "word/media/image", k + 1, ".", kind == 1 ? "png" : kind == 2 ? "jpeg" : "gif"); zip_add(&z, t.str(), p.data, now); } zip_end(&z);
+    body.free(); st.free(); nu.free(); fo.free(); t.free(); w.rels.free(); w.pics.free(); w.links.free(); w.notes.free(); w.starts.free(); q.pieces.free(); q.pages.free(); q.rows.free(); q.notes.free(); for p in d.paras.items() { p.wide = -1; } d.low = 0;
+}
+fn now_unix_() -> i32 { var c: [2]i32; clock(&c); return c[0] + c[1] * 60; }
+
+// ---- reading --------------------------------------------------------------------------------------------------------------------------------------
+struct _St { id: str, name: str, base: str, kit: i32, h: Hand, look: KitLook, has: i32, num: i32, lv: i32, page: bool, para: bool, deep: i32 }      // a style of the file. has: bits, what it says about paragraphs: 1 align, 2 line, 4 before, 8 after, 16 left, 32 first, 64 right; num: its list
+struct _Lv { list: i32, start: i32, no: bool }   // a level of a list; no: without any sign
+struct _Ab { id: i32, lv: [9]_Lv } struct _Nu { id: i32, ab: i32, start: [9]i32, at: [9]i32, going: bool }
+struct _Rl { to: str, out: bool, link: i32 }    // link: the number of the address, -1: not asked yet
+struct _D { z: []u8, m: Maker, st: Vec<_St>, ab: Vec<_Ab>, nu: Vec<_Nu>, rl: Vec<_Rl>, notes: Map<i32, i32>, foot: StrBuf, used: i32, later: Vec<*Para>, boxes: i32, over: bool, tocs: i32, manner: *Manner, breaks: bool, link: i32, url: i32, names: Map<str, i32>, ents: Vec<ZipEntry>, by_st: Map<str, i32>, by_rl: Map<str, i32>, by_nu: Map<i32, i32>, by_ab: Map<i32, i32>, broken: bool, refs: i32 }      // link: that the letters belong to; url: the same from a field
+const _PART = 40 << 20; const _WHOLE = 120 << 20;      // bytes that one file of the archive, and all of them together, may unfold to
+fn _part(r: *_D, name: str, out: *Vec<u8>) -> bool {      // a file of the archive
+    if r.names.len == 0 { var z: ZipIn; var f: ZipEntry; if !zip_open(r.z, &z) { return false; } while zip_next(&z, &f) { let l = _lower(f.name); if r.names.get(l) == null { r.names.put(l, r.ents.len); } else { free(l); } r.ents.push(f); } if r.ents.len == 0 { return false; } }
+    let l = _lower(name); let k = r.names.find(l, -1); if l.len > 0 { free(l); } if k < 0 { return false; }
+    let e = r.ents.at(k); var z: ZipIn; if e.size < 0 || e.size > _PART || r.used > _WHOLE - e.size || !zip_open(r.z, &z) { r.over = true; return false; }
+    let at = out.len; r.used += e.size; if !zip_data(&z, e, out) { out.len = at; r.broken = true; return false; } return true;
+}
+fn _lower(s: str) -> str { var sb: StrBuf; for c in s { sb.add_byte(to_lower(c)); } let t = sb.copy(); sb.free(); return t; }
+fn _on(x: *Scan) -> bool { let v = x.raw("w:val"); return !(v == "0" || v == "false" || v == "off" || v == "none"); }
+fn _int(x: *Scan, name: str) -> i32 { let v = x.raw(name); if v.len == 0 { return 0; } var i = 0; let neg = v[0] == '-'; if neg { i = 1; } var n = 0; while i < v.len && is_digit(v[i]) && n < 100000000 { n = n * 10 + v[i] - '0'; i++; } return neg ? -n : n; }
+fn _len(v: i32) -> i32 { return max(-20000, min(v, 40000)) * 5; }      // twips
+fn _hexc(s: str) -> u32 { var v = 0; if s.len != 6 { return 0; } for c in s { let h = hex_digit(c); if h < 0 { return 0; } v = v << 4 | h; } return hexc(v); }
+fn _hand_tag(x: *Scan, h: *Hand) {               // what stands in w:rPr
+    let on = _on(x);
+    match x.name {
+        "w:b" => { h.bits &= ~(Hb.Bold | Hb.Thin); h.bits |= on ? Hb.Bold : Hb.Thin; } "w:i" => { h.bits &= ~(Hb.Italic | Hb.Upright); h.bits |= on ? Hb.Italic : Hb.Upright; } "w:u" => h.bits = on ? h.bits | Hb.Under : h.bits & ~Hb.Under, "w:strike", "w:dstrike" => h.bits = on ? h.bits | Hb.Strike : h.bits & ~Hb.Strike,
+        "w:vertAlign" => { let v = x.raw("w:val"); h.bits &= ~(Hb.Up | Hb.Down); if v == "superscript" { h.bits |= Hb.Up; } else if v == "subscript" { h.bits |= Hb.Down; } }
+        "w:color" => { let c = _hexc(x.raw("w:val")); h.ink = c == 0 ? _BLACK : c; } "w:sz" => { let v = _int(x, "w:val"); if v > 0 { h.size = max(300, min(v, 400) * 50); } }
+        "w:highlight" => { let v = x.raw("w:val"); let names: []str = ["yellow", "green", "cyan", "magenta", "blue", "red", "darkYellow", "lightGray", "darkGray"]; let c: []i32 = [0xFFF08A, 0xCDEBB8, 0xBFECE4, 0xF3C6E6, 0xC3DDF7, 0xFFC4C0, 0xFFD9A0, 0xE4E0D8, 0xC8C4BC]; h.mark = 0; for i, n in names { if v == n { h.mark = hexc(c[i]); } } }
+        "w:shd" => { let c = _hexc(x.raw("w:fill")); h.mark = c == 0xFFFFFFFF ? 0 : c; } "w:rFonts" => { var v = x.raw("w:ascii"); if v.len == 0 { v = x.raw("w:hAnsi"); } if v.len > 0 { h.face = font_kind(v); } else { let t = x.raw("w:asciiTheme"); if t.len > 0 { h.face = 1; } } }
+        else => {}
+    }
+}
+fn _style_of(r: *_D, id: str) -> *_St { let k = r.by_st.find(id, -1); return k < 0 ? null : r.st.at(k); }
+fn _jc(v: str) -> i32 { return v == "center" ? Flush.Middle : v == "right" || v == "end" ? Flush.Right : v == "both" || v == "distribute" ? Flush.Full : v == "left" || v == "start" ? Flush.Left : 0; }
+fn _para_tag(x: *Scan, s: *_St) {                // what stands in w:pPr of a style
+    match x.name {
+        "w:jc" => { let j = _jc(x.raw("w:val")); if j != 0 { s.look.align = j; s.has |= 1; } }
+        "w:spacing" => { if x.raw("w:line").len > 0 && x.raw("w:lineRule") != "exact" && x.raw("w:lineRule") != "atLeast" { s.look.line = max(90, min((_int(x, "w:line") * 118 + 120) / 240, 400)); s.has |= 2; } if x.raw("w:before").len > 0 { s.look.before = max(0, min(_len(_int(x, "w:before")), 10000)); s.has |= 4; } if x.raw("w:after").len > 0 { s.look.after = max(0, min(_len(_int(x, "w:after")), 10000)); s.has |= 8; } }
+        "w:ind" => { var v = x.raw("w:start").len > 0 ? _int(x, "w:start") : _int(x, "w:left"); if x.raw("w:start").len > 0 || x.raw("w:left").len > 0 { s.look.left = max(0, min(_len(v), 15000)); s.has |= 16; } if x.raw("w:end").len > 0 || x.raw("w:right").len > 0 { s.look.right = max(0, min(_len(x.raw("w:end").len > 0 ? _int(x, "w:end") : _int(x, "w:right")), 15000)); s.has |= 64; } v = _int(x, "w:firstLine"); if v > 0 { s.look.first = min(_len(v), 10000); s.has |= 32; } }
+        "w:numId" => s.num = _int(x, "w:val"), "w:ilvl" => s.lv = _int(x, "w:val"), "w:pageBreakBefore" => s.page = _on(x),
+        "w:outlineLvl" => { let v = _int(x, "w:val"); if v >= 0 && v < 9 && s.kit == 0 { s.kit = v == 0 ? Kit.Head1 : v == 1 ? Kit.Head2 : Kit.Head3; } } else => {}
+    }
+}
+fn _styles(r: *_D, b: str) {
+    var x = Scan { s: b }; var s: *_St = null; var in_r = false; var sb: StrBuf; r.st.push(_St { id: "", name: "", base: "" });      // the first: what holds for all
+    while x.next() {
+        if x.kind == Tk.Text { continue; } let open = x.kind == Tk.Open;
+        match x.name {
+            "w:style" => { if open && r.st.len < 3000 { let t = x.raw("w:type"); r.st.push(_St { id: str_dup(x.raw("w:styleId")), name: "", base: "", para: t != "character" }); s = r.st.at(r.st.len - 1); if r.by_st.get(s.id) == null { r.by_st.put(s.id, r.st.len - 1); } if x.empty { s = null; } } else { s = null; } }
+            "w:docDefaults" => s = open ? r.st.at(0) : null, "w:rPr" => in_r = open && !x.empty, "w:latentStyles" => { if open { x.skip(); } }
+            "w:name" => { if s != null && open { let n = x.attr("w:val", &sb); var l: StrBuf; for c in n { l.add_byte(to_lower(c)); } s.name = l.copy(); let q = l.str(); if str_starts(q, "list ") && q[q.len - 1] >= '2' && q[q.len - 1] <= '5' { s.deep = q[q.len - 1] - '1'; }      // "List Bullet 2" is a list of its own there
+                s.kit = q == "title" ? Kit.Title : q == "subtitle" ? Kit.Subtitle : str_starts(q, "heading 1") ? Kit.Head1 : str_starts(q, "heading 2") ? Kit.Head2 : str_starts(q, "heading ") ? Kit.Head3 : q == "quote" || q == "intense quote" || q == "block text" || q == "quotations" ? Kit.Quote : q == "code" || q == "html preformatted" || q == "preformatted text" || q == "plain text" || q == "source code" || q == "source text" ? Kit.Code : q == "small print" || q == "footnote text" ? Kit.Small : 0; l.free(); } }
+            "w:basedOn" => { if s != null && open { s.base = str_dup(x.raw("w:val")); } } else => { if s != null && open { if in_r { _hand_tag(&x, &s.h); } else { _para_tag(&x, s); } } }
+        }
+    }
+    sb.free(); x.text.free();
+}
+fn _over(to: *Hand, h: *Hand) {                  // h wins where it says something
+    if h.bits & (Hb.Bold | Hb.Thin) { to.bits &= ~(Hb.Bold | Hb.Thin); } if h.bits & (Hb.Italic | Hb.Upright) { to.bits &= ~(Hb.Italic | Hb.Upright); } if h.bits & (Hb.Up | Hb.Down) { to.bits &= ~(Hb.Up | Hb.Down); } to.bits |= h.bits; if h.face != 0 { to.face = h.face; } if h.size != 0 { to.size = h.size; } if h.ink != 0 { to.ink = h.ink; } if h.mark != 0 { to.mark = h.mark; }
+}
+fn _whole(r: *_D, s: *_St, h: *Hand, l: *_St, deep: i32) {      // a style with all it is based on
+    if deep < 12 && s.base.len > 0 { let b = _style_of(r, s.base); if b != null && b != s { _whole(r, b, h, l, deep + 1); } }
+    _over(h, &s.h); if s.has & 1 { l.look.align = s.look.align; } if s.has & 2 { l.look.line = s.look.line; } if s.has & 4 { l.look.before = s.look.before; } if s.has & 8 { l.look.after = s.look.after; } if s.has & 16 { l.look.left = s.look.left; } if s.has & 32 { l.look.first = s.look.first; } if s.has & 64 { l.look.right = s.look.right; } l.has |= s.has; if s.kit != 0 { l.kit = s.kit; } if s.num != 0 { l.num = s.num; l.lv = s.lv; } if s.page { l.page = true; } if s.deep != 0 { l.deep = s.deep; }
+}
+fn _looks(r: *_D) {                              // the kinds of Writer look as they do in the file
+    let m = r.manner; var done: [Kit.All]bool;
+    for i in 0..r.st.len {
+        let s = r.st.at(i); if i == 0 || !s.para { continue; } let normal = s.name == "normal"; let k = normal ? 0 : s.kit; if (k == 0 && !normal) || done[k] || (k == Kit.Head3 && !str_starts(s.name, "heading 3")) { continue; } done[k] = true;
+        var h = r.st.at(0).h; var l: _St; l.look = m.kits[k]; l.look.align = Flush.Left; l.look.before = 0; l.look.after = 0; l.look.line = 118; l.look.left = 0; l.look.right = 0; l.look.first = 0; let q = r.st.at(0); if q.has & 2 { l.look.line = q.look.line; } if q.has & 4 { l.look.before = q.look.before; } if q.has & 8 { l.look.after = q.look.after; } _whole(r, s, &h, &l, 0);
+        l.look.face = h.face != 0 ? h.face : 2; l.look.size = h.size != 0 ? h.size : 1000; l.look.bold = (h.bits & Hb.Bold) != 0; l.look.italic = (h.bits & Hb.Italic) != 0; l.look.ink = h.ink == _BLACK ? 0 : h.ink; if k == Kit.Quote { if (l.has & 16) == 0 { l.look.left = 1800; } if (l.has & 64) == 0 { l.look.right = 1800; } } if k == Kit.Code { if (l.has & 16) == 0 { l.look.left = 700; } if (l.has & 64) == 0 { l.look.right = 700; } } m.kits[k] = l.look;
+    }
+}
+fn _numbering(r: *_D, b: str) {
+    var x = Scan { s: b }; var a: *_Ab = null; var n: *_Nu = null; var l = 0; var over = false;
+    while x.next() {
+        if x.kind != Tk.Open { if x.kind == Tk.Close { if x.name == "w:abstractNum" { a = null; } else if x.name == "w:num" { n = null; } } continue; }
+        match x.name {
+            "w:abstractNum" => { if r.ab.len < 5000 { r.ab.push(_Ab { id: _int(&x, "w:abstractNumId") }); r.by_ab.put(_int(&x, "w:abstractNumId"), r.ab.len - 1); a = r.ab.at(r.ab.len - 1); n = null; for i in 0..9 { a.lv[i] = _Lv { list: Li.Numbers, start: 1 }; } } else { a = null; } }
+            "w:num" => { if r.nu.len < 5000 { r.nu.push(_Nu { id: _int(&x, "w:numId"), ab: -1 }); r.by_nu.put(_int(&x, "w:numId"), r.nu.len - 1); n = r.nu.at(r.nu.len - 1); a = null; for i in 0..9 { n.start[i] = -1; } } else { n = null; } }
+            "w:lvl", "w:lvlOverride" => l = max(0, min(_int(&x, "w:ilvl"), 8)), "w:start" => { if a != null { a.lv[l].start = _int(&x, "w:val"); } } "w:startOverride" => { if n != null { n.start[l] = _int(&x, "w:val"); } } "w:abstractNumId" => { if n != null { n.ab = _int(&x, "w:val"); } }
+            "w:numFmt" => { if a != null { let v = x.raw("w:val"); if v == "bullet" { a.lv[l].list = Li.Dots; } else if v == "none" { a.lv[l].no = true; } } }
+            "w:lvlText" => { if a != null && a.lv[l].list != Li.Numbers { let v = x.raw("w:val"); if v == "☐" || v == "□" { a.lv[l].list = Li.Box; } else if v == "☑" || v == "☒" || v == "✓" { a.lv[l].list = Li.Ticked; } } }
+            else => {}
+        }
+    }
+    x.text.free();
+}
+fn _rels(r: *_D, b: str) {
+    var x = Scan { s: b }; var sb: StrBuf; r.rl.clear(); r.by_rl.free();
+    while x.next() { if x.kind == Tk.Open && x.name == "Relationship" && r.rl.len < 20000 { let id = str_dup(x.raw("Id")); r.rl.push(_Rl { to: str_dup(x.attr("Target", &sb)), out: x.raw("TargetMode") == "External", link: -1 }); if r.by_rl.get(id) == null { r.by_rl.put(id, r.rl.len - 1); } } }
+    sb.free(); x.text.free();
+}
+fn _to(r: *_D, id: str) -> *_Rl { let k = r.by_rl.find(id, -1); return k < 0 ? null : r.rl.at(k); }
+fn _word(name: str, sb: *StrBuf) { sb.clear(); if name.len > 0 && name[0] == '/' { sb.add(name[1..]); } else { sb.add("word/"); sb.add(name); } }
+struct _Pp { st: _St, h: Hand, num: i32, lv: i32, align: i32, line: i32, left: i32, bidi: bool, ltr: bool, fresh: bool, rule: bool, has_num: bool }      // of the paragraph that is open
+fn _begin(r: *_D, q: *_Pp) -> *Para {            // the paragraph gets its manners when its first letter comes
+    if r.m.p != null { return r.m.p; }
+    let p = r.m.begin(); p.kit = q.st.kit; p.way = q.bidi ? 2 : q.ltr ? 1 : 0; p.fresh = (q.fresh || q.st.page || r.breaks) && r.m.board == null; r.breaks = false; let look = &r.manner.kits[p.kit]; let al = q.align != 0 ? q.align : (q.st.has & 1) != 0 ? q.st.look.align : 0;
+    if al != 0 { let a = q.bidi && al == Flush.Left ? Flush.Right : q.bidi && al == Flush.Right ? Flush.Left : al; p.align = a == (q.bidi && look.align == Flush.Left ? Flush.Right : look.align) ? 0 : a; } let ln = q.line != 0 ? q.line : (q.st.has & 2) != 0 ? q.st.look.line : 0; if ln != 0 && abs(ln - look.line) > 3 { p.line = ln; }
+    let id = q.has_num ? q.num : q.st.num; let lv = max(0, min(q.has_num ? q.lv : q.st.lv, 8)); var n: *_Nu = null; if id > 0 { let i = r.by_nu.find(id, -1); if i >= 0 { n = r.nu.at(i); } }
+    var a: *_Ab = null; if n != null { let i = r.by_ab.find(n.ab, -1); if i >= 0 { a = r.ab.at(i); } }
+    if a != null && !a.lv[lv].no && (p.kit < Kit.Title || p.kit > Kit.Head3) {
+        p.list = a.lv[lv].list; p.level = min(q.has_num ? lv : lv + q.st.deep, LEVELS - 1);
+        if p.list == Li.Numbers { if n.at[lv] == 0 { n.at[lv] = (n.start[lv] >= 0 ? n.start[lv] : a.lv[lv].start); } else { n.at[lv]++; } p.start = max(n.at[lv], 1); } for i in lv + 1..9 { n.at[i] = 0; }
+    } else if q.left > 0 { p.level = max(0, min((q.left - look.left + STEP / 2) / STEP, LEVELS - 1)); }
+    if q.rule { p.kind = Pk.Rule; } return p;
+}
+fn _put(r: *_D, q: *_Pp, s: str, h: *Hand) { let p = _begin(r, q); if p.kind == Pk.Rule { if str_trim(s).len == 0 { return; } p.kind = Pk.Text; } var k = *h; k.link = r.link != 0 ? r.link : r.url; if k.link != 0 { k.ink = 0; k.bits &= ~Hb.Under; } _less(&k, look_of(r.manner, p)); para_say(p, s, hand_of(&k)); }
+fn _less(h: *Hand, l: *KitLook) {                // what the kind says anyway needn't be said
+    if h.size == l.size { h.size = 0; } if h.face == l.face { h.face = 0; } if h.ink == l.ink || (h.ink == _BLACK && l.ink == 0) { h.ink = 0; } if l.bold { h.bits &= ~Hb.Bold; } else { h.bits &= ~Hb.Thin; } if l.italic { h.bits &= ~Hb.Italic; } else { h.bits &= ~Hb.Upright; }
+}
+fn _body(r: *_D, b: str, note: bool) {           // the text itself; note: footnotes.xml
+    var x = Scan { s: b }; var q: _Pp; var h: Hand; var sb: StrBuf; var in_r = false; var in_ppr = false; var in_run = false; var tables = 0; var widths: [64]i32; var nw = 0; var boxed = 0;
+    var field = 0; var code: StrBuf; var hide = 0; var toc = 0; var cx = 0; var cy = 0; var alt: StrBuf; var body_seen = note; var note_id = -1; let maker = r.m; var in_t = false; var made = 0;
+    while x.next() {
+        if x.kind == Tk.Text { if in_t { if field == 1 { if code.len < 4000 { code.add(x.text.str()); } } else if hide == 0 && body_seen { _put(r, &q, x.text.str(), &h); } } continue; }
+        let open = x.kind == Tk.Open; let n = x.name;
+        match n {
+            "w:body" => body_seen = open, "w:footnote", "w:endnote" => { if !note { continue; } if open { let t = x.raw("w:type"); note_id = t.len > 0 && t != "normal" ? -1 : _int(&x, "w:id"); paras_free(&r.m.v); r.m = Maker {}; } else { if note_id >= 0 && r.m.v.len > 0 { let p = r.m.v.get(0); for i in 1..r.m.v.len { para_say(p, "\n", 0); p.add(r.m.v.get(i), 0, r.m.v.get(i).buf.len); } _no_insets(p); while p.buf.len > 0 && p.buf.data[0] <= 32 { p.cut(0, 1); } let c = para_new(Kit.Small); c.add(p, 0, p.buf.len); r.notes.put(note_id + (n == "w:endnote" ? 1 << 28 : 0), inset_add(new Inset { kind: Is.Note, note: c })); } paras_free(&r.m.v); r.m = Maker {}; } }
+            "w:p" => {
+                if open {
+                    if boxed == 0 { made = r.m.v.len; q = _Pp {}; h = Hand {}; r.link = 0; r.m.p = null; if x.empty { _begin(r, &q); r.m.p = null; } } else { if r.m.p != null && r.m.p.buf.len > 0 { r.m.p = null; } }
+                } else { if boxed == 0 { if r.m.v.len == made && toc != 2 { _begin(r, &q); } if r.m.p != null && q.rule && r.m.p.buf.len > 0 && r.m.p.kind == Pk.Text { let z = r.m.begin(); z.kind = Pk.Rule; } } r.m.p = null; }
+            }
+            "w:pPr" => in_ppr = open && !x.empty, "w:rPr" => in_r = open && !x.empty, "w:sectPr" => { if open { _section(r, &x, body_seen); in_ppr = false; } }
+            "w:r" => { in_run = open; if open { h = q.h; } }
+            "w:t", "w:instrText", "m:t" => in_t = open && !x.empty, "w:delText" => { if open { x.skip(); } } "w:del", "w:moveFrom", "mc:Fallback", "w:pPrChange", "w:rPrChange", "w:tblPrChange", "w:sectPrChange", "w:rt" => { if open && !(n == "w:del" && in_ppr) { x.skip(); } }
+            "w:tab" => { if open && in_run && !in_ppr && hide == 0 && body_seen { _put(r, &q, "\t", &h); } } "w:br", "w:cr" => { if open && hide == 0 && body_seen { let t = x.raw("w:type"); if t == "page" { if r.m.p != null && r.m.p.buf.len > 0 { let old = q; r.m.p = null; r.breaks = true; q = old; } else if r.m.p != null { r.m.p.fresh = r.m.board == null; } else { r.breaks = true; } } else if t != "column" { _put(r, &q, "\n", &h); } } }
+            "w:noBreakHyphen" => { if open && hide == 0 && body_seen { _put(r, &q, "\u{2011}", &h); } } "w:softHyphen" => { if open && hide == 0 && body_seen { _put(r, &q, "\u{AD}", &h); } } "w:sym" => { if open && hide == 0 && body_seen { let v = x.raw("w:char"); var c = 0; for k in v { c = c * 16 + max(hex_digit(k), 0); if c > 0xFFFFF { break; } } if c >= 0xF000 && c < 0xF100 { c = c == 0xF0B7 || c == 0xF0A7 ? 0x2022 : c == 0xF0E0 ? 0x2192 : c == 0xF0FC ? 0x2713 : 0x25AA; } var one: StrBuf; one.add_char(c); _put(r, &q, one.str(), &h); one.free(); } }
+            "w:hyperlink" => { if open { let t = _to(r, x.raw("r:id")); if t != null && t.link < 0 { t.link = t.out && safe_link(t.to) && t.to[0] != '/' ? link_of(t.to) : 0; } r.link = t != null ? t.link : 0; } else { r.link = 0; } }
+            "w:fldChar" => { if open { let t = x.raw("w:fldCharType"); if t == "begin" { field = 1; code.clear(); } else if t == "separate" { field = 2; _field(r, code.str(), &r.url, &toc); if toc == 1 { if r.m.p != null && r.m.p.buf.len == 0 { r.m.p.kind = Pk.Contents; r.m.p.list = 0; r.m.p.level = 0; r.m.p.kit = 0; } else { r.m.p = null; let p = _begin(r, &q); p.kind = Pk.Contents; p.kit = 0; p.list = 0; p.level = 0; } r.m.p = null; toc = 2; hide = 1; r.tocs++; } } else { if field == 1 { _field(r, code.str(), &r.url, &toc); toc = toc == 1 ? 0 : toc; } field = 0; r.url = 0; if hide == 1 && r.tocs > 0 { r.tocs--; if r.tocs == 0 { hide = 0; toc = 0; } } } if t == "begin" && hide == 1 { r.tocs++; field = 0; } } }
+            "w:fldSimple" => { if open { var t = 0; _field(r, x.attr("w:instr", &sb), &r.url, &t); } else { r.url = 0; } }
+            "w:footnoteReference", "w:endnoteReference" => { if open && !note && r.refs < 20000 { r.refs++; let id = r.notes.find(_int(&x, "w:id") + (n == "w:endnoteReference" ? 1 << 28 : 0), 0); if id != 0 { let p = _begin(r, &q); if p.kind == Pk.Text { para_inset(p, id, 0, 0); } } } }
+            "wp:extent", "a:ext" => { if open && x.raw("cx").len > 0 && (n == "wp:extent" || cx == 0) { cx = min(_int(&x, "cx") / 127, 200000); cy = min(_int(&x, "cy") / 127, 200000); } } "wp:docPr" => { if open { x.attr("descr", &alt); } }
+            "a:blip" => { if open && body_seen && hide == 0 { _drawing(r, &q, x.raw("r:embed"), alt.str(), cx, cy, note); } } "w:drawing", "w:pict", "w:object" => { cx = 0; cy = 0; alt.clear(); } "v:shape" => { if open { let s = x.attr("style", &sb); let a = str_find(s, "width:", 0); let c = str_find(s, "height:", 0); if a >= 0 && c >= 0 { cx = css_number(s[a + 6..], 0); cy = css_number(s[c + 7..], 0); } } } "v:imagedata" => { if open && hide == 0 { _drawing(r, &q, x.raw("r:id"), "", cx, cy, note); } }
+            "w:txbxContent" => { if open && !x.empty { boxed++; r.boxes++; if r.m.p != null { r.m.p = null; } } else { boxed = max(boxed - 1, 0); r.m.p = null; } }
+            "w:tbl" => { if open && !x.empty { tables++; if tables == 1 && boxed == 0 && !note { r.m.open_board(); nw = 0; } } else { if tables == 1 { r.m.close_board(widths[..nw]); r.m.p = null; } tables = max(tables - 1, 0); } }
+            "w:gridCol" => { if open && tables == 1 && nw < 64 { widths[nw] = max(_int(&x, "w:w"), 1); nw++; } } "w:tr" => { if tables == 1 { if open { r.m.open_row(); } else { r.m.p = null; } } } "w:tblHeader" => { if open && tables == 1 && r.m.board != null && r.m.row == 0 && _on(&x) { r.m.board.head = true; } }
+            "w:tblBorders" => { if open && tables == 1 && r.m.board != null { let t0 = x.s[x.i..min(x.i + 2000, x.s.len)]; let e = str_find(t0, "</w:tblBorders>", 0); if e > 0 { let t = t0[..e]; r.m.board.bare = str_find(t, "\"single\"", 0) < 0 && (str_find(t, "\"none\"", 0) >= 0 || str_find(t, "\"nil\"", 0) >= 0); } } }
+            "w:tc" => { if tables == 1 { if open && r.m.board != null { let t0 = x.s[x.i..min(x.i + 3000, x.s.len)]; let e = str_find(t0, "<w:p", 0); let t = t0[..max(e, 0)]; let g = str_find(t, "<w:gridSpan w:val=\"", 0); var v = 0; if g >= 0 { var i = g + 19; while i < t.len && is_digit(t[i]) && v < 100 { v = v * 10 + t[i] - '0'; i++; } } r.m.open_cell(max(v, 1), 1); let p = r.m.p; if p == r.m.v.get(r.m.v.len - 1) && p.is_bare() && !r.m.full { r.m.v.pop(); para_free(p); } made = r.m.v.len; } r.m.p = null; } }
+            else => {
+                if !open { continue; }
+                if in_ppr && !in_r { match n {
+                    "w:pStyle" => { let s = _style_of(r, x.raw("w:val")); if s != null { q.st = _St { id: "", name: "", base: "" }; var hh: Hand; _whole(r, s, &hh, &q.st, 0); q.h = hh; h = hh; } }
+                    "w:jc" => q.align = _jc(x.raw("w:val")), "w:numId" => { q.num = _int(&x, "w:val"); q.has_num = true; } "w:ilvl" => q.lv = _int(&x, "w:val"), "w:bidi" => { q.bidi = _on(&x); q.ltr = !q.bidi; } "w:pageBreakBefore" => q.fresh = _on(&x),
+                    "w:spacing" => { if x.raw("w:line").len > 0 && x.raw("w:lineRule") != "exact" && x.raw("w:lineRule") != "atLeast" { q.line = max(90, min((_int(&x, "w:line") * 118 + 120) / 240, 400)); } }
+                    "w:ind" => q.left = max(0, _len(x.raw("w:start").len > 0 ? _int(&x, "w:start") : _int(&x, "w:left"))), "w:bottom", "w:top" => { if str_find(x.s[max(x.i - 200, 0)..x.i], "<w:pBdr", 0) >= 0 && _on(&x) && x.raw("w:val") != "nil" { q.rule = q.st.kit == 0; } } "w:outlineLvl" => { let v = _int(&x, "w:val"); if v >= 0 && v < 9 && q.st.kit == 0 { q.st.kit = v == 0 ? Kit.Head1 : v == 1 ? Kit.Head2 : Kit.Head3; } } else => {}
+                } }
+                else if in_r && in_run && !in_ppr { if n == "w:rStyle" { let s = _style_of(r, x.raw("w:val")); if s != null { var none: _St; _whole(r, s, &h, &none, 0); } } else { _hand_tag(&x, &h); } }
+            }
+        }
+        if n == "w:pPr" && !open { q.h.link = 0; }
+    }
+    if tables > 0 { r.m.close_board(widths[..nw]); } if note { r.m = maker; } sb.free(); code.free(); alt.free(); x.text.free();
+}
+fn _no_insets(p: *Para) { loop { let k = str_find(p.text(), INSET, 0); if k < 0 { return; } p.cut(k, k + INSET.len); } }
+fn _field(r: *_D, s: str, url: *i32, toc: *i32) {
+    let t = str_trim(s); if str_starts(t, "TOC") { *toc = 1; return; } if !str_starts(t, "HYPERLINK") { return; } let a = str_find_char(t, '"', 0); if a < 0 { return; } let b = str_find_char(t, '"', a + 1); if b > a && safe_link(t[a + 1..b]) && t[a + 1] != '/' { *url = link_of(t[a + 1..b]); }
+}
+fn _drawing(r: *_D, q: *_Pp, id: str, alt: str, w: i32, h: i32, note: bool) {
+    if note { return; } let t = _to(r, id); if t == null || t.out { r.m.lost++; return; } _begin(r, q); if r.m.p.kind == Pk.Rule { r.m.p.kind = Pk.Text; }
+    let k = r.m.known(t.to); if k >= 0 { r.m.put_picture(k, w, h); return; }
+    var name: StrBuf; _word(t.to, &name); var o: Vec<u8>; _part(r, name.str(), &o); r.m.picture(o.items(), alt, w, h, t.to); name.free(); o.free();
+}
+fn _section(r: *_D, x: *Scan, last: bool) {      // the page. The last one in the file wins
+    if x.empty { return; } let m = r.manner; m.not_first = false; m.num = 0; var sb: StrBuf;
+    while x.next() {
+        if x.kind == Tk.Close && x.name == "w:sectPr" { break; } if x.kind != Tk.Open { continue; }
+        match x.name {
+            "w:pgSz" => { let w = _int(x, "w:w"); let h = _int(x, "w:h"); m.wide = w > h; let long = max(w, h); m.letter = long > 0 && abs(long - 15840) < 300 && min(w, h) > 12000; }
+            "w:pgMar" => { m.edge = [max(2000, min(_len(_int(x, "w:top")), 20000)), max(2000, min(_len(_int(x, "w:right")), 18000)), max(2000, min(_len(_int(x, "w:bottom")), 20000)), max(2000, min(_len(_int(x, "w:left")), 18000))]; } "w:titlePg" => m.not_first = _on(x),
+            "w:headerReference", "w:footerReference" => { let t = x.raw("w:type"); if t == "default" || t.len == 0 { let q = _to(r, x.raw("r:id")); if q != null && !q.out { var o: Vec<u8>; _word(q.to, &sb); if _part(r, sb.str(), &o) { _margin_in(m, o.items(), x.name == "w:footerReference"); } o.free(); } } }
+            else => {}
+        }
+    }
+    sb.free();
+}
+fn _margin_in(m: *Manner, b: str, foot: bool) {  // its text in one line; the field PAGE is #
+    var x = Scan { s: b }; var sb: StrBuf; var in_t = 0; var field = 0; var tabs = 0; var ppr = false; var mid = false; var page = false;
+    while x.next() {
+        if x.kind == Tk.Text { if in_t == 1 && field != 2 { for c in x.text.str() { if c != '|' && c != '#' && c >= 32 && sb.len < 400 { sb.add_byte(c); } } } else if in_t == 2 && str_find(x.text.str(), "PAGE", 0) >= 0 && str_find(x.text.str(), "NUMPAGES", 0) < 0 { sb.add("#"); page = true; } continue; } let open = x.kind == Tk.Open;
+        match x.name { "w:t" => in_t = open && !x.empty ? 1 : 0, "w:instrText" => in_t = open && !x.empty ? 2 : 0, "w:pPr" => ppr = open && !x.empty, "w:tab" => { if open && !ppr && tabs < 2 { sb.add("|"); tabs++; } } "w:jc" => { if open && ppr && tabs == 0 && sb.len == 0 { let j = _jc(x.raw("w:val")); if j == Flush.Middle { sb.add("|"); tabs = 1; } else if j == Flush.Right { sb.add("||"); tabs = 2; } } } "w:fldChar" => { if open { let t = x.raw("w:fldCharType"); field = t == "begin" ? 1 : t == "separate" ? 2 : 0; } } "w:fldSimple" => { if open { if str_find(x.raw("w:instr"), "PAGE", 0) >= 0 && str_find(x.raw("w:instr"), "NUMPAGES", 0) < 0 { sb.add("#"); field = 2; } } else { field = 0; } } "w:p" => { if !open && sb.len > 0 && sb.data[sb.len - 1] != ' ' && sb.data[sb.len - 1] != '|' { sb.add(" "); } } else => {} }
+    }
+    var p = para_new(0); para_say(p, sb.str(), 0); var s = str_trim(p.text()); var bare = true; for c in s { if c != '|' && c != '#' && c != ' ' { bare = false; } }
+    if bare { let k = str_find_char(s, '#', 0); if k >= 0 { var n = 0; for c in s[..k] { if c == '|' { n++; } } if foot && n == 1 { m.num = Num.Below; s = ""; } else if foot && n >= 2 { m.num = Num.BelowRight; s = ""; } else if !foot && n >= 2 { m.num = Num.Above; s = ""; } } else { s = ""; } }
+    if foot { free(m.foot); m.foot = str_dup(s); } else { free(m.head); m.head = str_dup(s); } para_free(p); sb.free(); x.text.free();
+}
+fn docx_read(b: []u8, said: *StrBuf) -> *Script {
+    var r = _D { z: b, manner: manner_new() }; var o: Vec<u8>; var name: StrBuf; name.add("word/document.xml"); var body: Vec<u8>;
+    if _part(&r, "_rels/.rels", &o) { _rels(&r, o.items()); for &t in r.rl.items() { if str_ends(t.to, ".xml") && str_find(t.to, "document", 0) >= 0 && !t.out { name.clear(); name.add(t.to[0] == '/' ? t.to[1..] : t.to); } } }
+    if !_part(&r, name.str(), &body) || str_find(body.items(), "<w:body", 0) < 0 { said.add(r.over ? "This file is too large." : "This isn't a .docx file, or it is damaged."); manner_free(r.manner); o.free(); body.free(); name.free(); return null; }
+    let slash = str_rfind_char(name.str(), '/'); var rel: StrBuf; format(&rel, name.str()[..slash + 1], "_rels/", name.str()[slash + 1..], ".rels"); r.rl.clear(); o.clear(); if _part(&r, rel.str(), &o) { _rels(&r, o.items()); }
+    o.clear(); let has = _part(&r, "word/styles.xml", &o); _styles(&r, has ? o.items() : ""); if has { _looks(&r); } o.clear(); if _part(&r, "word/numbering.xml", &o) { _numbering(&r, o.items()); }
+    o.clear(); if _part(&r, "word/footnotes.xml", &o) { _body(&r, o.items(), true); } o.clear(); if _part(&r, "word/endnotes.xml", &o) { _body(&r, o.items(), true); } r.m = Maker {}; _body(&r, body.items(), false);
+    _numbers_go_on(r.m.v.items());
+    if r.m.lost > 0 { format(said, r.m.lost, r.m.lost == 1 ? " picture" : " pictures", " could not be taken along. "); } if r.boxes > 0 { said.add("What stood in text boxes is now in the text itself. "); } if r.m.full { said.add("The text is very long: only the first part is here. "); } if r.over { said.add("Some of it was too large. "); } else if r.broken { said.add("The file is damaged: some of it is missing. "); }
+    let d = r.m.script(); manner_free(d.manner); d.manner = r.manner; for i in 0..d.paras.len { let p = d.at(i); let l = d.kit(p); _tidy(p, l); }
+    o.free(); body.free(); name.free(); rel.free(); r.st.free(); r.ab.free(); r.nu.free(); r.rl.free(); r.notes.free(); r.names.free(); r.ents.free(); r.by_st.free(); r.by_rl.free(); r.by_nu.free(); r.by_ab.free(); return d;
+}
+fn _tidy(p: *Para, l: *KitLook) { var v: Vec<Span>; for &s in p.spans.items() { var h = *hand(s.hand); if h.inset == 0 { _less(&h, l); } let id = hand_of(&h); if v.len > 0 && v.last().hand == id { v.last().n += s.n; } else { v.push(Span { n: s.n, hand: id }); } } p.spans.free(); p.spans = v; }
+fn _numbers_go_on(v: []*Para) {                  // only where a number doesn't come by itself it is said
+    var n: [LEVELS]i32; var o: *Para = null; for p in v { if o != null && !p.same_cell(o) { for k in 0..LEVELS { n[k] = 0; } } if p.list == 0 { if p.level == 0 && !(p.board == null && p.is_bare()) { for k in 0..LEVELS { n[k] = 0; } } o = p; continue; } for k in p.level + 1..LEVELS { n[k] = 0; } if p.list != Li.Numbers { n[p.level] = 0; } else { let want = p.start; if want == n[p.level] + 1 { p.start = 0; } n[p.level] = want > 0 ? want : n[p.level] + 1; } o = p; }
+}

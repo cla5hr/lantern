@@ -1,0 +1,273 @@
+// The pages as a PDF: letters as outlines that can still be searched and copied, pictures, links, and the headings as its contents.
+//
+//   pdf_write(d, "title", &out);
+//
+// The letters of Lantern are strokes of a round pen, and that is how they go into the file: as Type 3 fonts, whose letters are little
+// drawings. Each knows which characters it stands for (ToUnicode). Signs in colours are pictures with an invisible letter on them.
+import "apps/writer/view.tlw";
+import "lib/sys_zip.tlw";
+import "lib/inflate.tlw";
+
+struct _Font { style: i32, codes: Vec<i32>, texts: Vec<str>, id: i32 }      // up to 255 letters of one style, and what they stand for; the first is number 1
+struct _Pic { w: i32, h: i32, id: i32 }
+struct _Pdf {
+    out: *Vec<u8>, base: i32, at: Vec<i32>,      // at: where each object begins (from 1)
+    fonts: Vec<_Font>, known: Map<i32, i32>,     // known: style and code → font << 8 | number
+    pics: Map<i32, i32>, signs: Map<i32, i32>,   // inset, or style and code of a sign → its object
+    c: StrBuf, used: Vec<i32>, links: StrBuf,    // of the page that is being written: contents, objects of the pictures on it, links
+    ink: u32, stroke: u32, q: *Paper, d: *Script, first: i32      // first: the object of the first page; two for each
+}
+fn _puts(p: *_Pdf, s: []u8) { let o = p.out; o.reserve(o.len + s.len); memcopy(o.data + o.len, s.ptr, s.len); o.len += s.len; }
+fn _open(p: *_Pdf, id: i32) { while p.at.len <= id { p.at.push(0); } p.at.set(id, p.out.len - p.base); var sb: StrBuf; format(&sb, id, " 0 obj\n"); _puts(p, sb.str()); sb.free(); }
+fn _new(p: *_Pdf) -> i32 { p.at.push(0); return p.at.len - 1; }
+fn _object(p: *_Pdf, id: i32, s: str) { _open(p, id); _puts(p, s); _puts(p, "\nendobj\n"); }
+fn _stream(p: *_Pdf, id: i32, dict: str, data: []u8, packed: bool) {      // packed: it already is what dict says
+    var o: Vec<u8>; if !packed { zlib(data, &o); }
+    var sb: StrBuf; format(&sb, "<< ", dict, packed ? "" : " /Filter /FlateDecode", " /Length ", packed ? data.len : o.len, " >>\nstream\n");
+    _open(p, id); _puts(p, sb.str()); _puts(p, packed ? data : o.items()); _puts(p, "\nendstream\nendobj\n"); sb.free(); o.free();
+}
+fn zlib(s: []u8, o: *Vec<u8>) { o.push(0x78); o.push(0x9C); deflate(s, o); let a = adler32(s); for i in 0..4 { o.push(((a >> (24 - i * 8)) & 255) as i32); } }
+fn _n(sb: *StrBuf, v: f64) {                     // a number with two places, a space behind it
+    var k = rint(abs(v) * 100) as i32; if v < 0 && k > 0 { sb.add("-"); } sb.add_int(k / 100); k %= 100;
+    if k != 0 { sb.add("."); sb.add_byte('0' + k / 10); if k % 10 != 0 { sb.add_byte('0' + k % 10); } } sb.add(" ");
+}
+fn _hex2(sb: *StrBuf, v: i32) { sb.add_byte("0123456789ABCDEF"[(v >> 4) & 15]); sb.add_byte("0123456789ABCDEF"[v & 15]); }
+fn _uni(sb: *StrBuf, c: i32) { if c >= 0x10000 { let k = c - 0x10000; _uni(sb, 0xD800 + (k >> 10)); _uni(sb, 0xDC00 + (k & 1023)); return; } _hex2(sb, c >> 8); _hex2(sb, c & 255); }
+fn _said(sb: *StrBuf, s: str) { sb.add("<FEFF"); var i = 0; while i < s.len { let c = utf8_next(s, &i); if c >= 32 { _uni(sb, c); } } sb.add(">"); }      // a text for people
+fn _tint(p: *_Pdf, c: u32, stroke: bool) {
+    if (stroke ? p.stroke : p.ink) == c { return; } if stroke { p.stroke = c; } else { p.ink = c; }
+    for i in 0..3 { _n(&p.c, ((c >> (i * 8)) & 255) as f64 / 255); } p.c.add(stroke ? "RG\n" : "rg\n");
+}
+fn _box(p: *_Pdf, x: f64, y: f64, w: f64, h: f64, c: u32) { _tint(p, c, false); _n(&p.c, x); _n(&p.c, y); _n(&p.c, w); _n(&p.c, h); p.c.add("re f\n"); }      // in points, from below
+
+// ---- letters ---------------------------------------------------------------------------------------------------------------------------
+fn _letter(p: *_Pdf, style: i32, code: i32, said: str) -> i32 {      // font << 8 | number in it
+    let key = code << 4 | (style & 15); let had = p.known.get(key); if had != null { return *had; }
+    var f = -1; for i in 0..p.fonts.len { let q = p.fonts.at(i); if q.style == style && q.codes.len < 255 { f = i; } }
+    if f < 0 { f = p.fonts.len; p.fonts.push(_Font { style: style, id: _new(p) }); }
+    let q = p.fonts.at(f); q.codes.push(code); q.texts.push(code < 0x300 ? "" : str_dup(said)); let r = f << 8 | q.codes.len; p.known.put(key, r); return r;
+}
+fn _dot(sb: *StrBuf, x: f64, y: f64, r: f64) {   // a disc: strokes without a length are drawn too small by some readers
+    let k = r * 0.5523; let a: [8]f64 = [1, 0, 0, 1, -1, 0, 0, -1]; _n(sb, x + r); _n(sb, y); sb.add("m ");
+    for i in 0..4 { let c = a[i * 2]; let s = a[i * 2 + 1]; let c2 = a[(i * 2 + 2) & 7]; let s2 = a[(i * 2 + 3) & 7]; _n(sb, x + c * r - s * k); _n(sb, y + s * r + c * k); _n(sb, x + c2 * r + s2 * k); _n(sb, y + s2 * r - c2 * k); _n(sb, x + c2 * r); _n(sb, y + s2 * r); sb.add("c "); }
+}
+fn _drawing(p: *_Pdf, style: i32, code: i32, sb: *StrBuf) {      // the drawing of one letter, 1000 to the em
+    var v: Vec<GlyphSeg>; var l: u8 = 0; var r: u8 = 0; let w = wide_of(style, code).adv; if code > 32 && !is_unseen(code) && !is_sign(code) { strokes_of(style, code, &v, &l, &r); }
+    var x0 = 1e9; var y0 = 1e9; var x1 = -1e9; var y1 = -1e9; var carve = false;
+    for &q in v.items() { x0 = min(x0, min(q.x0, q.x1) - q.r); x1 = max(x1, max(q.x0, q.x1) + q.r); y0 = min(y0, min(q.y0, q.y1) - q.r); y1 = max(y1, max(q.y0, q.y1) + q.r); if q.ink == 2 { carve = true; } }
+    if v.len == 0 { x0 = 0; y0 = 0; x1 = 0; y1 = 0; }
+    _n(sb, w); sb.add("0 "); if carve { sb.add("d0\n"); } else { _n(sb, floor(x0)); _n(sb, floor(y0)); _n(sb, ceil(x1)); _n(sb, ceil(y1)); sb.add("d1\n"); }
+    var open = false; var px = 0.0; var py = 0.0; var fill = false;
+    for &q in v.items() {                        // filled outlines: level edges are left out by the glyphs
+        if q.ink != 1 { continue; } fill = true;
+        if open && abs(q.y0 - py) > 0.5 { sb.add("h\n"); open = false; }
+        if !open { _n(sb, q.x0); _n(sb, q.y0); sb.add("m "); open = true; } else if abs(q.x0 - px) > 0.05 || abs(q.y0 - py) > 0.05 { _n(sb, q.x0); _n(sb, q.y0); sb.add("l "); }
+        _n(sb, q.x1); _n(sb, q.y1); sb.add("l\n"); px = q.x1; py = q.y1;
+    }
+    if fill { sb.add("h f\n"); }
+    sb.add("1 J 1 j\n");
+    for ink in 0..2 {                            // the strokes of the pen, then those that take away
+        var r = -1.0; var going = false; if ink == 1 { if !carve { break; } sb.add("1 G\n"); }
+        for &q in v.items() {
+            if q.ink != (ink == 0 ? 0 : 2) { continue; }
+            if abs(q.x1 - q.x0) < 1 && abs(q.y1 - q.y0) < 1 { if going { sb.add("S\n"); going = false; } _dot(sb, q.x0, q.y0, q.r); if ink == 1 { sb.add("1 g f 0 g\n"); } else { sb.add("f\n"); } continue; }
+            if abs(q.r - r) > 0.5 { if going { sb.add("S\n"); going = false; } r = q.r; _n(sb, r * 2); sb.add("w\n"); }
+            if !going || abs(q.x0 - px) > 0.05 || abs(q.y0 - py) > 0.05 { _n(sb, q.x0); _n(sb, q.y0); sb.add("m "); }
+            _n(sb, q.x1); _n(sb, q.y1); sb.add("l\n"); going = true; px = q.x1; py = q.y1;
+        }
+        if going { sb.add("S\n"); }
+    }
+    v.free();
+}
+fn _font_out(p: *_Pdf, f: *_Font) {
+    var procs: StrBuf; var diff: StrBuf; var wide: StrBuf; var map: StrBuf; var sb: StrBuf; var low = 0; var high = 0;
+    for i, code in f.codes.items() {
+        let id = _new(p); sb.clear(); _drawing(p, f.style, code, &sb); _stream(p, id, "", sb.str(), false);
+        format(&procs, "/g", i + 1, " ", id, " 0 R\n"); format(&diff, "/g", i + 1, " "); _n(&wide, wide_of(f.style, code).adv);
+        if i % 100 == 0 { if i > 0 { map.add("endbfchar\n"); } format(&map, min(f.codes.len - i, 100), " beginbfchar\n"); }
+        var parts: [CLUSTER]i32; let said = f.texts.get(i); var k = 0; let n = said.len > 0 ? 0 : cluster_parts(code, &parts); map.add("<"); _hex2(&map, i + 1); map.add("> <"); while k < said.len { _uni(&map, utf8_next(said, &k)); } for j in 0..n { _uni(&map, parts[j] & 0x1FFFFF); } map.add(">\n");
+    }
+    let m = _new(p); sb.clear();
+    format(&sb, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n", map.str(), "endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    _stream(p, m, "", sb.str(), false); sb.clear();
+    format(&sb, "<< /Type /Font /Subtype /Type3 /Name /F", f.id, " /FontBBox [-500 -500 2500 1500] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << >> /FirstChar 1 /LastChar ", f.codes.len, " /Widths [", wide.str(), "]\n/Encoding << /Type /Encoding /Differences [1 ", diff.str(), "] >>\n/CharProcs <<\n", procs.str(), ">>\n/ToUnicode ", m, " 0 R >>");
+    _object(p, f.id, sb.str()); procs.free(); diff.free(); wide.free(); map.free(); sb.free();
+}
+
+// Letters are collected as long as they go on in one hand; then they are one piece of text in the file.
+struct _Line { on: bool, font: i32, size: i32, ink: u32, x: f64, y: f64, end: f64, sb: StrBuf, open: bool }      // end: where the next letter would come by itself
+var _l: _Line;
+fn _flush(p: *_Pdf) {
+    if !_l.on { return; } if _l.open { _l.sb.add(">"); }
+    _tint(p, _l.ink, false); _tint(p, _l.ink, true);
+    format(&p.c, "BT /F", p.fonts.at(_l.font).id, " "); _n(&p.c, _l.size / 100.0); p.c.add("Tf 1 0 0 1 "); _n(&p.c, _l.x); _n(&p.c, _l.y); format(&p.c, "Tm [", _l.sb.str(), "] TJ ET\n");
+    _l.sb.clear(); _l.on = false; _l.open = false;
+}
+fn _show(p: *_Pdf, x: f64, y: f64, style: i32, size: i32, code: i32, ink: u32, said: str) {      // a letter at x, y (points, from below); said: what it is in the text
+    if is_sign(code) { _sign(p, x, y, style, size, code); }
+    let g = _letter(p, style, code == 9 ? 32 : code, said); let f = g >> 8;
+    if !_l.on || _l.font != f || _l.size != size || _l.ink != ink || abs(_l.y - y) > 0.004 || abs(x - _l.end) > size / 10.0 { _flush(p); _l.on = true; _l.font = f; _l.size = size; _l.ink = ink; _l.x = x; _l.y = y; _l.end = x; }
+    let off = rint((x - _l.end) * 100000 / size) as i32;                                        // in 1/1000 of the size
+    if off != 0 { if _l.open { _l.sb.add(">"); _l.open = false; } format(&_l.sb, -off, " "); _l.end += off * size / 100000.0; }
+    if !_l.open { _l.sb.add("<"); _l.open = true; } _hex2(&_l.sb, g & 255); _l.end += wide_of(style, code == 9 ? 32 : code).adv * size / 100000.0;
+}
+fn _words(p: *_Pdf, x: f64, y: f64, s: str, style: i32, size: i32, ink: u32) {
+    var v: Vec<i32>; glyph_order(s, &v); var at = x; var l: Wide;
+    for &k in v.items() {
+        var i = 0; var from = 0; if *k >= 0x300 { while i < s.len { from = i; if glyph_next(s, &i) == *k { break; } } }      // where it is in the text: letters that turn stand in another order
+        let w = *wide_of(style, *k); if l.ready { at += kern_of(&l, &w) * size / 100000.0; } _show(p, at, y, style, size, *k, ink, s[from..i]); at += w.adv * size / 100000.0; l = w;
+    }
+    _flush(p); v.free();
+}
+
+// ---- pictures --------------------------------------------------------------------------------------------------------------------------------
+fn _pixels(p: *_Pdf, px: *u32, w: i32, h: i32) -> i32 {      // as an object; with a second one for what can be seen through
+    var clear_ = false; for i in 0..w * h { if px[i] >> 24 != 255 { clear_ = true; break; } }
+    let id = _new(p); var mask = 0; var o: Vec<u8>;
+    if clear_ { mask = _new(p); o.reserve(w * h); for i in 0..w * h { o.data[i] = (px[i] >> 24) as i32; } o.len = w * h; var sb: StrBuf; format(&sb, "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8 /Width ", w, " /Height ", h); _stream(p, mask, sb.str(), o.items(), false); sb.free(); }
+    // each row as the difference to the pixel on the left or to the row above, whichever is smaller: that packs better
+    o.clear(); o.reserve((w * 3 + 1) * h);
+    for y in 0..h {
+        let r = px + y * w; var a = 0; var b = 0;
+        for x in 0..w { let c = r[x]; let l: u32 = x > 0 ? r[x - 1] : 0; let u: u32 = y > 0 ? r[x - w] : 0; let k = (c >> 8 & 255) as i32; a += abs(((k - (l >> 8 & 255) as i32) << 24) >> 24); b += abs(((k - (u >> 8 & 255) as i32) << 24) >> 24); }
+        let up = b < a; o.data[o.len] = up ? 2 : 1; o.len++;
+        for x in 0..w { let c = r[x]; let l: u32 = up ? (y > 0 ? r[x - w] : 0) : x > 0 ? r[x - 1] : 0; for k in 0..3 { o.data[o.len] = (((c >> (k * 8)) & 255) - ((l >> (k * 8)) & 255)) as i32 & 255; o.len++; } }
+    }
+    var sb: StrBuf; format(&sb, "/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /BitsPerComponent 8 /Width ", w, " /Height ", h, " /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns ", w, " >>"); if mask != 0 { format(&sb, " /SMask ", mask, " 0 R"); }
+    _stream(p, id, sb.str(), o.items(), false); sb.free(); o.free();
+    return id;
+}
+// Size and number of colours of a JPEG; false: better as pixels (it is turned by its camera data, or nothing we know).
+fn jpeg_plain(b: []u8, w: *i32, h: *i32, n: *i32) -> bool {
+    var i = 2;
+    while i + 9 < b.len {
+        if b[i] != 0xFF { return false; } let m = b[i + 1] as i32; if m == 0xFF { i++; continue; } if m == 1 || (m >= 0xD0 && m <= 0xD8) { i += 2; continue; }
+        let len = b[i + 2] as i32 << 8 | b[i + 3] as i32; if len < 2 || i + 2 + len > b.len { return false; }
+        if m == 0xE1 && len > 8 && str_starts(b[i + 4..], "Exif") { return false; }
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { *h = b[i + 5] as i32 << 8 | b[i + 6] as i32; *w = b[i + 7] as i32 << 8 | b[i + 8] as i32; *n = b[i + 9] as i32; return m <= 0xC2 && b[i + 4] == 8 && (*n == 1 || *n == 3) && *w > 0 && *h > 0; }
+        if m == 0xDA { return false; }
+        i += 2 + len;
+    }
+    return false;
+}
+fn _picture(p: *_Pdf, n: i32) -> i32 {           // the object of an inset, 0: it can't be shown
+    let had = p.pics.get(n); if had != null { return *had; }
+    let t = inset(n); var id = 0; var w = 0; var h = 0; var c = 0;
+    if t.im == null && !t.bad { t.im = image_decode(t.data); if t.im.state != 1 { t.bad = true; } }
+    if !t.bad {
+        if picture_is_jpeg(t.data) && jpeg_plain(t.data, &w, &h, &c) { id = _new(p); var sb: StrBuf; format(&sb, "/Type /XObject /Subtype /Image /ColorSpace /", c == 1 ? "DeviceGray" : "DeviceRGB", " /BitsPerComponent 8 /Width ", w, " /Height ", h, " /Filter /DCTDecode"); _stream(p, id, sb.str(), t.data, true); sb.free(); }
+        else { let px = image_pixels(t.im); if px != null { id = _pixels(p, px, t.im.w, t.im.h); } }
+    }
+    p.pics.put(n, id); return id;
+}
+fn picture_is_jpeg(b: []u8) -> bool { return b.len > 3 && b[0] == 0xFF && b[1] == 0xD8; }
+fn _image(p: *_Pdf, id: i32, x: f64, y: f64, w: f64, h: f64) {
+    if id == 0 { return; } _flush(p); var had = false; for i in p.used.items() { if i == id { had = true; } } if !had { p.used.push(id); }
+    p.c.add("q "); _n(&p.c, w); p.c.add("0 0 "); _n(&p.c, h); _n(&p.c, x); _n(&p.c, y); format(&p.c, "cm /I", id, " Do Q\n");
+}
+fn _sign(p: *_Pdf, x: f64, y: f64, style: i32, size: i32, code: i32) {      // one that has its own colours
+    let g = font(96, style).glyph(code); if g.w == 0 { return; } let key = code << 4 | (style & 15); var id = 0; let had = p.signs.get(key);
+    if had != null { id = *had; } else {
+        let px = new [g.w * g.h]u32; for i in 0..g.w * g.h { px[i] = g.pix != null ? g.pix[i] : (g.mask[i] as u32) << 24; } id = _pixels(p, px.ptr, g.w, g.h); free(px); p.signs.put(key, id);
+    }
+    let k = size / 9600.0; _image(p, id, x + g.x * k, y + (g.y - g.h) * k, g.w * k, g.h * k);
+}
+
+// ---- pages: the same as in view.tlw, in points from below ----------------------------------------------------------------------------------------
+const INK: u32 = 0xFF000000; const DIM: u32 = 0xFF6E6E6E; const BLUE: u32 = 0xFFA04A10;
+fn _link(p: *_Pdf, x0: f64, y0: f64, x1: f64, y1: f64, url: str, page: i32, y: f64) {      // url, or a place in this text
+    p.links.add("<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect ["); _n(&p.links, x0); _n(&p.links, y0); _n(&p.links, x1); _n(&p.links, y1);
+    if url.len == 0 { format(&p.links, "] /Dest [", p.first + page * 2, " 0 R /XYZ 0 "); _n(&p.links, y); p.links.add("0] >>\n"); return; }
+    p.links.add("] /A << /S /URI /URI ("); for c in url { if c == '(' || c == ')' || c == '\\' { p.links.add_byte('\\'); } if c >= 128 { p.links.add("%"); _hex2(&p.links, c); } else { p.links.add_byte(c); } } p.links.add(") >> >>\n");
+}
+fn _strip(p: *_Pdf, c: *Piece, q: *Para, s: i32, x: i32, top: i32, spots: *Vec<Spot>) {      // x, top: corner of its room, 1/100 pt from above
+    let d = p.d; let h = p.q.h; let m = q.strips.at(s); let base = (h - top - m.base) / 100.0; let room = max(q.wide - para_left(d, q) - d.kit(q).right, 1000); let low = (h - top - m.h) / 100.0;
+    if q.kind == Pk.Rule { _box(p, x / 100.0, (h - top - m.h / 2) / 100.0, room / 100.0, 0.7, 0xFF808080); return; }
+    if q.kind == Pk.Contents { _content(p, s, x, top, base, room); return; }
+    if s == 0 && q.list != 0 { _bullet(p, q, x, room, base); }
+    if q.kit == Kit.Quote && q.board == null { _box(p, (q.right ? x + room + 900 : x - 1100) / 100.0, low, 2, m.h / 100.0, 0xFFC4C4C4); }
+    if q.kit == Kit.Code { _box(p, (x - 500) / 100.0, low, (room + 1000) / 100.0, m.h / 100.0 + 0.05, 0xFFF2F2F2); }
+    strip_spots(d, q, s, spots);
+    for &t in spots.items() { if t.pen.mark != 0 && t.w > 0 { _box(p, (x + t.x) / 100.0, base - t.pen.full * 0.0028, t.w / 100.0, t.pen.full * 0.0118, t.pen.mark); } }
+    for &t in spots.items() {
+        let a = (x + t.x) / 100.0; let pen = t.pen; if t.code == 10 { continue; }
+        if t.code == 0xFFFC && pen.inset != 0 {
+            let n = inset(pen.inset); if n == null { continue; }
+            if n.kind == Is.Note { var sb: StrBuf; sb.add_int(n.used); _flush(p); _words(p, a, base + pen.full * 0.0034, sb.str(), pen.style & ~(Face.Bold | Face.Italic), pen.full * 64 / 100, INK); sb.free(); continue; }
+            var w = 0; var hh = 0; inset_size(pen, t.w, &w, &hh); let id = _picture(p, pen.inset); if id != 0 { _image(p, id, a, base, w / 100.0, hh / 100.0); } continue;
+        }
+        let ink = pen.link != 0 ? BLUE : pen.ink != 0 ? pen.ink : INK;
+        _show(p, a, base + pen.rise / 100.0, pen.style, pen.size, t.code, ink, q.text()[t.at..t.end]);
+    }
+    _flush(p);
+    var i = 0;                                   // lines under and through, and links: each from its first to its last letter
+    while i < spots.len {
+        let t = spots.at(i); let pen = t.pen; var e = t.x + t.w; var k = i + 1; let line = (pen.bits & (Hb.Under | Hb.Strike)) != 0 || pen.link != 0; if !line { i++; continue; }
+        while k < spots.len && spots.at(k).pen == pen { e = spots.at(k).x + spots.at(k).w; k++; }
+        let a = (x + t.x) / 100.0; let w = (e - t.x) / 100.0; let ink = pen.link != 0 ? BLUE : pen.ink != 0 ? pen.ink : INK; let y = base + pen.rise / 100.0; let thick = pen.size * ((pen.style & Face.Bold) != 0 ? 0.0009 : 0.0006);
+        if pen.bits & Hb.Under || pen.link != 0 { _box(p, a, y - pen.size * 0.0012 - thick, w, thick, ink); } if pen.bits & Hb.Strike { _box(p, a, y + pen.size * 0.0027 - thick, w, thick, ink); }
+        if pen.link != 0 { let u = link_text(pen.link); if !str_starts(u, "/") && !str_starts(u, "#") { _link(p, a, low, a + w, low + m.h / 100.0, u, 0, 0); } }
+        i = k;
+    }
+}
+fn _bullet(p: *_Pdf, q: *Para, x: i32, room: i32, base: f64) {
+    let pen = pen_of(p.d.manner, q, q.spans.len > 0 ? q.spans.get(0).hand : 0); let ink = pen.ink != 0 ? pen.ink : INK; let style = pen.style & ~Face.Italic;
+    if q.list == Li.Numbers { var sb: StrBuf; number_text(q, &sb); _words(p, (q.right ? x + room + 550 : x - 550 - words_wide(style, pen.full, sb.str())) / 100.0, base, sb.str(), style, pen.full, ink); sb.free(); return; }
+    if q.list == Li.Dots { let c = DOT_SIGNS[q.level % 3]; let w = wide_of(style & ~Face.Mono, c).adv * pen.full / 1000; _show(p, (q.right ? x + room + 700 : x - 700 - w) / 100.0, base, style & ~Face.Mono, pen.full, c, ink, ""); _flush(p); return; }
+    let s = p.d.kit(q).size * 0.0082; let a = (q.right ? x + room + 500 : x - 500) / 100.0 - (q.right ? 0.0 : s); let c = &p.c; _tint(p, 0xFF606060, true); c.add("0.8 w "); _n(c, a + 0.4); _n(c, base - s * 0.1 + 0.4); _n(c, s - 0.8); _n(c, s - 0.8); c.add("re S\n");
+    if q.list == Li.Ticked { _tint(p, INK, true); c.add("1 J 1 j "); _n(c, s * 0.13); c.add("w "); _n(c, a + s * 0.22); _n(c, base + s * 0.38); c.add("m "); _n(c, a + s * 0.44); _n(c, base + s * 0.16); c.add("l "); _n(c, a + s * 0.8); _n(c, base + s * 0.64); c.add("l S 0 J\n"); }
+}
+fn _content(p: *_Pdf, s: i32, x: i32, top: i32, base: f64, room: i32) {
+    let d = p.d; if s >= d.heads.len { return; } let k = &d.manner.kits[0]; let i = d.heads.get(s); let h = d.at(i); let style = (k.face == Typeface.Serif ? Face.Serif : k.face == Typeface.Machine ? Face.Mono : 0) | (h.kit == Kit.Head1 ? Face.Bold : 0);
+    var t: StrBuf; var n: StrBuf; plain_text(h.text(), &t); let page = page_of(p.q, d, i); n.add_int(page + 1); let in_ = (h.kit - Kit.Head1) * STEP; let nw = words_wide(style, k.size, n.str()); let most = room - in_ - nw - 1200; var cut = t.len; while cut > 0 && words_wide(style, k.size, t.str()[..cut]) > most { cut = glyph_back(t.str(), cut); }
+    let w = words_wide(style, k.size, t.str()[..cut]); _words(p, (x + in_) / 100.0, base, t.str()[..cut], style, k.size, INK); _words(p, (x + room - nw) / 100.0, base, n.str(), style, k.size, INK);
+    var dx = (in_ + w + 700) / 500 * 500; while dx < room - nw - 400 { _show(p, (x + dx) / 100.0, base, style & ~Face.Bold, k.size, '.', DIM, ""); dx += 500; _flush(p); }
+    let g = p.q.pieces.at(h.piece); let m = p.d.at(d.heads.get(s)); let y = (p.q.h - top) / 100.0; _link(p, x / 100.0, y - k.size * 0.016, (x + room) / 100.0, y, "", page, (p.q.h - g.y + 1000) / 100.0); t.free(); n.free();
+}
+fn _page(p: *_Pdf, i: i32, spots: *Vec<Spot>) {
+    let q = p.q; let d = p.d; let g = q.pages.at(i); p.c.clear(); p.links.clear(); p.used.clear(); p.ink = 1; p.stroke = 1;      // no such colours: each page says its own
+    var sb: StrBuf; let k = &d.manner.kits[Kit.Small]; let style = k.face == Typeface.Serif ? Face.Serif : k.face == Typeface.Machine ? Face.Mono : 0;
+    for foot in 0..2 { for part in 0..3 { sb.clear(); margin_text(d.manner, i, q.pages.len, foot == 1, part, &sb); if sb.len == 0 { continue; } let w = words_wide(style, k.size, sb.str()); let x = q.edge[3] + (part == 0 ? 0 : part == 1 ? (q.text - w) / 2 : q.text - w); _words(p, x / 100.0, (q.h - (foot == 1 ? q.h - q.edge[2] / 2 + k.size / 3 : q.edge[0] / 2 + k.size / 3)) / 100.0, sb.str(), style, k.size, DIM); } }
+    for j in g.ra..g.rb {
+        let r = q.rows.at(j); if r.page != i { continue; } let t = r.board; let y0 = (q.h - r.y - r.h) / 100.0; let rh = r.h / 100.0; let x0 = r.x / 100.0; let w = r.w / 100.0; let c: u32 = 0xFFA8A8A8;
+        if t.head && r.row == 0 { _box(p, x0, y0, w, rh, 0xFFEFEFEF); }
+        if !t.bare { var at = 0; for n in 0..=t.cols { _box(p, x0 + w * at / 1000 - 0.25, y0 - 0.25, 0.5, rh + 0.5, c); if n < t.cols { at += t.w[n]; } } _box(p, x0, y0 - 0.25, w, 0.5, c); _box(p, x0, y0 + rh - 0.25, w, 0.5, c); } else if t.head && r.row == 0 { _box(p, x0, y0, w, 0.5, c); }
+    }
+    for j in g.a..g.b { let c = q.pieces.at(j); if c.page != i { continue; } let a = d.at(c.p); var y = c.y; for s in c.s0..c.s1 { _strip(p, c, a, s, piece_x(d, c), y, spots); y += a.strips.at(s).h; } }
+    if g.foot > 0 {
+        let y0 = q.h - q.edge[2] - g.foot; _box(p, q.edge[3] / 100.0, (q.h - y0 - 350) / 100.0, q.text / 300.0, 0.5, DIM);
+        for j in g.na..g.nb { let n = q.notes.at(j); if n.page != i { continue; } let t = inset(n.inset); let a = t.note; let pen = pen_of(d.manner, a, 0); sb.clear(); sb.add_int(t.used); var y = y0 + n.y; _words(p, q.edge[3] / 100.0, (q.h - y - a.strips.at(0).base + pen.full * 30 / 100) / 100.0, sb.str(), pen.style, pen.full * 70 / 100, INK); let c = Piece { p: -1 }; for s in 0..a.strips.len { _strip(p, &c, a, s, q.edge[3] + 1400, y, spots); y += a.strips.at(s).h; } }
+    }
+    let body = p.first + i * 2 + 1; _stream(p, body, "", p.c.str(), false);
+    sb.clear(); format(&sb, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "); _n(&sb, q.w / 100.0); _n(&sb, q.h / 100.0); format(&sb, "] /Contents ", body, " 0 R /Resources << /Font 4 0 R"); if p.used.len > 0 { sb.add(" /XObject <<"); for id in p.used.items() { format(&sb, " /I", id, " ", id, " 0 R"); } sb.add(" >>"); } sb.add(" >>"); if p.links.len > 0 { format(&sb, "\n/Annots [", p.links.str(), "]"); } sb.add(" >>");
+    _object(p, body - 1, sb.str()); sb.free();
+}
+fn _outline(p: *_Pdf) -> i32 {                   // the headings, one in the other; returns the object, 0: there are none
+    let d = p.d; let n = d.heads.len; if n == 0 { return 0; }
+    let root = _new(p); let a = p.at.len; for i in 0..n { _new(p); } var sb: StrBuf; var t: StrBuf;
+    var top = 0; var last_top = -1; var up: Vec<i32>; up.resize(n); var lv: Vec<i32>; for i in 0..n { lv.push(d.at(d.heads.get(i)).kit); }
+    for i in 0..n { var j = i - 1; while j >= 0 && lv.get(j) >= lv.get(i) { j = up.get(j); } up.set(i, j); if j < 0 { top++; last_top = i; } }
+    for i in 0..n {
+        let h = d.at(d.heads.get(i)); let g = p.q.pieces.at(h.piece); sb.clear(); t.clear(); plain_text(h.text(), &t); sb.add("<< /Title "); _said(&sb, t.str()); let u = up.get(i); format(&sb, " /Parent ", u < 0 ? root : a + u, " 0 R /Dest [", p.first + g.page * 2, " 0 R /XYZ 0 "); _n(&sb, (p.q.h - g.y + 1000) / 100.0); sb.add("0]");
+        var prev = i - 1; while prev >= 0 && up.get(prev) != u { prev = up.get(prev) < u ? -1 : prev - 1; } if prev >= 0 && prev != u { format(&sb, " /Prev ", a + prev, " 0 R"); }
+        var first = -1; var last = -1; var kids = 0; var j = i + 1; while j < n && lv.get(j) > lv.get(i) { if up.get(j) == i { if first < 0 { first = j; } last = j; kids++; } j++; } if j < n && up.get(j) == u { format(&sb, " /Next ", a + j, " 0 R"); }
+        if first >= 0 { format(&sb, " /First ", a + first, " 0 R /Last ", a + last, " 0 R /Count ", -kids); } sb.add(" >>"); _object(p, a + i, sb.str());
+    }
+    sb.clear(); format(&sb, "<< /Type /Outlines /First ", a, " 0 R /Last ", a + last_top, " 0 R /Count ", top, " >>"); _object(p, root, sb.str()); sb.free(); t.free(); up.free(); lv.free(); return root;
+}
+fn pdf_write(d: *Script, title: str, out: *Vec<u8>) {
+    var q: Paper; q.paged = true; let low = d.low; d.low = 0; for p in d.paras.items() { p.wide = -1; } sheet_lay(&q, d);      // pages of its own: the window may show the text without any
+    var p = _Pdf { out: out, base: out.len, q: &q, d: d, first: 5 }; _l.on = false; _l.sb.clear(); _l.open = false;
+    _puts(&p, "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"); while p.at.len < 5 + q.pages.len * 2 { p.at.push(0); }
+    var spots: Vec<Spot>; for i in 0..q.pages.len { _page(&p, i, &spots); } spots.free();
+    var i = 0; while i < p.fonts.len { let f = *p.fonts.at(i); _font_out(&p, &f); i++; }
+    let toc = _outline(&p); var sb: StrBuf;
+    format(&sb, "<< /Type /Catalog /Pages 2 0 R", toc != 0 ? " /PageMode /UseOutlines /Outlines " : ""); if toc != 0 { format(&sb, toc, " 0 R"); } sb.add(" /ViewerPreferences << /DisplayDocTitle true >> >>"); _object(&p, 1, sb.str());
+    sb.clear(); format(&sb, "<< /Type /Pages /Count ", q.pages.len, " /Kids ["); for i in 0..q.pages.len { format(&sb, p.first + i * 2, " 0 R "); } sb.add("] >>"); _object(&p, 2, sb.str());
+    sb.clear(); sb.add("<< /Title "); _said(&sb, title); sb.add(" /Producer (Lantern Writer) /Creator (Lantern Writer) >>"); _object(&p, 3, sb.str());
+    sb.clear(); sb.add("<<"); for &f in p.fonts.items() { format(&sb, " /F", f.id, " ", f.id, " 0 R"); } sb.add(" >>"); _object(&p, 4, sb.str());
+    let xref = out.len - p.base; sb.clear(); format(&sb, "xref\n0 ", p.at.len, "\n0000000000 65535 f \n"); for i in 1..p.at.len { let v = p.at.get(i); fmt_pad(&sb, v, 10, '0'); sb.add(" 00000 n \n"); }
+    format(&sb, "trailer\n<< /Size ", p.at.len, " /Root 1 0 R /Info 3 0 R >>\nstartxref\n", xref, "\n%%EOF\n"); _puts(&p, sb.str()); sb.free();
+    for &f in p.fonts.items() { f.codes.free(); for t in f.texts.items() { if t.len > 0 { free(t); } } f.texts.free(); } p.fonts.free(); p.at.free(); p.known.free(); p.pics.free(); p.signs.free(); p.c.free(); p.used.free(); p.links.free();
+    q.pieces.free(); q.pages.free(); q.rows.free(); q.notes.free(); for r in d.paras.items() { r.wide = -1; } d.low = 0;
+}

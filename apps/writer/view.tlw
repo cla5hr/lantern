@@ -1,0 +1,333 @@
+// Pages on the screen: drawing them, and what lies under the pointer.
+//
+//   v.box = where;  v.lay();  v.draw(&g);      and  v.hit(x, y)  says which place in the text that is
+//
+// Letters are drawn as wide as they are in sheet.tlw, a quarter of a pixel exactly, so that a line looks the same as in a PDF.
+import "apps/writer/sheet.tlw";
+import "moth/image.tlw";
+import "lib/theme.tlw";
+
+// ---- letters at any size, between the pixels ---------------------------------------------------------------------------------
+struct Fine { size: i32, style: i32, more: Map<i32, *Glyph> }      // size in 1/16 of a pixel
+var _fines: Vec<*Fine>; var _fine: *Fine; var _fine_n: i32;
+fn _fines_drop() { for f in _fines.items() { for &e in f.more.entries() { if e.used { free(e.val.mask); free(e.val); } } f.more.free(); free(f); } _fines.clear(); _fine = null; _fine_n = 0; }
+fn _fine_of(size: i32, style: i32) -> *Fine {
+    if _fine != null && _fine.size == size && _fine.style == style { return _fine; }
+    for f in _fines.items() { if f.size == size && f.style == style { _fine = f; return f; } }
+    _fine = new Fine { size: size, style: style }; _fines.push(_fine); return _fine;
+}
+fn letter_draw(g: *Gfx, x: f64, y: i32, code: i32, size: f64, style: i32, c: u32) {
+    if code <= 32 { return; }
+    let k = rint(size * 16) as i32; if k < 12 { return; }
+    let ix = floor(x) as i32; let part = ((x - ix) * 4) as i32;
+    if k > 1600 || is_sign(code) {                // too large to keep a picture of each, or a sign in colours
+        if is_sign(code) { g.glyph(rint(x) as i32, y, code, font(rint(size) as i32, style), c); return; }
+    }
+    let f = _fine_of(k, style); let key = code << 2 | (part & 3); let had = f.more.get(key);
+    if had != null { glyph_draw(g, ix, y, *had, c); return; }
+    if _fine_n > 6000 { _fines_drop(); letter_draw(g, x, y, code, size, style, c); return; }
+    let q = new Glyph; glyph_fine(k as f64 / 16, style, code, part as f64 / 4, q); f.more.put(key, q); _fine_n++;
+    glyph_draw(g, ix, y, q, c);
+}
+var _wv: Vec<i32>;
+fn words_draw(g: *Gfx, x: f64, y: i32, s: str, style: i32, size: i32, z: f64, c: u32) {      // one line in one hand; size in 1/100 pt, z pixels each
+    _wv.clear(); glyph_order(s, &_wv); var at = x; var l: Wide;
+    for &k in _wv.items() { let w = *wide_of(style, *k); if l.ready { at += kern_of(&l, &w) * size / 1000.0 * z; } letter_draw(g, at, y, *k, size * z, style, c); at += w.adv * size / 1000.0 * z; l = w; }
+}
+
+// ---- the view ---------------------------------------------------------------------------------------------------------------------
+const AIR = 18;                                  // pixels around the pages
+struct View {
+    q: Paper, d: *Script, z: f64, box: Rect, x: f64, y: f64,      // z: pixels for 1/100 pt; x, y: scrolled by
+    paper: u32, ink: u32, dim: u32, line: u32, accent: u32, select: u32, found: u32, desk: u32, soft: u32,
+    dark: bool, find: str, exact: bool, caret: bool, over: i32,   // caret: is it shown; over: border of a column under the pointer, +1
+    sel: Range, some: bool, spots: Vec<Spot>
+}
+fn _let_go(im: *Image) { image_forget(im); image_free(im); }
+struct Mark { x: i32, y: i32, h: i32, page: i32 }      // the caret on the screen
+struct Spotted { place: Place, side: i32, inset: i32, at: i32, box: Rect, tick: bool, link: i32, note: i32, margin: i32, head: i32 }     // what is at a point. inset: a picture (box: where, at: its place), note: inset number of a note, margin: 1 header, 2 footer, head: line of the contents + 1
+struct Edge { p: i32, col: i32, x: i32, w: i32 }      // the right border of a column of the table of paragraph p; w: pixels of the whole table
+fn ink_on(c: u32, paper: u32) -> u32 {           // a colour that was chosen on white, so that it can be read on this paper
+    if theme_contrast(c, paper) >= 3.2 { return c; }
+    let to: u32 = theme_light(paper) < 0.18 ? 0xFFFFFFFF : 0xFF000000;
+    for i in 1..=16 { let k = mix(c, to, i * 16); if theme_contrast(k, paper) >= 3.2 { return k; } }
+    return to;
+}
+impl View {
+    fn colours(self) { image_free_later = _let_go; self.paper = C_FIELD; self.ink = C_INK; self.dim = C_DIM; self.line = C_LINE; self.accent = C_ACCENT_DARK; self.select = C_SELECT; self.found = C_FOUND; self.desk = C_BG; self.soft = C_ROW; self.dark = theme_light(C_FIELD) < 0.18; }
+    fn lay(self) {
+        if !self.q.paged { self.q.wide = max((self.box.w / self.z) as i32, 6000); }
+        sheet_lay(&self.q, self.d); self.keep();
+    }
+    fn page_h(self) -> f64 { return self.q.h * self.z; }
+    fn high(self) -> i32 { return self.q.paged ? (self.q.pages.len * (self.page_h() + AIR) + AIR) as i32 : ((self.q.last + self.q.edge[2]) * self.z) as i32; }      // everything, in pixels
+    fn broad(self) -> i32 { return self.q.paged ? (self.q.w * self.z) as i32 + 2 * AIR : self.box.w; }
+    fn keep(self) { self.y = max(0.0, min(self.y, (self.high() - self.box.h) as f64)); self.x = max(0.0, min(self.x, (self.broad() - self.box.w) as f64)); }
+    fn page_x(self) -> f64 { return self.q.paged ? self.box.x + (self.broad() <= self.box.w ? floor((self.box.w - self.q.w * self.z) / 2) : AIR - floor(self.x)) : self.box.x as f64; }
+    fn page_y(self, i: i32) -> f64 { return self.q.paged ? self.box.y + AIR + floor(i * (self.page_h() + AIR)) - floor(self.y) : self.box.y - floor(self.y); }
+    fn page_at(self, y: i32) -> i32 { return self.q.paged ? max(0, min(((y - self.box.y - AIR / 2 + self.y) / (self.page_h() + AIR)) as i32, self.q.pages.len - 1)) : 0; }
+    fn first_page(self) -> i32 { return self.page_at(self.box.y + self.box.h / 3); }      // the one that is looked at
+
+    // ---- drawing ----
+    fn draw(self, g: *Gfx) {
+        let old = g.push_clip(self.box); let d = self.d;
+        self.some = d.some(); if self.some { self.sel = d.range(); }
+        g.fill(self.box.x, self.box.y, self.box.w, self.box.h, self.q.paged ? self.desk : self.paper);
+        let a = self.page_at(self.box.y); let b = self.page_at(self.box.y + self.box.h);
+        for i in a..=b { self.page(g, i); }
+        if self.caret && !self.some { let m = self.mark(); g.fill(m.x, m.y, max(1, rint(self.z * 110) as i32), m.h, self.ink); }
+        g.clip = old;
+    }
+    fn page(self, g: *Gfx, i: i32) { self.sheet_on(g, i, self.page_x(), self.page_y(i)); }
+    fn sheet_on(self, g: *Gfx, i: i32, x: f64, y: f64) {      // page i with its corner at x, y
+        let q = &self.q; let z = self.z; let ix = x as i32; let iy = y as i32; let d = self.d;
+        if q.paged {
+            let w = rint(q.w * z) as i32; let h = rint(q.h * z) as i32;
+            if iy > self.box.y + self.box.h || iy + h < self.box.y { return; }
+            g.fill(ix, iy, w, h, self.paper); g.frame(ix - 1, iy - 1, w + 2, h + 2, self.line); g.fill(ix, iy + h + 1, w + 1, 1, mix(self.desk, self.ink, 60));
+            self.margins(g, i, x, y);
+        }
+        let g0 = q.pages.at(i); let top = self.box.y; let bottom = self.box.y + self.box.h;
+        for k in g0.ra..g0.rb { let r = q.rows.at(k); if r.page == i { self.row(g, r, x, y, k + 1 >= q.rows.len || q.rows.at(k + 1).board != r.board || q.rows.at(k + 1).page != i); } }
+        for k in g0.a..g0.b {
+            let c = q.pieces.at(k); if c.page != i { continue; }
+            var sy = y + c.y * z; if sy > bottom && !(d.at(c.p).board != null) { break; } if sy > bottom { continue; }
+            let p = d.at(c.p); let sx = x + piece_x(d, c) * z;
+            var hits: [64]i32; var nh = -1;
+            for s in c.s0..c.s1 {
+                let h = p.strips.at(s).h * z;
+                if sy + h >= top && sy <= bottom {
+                    if nh < 0 { nh = 0; if self.find.len > 0 { var e = 0; var f = text_seek(p.text(), self.find, max(0, p.strips.at(c.s0).at - self.find.len), false, self.exact, &e); while f >= 0 && nh < 32 && f < p.strips.at(c.s1 - 1).end { hits[nh * 2] = f; hits[nh * 2 + 1] = e; nh++; f = text_seek(p.text(), self.find, e, false, self.exact, &e); } } }
+                    self.strip(g, c, p, s, sx, sy, &hits, nh);
+                }
+                sy += h;
+            }
+        }
+        if g0.foot > 0 && q.paged {
+            let ny = y + (q.h - q.edge[2] - g0.foot) * z; let nx = x + q.edge[3] * z;
+            g.fill(nx as i32, (ny + 350 * z) as i32, (q.text * z / 3) as i32, 1, self.dim);
+            for k in g0.na..g0.nb { let n = q.notes.at(k); if n.page == i { self.note(g, inset(n.inset), nx, ny + n.y * z); } }
+        } else if !q.paged && g0.nb > 0 { 0; }
+    }
+    fn note(self, g: *Gfx, t: *Inset, x: f64, y: f64) {
+        if t == null || t.note == null { return; }
+        var sb: StrBuf; sb.add_int(t.used); let p = t.note; let m = p.strips.at(0); let pen = pen_of(self.d.manner, p, 0); var yy = y;
+        words_draw(g, x, rint(y + (m.base - pen.full * 30 / 100) * self.z) as i32, sb.str(), pen.style, pen.full * 70 / 100, self.z, self.dim); sb.free();
+        var none: [64]i32; let was = self.some; self.some = false;
+        for s in 0..p.strips.len { let c = Piece { p: -1 }; self.strip(g, &c, p, s, x + 1400 * self.z, yy, &none, 0); yy += p.strips.at(s).h * self.z; }
+        self.some = was;
+    }
+    fn margins(self, g: *Gfx, i: i32, x: f64, y: f64) {
+        let q = &self.q; let k = &self.d.manner.kits[Kit.Small]; let style = k.face == Typeface.Serif ? Face.Serif : k.face == Typeface.Machine ? Face.Mono : 0;
+        var sb: StrBuf;
+        for foot in 0..2 { for part in 0..3 {
+            sb.clear(); margin_text(self.d.manner, i, q.pages.len, foot == 1, part, &sb); if sb.len == 0 { continue; }
+            let w = words_wide(style, k.size, sb.str()); let mx = q.edge[3] + (part == 0 ? 0 : part == 1 ? (q.text - w) / 2 : q.text - w);
+            words_draw(g, x + mx * self.z, rint(y + (foot == 1 ? q.h - q.edge[2] / 2 + k.size / 3 : q.edge[0] / 2 + k.size / 3) * self.z) as i32, sb.str(), style, k.size, self.z, self.dim);
+        } }
+        sb.free();
+    }
+    fn row(self, g: *Gfx, r: *RowBox, x: f64, y: f64, last: bool) {
+        let z = self.z; let x0 = x + r.x * z; let y0 = rint(y + r.y * z) as i32; let y1 = rint(y + (r.y + r.h) * z) as i32; let t = r.board; var at = 0;
+        if y0 > self.box.y + self.box.h || y1 < self.box.y { return; }
+        let c = mix(self.paper, self.ink, 90);
+        if t.head && r.row == 0 { g.fill(x0 as i32, y0, (r.w * z) as i32, y1 - y0, mix(self.paper, self.ink, 18)); }
+        for i in 0..=t.cols {
+            let cx = rint(x0 + r.w as f64 * at / 1000 * z) as i32;
+            if i < t.cols {
+                let nx = rint(x0 + r.w as f64 * (at + t.w[i]) / 1000 * z) as i32;
+                if self.some && self.sel.block && self.d.at(self.sel.a.p).board == t && r.row >= self.sel.r0 && r.row <= self.sel.r1 && i >= self.sel.c0 && i <= self.sel.c1 { g.fill(cx, y0, nx - cx, y1 - y0, self.select); }
+                at += t.w[i];
+            }
+            if !t.bare { g.fill(cx, y0, 1, y1 - y0 + 1, c); }
+            else if self.caret && self.d.here().board == t { g.fill(cx, y0, 1, y1 - y0, mix(self.paper, self.ink, 26)); }
+        }
+        if !t.bare { let w = rint(x0 + r.w * z) as i32 - x0 as i32 + 1; g.fill(x0 as i32, y0, w, 1, c); g.fill(x0 as i32, y1, w, 1, c); }
+        else if t.head && r.row == 0 { g.fill(x0 as i32, y1 - 1, (r.w * z) as i32, 1, c); }
+    }
+    fn strip(self, g: *Gfx, c: *Piece, p: *Para, s: i32, x: f64, y: f64, hits: *[64]i32, nh: i32) {      // x, y: corner of its room
+        let d = self.d; let z = self.z; let m = p.strips.at(s); let base = rint(y + m.base * z) as i32; let y0 = rint(y) as i32; let h = rint(y + m.h * z) as i32 - y0;
+        let room = (max(p.wide - para_left(d, p) - d.kit(p).right, 1000)) * z;
+        var from = 0; var to = -1;
+        if self.some && c.p >= self.sel.a.p && c.p <= self.sel.b.p && !self.sel.block { from = c.p == self.sel.a.p ? self.sel.a.at : 0; to = c.p == self.sel.b.p ? self.sel.b.at : p.buf.len + 1; }
+        if p.kind == Pk.Rule { if to > 0 { g.fill(x as i32, y0, room as i32, h, self.select); } g.fill(x as i32, y0 + h / 2, room as i32, max(1, rint(z * 70) as i32), mix(self.paper, self.ink, 130)); return; }
+        if p.kind == Pk.Contents { if to > 0 { g.fill(x as i32, y0, room as i32, h, self.select); } self.content(g, p, s, x, base, room); return; }
+        if s == 0 && p.list != 0 { self.bullet(g, p, x, room, base); }
+        if p.kit == Kit.Quote && p.board == null { let w = max(1, rint(z * 200) as i32); g.fill((p.right ? x + room + 900 * z : x - 1100 * z) as i32, y0, w, h, mix(self.paper, self.ink, 60)); }
+        if p.kit == Kit.Code { g.fill((x - 500 * z) as i32, y0, (room + 1000 * z) as i32, h, mix(self.paper, self.ink, 12)); }
+        strip_spots(d, p, s, &self.spots); let v = &self.spots;
+        for &q in v.items() {                              // what lies under the letters
+            let a = rint(x + q.x * z) as i32; let w = rint(x + (q.x + q.w) * z) as i32 - a;
+            if q.pen.mark != 0 && w > 0 { g.fill(a, base - rint(q.pen.full * 0.9 * z) as i32, w, rint(q.pen.full * 1.18 * z) as i32, self.dark ? mix(self.paper, q.pen.mark, 90) : q.pen.mark); }
+            for k in 0..nh { if q.at >= (*hits)[k * 2] && q.at < (*hits)[k * 2 + 1] { g.fill(a, y0, w, h, self.found); break; } }
+            if q.at >= from && q.at < to { g.fill(a, y0, w, h, self.select); }
+        }
+        if to > p.buf.len && s == p.strips.len - 1 { let e = p.right ? x + m.x * z - 5 : x + (m.x + m.w) * z; g.fill(e as i32, y0, 5, h, self.select); }
+        for i, &q in v.items() {
+            let a = x + q.x * z; let pen = q.pen;
+            if q.code == 0xFFFC && pen.inset != 0 { self.inset(g, q, a, base, q.at >= from && q.at < to); continue; }
+            var ink = pen.link != 0 ? self.accent : pen.ink != 0 ? ink_on(pen.ink, self.paper) : self.ink;
+            letter_draw(g, a, base - rint(pen.rise * z) as i32, q.code, pen.size * z, pen.style, ink);
+            if (pen.bits & (Hb.Under | Hb.Strike)) != 0 || pen.link != 0 {
+                let l = a as i32; let w = (a + q.w * z) as i32 - l; let thick = max(1, rint(pen.size * z * ((pen.style & Face.Bold) != 0 ? 0.09 : 0.06)) as i32); let b = base - rint(pen.rise * z) as i32;
+                if pen.bits & Hb.Under || pen.link != 0 { g.fill(l, b + max(1, rint(pen.size * z * 0.12) as i32), w, thick, ink); }
+                if pen.bits & Hb.Strike { g.fill(l, b - rint(pen.size * z * 0.27) as i32, w, thick, ink); }
+            }
+        }
+    }
+    fn inset(self, g: *Gfx, q: *Spot, x: f64, base: i32, chosen: bool) {
+        let t = inset(q.pen.inset); if t == null { return; }
+        if t.kind == Is.Note { var sb: StrBuf; sb.add_int(t.used); words_draw(g, x, base - rint(q.pen.full * self.z * 0.34) as i32, sb.str(), q.pen.style & ~(Face.Bold | Face.Italic), q.pen.full * 64 / 100, self.z, self.accent); sb.free(); return; }
+        var w = 0; var h = 0; inset_size(q.pen, q.w, &w, &h); let r = rect(rint(x) as i32, base - rint(h * self.z) as i32, max(1, rint(w * self.z) as i32), max(1, rint(h * self.z) as i32));
+        if t.im == null && !t.bad { t.im = image_decode(t.data); if t.im.state != 1 { t.bad = true; } }
+        if t.bad { g.frame(r.x, r.y, r.w, r.h, self.line); g.text_fit(r.x + 6, r.y + 18, t.alt.len > 0 ? t.alt : "A picture that can't be shown", r.w - 12, font(13, 0), self.dim); }
+        else { image_show(g, t.im, r.x, r.y, r.w, r.h, false); }
+        if chosen { g.frame(r.x - 1, r.y - 1, r.w + 2, r.h + 2, self.accent); g.frame(r.x - 2, r.y - 2, r.w + 4, r.h + 4, self.accent); g.fill(r.x + r.w - 6, r.y + r.h - 6, 12, 12, self.accent); g.fill(r.x + r.w - 4, r.y + r.h - 4, 8, 8, self.paper); }
+    }
+    fn bullet(self, g: *Gfx, p: *Para, x: f64, room: f64, base: i32) {
+        let z = self.z; let pen = pen_of(self.d.manner, p, p.spans.len > 0 ? p.spans.get(0).hand : 0); let ink = pen.ink != 0 ? ink_on(pen.ink, self.paper) : self.ink;
+        let size = pen.full; let style = pen.style & ~Face.Italic;
+        if p.list == Li.Numbers {
+            var sb: StrBuf; number_text(p, &sb); let w = words_wide(style, size, sb.str()) * z;
+            words_draw(g, p.right ? x + room + 550 * z : x - 550 * z - w, base, sb.str(), style, size, z, ink); sb.free(); return;
+        }
+        if p.list == Li.Dots { let c = DOT_SIGNS[p.level % 3]; let w = wide_of(style & ~Face.Mono, c).adv * size / 1000 * z; letter_draw(g, p.right ? x + room + 700 * z : x - 700 * z - w, base, c, size * z, style & ~Face.Mono, ink); return; }
+        let r = self.tick_box(p, x, room, base);
+        g.round_frame(r.x, r.y, r.w, r.h, max(1, r.w / 6), p.list == Li.Ticked ? self.accent : mix(self.paper, self.ink, 150));
+        if p.list == Li.Ticked { let w = max(1.2, r.w * 0.14); g.line(r.x + r.w * 0.22, r.y + r.h * 0.52, r.x + r.w * 0.44, r.y + r.h * 0.74, w, self.accent); g.line(r.x + r.w * 0.44, r.y + r.h * 0.74, r.x + r.w * 0.8, r.y + r.h * 0.26, w, self.accent); }
+    }
+    fn tick_box(self, p: *Para, x: f64, room: f64, base: i32) -> Rect { let s = max(8, rint(self.d.kit(p).size * self.z * 0.82) as i32); return rect((p.right ? x + room + 500 * self.z : x - 500 * self.z - s) as i32, base - s + max(1, s / 9), s, s); }
+    fn content(self, g: *Gfx, p: *Para, s: i32, x: f64, base: i32, room: f64) {
+        let d = self.d; let k = &d.manner.kits[0]; let z = self.z; let style = k.face == Typeface.Serif ? Face.Serif : k.face == Typeface.Machine ? Face.Mono : 0;
+        if d.heads.len == 0 { words_draw(g, x, base, "The headings of this text will be listed here.", style | Face.Italic, k.size, z, self.dim); return; }
+        let h = d.at(d.heads.get(s)); let in_ = (h.kit - Kit.Head1) * STEP; var sb: StrBuf; var t: StrBuf;
+        plain_text(h.text(), &t); sb.add_int(page_of(&self.q, d, d.heads.get(s)) + 1);
+        let bold = h.kit == Kit.Head1 ? Face.Bold : 0; let end = room / z; let nw = words_wide(style | bold, k.size, sb.str()); let most = end - in_ - nw - 1200;
+        var cut = t.len; while cut > 0 && words_wide(style | bold, k.size, t.str()[..cut]) > most { cut = glyph_back(t.str(), cut); }
+        let w = words_wide(style | bold, k.size, t.str()[..cut]);
+        words_draw(g, x + in_ * z, base, t.str()[..cut], style | bold, k.size, z, self.ink);
+        if self.q.paged {
+            words_draw(g, x + (end - nw) * z, base, sb.str(), style | bold, k.size, z, self.ink);
+            var dx = ((in_ + w + 700) / 500) * 500 + 0.0; while dx < end - nw - 400 { letter_draw(g, x + dx * z, base, '.', k.size * z, style, self.dim); dx += 500; }
+        }
+        sb.free(); t.free();
+    }
+
+    // ---- places ----
+    fn mark_of(self, a: Place, side: i32) -> Mark {
+        self.lay();
+        let d = self.d; let p = d.at(a.p); let s = strip_of(p, a.at, side); let c = piece_of(&self.q, d, a.p, s); let m = p.strips.at(s); let z = self.z;
+        strip_spots(d, p, s, &self.spots);
+        let x = self.page_x() + (piece_x(d, c) + (p.kind != Pk.Text ? 0 : caret_x(d, p, s, a.at, side, &self.spots))) * z; let y = self.page_y(c.page) + strip_y(d, c, s) * z;
+        let pen = pen_of(d.manner, p, a.p == d.cur.p ? d.hand_here() : p.hand_at(a.at)); let up = min(pen.full * 0.82, m.base as f64);
+        if p.kind != Pk.Text { return Mark { x: x as i32, y: y as i32, h: (m.h * z) as i32, page: c.page }; }
+        return Mark { x: rint(x) as i32, y: rint(y + (m.base - up - pen.rise) * z) as i32, h: max(4, rint((up + pen.full * 0.22) * z) as i32), page: c.page };
+    }
+    fn mark(self) -> Mark { return self.mark_of(self.d.cur, self.d.side); }
+    fn reveal(self, mid: bool) {                     // scrolls so that the caret can be seen
+        let m = self.mark(); let b = self.box; let air = min(b.h / 6, 40);
+        if m.y < b.y + 8 || m.y + m.h > b.y + b.h - 8 { if mid || m.y < b.y - b.h || m.y > b.y + 2 * b.h { self.y += m.y - (b.y + b.h / 3); } else if m.y < b.y + 8 { self.y -= b.y + air - m.y; } else { self.y += m.y + m.h + air - (b.y + b.h); } }
+        if m.x < b.x + 8 { self.x -= b.x + 40 - m.x; } else if m.x > b.x + b.w - 12 { self.x += m.x - (b.x + b.w - 60); }
+        self.keep();
+    }
+    // The piece that is meant by a point on a page (in 1/100 pt); in a table the one in that cell. -1: the page is empty.
+    fn piece_near(self, page: i32, x: f64, y: f64) -> i32 {
+        let q = &self.q; let g = q.pages.at(page); let d = self.d; var row: *RowBox = null; var col = 0;
+        for k in g.ra..g.rb { let r = q.rows.at(k); if r.page == page && y >= r.y && y < r.y + r.h { row = r; break; } }
+        if row != null { var at = row.x as f64; while col + 1 < row.board.cols && x >= at + row.w as f64 * row.board.w[col] / 1000 { at += row.w as f64 * row.board.w[col] / 1000; col++; } }
+        var best = -1; var far = 1e30;
+        for k in g.a..g.b {
+            let c = q.pieces.at(k); if c.page != page { continue; }
+            let p = d.at(c.p); if row != null && (p.board != row.board || p.row != row.row || p.col != col) { continue; }
+            var h = 0; for s in c.s0..c.s1 { h += p.strips.at(s).h; }
+            let dy = y < c.y ? c.y - y : y > c.y + h ? y - c.y - h : 0.0; let dx = x < c.x ? c.x - x : x > c.x + c.w ? x - c.x - c.w : 0.0;
+            if dy + dx / 1000 < far { far = dy + dx / 1000; best = k; }
+        }
+        if best < 0 && row != null { for k in 0..q.pieces.len { let c = q.pieces.at(k); let p = d.at(c.p); if p.board == row.board && p.row == row.row && p.col == col { best = k; } } }      // a cell that goes on on another page
+        return best;
+    }
+    fn hit(self, sx: i32, sy: i32) -> Spotted {
+        self.lay();                              // what is asked may come right behind a change
+        let page = self.page_at(sy); let z = self.z; let x = (sx - self.page_x()) / z; let y = (sy - self.page_y(page)) / z; let d = self.d; let q = &self.q; var o: Spotted;
+        let g = q.pages.at(page);
+        if q.paged {
+            if y >= 0 && x >= 0 && x <= q.w && y < q.edge[0] * 3 / 4 { o.margin = 1; } if y > q.h - q.edge[2] * 3 / 4 && y <= q.h && x >= 0 && x <= q.w { o.margin = 2; }
+            if g.foot > 0 && y > q.h - q.edge[2] - g.foot + 500 { for k in g.na..g.nb { let n = q.notes.at(k); if n.page == page && y >= q.h - q.edge[2] - g.foot + n.y { o.note = n.inset; } } }
+        }
+        let k = self.piece_near(page, x, y); if k < 0 { o.place = d.end(); return o; }
+        let c = q.pieces.at(k); let p = d.at(c.p); var s = c.s0; var yy = c.y as f64;
+        while s + 1 < c.s1 && y >= yy + p.strips.at(s).h { yy += p.strips.at(s).h; s++; }
+        o.place = place(c.p, 0); let left = piece_x(d, c);
+        if p.kind != Pk.Text { if p.kind == Pk.Contents && y >= yy && y < yy + p.strips.at(s).h && s < d.heads.len { o.head = s + 1; } return o; }
+        strip_spots(d, p, s, &self.spots); var at = 0; strip_hit(&self.spots, p, s, (x - left) as i32, &at, &o.side); o.place.at = at;
+        let base = yy + p.strips.at(s).base;
+        for &t in self.spots.items() { if x - left >= t.x && x - left < t.x + t.w && y >= yy && y < yy + p.strips.at(s).h {
+            o.link = t.pen.link; o.at = t.at;
+            if t.code == 0xFFFC && t.pen.inset != 0 { let n = inset(t.pen.inset); if n != null && n.kind == Is.Note { o.note = t.pen.inset; } else { var w = 0; var h = 0; inset_size(t.pen, t.w, &w, &h); if y >= base - h { o.inset = t.pen.inset; o.box = rect((self.page_x() + (left + t.x) * z) as i32, (self.page_y(page) + (base - h) * z) as i32, (w * z) as i32, (h * z) as i32); } } }
+        } }
+        if s == 0 && p.list >= Li.Box { let r = self.tick_box(p, self.page_x() + left * z, (p.wide - para_left(d, p) - d.kit(p).right) * z, (self.page_y(page) + base * z) as i32); o.tick = sx >= r.x - 5 && sx < r.x + r.w + 5 && sy >= r.y - 5 && sy < r.y + r.h + 5; }
+        return o;
+    }
+    fn edge_at(self, sx: i32, sy: i32, e: *Edge) -> bool {      // the border of a column under the pointer
+        let page = self.page_at(sy); let z = self.z; let y = (sy - self.page_y(page)) / z; let g = self.q.pages.at(page);
+        for k in g.ra..g.rb {
+            let r = self.q.rows.at(k); if r.page != page || y < r.y || y >= r.y + r.h { continue; }
+            var at = 0; for i in 0..r.board.cols - 1 { at += r.board.w[i]; let x = self.page_x() + (r.x + r.w as f64 * at / 1000) * z; if sx >= x - 3 && sx <= x + 3 { *e = Edge { p: r.p, col: i, x: x as i32, w: (r.w * z) as i32 }; return true; } }
+        }
+        return false;
+    }
+
+    // ---- moving the caret ----
+    // One letter to the left or right as one sees it: in a line that turns, that isn't always forwards or backwards in the text.
+    fn step(self, right: bool, extend: bool) {
+        let d = self.d; let p = d.here(); let cur = d.cur;
+        if !p.turns || p.kind != Pk.Text { d.go(right != p.right ? d.next(cur) : d.prev(cur), extend); d.side = 0; return; }
+        let s = strip_of(p, cur.at, d.side); strip_spots(d, p, s, &self.spots); let v = &self.spots; var b = p.right ? v.len : 0;
+        var turn = 0; var found = false;
+        while turn < 2 && !found {
+            for i, &q in v.items() { let after = (d.side == 1) == (turn == 0); if after ? q.end == cur.at && q.code != 10 : q.at == cur.at { b = ((q.lv & 1) != 0) == after ? i : i + 1; found = true; break; } }
+            turn++;
+        }
+        let k = right ? b : b - 1;
+        if k < 0 || k >= v.len {
+            let on = right != p.right;                                               // onwards in the text
+            if on ? s + 1 < p.strips.len : s > 0 { let t = p.strips.at(on ? s + 1 : s - 1); d.go(place(cur.p, on ? t.at : t.end), extend); d.side = on ? 0 : 1; if on == false && t.end == cur.at { d.go(d.prev(cur), extend); d.side = 0; } else if on && t.at == cur.at { d.go(d.next(cur), extend); } return; }
+            d.go(on ? (cur.p + 1 < d.paras.len ? place(cur.p + 1, 0) : cur) : (cur.p > 0 ? place(cur.p - 1, d.at(cur.p - 1).buf.len) : cur), extend); return;
+        }
+        let q = v.at(k); let odd = (q.lv & 1) != 0;
+        if right != odd { d.go(place(cur.p, q.end), extend); d.side = 1; } else { d.go(place(cur.p, q.at), extend); d.side = 0; }
+    }
+    // A line up or down; x: where one wants to be, in pixels of the screen (see mark).
+    fn rise(self, down: bool, x: i32, extend: bool) {
+        let d = self.d; let p = d.here(); let s = strip_of(p, d.cur.at, d.side); var i = d.cur.p; var t = down ? s + 1 : s - 1;
+        if t < 0 || t >= p.strips.len {
+            var n = down ? i + 1 : i - 1;
+            if n < 0 || n >= d.paras.len { d.go(down ? place(i, p.buf.len) : place(i, 0), extend); return; }
+            let o = d.at(n);
+            if !o.same_cell(p) && (p.board != null || o.board != null) {
+                var a = 0; var b = 0; let near = (x - self.page_x()) / self.z;
+                if p.board != null {                                        // to the cell above or below, or out of the table
+                    d.board_ends(i, &a, &b); let r = p.row + (down ? 1 : -1); let c = r < 0 ? -1 : d.cell_at(a, b, r, p.col);
+                    if c >= 0 { n = c; if !down { while n < b && d.at(n + 1).same_cell(d.at(c)) { n++; } } }
+                    else if down ? b + 1 >= d.paras.len : a == 0 { return; }
+                    else { n = down ? b + 1 : a - 1; }
+                }
+                let e = d.at(n);
+                if e.board != null && e.board != p.board {                  // into a table from outside: the column under the caret
+                    d.board_ends(n, &a, &b); var at = self.q.edge[3] as f64; var c = 0; while c + 1 < e.board.cols && near >= at + self.q.text as f64 * e.board.w[c] / 1000 { at += self.q.text as f64 * e.board.w[c] / 1000; c++; }
+                    let k = d.cell_at(a, b, down ? 0 : d.at(b).row, c); if k >= 0 { n = k; if !down { while n < b && d.at(n + 1).same_cell(d.at(k)) { n++; } } }
+                }
+            }
+            i = n; t = down ? 0 : d.at(n).strips.len - 1;
+        }
+        let q = d.at(i); let c = piece_of(&self.q, d, i, t); var at = 0; var side = 0;
+        if q.kind == Pk.Text { strip_spots(d, q, t, &self.spots); strip_hit(&self.spots, q, t, ((x - self.page_x()) / self.z) as i32 - piece_x(d, c), &at, &side); if side == 0 && at == q.strips.at(t).at { side = 0; } }
+        d.go(place(i, at), extend); d.side = side;
+    }
+    fn line_end(self, end: bool, extend: bool) {      // Home and End
+        let d = self.d; let p = d.here(); let m = p.strips.at(strip_of(p, d.cur.at, d.side)); var at = end ? m.end : m.at;
+        if end && at > m.at && p.kind == Pk.Text && p.text()[at - 1] == 10 { at--; }
+        d.go(place(d.cur.p, at), extend); d.side = end ? 1 : 0;
+    }
+}
+fn plain_text(s: str, out: *StrBuf) { var a = 0; loop { let b = str_find(s, INSET, a); if b < 0 { out.add(s[a..]); break; } out.add(s[a..b]); a = b + INSET.len; } let n = out.len; for i in 0..n { if out.data[i] < 32 { out.data[i] = ' '; } } }      // without pictures and line breaks
