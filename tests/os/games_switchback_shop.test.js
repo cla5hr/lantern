@@ -45,6 +45,11 @@ part('tip', function () {                                       // what a button
   d = G.root('shop11'); go(d, [DRAW, { frames: 90 }, { shot: 'build/tmp-games/shop_a.png' }, { text: 'r' }, { frames: 60 }, M(3, 906, 20), { frames: 700 }, { shot: 'build/tmp-games/shop_b.png' }, key('Escape', 30), { shot: 'build/tmp-games/shop_c.png' }]);
   a = ['a', 'b', 'c'].map(function (n) { var p = G.pixels('build/tmp-games/shop_' + n + '.png'), s = ''; for (var y = 46; y < 62; y += 2) for (var x = 870; x < 946; x += 2) s += p.at(x, y) + ' '; return s; }); ok(a[0] !== a[1], 'the ride goes on'); ok(a[0] === a[2], 'the small box of the ride is still there');
 });
+part('hold', function () {                                      // keys while the mouse still holds a point: taken back until nothing is left; help, and a ride. Afterwards all is as always, and it is kept by itself
+  function hold(more) { return [{ frames: 5 }, DRAW, { frames: 100 }, M(3, 212, 244), { frames: 1 }, M(4, 212, 244), { frames: 1 }, M(3, 242, 244, 1), { frames: 2 }, more, M(3, 262, 254, 1), { frames: 2 }, M(5, 262, 254), { frames: 3 }]; }
+  d = G.root('shop12'); go(d, [hold([{ text: 'z' }, { frames: 2 }, { text: 'z' }, { frames: 2 }]), { frames: 90 }, { text: 'y' }, { frames: 90 }]); ok(points(fs.readFileSync(dir(d, 'My road.road'))) === 41, 'taken back while a point is held');
+  [[{ text: 'h' }, { frames: 3 }], [{ text: 'r' }, { frames: 60 }]].forEach(function (more, i) { d = G.root('shop12'); go(d, [hold(more), key(i ? 'Escape' : 'Enter'), { frames: 5 }, key('Delete'), key('Delete'), { frames: 120 }, look(d, 'held')]); ok(points(seen.held.data[0]) === 39, 'not kept by itself after ' + more[0].text + ': ' + points(seen.held.data[0])); });
+});
 part('bad', function () {                                       // what is no road is not opened, and is not touched
   [Buffer.from('nothing'), Buffer.alloc(5000, 7), Buffer.concat([Buffer.from('SWRD'), Buffer.from([9]), Buffer.alloc(200, 1)]), Buffer.alloc(0)].forEach(function (x, i) { d = G.root('shop6'); fs.mkdirSync(path.join(d, 'home/Downloads')); var f = path.join(d, 'home/Downloads/x.road'); fs.writeFileSync(f, x); go(d, [{ frames: 5 }, i ? [] : shot('bad'), key('Enter', 60)], { args: ['/home/Downloads/x.road'] }); ok(fs.readFileSync(f).equals(x) && !list(d).length, 'a file that is no road, ' + i); });
 });

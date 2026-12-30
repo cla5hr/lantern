@@ -37,7 +37,7 @@ function glance(m) {
 // ---- the engine -----------------------------------------------------------------------------------------------------------------
 // o: {now(): ms, room: bytes that may be kept, every: ms between two moments at least, later(f, ms), timer(id): stop one}
 function engine(o) {
-  var R = { on: true, cost: 0 }, list = [], fore = null, m = null, h = null, sum = null, blank = new Uint8Array(PAGE), zero = 0, last = 0, work = 0, touched = 0, wait = null, spare = [];      // fore: {list, at, bytes}, what there was before it was turned back; sum: of each page as it was in the newest moment, -1: unknown
+  var R = { on: true, cost: 0 }, list = [], fore = null, m = null, h = null, sum = null, blank = new Uint8Array(PAGE), zero = 0, last = 0, work = 0, touched = 0, wait = null, spare = [];      // fore: {list, at, bytes, before}, what there was before it was turned back, and before: the same of the time before that; sum: of each page as it was in the newest moment, -1: unknown
   function rest(a, b) { var n = 0, p, d; for (p = 0; p < a.pages.length; p++) if (a.pages[p] && a.pages[p] !== blank && !(b && b.pages[p] === a.pages[p])) n += PAGE; for (d = 0; d < a.disk.length; d++) if (a.disk[d] && !(b && b.disk[d] === a.disk[d])) n += 65536; return n + a.picture.px.length * 4 + a.pages.length * 4; }      // the bytes that b doesn't have
   function bytes(l) { var n = 0, i; for (i = 0; i < l.length; i++) n += l[i].bytes; return n; }
   // Forgets moment i. The pages that only it had are used again: new ones cost the browser more than all the rest of a moment. (A page is the same one only in moments that follow each other.)
@@ -46,7 +46,8 @@ function engine(o) {
     if (!fore) for (p = 0; p < x.pages.length && spare.length < 4096; p++) { q = x.pages[p]; if (q && q !== blank && !(a && a.pages[p] === q) && !(b && b.pages[p] === q)) spare.push(q); }
   }
   function copy(U, p) { var q = spare.pop(); if (!q) return U.slice(p * PAGE, (p + 1) * PAGE); q.set(U.subarray(p * PAGE, (p + 1) * PAGE)); return q; }
-  R.bytes = function () { return bytes(list) + (fore ? fore.bytes : 0); };
+  R.bytes = function () { var n = bytes(list), f; for (f = fore; f; f = f.before) n += f.bytes; return n; };
+  function young(f, at) { return f && at - f.at <= 600000 ? f : null; }
   R.list = function () { return list; };
   R.can = function () { return list.length > 0; };
   R.fore = function () { return fore !== null; };
@@ -78,12 +79,13 @@ function engine(o) {
     return now;
   }
   function keep() {
-    var x = take(), i, age; last = o.now(); work = touched = 0; if (!x) return false;
+    var x = take(), i, age, f; last = o.now(); work = touched = 0; if (!x) return false;
     list.push(x);
     // Older ones stand further apart: a second or two between the last ones, a minute between those from half an hour ago.
     for (i = 1; i < list.length - 2; i++) { age = x.at - list[i].at; if (list[i + 1].at - list[i - 1].at < Math.max(o.every * 1.5, age / 5)) { drop(i); break; } }
     if (list.length > MOST) drop(1);
-    if (fore && x.at - fore.at > 600000) fore = null;
+    fore = young(fore, x.at); for (f = fore; f; f = f.before) f.before = young(f.before, x.at);
+    if (fore && R.bytes() > o.room) fore.before = null;
     if (fore && fore.list.length > 1 && R.bytes() > o.room) { fore.list = fore.list.slice(-1); fore.bytes = rest(fore.list[0], list[0]); }
     while (list.length > 2 && R.bytes() > o.room) drop(0);
     if (R.bytes() > o.room) fore = null; if (R.bytes() > o.room) { list = []; sum.fill(-1); }
@@ -113,12 +115,12 @@ function engine(o) {
   R.turn = function (i) {
     var x = list[i], now, was; if (!m || !x) return false;
     now = m.on ? take() : null; was = list.slice(); if (now) was.push(now);
-    into(x, now); list = list.slice(0, i + 1); fore = now ? { list: was, at: o.now(), bytes: 0 } : null;
+    into(x, now); list = list.slice(0, i + 1); fore = now ? { list: was, at: o.now(), bytes: 0, before: young(fore, o.now()) } : null;
     if (fore) fore.bytes = bytes(was) - bytes(list);
     return true;
   };
   R.undo = function () {
-    var f = fore; if (!m || !f) return false; fore = null;
+    var f = fore; if (!m || !f) return false; fore = young(f.before, o.now());
     into(f.list[f.list.length - 1], null); list = f.list; list[0].bytes = rest(list[0], null); return true;
   };
   return R;
