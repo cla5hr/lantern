@@ -42,7 +42,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x64 | R, W | sound from samples: how many streams there are (16); writing chooses the one for the next five |
 | 0x65 | W | opens it: rate in Hz (1000–96000) \| kind << 24; kind 0 bytes (128 = silence), 1 sixteen bits, 2 sixteen bits, left and right. What waited is forgotten |
 | 0x66 | W | volume 0–255 \| place << 8 (0 left, 128 middle, 255 right); at once, for what is waiting too |
-| 0x67 | W, R | address of `{ptr, bytes}`: these samples are played after those that wait already. Then reading tells how many bytes were taken: all, or 0 when 30 seconds are waiting |
+| 0x67 | W, R | address of `{ptr, bytes}`: these samples are played after those that wait already. Then reading tells how many bytes were taken: all, or 0 when 30 seconds are waiting or more than two minutes come at once |
 | 0x68 | R, W | how many samples (pairs for kind 2) still wait; writing anything forgets them |
 | 0x90 | R, W | one of the pages that the browser outside can show in a window of ours (started by the helper in `relay/`), chosen with 0x92: length of its name, 0 = none; writing an address copies the name there |
 | 0x92 | R, W | how many such pages there are; writing a number, from 0, chooses the one for 0x90 |

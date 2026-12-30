@@ -174,7 +174,7 @@ P.portOut = function (p, v) {
     case 0x64: this.stream = v & 15; return;
     case 0x65: this.pcm.open(this.stream, v & 0xffffff, v >>> 24 & 3); return;
     case 0x66: this.pcm.level(this.stream, v & 255, v >>> 8 & 255); return;
-    case 0x67: a = (v - B) >> 2; d = this.cpu.M32; this.took = this.pcm.write(this.stream, this.bytes(d[a], d[a + 1])); return;
+    case 0x67: this.cpu.stop = true; a = (v - B) >> 2; d = this.cpu.M32; this.took = this.pcm.write(this.stream, this.bytes(d[a], d[a + 1])); return;
     case 0x68: this.pcm.drop(this.stream); return;
     case 0x71: if (this.clip) this.put(v, this.clip); return;
     case 0x72: if (this.o.onClip && !this.helped()) this.o.onClip(this.block(v)); return;

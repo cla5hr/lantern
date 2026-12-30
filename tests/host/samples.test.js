@@ -21,7 +21,7 @@ var best = 1; for (var shift = -8; shift <= 8; shift += 0.25) { var w = 0; for (
 ok(best < 0.004, 'blocks don\'t fit together: ' + best);
 b.currentTime = 0.5; ok(Math.abs(s.left(3) - 5600) < 200, 'the clock of the loudspeaker: ' + s.left(3)); s.sleep(true); ok(b.state === 'suspended' && s.live(), 'sleeps'); s.unlock(); ok(b.state === 'suspended', 'a hidden page stays quiet'); s.sleep(false); ok(b.state === 'running', 'wakes');
 s.drop(3); ok(b.playing === 0 && s.left(3) === 0, 'stops'); for (x = 0, i = 24001; i < 90000; i++) x += Math.abs(b.out[i]); ok(x === 0, 'silence after the stop');
-s.open(4, 22050, 2); x = Buffer.alloc(4 * 22050 * 20); ok(s.write(4, x) === x.length && s.write(4, x) === x.length && s.write(4, x) === 0, 'at most 30 seconds wait');
+s.open(4, 22050, 2); x = Buffer.alloc(4 * 22050 * 20); ok(s.write(4, x) === x.length && s.write(4, x) === x.length && s.write(4, x) === 0, 'at most 30 seconds wait'); s.open(5, 1000, 0); ok(s.write(5, Buffer.alloc(200000)) === 0 && s.left(5) === 0 && s.write(5, Buffer.alloc(100000)) === 100000, 'and at most two minutes come at once: slow ones take 200 times their room'); s.drop(5);
 // through the kernel
 var h = host.machine({ 'apps/desktop.lx': 'tests/host/samples.tlw', 'bin/samples.lx': 'tests/host/samples.tlw' });
 h.until(function () { return h.output.indexOf('end') >= 0 || h.halted; }, 20000);
