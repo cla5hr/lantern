@@ -118,7 +118,7 @@ function create(o) {
   };
   C.act = function (v) { // what the machine would like; the one of a visit may not ask for anything
     var what = v & 255; if (own || busy) return;
-    if (what === DO.SAVE) save(); else if (what === DO.OPEN) o.choose(); else if (what === DO.ASIDE) aside(); else if (what === DO.SEND) send(v >> 8 & 7); else if (what === DO.FORGET) { put.clear(function () { }); if (o.turn) o.turn.reset(o.machine()); }
+    if (what === DO.SAVE) save(); else if (what === DO.OPEN) o.choose(); else if (what === DO.ASIDE) aside(); else if (what === DO.SEND) send(v >> 8 & 7); else if (what === DO.FORGET) { if (o.turn) o.turn.reset(o.machine()); forget(); }
     else if (o.turn && what === DO.MOMENTS) setTimeout(function () { o.turn.open(false); }, 250); else if (o.turn && (what === DO.ON || what === DO.OFF)) o.turn.set(what === DO.ON); else if (o.turn && what === DO.UNDO) setTimeout(o.turn.forward, 250);
   };
   // All that is still on its way to the disk goes there, then the picture is taken. null: it doesn't come to rest.
@@ -240,6 +240,10 @@ function create(o) {
   function aside() {
     if (!o.mine() || !put.list.length) return;
     ask({ title: 'Bring back the one from before?', careful: true, text: ['Its files take the place of those that are here now, and Lantern starts again. What is here now is put aside in its place, so you can change your mind.', 'What is open and not saved is lost: save it first.'], buttons: put.list.map(function (x) { return ['From before ' + moment(x.when), true, function () { bring(x); }]; }).concat([['Cancel', false]]) });
+  }
+  function forget() {                                       // Settings wish for it when everything is erased; but any program can, so it is asked for here
+    if (!put.list.length) return;
+    ask({ title: put.list.length > 1 ? 'Erase the computers that were put aside, too?' : 'Erase the computer that was put aside, too?', careful: true, text: [put.list.map(function (x) { return 'From before ' + moment(x.when); }).join('. ') + '.', 'If you keep it, “Carry on” can bring it back. Once it is erased, nothing can.'], buttons: [['Erase', true, function () { put.clear(function () { }); }], ['Keep', false]] });
   }
   function bring(x) {
     var c = ask({ title: 'One moment…' }), st = o.store(), m = o.machine(), i; busy = true;
