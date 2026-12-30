@@ -63,11 +63,11 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 
 - **Find anything:** press <kbd>Ctrl</kbd>+<kbd>Space</kbd> and type. It finds programs, settings, files, words inside your texts and pages of the built-in internet, and forgives `setitngs`.
 - **Nothing is lost by mistake:** <kbd>Ctrl</kbd>+<kbd>Z</kbd> in Files takes back the last step, and the wastebasket keeps things for thirty days.
-- **Make it yours:** eight sets of colours, light and dark, or two of your own; six wallpapers that move.
+- **Make it yours:** eight sets of colours, light and dark, or one of your own; six wallpapers that move.
 
 ### Take it with you, or turn it back
 
-A running computer is a large number, and numbers can be copied. *Carry on* in the start menu freezes the whole Lantern, with every open window and the half-written sentence, into one file of about 7 MB. Open it on another device, and the cursor blinks where you left it.
+A running computer is a large number, and numbers can be copied. *Carry on* in the start menu freezes the whole Lantern, with every open window and the half-written sentence, into one file of about 9 MB. Open it on another device, and the cursor blinks where you left it.
 
 <p align="center"><img src="book/img/rewind.png" width="640" alt="The last minutes as a row of pictures"></p>
 
@@ -168,7 +168,7 @@ instruction. By the numbers it fits into an FPGA that hobbyists can buy. Nobody 
 
 ## Read the book
 
-[**The Lantern Book**](book/lantern-book.pdf) (PDF, 164 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
+[**The Lantern Book**](book/lantern-book.pdf) (PDF, 193 pages, made for printing on A4) explains the whole thing from the very beginning, for somebody who has never written a line of code:
 what a number is to a machine, what a processor does, how a language becomes instructions, how windows, files and web pages work, and how all of this was built and tested.
 
 <p align="center"><a href="book/lantern-book.pdf"><img src="book/img/pages.png" alt="Six pages of the book"></a></p>
