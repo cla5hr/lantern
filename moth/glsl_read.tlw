@@ -15,7 +15,7 @@ enum Go {                                        // expressions
 enum Gs { Expr = 0, Decl, If, For, Block, Break, Continue, Return, Discard }
 struct GX {                                      // one expression. t, n: its type; n > 0: an array of so many
     op: i32, t: i32, n: i32, line: i32, konst: bool, a: *GX, b: *GX, c: *GX, next: *GX,              // next: the arguments of a call, from a on
-    sym: *GSym, fun: *GFn, num: f64, k: i32                                                         // k: field number, swizzle (two bits each, count << 8), built-in function, operator of Set
+    sym: *GSym, fun: *GFn, num: f64, k: i32, memo: *i32                                                         // k: field number, swizzle (two bits each, count << 8), built-in function, operator of Set
 }
 struct GSym {
     name: str, t: i32, n: i32, q: i32, line: i32, init: *GX, next: *GSym, level: i32,
@@ -25,7 +25,7 @@ struct GSym {
     at: *i32, mem: i32, wide: bool, pay: i32, slot: i32                         // where it is: numbers of locals, or memory
 }
 struct GStm { op: i32, line: i32, x: *GX, y: *GX, a: *GStm, b: *GStm, next: *GStm, sym: *GSym }                         // For: a begins it, x goes on?, y after each round, b the body
-struct GFn { name: str, t: i32, n: i32, params: *GSym, np: i32, body: *GStm, next: *GFn, ours: bool, line: i32, calls: i32, size: i32, busy: i32, index: i32, plain: i32 }        // plain: see glsl_code.tlw
+struct GFn { name: str, t: i32, n: i32, params: *GSym, np: i32, body: *GStm, next: *GFn, ours: bool, line: i32, calls: i32, size: i32, busy: i32, index: i32, plain: i32, done: i32, wide: bool }        // plain: see glsl_code.tlw
 struct GStruct { name: str, fields: *GSym, comps: i32 }
 struct Glsl {                                    // a shader that was read
     mem: Arena, stage: i32, ok: bool, log: StrBuf,                                                 // stage 0: vertices, 1: pixels
@@ -484,29 +484,30 @@ fn _unary() -> *GX {
     if x.n > 0 || (op == Go.Not ? x.t != Gt.Bool : op == Go.BNot ? x.t != Gt.Int : !_is_num(x.t)) { _error(t.line, t.s, "wrong type of operand"); }
     return y;
 }
-fn _binary_op(level: i32) -> i32 {               // the operator here if it belongs to this level, or -1
-    let t = _tk();
+fn _binary_op(level: *i32) -> i32 {              // the operator here and how strongly it binds, or -1
+    let t = _tk(); var o = -1; var l = 0;
     if t.k != _Tk.Op { return -1; }
-    match level {
-        0 => return t.op == ('|' | '|' << 8) ? Go.Or : -1, 1 => return t.op == ('^' | '^' << 8) ? Go.Xor : -1, 2 => return t.op == ('&' | '&' << 8) ? Go.And : -1,
-        3 => return t.op == '|' ? Go.BOr : -1, 4 => return t.op == '^' ? Go.BXor : -1, 5 => return t.op == '&' ? Go.BAnd : -1,
-        6 => return t.op == ('=' | '=' << 8) ? Go.Eq : t.op == ('!' | '=' << 8) ? Go.Ne : -1,
-        7 => return t.op == '<' ? Go.Lt : t.op == '>' ? Go.Gt : t.op == ('<' | '=' << 8) ? Go.Le : t.op == ('>' | '=' << 8) ? Go.Ge : -1,
-        8 => return t.op == ('<' | '<' << 8) ? Go.Shl : t.op == ('>' | '>' << 8) ? Go.Shr : -1,
-        9 => return t.op == '+' ? Go.Add : t.op == '-' ? Go.Sub : -1,
-        else => return t.op == '*' ? Go.Mul : t.op == '/' ? Go.Div : t.op == '%' ? Go.Rem : -1,
+    match t.op {
+        '|' | '|' << 8 => { o = Go.Or; } '^' | '^' << 8 => { o = Go.Xor; l = 1; } '&' | '&' << 8 => { o = Go.And; l = 2; }
+        '|' => { o = Go.BOr; l = 3; } '^' => { o = Go.BXor; l = 4; } '&' => { o = Go.BAnd; l = 5; }
+        '=' | '=' << 8 => { o = Go.Eq; l = 6; } '!' | '=' << 8 => { o = Go.Ne; l = 6; }
+        '<' => { o = Go.Lt; l = 7; } '>' => { o = Go.Gt; l = 7; } '<' | '=' << 8 => { o = Go.Le; l = 7; } '>' | '=' << 8 => { o = Go.Ge; l = 7; }
+        '<' | '<' << 8 => { o = Go.Shl; l = 8; } '>' | '>' << 8 => { o = Go.Shr; l = 8; }
+        '+' => { o = Go.Add; l = 9; } '-' => { o = Go.Sub; l = 9; } '*' => { o = Go.Mul; l = 10; } '/' => { o = Go.Div; l = 10; } '%' => { o = Go.Rem; l = 10; }
+        else => {}
     }
+    *level = l;
+    return o;
 }
 var _depth: i32;
-fn _binary(level: i32) -> *GX {
-    if level == 11 { return _unary(); }
-    var x = _binary(level + 1);
+fn _binary(least: i32) -> *GX {
+    var x = _unary(); var n = 0; var level = 0;
     loop {
-        let op = _bad ? -1 : _binary_op(level);
-        if op < 0 { return x; }
-        let t = *_tk(); _p++;
-        let y = _binary(level + 1);
-        x = _combine(op, x, y, t.line, t.s);
+        let op = _bad ? -1 : _binary_op(&level);
+        if op < 0 || level < least { return x; }
+        let t = *_tk(); _p++; n++;
+        if n > 300 { _error(t.line, t.s, "expression too long"); }
+        x = _combine(op, x, _binary(level + 1), t.line, t.s);
     }
 }
 fn _combine(op: i32, a: *GX, b: *GX, line: i32, s: str) -> *GX {
@@ -532,7 +533,7 @@ fn _product(op: i32, a: i32, b: i32) -> i32 {
 }
 fn _assign() -> *GX {
     _depth++;
-    if _depth > 200 { _error(_tk().line, _tk().s, "too deeply nested"); }
+    if _depth > 100 { _error(_tk().line, _tk().s, "too deeply nested"); }
     let a = _binary(0); let t = *_tk(); var r = a;
     if t.k == _Tk.Op && t.op == '?' {
         _p++;
@@ -663,7 +664,7 @@ fn _statement() -> *GStm {                       // one, or a list from a declar
     let t = *_tk();
     if _bad { return null; }
     _depth++;
-    if _depth > 200 { _error(t.line, t.s, "too deeply nested"); }
+    if _depth > 100 { _error(t.line, t.s, "too deeply nested"); }
     var s: *GStm = null;
     if _is('{') { s = _stm(Gs.Block); let n = _scope.len; _level++; s.b = _block(); _leave_to(n); }
     else if _accept(';') {}
@@ -803,12 +804,12 @@ fn glsl_read(text: str, stage: i32, ours: str) -> *Glsl {
     _scope.clear(); while _macros.len > 0 { _undef(_macros.len - 1); }
     _define("GL_ES", "1"); _define("__VERSION__", "100"); _define("GL_FRAGMENT_PRECISION_HIGH", "1"); _define("__FILE__", "0"); _define("__LINE__", ""); _macros.last().line = true;
     if glsl_derivatives { _define("GL_OES_standard_derivatives", "1"); }
-    _ours = true; _level = -1; _read_all(ours); _level = 0; _ours = false;
+    _ours = true; _read_all(ours); _ours = false; _fp = false;
     for i, n in ["gl_MaxVertexAttribs", "gl_MaxVertexUniformVectors", "gl_MaxVaryingVectors", "gl_MaxVertexTextureImageUnits", "gl_MaxCombinedTextureImageUnits", "gl_MaxTextureImageUnits", "gl_MaxFragmentUniformVectors", "gl_MaxDrawBuffers"] { _limit(n, GL_LIMITS[i]); }
     if stage == 0 { _special("gl_Position", Gt.Vec4, 0); _special("gl_PointSize", Gt.Float, 0); }
     else { _special("gl_FragCoord", Gt.Vec4, 0); _special("gl_FrontFacing", Gt.Bool, 0); _special("gl_PointCoord", Gt.Vec2, 0); _special("gl_FragColor", Gt.Vec4, 0); _special("gl_FragData", Gt.Vec4, 1); }
-    _level = 1;                                  // the page's names lie above those of the language
-    _level = 0; for i in 0.._scope.len { _scope.data[i].level = -1; }
+
+    for i in 0.._scope.len { _scope.data[i].level = -1; }                    // names of the page lie above those of the language
     let source = g.mem.dup(text);                // names are pieces of it
     var odd = -1; for i, c in source { if c >= 127 || c == 0 { odd = i; break; } }
     if odd >= 0 { var i = 0; var line = 1; for c in source[0..odd] { if c == '\n' { line++; } } if !_in_comment(source, odd) { _error(line, "?", "a character that has no meaning here"); } }

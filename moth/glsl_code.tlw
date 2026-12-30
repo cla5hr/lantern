@@ -1,0 +1,906 @@
+// Shaders, second part: from the checked tree (moth/glsl_read.tlw) to a module of WebAssembly, which Flit then checks and translates like
+// any other (flit/wasm.tlw, flit/wasm_gen.tlw). So a shader can't reach anything but the memory of its own drawing context.
+//
+// Everything is taken apart into single numbers: a vec4 is four of them, a mat4 sixteen. What an expression means is first a graph of
+// nodes (_N) without any order; instructions are written when a value is stored somewhere. A node that is used twice is then kept in a
+// local. Whoever changes a variable, or begins a branch, first brings into safety what others have read but not used yet (_settle).
+// Floats have 64 bits here, more than the standard asks for: that is as fast, and the same as in JavaScript.
+//
+// dFdx and the choice of a mipmap want to know the value of an expression at the next pixel. So whatever leads there (GSym.wide) is worked
+// out three times: here, one pixel to the right, one up. That number, 0 … 2, is called e.
+//
+// Functions are written into the place where they are called, except those that only turn numbers into numbers (GFn.plain).
+import "lib/std.tlw";
+import "flit/b_libm.tlw";
+import "moth/glsl_read.tlw";
+
+// ---- the shape of the module's memory: agreed with moth/gl_draw.tlw ----------------------------------------------------------------------------
+const GLR_SPAN = 24;                             // a stretch of pixels: x, y, how many, triangle, where the colours go, 0
+const GLR_TRI = 56;                              // a triangle: 1 if it shows its front, 1/w and z (each: at pixel 0, 0; per pixel right; per pixel up); from here on the same for each varying
+const GLR_VERTEX = 40;                           // a vertex that came out: position, size of a point; from here on the varyings
+const GLR_SAMPLER = 80;                          // a texture: levels, width, height, 0, then the address of each level
+
+enum _Op { Const = 0, Local, Temp, Call }        // nodes that are no instruction; all others are numbers of WebAssembly. Local may change, Temp doesn't any more
+struct _N { op: i32, a: i32, b: i32, c: i32, whole: bool, v: f64, uses: i32, at: i32, deep: i32 }             // a, b, c: operands or -1; whole: an int or bool; v: constant, number of the local, or what stands behind the operation; at: the local it is kept in, or -1
+struct _Use { local: i32, node: i32 }             // node: which one is kept there, or -1
+struct _R { t: i32, n: i32, k: i32, c: *i32 }    // a value: its type, how many numbers, their nodes
+var _g: *Glsl; var _ns: Vec<_N>; var _mem: Arena; var _code: Vec<u8>; var _failed: bool; var _line: i32;
+var _types: Vec<u8>; var _free: [2]Vec<i32>; var _used: Vec<_Use>;            // locals: their types, those nobody uses now, those to be given back at the end of a statement or block
+var _held: Vec<*_R>;                             // values that somebody will still use
+var _deep: i32;                                  // blocks open where we write
+var _modes: []i32; var _lod: bool; var _pages: i32;
+
+var _todo: Vec<*GFn>; var _nfn: i32;            // functions to be written
+struct GlslLink { samplers: Vec<i32>, sampler_at: i32 }          // addresses of the uniforms that are samplers; where the first GLR_SAMPLER bytes are
+var _link: *GlslLink;
+
+fn _oops(why: str) { if !_failed { _failed = true; format(&_g.log, "ERROR: 0:", _line, ": ", why, "\n"); } }
+
+// ---- writing ---------------------------------------------------------------------------------------------------------------------------------------
+fn _b(x: i32) { _code.push(x); }
+fn _u(out: *Vec<u8>, v0: i32) { var v = v0 as u32; loop { let c = (v & 127) as i32; v = v >> 7; out.push(v != 0 ? c | 128 : c); if v == 0 { return; } } }
+fn _s(out: *Vec<u8>, v0: i32) { var v = v0; loop { let c = v & 127; v = v >> 7; if v == 0 && (c & 64) == 0 || v == -1 && (c & 64) != 0 { out.push(c); return; } out.push(c | 128); } }
+fn _f64(v: f64) { _b(0x44); let lo = f64_lo(v); let hi = f64_hi(v); for i in 0..4 { _b((lo >> i * 8 & 255) as i32); } for i in 0..4 { _b((hi >> i * 8 & 255) as i32); } }
+fn _new_local(whole: bool) -> i32 { let l = &_free[whole ? 1 : 0]; if l.len > 0 { return l.pop(); } _types.push(whole ? 0x7F : 0x7C); return _types.len - 1; }
+fn _keep_local(whole: bool) -> i32 { let i = _new_local(whole); _used.push(_Use { local: i, node: -1 }); return i; }
+fn _release(to: i32) {                           // whoever still wants a node that was kept there has it worked out again
+    while _used.len > to { let u = _used.pop(); _free[_types.data[u.local] == 0x7F ? 1 : 0].push(u.local); if u.node >= 0 { _ns.data[u.node].at = -1; } }
+}
+fn _get(i: i32) { _b(0x20); _u(&_code, i); }
+fn _set(i: i32) { _b(0x21); _u(&_code, i); }
+fn _tee(i: i32) { _b(0x22); _u(&_code, i); }
+
+// ---- nodes ---------------------------------------------------------------------------------------------------------------------------------------------
+fn _add(op: i32, a: i32, b: i32, c: i32, whole: bool, v: f64) -> i32 {
+    if _ns.len > 400000 { _oops("shader too complex"); return 0; }
+    var d = 0; var p = [a, b, c];
+    if op != _Op.Call {
+        for i in 0..3 {
+            if p[i] < 0 { continue; }
+            if _ns.data[p[i]].deep > 150 { p[i] = _cut(p[i]); }          // _emit goes down as many steps
+            _ns.data[p[i]].uses++; d = max(d, _ns.data[p[i]].deep + 1);
+        }
+    }
+    _ns.push(_N { op: op, a: p[0], b: p[1], c: p[2], whole: whole, v: v, at: -1, deep: d });
+    return _ns.len - 1;
+}
+fn _num(v: f64) -> i32 { return _add(_Op.Const, -1, -1, -1, false, v); }
+fn _int(v: i32) -> i32 { return _add(_Op.Const, -1, -1, -1, true, v); }
+fn _local(i: i32) -> i32 { return _add(_Op.Local, -1, -1, -1, _types.data[i] == 0x7F, i); }
+fn _temp(i: i32) -> i32 { return _add(_Op.Temp, -1, -1, -1, _types.data[i] == 0x7F, i); }
+fn _is(i: i32, v: f64) -> bool { let n = _ns.data + i; return n.op == _Op.Const && n.v == v; }
+fn _fixed(i: i32) -> bool { return _ns.data[i].op == _Op.Const; }
+fn _val(i: i32) -> f64 { return _ns.data[i].v; }
+const _EQ = 0x46; const _NE = 0x47; const _LT = 0x48; const _LTU = 0x49; const _GT = 0x4A; const _LE = 0x4C; const _GE = 0x4E; const _ADD = 0x6A; const _SUB = 0x6B; const _MUL = 0x6C; const _AND = 0x71; const _OR = 0x72; const _XOR = 0x73; const _SHL = 0x74; const _SHR = 0x75;
+const _FEQ = 0x61; const _FNE = 0x62; const _FLT = 0x63; const _FGT = 0x64; const _FLE = 0x65; const _FGE = 0x66; const _FABS = 0x99; const _FNEG = 0x9A; const _FCEIL = 0x9B; const _FFLOOR = 0x9C; const _FSQRT = 0x9F; const _FADD = 0xA0; const _FSUB = 0xA1; const _FMUL = 0xA2; const _FDIV = 0xA3; const _FMIN = 0xA4; const _FMAX = 0xA5;
+const _SEL = 0x1B; const _TOF = 0xB7; const _TOI = 0xFC02; const _LOADF = 0x2B; const _LOADI = 0x28;
+fn _bin(op: i32, a: i32, b: i32) -> i32 {        // two operands, with what is known already worked out
+    let x = _val(a); let y = _val(b); let ca = _fixed(a); let cb = _fixed(b); let i = x as i32; let j = y as i32;
+    if ca && cb {
+        match op {
+            _FADD => return _num(x + y), _FSUB => return _num(x - y), _FMUL => return _num(x * y), _FDIV => return _num(x / y), _FMIN => return _num(x != x || y != y ? 0.0 / 0.0 : min(x, y)), _FMAX => return _num(x != x || y != y ? 0.0 / 0.0 : max(x, y)),
+            _FEQ, _EQ => return _int(x == y ? 1 : 0), _FNE, _NE => return _int(x != y ? 1 : 0), _FLT, _LT => return _int(x < y ? 1 : 0), _FGT, _GT => return _int(x > y ? 1 : 0), _FLE, _LE => return _int(x <= y ? 1 : 0), _FGE, _GE => return _int(x >= y ? 1 : 0),
+            _LTU => return _int(i as u32 < j as u32 ? 1 : 0), _ADD => return _int(i + j), _SUB => return _int(i - j), _MUL => return _int(i * j), _AND => return _int(i & j), _OR => return _int(i | j), _XOR => return _int(i ^ j), _SHL => return _int(i << (j & 31)), _SHR => return _int(i >> (j & 31)),
+            else => {}
+        }
+    }
+    if cb {
+        if y == 0.0 && (op == _FADD || op == _FSUB || op == _ADD || op == _SUB || op == _OR || op == _XOR || op == _SHL || op == _SHR) || y == 1.0 && (op == _FMUL || op == _FDIV || op == _MUL) { return a; }
+        if y == 0.0 && (op == _FMUL || op == _MUL || op == _AND) { return b; }                      // 0 * infinity is undefined in a shader
+    }
+    if ca { if x == 0.0 && (op == _FADD || op == _ADD || op == _OR || op == _XOR) || x == 1.0 && (op == _FMUL || op == _MUL) { return b; } if x == 0.0 && (op == _FMUL || op == _MUL || op == _AND) { return a; } }
+    return _add(op, a, b, -1, op < 0x99, 0);
+}
+fn _un(op: i32, a: i32) -> i32 {
+    let x = _val(a);
+    if _fixed(a) {
+        match op {
+            _FABS => return _num(abs(x)), _FNEG => return _num(-x), _FCEIL => return _num(ceil(x)), _FFLOOR => return _num(floor(x)), _FSQRT => return _num(sqrt(x)), _TOF => return _num(x), _TOI => return _int(x as i32), 0x45 => return _int(x == 0.0 ? 1 : 0),
+            else => {}
+        }
+    }
+    if op == _FNEG && _ns.data[a].op == _FNEG { return _ns.data[a].a; }
+    return _add(op, a, -1, -1, op == _TOI || op == 0x45, 0);
+}
+fn _pick(c: i32, a: i32, b: i32) -> i32 {        // c ? a : b, both are worked out
+    if _fixed(c) { return _val(c) != 0.0 ? a : b; }
+    if a == b || _fixed(a) && _fixed(b) && _val(a) == _val(b) && _val(a) != 0.0 { return a; }
+    return _add(_SEL, a, b, c, _ns.data[a].whole, 0);
+}
+fn _load(whole: bool, at: i32, off: i32) -> i32 { return _add(whole ? _LOADI : _LOADF, at, -1, -1, whole, off); }
+var _argv: Vec<i32>;
+fn _cut(i: i32) -> i32 { let l = _keep_local(_ns.data[i].whole); _emit(i); _set(l); return _temp(l); }          // worked out here and now
+fn _emit(i: i32) {                               // the value goes onto the stack of the machine
+    let n = _ns.data[i];
+    match n.op {
+        _Op.Const => { if n.whole { _b(0x41); _s(&_code, n.v as i32); } else { _f64(n.v); } return; }
+        _Op.Local, _Op.Temp => { _get(n.v as i32); return; }
+        else => {}
+    }
+    if n.at >= 0 { _get(n.at); return; }
+    if n.op == _Op.Call { for k in n.a..n.a + n.b { _emit(_argv.data[k]); } _b(0x10); _u(&_code, n.v as i32); }
+    else {
+        _emit(n.a); if n.op == _MAKE { _b(0xAD); _b(0x42); _b(32); _b(0x86); } if n.b >= 0 { _emit(n.b); } if n.c >= 0 { _emit(n.c); }
+        if n.op == _TOI { _b(0xFC); _b(2); }
+        else if n.op == _HIGH { for c in [0xBD as u8, 0x42, 32, 0x88, 0xA7] { _b(c); } }                             // the bits as an i64, shifted
+        else if n.op == _MAKE { for c in [0xBD as u8, 0x42, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x83, 0x84, 0xBF] { _b(c); } }              // below: the upper half lies there as an i64 already
+        else { _b(n.op); }
+        if n.op == _LOADF { _b(3); _u(&_code, n.v as i32); } else if n.op == _LOADI { _b(2); _u(&_code, n.v as i32); }
+    }
+    if n.uses > 1 { let l = _keep_local(n.whole); _tee(l); _ns.data[i].at = l; _used.last().node = i; }
+    if _code.len > 4000000 { _oops("shader too complex"); _ns.data[i].op = _Op.Const; }
+}
+
+// ---- values and variables -------------------------------------------------------------------------------------------------------------------------------------
+fn _new(t: i32, n: i32) -> *_R {
+    let k = glsl_comps(_g, t, n); let r = arena_new(&_mem, null as *_R);
+    if _mem.total > 32 << 20 { _oops("shader too complex"); }
+    r.t = t; r.n = n; r.k = k; r.c = arena_array(&_mem, null as *i32, k).ptr;
+    return r;
+}
+fn _one(t: i32, x: i32) -> *_R { let r = _new(t, 0); r.c[0] = x; return r; }
+fn _whole(t: i32) -> bool { let b = glsl_base(t); return b == Gt.Int || b == Gt.Bool; }
+fn _settle_r(r: *_R) {                           // what is read from variables gets a place of its own
+    for i in 0..r.k {
+        let n = _ns.data + r.c[i];
+        if n.op == _Op.Const || n.op == _Op.Temp || (n.op == _LOADF || n.op == _LOADI) && _fixed(n.a) { continue; }          // nothing that a uniform holds changes, either
+        if n.at >= 0 { r.c[i] = _temp(n.at); continue; }
+        let same = r.c[i]; let t = _cut(same);
+        for j in i..r.k { if r.c[j] == same { r.c[j] = t; } }
+    }
+}
+fn _settle() { for r in _held.items() { _settle_r(r); } }
+// The numbers of a type one after the other: is each an int or bool?
+fn _kinds(t: i32, n: i32, out: *Vec<u8>) {
+    for i in 0..max(n, 1) {
+        if t >= Gt.Struct { for var f = _g.structs.at(t - Gt.Struct).fields; f != null; f = f.next { _kinds(f.t, f.n, out); } }
+        else { for j in 0..glsl_comps(_g, t, 0) { out.push(_whole(t) ? 1 : 0); } }
+    }
+}
+fn _hold(s: *GSym, single: bool) -> i32 {        // locals for a variable, three times if it is wide; → how many numbers it has
+    let n = glsl_comps(_g, s.t, s.n); var kinds: Vec<u8>;
+    if n > 1024 { _oops("variable too large"); return 0; }
+    _kinds(s.t, s.n, &kinds);
+    s.at = arena_array(&_mem, null as *i32, n * 3).ptr;
+    for e in 0..3 { for i in 0..n { s.at[e * n + i] = e > 0 && (single || !s.wide) ? s.at[i] : _local(_keep_local(kinds.data[i] != 0)); } }
+    kinds.free();
+    return n;
+}
+fn _bind(s: *GSym, r: *_R, e: i32) { if s.at == null { s.at = arena_array(&_mem, null as *i32, r.k * 3).ptr; for q in 0..3 { memcopy(s.at + q * r.k, r.c, r.k * 4); } } else { memcopy(s.at + e * r.k, r.c, r.k * 4); } }       // a variable that nobody changes is its value
+fn _var(s: *GSym, e: i32) -> *_R {
+    let r = _new(s.t, s.n);
+    if s.q == Gq.Uniform {                       // eight bytes for each number
+        var kinds: Vec<u8>; _kinds(s.t, s.n, &kinds);
+        for i in 0..r.k { r.c[i] = _holds_sampler(s.t) ? _int(s.mem + i * 8) : _uniform(kinds.data[i] != 0, -1, s.mem + i * 8); }
+        kinds.free();
+    }
+    else if s.q == Gq.Const && s.at == null { if s.init == null { _oops("a constant without value"); return r; } return _x(s.init, 0); }
+    else if s.at == null { _oops("a name without value"); } else { memcopy(r.c, s.at + e * r.k, r.k * 4); }
+    return r;
+}
+fn _uniform(whole: bool, at: i32, off: i32) -> i32 { return at < 0 ? _load(whole, _int(off), 0) : _load(whole, at, off); }
+fn _write(comps: []i32, r: *_R) {                // the numbers of r into the variables whose nodes are comps (Local). All are read before the first is written
+    _settle();
+    var n = 0;
+    for i in 0..comps.len { if r.c[i] != comps[i] { _ns.data[r.c[i]].uses++; } }
+    for i in 0..comps.len { if r.c[i] != comps[i] { _emit(r.c[i]); n++; } }
+    for var i = comps.len - 1; i >= 0; i-- { if r.c[i] != comps[i] { _set(_ns.data[comps[i]].v as i32); } }
+}
+// Nodes of variables are made once, but what has been read is another matter: a fresh node for each reading would do, too. It isn't
+// needed: _settle replaces what others hold before a variable changes.
+
+// Which numbers of a variable does this mean? at: their nodes. pick: a computed index, or -1: then the i-th of count is `step` numbers further on
+struct _L { s: *GSym, k: i32, i: *i32, pick: i32, step: i32, count: i32 }
+fn _where(x: *GX, l: *_L, e: i32) {
+    match x.op {
+        Go.Var => { l.s = x.sym; l.pick = -1; l.k = glsl_comps(_g, x.t, x.n); l.i = arena_array(&_mem, null as *i32, l.k).ptr; for i in 0..l.k { l.i[i] = i; } }
+        Go.Field => { _where(x.a, l, e); let k = _field_at(x); l.i += k; l.k = glsl_comps(_g, x.t, x.n); }
+        Go.Swizzle => { _where(x.a, l, e); let n = x.k >> 8; let p = arena_array(&_mem, null as *i32, n); for i in 0..n { p[i] = l.i[x.k >> i * 2 & 3]; } l.i = p.ptr; l.k = n; }
+        Go.Index => {
+            _where(x.a, l, e);
+            let step = glsl_comps(_g, x.t, x.n); let n = l.k / step; let i = _x(x.b, e).c[0];
+            if _fixed(i) { l.i += min(max(_val(i) as i32, 0), n - 1) * step; }
+            else {
+                if l.pick >= 0 { _oops("two computed indexes in one place to be written are too many"); return; }
+                l.pick = _clamp(i, n); l.count = n; l.step = n > 1 ? l.i[step] - l.i[0] : 0;
+                let r = _one(Gt.Int, l.pick); _settle_r(r); l.pick = r.c[0];
+            }
+            l.k = step;
+        }
+        else => _oops("this can't be written to"),
+    }
+}
+fn _field_at(x: *GX) -> i32 { var at = 0; var i = 0; for var f = _g.structs.at(x.a.t - Gt.Struct).fields; i < x.k; f = f.next { at += glsl_comps(_g, f.t, f.n); i++; } return at; }
+fn _clamp(i: i32, n: i32) -> i32 { return _pick(_bin(_LTU, i, _int(n)), i, _int(n - 1)); }           // a computed index never leads out
+fn _store(l: *_L, r: *_R, e: i32) {
+    if _failed { return; }
+    let n = glsl_comps(_g, l.s.t, l.s.n); let base = l.s.at + e * n;
+    if l.pick < 0 { let c = arena_array(&_mem, null as *i32, l.k); for i in 0..l.k { c[i] = base[l.i[i]]; } _write(c, r); return; }
+    if l.count * l.k > 256 { _oops("array too large to be indexed by a computed number"); return; }
+    let c = arena_array(&_mem, null as *i32, l.k * l.count); let q = _new(Gt.Float, l.k * l.count);
+    for j in 0..l.count { let hit = _bin(_EQ, l.pick, _int(j)); for i in 0..l.k { let k = j * l.k + i; c[k] = base[l.i[i] + j * l.step]; q.c[k] = _pick(hit, r.c[i], c[k]); } }
+    _write(c, q);
+}
+// The address of a part of a uniform: a node to be added, or -1, and the bytes behind it. false: x isn't one
+fn _path(x: *GX, dyn: *i32, off: *i32, e: i32) -> bool {
+    match x.op {
+        Go.Var => { *dyn = -1; *off = x.sym.mem; return x.sym.q == Gq.Uniform; }
+        Go.Field => { if !_path(x.a, dyn, off, e) { return false; } *off += _field_at(x) * 8; return true; }
+        Go.Index => {
+            if !_path(x.a, dyn, off, e) { return false; }
+            let step = glsl_comps(_g, x.t, x.n); let n = glsl_comps(_g, x.a.t, x.a.n) / step; let i = _x(x.b, e).c[0];
+            if _fixed(i) { *off += min(max(_val(i) as i32, 0), n - 1) * step * 8; return true; }
+            let at = _bin(_MUL, _clamp(i, n), _int(step * 8));
+            *dyn = *dyn < 0 ? at : _bin(_ADD, *dyn, at);
+            return true;
+        }
+        else => return false,
+    }
+}
+
+// ---- expressions ---------------------------------------------------------------------------------------------------------------------------------------------------
+fn _pure(x0: *GX) -> bool {                      // does it change nothing?
+    for var x = x0; x != null; x = x.next {
+        if x.op == Go.Set || x.op == Go.Pre || x.op == Go.Post || x.op == Go.Call && x.fun != null && !_pure_fn(x.fun) || !_pure(x.a) || !_pure(x.b) || !_pure(x.c) { return false; }
+    }
+    return true;
+}
+fn _pure_fn(f: *GFn) -> bool {                   // busy: 1 pure, 2 not
+    if f.busy == 0 || f.busy > 2 { f.busy = 1; for var p = f.params; p != null; p = p.next { if p.q != Gq.In { f.busy = 2; } } if f.busy == 1 && !_pure_body(f.body) { f.busy = 2; } }
+    return f.busy == 1;
+}
+fn _pure_body(s0: *GStm) -> bool {               // a body that writes only its own variables
+    for var s = s0; s != null; s = s.next { if s.op == Gs.Discard || !_own_only(s.x) || !_own_only(s.y) || s.sym != null && !_own_only(s.sym.init) || !_pure_body(s.a) || !_pure_body(s.b) { return false; } }
+    return true;
+}
+fn _own_only(x0: *GX) -> bool {
+    for var x = x0; x != null; x = x.next {
+        if x.op == Go.Set || x.op == Go.Pre || x.op == Go.Post { var r = x.a; while r.op != Go.Var && r.a != null { r = r.a; } if r.op != Go.Var || r.sym.level <= 0 { return false; } }
+        if x.op == Go.Call && x.fun != null && !_pure_fn(x.fun) || !_own_only(x.a) || !_own_only(x.b) || !_own_only(x.c) { return false; }
+    }
+    return true;
+}
+fn _weight(x0: *GX) -> i32 { var n = 0; for var x = x0; x != null && n < 1000; x = x.next { n += 1 + _weight(x.a) + _weight(x.b) + _weight(x.c) + (x.op == Go.Call ? x.fun != null ? x.fun.size : 8 : 0); } return n; }
+fn _to(i: i32, base: i32) -> i32 {               // one number as a float, int or bool
+    let whole = _ns.data[i].whole;
+    if base == Gt.Float { return whole ? _un(_TOF, i) : i; }
+    if base == Gt.Int { return whole ? i : _un(_TOI, i); }
+    return whole ? _bin(_NE, i, _int(0)) : _bin(_FNE, i, _num(0.0));
+}
+fn _sum(a: i32, b: i32) -> i32 { return _bin(_FADD, a, b); }
+fn _mul(a: i32, b: i32) -> i32 { return _bin(_FMUL, a, b); }
+fn _arith(op: i32, a: *_R, b: *_R, t: i32) -> *_R {
+    let r = _new(t, 0); let f = glsl_base(t) == Gt.Float; let ca = glsl_cols(a.t); let cb = glsl_cols(b.t);
+    if op == Go.Mul && a.k > 1 && b.k > 1 && (ca > 0 || cb > 0) {            // rows times columns
+        let n = max(ca, cb); let rows = ca > 0 ? n : 1; let cols = cb > 0 ? n : 1;
+        for c in 0..cols { for w in 0..rows {
+            var s = -1;
+            for i in 0..n { let p = _mul(a.c[ca > 0 ? i * n + w : i], b.c[c * n + i]); s = s < 0 ? p : _sum(s, p); }
+            r.c[c * rows + w] = s;
+        } }
+        return r;
+    }
+    for i in 0..r.k {
+        let x = a.c[a.k == 1 ? 0 : i]; let y = b.c[b.k == 1 ? 0 : i];
+        match op {
+            Go.Add => { r.c[i] = _bin(f ? _FADD : _ADD, x, y); } Go.Sub => { r.c[i] = _bin(f ? _FSUB : _SUB, x, y); } Go.Mul => { r.c[i] = _bin(f ? _FMUL : _MUL, x, y); }
+            Go.Div => { r.c[i] = f ? (_fixed(y) && _val(y) != 0.0 && f64_lo(_val(y)) == 0 && (f64_hi(_val(y)) & 0xFFFFF) == 0 ? _mul(x, _num(1.0 / _val(y))) : _bin(_FDIV, x, y)) : _un(_TOI, _bin(_FDIV, _to(x, Gt.Float), _to(y, Gt.Float))); }                 // so nothing can go wrong with ints, whatever they are
+            Go.BAnd => { r.c[i] = _bin(_AND, x, y); } Go.BOr => { r.c[i] = _bin(_OR, x, y); } Go.BXor => { r.c[i] = _bin(_XOR, x, y); } Go.Shl => { r.c[i] = _bin(_SHL, x, y); } Go.Shr => { r.c[i] = _bin(_SHR, x, y); }
+            else => _oops("unknown operation"),
+        }
+    }
+    return r;
+}
+fn _same_all(a: *_R, b: *_R) -> i32 { var r = -1; for i in 0..a.k { let q = _bin(_ns.data[a.c[i]].whole ? _EQ : _FEQ, a.c[i], b.c[i]); r = r < 0 ? q : _bin(_AND, r, q); } return r; }
+fn _open(op: i32) -> i32 { _b(op); _b(0x40); _deep++; return _deep; }        // a block; → its label for _leave
+fn _shut() { _b(0x0B); _deep--; }
+fn _leave(lab: i32) { _b(0x0C); _u(&_code, _deep - lab); }
+fn _places(r: *_R) -> *_R { let q = _new(r.t, r.n); for i in 0..r.k { q.c[i] = _temp(_keep_local(_ns.data[r.c[i]].whole)); } return q; }
+fn _put(q: *_R, r: *_R) { for i in 0..q.k { _ns.data[r.c[i]].uses++; } for i in 0..q.k { _emit(r.c[i]); } for var i = q.k - 1; i >= 0; i-- { _set(_ns.data[q.c[i]].v as i32); } }
+fn _either(x: *GX, e: i32) -> *_R {              // a ? b : c, a && b, a || b: with a branch if it is worth it or something would change
+    let and = x.op == Go.And; let or = x.op == Go.Or; let c = _x(x.a, e).c[0];
+    if _fixed(c) { let on = _val(c) != 0.0; if and { return on ? _x(x.b, e) : _one(Gt.Bool, _int(0)); } if or { return on ? _one(Gt.Bool, _int(1)) : _x(x.b, e); } return _x(on ? x.b : x.c, e); }
+    let hold = _one(Gt.Bool, c);
+    if _pure(x.b) && _pure(x.c) && (and || or || _weight(x.b) + _weight(x.c) < 30) {
+        _held.push(hold);
+        let p = _x(x.b, e);
+        if and || or { _held.pop(); return _one(Gt.Bool, _bin(and ? _AND : _OR, hold.c[0], p.c[0])); }
+        _held.push(p); let q = _x(x.c, e); _held.pop(); _held.pop();
+        let r = _new(x.t, 0); for i in 0..r.k { r.c[i] = _pick(hold.c[0], p.c[i], q.c[i]); }
+        return r;
+    }
+    _settle();
+    let like = _new(x.t, 0); for i in 0..like.k { like.c[i] = _whole(x.t) ? _int(0) : _num(0.0); }
+    if x.t >= Gt.Struct { var kinds: Vec<u8>; _kinds(x.t, 0, &kinds); for i in 0..like.k { like.c[i] = kinds.data[i] != 0 ? _int(0) : _num(0.0); } kinds.free(); }
+    let q = _places(like); let mark = _used.len;
+    _emit(hold.c[0]); _open(0x04); _put(q, or ? _one(Gt.Bool, _int(1)) : _x(x.b, e)); _release(mark);
+    _b(0x05); _put(q, or ? _x(x.b, e) : and ? _one(Gt.Bool, _int(0)) : _x(x.c, e)); _release(mark); _shut();
+    return q;
+}
+fn _read_at(l: *_L, t: i32, n: i32, e: i32) -> *_R {             // what is there now
+    let r = _new(t, n); let all = glsl_comps(_g, l.s.t, l.s.n); let base = l.s.at + e * all;
+    for i in 0..r.k {
+        if l.pick < 0 { r.c[i] = base[l.i[i]]; continue; }
+        var v = base[l.i[i] + (l.count - 1) * l.step];
+        for var j = l.count - 2; j >= 0; j-- { v = _pick(_bin(_EQ, l.pick, _int(j)), base[l.i[i] + j * l.step], v); }
+        r.c[i] = v;
+    }
+    return r;
+}
+fn _change(x: *GX, e: i32) -> *_R {              // = += ++ … What is asked first is e = 0; then all three are written
+    var l: _L; var first: *_R = null; let f = glsl_base(x.t) == Gt.Float; let step = _one(f ? Gt.Float : Gt.Int, f ? _num(x.k) : _int(x.k));
+    _where(x.a, &l, e);
+    if _failed { return _new(x.t, x.n); }
+    if e > 0 { let r = _read_at(&l, x.t, x.n, e); return x.op == Go.Post ? _arith(Go.Sub, r, step, x.t) : r; }
+    for q in 0..(l.s.wide ? 3 : 1) {
+        if q > 0 { _where(x.a, &l, q); }
+        let old = x.op == Go.Set && x.k == 0 ? null : _read_at(&l, x.a.t, x.a.n, q);
+        if old != null { _held.push(old); }
+        let r = x.op != Go.Set ? _arith(Go.Add, old, step, x.t) : x.k == 0 ? _x(x.b, q) : _arith(x.k, old, _x(x.b, q), x.t);
+        _store(&l, r, q);
+        if old != null { _held.pop(); }
+        if q == 0 { first = x.op == Go.Post ? old : _read_at(&l, x.t, x.n, 0); _held.push(first); }
+    }
+    _held.pop();
+    return first;
+}
+fn _x(x: *GX, e: i32) -> *_R {
+    if _failed { return _new(x.t, x.n); }
+    if x.line > 0 { _line = x.line; }
+    match x.op {
+        Go.Num => return _one(x.t, x.t == Gt.Float ? _num(x.num) : _int(x.num as i32)),
+        Go.Var => return _var(x.sym, e),
+        Go.Swizzle => { let a = _x(x.a, e); let r = _new(x.t, 0); for i in 0..r.k { r.c[i] = a.c[x.k >> i * 2 & 3]; } return r; }
+        Go.Field, Go.Index => {
+            var dyn = -1; var off = 0; let r = _new(x.t, x.n); var root = x; while root.op == Go.Field || root.op == Go.Index { root = root.a; }
+            if root.op == Go.Var && root.sym.q == Gq.Uniform && _path(x, &dyn, &off, e) {
+                var kinds: Vec<u8>; _kinds(x.t, x.n, &kinds);
+                if _holds_sampler(x.t) { if dyn >= 0 { _oops("a sampler must be chosen by a constant index"); } for i in 0..r.k { r.c[i] = _int(off + i * 8); } } else { for i in 0..r.k { r.c[i] = _uniform(kinds.data[i] != 0, dyn, off + i * 8); } }
+                kinds.free();
+                return r;
+            }
+            let a = _x(x.a, e);
+            if x.op == Go.Field { let k = _field_at(x); for i in 0..r.k { r.c[i] = a.c[k + i]; } return r; }
+            _held.push(a); let i = _x(x.b, e).c[0]; _held.pop();
+            let n = a.k / r.k;
+            if _fixed(i) { let k = min(max(_val(i) as i32, 0), n - 1); for j in 0..r.k { r.c[j] = a.c[k * r.k + j]; } return r; }
+            if a.k > 256 { _oops("array too large to be indexed by a computed number"); return r; }
+            for j in 0..r.k { var v = a.c[(n - 1) * r.k + j]; for var k = n - 2; k >= 0; k-- { v = _pick(_bin(k == 0 ? _LE : _EQ, i, _int(k)), a.c[k * r.k + j], v); } r.c[j] = v; }
+            return r;
+        }
+        Go.Neg => { let a = _x(x.a, e); let r = _new(x.t, 0); let f = glsl_base(x.t) == Gt.Float; for i in 0..r.k { r.c[i] = f ? _un(_FNEG, a.c[i]) : _bin(_SUB, _int(0), a.c[i]); } return r; }
+        Go.Plus => return _x(x.a, e),
+        Go.Not => return _one(Gt.Bool, _un(0x45, _x(x.a, e).c[0])),
+        Go.BNot => return _one(Gt.Int, _bin(_XOR, _x(x.a, e).c[0], _int(-1))),
+        Go.Pick, Go.And, Go.Or => return _either(x, e),
+        Go.Set, Go.Pre, Go.Post => return _change(x, e),
+        Go.Comma => { _x(x.a, e); return _x(x.b, e); }
+        Go.Make => return _make(x, e),
+        Go.Call => return x.fun != null ? _call_own(x, e) : _call_known(x, e),
+        else => {}
+    }
+    let a = _x(x.a, e); _held.push(a); let b = _x(x.b, e); _held.pop();
+    match x.op {
+        Go.Eq => return _one(Gt.Bool, _same_all(a, b)), Go.Ne => return _one(Gt.Bool, _un(0x45, _same_all(a, b))), Go.Xor => return _one(Gt.Bool, _bin(_XOR, a.c[0], b.c[0])),
+        Go.Lt, Go.Gt, Go.Le, Go.Ge => return _one(Gt.Bool, _bin(_order(x.op, a.t == Gt.Float), a.c[0], b.c[0])),
+        else => return _arith(x.op, a, b, x.t),
+    }
+}
+fn _order(op: i32, f: bool) -> i32 { return op == Go.Lt ? (f ? _FLT : _LT) : op == Go.Gt ? (f ? _FGT : _GT) : op == Go.Le ? (f ? _FLE : _LE) : f ? _FGE : _GE; }
+fn _holds_sampler(t: i32) -> bool { return t == Gt.Sampler2D || t == Gt.SamplerCube; }
+fn _many(args: *GX, e: i32, out: *[8]*_R) -> i32 {               // the values of a list
+    var n = 0;
+    for var a = args; a != null && n < 8; a = a.next { (*out)[n] = _x(a, e); _held.push((*out)[n]); n++; }
+    for i in 0..n { _held.pop(); }
+    return n;
+}
+fn _make(x: *GX, e: i32) -> *_R {
+    let r = _new(x.t, 0); let base = glsl_base(x.t); let cols = glsl_cols(x.t); var n = 0; let from = _held.len;
+    if x.t < Gt.Struct && x.a.next == null {
+        let a = _x(x.a, e); let q = glsl_cols(a.t);
+        if cols > 0 && (a.k == 1 || q > 0) { for i in 0..r.k { let c = i / cols; let w = i % cols; r.c[i] = q == 0 ? (c == w ? _to(a.c[0], base) : _num(0.0)) : c < q && w < q ? a.c[c * q + w] : _num(c == w ? 1.0 : 0.0); } return r; }
+        if a.k == 1 { let v = _to(a.c[0], base); for i in 0..r.k { r.c[i] = v; } return r; }
+        for i in 0..r.k { r.c[i] = _to(a.c[i], base); }
+        return r;
+    }
+    for var a = x.a; a != null; a = a.next { _held.push(_x(a, e)); }
+    for k in from.._held.len { let a = _held.data[k]; for i in 0..a.k { if n < r.k { r.c[n] = x.t >= Gt.Struct ? a.c[i] : _to(a.c[i], base); n++; } } }
+    _held.len = from;
+    return r;
+}
+
+// ---- functions ------------------------------------------------------------------------------------------------------------------------------------------------------
+struct _Frame { lab: i32, res: *i32, k: i32, last: *GStm, wide: bool }          // where a return goes: the label (0: it is the last statement, or there is no block), locals for the result
+struct _Loop { out: i32, next: i32 }
+var _frame: _Frame; var _loop: _Loop;
+fn _last_of(f: *GFn) -> *GStm { var s = f.body.b; while s != null && s.next != null { s = s.next; } return s != null && s.op == Gs.Return ? s : null; }
+fn _early(s0: *GStm, last: *GStm) -> bool { for var s = s0; s != null; s = s.next { if s.op == Gs.Return && s != last || _early(s.a, last) || _early(s.b, last) { return true; } } return false; }
+fn _has(s0: *GStm, op: i32) -> bool { for var s = s0; s != null; s = s.next { if s.op == op || _has(s.a, op) || _has(s.b, op) { return true; } } return false; }
+fn _simple(f: *GFn) -> bool {                    // return expression; and nothing else: then the result needs no place of its own
+    let s = f.body.b;
+    if s == null || s.op != Gs.Return || s.next != null || s.x == null || !_pure(s.x) { return false; }
+    for var p = f.params; p != null; p = p.next { if p.q != Gq.In || p.written { return false; } }
+    return true;
+}
+// Writes the body of f here. vals: for each parameter its value, three times (see e); places: for out and inout, what gets the result. → the nodes of the result, 3 * k
+fn _invoke(f: *GFn, vals: []*_R, places: *_L) -> *i32 {
+    let k = f.t == Gt.Void ? 0 : glsl_comps(_g, f.t, 0); let res = arena_array(&_mem, null as *i32, k * 3); let from = _held.len; let es = f.wide ? 3 : 1;
+    if _simple(f) {
+        var i = 0;
+        for var p = f.params; p != null; p = p.next { p.at = null; for e in 0..3 { _bind(p, vals[i * 3 + (p.wide ? e : 0)], e); } i++; }
+        for e in 0..3 { if e < es { memcopy(res.ptr + e * k, _x(f.body.b.x, e).c, k * 4); } else { memcopy(res.ptr + e * k, res.ptr, k * 4); } }
+        return res.ptr;
+    }
+    for v in vals { if v != null { _held.push(v); } }
+    _settle();
+    _held.len = from;
+    let kinds = _kinds_of(f.t);
+    for e in 0..3 { for i in 0..k { res[e * k + i] = e < es ? _temp(_keep_local(kinds.data[i] != 0)) : res[i]; } }
+    kinds.free();
+    let mark = _used.len; let was = _frame; let loop_ = _loop; var i = 0;
+    for var p = f.params; p != null; p = p.next {
+        p.at = null;
+        if p.q == Gq.In && !p.written { for e in 0..3 { _bind(p, vals[i * 3 + (p.wide ? e : 0)], e); } }
+        else {
+            let n = _hold(p, false);
+            for e in 0..(p.wide ? 3 : 1) { if vals[i * 3 + e] != null { _write(slice_of(p.at + e * n, n), vals[i * 3 + e]); } else { _zero(slice_of(p.at + e * n, n)); } }
+        }
+        i++;
+    }
+    _frame = _Frame { res: res.ptr, k: k, last: _last_of(f), wide: f.wide };
+    if _early(f.body.b, _frame.last) { _frame.lab = _open(0x02); }
+    _list(f.body.b);
+    if _frame.lab > 0 { _shut(); }
+    _gone = false; _frame = was; _loop = loop_; i = 0;
+    for var p = f.params; p != null; p = p.next {
+        if p.q != Gq.In && !_failed { let n = glsl_comps(_g, p.t, p.n); for e in 0..(places[i].s.wide ? 3 : 1) { let r = _new(p.t, p.n); memcopy(r.c, p.at + e * n, n * 4); _store(places + i, r, e); } }
+        i++;
+    }
+    _release(mark);
+    return res.ptr;
+}
+fn _kinds_of(t: i32) -> Vec<u8> { var v: Vec<u8>; if t != Gt.Void { _kinds(t, 0, &v); } return v; }
+fn _zero(comps: []i32) { for c in comps { let n = _ns.data[c]; if n.whole { _b(0x41); _b(0); } else { _f64(0.0); } _set(n.v as i32); } }
+fn _call_own(x: *GX, e: i32) -> *_R {
+    let f = x.fun; let r = _new(f.t == Gt.Void ? Gt.Float : f.t, 0); let k = f.t == Gt.Void ? 0 : r.k;
+    if f.t == Gt.Void { r.c[0] = _num(0.0); }
+    if _callable(f) && f.done * f.size > 400 { return _call_wasm(f, x.a, e); }
+    if e > 0 && x.memo != null { memcopy(r.c, x.memo + e * k, k * 4); return r; }
+    f.done++;
+    let from = _held.len; let vals = arena_array(&_mem, null as **_R, f.np * 3); let places = arena_array(&_mem, null as *_L, f.np + 1); var a = x.a; var i = 0;
+    for var p = f.params; p != null; p = p.next {
+        for q in 0..(p.wide ? 3 : 1) {
+            var v: *_R = null;
+            if p.q == Gq.In { v = _x(a, q); }
+            else { if q == 0 { _where(a, &places[i], 0); } if _failed { return r; } if p.q == Gq.InOut { v = _read_at(&places[i], p.t, p.n, places[i].s.wide ? q : 0); } }
+            vals[i * 3 + q] = v; if v != null { _held.push(v); }
+        }
+        a = a.next; i++;
+    }
+    _held.len = from;
+    if _failed { return r; }
+    x.memo = _invoke(f, vals, places.ptr);
+    memcopy(r.c, x.memo, k * 4);
+    return r;
+}
+fn _apply(name: str, args: []*_R) -> *_R {       // one of our own functions (GLSL_OURS)
+    var f = _g.fns; while f != null && !(f.ours && f.name == name) { f = f.next; }
+    if f == null || _failed { _oops("unknown function"); return _new(Gt.Vec4, 0); }
+    if _callable(f) && f.done * f.size > 400 { var list: [4]*_R; for i, a in args { list[i] = a; } return _emit_call(f, slice_of(&list[0], args.len)); }
+    f.done++;
+    let vals = arena_array(&_mem, null as **_R, f.np * 3); for i in 0..f.np { for e in 0..3 { vals[i * 3 + e] = args[i]; } }
+    let r = _new(f.t, 0); memcopy(r.c, _invoke(f, vals, null), r.k * 4);
+    return r;
+}
+// A function of WebAssembly instead: only for those that look at nothing but their arguments and uniforms, and need no neighbours
+fn _callable(f: *GFn) -> bool {
+    if f.plain == 0 {
+        f.plain = f.t != Gt.Void && _pure_fn(f) && _alone(f.body) ? 1 : 2; var n = 0;
+        for var p = f.params; p != null; p = p.next { if p.t >= Gt.Sampler2D { f.plain = 2; } n += glsl_comps(_g, p.t, p.n); }
+        if n > 64 || f.t >= Gt.Sampler2D { f.plain = 2; }
+    }
+    return f.plain == 1;
+}
+fn _alone(s0: *GStm) -> bool { for var s = s0; s != null; s = s.next { if !_alone_x(s.x) || !_alone_x(s.y) || s.sym != null && !_alone_x(s.sym.init) || !_alone(s.a) || !_alone(s.b) { return false; } } return true; }
+fn _alone_x(x0: *GX) -> bool {
+    for var x = x0; x != null; x = x.next {
+        if x.op == Go.Var && x.sym.level <= 0 && x.sym.q != Gq.Const && x.sym.q != Gq.Uniform { return false; }
+        if x.op == Go.Call { if x.fun != null { if !_callable(x.fun) { return false; } } else if _around(x) { return false; } }
+        if !_alone_x(x.a) || !_alone_x(x.b) || !_alone_x(x.c) { return false; }
+    }
+    return true;
+}
+fn _around(x: *GX) -> bool { let s = GLSL_CALLS[x.k]; return s[0] == 'd' && s[1] == 'F' || str_starts(s, "fwidth") || str_starts(s, "texture") && str_find(s, "Lod", 0) < 0 && _g.stage == 1; }       // does it look at the neighbours?
+fn _call_wasm(f: *GFn, args: *GX, e: i32) -> *_R { var list: [64]*_R; let n = _held.len; var i = 0; for var a = args; a != null; a = a.next { list[i] = _x(a, e); _held.push(list[i]); i++; } _held.len = n; return _emit_call(f, slice_of(&list[0], i)); }
+fn _emit_call(f: *GFn, args: []*_R) -> *_R {
+    if f.index == 0 { _nfn++; f.index = _nfn; _todo.push(f); }
+    let r = _new(f.t, 0); let kinds = _kinds_of(f.t);
+    for a in args { for i in 0..a.k { _ns.data[a.c[i]].uses++; } }
+    for a in args { for i in 0..a.k { _emit(a.c[i]); } }
+    _b(0x10); _u(&_code, f.index);
+    for i in 0..r.k { r.c[i] = _temp(_keep_local(kinds.data[i] != 0)); }
+    for var i = r.k - 1; i >= 0; i-- { _set(_ns.data[r.c[i]].v as i32); }
+    kinds.free();
+    return r;
+}
+
+// ---- statements ----------------------------------------------------------------------------------------------------------------------------------------------------------
+var _gone: bool;                                 // nothing gets here: a jump stands before
+var _mask: i32; var _pixel: i32;                 // discard: the local with the address of the mark, the label behind the pixel
+fn _list(s0: *GStm) {                            // what stands behind a jump is never reached
+    for var s = s0; s != null && !_failed; s = s.next {
+        _line = s.line;
+        _stm_code(s);
+        if _gone { return; }
+    }
+}
+fn _body(s: *GStm) { let mark = _used.len; _list(s); _release(mark); }
+fn _stm_code(s: *GStm) {
+    let mark = _used.len;
+    match s.op {
+        Gs.Decl => { _declare_here(s.sym); return; }
+        Gs.Expr => { _x(s.x, 0); }
+        Gs.Block => { _list(s.b); }
+        Gs.If => {
+            let c = _x(s.x, 0).c[0];
+            if _fixed(c) { _release(mark); _body(_val(c) != 0.0 ? s.a : s.b); return; }
+            _settle();
+            _emit(c); _open(0x04); _body(s.a);
+            let a = _gone; _gone = false;
+            if s.b != null { _b(0x05); _body(s.b); }
+            _shut(); _gone = _gone && a;
+        }
+        Gs.For => { _for_code(s); }
+        Gs.Break => { _leave(_loop.out); _gone = true; }
+        Gs.Continue => { _leave(_loop.next); _gone = true; }
+        Gs.Discard => { _get(_mask); _b(0x41); _b(0); _b(0x36); _b(2); _b(0); _leave(_pixel); _gone = true; }
+        else => {
+            if s.x != null { for e in 0..(_frame.wide ? 3 : 1) { let r = _x(s.x, e); if _failed { return; } let q = _new(s.x.t, 0); memcopy(q.c, _frame.res + e * _frame.k, _frame.k * 4); _put(q, r); } }
+            if s != _frame.last && _frame.lab > 0 { _leave(_frame.lab); _gone = true; }
+        }
+    }
+    _release(mark);
+}
+fn _declare_here(s: *GSym) {
+    if s.q == Gq.Const && s.init != null && s.init.op == Go.Num { s.at = null; return; }
+    let n = _hold(s, false); let mark = _used.len;
+    if _failed { return; }
+    for e in 0..(s.wide ? 3 : 1) {
+        let at = slice_of(s.at + e * n, n);
+        if s.init == null { _zero(at); continue; }
+        let r = _x(s.init, e);
+        if _failed { return; }
+        if e == 0 && !s.written { var all = true; for i in 0..n { if !_fixed(r.c[i]) { all = false; } } if all { for q in 0..3 { memcopy(s.at + q * n, r.c, n * 4); } break; } }
+        _write(at, r);
+    }
+    _release(mark);
+}
+fn _picks_sampler(s0: *GStm) -> bool { for var s = s0; s != null; s = s.next { if _picks_x(s.x) || _picks_x(s.y) || s.sym != null && _picks_x(s.sym.init) || _picks_sampler(s.a) || _picks_sampler(s.b) { return true; } } return false; }
+fn _picks_x(x0: *GX) -> bool { for var x = x0; x != null; x = x.next { if x.op == Go.Index && _holds_sampler(x.t) && !x.b.konst || _picks_x(x.a) || _picks_x(x.b) || _picks_x(x.c) { return true; } } return false; }
+fn _weight_s(s0: *GStm) -> i32 { var n = 0; for var s = s0; s != null && n < 5000; s = s.next { n += 1 + _weight(s.x) + _weight(s.y) + _weight_s(s.a) + _weight_s(s.b) + (s.sym != null ? _weight(s.sym.init) : 0); } return n; }
+fn _for_code(s: *GStm) {
+    let i = s.a.sym; let was = _loop; let next = _has(s.b, Gs.Continue); let whole = i.t == Gt.Int;
+    let start = _x(i.init, 0).c[0]; let end = _x(s.x.b, 0).c[0]; let y = s.y; let step = y.op == Go.Set ? _x(y.b, 0).c[0] : _num(y.k);
+    if _failed { return; }
+    // few rounds: each is written down, with the number of the round in it
+    if _fixed(start) && _fixed(end) && _fixed(step) {
+        let most = _picks_sampler(s.b) ? 256 : min(64, 300 / max(_weight_s(s.b), 1)); var n = 0; var v = _val(start); let d = y.op == Go.Set && y.k == Go.Sub ? -_val(step) : _val(step);
+        while n <= most && _holds_true(s.x.op, v, _val(end)) { v = v + d; if whole { v = (v as i32) as f64; } n++; }
+        if n <= most {
+            _loop.out = _has(s.b, Gs.Break) ? _open(0x02) : 0; v = _val(start);
+            for k in 0..n {
+                _loop.next = next ? _open(0x02) : 0;
+                i.at = null; let r = _one(i.t, whole ? _int(v as i32) : _num(v)); for e in 0..3 { _bind(i, r, e); }
+                _body(s.b);
+                if next { _shut(); _gone = false; }
+                if _gone { break; }
+                v = v + d; if whole { v = (v as i32) as f64; }
+            }
+            if _loop.out > 0 { _shut(); _gone = false; }
+            _loop = was;
+            return;
+        }
+    }
+    _settle();
+    _declare_loop(i);
+    _loop.out = _open(0x02); let again = _open(0x03); let mark = _used.len;
+    _emit(_un(0x45, _x(s.x, 0).c[0])); _b(0x0D); _u(&_code, _deep - _loop.out); _release(mark);
+    if next { _loop.next = _open(0x02); }
+    _body(s.b);
+    if next { _shut(); }
+    _gone = false; _x(y, 0); _release(mark);
+    _leave(again); _shut(); _shut();
+    _loop = was;
+}
+fn _declare_loop(i: *GSym) { let n = _hold(i, false); for e in 0..(i.wide ? 3 : 1) { _write(slice_of(i.at + e * n, n), _x(i.init, e)); } }
+fn _holds_true(op: i32, a: f64, b: f64) -> bool { return op == Go.Lt ? a < b : op == Go.Gt ? a > b : op == Go.Le ? a <= b : op == Go.Ge ? a >= b : op == Go.Eq ? a == b : a != b; }
+
+// ---- the functions of the language ---------------------------------------------------------------------------------------------------------------------------------------------
+fn _each(x: *GX, a: *_R, name: str) -> *_R { let r = _new(x.t, 0); for i in 0..r.k { r.c[i] = _apply(name, [_one(Gt.Float, a.c[i])]).c[0]; } return r; }
+fn _dot(a: *_R, b: *_R) -> i32 { var s = _mul(a.c[0], b.c[0]); for i in 1..a.k { s = _sum(s, _mul(a.c[i], b.c[i])); } return s; }
+fn _length(a: *_R) -> i32 { return a.k == 1 ? _un(_FABS, a.c[0]) : _un(_FSQRT, _dot(a, a)); }
+fn _smooth(t0: i32) -> i32 { let t = _bin(_FMAX, _bin(_FMIN, t0, _num(1.0)), _num(0.0)); return _mul(_mul(t, t), _bin(_FSUB, _num(3.0), _mul(_num(2.0), t))); }
+fn _call_known(x: *GX, e: i32) -> *_R {
+    let sig = GLSL_CALLS[x.k]; let w = sig[0..str_find_char(sig, ' ', 0)]; var a: [8]*_R; let r = _new(x.t, 0);
+    if str_starts(w, "texture") { return _texture(x, w, sig, e); }
+    if w == "dFdx" || w == "dFdy" || w == "fwidth" {
+        let p = _x(x.a, 0); _held.push(p); let q = _x(x.a, w == "dFdy" ? 2 : 1); _held.push(q); let u = w == "fwidth" ? _x(x.a, 2) : q; _held.len -= 2;
+        for i in 0..r.k { let d = _bin(_FSUB, q.c[i], p.c[i]); r.c[i] = w == "fwidth" ? _sum(_un(_FABS, d), _un(_FABS, _bin(_FSUB, u.c[i], p.c[i]))) : d; }
+        return r;
+    }
+    let n = _many(x.a, e, &a); let p = a[0]; let q = n > 1 ? a[1] : p; let u = n > 2 ? a[2] : q;
+    if _failed { return r; }
+    match w {
+        "sin", "cos", "tan", "asin", "acos", "exp2", "log2" => {
+            if x.konst && p.k == 1 && _fixed(p.c[0]) { let v = _val(p.c[0]); r.c[0] = _num(w == "sin" ? m_sin(v) : w == "cos" ? m_cos(v) : w == "tan" ? m_tan(v) : w == "asin" ? m_asin(v) : w == "acos" ? m_acos(v) : w == "exp2" ? m_pow(2.0, v) : m_log(v) * 1.4426950408889634); return r; }
+            var sb: StrBuf; format(&sb, "_", w); let l = _each(x, p, sb.str()); sb.free(); return l;
+        }
+        "atan" => { if n == 1 { return _each(x, p, "_atan"); } for i in 0..r.k { r.c[i] = _apply("_atan2", [_one(Gt.Float, p.c[i]), _one(Gt.Float, q.c[i])]).c[0]; } }
+        "exp" => { for i in 0..r.k { r.c[i] = _apply("_exp2", [_one(Gt.Float, _mul(p.c[i], _num(1.4426950408889634)))]).c[0]; } }
+        "log" => { for i in 0..r.k { r.c[i] = _mul(_apply("_log2", [_one(Gt.Float, p.c[i])]).c[0], _num(0.6931471805599453)); } }
+        "pow" => { for i in 0..r.k { r.c[i] = _fixed(q.c[i]) && _val(q.c[i]) == 2.0 ? _mul(p.c[i], p.c[i]) : _apply("_exp2", [_one(Gt.Float, _mul(q.c[i], _apply("_log2", [_one(Gt.Float, p.c[i])]).c[0]))]).c[0]; } }
+        "length" => { r.c[0] = _length(p); }
+        "distance" => { let d = _new(p.t, 0); for i in 0..p.k { d.c[i] = _bin(_FSUB, p.c[i], q.c[i]); } r.c[0] = _length(d); }
+        "dot" => { r.c[0] = _dot(p, q); }
+        "cross" => { for i in 0..3 { let j = (i + 1) % 3; let k = (i + 2) % 3; r.c[i] = _bin(_FSUB, _mul(p.c[j], q.c[k]), _mul(p.c[k], q.c[j])); } }
+        "normalize" => { let l = _bin(_FDIV, _num(1.0), _length(p)); for i in 0..r.k { r.c[i] = _mul(p.c[i], l); } }
+        "faceforward" => { let c = _bin(_FLT, _dot(u, q), _num(0.0)); for i in 0..r.k { r.c[i] = _pick(c, p.c[i], _un(_FNEG, p.c[i])); } }
+        "reflect" => { let d = _mul(_num(2.0), _dot(q, p)); for i in 0..r.k { r.c[i] = _bin(_FSUB, p.c[i], _mul(d, q.c[i])); } }
+        "refract" => {
+            let d = _dot(q, p); let eta = u.c[0]; let k = _bin(_FSUB, _num(1.0), _mul(_mul(eta, eta), _bin(_FSUB, _num(1.0), _mul(d, d)))); let bad = _bin(_FLT, k, _num(0.0));
+            let m = _sum(_mul(eta, d), _un(_FSQRT, _bin(_FMAX, k, _num(0.0))));
+            for i in 0..r.k { r.c[i] = _pick(bad, _num(0.0), _bin(_FSUB, _mul(eta, p.c[i]), _mul(m, q.c[i]))); }
+        }
+        "any", "all" => { var s = p.c[0]; for i in 1..p.k { s = _bin(w == "any" ? _OR : _AND, s, p.c[i]); } r.c[0] = s; }
+        "not" => { for i in 0..r.k { r.c[i] = _un(0x45, p.c[i]); } }
+        "_high" => { r.c[0] = _add(_HIGH, p.c[0], -1, -1, true, 0); }
+        "_make" => { r.c[0] = _add(_MAKE, p.c[0], q.c[0], -1, false, 0); }
+        "_whole" => { r.c[0] = _un(_TOI, _un(_FFLOOR, p.c[0])); }
+        "_int" => { r.c[0] = _load(true, p.c[0], 0); }
+        "_mode", "_modeC" => { r.c[0] = _int(_mode_of(p)); }
+        "_place", "_placeC" => { r.c[0] = _int(_place_of(p)); }
+        else => {
+            for i in 0..r.k {
+                let v = p.c[i]; let y = q.c[q.k == 1 ? 0 : i]; let z = u.c[u.k == 1 ? 0 : i]; let f = glsl_base(p.t) == Gt.Float; var o = -1;
+                match w {
+                    "radians" => { o = _mul(v, _num(0.017453292519943295)); } "degrees" => { o = _mul(v, _num(57.29577951308232)); }
+                    "sqrt" => { o = _un(_FSQRT, v); } "inversesqrt" => { o = _bin(_FDIV, _num(1.0), _un(_FSQRT, v)); } "abs" => { o = _un(_FABS, v); }
+                    "sign" => { o = _pick(_bin(_FGT, v, _num(0.0)), _num(1.0), _pick(_bin(_FLT, v, _num(0.0)), _num(-1.0), _num(0.0))); }
+                    "floor" => { o = _un(_FFLOOR, v); } "ceil" => { o = _un(_FCEIL, v); } "fract" => { o = _bin(_FSUB, v, _un(_FFLOOR, v)); }
+                    "mod" => { o = _bin(_FSUB, v, _mul(y, _un(_FFLOOR, _bin(_FDIV, v, y)))); }
+                    "min" => { o = _bin(_FMIN, v, y); } "max" => { o = _bin(_FMAX, v, y); } "clamp" => { o = _bin(_FMIN, _bin(_FMAX, v, y), z); }
+                    "mix" => { o = _sum(v, _mul(_bin(_FSUB, y, v), z)); }
+                    "step" => { o = _pick(_bin(_FLT, y, p.c[p.k == 1 ? 0 : i]), _num(0.0), _num(1.0)); }
+                    "smoothstep" => { let lo = p.c[p.k == 1 ? 0 : i]; let hi = q.c[q.k == 1 ? 0 : i]; o = _smooth(_bin(_FDIV, _bin(_FSUB, u.c[i], lo), _bin(_FSUB, hi, lo))); }
+                    "matrixCompMult" => { o = _mul(v, y); }
+                    "lessThan" => { o = _bin(f ? _FLT : _LT, v, y); } "lessThanEqual" => { o = _bin(f ? _FLE : _LE, v, y); } "greaterThan" => { o = _bin(f ? _FGT : _GT, v, y); } "greaterThanEqual" => { o = _bin(f ? _FGE : _GE, v, y); }
+                    "equal" => { o = _bin(f ? _FEQ : _EQ, v, y); } "notEqual" => { o = _bin(f ? _FNE : _NE, v, y); }
+                    else => { _oops("unknown function"); return r; }
+                }
+                r.c[i] = o;
+            }
+        }
+    }
+    return r;
+}
+const _HIGH = 0x1001; const _MAKE = 0x1002;      // the upper half of a float as an int; a float from its upper half and the lower half of another
+// Which texture is it? A sampler's value is the address of its uniform
+fn _sampler(s: *_R) -> i32 { if _fixed(s.c[0]) { let at = _val(s.c[0]) as i32; for i, a in _link.samplers.items() { if a == at { return i; } } } _oops("a sampler that isn't a uniform"); return 0; }
+fn _mode_of(s: *_R) -> i32 { let i = _sampler(s); return i < _modes.len ? _modes[i] : 0; }
+fn _place_of(s: *_R) -> i32 { return _link.sampler_at + _sampler(s) * GLR_SAMPLER; }
+
+// ---- which variables are needed at the next pixels, too --------------------------------------------------------------------------------------------------------------------
+var _more: bool;                                 // something was found, look once more
+fn _want(s: *GSym) { if !s.wide && s.q != Gq.Const && s.q != Gq.Uniform { s.wide = true; _more = true; } }
+fn _root(x0: *GX) -> *GSym { var x = x0; while x.op != Go.Var && x.a != null { x = x.a; } return x.op == Go.Var ? x.sym : null; }
+fn _mark(x: *GX, w: bool) {                      // w: this value is needed there
+    if x == null { return; }
+    match x.op {
+        Go.Var => { if w { _want(x.sym); } }
+        Go.Set, Go.Pre, Go.Post => { let s = _root(x.a); if s == null { return; } if w { _want(s); } _mark(x.a, s.wide); _mark(x.b, s.wide); }
+        Go.Comma => { _mark(x.a, false); _mark(x.b, w); }
+        Go.Call => {
+            if x.fun == null { let around = _around(x) && (!str_starts(GLSL_CALLS[x.k], "texture") || _needs_lod(x)); for var a = x.a; a != null; a = a.next { _mark(a, w || around); } return; }
+            if w && !x.fun.wide { x.fun.wide = true; _more = true; }
+            var p = x.fun.params;
+            for var a = x.a; a != null; a = a.next {
+                if p.q != Gq.In { let s = _root(a); if s != null { if s.wide { _want(p); } if p.wide { _want(s); } } }
+                _mark(a, p.wide || _callable(x.fun) && w); p = p.next;
+            }
+        }
+        else => { _mark(x.a, w); _mark(x.b, w); _mark(x.c, w); }
+    }
+}
+fn _mark_list(s0: *GStm, f: *GFn) { for var s = s0; s != null; s = s.next { _mark(s.x, s.op == Gs.Return && f.wide); _mark(s.y, false); if s.sym != null { _mark(s.sym.init, s.sym.wide); } _mark_list(s.a, f); _mark_list(s.b, f); } }
+fn _spread() {
+    for f0 in 0..100 {
+        _more = false;
+        for var f = _g.fns; f != null; f = f.next { if f.body != null { _mark_list(f.body, f); } }
+        for var s = _g.globals; s != null; s = s.next { _mark(s.init, s.wide); }
+        if !_more { return; }
+    }
+}
+fn _needs_lod(x: *GX) -> bool {                  // is the size of a pixel in the texture asked for?
+    var s = x.a; while s.op != Go.Var && s.a != null { s = s.a; }
+    if s.op != Go.Var || s.sym.q != Gq.Uniform { return true; }              // a parameter: could be any
+    for i, a in _link.samplers.items() { if a >= s.sym.mem && a < s.sym.mem + glsl_comps(_g, s.sym.t, s.sym.n) * 8 && _mode_lod(i < _modes.len ? _modes[i] : 0) { return true; } }
+    return false;
+}
+fn _mode_lod(m: i32) -> bool { return m >= 0 && (m >> 6 != 0 || (m >> 4 & 3) == 1 || (m >> 4 & 3) == 2); }
+fn _texture(x: *GX, w: str, sig: str, e: i32) -> *_R {
+    let cube = str_starts(w, "textureCube"); let explicit = str_ends(w, "Lod"); let s = _x(x.a, 0); let cx = x.a.next; let extra = cx.next;
+    if _failed { return _new(Gt.Vec4, 0); }
+    let m = _mode_of(s); let need = _mode_lod(m); var c: [3]*_R; let from = _held.len; let both = need && !explicit && _g.stage == 1;
+    for q in 0..(both ? 3 : 1) {
+        let v = _x(cx, both ? q : e); c[q] = v;
+        if str_starts(w, "texture2DProj") { let r = _new(Gt.Vec2, 0); let d = _bin(_FDIV, _num(1.0), v.c[v.k - 1]); r.c[0] = _mul(v.c[0], d); r.c[1] = _mul(v.c[1], d); c[q] = r; }
+        _held.push(c[q]);
+    }
+    let bias = extra != null ? _x(extra, 0).c[0] : _num(0.0); _held.len = from;
+    if _failed { return _new(Gt.Vec4, 0); }
+    var lod = bias;
+    if both { let l = cube ? _apply("_lodC", [s, c[0], c[1], c[2]]) : _apply("_lod", [s, c[0], c[1], c[2]]); lod = _sum(l.c[0], bias); }
+    else if !explicit { lod = _num(0.0); }
+    return _apply(cube ? "_cube" : "_tex", [s, c[0], _one(Gt.Float, lod)]);
+}
+
+// ---- our own functions, in the same language with a few words more -----------------------------------------------------------------------------------------------------------------------
+// _mode of a sampler: bits 0-1 what happens beyond the edges left and right (0 again, 1 clamped, 2 mirrored), 2-3 above and below, 4 soft when large, 5 soft when small,
+// 6-7 smaller pictures: 0 none, 1 the nearest, 2 two of them mixed; -1: a texture that isn't complete, it is black
+const GLSL_OURS = embed("moth/glsl_ours.glsl");
+
+// ---- the module ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// Of the shader g, whose attributes and varyings have their slots (GSym.slot: which vec4 of a vertex; which number of the varyings) and whose
+// uniforms their addresses (GSym.mem). The module brings one function:
+//   vertices: run(in, out, n): attributes from `in`, 32 bytes for each slot, `stride` bytes for a vertex; results as GLR_VERTEX says
+//   pixels:   run(spans, n): GLR_SPAN bytes for each; colours as four bytes each, and where something is discarded a word for each pixel: 1 it counts, 0 not
+struct GlslUse { discards: bool, coord: bool, depth: bool }                      // what the pixels of this shader do
+fn _start_fn(params: str) {                      // params: i or f for each
+    _types.clear(); _free[0].clear(); _free[1].clear(); _used.clear(); _held.clear(); _deep = 0; _gone = false; _frame = _Frame {}; _loop = _Loop {};
+    for c in params { _types.push(c == 'i' ? 0x7F : 0x7C); }
+}
+fn _close_fn(out: *Vec<u8>, params: i32) {       // the locals before the code, and the length before all
+    var head: Vec<u8>; var runs = 0; var i = params;
+    while i < _types.len { let t = _types.data[i]; while i < _types.len && _types.data[i] == t { i++; } runs++; }
+    _u(&head, runs); i = params;
+    while i < _types.len { let t = _types.data[i]; let from = i; while i < _types.len && _types.data[i] == t { i++; } _u(&head, i - from); head.push(t); }
+    _u(out, head.len + _code.len + 1); _app(out, head.items()); _app(out, _code.items()); out.push(0x0B);
+    head.free(); _code.clear();
+    if _types.len > 40000 { _oops("shader too complex"); }
+}
+fn _loadf(from: i32, off: i32) -> i32 { let l = _keep_local(false); _get(from); _b(0x2B); _b(3); _u(&_code, off); _set(l); return l; }
+fn _loadi(from: i32, off: i32) -> i32 { let l = _keep_local(true); _get(from); _b(0x28); _b(2); _u(&_code, off); _set(l); return l; }
+fn _more_by(l: i32, n: i32) { _get(l); _b(0x41); _s(&_code, n); _b(0x6A); _set(l); }
+fn _globals_begin() {                            // variables outside of functions that belong to one vertex or pixel
+    for var s = _g.globals; s != null && !_failed; s = s.next {
+        s.at = null;
+        if !s.used || !(s.q == Gq.None || s.q == Gq.Varying && _g.stage == 0 || s.q == Gq.Special && glsl_among("gl_Position gl_PointSize gl_FragColor gl_FragData", s.name)) { continue; }
+        let n = _hold(s, false);
+        for e in 0..(s.wide ? 3 : 1) { let at = slice_of(s.at + e * n, n); if s.init != null { _write(at, _x(s.init, e)); } else { _zero(at); } }
+    }
+}
+fn _main() { let f = _g.main; _frame = _Frame { last: _last_of(f) }; if _early(f.body.b, _frame.last) { _frame.lab = _open(0x02); } _list(f.body.b); if _frame.lab > 0 { _shut(); } _gone = false; }
+fn _named(name: str) -> *GSym { for var s = _g.globals; s != null; s = s.next { if s.q == Gq.Special && s.name == name { return s; } } return null; }
+fn _out_f(q: i32, off: i32, x: i32) { _get(q); _ns.data[x].uses++; _emit(x); _b(0x39); _b(3); _u(&_code, off); }
+fn _vertices(stride: i32, out: i32) {            // locals 0: in, 1: out, 2: how many are left
+    let done = _open(0x02); _get(2); _b(0x45); _b(0x0D); _u(&_code, _deep - done); let again = _open(0x03);
+    let mark = _used.len;
+    _globals_begin();
+    for var s = _g.globals; s != null; s = s.next {
+        if s.q != Gq.Attribute || !s.used { continue; }
+        let r = _new(s.t, 0); let c = glsl_cols(s.t); let rows = c > 0 ? c : r.k;
+        for i in 0..r.k { r.c[i] = _temp(_loadf(0, (s.slot + i / rows) * 32 + i % rows * 8)); }
+        s.at = null; for e in 0..3 { _bind(s, r, e); }
+    }
+    _main();
+    let pos = _named("gl_Position"); let size = _named("gl_PointSize");
+    for i in 0..4 { _out_f(1, i * 8, pos.at == null ? _num(0.0) : pos.at[i]); }
+    _out_f(1, 32, size.at == null ? _num(1.0) : size.at[0]);
+    for var s = _g.globals; s != null; s = s.next { if s.q == Gq.Varying && s.slot >= 0 { let k = glsl_comps(_g, s.t, s.n); for i in 0..k { _out_f(1, GLR_VERTEX + (s.slot + i) * 8, s.at == null ? _num(0.0) : s.at[i]); } } }
+    _release(mark);
+    _more_by(0, stride); _more_by(1, out); _more_by(2, -1); _get(2); _b(0x0D); _u(&_code, _deep - again);
+    _shut(); _shut();
+}
+fn _flat(l: i32) -> i32 { return _add(_Op.Temp, -1, -1, -1, _types.data[l] == 0x7F, l); }
+struct _Plane { a: i32, b: i32, c: i32 }         // locals: its value at the beginning of the row, more for each pixel to the right, more one row up (-1: nobody asks)
+fn _plane(tri: i32, off: i32, fy: i32, up: bool) -> _Plane {
+    var p = _Plane { a: _loadf(tri, off), b: _loadf(tri, off + 8), c: _loadf(tri, off + 16) };
+    _emit(_sum(_flat(p.a), _mul(_flat(p.c), _flat(fy)))); _set(p.a);
+    if !up { p.c = -1; }
+    return p;
+}
+fn _here(p: *_Plane, fx: i32, e: i32) -> i32 {   // its value at this pixel, at the next one, at the one above
+    var v = _sum(_flat(p.a), _mul(_flat(p.b), _flat(fx)));
+    if e == 1 { v = _sum(v, _flat(p.b)); } else if e == 2 && p.c >= 0 { v = _sum(v, _flat(p.c)); }
+    return v;
+}
+fn _byte(x: i32) -> i32 { return _un(_TOI, _sum(_mul(_bin(_FMAX, _bin(_FMIN, x, _num(1.0)), _num(0.0)), _num(255.0)), _num(0.5))); }
+fn _pixels(use: *GlslUse) {                      // locals 0: spans, 1: how many are left
+    let done = _open(0x02); _get(1); _b(0x45); _b(0x0D); _u(&_code, _deep - done); let again = _open(0x03);
+    let mark = _used.len; let coord = _named("gl_FragCoord"); let front = _named("gl_FrontFacing"); let point = _named("gl_PointCoord");
+    var wide = false; var smooth = false; var total = 0;
+    for var s = _g.globals; s != null; s = s.next { if s.used && (s.q == Gq.Varying || s == point) { smooth = true; if s.wide { wide = true; } } if s.q == Gq.Varying { total = max(total, s.slot + glsl_comps(_g, s.t, s.n)); } }
+    let x = _loadi(0, 0); let y = _loadi(0, 4); let n = _loadi(0, 8); let tri = _loadi(0, 12); let out = _loadi(0, 16); _mask = use.discards ? _loadi(0, 20) : -1;
+    let fx = _keep_local(false); let fy = _keep_local(false); _get(x); _b(0xB7); _set(fx); _get(y); _b(0xB7); _set(fy);
+    var w = _Plane {}; var z = _Plane {}; let f = front.used ? _loadi(tri, 0) : -1;
+    if smooth || coord.used { w = _plane(tri, 8, fy, wide || coord.wide); } if coord.used { z = _plane(tri, 32, fy, coord.wide); }
+    var planes: Vec<_Plane>;
+    for var s = _g.globals; s != null; s = s.next {
+        if !s.used || s.q != Gq.Varying && s != point { continue; }
+        if s == point { s.slot = total; } let k = glsl_comps(_g, s.t, s.n);
+        for i in 0..k { planes.push(_plane(tri, GLR_TRI + (s.slot + i) * 24, fy, s.wide)); }
+    }
+    // a row of pixels
+    let row = _open(0x03); let inner = _used.len; _pixel = _open(0x02);
+    _globals_begin();
+    var ws: [3]i32; if smooth { for e in 0..(wide ? 3 : 1) { let r = _one(Gt.Float, _bin(_FDIV, _num(1.0), _here(&w, fx, e))); _settle_r(r); ws[e] = r.c[0]; } }
+    var at = 0;
+    for var s = _g.globals; s != null; s = s.next {
+        if !s.used || s.q != Gq.Varying && s != point { continue; }
+        let k = glsl_comps(_g, s.t, s.n); let r = _new(s.t, s.n);
+        for e in 0..3 { if e == 0 || s.wide { for i in 0..k { r.c[i] = _mul(ws[e], _here(planes.at(at + i), fx, e)); } _settle_r(r); } _bind(s, r, e); }
+        at += k;
+    }
+    planes.free();
+    if coord.used { let r = _new(Gt.Vec4, 0); for e in 0..3 { let q = coord.wide ? e : 0; r.c[0] = _sum(_flat(fx), _num(q == 1 ? 1.5 : 0.5)); r.c[1] = _sum(_flat(fy), _num(q == 2 ? 1.5 : 0.5)); r.c[2] = _here(&z, fx, q); r.c[3] = _here(&w, fx, q); _bind(coord, r, e); } }
+    if front.used { _bind(front, _one(Gt.Bool, _flat(f)), 0); for e in 1..3 { _bind(front, _one(Gt.Bool, _flat(f)), e); } }
+    _main();
+    let c0 = _named("gl_FragColor"); let c1 = _named("gl_FragData"); let c = c0.used ? c0 : c1;
+    var v = _int(0);
+    if c.at != null { v = _byte(c.at[0]); for i in 1..4 { v = _bin(_OR, v, _bin(_SHL, _byte(c.at[i]), _int(i * 8))); } }
+    _get(out); _emit(v); _b(0x36); _b(2); _b(0);
+    if use.discards { _get(_mask); _b(0x41); _b(1); _b(0x36); _b(2); _b(0); }
+    _release(inner); _shut();
+    _more_by(out, 4); if use.discards { _more_by(_mask, 4); }
+    _get(fx); _f64(1.0); _b(0xA0); _set(fx);
+    _more_by(n, -1); _get(n); _b(0x0D); _u(&_code, _deep - row); _shut();
+    _release(mark);
+    _more_by(0, GLR_SPAN); _more_by(1, -1); _get(1); _b(0x0D); _u(&_code, _deep - again);
+    _shut(); _shut();
+}
+fn _app(out: *Vec<u8>, b: []u8) { let n = out.len; out.resize(n + b.len); memcopy(out.data + n, b.ptr, b.len); }
+fn _part(out: *Vec<u8>, id: i32, body: *Vec<u8>) { out.push(id); _u(out, body.len); _app(out, body.items()); body.clear(); }
+// pages: how large the memory of the context is at least; link: see above. false: g.log says why
+fn glsl_module(g: *Glsl, stride: i32, link: *GlslLink, modes: []i32, pages: i32, use: *GlslUse, out: *Vec<u8>) -> bool {
+    _g = g; _failed = false; _link = link; _modes = modes; _nfn = 0; _line = 1; _ns.clear(); _todo.clear(); _code.clear();
+    for var f = g.fns; f != null; f = f.next { f.busy = 0; if g.stage == 1 && f.body != null && !f.ours && _has(f.body, Gs.Discard) { use.discards = true; } }
+    for var s = g.globals; s != null; s = s.next { if s.q == Gq.Special && s.used && s.name == "gl_FragCoord" { use.depth = true; } }
+    _spread();
+    var bodies: Vec<u8>; var b: Vec<u8>;
+    _start_fn(g.stage == 0 ? "iii" : "ii");
+    if g.stage == 0 { _vertices(stride, _stride_out(g)); } else { _pixels(use); }
+    _close_fn(&bodies, g.stage == 0 ? 3 : 2);
+    var i = 0;
+    while i < _todo.len && !_failed { _function_body(_todo.data[i], &bodies); i++; }
+    if !_failed {
+        for c in [0 as u8, 0x61, 0x73, 0x6D, 1, 0, 0, 0] { out.push(c); }
+        _u(&b, 1 + _todo.len); b.push(0x60); _u(&b, g.stage == 0 ? 3 : 2); for q in 0..(g.stage == 0 ? 3 : 2) { b.push(0x7F); } b.push(0);
+        for f in _todo.items() {
+            b.push(0x60); var n = 0; for var p = f.params; p != null; p = p.next { n += glsl_comps(g, p.t, p.n); }
+            _u(&b, n); for var p = f.params; p != null; p = p.next { var v: Vec<u8>; _kinds(p.t, p.n, &v); for w in v.items() { b.push(w != 0 ? 0x7F : 0x7C); } v.free(); }
+            let k = _kinds_of(f.t); _u(&b, k.len); for w in k.items() { b.push(w != 0 ? 0x7F : 0x7C); } k.free();
+        }
+        _part(out, 1, &b);
+        for c in [1 as u8, 1, 'm', 1, 'm', 2, 0] { b.push(c); } _u(&b, pages); _part(out, 2, &b);
+        _u(&b, 1 + _todo.len); for q in 0.._todo.len + 1 { _u(&b, q); } _part(out, 3, &b);
+        for c in [1 as u8, 3, 'r', 'u', 'n', 0, 0] { b.push(c); } _part(out, 7, &b);
+        _u(&b, 1 + _todo.len); _app(&b, bodies.items()); _part(out, 10, &b);
+    }
+    bodies.free(); b.free(); _mem.free(); _held.clear(); _ns.clear();
+    if _ns.cap > 50000 { _ns.free(); } if _code.cap > 200000 { _code.free(); }
+    return !_failed;
+}
+fn _stride_out(g: *Glsl) -> i32 { var n = 0; for var s = g.globals; s != null; s = s.next { if s.q == Gq.Varying && s.slot >= 0 { n = max(n, s.slot + glsl_comps(g, s.t, s.n)); } } return GLR_VERTEX + n * 8; }
+fn _function_body(f: *GFn, out: *Vec<u8>) {      // of a function that is called with numbers
+    var sb: StrBuf; var n = 0; let k = _kinds_of(f.t);
+    for var p = f.params; p != null; p = p.next { var v: Vec<u8>; _kinds(p.t, p.n, &v); for w in v.items() { sb.add_byte(w != 0 ? 'i' : 'f'); n++; } v.free(); }
+    _start_fn(sb.str()); sb.free();
+    var i = 0; let vals = arena_array(&_mem, null as **_R, f.np * 3); var j = 0;
+    for var p = f.params; p != null; p = p.next { let r = _new(p.t, p.n); for c in 0..r.k { r.c[c] = p.written ? _local(i) : _temp(i); i++; } for e in 0..3 { vals[j * 3 + e] = r; } j++; }
+    let wide = f.wide; f.wide = false;
+    let r = _invoke(f, vals, null);
+    f.wide = wide;
+    for c in 0..k.len { _ns.data[r[c]].uses++; } for c in 0..k.len { _emit(r[c]); }
+    k.free();
+    _close_fn(out, n);
+}
