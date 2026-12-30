@@ -50,7 +50,7 @@ window.addEventListener('hashchange', function () { // another address in the sa
 function go() { window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: /[?&]small(&|$)/.test(window.location.search) ? 67108864 : Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
-  system: system, net: require('./net.js').create({ relay: !visit && info.relay || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
+  system: system, net: require('./net.js').create({ relay: !visit && (info.relay || (app.native ? { line: app.line } : null)) || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
   outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire,
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
 }); }

@@ -307,7 +307,7 @@ function start(cfg) {
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement, inside = !!(cfg.app && cfg.app.native);      // inside: the Android app around us, always in the whole screen
   if (cfg.app) { cfg.app.changed = look; cfg.app.back = function () { if (off) { off(); return; } send(1, 27, 0, 0); send(2, 27, 0, 0); }; if (inside) sound.unlock(); } // its back button is Escape, and it lets sound begin without a tap
-  function look() { if (machine) machine.look = (cfg.app && !cfg.visit ? cfg.app.bits() : 0) | (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit && !inside ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
+  function look() { if (machine) machine.look = (cfg.app && !cfg.visit ? cfg.app.bits() : 0) | (cfg.net && cfg.net.outside ? 1024 : 0) | (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit && !inside ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
   function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved, 6 offer to install Lantern as an app
     var r = null;
     if (cfg.visit && what !== 2 && what !== 3) return; // a visit asks for nothing but the keyboard

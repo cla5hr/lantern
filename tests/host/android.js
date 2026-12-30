@@ -93,8 +93,8 @@ function Phone(dex, sdk, assets, seed) { // assets: {name: bytes}
     kick();
   }
   this.pass = async function (ms) { // so much time goes by, and everything that was waiting for it wakes up in its order
-    var end = self.now + BigInt(ms), n, i; for (i = 0; i < 3; i++) await wait(1);
-    for (; ;) { n = self.naps.map(function (x) { return x.at; }).concat(self.queue.map(function (x) { return x.at; })).reduce(function (a, b) { return a < b ? a : b; }, end); if (n > end) n = end; if (n > self.now) self.now = n; self.naps.filter(function (x) { return x.at <= self.now; }).forEach(function (x) { x.wake(); }); kick(); for (i = 0; i < 3; i++) await wait(1); if (self.now >= end && !self.naps.some(function (x) { return x.at <= end; })) return; }
+    var end = self.now + BigInt(ms), n, i; await wait(1); for (i = 0; i < 6; i++) await tick();
+    for (; ;) { n = self.naps.map(function (x) { return x.at; }).concat(self.queue.map(function (x) { return x.at; })).reduce(function (a, b) { return a < b ? a : b; }, end); if (n > end) n = end; if (n > self.now) self.now = n; self.naps.filter(function (x) { return x.at <= self.now; }).forEach(function (x) { x.wake(); }); kick(); await wait(1); for (i = 0; i < 6; i++) await tick(); if (self.now >= end && !self.naps.some(function (x) { return x.at <= end; })) return; }
   };
   function later(r, ms) { var q = { at: self.time() + BigInt(ms), r: r }, i = self.queue.length; while (i && self.queue[i - 1].at > q.at) i--; self.queue.splice(i, 0, q); if (ms && self.live) setTimeout(kick, ms + 1); kick(); return true; }
   CALLS['Handler.<init>'] = function (o, a) { need(a[0] === 'window', 'whose queue'); }; CALLS['Looper.getMainLooper'] = function () { return 'window'; }; CALLS['Handler.post'] = function (o, a) { return later(a[0], 0); }; CALLS['Handler.postDelayed'] = function (o, a) { return later(a[0], Number(a[1])); };
@@ -143,7 +143,7 @@ function Phone(dex, sdk, assets, seed) { // assets: {name: bytes}
   var read1 = CALLS['InputStream.read'], write1 = CALLS['OutputStream.write'];
   CALLS['InputStream.read'] = function (o, a) {
     if (!o.of) return read1(o); var s = o.of, b = a[0]; notHere();
-    return waiting(s, 'bytes', function () { if (s.closed || s.raw && s.raw.closed) throw broken('Socket closed'); var n = Math.min(b.length, s.node.readableLength, s.raw ? 16384 : b.length), d; if (n) { d = s.node.read(n); view(b, 0, n).set(d); return n; } if (s.bad) throw broken('Software caused connection abort'); return s.ended ? -1 : undefined; }, s.timeout, function () { throw thrown('Ljava/net/SocketTimeoutException;', 'Read timed out'); });
+    return waiting(s, 'bytes', function () { if (s.closed || s.raw && s.raw.closed) throw broken('Socket closed'); var n = Math.min(b.length, s.node.readableLength, s.raw ? 16384 : b.length), d; if (n) { d = s.node.read(n); view(b, 0, n).set(d); return n; } if (s.bad) throw broken('Software caused connection abort'); if (!s.ended) s.node.read(0); return s.ended ? -1 : undefined; }, s.timeout, function () { throw thrown('Ljava/net/SocketTimeoutException;', 'Read timed out'); });
   };
   CALLS['OutputStream.write'] = function (o, a) {
     if (!o.of) return write1(o, a); var s = o.of, done = false, bad = null; notHere(); if (s.closed) throw broken('Socket closed'); need(a[1] >= 0 && a[1] + a[2] <= a[0].length, 'bytes outside');
@@ -183,7 +183,8 @@ Phone.prototype.result = function (q, r, i) { this.on(this.main, 'onActivityResu
 Phone.prototype.choose = function (mode) { var w = this.web(), c = { mode: mode }, r = this.on(w.chrome, 'onShowFileChooser(Landroid/webkit/WebView;Landroid/webkit/ValueCallback;Landroid/webkit/WebChromeClient$FileChooserParams;)Z', [w, c, { mode: mode }]); c.shown = !!r; return c; };
 function page() { var on = {}, w = { location: { protocol: 'https:', hostname: APP.HOST, search: '' }, navigator: {}, addEventListener: function (n, f) { on[n] = f; } }, a = APP.create(w); a.ear = function (e) { on.message(e); }; return a; }
 function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-async function until(f) { for (var i = 0; i < 300 && !f(); i++) await wait(10); return f(); }
+function tick() { return new Promise(function (r) { setImmediate(r); }); }
+async function until(f) { for (var i = 0, end = Date.now() + 3000 * (+process.env.LANTERN_PATIENCE || 1); Date.now() < end && !f(); i++) await (i % 50 < 40 ? tick() : wait(1)); return f(); }
 if (typeof FileReader === 'undefined') { global.FileReader = function () { }; FileReader.prototype.readAsDataURL = function (b) { var s = this; b.arrayBuffer().then(function (d) { if (FileReader.left-- === 0) { s.onerror(); return; } s.result = 'data:;base64,' + Buffer.from(d).toString('base64'); s.onload(); }); }; }
 
 module.exports = { Phone: Phone, page: page, wait: wait, until: until, table: table };
