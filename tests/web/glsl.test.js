@@ -105,4 +105,4 @@ for (start = 0; start < broken.length; start += 300) {
   });
 }
 console.log(fails ? fails + ' FAILED' : 'glsl: ' + checks + ' checks, ' + good + ' results of ' + many + ' random programs alike (' + skipped + ' undefined), ' + alike + ' modules alike in Flit, ' + broken.length + ' damaged ones: ' + refused + ' refused, ' + fine + ' still good');
-process.exit(fails ? 1 : 0);
+process.exitCode = fails ? 1 : 0;

@@ -30,5 +30,5 @@ require('../../tools/build.js').build({ programs: true, quiet: true, tolerant: t
       if (h.halted) check('halted', h.output.slice(-10).join('\n'), '');
     } catch (e) { bad++; console.log('FAIL ' + s[0] + ': ' + e.message + '\n' + h.output.slice(-12).join('\n')); }
   });
-  console.log('demos: ' + good + ' passed, ' + bad + ' failed'); process.exit(bad ? 1 : 0);
+  console.log('demos: ' + good + ' passed, ' + bad + ' failed'); process.exitCode = bad ? 1 : 0;
 });

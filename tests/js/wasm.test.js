@@ -78,4 +78,4 @@ ends.push(wat('var m = new WebAssembly.Module(wat`(module (memory 1000))`), l = 
   fs.unlinkSync(path.join(ROOT, file)); words.push(held + ' of ' + tried + ' endless ones stopped');
 })();
 console.log('js wasm: ' + words.join(', ') + '; ' + bad + ' failures, ' + ((Date.now() - t0) / 1000).toFixed(0) + ' s');
-process.exit(bad ? 1 : 0);
+process.exitCode = bad ? 1 : 0;
