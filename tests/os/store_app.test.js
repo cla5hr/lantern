@@ -37,6 +37,7 @@ function text(p) { return t.file('/home/.programs/' + p); }
   at(80, 134); await X.rest(300); X.tried.then('keep'); await X.rest(2500); t.shot('kept'); t.check('kept from the visit', text('gift/got.txt'), /^friend 7 /); t.check('and not started', X.out(/gift 7 runs/), 0); at(70, 134); await X.rest(500); t.check('until the user does', X.out(/gift 7 runs/), 1); t.h.key('F4', 4); t.wait(300);
   await X.drop('odd.pack', X.pack('gift', 'A gift', 7, 'Games').subarray(0, 200)); t.shot('damaged'); await X.drop('gift 2.pack', X.pack('gift', 'A gift', 8, 'Games'));
   at(335, 134); await X.rest(200); t.shot('ask'); t.key('Escape'); await X.rest(300); t.check('Keep is asked, and can be left', text('gift/got.txt'), /^friend 7 /); at(335, 134); t.key('Tab'); t.key('Enter'); await X.rest(2500); t.check('or done', text('gift/got.txt'), /^friend 8 /);
+  await X.drop('gift 3.pack', X.pack('gift', 'A gift', 9, 'Games')); at(80, 134); await X.rest(400); X.tried.then('keep'); await X.rest(2500); t.shot('instead'); t.check('kept from the visit in the place of another one: that is said and asked first', text('gift/got.txt'), /^friend 8 /); t.key('Tab'); t.key('Enter'); await X.rest(2500); t.check('and then done', text('gift/got.txt'), /^friend 9 /);
   await X.drop('paint.pack', X.pack('fake', 'paint', 1, 'Games')); at(335, 134); t.key('Tab'); t.key('Enter'); await X.rest(1500); t.shot('name'); t.check('one with the name of a program of the system', text('fake/got.txt'), null);
   t.done();
 })();

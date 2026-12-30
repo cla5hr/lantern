@@ -2,7 +2,7 @@
 // Sound made of samples: 16 streams, each a queue of numbers that is played at its own rate (ports 0x64 to 0x69).
 // Where nothing can be heard (Node, or a page that nobody has clicked yet) time passes all the same, so that programs
 // behave alike. Conservative JavaScript: it is part of the page. `tape`, a list, keeps what was played, for tests.
-var N = 16, LONGEST = 30; // seconds that may wait in a stream
+var N = 16, LONGEST = 30, ONCE = 120; // seconds that may wait in a stream, and that may come at once: one byte of a slow stream becomes 192 or more here
 function Samples(now) { this.now = now; this.ctx = null; this.tape = null; this.asleep = false; this.reset(); }
 var P = Samples.prototype;
 P.reset = function () { var i; if (this.s) for (i = 0; i < N; i++) this.drop(i); this.s = []; for (i = 0; i < N; i++) this.s.push({ rate: 8000, kind: 0, vol: 255, pan: 128, end: 0, at: 0, pos: 0, last: [0, 0], src: [], gain: null, side: null }); };
@@ -29,7 +29,7 @@ P.left = function (i) { // frames that still wait
 };
 P.write = function (i, b) { // → bytes taken: all or nothing
   var s = this.s[i], size = s.kind === 2 ? 4 : s.kind === 1 ? 2 : 1, n = Math.floor(b.length / size), t = this.now();
-  if (!n || this.left(i) > LONGEST * s.rate) return 0;
+  if (!n || n > ONCE * s.rate || this.left(i) > LONGEST * s.rate) return 0;
   s.end = Math.max(s.end, t);
   if (this.tape) this.tape.push({ stream: i, at: s.end, rate: s.rate, kind: s.kind, vol: s.vol, pan: s.pan, data: new Uint8Array(b) });
   s.end += n / s.rate * 1000;

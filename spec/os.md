@@ -42,7 +42,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x64 | R, W | sound from samples: how many streams there are (16); writing chooses the one for the next five |
 | 0x65 | W | opens it: rate in Hz (1000–96000) \| kind << 24; kind 0 bytes (128 = silence), 1 sixteen bits, 2 sixteen bits, left and right. What waited is forgotten |
 | 0x66 | W | volume 0–255 \| place << 8 (0 left, 128 middle, 255 right); at once, for what is waiting too |
-| 0x67 | W, R | address of `{ptr, bytes}`: these samples are played after those that wait already. Then reading tells how many bytes were taken: all, or 0 when 30 seconds are waiting |
+| 0x67 | W, R | address of `{ptr, bytes}`: these samples are played after those that wait already. Then reading tells how many bytes were taken: all, or 0 when 30 seconds are waiting or more than two minutes come at once |
 | 0x68 | R, W | how many samples (pairs for kind 2) still wait; writing anything forgets them |
 | 0x90 | R, W | one of the pages that the browser outside can show in a window of ours (started by the helper in `relay/`), chosen with 0x92: length of its name, 0 = none; writing an address copies the name there |
 | 0x92 | R, W | how many such pages there are; writing a number, from 0, chooses the one for 0x90 |
@@ -452,7 +452,7 @@ the page, and the new one gets fresh memory, never the old one's. Its disk is no
 `lantern-home-aside`), and only when it is there the new one takes its place, in one transaction; if the power fails anywhere between, one's own is still there or on the shelf. The shelf has two places, and "Bring back the one from before" changes the two. (`host/carry.js`)
 
 **From Lantern to Lantern** it goes through the page's own channel, `carry`, which programs can neither open nor see. Messages: 0 OFFER (bytes without the system, bytes of the system, its check sum, when) 1 TAKE (1: that system is here) 2 NO 3 SIZE 4 PIECE 5 END (check sum)
-6 STOP 7 HAVE. The other side is asked first, and again when it has arrived; who said no is not asked again for a minute, and more than was offered is not taken.
+6 STOP 7 HAVE. The other side is asked first, and again when it has arrived; who said no, or saw an offer taken back three times, is not asked again for a minute, and more than was offered is not taken.
 
 **Turned back** (`host/rewind.js`, only with the translator). About every two seconds in which something was done, the page keeps a moment: a sum of each page tells which have changed, and only those are copied; pages and pieces of the disk that are the same are shared by all
 moments that have them. At rest there is nothing to do. Older moments stand further apart. They may take 128 MB of the browser's memory, 48 on a device with 4 GB, 64 on a phone with more, and with less there are none. Going back puts pages and disk where they differ, throws away

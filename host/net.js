@@ -37,13 +37,14 @@ function fromUtf8(b) {
 function latin1(b, from, to) { var s = [], i; for (i = from; i < to; i++) s.push(String.fromCharCode(b[i])); return s.join(''); }
 
 // ---- files ---------------------------------------------------------------------------------------
-// The system disk image as made by tools/build.js: 16-byte head, 32-byte entries, names, data.
+// The system disk image as made by tools/build.js: 16-byte head, 32-byte entries, names, data. A frozen computer may bring its own, with anything in it: what makes no sense
+// is left out, and all the names together have a limit.
 function archive(disk) {
-  var dv = new DataView(disk.buffer, disk.byteOffset, disk.length), n = dv.getUint32(4, true), names = 16 + n * 32, paths = [], index = {}, list = [], i, o, parent, name;
-  for (i = 0; i < n; i++) {
-    o = 16 + i * 32; parent = dv.getInt32(o, true);
+  var dv = new DataView(disk.buffer, disk.byteOffset, disk.length), n = disk.length < 16 ? 0 : Math.min(dv.getUint32(4, true), disk.length - 16 >>> 5), names = 16 + n * 32, paths = [], index = {}, list = [], all = 0, i, o, parent, name;
+  for (i = 0; i < n && all < 4194304; i++) {
+    o = 16 + i * 32; parent = dv.getInt32(o, true); if (parent >= i || dv.getUint32(o + 8, true) > 255) { paths[i] = ''; continue; }
     name = latin1(disk, names + dv.getUint32(o + 4, true), names + dv.getUint32(o + 4, true) + dv.getUint32(o + 8, true));
-    paths[i] = (parent < 0 ? '' : paths[parent] + '/') + name;
+    paths[i] = (parent < 0 ? '' : paths[parent] + '/') + name; all += paths[i].length;
     if (paths[i].slice(0, 4) !== 'web/') continue;
     index['/' + paths[i].slice(4)] = dv.getUint32(o + 12, true) === 2 ? null : [dv.getUint32(o + 16, true), dv.getUint32(o + 20, true)];
     list.push('/' + paths[i].slice(4));
@@ -119,7 +120,7 @@ function create(cfg) {
     now: cfg.now || function () { return new Date(); }, random: function () { return Math.random(); },
     // Fills {{name}} in a text and <!--#include file--> from the same host.
     fill: function (host, t, vals) {
-      t = t.replace(/<!--#include ([\w.\/-]+)-->/g, function (m, f) { var x = text('/' + host + '/' + f); return x === null ? '' : x; });
+      var room = 4194304; t = t.replace(/<!--#include ([\w.\/-]+)-->/g, function (m, f) { var x = room > 0 ? text('/' + host + '/' + f) : null; room -= x === null ? 0 : x.length; return x === null ? '' : x; });
       return t.replace(/\{\{(\w+)\}\}/g, function (m, k) { return vals && vals.hasOwnProperty(k) ? vals[k] : m; });
     }
   };

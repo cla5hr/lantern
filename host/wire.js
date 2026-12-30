@@ -512,6 +512,7 @@ function create(cfg) {
   W.close = function (c) { if (!ours(c)) of(c).close(at(c)); };
   W.closeAll = function () { W.quiet(); for (var c = 0; c < PEOPLE * CHANNELS; c++) W.close(c); };
   W.name = function (c) { return ours(c) ? '' : of(c).name(at(c)); };
+  W.pages = ours;                                         // is it the page's own? The machine asks this before it uses the four below, which the page uses, too
   W.peer = function (c) { return of(c).peer(at(c)); };
   W.send = function (c, b) { return of(c).send(at(c), b); };
   W.next = function (c) { return of(c).next(at(c)); };

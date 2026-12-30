@@ -76,8 +76,8 @@ P.join = function (wire) {
   if (this.wires.length) { for (i = 0; i < 40; i++) if (this.wires[i]) wire.reopen(i, this.wires[i]); this.wires = []; wire.onNews(-1); }
 };
 P.time = function () { return this.o.now() - this.t0; };
-// Memory as the machine names it; empty if not all of it is there.
-P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
+// Memory as the machine names it; empty if not all of it is there. Much of it takes time that no instruction pays for: then the slice ends, and run() looks at the clock.
+P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); if (n > 4096) this.cpu.stop = true; return this.cpu.U8.subarray(a, a + n); };
 P.put = function (addr, data) { var to = this.bytes(addr, data.length); if (to.length === data.length) to.set(data); };
 P.portIn = function (p) {
   var c;
@@ -136,7 +136,7 @@ P.portOut = function (p, v) {
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
     case 0x22: this.fb = v; this.fbw = this.width; this.fbh = this.height; if (this.o.onFrameBuffer) this.o.onFrameBuffer.call(this, v, this.width, this.height); return;
     case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
-    case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
+    case 0x24: this.cpu.stop = true; if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
     case 0x25: this.shape = v; if (this.o.onCursor) this.o.onCursor(v); return;
     case 0x26: if (this.o.onScreen && !((v === 1 || v === 6) && this.helped())) this.o.onScreen(v); return;
     case 0x40: this.disk = v; return;
@@ -144,7 +144,7 @@ P.portOut = function (p, v) {
     case 0x42: this.addr = v; return;
     case 0x43: this.count = v; return;
     case 0x44:
-      this.status = 1;
+      this.status = 1; if (this.count > 8) this.cpu.stop = true;
       if (v === 3) { if (this.disk === 1) this.o.user.flush(); this.status = 0; return; }
       a = (this.addr - B) >>> 0;
       if (this.count < 0 || this.sector < 0 || a + this.count * 512 > this.cpu.ram) return;
@@ -164,7 +164,7 @@ P.portOut = function (p, v) {
       this.conns[s] = this.o.net && !(this.far[s] && this.helped()) ? this.o.net.open(host, d[a + 2], d[a + 3], function () { self.news |= 1 << s; self.cpu.pending |= 8; if (self.o.onWake) self.o.onWake(); }) : null;
       return;
     case 0x53: this.netBuf = v; return;
-    case 0x54: c = this.conns[this.slot]; if (c && this.far[this.slot] && this.helped()) { c.close(); c = this.conns[this.slot] = null; } this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
+    case 0x54: this.cpu.stop = true; c = this.conns[this.slot]; if (c && this.far[this.slot] && this.helped()) { c.close(); c = this.conns[this.slot] = null; } this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
     case 0x56: c = this.conns[this.slot]; this.netGot = 0; if (c) { d = c.recv(v); this.put(this.netBuf, d); this.netGot = d.length; } return;
     case 0x58: c = this.conns[this.slot]; if (c) c.close(); this.conns[this.slot] = null; return;
     case 0x60: this.voice = v & 3; return;
@@ -174,7 +174,7 @@ P.portOut = function (p, v) {
     case 0x64: this.stream = v & 15; return;
     case 0x65: this.pcm.open(this.stream, v & 0xffffff, v >>> 24 & 3); return;
     case 0x66: this.pcm.level(this.stream, v & 255, v >>> 8 & 255); return;
-    case 0x67: a = (v - B) >> 2; d = this.cpu.M32; this.took = this.pcm.write(this.stream, this.bytes(d[a], d[a + 1])); return;
+    case 0x67: this.cpu.stop = true; a = (v - B) >> 2; d = this.cpu.M32; this.took = this.pcm.write(this.stream, this.bytes(d[a], d[a + 1])); return;
     case 0x68: this.pcm.drop(this.stream); return;
     case 0x71: if (this.clip) this.put(v, this.clip); return;
     case 0x72: if (this.o.onClip && !this.helped()) this.o.onClip(this.block(v)); return;
@@ -183,7 +183,7 @@ P.portOut = function (p, v) {
       a = (v - B) >> 2; d = this.cpu.M32; c = this.hatch[0]; if (!c || !c.data) return;
       this.put(d[a], c.data.subarray(d[a + 1], d[a + 1] + d[a + 2])); return;
     case 0x86: this.hatch.shift(); return;
-    case 0x87: this.parcel = [this.block(v)]; return;
+    case 0x87: this.parcel = this.o.onFile ? [this.block(v)] : null; return;
     case 0x88: if (this.parcel) this.parcel.push(this.block(v)); return;
     case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile && !this.helped()) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
     case 0x8a: if (this.o.onAsk && !this.helped()) this.o.onAsk(v); return;
@@ -261,7 +261,7 @@ P.wireOut = function (p, v) {
   else if (p === 0xb1) this.wireGot = this.helped() ? -6 : w.take(new TextDecoder().decode(this.block(v)));
   else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
   else if (p === 0xb5) this.wireGot = w.open(String.fromCharCode.apply(null, this.block(v).subarray(0, 40)), d[a + 2]);
-  else if (p === 0xb6) this.wireAt = v & 63;
+  else if (p === 0xb6) this.wireAt = w.pages && w.pages(v & 63) ? 63 : v & 63;
   else if (p === 0xb7) { this.wireGot = -1; if (w.next(this.wireAt) >= 0 && w.next(this.wireAt) <= d[a + 1]) { b = w.recv(this.wireAt); this.put(d[a], b); this.wireGot = b.length; } }
   else if (p === 0xb8) this.wireGot = w.send(this.wireAt, this.block(v));
   else if (p === 0xba) { b = w.who(d[a]); d[a + 1] = b[0]; d[a + 2] = b[1]; d[a + 3] = b[2]; d[a + 4] = b[3]; d[a + 5] = b[4]; }
