@@ -12,6 +12,7 @@ function answer(q, r) {
     else if (q.url === '/big.txt') { r.setHeader('Content-Type', 'text/plain'); r.end(BIG); }
     else if (q.url === '/cut') { r.setHeader('Content-Length', '5000'); r.write('<title>Cut</title><p>the beginning'); setTimeout(function () { q.socket.destroy(); }, 100); }
     else if (q.url === '/send') { r.setHeader('Content-Type', 'text/html'); r.end('<title>Send</title><form method=post action=/much><input type=hidden name=w id=w></form><script>document.getElementById("w").value = new Array(2000001).join("m"); document.forms[0].submit()</script>'); }
+    else if (q.url === '/ask') { r.setHeader('Content-Type', 'text/html'); r.end('<title>Ask</title><p id=a>asking</p><script>fetch("/big.txt").then(function (r) { return r.text(); }).then(function (t) { document.getElementById("a").textContent = t.length + " letters fetched"; });</script>'); }
     else if (q.url === '/much') r.end(body.length + ' bytes arrived');
     else { r.setHeader('Content-Type', 'text/html'); r.end('<title>Out there</title><link rel=stylesheet href=/style.css><h1>A page from outside</h1><p>' + q.method + ' ' + (q.socket.encrypted ? 'secretly' : 'openly') + ' ' + body + '<form method=post action=/sent><input name=w value="hello out there" autofocus></form>'); }
   });
@@ -38,6 +39,7 @@ plain.listen(0, '127.0.0.1', function () { safe.listen(0, '127.0.0.1', function 
       if (args.indexOf('--shot') >= 0) h.shot(args[args.indexOf('--shot') + 1]);
       await key('Tab'); await key('Enter'); await until(function () { return seen.indexOf('POST /sent site.test') >= 0; }); await says('a form goes out', /POST openly w=hello\+out\+there/);
       await go('https://safe.test/'); await says('with TLS', /GET secretly/); check('checked by name', p.shook.host + ' ' + p.shook.names, 'safe.test HTTPS');
+      await go('site.test/ask', 900); await says('fetch() of a page', new RegExp(BIG.length + ' letters fetched'));
       await go('site.test/cut', 900); await says('a connection that breaks', /the beginning/);
       await go('site.test/send', 600); await until(function () { return seen.indexOf('POST /much site.test') >= 0; }, 20000); await says('two megabytes go out by themselves', /2000002 bytes arrived/);
       await go('site.test/big.txt', 1500); await says('a long text, whole', /^line 0 of[\s\S]*line 59999 of a very long text file\s*$/, 15000);
