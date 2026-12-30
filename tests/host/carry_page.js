@@ -72,6 +72,9 @@ async function story() {
 
   // ---- a second tab ----
   k = b.open(SITE); await ready(k); await H.wait(600); await drop(k, 'x.lantern', f); await press(k, /^Go on with it/); await H.until(function () { return k.el('visit') && m(k); }, 15000); await rest(k); await press(k, /^(Make it mine|Mine)/); check('not in a tab that doesn\'t save', /only that one saves/.test(text(k)), text(k)); k.close();
+  // no memory for a second machine: back to one's own, just as it was
+  look = screen(u); k = WebAssembly.Memory; i = 3; WebAssembly.Memory = function (o) { if (i-- > 0) throw new RangeError('no memory'); return new k(o); }; await drop(u, 'x.lantern', f); await press(u, /^Go on with it/); await there(u, /can’t go on/); WebAssembly.Memory = k; await rest(u); await H.wait(300);
+  check('no memory: it says so, and one\'s own goes on', /not enough memory/.test(text(u)) && u.el('visit') === null && m(u).on && m(u).portIn(0x89) === 1 && screen(u) === look, [text(u), i, screen(u) === look]); await press(u, /^OK/);
   // files that are of no use
   f = f.slice(); f[F.look(f).parts.memory.at + 5000] ^= 4; await drop(u, 'x.lantern', f.subarray(0, 5000)); check('cut', /did not arrive whole/.test(text(u)), text(u)); await press(u, /^OK/); await drop(u, 'x.lantern', f); await press(u, /^Go on with it/); await there(u, /can’t go on/); check('damaged: one\'s own has not even noticed', /damaged/.test(text(u)) && u.el('visit') === null && m(u).on, text(u)); await press(u, /^OK/);
   f[10]++; await drop(u, 'x.lantern', f); check('from a newer one', /newer Lantern/.test(text(u)), text(u)); await press(u, /^Put the file/); await H.until(function () { return files(b)['/home/Downloads/x.lantern']; }, 10000); check('it can lie among the files all the same', files(b)['/home/Downloads/x.lantern'] && files(b)['/home/Downloads/x.lantern'].length === f.length);
