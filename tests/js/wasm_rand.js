@@ -86,7 +86,7 @@ exports.make = function (seed, size) {
         default: if (t === 'i32') return r(2) ? [0x3F, 0] : r(3) ? [0xD2].concat(u(pick(funcs.map(function (f, i) { return i; }))), [0xD1]) : expr('i32', d - 1).concat([0x41, 1], OPS['i32.and'], [0x40, 0]); return constant(t);
       }
     }
-    function junk() { var n = r(4), o = []; for (var i = 0; i < n; i++) o = o.concat([[0x1A], [0x6A, 0x1A], [0x00], [0x41, 5, 0x1A], [0x02, 0x40, 0x0B], [0x04, 0x40, 0x05, 0x0B], [0x42, 7, 0x42, 9, 0x7C, 0x1A], [0x0D, 0], [0x20, 0, 0x1A]][r(locals.length ? 9 : 8)]); return n && r(2) ? o : []; }
+    function junk() { var n = r(4), o = []; for (var i = 0; i < n; i++) o = o.concat([[0x1A], [0x6A, 0x1A], [0x00], [0x41, 5, 0x1A], [0x02, 0x40, 0x0B], [0x04, 0x40, 0x05, 0x0B], [0x42, 7, 0x42, 9, 0x7C, 0x1A], [0x0D, 0, 0x0C, 0], [0x20, 0, 0x1A]][r(locals.length ? 9 : 8)]); return n && r(2) ? o : []; }
     function stmts(n, d) { var o = []; for (var i = r(n + 1); i > 0; i--) o = o.concat(stmt(d)); return o; }
     function results(l, d) { var o = []; l.forEach(function (t) { o = o.concat(expr(t, d)); }); return o; }
     function stmt(d) {
@@ -101,8 +101,11 @@ exports.make = function (seed, size) {
         case 10: case 11: labels.push([]); o = [0x02, 0x40].concat(stmts(2, d - 1), expr('i32', 2), [0x0D, 0], stmts(2, d - 1), [0x0B]); labels.pop(); return o;
         case 12: case 13: case 14: { // a loop with a counter that nobody else touches
           if (labels.length > 4 || rounds.length > 1) return [];
-          x = locals.length; locals.push('i32'); rounds.push(x); labels.push(null);
-          o = [0x41, 0, 0x21].concat(u(x), [0x03, 0x40], stmts(4, d - 1), [0x20], u(x), [0x41, 1, 0x6A, 0x22], u(x), [0x41], s(1 + r(rounds.length > 1 ? 4 : 12)), OPS['i32.lt_s'], [0x0D, 0], [0x0B]); labels.pop(); rounds.pop(); return o;
+          x = locals.length; locals.push('i32'); rounds.push(x); var turns = [0x41].concat(s(1 + r(rounds.length > 1 ? 4 : 12))), up = [0x20].concat(u(x), [0x41, 1, 0x6A, 0x22], u(x));
+          if (r(3)) { labels.push(null); o = [0x41, 0, 0x21].concat(u(x), [0x03, 0x40], stmts(4, d - 1), up, turns, OPS['i32.lt_s'], [0x0D, 0], [0x0B]); labels.pop(); } else { // the test in the middle, back with a plain jump
+            labels.push([], null); o = [0x41, 0, 0x21].concat(u(x), [0x02, 0x40, 0x03, 0x40], stmts(2, d - 1), up, turns, OPS['i32.gt_s'], [0x0D, 1], stmts(2, d - 1), [0x0C, 0], junk(), [0x0B, 0x0B]); labels.pop(); labels.pop();
+          }
+          rounds.pop(); return o;
         }
         case 15: { // a jump somewhere, perhaps with values
           x = r(labels.length); t = labels[labels.length - 1 - x]; if (t === null) return [];
