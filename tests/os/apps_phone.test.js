@@ -13,6 +13,9 @@ t.key('Escape'); t.wait(300);
 open('settings'); t.shot('settings'); t.check('a window fills the small screen', full(), true);
 t.h.move(350, 500); t.wait(100); t.check('a finger can move the wallpapers', shape >> 8, 1); t.h.move(60, 600); t.wait(100); t.check('and nothing beside them', shape >> 8, 0);
 var before = []; for (var y = 60; y < 700; y += 7) before.push(t.h.pixel(350, y)); t.h.m.send(6, 350, 500, 150); t.wait(300); var after = []; for (y = 60; y < 700; y += 7) after.push(t.h.pixel(350, y)); t.check('they move', before.join() !== after.join(), true);
+// all of Settings is within reach: what was beside something on a wide window lies below it here
+t.h.click(64, 144); t.wait(500); t.shot('date'); t.h.click(390, 250); t.wait(500); t.check('12 hours can be chosen', t.setting('clock'), '12'); t.h.click(270, 250); t.wait(500); t.check('and 24 again', t.setting('clock'), '24');
+var asked = 0; o.onAsk = function () { asked++; }; t.h.click(64, 228); t.wait(500); t.shot('storage'); t.h.click(290, 473); t.wait(500); t.check('a copy can be brought back', asked, 1);
 t.h.click(480 - 6, 6); t.wait(400); t.check('the corner closes it', full(), false);
 open('neap'); t.shot('neap'); t.check('Neap makes its keys', [keys(), inside()], ['256,257,120,32', true]);
 t.h.click(58, 794); t.wait(400); t.check('not while the launcher is in front', pads.length, 0); t.key('Escape'); t.wait(300); t.check('and again afterwards', pads.length, 4);

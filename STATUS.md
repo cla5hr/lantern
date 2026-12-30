@@ -16,7 +16,8 @@ Updated 2026-12-30.
 - **Roads of one's own** in Switchback (`apps/switchback/shop.tlw`, `mend.tlw`, `plan.tlw`): drawn, tried out by the game's drivers, sent as a link, raced together. Races between 1.3 and 1.4 are refused with a message.
 - **The Android app** has lines to the internet of its own, so that Moth reaches real pages without the helper. **No Android has seen this yet**, only the stand-in (`docs/phone.md` has a list for the first real phone).
 - Found while joining: keys were lost on the page with the roads while a road was being built (also in 1.3); words of a menu stayed lit when the pointer left over the title of the window (`tests/os/pointer.test.js` walks through 21 programs now).
-- Not tried: talking and showing the screen between two homes, a real voice, a finger in Writer, Firefox and Safari with 1.4, two people on a road of one's own in real browsers (only in the test).
+- Not tried: talking and showing the screen between two homes, a real voice, a finger in Writer, Firefox and Safari with 1.4.
+- Tried in two real Chrome windows, joined for real: a race on a road that one of them had just drawn (both tables the same), showing the screen of a window of phone size, helping, taking back, stopping.
 
 ## Version 1.3 (30 December): an app, six carts, controllers, search, wastebasket, colours
 - **App** (`docs/phone.md`). The web site can be installed (`tools/site.js`, `phone/sw.js`); in Chrome 159 it counts as installable and starts without a network. The Android app (`tools/apk.js`, `phone/app.smali`, `tools/dex.js`) is made without Android's tools and was
