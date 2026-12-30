@@ -42,6 +42,7 @@ function run(img, opts) {
     if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { if (heapAt + n > B + cpu.ram - 8192 && !join(n)) return 0; f = freed.get(n); if (f && f.length) { p = f.pop(); U8.fill(0, p - B, p - B + n); } else { p = heapAt; heapAt += n; } }
     sizes.set(p, n); if (shadow) shadow.pages(p - B, n, 0xFF); return p;
   }
+  function put(a) { var n = sizes.get(a); sizes.delete(a); if (!freed.has(n)) freed.set(n, []); freed.get(n).push(a); if (shadow) shadow.pages(a - B, n, 0xFE); }
   function file(p) { p = path.posix.resolve(cwd, p); return opts.path ? opts.path(p) : path.resolve(root, '.' + p); }
   function err(e) { return { ENOENT: -1, EEXIST: -3, EISDIR: -5, ENOTDIR: -6, ENOTEMPTY: -7, EPERM: -12, EACCES: -12 }[e.code] || -2; }
   // arguments
@@ -69,7 +70,7 @@ function run(img, opts) {
     if (queue.length) {
       var ev = queue.shift();
       if (typeof ev === 'string') { shot(ev.slice(5)); return nextEvent(out, wait); }
-      if (ev[0] === 'resize') { var w = wins[ev[1]]; w.w = ev[2]; w.h = ev[3]; w.px = get(w.w * w.h * 4); if (shadow) shadow.pages(w.px - B, (w.w * w.h * 4 + 7) & -8, 0); ev = [8, ev[1], ev[2], ev[3], 0, 0, 0, 0]; }
+      if (ev[0] === 'resize') { var w = wins[ev[1]]; w.w = ev[2]; w.h = ev[3]; if (w.old) put(w.old); w.old = w.px; w.px = get(w.w * w.h * 4);      /* the program may still paint into the one before */ if (shadow) shadow.pages(w.px - B, (w.w * w.h * 4 + 7) & -8, 0); ev = [8, ev[1], ev[2], ev[3], 0, 0, 0, 0]; }
       if (ev[0] === 11) simTime += timers;
       for (var i = 0; i < 8; i++) M[(out - B >> 2) + i] = ev[i];
       return 1;
@@ -100,7 +101,7 @@ function run(img, opts) {
         case 2: h = handles[a]; if (a === 1 || a === 2) { writeOut(bytes(b, c), a === 2); v = c; } else if (!h) v = -2; else { fs.writeSync(h.fd, bytes(b, c), 0, c, h.pos); h.pos += c; v = c; } break;
         case 3: h = handles[a]; if (a === 0) { p = stdin.subarray(0, c); copy(p, b); stdin = stdin.subarray(p.length); v = p.length; } else if (!h) v = -2; else { v = fs.readSync(h.fd, U8, b - B, c, h.pos); h.pos += v; } break;
         case 4: v = get(a); break;
-        case 5: if (!sizes.has(a)) { fail('mem_put of an address that is not a block', cpu.pc - 4); return; } p = sizes.get(a); sizes.delete(a); if (!freed.has(p)) freed.set(p, []); freed.get(p).push(a); if (shadow) shadow.pages(a - B, p, 0xFE); break;
+        case 5: if (!sizes.has(a)) { fail('mem_put of an address that is not a block', cpu.pc - 4); return; } put(a); break;
         case 6: v = Math.floor(us() / 1000) + simTime; break;
         case 7: v = us() | 0; break;
         case 8: M[a - B >> 2] = Date.now() / 1000; M[(a - B >> 2) + 1] = -new Date().getTimezoneOffset(); break;
