@@ -171,7 +171,7 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 52 | `win_list(buf, max)` | `WinInfo` records of all framed windows, oldest first → count |
 | 53 | `win_focus(id)` | raise, restore if minimised, and focus |
 | 54 | `win_minimize(id)` | |
-| 55 | `win_move(id, x, y)` | |
+| 55 | `win_move(id, x, y)` | its own, or one of a program that it looks into (106) |
 | 56 | `sys_info(out: *SysInfo)` | memory, load, uptime (`lib/sys_types.tlw`) |
 | 57 | `pipe_mark(handle, value)` | a number kept with a pipe, value -1 only reads it. A terminal puts its size on its pipes (columns \| rows << 16), so 0 = this is no terminal |
 | 58 | `handle_copy(from, to)` | handle `to` becomes the same as `from`; from -1 closes it |
