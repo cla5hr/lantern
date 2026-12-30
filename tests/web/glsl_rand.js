@@ -187,7 +187,7 @@ exports.make = function (seed, size) {
     }
     if (k === 10) {                              // a function that gives something back through its parameters
       var fs = fns.filter(function (q) { return q.out; });
-      if (fs.length) { var f = pick(fs); l = lvalue(f.out); if (l && f.params) { e = expr(f.in_, 2); G.push(ind + f.name + '(' + e[0] + ', ' + l.g + ');'); n = next++; J.push(ind + '{ var A' + n + ' = ' + e[1] + ', p' + n + ' = ' + l.off + ', q' + n + ' = [' + l.k + '].map(function (i) { return i + p' + n + '; }), r' + n + ' = ' + (f.inout ? 'H.sw(' + l.j + ', q' + n + ')' : 'Array(' + T[f.out] + ').fill(0)') + '; ' + f.name + '(A' + n + ', r' + n + '); H.put(' + l.j + ', q' + n + ', r' + n + '); }'); return; } }
+      if (fs.length) { var f = pick(fs); l = lvalue(f.out); if (l && f.params) { e = expr(f.in_, 2); G.push(ind + f.name + '(' + e[0] + ', ' + l.g + ');'); n = next++; J.push(ind + '{ var A' + n + ' = ' + e[1] + ', P' + n + ' = ' + l.off + ', Q' + n + ' = [' + l.k + '].map(function (i) { return i + P' + n + '; }), R' + n + ' = ' + (f.inout ? 'H.sw(' + l.j + ', Q' + n + ')' : 'Array(' + T[f.out] + ').fill(0)') + '; ' + f.name + '(A' + n + ', R' + n + '); H.put(' + l.j + ', Q' + n + ', R' + n + '); }'); return; } }
     }
     declare(type(), ind);
   }
