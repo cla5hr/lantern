@@ -1,0 +1,285 @@
+// look: pause a program and look inside. The debugger on the command line; lib/look.tlw does the work, the Editor shows the same with a mouse.
+import "lib/cli_files.tlw";
+import "lib/look.tlw";
+import "lib/look_code.tlw";
+
+const _HELP = `  go                goes on until the next stop
+  over              carries out this line            (n)
+  into              the same, but goes into a call   (i)
+  out               until this function is over      (o)
+  to 20             goes on until line 20
+  stop 12           sets a stop on line 12; also: stop other.tlw:12, stop main
+  stop 12 if i > 3  one that only counts when this is true
+  stop              lists the stops; stop away 1 takes the first one away
+  vars              the variables here               (v)
+  show p.x + 1      what something is worth          (s)
+  calls             how it came here; call 2 looks at the second one (c)
+  list 30           the text around line 30          (l)
+  end               ends the program and look
+Deeper: code (machine instructions here), one (carries out one of them),
+regs (the registers), memory ADDRESS
+An empty line does the last step again. Ctrl+C holds a program that runs.
+`;
+struct _Text { path: str, text: str, from: Vec<i32> }        // from: where each line begins
+var _texts: Vec<*_Text>;
+var _k: Looker;
+var _main: str;                                   // the file that was named
+var _at: i32;                                     // the frame that is looked at
+var _here: i32; var _here_file: i32 = -1;          // the line that \`list\` goes on from
+var _started: bool;
+var _sp: i32; var _in: *LkFunc;                    // the call that was shown last
+
+fn _say(s: str) { cli_out.add(s); cli_out.add_byte(10); }
+fn _text_of(path: str) -> *_Text {
+    for t in _texts.items() { if t.path == path { return t; } }
+    var err = 0;
+    let t = new _Text; t.path = str_dup(path); t.text = file_read(path, &err);
+    if err < 0 { t.text = ""; }
+    t.from.push(0);
+    for i, c in t.text { if c == 10 { t.from.push(i + 1); } }
+    _texts.push(t);
+    return t;
+}
+fn _line_of(path: str, n: i32) -> str {
+    let t = _text_of(path);
+    if n < 1 || n > t.from.len { return ""; }
+    let a = t.from.get(n - 1); let b = n < t.from.len ? t.from.get(n) - 1 : t.text.len;
+    return t.text[a..b];
+}
+fn _around(path: str, line: i32, before: i32, after: i32) {
+    let t = _text_of(path);
+    if t.text.len == 0 { cli_colour(8); format(&cli_out, "  (", path, " isn't here)\n"); cli_plain(); return; }
+    for n in max(line - before, 1)..=min(line + after, t.from.len) {
+        var stop = false;
+        for &s in _k.stops.items() { if s.path == path && s.real == n && !s.off { stop = true; } }
+        if n == line { cli_bold(); }
+        if stop { cli_colour(9); }
+        cli_out.add(stop ? "o" : " "); if stop { cli_plain(); if n == line { cli_bold(); } }
+        cli_out.add(n == line ? ">" : " "); fmt_pad(&cli_out, n, 4, ' '); format(&cli_out, "  ", _line_of(path, n), "\n");
+        if n == line { cli_plain(); }
+    }
+}
+fn _frame_line(i: i32) {
+    let f = _k.frames.at(i);
+    if f.f == null { format(&cli_out, "at address 0x", hex(f.pc), "\n"); return; }
+    format(&cli_out, "line ", f.line, " of ", f.file >= 0 ? path_name(_k.info.files[f.file].path) : "?", ", in ", lk_name(f.f.name), "\n");
+}
+fn _vars(all: bool) {                             // all: or only those that have changed
+    var v: Vec<LkNode>; var sb: StrBuf; var n = 0;
+    _k.vars(_at, &v);
+    for &x in v.items() {
+        sb.clear(); _k.text(&sb, x.t, x.at, 160);
+        var was = ""; let now = _k.was(_at, x.name, sb.str(), &was);
+        if !all && now == 0 { continue; }
+        n++;
+        if now != 0 { cli_colour(11); }
+        format(&cli_out, "  ", x.name, " = ", sb.str());
+        if now == 1 && was.len < 60 { cli_colour(8); format(&cli_out, "   (was ", was, ")"); }
+        cli_plain(); cli_out.add_byte(10);
+    }
+    if all && n == 0 { _say("  There are no variables here yet."); }
+    v.free(); sb.free();
+}
+fn _machine(n: i32, before: i32) {
+    let h = &_k.h; let pc = _at == 0 ? h.regs[0] : _k.frames.at(_at).pc - 4;
+    let f = _k.func_at(pc - h.code);
+    var at = max(pc - 16, f != null ? h.code + f.at : h.code); var sb: StrBuf;
+    if f != null { at = h.code + f.at; while pc - at > before * 4 { at += 4 * code_size(_k.code_word(at)); } }      // whole instructions
+    for i in 0..n {
+        if at >= h.code + h.code_size { break; }
+        let w = _k.code_word(at);
+        if at == pc { cli_bold(); }
+        format(&cli_out, at == pc ? " >" : "  ", " "); sb.clear();
+        fmt_hex(&sb, at as u32); cli_out.add(sb.str()[2..]); cli_out.add("  "); sb.clear();
+        code_text(&sb, w, at, _k.code_word(at + 4)); cli_pad(&cli_out, sb.str(), 24); sb.clear();
+        code_means(&sb, w, at, _k.code_word(at + 4), _place); cli_plain(); cli_colour(8); format(&cli_out, "  ", sb.str(), "\n"); cli_plain();
+        at += 4 * code_size(w);
+    }
+    sb.free();
+}
+fn _place(sb: *StrBuf, at: i32) -> bool { return _k.place(sb, at); }
+fn _regs() {
+    for i in 0..32 {
+        let r = i == 31 ? 0 : i + 1;                 // pc comes last
+        let v = _k.h.regs[r];
+        cli_out.add("  "); cli_pad(&cli_out, r == 0 ? "pc" : CODE_REGS[r], 4); fmt_hex(&cli_out, v as u32);
+        var t: StrBuf; format(&t, " ", v); cli_pad(&cli_out, t.str(), 13); t.free();
+        if i % 3 == 2 { cli_out.add_byte(10); }
+    }
+    cli_out.add_byte(10);
+    for i in 0..16 { let v = _k.h.floats[i]; if v != 0.0 { format(&cli_out, "  f", i, " ", v, "\n"); } }
+}
+fn _memory(e: str) {
+    var ok = false; var at = 0;
+    var v = _k.value(e, _at);
+    if v.k == Lk.Place { let t = _k.type_(v.t); at = t.k == 'p' || t.k == 's' ? _k.word(v.at) : v.at; } else if v.k == Lk.Num { at = v.v as i32; if v.v > 2147483647.0 { at = (v.v - 4294967296.0) as i32; } } else { _say(v.k == Lk.Bad ? v.s : "that is no address"); return; }
+    var b: [16]u8; at &= -16;
+    for row in 0..8 {
+        cli_out.add("  "); fmt_hex(&cli_out, at as u32); cli_out.add(" ");
+        let there = _k.mem(at, b);
+        if !there { _say(" (not its memory)"); return; }
+        for i in 0..16 { cli_out.add(i == 8 ? "  " : " "); cli_out.add_byte("0123456789abcdef"[b[i] >> 4]); cli_out.add_byte("0123456789abcdef"[b[i] & 15]); }
+        cli_out.add("  ");
+        for c in b { cli_out.add_byte(c >= 32 && c < 127 ? c as i32 : '.'); }
+        cli_out.add_byte(10);
+        at += 16;
+    }
+}
+fn _stop_name(sb: *StrBuf, s: *LkStop) { format(sb, path_name(s.path), " line ", s.real); if s.cond.len > 0 { format(sb, " if ", s.cond); } }
+fn _where(e: str, path: *str, line: *i32) -> bool {        // 12, other.tlw:12 or the name of a function
+    var ok = false;
+    let k = str_rfind_char(e, ':');
+    if k > 0 {
+        *line = parse_int(e[k + 1..], &ok);
+        for &f in _k.info.files { if f.own && (path_name(f.path) == e[..k] || f.path == e[..k]) { *path = f.path; return ok; } }
+        return false;
+    }
+    *line = parse_int(e, &ok); *path = _here_file >= 0 ? _k.info.files[_here_file].path : _main;
+    if ok { return true; }
+    for &f in _k.info.funcs { if f.own && lk_name(f.name) == e && f.rows.len > 0 { *path = _k.info.files[f.file].path; *line = f.line; return true; } }
+    return false;
+}
+fn _stop(e: str) {
+    if e.len == 0 {
+        if _k.stops.len == 0 { _say("There are no stops. stop 12 sets one on line 12."); }
+        for i, &s in _k.stops.items() { var sb: StrBuf; _stop_name(&sb, s); format(&cli_out, "  ", i + 1, "  ", sb.str(), s.off ? "  (off)" : "", "\n"); sb.free(); }
+        return;
+    }
+    if str_starts(e, "away") {
+        var ok = false; let n = parse_int(str_trim(e[4..]), &ok);
+        if e.len == 4 { while _k.stops.len > 0 { _k.stop_away(0); } _say("All stops are gone."); return; }
+        if !ok || n < 1 || n > _k.stops.len { _say("There is no stop of that number."); return; }
+        _k.stop_away(n - 1); _say("It is gone.");
+        return;
+    }
+    let k = str_find(e, " if ", 0); var path = ""; var line = 0;
+    if !_where(str_trim(k < 0 ? e : e[..k]), &path, &line) { _say("Where? Give the number of a line or the name of a function, as in: stop 12"); return; }
+    let s = _k.stop_at(path, line, k < 0 ? "" : str_trim(e[k + 4..]));
+    if s.real == 0 { _k.stop_away(_k.stops.len - 1); _say("Nothing happens on that line or below it."); return; }
+    for i in 0.._k.stops.len - 1 { let o = _k.stops.at(i); if o.path == s.path && o.real == s.real { _k.stop_away(i); _say("(instead of the one that was there)"); break; } }
+    var sb: StrBuf; _stop_name(&sb, _k.stops.last()); format(&cli_out, "Stop ", _k.stops.len, ": ", sb.str(), "\n"); sb.free();
+}
+// After it has stood still again: says where and why. false: it is over.
+fn _arrived(how: How) -> bool {
+    if _k.over { format(&cli_out, "It has ended, with ", proc_wait(_k.pid), ".\n"); return false; }
+    _at = max(_k.own(), 0);
+    let first = !_started; _started = true;
+    if first { return true; }
+    if _k.note.len > 0 { cli_colour(9); format(&cli_out, "The condition of this stop: ", _k.note, "\n"); cli_plain(); }
+    var gave: StrBuf;
+    if _k.gave(&gave) { format(&cli_out, lk_name(_k.came.name), " gave ", gave.str(), "\n"); }
+    gave.free();
+    if _k.h.why == LookWhy.Crash { var b: [1000]u8; cli_colour(9); format(&cli_out, "It has crashed: ", look_words(_k.pid, 0, b), "\n"); cli_plain(); }
+    if how == How.One { _frame_line(0); _machine(3, 0); return true; }
+    if _k.frames.len == 0 { return true; }
+    if _k.own() < 0 { _frame_line(0); return true; }
+    let f = _k.frames.at(_at);
+    if how == How.Go || how == How.To || _at > 0 || f.sp != _sp || f.f != _in { _frame_line(_at); }
+    _sp = f.sp; _in = f.f;
+    _here = f.line; _here_file = f.file;
+    let wide = how == How.Go || _k.h.why == LookWhy.Crash;
+    _around(_k.info.files[f.file].path, f.line, wide ? 2 : 0, wide ? 2 : 0);
+    _vars(_k.h.why == LookWhy.Crash);
+    return true;
+}
+fn _go(how: How) -> bool {
+    if _k.h.why == LookWhy.Crash { _k.go(how); _k.wait(); _say("That was its end."); return false; }
+    cli_flush();
+    _k.go(how);
+    if _k.wait() < 0 { proc_job(0, Job.Interrupted); _k.hold(); _k.wait(); cli_out.add_byte(10); }
+    return _arrived(how);
+}
+fn _read(line: *StrBuf) -> bool {                 // byte by byte: what follows may be for the program
+    line.clear();
+    loop {
+        var b: [1]u8;
+        let n = sys_read(0, b);
+        if n == Err.Again { proc_job(0, Job.Interrupted); println(); line.clear(); return true; }
+        if n <= 0 { return line.len > 0; }
+        if b[0] == 10 { return true; }
+        if b[0] != 13 { line.add_byte(b[0]); }
+    }
+}
+fn _calls() {
+    for i, &f in _k.frames.items() {
+        if i >= 40 { format(&cli_out, "      … and ", _k.frames.len - i, _k.more ? " more, at least\n" : " more\n"); break; }
+        if f.f != null && !f.f.own && i > 0 && str_starts(f.f.name, "rt_") { continue; }
+        cli_out.add(i == _at ? " >" : "  "); fmt_pad(&cli_out, i, 3, ' '); cli_out.add("  ");
+        _frame_line(i);
+    }
+}
+fn main(args: []str) -> i32 {
+    let a = cli_start("look", `look FILE.tlw [words...]   pauses a program and looks inside; also look FILE.lx, look NUMBER (of ps)
+Then type help.`, args, "", "");
+    if a.len == 0 { cli_usage(2); }
+    var ok = false; let pid = parse_int(a[0], &ok);
+    proc_job(0, Job.Own);
+    var r = 0;
+    if ok { r = _k.attach(pid); }
+    else {
+        _main = full_path(a[0]);
+        var path = _main;
+        if !file_exists(path) { cli_error(a[0], Err.NotFound); return cli_end(1); }
+        if !str_ends(path, ".lx") {
+            var to: StrBuf; let n = path_name(path); format(&to, "/tmp/", n[..max(str_rfind_char(n, '.'), 1)], ".lx");
+            let c = str_ends(path, ".c") ? "/sys/bin/cc.lx" : "/sys/bin/tlw.lx";
+            let v: [5]str = ["build", "--look", path, "-o", to.str()];
+            var nul = file_open("/dev/null", 2);
+            let p = proc_spawn(c, v, -1, nul); file_close(nul);
+            if p < 0 { cli_error(c, p); return cli_end(1); }
+            let e = proc_wait(p);
+            if e != 0 { return cli_end(e); }
+            path = to.str();
+        }
+        r = _k.start(path, a[1..], 0, 1);
+    }
+    if r < 0 { cli_error(a[0], r); return cli_end(1); }
+    _k.wait(); _arrived(How.Go);
+    if !_k.known { _say("This program tells no names and lines: it was not made for this. There are addresses, registers and memory."); }
+    else if ok { _arrived(How.Go); }
+    else { format(&cli_out, path_name(_main), " waits before its first line. stop 12 sets a stop on line 12, go starts it, help tells the rest.\n"); }
+    var line: StrBuf; var last: StrBuf;
+    loop {
+        cli_bold(); cli_out.add("look> "); cli_plain(); cli_flush();
+        if !_read(&line) { break; }
+        let empty = str_trim(line.str()).len == 0;
+        let s = str_trim(empty ? last.str() : line.str());
+        if s.len == 0 { continue; }
+        var k = str_find_char(s, ' ', 0); if k < 0 { k = s.len; }
+        let w = s[..k]; let rest = str_trim(s[k..]);
+        var on = true; var step = true;
+        match w {
+            "go", "g" => on = _go(How.Go),
+            "over", "n", "next" => on = _go(How.Over),
+            "into", "i", "step" => on = _go(How.Into),
+            "out", "o" => on = _go(How.Out),
+            "one" => on = _go(How.One),
+            "to" => {
+                var path = ""; var n = 0;
+                if !_where(rest, &path, &n) || _k.places(path, n, &_k.to) == 0 { _say("Where? Give the number of a line, as in: to 20"); } else { on = _go(How.To); }
+            }
+            else => step = false,
+        }
+        if step { if !empty { last.clear(); last.add(s); } if !on { break; } continue; }
+        match w {
+            "stop" => _stop(rest),
+            "vars", "v" => _vars(true),
+            "show", "s", "print" => { var v = _k.value(rest, _at); cli_out.add("  "); _k.show(&cli_out, &v, 1000); cli_out.add_byte(10); }
+            "calls", "c" => _calls(),
+            "call" => { let n = parse_int(rest, &ok); if !ok || n < 0 || n >= _k.frames.len { _say("There is no call of that number; calls lists them."); } else { _at = n; let f = _k.frames.at(n); _frame_line(n); if f.file >= 0 { _here = f.line; _here_file = f.file; _around(_k.info.files[f.file].path, f.line, 2, 2); } } }
+            "list", "l" => {
+                let n = parse_int(rest, &ok); if ok { _here = n; }
+                if _here_file < 0 && !_k.known { _say("There is no text to it."); } else { _around(_here_file < 0 ? _main : _k.info.files[_here_file].path, max(_here, 1), 5, 5); _here += 11; }
+            }
+            "code" => { if _k.frames.len > 0 { _machine(14, 6); } }
+            "regs" => _regs(),
+            "memory", "m" => _memory(rest),
+            "help", "h", "?" => cli_out.add(_HELP),
+            "end", "quit", "q", "exit" => { if ok && pid == _k.pid { _k.end(); _say("Left alone, it goes on."); return cli_end(0); } proc_kill(_k.pid); break; }
+            else => format(&cli_out, "I don't know \"", w, "\". help tells what there is.\n"),
+        }
+    }
+    let code = _k.over ? proc_wait(_k.pid) : 0;
+    _k.end();
+    return cli_end(code);
+}
