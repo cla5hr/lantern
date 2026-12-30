@@ -58,6 +58,34 @@ Canvas: 2D context drawing into `node.image` (made at the canvas' size), includi
 createImageData with typed arrays sharing memory, fillRect, clearRect, strokeRect, fillText, measureText, paths,
 drawImage, globalAlpha, save/restore, transforms.
 
+## WebGL 1 (`moth/gl*.tlw`, `moth/glsl_*.tlw`, `moth/bind_gl.tlw`)
+
+There is no graphics card: Moth draws the triangles itself. Nothing of it runs or takes memory before a page asks for `getContext('webgl')`.
+
+| File | |
+|---|---|
+| `glsl_read.tlw` | GLSL ES 1.00: preprocessor, grammar, types, the rules. Stops at the first mistake: `ERROR: 0:3: ';' : syntax error, ')' expected` |
+| `glsl_code.tlw`, `glsl_ours.glsl` | the checked tree to a WebAssembly module, which Flit checks and translates like one from a stranger. The second file holds sine, powers and looking up textures, in GLSL itself |
+| `gl.tlw` | what a context holds: buffers, textures, framebuffers, programs, memory |
+| `gl_draw.tlw` | vertices, clipping, rows of pixels, depth and stencil, mixing. Explained at its beginning |
+| `bind_gl.tlw` | what scripts see: a table of names with the kinds of their arguments, then one place that does it |
+
+**Why nothing can get out.** A shader is a WebAssembly module whose only memory is that of its context; the addresses in it are checked by Flit. Buffers of vertices, depths and
+the picture lie elsewhere: what goes in is copied, with the ends checked before drawing. A shader that never ends is stopped like a script that never ends.
+
+**There:** the whole interface of WebGL 1 except what is named below; points, lines, triangles with exact edges (a pixel on an edge two triangles share is drawn once); textures from arrays, images, canvases and
+ImageData, all formats and types of the core, cube maps, mipmaps, all wrappings and filters; framebuffers with textures and renderbuffers; depth, stencil, scissor, mixing, culling, polygonOffset;
+errors, info logs, lost and restored contexts; and the extensions `OES_element_index_uint`, `OES_standard_derivatives`, `OES_vertex_array_object`, `ANGLE_instanced_arrays`, `EXT_blend_minmax`,
+`WEBGL_lose_context`, `WEBGL_debug_renderer_info`.
+
+**Not there:** WebGL 2; smooth edges (`antialias` is always false, as the standard allows); compressed textures and textures of floats; pictures from a `<video>`; lines wider than 1;
+a context with `failIfMajorPerformanceCaveat` (there is one: no graphics card). Loops in shaders must have the simple form of the standard's appendix A.
+
+**Limits:** textures up to 4096 on a side, 96 MB for each context, 8 contexts in a page (then the oldest is lost), 16 attributes, 8 varyings, 8 texture units. A shader that becomes too large is refused with a message.
+
+Tests: `tests/web/glsl.test.js` (random shaders against the same in JavaScript, and the modules in Flit against Node), `tests/web/gl.test.js` (pictures against a slow, obvious way to draw them; random calls),
+`tests/web/demos.test.js` (the Playground's pages). `node tests/web/gl_speed.js` measures.
+
 ## Order of a page load
 
 1. `page_open` requests the document. When the first response arrives the old page's `beforeunload`-free teardown runs

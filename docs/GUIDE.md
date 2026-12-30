@@ -192,7 +192,9 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
 * **Six people at most,** and the browser of whoever invited passes everything on: that person could read it with a changed Lantern, and when they leave, all are apart. Bluster and Chess are for two; Switchback is for up to six,
   and whoever invited opens the race, chooses the road and starts it. A tab in the background is slowed down by the browser: files then take longer, a match waits, and in a race the moth steers for you.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
-  has. No video, WebGL, WebAssembly, service workers or fonts from the net.
+  has. No video, service workers or fonts from the net.
+* **WebAssembly and WebGL** work in Moth (try the lantern and the race at `playground.example`), but there is no graphics card behind them: Moth works out every pixel by itself. Small scenes turn smoothly;
+  a big game made for a graphics card will be very slow or run out of memory. WebGL 2 is missing.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
   drawn; anything else shows as a box with its number. The editor shows Arabic and Hebrew in the order they are stored.
 * **Security of Moth:** same-origin rules, cookie rules and certificate checks are there and were tested against hostile pages, but not the
