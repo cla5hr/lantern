@@ -12,6 +12,7 @@ import "lib/glyph.tlw";
 import "os/fs.tlw";
 import "os/wm.tlw";
 import "os/joy.tlw";
+import "os/look.tlw";
 
 const PAGE = 4096;
 const CODE_BASE = 0x11000;
@@ -36,7 +37,8 @@ struct Proc {
     pid: i32, state: i32, stopped: bool,  // state: 0 free, 1 ready, 2 waiting
     wait: i32, wake: i32, retry: bool, polled: i32,
     parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, own: bool, behind: bool, unsaved: bool, wire: bool,        // wire: tell it when the connection to the other Lantern changes
-    code: i32, code_size: i32,
+    code: i32, code_size: i32, data: i32, data_size: i32,
+    look: Look, look_next: bool,          // somebody looks into it (os/look.tlw)
     h: [MAX_HANDLE]Handle,
     cwd: str, watch: [4]str,              // directories whose changes it wants to hear of
     ev: [EVENTS]Event, ev_at: i32, ev_n: i32
@@ -363,7 +365,7 @@ fn spawn(path: str, args: []str, parent: *Proc, hin: i32, hout: i32) -> i32 {
     code_changed(code, head.code);
     let p = k_pages(sizeof(Proc), 0) as *Proc;
     if p == null { _pool_put_all(&_code, pid); _pool_put_all(&_mem, pid); return Err.NoSpace; }
-    p.pid = pid; p.state = 1; p.code = code; p.code_size = head.code;
+    p.pid = pid; p.state = 1; p.code = code; p.code_size = head.code; p.data = data as i32; p.data_size = head.data + head.bss;
     p.name = str_dup(path);
     p.parent = parent != null ? parent.pid : 0;
     p.cwd = str_dup(parent != null ? parent.cwd : "/home");
@@ -405,6 +407,7 @@ fn _font_file(name: str) -> []u8 {        // letters that few titles need are re
     return b[..max(k, 0)];
 }
 fn proc_end(p: *Proc, code: i32) {
+    look_ended(p, code);
     _silence(p);
     for i in 0..MAX_PROC { let q = procs[i]; if q != null && q.parent == p.pid { q.parent = p.parent; } }
     wm_close_all(p.pid);
@@ -416,7 +419,7 @@ fn proc_end(p: *Proc, code: i32) {
     _exits[_exit_at] = p.pid; _exits[_exit_at + 1] = code; _exit_at = (_exit_at + 2) & 511;
     procs[p.pid & (MAX_PROC - 1)] = null;
     if p.unsaved { _tell_unsaved(); }
-    free(p.name); free(p.cwd);
+    free(p.name); free(p.cwd); free(p.look.words);
     for i in 0..4 { free(p.watch[i]); }
     k_pages_free(p);
     _wake(Wait.Proc);
@@ -443,12 +446,14 @@ fn _under(p: *Proc, pid: i32, front: bool) -> bool {
     for i in 0..MAX_PROC { if front && q.behind { return false; } if q.parent == pid { return true; } q = proc_of(q.parent); if q == null { return false; } }
     return false;
 }
+fn proc_below(p: *Proc, pid: i32) -> bool { return _under(p, pid, false); }
 fn _is_behind(p: *Proc) -> bool { var q = p; while q != null { if q.behind { return true; } q = proc_of(q.parent); } return false; }
 // true: one of them deals with interruptions itself (Job.Own) and was told; if it hasn't looked since the last one, it ends like the others.
 fn _end_family(pid: i32, but: *Proc, front: bool) -> bool {
     var told = false;
     for i in 0..MAX_PROC {
         let q = procs[i]; if q == null || q == but || !_under(q, pid, front) { continue; }
+        if front && q.look.by != 0 { let w = proc_of(q.look.by); if w != null && w.own { continue; } }     // who looks into it is told, and decides
         if front && q.own && !q.intr { q.intr = true; told = true; if q.state == 2 && (q.wait & Wait.Pipe) != 0 { q.state = 1; } } else { proc_end(q, 130); }
     }
     return told;
@@ -493,12 +498,32 @@ fn _crash(p: *Proc, why: str) {
     if gui && !was_shell { let a: [2]str = [path, words]; spawn("/sys/apps/notice.lx", a, null, -1, -1); }
     free(name); free(path); free(words);
 }
+// for os/look.tlw
+fn k_wake(what: i32) { _wake(what); }
+fn k_silence(p: *Proc) { _silence(p); }
+fn k_crash(p: *Proc, why: str) { _crash(p, why); }
+fn k_ok(p: i32, n: i32) -> bool { return _ok(p, n); }
+fn k_mine(p: *Proc, at: i32, n: i32) -> i32 {     // how many of the n bytes at `at` lie in pages of p, one run of them after the other
+    let q = at < CODE_END ? &_code : &_mem;
+    var i = 0; var end = 0;
+    while i < q.pages {
+        let from = q.base + i * PAGE; let to = from + q.len[i] * PAGE;
+        if (q.owner[i] & ~HELD) == p.pid && q.owner[i] >= 0 && to > at { if end == 0 && from > at || end != 0 && from != end { break; } end = to; }
+        else if end != 0 || from > at { break; }
+        i += q.len[i];
+    }
+    return end == 0 ? 0 : max(0, min(end - at, n));
+}
 fn _has_window(pid: i32) -> bool { for i in 0..MAX_WIN { if wins[i].used && wins[i].pid == pid { return true; } } return false; }
 
 // ---- events -----------------------------------------------------------------------------------
 fn k_event(pid: i32, e: *Event) {
     let p = proc_of(pid);
     if p == null { return; }
+    if p.look.held {                                 // it can't answer: what is done to its window now is not for later
+        if e.kind == Ev.Close { proc_end(p, 130); return; }
+        if e.kind == Ev.KeyDown || e.kind == Ev.MouseDown || e.kind == Ev.MouseMove || e.kind == Ev.Wheel { return; }
+    }
     if p.ev_n > 0 {                                  // merge with the newest event where harmless
         let l = &p.ev[(p.ev_at + p.ev_n - 1) & (EVENTS - 1)];
         if l.kind == e.kind && l.win == e.win {
@@ -665,7 +690,7 @@ fn _syscall(p: *Proc, n: i32) {
         9 => { if a > 0 && (!retry || p.wake - _now > 0) { _block(p, 0, a); return; } }
         10 => {}
         11 => r = port_in(0x04),
-        12 => { if !_ok(a, b) { _crash(p, "panic"); return; } let s = str_dup(slice_of(a as *u8, min(b, 1000))); _crash(p, s); free(s); return; }
+        12 => { if !_ok(a, b) { _crash(p, "panic"); return; } let s = str_dup(slice_of(a as *u8, min(b, 1000))); if !look_trap(p, 6, 0, 0, s) { _crash(p, s); } free(s); return; }
         13 => { if _ok(a, b) { _console(slice_of(a as *u8, min(b, 65536))); _console("\n"); } }
         // the computer around us
         14 => {
@@ -720,7 +745,9 @@ fn _syscall(p: *Proc, n: i32) {
             else {
                 let args = slice_of(c as *str, d);
                 for s in args { if !_ok(s.ptr as i32, s.len) { r = Err.BadArg; } }
-                if r == 0 { r = spawn(path, args, p, e, p.ctx[6]); }
+                let look = p.look_next; p.look_next = false;
+                if look && str_starts(path, "/sys/") { r = Err.Denied; }
+                if r == 0 { r = spawn(path, args, p, e, p.ctx[6]); if r > 0 && look { let q = proc_of(r); look_take(p, q); look_hold(q, LookWhy.Start); } }
             }
         }
         31 => {
@@ -752,7 +779,7 @@ fn _syscall(p: *Proc, n: i32) {
                     if q == null { continue; }
                     if r < b {
                         let o = a as *ProcInfo + r;
-                        o.pid = q.pid; o.state = q.stopped ? 3 : q.state; o.mem_kb = (_pool_count(&_mem, q.pid) + _pool_count(&_code, q.pid)) * 4; o.cpu_ms = q.cpu_ms;
+                        o.pid = q.pid; o.state = q.look.held ? 4 : q.stopped ? 3 : q.state; o.mem_kb = (_pool_count(&_mem, q.pid) + _pool_count(&_code, q.pid)) * 4; o.cpu_ms = q.cpu_ms;
                         memfill(&o.name[0], 0, 48);
                         memcopy(&o.name[0], q.name, min(q.name.len, 47));
                     }
@@ -888,6 +915,13 @@ fn _syscall(p: *Proc, n: i32) {
         }
         78 => { if port_in(0xA3) == 0 { r = Err.Denied; } else { port_out(0xA3, a); } }
         80, 81, 82, 83, 84, 85, 86, 87, 89 => r = _wire_call(p, n, a, b, c),
+        106, 107, 108, 109 => {
+            let q = proc_of(a);
+            if n == 106 && b == LookDo.Wait && q != null && q.look.by == p.pid {
+                if p.own && p.intr { r = Err.Again; } else if !q.look.held { _block(p, Wait.Proc | Wait.Pipe, -1); return; } else { r = q.look.why; }
+            }
+            else { r = look_call(p, n, a, b, c, d); }
+        }
         73 => { let w = win_find(a); if w == null || !_ok(b, 16) { r = Err.BadArg; } else { *(b as *Rect) = wm_frame(w); } }
         72 => { let w = win_find(a); r = w == null ? Err.BadArg : wm_zone(w, b); }
         60 => {
@@ -1061,16 +1095,16 @@ fn _pick(turn: *i32) -> *Proc {
     for n in 0..MAX_PROC {
         *turn = (*turn + 1) & (MAX_PROC - 1);
         let p = procs[*turn];
-        if p != null && p.state == 1 && !p.stopped { return p; }
+        if p != null && p.state == 1 && !p.stopped && !p.look.held { return p; }
     }
     return null;
 }
-fn _why(cause: i32, info: i32, info2: i32, sb: *StrBuf) {
+fn _why(cause: i32, info: i32, info2: i32, at: i32, sb: *StrBuf) {
     match cause {
         1 => format(sb, "illegal instruction"),
         2 => { if info as u32 < 65536 { format(sb, "used a null pointer"); } else { format(sb, "bad memory address ", hex(info)); } }
         3 => format(sb, "division by zero"),
-        4 => format(sb, "index ", info, " out of bounds, length ", info2),
+        4 => { if info == 0 && info2 == 0 && *(at as *i32) >> 18 != 0 { format(sb, "used a null pointer"); } else { format(sb, "index ", info, " out of bounds, length ", info2); } }        // see chk in spec/cpu.md
         5 => { if info == 2 { format(sb, "stack overflow"); } else { format(sb, "break ", info); } }
         7 => format(sb, "privileged instruction"),
         else => format(sb, "trap ", cause),
@@ -1113,7 +1147,7 @@ fn k_main() {
             if q & 16 { _poll_wire(); }
         }
         _poll_input();
-        var next = _timers();
+        var next = min(_timers(), look_show(_now));
         if _shell == 0 {
             shell_tries = _now - shell_at < 3000 ? shell_tries + 1 : 1;
             shell_at = _now;
@@ -1141,8 +1175,8 @@ fn k_main() {
         if cause == 6 { _syscall(p, sreg_read(4)); }
         else if cause < 16 {
             var sb: StrBuf;
-            _why(cause, sreg_read(4), sreg_read(5), &sb);
-            _crash(p, sb.str());
+            _why(cause, sreg_read(4), sreg_read(5), p.ctx[0], &sb);
+            if !look_trap(p, cause, sreg_read(4), sreg_read(5), sb.str()) { _crash(p, sb.str()); }
             sb.free();
         }
     }

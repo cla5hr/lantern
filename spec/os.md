@@ -188,6 +188,10 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 95 | `theme_get(out: *[40]u32)` / `theme_set(t)` | the colours of all windows, places `Tint` in `lib/sys_types.tlw` → 1, or 0 if nobody has chosen any. Setting them sends THEME to every window. `lib/theme.tlw` works them out, the desktop sets them |
 | 96 | `joy_state(n, out: *Joy)` | how game controller n stands, counted from 0: `{on, kind, buttons (Btn), left, right, x, y, rx, ry}`; the triggers 0–127, the sticks −127–127, right and down positive → how many there are. For a program whose window has not the keyboard it is at rest |
 | 97 | `win_joy(id, map: *JoyMap)` | the buttons of controllers are keys in this window; null: a pointer as everywhere. `gm.buttons` in `lib/game.tlw` does it for games |
+| 106 | `look_do(pid, what, a, b)` | looks into another program, see below. `LookDo`: 0 takes it (it stands still at once), 1 lets go of it, 2 it stands still, 3 it goes on (a: how deep the stack may be for soft stops, 0 = anywhere), 4 one instruction, 5 its stops are now the b addresses at a, 6 waits until it stands still or has ended → why (`LookWhy`), 7 the next program that I start stands still before its first instruction and is mine |
+| 107 | `look_state(pid, 0, out: *Held)` | does it stand still, why, its registers, where its code, data and stack are (`lib/look_types.tlw`) |
+| 108 | `look_read(pid, at, buf, len)` | copies from its memory while it stands still → bytes, fewer where its pages end, 0 = nothing of it is there. Its own instructions are seen where stops stand |
+| 109 | `look_words(pid, buf, len, which)` | which 0: what it said when it crashed, 1: the path of its file → how long that is |
 | 90 | `pcm_open(rate, kind)` | → a stream of samples (port 0x65), -9 = all are taken. It ends with the program |
 | 91 | `pcm_write(stream, ptr, bytes)` | plays them after what waits already → bytes taken, all or 0 |
 | 92 | `pcm_level(stream, volume, place)` | 0–255 each, 128 = middle |
@@ -212,6 +216,18 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 88 | `win_pad(id, list: []PadKey)` | up to 16 places in the window that are keys for fingers while it is in front; none takes them away. `ui.pad` in `lib/ui.tlw` draws such buttons |
 | 89 | `wire_who(who, out: *WirePerson)` | about person 0–4: `{state, why, flags, ms there and back, serial}` → state: 7 is there, 8 not any more. The serial number changes when it is somebody else |
 
+**Looking into a program** (`os/look.tlw` in the kernel, `lib/look.tlw` for programs, `bin/look.tlw` on the command line). One program may look into
+another that it has started itself, or that was started below it. Programs of the system disk may look into every program of the user, because there it
+was the user who pointed at it. Nobody looks into a program of the system disk, into one that is waiting for him, or into one that somebody else looks into (-12, -3).
+Memory can only be read, and only what belongs to that program. The one thing ever written into it is `brk 77` in place of an instruction, a stop;
+the kernel keeps what stood there, and up to 8192 of them can be set. An address with bit 0 set is a soft stop: it only counts while `sp` is not below
+what was given when it went on, so that a step over a line passes by the calls that lie deeper. A `hint` under a stop (`tlw build --look` puts one before
+each statement, see `spec/cpu.md`) is simply left out when it goes on; for any other instruction the kernel puts it back for one step, and works out
+where it leads. While it stands still, a program makes no sound, its windows stay in sight above others but don't have the keyboard, keys and clicks that
+meant it are dropped, and the X of its window ends it. A crash or `panic` makes it stand still, too (why 5); going on then ends it as it would have ended.
+When the one who looks ends, all stops go away and the other goes on; when the other ends, he gets LOOK with why 6. For a program that looks and has
+called `job(0, 4)`, Ctrl+C in its terminal only interrupts his waiting (-11).
+
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
 (code 141); otherwise the call returns -10. Files opened with mode 4 always write at the end. A child shares the position
@@ -224,7 +240,7 @@ Window flags: 1 resizable, 2 no frame, 4 centred, 8 stays on top, 16 covers the 
 focus when it opens.
 
 `WinInfo { id, pid, state, title: [52]u8 }` (64 bytes; state bit 0 = focused, bit 1 = minimised, bit 2 = on another workspace, bits 8–15 its workspace, 16–23 its zone; title ends with 0).
-`ProcInfo { pid, state (1 ready, 2 waiting, 3 stopped), mem_kb, cpu_ms, name: [48]u8 }` (64 bytes).
+`ProcInfo { pid, state (1 ready, 2 waiting, 3 stopped, 4 held by a debugger), mem_kb, cpu_ms, name: [48]u8 }` (64 bytes).
 
 `Event { kind, win, x, y, key, ch, mods, button }` (all i32). Kinds: 1 KEY_DOWN, 2 KEY_UP, 3
 MOUSE_MOVE, 4 MOUSE_DOWN, 5 MOUSE_UP, 6 WHEEL (`button` = distance), 7 CLOSE (the program should
@@ -234,7 +250,8 @@ close the window), 8 RESIZE (x,y = new size; the surface was replaced), 9 FOCUS,
 pipe this process reads), 18 NOTE (to docks: a message waits), 19 FILES (x = slot of `file_watch`),
 20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed),
 21 THEME (the colours of the windows changed: ask for them with `theme_get` and draw everything),
-22 JOY (for the dock: a game controller came or left, key = how many there are now).
+22 JOY (for the dock: a game controller came or left, key = how many there are now),
+30 LOOK (to the one that looks into a program: x = its pid, y = why it stands still now (`LookWhy`), 6 = it has ended, key = its exit code).
 Coordinates are relative to the window's surface. Mouse events keep coming to a window
 while a button pressed inside it is held.
 

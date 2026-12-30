@@ -5,6 +5,7 @@
 //
 // All numbers are varints (7 bits a byte, the lowest first; those that can be negative with the sign in bit 0), a text is its
 // length and its bytes. LOOK, version 1, and then:
+//   the folder in which the user's files are, if it isn't the one with the libraries (only on the machine itself)
 //   files:     how many, each: name, 1 if it is the user's own (0: a library, translated as always)
 //   types:     how many, each: letter, name, size, and what it is made of; see `made`
 //   functions: how many, in the order of the code, each: name, file, line, last line, offset / 16 after the one before, size / 4, bytes
@@ -52,7 +53,7 @@ function pack(prog, parts, dataOrder, addr) {
   });
   body.num(globals.length);
   globals.forEach(function (g) { body.text(g.d.name); body.num(files.get(g.d.file)); body.num(type(prog.globalType(g.d))); body.num(g.off); });
-  Buffer.from('LOOK').forEach(function (c) { out.b.push(c); }); out.num(1);
+  Buffer.from('LOOK').forEach(function (c) { out.b.push(c); }); out.num(1); out.text('');
   out.num(prog.files.length); prog.files.forEach(function (f) { out.text(f); out.num(prog.isLib(f) ? 0 : 1); });
   var kinds = new Out();
   for (var i = 0; i < types.length; i++) made(types[i]);        // the list grows meanwhile
@@ -75,7 +76,7 @@ function unpack(b) {
   function text() { var n = num(); p += n; return Buffer.from(b.subarray(p - n, p)).toString('utf8'); }
   function many(f) { var out = []; for (var n = num(); n > 0; n--) out.push(f(out)); return out; }
   if (Buffer.from(b.subarray(0, 4)).toString() !== 'LOOK') throw new Error('no data for a debugger');
-  p = 4; u.version = num(); u.files = many(function () { return { name: text(), own: num() }; });
+  p = 4; u.version = num(); u.folder = text(); u.files = many(function () { return { name: text(), own: num() }; });
   u.types = many(function () {
     var t = { k: String.fromCharCode(b[p++]), name: text(), size: num() };
     if (t.k === 'p' || t.k === 's' || t.k === 'a') t.to = num();
