@@ -6,14 +6,15 @@
 import "cc/parse.tlw";
 import "cc/gen_s.tlw";
 import "tlw/link.tlw";
+import "cc/look.tlw";
 
 // Where something is: in registers r (and h), or in memory at base + off + (x << sh). width: a bit field, else -1.
-struct CLoc { reg: bool, base: u8, sh: u8, r: i32, h: i32, sym: *Sym, off: i32, x: i32, bit: i32, width: i32 }
+struct CLoc { reg: bool, base: u8, sh: u8, r: i32, h: i32, sym: *Sym, off: i32, x: i32, bit: i32, width: i32, look: i32 }      // look: the copy in memory, from 1
 
 struct CGen {
     f: *Func, file: i32, line: i32, at_file: i32, cur: *Block, code: Vec<Ins>, started: i32, h: i32,
     ret: *CType, ret_to: i32, rest: *CSym, mark: i32,        // ret_to: address for a struct that is given back; mark: for __vla_drop, 0 = not needed
-    brk: *Block, cont: *Block, late: Vec<Ins>
+    brk: *Block, cont: *Block, late: Vec<Ins>, vis: i32      // vis: for a debugger, the newest variable that can be seen (cc/look.tlw)
 }
 var cg: CGen;
 var _nowhere: Ins;                                   // instructions that can never run go here
@@ -71,6 +72,7 @@ impl CGen {
         return m.off != 0 ? self.opi(Op.Addi, m.r, m.off) : m.r;
     }
     fn _access(self, op: i32, r: i32, m: *CLoc, extra: i32) {
+        if self.f.look && m.base == Base.Reg && m.r != 0 { self.emit(Op.Chk, 0, m.r, 0).imm = 1; }      // stops at the very place where a null pointer is used
         if m.x != 0 {
             if m.sh as i32 == op_shift(op) && extra == 0 {
                 var b = *m;
@@ -106,6 +108,11 @@ impl CGen {
         return r;
     }
     fn store(self, m: *CLoc, t: *CType, r: i32, h: i32) {
+        if m.reg && m.look > 0 {
+            var a = *m; a.look = 0; self.store(&a, t, r, h);
+            var s = CLoc { base: Base.Slot, r: m.look - 1, width: -1 }; self.store(&s, t, m.r, m.h);
+            return;
+        }
         if m.reg {
             if c_float(t) { self.emit(Op.Fmov, m.r, r, 0); return; }
             if c_wide(t) && h == m.r { let k = self.op2(Op.Mov, h); self.emit(Op.Mov, m.r, r, 0); self.emit(Op.Mov, m.h, k, 0); return; }
@@ -225,13 +232,23 @@ impl CGen {
         }
         y.reg = self.new_reg(c_float(y.t));
         if c_wide(y.t) { y.hi = self.new_reg(false); }
+        y.look = self.f.look ? self.slot(c_size(y.t), c_align(y.t)) + 1 : 0;
+    }
+    fn hint(self) { if self.f.look && self.cur.live { self.emit(Op.Hint, 0, 0, self.vis).imm = 8; } }
+    fn note(self, y: *CSym) {                        // from here on y can be seen
+        if !self.f.look || y.ir != null || y.name == null || y.name.s.len == 0 || c_vla(y.t) { return; }
+        let m = self.var_(y); var k = m.look - 1;
+        if !m.reg && m.base == Base.Slot { k = m.r; }
+        let far = !m.reg && m.base == Base.Reg;      // a struct that somebody else keeps for us
+        if far { k = self.slot(4, 4); let x = self.emit(Op.Sw, m.r, k, 0); x.base = Base.Slot; }
+        self.f.vars.push(LookVar { name: y.name.s, t: look_type(y.t), slot: k, ref: far, up: self.vis }); self.vis = self.f.vars.len;
     }
     fn var_(self, y: *CSym) -> CLoc {
         if y.ir != null { return self.in_sym(y.ir); }
         if y.reg == 0 && y.slot == -1 { self.local(y); }
         if y.slot >= 0 { return CLoc { base: Base.Slot, r: y.slot, width: -1 }; }
         if y.slot == -2 { return self.mem(y.reg); }          // reg holds the address
-        return CLoc { reg: true, r: y.reg, h: y.hi, width: -1 };
+        return CLoc { reg: true, r: y.reg, h: y.hi, width: -1, look: y.look };
     }
     // The place that n stands for; of a value that is a struct the place where it lies for now.
     fn place(self, n: *CNode) -> CLoc {

@@ -24,8 +24,8 @@ var os = read('spec/os.md'), kernel = read('os/kernel.tlw'), calls = [], arms = 
 os.slice(os.indexOf('## 3.')).split('\n').forEach(function (l) { var a = /^\| (\d+) \| `(\w+)\((.*)$/.exec(l), re = / (\d+) `\w+\(/g, b; if (!a) return; calls.push(+a[1]); while ((b = re.exec(a[3]))) calls.push(+b[1]); });
 arm.lastIndex = from; while ((m = arm.exec(kernel)) && m.index < kernel.indexOf('unknown call', from)) m[1].split(', ').forEach(function (n) { arms.push(+n); });
 function up(a, b) { return a - b; } same('the list of system calls', calls.sort(up), arms.sort(up));
-var types = read('lib/sys_types.tlw'), kinds = /enum Ev \{ ([^}]*) \}/.exec(types)[1].replace(' = 1', '').split(', ');
-kinds.forEach(function (k, i) { var n = k.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(); check('event ' + n, new RegExp('\\b' + (i + 1) + '\\s+' + n + '\\b').test(os.replace(/\n/g, ' '))); });
+var types = read('lib/sys_types.tlw'), kinds = /enum Ev \{ ([^}]*) \}/.exec(types)[1].trim().split(', '), at = 0;
+kinds.forEach(function (k) { var v = k.split(' = '); at = v[1] ? +v[1] : at + 1; var i = at - 1, n = v[0].replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(); check('event ' + n, new RegExp('\\b' + (i + 1) + '\\s+' + n + '\\b').test(os.replace(/\n/g, ' '))); });
 
 // ---- the language ----
 var dir = 'build/tmp-truth' + process.pid; fs.mkdirSync(dir, { recursive: true });
@@ -68,13 +68,17 @@ sites.forEach(function (s) { check(s + ' in the directory', list.indexOf('href="
 check('the number of sites', list.indexOf('there are ' + NUMBER[sites.length] + ' of them') > 0 && page('almanac.example/network.html').toLowerCase().indexOf(NUMBER[sites.length] + ' computers') > 0);
 var articles = fs.readdirSync('web/almanac.example').filter(function (f) { return /^[a-z]\w*\.html$/.test(f) && f !== 'index.html'; }), menu = page('almanac.example/_top.html');
 check('the number of articles', page('almanac.example/index.html').toLowerCase().indexOf(NUMBER[articles.length] + ' articles') > 0, articles.length); articles.forEach(function (f) { check('article ' + f + ' in the menu', menu.indexOf('"/' + f + '"') > 0); });
-function inWords(n) { return ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'][n / 10 | 0] + (n % 10 ? '-' + ['', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'][n % 10] : ''); }
+function inWords(n) {
+  var small = ['', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
+  if (n >= 100) return 'a hundred' + (n > 100 ? ' and ' + inWords(n - 100) : '');
+  return n < 20 ? small[n] : ['twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'][(n / 10 | 0) - 2] + (n % 10 ? '-' + small[n % 10] : '');
+}
 check('the number of system calls in the Almanac', page('almanac.example/hearth.html').indexOf('has ' + inWords(calls.length) + ' entries') > 0, inWords(calls.length));
 check('the sizes of crumbs in the Almanac', page('almanac.example/memory.html').indexOf('forty-eight sizes') > 0 === /_bins: \[48\]/.test(read('lib/heap.tlw')));
 check('more than 120 instructions', isa.byOp.filter(Boolean).length > 120);
 var lines = 0; ['apps', 'bin', 'flit', 'lib', 'moth', 'os', 'tlw', 'cc', 'py'].forEach(function (d) { all(d, /\.tlw$/).forEach(function (f) { lines += read(f).split('\n').length; }); }); check('more than a hundred thousand lines', lines > 100000 && lines < 125000, lines);
 var sentences = JSON.parse(read('web/longtable.example/_first.json')).rules.reduce(function (n, x) { return n + x[2].length; }, 0); check('about two dozen sentences', page('longtable.example/house.html').indexOf('two dozen') > 0 === (sentences > 20 && sentences < 29), sentences);
-if (fs.existsSync('build/lantern.html')) { var size = fs.statSync('build/lantern.html').size; check('nine and a half million letters', size > 9.2e6 && size < 9.8e6, size); }
+if (fs.existsSync('build/lantern.html')) { var size = fs.statSync('build/lantern.html').size; check('nearly ten million letters', size > 9.6e6 && size < 10.2e6 && page('lantern.example/switch-on.html').indexOf('nearly ten million') > 0, size); }
 // The keys for tabs: the browser around Lantern closes the whole computer with Ctrl+W.
 var keys = page('almanac.example/moth.html'); check('no Ctrl+W, T, N, Tab in the table of keys', !/<kbd>Ctrl\+([WTN]|Tab|Page Down)</.test(keys)); ['T', 'W', 'N'].forEach(function (k) { check('Alt+' + k, keys.indexOf('<kbd>Alt+' + k + '<') > 0 && read('apps/moth/main.tlw').indexOf('Alt+' + k) > 0); });
 // The night bus at its own time of day.

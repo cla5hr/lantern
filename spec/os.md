@@ -230,6 +230,11 @@ meant it are dropped, and the X of its window ends it. A crash or `panic` makes 
 When the one who looks ends, all stops go away and the other goes on; when the other ends, he gets LOOK with why 6. For a program that looks and has
 called `job(0, 4)`, Ctrl+C in its terminal only interrupts his waiting (-11).
 
+*One step back* isn't there yet, but has a place: `How` in `lib/look.tlw`, and a button left of "One line". Everything that is shown comes through `Looker.mem` and
+`look_state`; if these two answer from an earlier moment, calls, variables and what has changed follow by themselves. What it needs of the moments that the page
+keeps for turning back is to read them from inside without turning: when they were, and for one of them a page of memory (the registers of a program lie in the memory of the kernel).
+Turning the whole machine back would take the one who looks along.
+
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
 (code 141); otherwise the call returns -10. Files opened with mode 4 always write at the end. A child shares the position

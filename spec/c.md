@@ -72,5 +72,8 @@ From there on it is the compiler for Tallow: optimiser, registers, instructions 
 
 ## Tests
 
+`cc build --look` puts names, types and places of the variables into the program file, for the Editor and `look` (the same data as `tlw build --look`, `toolchain/look.js`; written by `cc/look.tlw`). What is in a register is also
+written to the stack, before each statement stands a `hint`, and a null pointer stops at its very line. Such a program is 7 to 23 % slower. Bit fields are not shown.
+
 `tests/c`: programs with their output, messages, headers, random programs against a small reference in JavaScript (`gen.js`, `fuzz.js [programs] [seed]`), `cc`
 on the whole computer. `node tests/suites/c.js` runs the public c-testsuite if it was fetched. The hardest test is Doom, see `doom/README.md`.
