@@ -53,7 +53,7 @@ node tools/apk.js --new-key ../lantern-key.pem
 node tools/apk.js --key ../lantern-key.pem
 ```
 
-Keep that file and a second copy of it somewhere else, a USB stick or a password manager. If it is lost, nobody who has the app can ever get a newer one. If somebody else has it, they can make an app that phones take for yours. It must never be in the
+Keep that file and a second copy of it somewhere else: a USB stick, a password manager, or a private repository that holds nothing but keys. If it is lost, nobody who has the app can ever get a newer one. If somebody else has it, they can make an app that phones take for yours. It must never be in the
 repository; the tool refuses to put it there.
 
 A newer app also needs a higher number: it comes from `version` in `package.json`.
