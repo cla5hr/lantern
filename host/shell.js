@@ -125,7 +125,7 @@ function start(cfg) {
   // One of our pixels is always a whole number of the display's pixels, so letters stay sharp at any scaling or zoom.
   // On a phone, whose pixels nobody can see, the desktop is made as large as 480 of ours leave room for, and the on-screen keyboard makes the screen lower.
   function fit() {
-    var d = window.devicePixelRatio || 1, vw = window.innerWidth, top = cfg.visit ? cfg.visit.height() : 0, vh = window.innerHeight - top, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
+    var d = window.devicePixelRatio || 1, vw = window.innerWidth, top = cfg.visit ? cfg.visit.height() : cfg.band ? cfg.band.height() : 0, vh = window.innerHeight - top, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
     if (vw === lastWidth && touched && unit) u = unit;
     else { while (k > 1 && Math.min(vw, vh) * d / k < 480) k--; u = k / d; if (touched && d >= 2 && Math.min(vw, vh) < 480) u = Math.min(vw, vh) / 480; }
     unit = u; lastWidth = vw;
@@ -147,8 +147,8 @@ function start(cfg) {
       onSound: function (v, w, a, f) { sound.set(v, w, a, f); }, samples: sound.samples,
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
-      onPower: function (mode) { if (mode !== 1 && cfg.wire) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
-      onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
+      onPower: function (mode) { if (cfg.wire) { cfg.wire.quiet(); if (mode !== 1) cfg.wire.hangUp(); } if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
+      onHalt: function (t) { if (cfg.wire) cfg.wire.quiet(); cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
       onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onPad: setPads, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link, wire: cfg.wire || null
     };
     machine = null;
@@ -306,7 +306,7 @@ function start(cfg) {
   if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement, inside = !!(cfg.app && cfg.app.native);      // inside: the Android app around us, always in the whole screen
-  if (cfg.app) { cfg.app.changed = look; cfg.app.back = function () { if (off) { off(); return; } send(1, 27, 0, 0); send(2, 27, 0, 0); }; if (inside) sound.unlock(); } // its back button is Escape, and it lets sound begin without a tap
+  if (cfg.app) { cfg.app.changed = look; cfg.app.back = function () { if (off) { off(); return; } if (cfg.band && cfg.band.escape()) return; send(1, 27, 0, 0); send(2, 27, 0, 0); }; if (inside) sound.unlock(); } // its back button is Escape, and it lets sound begin without a tap
   function look() { if (machine) machine.look = (cfg.app && !cfg.visit ? cfg.app.bits() : 0) | (cfg.net && cfg.net.outside ? 1024 : 0) | (document.fullscreenElement ? 1 : 0) | (touched ? 2 : 0) | (root.requestFullscreen && !cfg.visit && !inside ? 4 : 0) | (first ? 0 : 8) | (api.store.persistent ? 0 : 16); }
   function screen(what) { // 0 leave full screen, 1 enter it, 2 show the on-screen keyboard, 3 hide it, 4 something is not saved, 5 all is saved, 6 offer to install Lantern as an app
     var r = null;
@@ -522,7 +522,7 @@ function start(cfg) {
   }
   var sizing = null;
   function resized() { if (sizing) clearTimeout(sizing); sizing = setTimeout(function () { if (!machine) return; var s = fit(); if (s[0] === machine.width && s[1] === machine.height) return; machine.resize(s[0], s[1]); wake(); }, 80); }
-  window.addEventListener('resize', resized);
+  window.addEventListener('resize', resized); if (cfg.band) cfg.band.changed = resized;      // its strip along the upper edge comes and goes
   if (window.visualViewport) window.visualViewport.addEventListener('resize', resized);
   function watchScale() { // moving to a display with another scaling may come without a "resize"
     var q; try { q = window.matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)'); } catch (e) { return; }

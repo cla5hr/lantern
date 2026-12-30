@@ -42,18 +42,22 @@ function Machine(opts) {
   this.disk = 0; this.sector = 0; this.addr = 0; this.count = 0; this.status = 0;
   this.voice = 0; this.snd = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
   this.pcm = opts.samples || new (require('./samples.js').Samples)(opts.now); this.pcm.reset(); this.stream = 0; this.took = 0;
-  this.slot = 0; this.conns = []; this.netBuf = 0; this.netGot = 0; this.news = 0;
+  this.slot = 0; this.conns = []; this.far = []; this.netBuf = 0; this.netGot = 0; this.news = 0;
   this.testStatus = 0; this.line = ''; this.clip = null;
   this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
-  this.wireNews = []; this.wireGot = 0; this.wireAt = 0;
-  if (opts.wire) { opts.wire.closeAll(); opts.wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (opts.onWake) opts.onWake(); }; }
+  this.wireNews = []; this.wireGot = 0; this.wireAt = 0; this.called = 0;
+  this.watch = null; this.fbw = this.fbh = 0; this.page = -1; this.px = this.py = -1; this.shape = 0;      // for host/show.js: who wants to know when something is on the screen; size of the picture; the pointer
+  if (opts.wire) { opts.wire.closeAll(); if (opts.wire.show) opts.wire.show.machine(this); opts.wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (opts.onWake) opts.onWake(); }; }
   this.cpu.reset(CODE + opts.kernel.entry);
   this.cpu.M32.set(opts.kernel.code, (CODE - B) >> 2);
   this.cpu.U8.set(opts.kernel.data, DATA - B);
 }
 var P = Machine.prototype;
+// Somebody else has mouse and keys (host/show.js): as long as that is so, nothing here reaches out of the machine. No files to or from the computer around it, not its clipboard, no other
+// computers but the built-in ones, no page around that isn't there already, no new invitations; and host/voice.js opens no microphone.
+P.helped = function () { return !!this.o.wire && this.o.wire.helped(); };
 P.time = function () { return this.o.now() - this.t0; };
 // Memory as the machine names it; empty if not all of it is there.
 P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
@@ -91,12 +95,13 @@ P.portIn = function (p) {
     case 0x81: return this.coming;
     case 0x82: return this.hatch.length ? this.hatch[0].name.length : 0;
     case 0x84: return this.hatch.length ? (this.hatch[0].data ? this.hatch[0].data.length : -1) : 0;
-    case 0x89: return this.o.onFile ? 1 : 0;
-    case 0x8a: return this.o.onAsk ? 1 : 0;
+    case 0x89: return this.o.onFile && !this.helped() ? 1 : 0;
+    case 0x8a: return this.o.onAsk && !this.helped() ? 1 : 0;
     case 0x90: return this.name ? this.name.length : 0;
     case 0x92: return this.names.length;
     case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
     case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: return this.wireIn(p);
+    case 0xc8: return this.called;
   }
   return 0;
 };
@@ -110,11 +115,11 @@ P.portOut = function (p, v) {
     case 0x01: this.on = false; this.cpu.stop = true; if (this.o.onPower) this.o.onPower(v, this.testStatus); return;
     case 0x02: this.testStatus = v; return;
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
-    case 0x22: this.fb = v; if (this.o.onFrameBuffer) this.o.onFrameBuffer(v, this.width, this.height); return;
+    case 0x22: this.fb = v; this.fbw = this.width; this.fbh = this.height; if (this.o.onFrameBuffer) this.o.onFrameBuffer(v, this.width, this.height); return;
     case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
-    case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); return;
-    case 0x25: if (this.o.onCursor) this.o.onCursor(v); return;
-    case 0x26: if (this.o.onScreen) this.o.onScreen(v); return;
+    case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
+    case 0x25: this.shape = v; if (this.o.onCursor) this.o.onCursor(v); return;
+    case 0x26: if (this.o.onScreen && !((v === 1 || v === 6) && this.helped())) this.o.onScreen(v); return;
     case 0x40: this.disk = v; return;
     case 0x41: this.sector = v; return;
     case 0x42: this.addr = v; return;
@@ -136,11 +141,11 @@ P.portOut = function (p, v) {
     case 0x51:
       a = (v - B) >> 2; d = this.cpu.M32; c = this.bytes(d[a], d[a + 1]);
       var host = '', s = this.slot, i; for (i = 0; i < c.length && i < 1000; i++) host += String.fromCharCode(c[i]);
-      if (this.conns[s]) this.conns[s].close();
-      this.conns[s] = this.o.net ? this.o.net.open(host, d[a + 2], d[a + 3], function () { self.news |= 1 << s; self.cpu.pending |= 8; if (self.o.onWake) self.o.onWake(); }) : null;
+      if (this.conns[s]) this.conns[s].close(); this.far[s] = !/(^|\.)example$/i.test(host);      // far: a computer that isn't one of the built-in ones
+      this.conns[s] = this.o.net && !(this.far[s] && this.helped()) ? this.o.net.open(host, d[a + 2], d[a + 3], function () { self.news |= 1 << s; self.cpu.pending |= 8; if (self.o.onWake) self.o.onWake(); }) : null;
       return;
     case 0x53: this.netBuf = v; return;
-    case 0x54: c = this.conns[this.slot]; this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
+    case 0x54: c = this.conns[this.slot]; if (c && this.far[this.slot] && this.helped()) { c.close(); c = this.conns[this.slot] = null; } this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
     case 0x56: c = this.conns[this.slot]; this.netGot = 0; if (c) { d = c.recv(v); this.put(this.netBuf, d); this.netGot = d.length; } return;
     case 0x58: c = this.conns[this.slot]; if (c) c.close(); this.conns[this.slot] = null; return;
     case 0x60: this.voice = v & 3; return;
@@ -153,7 +158,7 @@ P.portOut = function (p, v) {
     case 0x67: a = (v - B) >> 2; d = this.cpu.M32; this.took = this.pcm.write(this.stream, this.bytes(d[a], d[a + 1])); return;
     case 0x68: this.pcm.drop(this.stream); return;
     case 0x71: if (this.clip) this.put(v, this.clip); return;
-    case 0x72: if (this.o.onClip) this.o.onClip(this.block(v)); return;
+    case 0x72: if (this.o.onClip && !this.helped()) this.o.onClip(this.block(v)); return;
     case 0x83: c = this.hatch[0]; if (c) this.put(v, c.name); return;
     case 0x85:
       a = (v - B) >> 2; d = this.cpu.M32; c = this.hatch[0]; if (!c || !c.data) return;
@@ -161,12 +166,13 @@ P.portOut = function (p, v) {
     case 0x86: this.hatch.shift(); return;
     case 0x87: this.parcel = [this.block(v)]; return;
     case 0x88: if (this.parcel) this.parcel.push(this.block(v)); return;
-    case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
-    case 0x8a: if (this.o.onAsk) this.o.onAsk(v); return;
+    case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile && !this.helped()) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
+    case 0x8a: if (this.o.onAsk && !this.helped()) this.o.onAsk(v); return;
     case 0x90: if (this.name) this.put(v, this.name); return;
     case 0x92: this.name = this.names[v >>> 0] || null; return;
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba: this.wireOut(p, v); return;
+    case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: this.callOut(p, v); return;
     case 0x93: // places on the screen that are keys for fingers
       if (!this.o.onPad) return;
       a = (v - B) >> 2; d = this.cpu.M32; c = [];
@@ -174,7 +180,7 @@ P.portOut = function (p, v) {
       this.o.onPad(c); return;
     case 0x91:
       if (!this.o.onHole || !this.names.length) return;
-      a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1)) { this.o.onHole(null); return; }
+      a = (v - B) >> 2; d = this.cpu.M32; if (!(d[a] & 1) || this.helped() && d[a] >> 8 !== this.page) { this.page = -1; this.o.onHole(null); return; } this.page = d[a] >> 8;
       c = { page: d[a] >> 8, has: (d[a] & 2) !== 0, x: d[a + 1], y: d[a + 2], w: d[a + 3], h: d[a + 4], parts: [] };
       for (v = 0; v < d[a + 5] && v < 24; v++) c.parts.push([d[a + 6 + v * 4], d[a + 7 + v * 4], d[a + 8 + v * 4], d[a + 9 + v * 4]]);
       this.o.onHole(c); return;
@@ -182,6 +188,7 @@ P.portOut = function (p, v) {
 };
 P.sound = function () { var s = this.snd[this.voice]; if (this.o.onSound) this.o.onSound(this.voice, s[0], s[1], s[2]); };
 P.send = function (t, a, b, c) { // input event; moves are merged
+  if (t >= 3 && t <= 6) { this.px = a; this.py = b; if (this.watch) this.o.wire.show.moved(); }
   var l = this.input.length ? this.input[this.input.length - 1] : null;
   if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else if (t === 12 && l && l[0] === 12 && l[1] === a && !((l[2] ^ b) & 0x1ffff)) { l[2] = b; l[3] = c; } // the same buttons: only the sticks moved
   else this.input.push([t, a | 0, b | 0, c | 0]);
@@ -225,8 +232,8 @@ P.wireIn = function (p) {
 };
 P.wireOut = function (p, v) {
   var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; return; }
-  if (p === 0xb0) w.act(v);
-  else if (p === 0xb1) this.wireGot = w.take(new TextDecoder().decode(this.block(v)));
+  if (p === 0xb0) { if (!(v < 4 && this.helped())) w.act(v); }
+  else if (p === 0xb1) this.wireGot = this.helped() ? -6 : w.take(new TextDecoder().decode(this.block(v)));
   else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
   else if (p === 0xb5) this.wireGot = w.open(String.fromCharCode.apply(null, this.block(v).subarray(0, 40)), d[a + 2]);
   else if (p === 0xb6) this.wireAt = v & 63;
@@ -234,6 +241,26 @@ P.wireOut = function (p, v) {
   else if (p === 0xb8) this.wireGot = w.send(this.wireAt, this.block(v));
   else if (p === 0xba) { b = w.who(d[a]); d[a + 1] = b[0]; d[a + 2] = b[1]; d[a + 3] = b[2]; d[a + 4] = b[3]; d[a + 5] = b[4]; }
   else w.close(v & 63);
+};
+// Voices (host/voice.js): 0xC8 {what, value}: VoiceDo; 0xC9 {who, -1 oneself, room for four numbers}; 0xCA {ptr, len, who}: what that person is called, for the signs of the page.
+P.callOut = function (p, v) {
+  var w = this.o.wire, k = w && w.voice, a = (v - B) >> 2, d = this.cpu.M32, x = d[a], y = d[a + 1], b; this.called = -12; if (!w) return;
+  if (p === 0xca) { w.call(d[a + 2], new TextDecoder().decode(this.block(v).subarray(0, 100))); this.called = 0; return; }
+  if (p === 0xc9) { b = k ? x < 0 ? k.me() : k.who(x) : [0, 0, 100, 1]; for (v = 0; v < 4; v++) d[a + 1 + v] = b[v] | 0; this.called = 0; return; }
+  if (p > 0xca) { this.screenOut(p, a); return; }
+  if (!k) return;
+  if (x === 0) k.leave(); else if (x === 1 || x === 2) { if (!k.join(x === 1)) return; } else if (x === 3 || x === 4) { if (!k.mute(x === 3)) return; } else if (x === 5) k.volume(y & 255, y >> 8); else return;
+  this.called = 0;
+};
+// Screens (host/show.js): 0xCB {what, a, and for Hand kind, three numbers}: ScreenDo; 0xCC {who, where to or 0, how many points there, tw, th, sx, sy, sw, sh, all, room for ten numbers}.
+P.screenOut = function (p, a) {
+  var s = this.o.wire.show, d = this.cpu.M32, x = d[a], y = d[a + 1], b, i, r = -12; if (!s) { if (p === 0xcc) for (i = 0; i < 10; i++) d[a + 10 + i] = 0; return; }
+  if (p === 0xcc) {
+    b = y ? this.bytes(y & ~3, d[a + 2] * 4) : null; if (b && d[a + 2] > 0 && b.length === d[a + 2] * 4) b = new Int32Array(b.buffer, b.byteOffset, d[a + 2]); else b = null;
+    b = s.sight(x, b, d[a + 3], d[a + 4], d[a + 5], d[a + 6], d[a + 7], d[a + 8], d[a + 9] !== 0); for (i = 0; i < 10; i++) d[a + 10 + i] = b[i]; r = 0;
+  } else if (x === 0) { s.stop(); r = 0; } else if (x === 1) { r = s.show(y); if (r === -1) r = -12; else if (r < 0) r = -10; }
+  else if (x === 2 || x === 3) r = s.look(y, x === 2) ? 0 : -10; else if (x === 4 || x === 5) r = s.ask(y, x === 4) ? 0 : -10; else if (x === 6) r = s.hand(y, d[a + 2], d[a + 3], d[a + 4], d[a + 5]) ? 0 : -12;
+  this.called = r;
 };
 P.setClip = function (bytes) { this.clip = bytes; this.send(7, 0, 0, 0); };
 P.resize = function (w, h) { this.width = w; this.height = h; this.send(8, w, h, 0); };

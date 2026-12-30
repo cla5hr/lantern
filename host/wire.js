@@ -12,12 +12,15 @@
 // Every message arrives whole and in order. A sender may have WINDOW bytes on their way that the program over there has
 // not read yet: a slow reader slows down the sender, and nobody can fill the other's memory.
 // The other side is a stranger's browser. Whatever breaks the rules below ends the connection.
-var link = require('./link.js');
+//
+// The same connection can carry voices (host/voice.js) and the picture of a screen (host/show.js). HELLO says whether a Lantern can: one before 1.4 says nothing, and is never sent any of it.
+var link = require('./link.js'), voice = require('./voice.js'), show = require('./show.js');
+var VOICES = 40, SCREENS = 41;                                        // news that is no channel: something about voices, and SCREENS + a person: about their screen or ours (see onNews)
 var IS = { ABSENT: 0, IDLE: 1, MAKING: 2, INVITED: 3, ANSWERING: 4, ANSWERED: 5, CONNECTING: 6, CONNECTED: 7, ENDED: 8 };
 var WHY = { HUNG_UP: 1, LEFT: 2, LOST: 3, NO_WAY: 4, BROWSER: 5, RULES: 6, VERSION: 7 };
 var TOOK = { INVITATION: 1, ANSWER: 2, NOTHING: -1, DAMAGED: -2, NEWER: -3, OWN: -4, OTHER: -5, NOT_NOW: -6 };
 var PEOPLE = 5, CHANNELS = 8, MESSAGE = 16384, WINDOW = 131072, EXTRA = 8, FRAMES = 4000, VERSION = 2;      // EXTRA: what a message counts for besides its bytes; FRAMES: a second at most
-var HELLO = 0, OPEN = 1, CLOSE = 2, DATA = 3, CREDIT = 4, PING = 5, PONG = 6, BYE = 7, GROUP = 8, VIA = 9;
+var HELLO = 0, OPEN = 1, CLOSE = 2, DATA = 3, CREDIT = 4, PING = 5, PONG = 6, BYE = 7, GROUP = 8, VIA = 9, ABLE = 10, VOICE = 11, SCREEN = 12, CAN = { TALK: 1, SHOW: 2 };
 // What the browser asks how its address looks from outside. Only after the user chose "over the internet".
 var ASK = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'];
 var ICE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -87,11 +90,22 @@ function unpack(b) {
   o.bytes = b; return o;
 }
 function candidate(w, i, moved) { return 'candidate:' + (i + 1 + (moved ? 100 : 0)) + ' 1 udp ' + ((w.far ? 100 : 126) * 16777216 + (65535 - i) * 256 + 255 - (moved ? 65536 : 0)) + ' ' + w.host + ' ' + (moved ? w.port + moved & 65535 || 9 : w.port) + ' typ ' + (w.far ? 'srflx raddr 0.0.0.0 rport 0' : 'host'); }
-function describe(o, mid) { // the page the other browser would have written
-  var l = ['v=0', 'o=- ' + (link.crc32(o.bytes) + 1) + ' 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE ' + mid, 'a=msid-semantic: WMS', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0'], i;
+// s: with a line for sound, too: {mid, format (number of Opus), stream (its number)}. Then it is the same text again with one part more.
+function describe(o, mid, s) { // the page the other browser would have written
+  var l = ['v=0', 'o=- ' + (link.crc32(o.bytes) + 1) + ' ' + (s ? 3 : 2) + ' IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE ' + mid + (s ? ' ' + s.mid : ''), 'a=msid-semantic: WMS', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0'], i;
   for (i = 0; i < o.ways.length; i++) l.push('a=' + candidate(o.ways[i], i, 0));
-  l.push('a=ice-ufrag:' + o.name, 'a=ice-pwd:' + o.pass, 'a=ice-options:trickle', 'a=fingerprint:sha-256 ' + o.print, 'a=setup:' + (!o.answer ? 'actpass' : o.passive ? 'passive' : 'active'), 'a=mid:' + mid, 'a=sctp-port:5000', 'a=max-message-size:262144', '');
-  return l.join('\r\n');
+  var way = ['a=ice-ufrag:' + o.name, 'a=ice-pwd:' + o.pass, 'a=ice-options:trickle', 'a=fingerprint:sha-256 ' + o.print, 'a=setup:' + (!o.answer ? 'actpass' : o.passive ? 'passive' : 'active')];
+  l = l.concat(way, ['a=mid:' + mid, 'a=sctp-port:5000', 'a=max-message-size:262144']);
+  if (s) l = l.concat(['m=audio 9 UDP/TLS/RTP/SAVPF ' + s.format, 'c=IN IP4 0.0.0.0', 'a=rtcp:9 IN IP4 0.0.0.0'], way, ['a=mid:' + s.mid, 'a=sendrecv', 'a=msid:- voice', 'a=rtcp-mux', 'a=rtpmap:' + s.format + ' opus/48000/2', 'a=fmtp:' + s.format + ' minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000'], s.stream ? ['a=ssrc:' + s.stream + ' cname:lantern'] : []);
+  l.push(''); return l.join('\r\n');
+}
+// What matters of the part for sound in a browser's text: {mid, format, stream}, or null if it can't be used. Everything else of it (codecs, extensions) the other side needs not know.
+function soundOf(sdp) {
+  var at = sdp.search(/^m=audio /m), t = at < 0 ? '' : sdp.slice(at), o = {}, m;
+  if (!t || /^m=audio 0 /.test(t)) return null;
+  m = /^a=rtpmap:(\d+) opus\/48000/im.exec(t); if (!m || +m[1] < 35 || +m[1] > 127) return null; o.format = +m[1];
+  m = /^a=mid:([\w-]+)/m.exec(t); if (!m) return null; o.mid = m[1];
+  m = /^a=ssrc:(\d+) /m.exec(t); o.stream = m ? +m[1] >>> 0 : 0; return o;
 }
 // Finds a link or a code in what somebody pasted, with whatever stands around it.
 function find(text) {
@@ -179,12 +193,13 @@ function talk(o) {
 // cfg: as for create. o: {news(): its state changed, up(): it stands, down(): it stood and ended, got(bytes): GROUP, VIA, or one of the channels, rate(): frames a second}
 function connection(cfg, o) {
   var L = {}, state = IS.IDLE, why = 0, given = '', mine = null, theirs = null, wide = false, seen = false, fresh = 0, weak = false;
+  var able = 0, sound = null;                            // able: what the Lantern over there can do besides (CAN); sound: the line for it, {tr, mine, done}
   var pc = null, dc = null, turn = 0, timers = [], rtt = 0, asked = 0, heard = 0, second = 0, frames = 0, hello = false, tries = 0;
   function log(t) { if (cfg.log) cfg.log('wire: ' + t); }
   function be(s) { state = s; o.news(); }
   function after(ms, f) { var me = turn, t = cfg.timer(function () { if (me === turn) f(); }, ms); timers.push(t); if (timers.length > 60) timers.splice(0, 30); return t; }
   function drop() { // forgets the connection, whatever state it is in
-    var p = pc, d = dc, was = hello, i; turn++; for (i = 0; i < timers.length; i++) cfg.stop(timers[i]); timers = []; pc = dc = null; hello = false; weak = false; given = ''; mine = null; theirs = null; rtt = 0; asked = 0;
+    var p = pc, d = dc, was = hello, i; turn++; for (i = 0; i < timers.length; i++) cfg.stop(timers[i]); timers = []; pc = dc = null; hello = false; weak = false; given = ''; mine = null; theirs = null; rtt = 0; asked = 0; able = 0; sound = null;
     if (d) { d.onopen = d.onmessage = d.onclose = d.onerror = null; try { d.close(); } catch (e) { } }
     if (p) { p.onicecandidate = p.onicegatheringstatechange = p.oniceconnectionstatechange = p.onconnectionstatechange = null; cfg.timer(function () { try { p.close(); } catch (e) { } }, 1000); }      // a last word needs a moment to get out
     if (was) { state = IS.ENDED; o.down(); }
@@ -266,7 +281,7 @@ function connection(cfg, o) {
     if (s === 'disconnected' && !weak) { weak = true; o.news(); after(20000, function () { if (weak) end(WHY.LOST); }); }
     if (up && weak) { weak = false; o.news(); }
   }
-  function opened() { hello = false; send([HELLO, 76, 87, VERSION]); after(10000, function () { if (!hello) end(WHY.LOST); }); }
+  function opened() { hello = false; send([HELLO, 76, 87, VERSION, cfg.can || 0]); after(10000, function () { if (!hello) end(WHY.LOST); }); }
   function connected() { hello = true; heard = cfg.now(); second = heard; frames = 0; given = ''; state = IS.CONNECTED; o.up(); if (!hello) return; o.news(); beat(); }
   function beat() { if (cfg.now() - heard > 90000) { end(WHY.LOST); return; } asked = Math.floor(cfg.now()) >>> 0; send(ping(asked)); after(2000, beat); if (o.beat) o.beat(); }
   function got(d) {
@@ -277,7 +292,7 @@ function connection(cfg, o) {
     if (t === HELLO) {
       if (hello || b.length < 4 || b[1] !== 76 || b[2] !== 87) { end(WHY.RULES); return; }
       if (b[3] !== VERSION) { end(WHY.VERSION); return; }
-      connected(); return;
+      able = b.length > 4 ? b[4] & (cfg.can || 0) : 0; connected(); return;
     }
     if (t === BYE) { end(WHY.LEFT); return; }
     if (!hello) { end(WHY.RULES); return; }
@@ -289,6 +304,44 @@ function connection(cfg, o) {
     }
     o.got(b);
   }
+  // ---- sound on the connection that stands ----
+  // Always offered by the one who invited, so that two offers never meet. Over the wire go five bytes; the text that browsers want is made of what both know already.
+  function soundless(e) { log('sound: ' + (e && e.message || e)); sound = { tr: null, done: true }; send([VOICE, voice.NO]); o.sound(null); }
+  function five(kind, s) { return [VOICE, kind, s.format, s.stream & 255, s.stream >> 8 & 255, s.stream >> 16 & 255, s.stream >>> 24]; }
+  L.sing = function () {
+    var me = turn, mid0; if (sound || !pc || state !== IS.CONNECTED) return;
+    sound = { tr: null, mine: null, done: false };
+    function bad(e) { if (me === turn) soundless(e); }
+    try { sound.tr = pc.addTransceiver('audio', { direction: 'sendrecv' }); } catch (e) { bad(e); return; }
+    pc.createOffer().then(function (d) { return me === turn && pc.setLocalDescription(d); }).then(function () {
+      if (me !== turn) return; sound.mine = soundOf(pc.localDescription.sdp); if (!sound.mine) throw new Error('no Opus'); send(five(voice.OFFER, sound.mine));
+    }).then(null, bad);
+    after(20000, function () { if (!sound.done) bad('no answer'); });
+  };
+  function sung(b) { // OFFER, ANSWER, NO
+    var me = turn, s = { mid: '1', format: b[2], stream: b.length === 7 ? stamp(b, 3) : 0 }, mid0;
+    function bad(e) { if (me === turn) soundless(e); }
+    if (b[1] === voice.NO) { if (b.length !== 2) { end(WHY.RULES); return; } if (sound && sound.done && !sound.tr) return; sound = { tr: null, done: true }; o.sound(null); return; }
+    if (b.length !== 7 || s.format < 35 || s.format > 127 || !theirs) { end(WHY.RULES); return; }
+    if (b[1] === voice.OFFER) {
+      if (sound || theirs.answer) { end(WHY.RULES); return; }
+      sound = { tr: null, mine: null, done: false };
+      pc.setRemoteDescription({ type: 'offer', sdp: describe(theirs, '0', s) }).then(function () {
+        var l, i; if (me !== turn) return; l = pc.getTransceivers(); for (i = 0; i < l.length; i++) if (l[i].receiver && l[i].receiver.track && l[i].receiver.track.kind === 'audio') sound.tr = l[i];
+        if (!sound.tr) throw new Error('no track'); sound.tr.direction = 'sendrecv'; return pc.createAnswer();
+      }).then(function (d) { return me === turn && pc.setLocalDescription(d); }).then(function () {
+        if (me !== turn) return; sound.mine = soundOf(pc.localDescription.sdp); if (!sound.mine || sound.mine.format !== s.format) throw new Error('no Opus');
+        sound.done = true; send(five(voice.ANSWER, sound.mine)); o.sound(sound.tr);
+      }).then(null, bad);
+      return;
+    }
+    if (sound && sound.done && !sound.tr) return;       // it took too long, and was given up here
+    if (!sound || sound.done || !sound.mine || !theirs.answer || s.format !== sound.mine.format) { end(WHY.RULES); return; }
+    mid0 = (/^a=mid:(\S+)/m.exec(pc.localDescription.sdp) || [0, '0'])[1]; s.mid = sound.mine.mid; sound.done = true;
+    pc.setRemoteDescription({ type: 'answer', sdp: describe(theirs, mid0, s) }).then(function () { if (me === turn) o.sound(sound.tr); }, bad);
+  }
+  L.sung = sung;
+  L.can = function (what) { return state === IS.CONNECTED && (able & what) !== 0; };
   L.state = function () { return state; };
   L.why = function () { return why; };
   L.flags = function () { return (wide ? 1 : 0) | (seen ? 2 : 0) | (weak && state === IS.CONNECTED ? 4 : 0) | (fresh & 255) << 8; };
@@ -299,6 +352,7 @@ function connection(cfg, o) {
   L.answered = answered;
   L.send = send;
   L.end = end;
+  L.waiting = function () { return dc ? dc.bufferedAmount : 0; };
   L.full = function () { return !!dc && dc.bufferedAmount > 3145728; };
   L.hangUp = function () { var was = state; if (state === IS.IDLE) return; if (state === IS.CONNECTED) send([BYE]); why = WHY.HUNG_UP; drop(); be(was === IS.CONNECTED ? IS.ENDED : IS.IDLE); };
   return L;
@@ -311,11 +365,12 @@ function smooth(old, ms) { ms = Math.max(1, Math.min(9999, ms)); return old ? Ma
 // Up to PEOPLE others. Who invites is in the middle and has a connection with each of the others; these have only the one with the middle, which passes on what
 // they send each other (GROUP says who is there, VIA wraps a frame). For the programs all are the same: person 0 to PEOPLE - 1, each with channels of its own;
 // for a guest, person 0 is the one in the middle. A channel's number is person * CHANNELS + its number there.
-// cfg: {RTC: RTCPeerConnection or null, base: the address for links, now(), timer(f, ms), stop(timer), log}. The machine sets `onNews(channel, or -1
-// for the state of the connection)`.
+// cfg: {RTC: RTCPeerConnection or null, base: the address for links, now(), timer(f, ms), stop(timer), log}. can: what this Lantern can besides (CAN), voice, screen: for host/voice.js and host/show.js. The machine sets `onNews(channel, -1
+// for the state of the connection, VOICES, or SCREENS + a person)`, the page `onSign()`: what its signs say may have changed.
 function create(cfg) {
-  var W = { onNews: null }, waiting = null, spoiled = 0, people = [], cur = 0, guest = false, mine = 0, last = 0, rest = cfg.RTC ? IS.IDLE : IS.ABSENT, why = 0;      // cur: whose connection was begun last; mine: a guest's own number; rest: the state when nobody is there
-  function news(c) { if (W.onNews) W.onNews(c); }
+  var W = { onNews: null, onSign: null }, V = null, S = null, names = [], waiting = null, spoiled = 0, people = [], cur = 0, guest = false, mine = 0, last = 0, rest = cfg.RTC ? IS.IDLE : IS.ABSENT, why = 0;      // cur: whose connection was begun last; mine: a guest's own number; rest: the state when nobody is there
+  if (cfg.can === undefined) cfg.can = (cfg.voice ? CAN.TALK : 0) | (cfg.screen ? CAN.SHOW : 0);
+  function news(c) { if (W.onNews) W.onNews(c); if (c >= VOICES && W.onSign) W.onSign(); }
   function making(p) { var s = p.line.state(); return s > IS.IDLE && s < IS.CONNECTED; }
   function busy() { return making(people[cur]); }
   function there(p) { return p.line.state() === IS.CONNECTED || p.via; }
@@ -323,13 +378,15 @@ function create(cfg) {
   function place() { for (var i = 0; i < PEOPLE; i++) if (!there(people[i]) && !making(people[i])) return i; return -1; }
   function by(number) { for (var i = 0; i < PEOPLE; i++) if (people[i].number === number && (guest ? i > 0 : people[i].line.state() === IS.CONNECTED)) return people[i]; return null; }
   function person(i) {
-    var p = { number: 0, via: false, why: 0, rtt: 0, asked: 0, serial: 0 };      // number: in the group, 0 nobody; via: passed on by the one in the middle
+    var p = { number: 0, via: false, why: 0, rtt: 0, asked: 0, serial: 0, can: 0, apart: {} };      // number: in the group, 0 nobody; via: passed on by the one in the middle; can: what a guest's Lantern can, as the one in the middle says (CAN); apart: numbers of guests that this one doesn't hear any more, or the other way round
     p.line = connection(cfg, {
       news: function () { var s = p.line.state(); if (s === IS.ENDED || s === IS.IDLE) { why = p.line.why(); rest = s; } news(-1); }, rate: function () { return guest ? FRAMES * PEOPLE : FRAMES; },
-      up: function () { rest = IS.IDLE; why = 0; p.talk.start(); if (!guest) { do { last = last % 255 + 1; } while (by(last) && by(last) !== p); p.number = last; tell(); } },
-      down: function () { var k; p.number = 0; p.talk.stop(); if (guest) for (k = 1; k < PEOPLE; k++) gone(people[k], p.line.why()); else tell(); },
+      up: function () { rest = IS.IDLE; why = 0; p.apart = {}; p.talk.start(); if (!guest) { do { last = last % 255 + 1; } while (by(last) && by(last) !== p); p.number = last; for (var k = 0; k < PEOPLE; k++) delete people[k].apart[last]; tell(); } if (V) V.up(i); if (S) S.up(i); },
+      down: function () { var k; p.number = 0; p.talk.stop(); if (guest) for (k = 1; k < PEOPLE; k++) gone(people[k], p.line.why()); else tell(); if (V) V.down(i); if (S) S.down(i); },
       beat: function () { var k, q; if (guest) for (k = 1; k < PEOPLE; k++) { q = people[k]; if (q.via) { q.asked = Math.floor(cfg.now()) >>> 0; pass(q, ping(q.asked)); } } },
-      got: function (b) { if (b[0] === VIA) { if (guest) passed(b); else passOn(p, b); } else if (b[0] === GROUP && guest) group(b); else p.talk.got(b); }
+      got: function (b) { if (b[0] === VIA) { if (guest) passed(b); else passOn(p, b); } else if (b[0] === GROUP && guest) group(b); else if (b[0] === ABLE && guest) abilities(b);
+        else if (b[0] === VOICE && V && b.length > 1 && p.line.can(CAN.TALK)) { if (b[1] <= voice.NO) p.line.sung(b); else V.got(i, b.subarray(1)); } else if (b[0] === SCREEN && S && b.length > 1 && p.line.can(CAN.SHOW)) S.got(i, b.subarray(1)); else p.talk.got(b); },
+      sound: function (tr) { if (V) V.track(i, tr); }
     });
     p.talk = talk({ send: function (b) { if (p.via) pass(p, b); else p.line.send(b); }, news: function (c) { news(i * CHANNELS + c); }, broken: function () { if (p.via) { pass(p, [BYE]); gone(p, WHY.RULES, true); } else p.line.end(WHY.RULES); } });
     return p;
@@ -340,15 +397,17 @@ function create(cfg) {
   function tell() {
     var i, k, l; if (guest) return;
     for (i = 0; i < PEOPLE; i++) if (people[i].number) { l = [GROUP, people[i].number]; for (k = 0; k < PEOPLE; k++) if (k !== i && people[k].number) l.push(people[k].number); people[i].line.send(l); }
+    for (i = 0; i < PEOPLE; i++) if (people[i].number && people[i].line.can(255)) { l = [ABLE]; for (k = 0; k < PEOPLE; k++) if (k !== i && people[k].number) l.push(people[k].number, (people[k].line.can(CAN.TALK) ? CAN.TALK : 0) | (people[k].line.can(CAN.SHOW) ? CAN.SHOW : 0)); if (l.length > 1) people[i].line.send(l); }
   }
   function passOn(p, b) {
-    var q = by(b[1]), f; if (b.length < 3 || b[2] < OPEN || b[2] > BYE) { p.line.end(WHY.RULES); return; }
-    if (!q || q === p) return;                         // it has just left
+    var q = by(b[1]), f; if (b.length < 3 || (b[2] < OPEN || b[2] > BYE) && !(b[2] === SCREEN && p.line.can(CAN.SHOW))) { p.line.end(WHY.RULES); return; }
+    if (!q || q === p || b[2] === SCREEN && !q.line.can(CAN.SHOW)) return;      // it has just left, or is too old
     if (q.line.full()) { p.line.end(WHY.RULES); return; }      // honest programs wait until the other one has read
+    if (b[2] === BYE) { p.apart[q.number] = q.apart[p.number] = true; if (V) V.apart(); }
     f = new Uint8Array(b); f[1] = p.number; q.line.send(f);
   }
   // A guest: who else is there, and what they say.
-  function gone(p, reason, quiet) { if (!p.via && !p.number) return; if (p.via) { p.via = false; p.why = reason; p.rtt = p.asked = 0; p.talk.stop(); news(-1); } if (!quiet) p.number = 0; }      // quiet: still in the group, but nothing more is heard from there
+  function gone(p, reason, quiet) { if (!p.via && !p.number) return; if (p.via) { p.via = false; p.why = reason; p.rtt = p.asked = 0; p.talk.stop(); if (S) S.down(people.indexOf(p)); news(-1); } if (!quiet) p.number = 0; }      // quiet: still in the group, but nothing more is heard from there
   function group(b) {
     var l = Array.prototype.slice.call(b, 2), i, k, p;
     if (b.length < 2 || !b[1] || l.length >= PEOPLE) { people[0].line.end(WHY.RULES); return; }
@@ -358,14 +417,40 @@ function create(cfg) {
     for (i = 0; i < l.length; i++) {
       if (by(l[i])) continue;
       for (k = 1; people[k].number; k++);
-      p = people[k]; p.number = l[i]; p.via = true; p.why = 0; p.rtt = p.asked = 0; p.serial++; p.talk.start();
+      p = people[k]; p.number = l[i]; p.via = true; p.why = 0; p.rtt = p.asked = 0; p.can = 0; p.serial++; p.talk.start(); if (V) V.up(k); if (S) S.up(k);
     }
     news(-1);
   }
+  function abilities(b) { // what the Lanterns of the other guests can: number and bits of each
+    var i, p; if (b.length % 2 === 0 || b.length > PEOPLE * 2) { people[0].line.end(WHY.RULES); return; }
+    for (i = 1; i < b.length; i += 2) { p = by(b[i]); if (p) p.can = b[i + 1] & (cfg.can || 0); } news(-1);
+  }
+  function can(i, what) { var p = people[i]; return there(p) && (guest && i > 0 ? (p.can & what) !== 0 && people[0].line.can(what) : p.line.can(what)); }
+  // Voices (host/voice.js): only where the page gives what they need, and never in a visit.
+  if (cfg.voice) V = voice.create(cfg.voice, {
+    many: PEOPLE, guest: function () { return guest; }, able: function (i) { return can(i, CAN.TALK); }, there: function (i) { return there(people[i]); }, number: function (i) { return people[i].number; },
+    by: function (n) { var p = by(n); return p ? people.indexOf(p) : -1; }, apart: function (i, k) { return !!people[i].apart[people[k].number]; },
+    send: function (i, b) { people[i].line.send([VOICE].concat(b)); }, broken: function (i) { people[i].line.end(WHY.RULES); }, open: function (i) { people[i].line.sing(); }, helped: function () { return !!S && S.helped(); }, free: function () { return S ? S.free() : 1e9; }, news: function () { news(VOICES); }
+  });
+  W.voice = V;
+  // Screens (host/show.js).
+  if (cfg.screen) S = show.create(cfg.screen, {
+    many: PEOPLE, able: function (i) { return can(i, CAN.SHOW); }, there: function (i) { return there(people[i]); }, waiting: function (i) { return people[guest ? 0 : i].line.waiting(); }, broken: function (i) { if (people[i].via) { pass(people[i], [BYE]); gone(people[i], WHY.RULES, true); } else people[i].line.end(WHY.RULES); },
+    send: function (i, b) { var f = new Uint8Array(b.length + 1); f[0] = SCREEN; f.set(b, 1); if (people[i].via) pass(people[i], f); else people[i].line.send(f); }, news: function (i) { if (W.onNews) W.onNews(SCREENS + i); }, sign: function () { if (W.onSign) W.onSign(); }
+  });
+  W.show = S;
+  W.helped = function () { return !!S && S.helped(); };    // somebody else has mouse and keys: then the machine gets at nothing outside of it (host/machine.js)
+  W.through = function (i) { return guest && i > 0; };     // what goes to that person passes through the one in the middle
+  // What the page writes beside its own signs, outside of the machine: the names that the program for all this knows.
+  function named(i) { return people[i] && names[i] && there(people[i]) && names[i].serial === people[i].serial ? names[i].name : ''; }
+  W.nameOf = function (i) { var n = named(i), k; if (!n) return 'Friend ' + (i + 1); for (k = 0; k < PEOPLE; k++) if (k !== i && named(k).toLowerCase() === n.toLowerCase()) return n + ' (' + (i + 1) + ')'; return n; };      // everybody chooses the own name: two may have the same
+  W.call = function (i, name) { var s = '', c, k; name = Array.from(String(name).slice(0, 80)); for (k = 0; k < name.length; k++) { c = name[k].codePointAt(0); if (!(c < 32 || c >= 127 && c < 160 || c === 0xAD || c === 0x61C || c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c === 0xFEFF || c >= 0xE0000) && s.length < 40) s += name[k]; } if (people[i]) names[i] = s ? { name: s, serial: people[i].serial } : null; if (W.onSign) W.onSign(); };
+  W.quiet = function () { if (S) S.quiet(); if (V) V.leave(); };             // the machine starts anew, stopped or was switched off: nothing stays open
   function pass(p, b) { var f = new Uint8Array(b.length + 2); f[0] = VIA; f[1] = p.number; f.set(b, 2); people[0].line.send(f); }
   function passed(b) {
     var p = b.length > 2 ? by(b[1]) : null, t = b[2]; if (!p || !p.via) return;
     if (t === BYE) { gone(p, WHY.LEFT, true); return; }
+    if (t === SCREEN && S && b.length > 3 && can(people.indexOf(p), CAN.SHOW)) { S.got(people.indexOf(p), b.subarray(3)); return; }
     if (t !== PING && t !== PONG) { p.talk.got(b.subarray(2)); return; }
     if (b.length !== 7) return;
     if (t === PING) pass(p, [PONG, b[3], b[4], b[5], b[6]]); else if (p.asked && stamp(b, 3) === p.asked) { p.rtt = smooth(p.rtt, cfg.now() - p.asked); p.asked = 0; }
@@ -421,7 +506,7 @@ function create(cfg) {
   function at(c) { return c >= 0 && c < PEOPLE * CHANNELS ? c % CHANNELS : -1; }
   W.open = function (name, who) { var r; who = who || 0; if (!people[who]) return -2; r = people[who].talk.open(name); return r < 0 ? r : who * CHANNELS + r; };
   W.close = function (c) { of(c).close(at(c)); };
-  W.closeAll = function () { for (var c = 0; c < PEOPLE * CHANNELS; c++) W.close(c); };
+  W.closeAll = function () { W.quiet(); for (var c = 0; c < PEOPLE * CHANNELS; c++) W.close(c); };
   W.name = function (c) { return of(c).name(at(c)); };
   W.peer = function (c) { return of(c).peer(at(c)); };
   W.send = function (c, b) { return of(c).send(at(c), b); };
@@ -429,4 +514,4 @@ function create(cfg) {
   W.recv = function (c) { return of(c).recv(at(c)); };
   return W;
 }
-module.exports = { create: create, pack: pack, unpack: unpack, describe: describe, candidate: candidate, find: find, numberOf: numberOf, IS: IS, WHY: WHY, TOOK: TOOK, ASK: ASK, MESSAGE: MESSAGE, WINDOW: WINDOW, CHANNELS: CHANNELS, FRAMES: FRAMES, PEOPLE: PEOPLE, VERSION: VERSION };
+module.exports = { VOICES: VOICES, SCREENS: SCREENS, SCREEN: SCREEN, CAN: CAN, create: create, pack: pack, unpack: unpack, describe: describe, candidate: candidate, find: find, numberOf: numberOf, IS: IS, WHY: WHY, TOOK: TOOK, ASK: ASK, MESSAGE: MESSAGE, WINDOW: WINDOW, CHANNELS: CHANNELS, FRAMES: FRAMES, PEOPLE: PEOPLE, VERSION: VERSION };

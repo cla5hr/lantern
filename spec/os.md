@@ -96,6 +96,9 @@ address of `{ptr, position, len}`: copy a part of it. 0xB1 W address of `{ptr, l
 a channel 0–39; for that one 0xB7 R: bytes of the next message, -1 none; 0xB7 W address of `{ptr, room}`: take it; 0xB8 R: 1 if it is open over there, too; 0xB8 W address of
 `{ptr, len}`: send. 0xB9 W closes the channel of that number. 0xB5 R: how the last of these went. 0xB6 R: what has news, one after the other: channel + 2, 1 = how it stands, 0 = nothing more, and the interrupt (bit 4) is over.
 0xBA W address of `{person, then room for state, why, flags, ms there and back, serial number}`: fills in the rest.
+0xC8 W address of `{what, value}`: talking (`VoiceDo`, but not Name), 0xC9 W address of `{person or -1, then room for four numbers}`: `WireVoice` of that one or of oneself, 0xCA W address of `{ptr, len, person}`: what the signs of the
+page call that person. 0xCB W address of `{what, a, and for Hand kind, three numbers}`: `ScreenDo`; 0xCC W address of `{person, address of points or 0, how many, tw, th, sx, sy, sw, sh, all, then room for ten numbers}`: `WireSight`.
+0xC8 R: how the last of these went (0 or more, or an `Err`). In 0xB6, 42 is news about talking, 43 + person news about screens. 0xCD to 0xCF are free.
 
 ## 2. Program files (`.lx`)
 
@@ -210,6 +213,10 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 87 | `wire_peer(ch)` | 1: a program over there has it open, too |
 | 88 | `win_pad(id, list: []PadKey)` | up to 16 places in the window that are keys for fingers while it is in front; none takes them away. `ui.pad` in `lib/ui.tlw` draws such buttons |
 | 89 | `wire_who(who, out: *WirePerson)` | about person 0–4: `{state, why, flags, ms there and back, serial}` → state: 7 is there, 8 not any more. The serial number changes when it is somebody else |
+| 102 | `wire_talk(what, value)` / `wire_name(who, name)` | `VoiceDo`: 0 leave the talk, 1 talk (the browser is asked for the microphone), 2 only listen, 3 mute, 4 speak again, 5 how loud: person \| 0–100 << 8. Only Tin Can may do 0 to 4; 1, 2 and 4 work only within 5 s after a click or a key in the page, and not while somebody else has mouse and keys: -12. -3 = another program does this. The end of the program closes the microphone. 6: the signs of the page call that person so (up to 100 bytes; what can't be seen is left out) |
+| 103 | `wire_voice(who, out: *WireVoice)` | person 0–4, or -1 for oneself: `{flags (VoiceIs), level, volume, why (VoiceWhy)}` → the flags. Who asked once gets WIRE with x = -2 when it changes |
+| 104 | `wire_screen(what, a)` / `wire_hand(who, h: *WireHand)` | `ScreenDo`: 1 show the screen to the persons in the bits a (-1 all; only within 5 s after a click or a key) → how many, 0 stop that; both only for Tin Can; 2 look at the screen that person a shows, 3 leave it, 4 ask for mouse and keys there, 5 give them back. -12 = not now or not this program, -10 = nobody shows one there, or that Lantern can't. All of it ends with the program. 6: something that mouse or keys do over there: `{kind, a, b, c}` like the events of port 0x30, kinds 1 to 6 |
+| 105 | `wire_sight(who, s: *WireSight, to)` | how it stands with person 0–4 (`SightIs`), the size of the screen there, its pointer; with `to`: copies the part sx, sy, sw, sh of it, made as large as tw × th, there; only what is new, or all → the flags. Who asked once gets WIRE with x = -3 - person when something changes |
 
 **Pipes** hold 16 KB; `write` may take less than asked (use `write_all`). Writing 0 bytes gives the reader one "end of file"
 without closing the pipe (Ctrl+D). A program without windows that writes to handle 1 when nobody reads it any more is ended
@@ -231,7 +238,7 @@ close the window), 8 RESIZE (x,y = new size; the surface was replaced), 9 FOCUS,
 11 TIMER, 12 NET (x = connection), 13 PAINT (redraw everything), 14 MOUSE_LEAVE, 15 DROP_FILE (files wait at `drop_next`; x, y = where they were dropped, -1 if chosen),
 16 WINDOWS (sent to docks: the window list changed), 17 PIPE (x = handle: data or end arrived on a
 pipe this process reads), 18 NOTE (to docks: a message waits), 19 FILES (x = slot of `file_watch`),
-20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed),
+20 WIRE (x = channel: messages, room to send, or somebody came or left; -1: `wire_state` changed, -2: `wire_voice`, -3 - person: `wire_sight`),
 21 THEME (the colours of the windows changed: ask for them with `theme_get` and draw everything),
 22 JOY (for the dock: a game controller came or left, key = how many there are now).
 Coordinates are relative to the window's surface. Mouse events keep coming to a window
@@ -319,11 +326,35 @@ relay, so some pairs of networks can't be joined. Before a choice was made not e
 passes on what they send each other. For programs there is no difference: `wire_who` tells of five persons, and each has channels. For a guest, person 0 is the one in the middle, who alone can invite. When the middle
 hangs up, it is over for all. The page in the middle could read what it passes on, and nobody else can.
 
-**Frames** on the data channel begin with their kind: 0 HELLO (`LW`, version), 1 OPEN (channel, counter, name), 2 CLOSE (channel, counter), 3 DATA (channel, counter, message), 4 CREDIT (channel,
-counter, bytes read so far), 5 PING and 6 PONG (4 bytes), 7 BYE, 8 GROUP (from the middle: your number, then the numbers of the other guests; again after each change), 9 VIA (a guest's number, then a frame of kind 1 to 7: from a guest to be passed on
+**Frames** on the data channel begin with their kind: 0 HELLO (`LW`, version, since 1.4 one byte more: 1 can talk, 2 can show a screen), 1 OPEN (channel, counter, name), 2 CLOSE (channel, counter), 3 DATA (channel, counter, message), 4 CREDIT (channel,
+counter, bytes read so far), 5 PING and 6 PONG (4 bytes), 7 BYE, 8 GROUP (from the middle: your number, then the numbers of the other guests; again after each change), 10 ABLE (from the middle: number and that byte of each other guest), 11 VOICE, 12 SCREEN (both below), 9 VIA (a guest's number, then a frame of kind 1 to 7 or 12: from a guest to be passed on
 to that one, from the middle passed on from that one). A number is given again only after 255 others. A channel works when both sides have opened the name; the numbers may differ. 131,072 bytes may be on their way in a channel, a message counts
 for 8 more than it has, and only reading makes room: a slow program slows the other side down, and nobody can fill the other's memory. A frame that breaks these rules, or more than 4,000 in a
 second, ends the connection; so do 20 seconds in which the browsers don't hear each other. A guest who breaks them towards another guest is not heard by that one any more; one who sends more than the middle can pass on is shown out.
+
+**Older Lanterns.** 1.2 and 1.3 read only the first four bytes of HELLO, say nothing about what they can, and are never sent one of the kinds 10 to 12: for them nothing has changed, and the links are the same. Behind a middle that old
+nobody can do the new things, not even two guests of 1.4. Tin Can says so on both sides (the older one gets it as an ordinary message).
+
+**Talking** (`host/voice.js`) uses the browser's own sound (Opus, encrypted by the browsers) on the connection that stands. The line for it is made when both sides take part, always by the one who invited, so that two offers never meet.
+Over the wire go only five bytes each way, the number of the format and of the stream: `describe` writes the text that browsers want from what is known already, and no text of the other side reaches a browser. A guest has one line, to the
+middle. The page in the middle mixes for each guest what the others and it say, without that guest's own voice, each as loud as that guest wants it; for two there is nothing to mix, and the microphone goes out directly. Echo, noise and loudness are the browser's business.
+After its kind a VOICE frame has: 1 OFFER and 2 ANSWER (format, stream (4)), 3 NO (this browser didn't manage it), 4 STATE (a guest: `VoiceIs` 1 to 8), 5 ALL (the middle: its own bits, then number and bits of each other guest in the talk), 6 VOLUME (whose, 0 the
+middle, then 0 to 100).
+*Nobody opens somebody else's microphone:* the browser is asked in one place only, that place wants a real click or key in this page less than five seconds ago, and no frame leads there. What others say about themselves is held against them: who says that the microphone is
+closed is not played, whatever arrives. It is closed (the track is stopped, not only silent) when one leaves the talk, when nobody is left, when the line ends, when the program that opened it ends for whatever reason, when the machine stops, starts again or goes off, and with the page.
+
+**Showing the screen** (`host/show.js`, packed by `host/tiles.js`; the window is `apps/shoulder.tlw`). The screen is cut into tiles of 32 × 32 points; what the machine puts on it is compared with what was there, and only tiles that differ are sent. A tile of one colour is
+three bytes. Letters and windows are packed exactly: for each point, is it like the one on the left, above, or one of the last colours? Pictures and games go roughly first, as 8 × 8 waves, and are sent again exactly when they have stood still for 0.6 s.
+Both kinds of answers go through a coder that learns how likely each is. A desktop of 1280 × 800 takes about 45 KB, a typed letter some 100 bytes. What little moves goes first. Each packet is acknowledged when it is on the other screen; when that takes 45 ms
+longer than the shortest time lately, less is sent at once, so that no queue forms in which chat, a race or a voice would have to wait. A SCREEN frame has after its kind, from the one who shows: 1 BEGIN (serial, width (2), height (2)), 2 PICTURE (serial, number (2), then tiles:
+which (2), 0 and how many in a row and the colour (3), or 1 exact or 2 rough and length (2) and bytes), 3 POINTER (x (2), y (2), shape), 4 END, 5 GRANT (0 or 1), 6 SHOWING; from the one who looks: 8 LOOK (0 or 1), 9 ACK (number (2)), 10 ASK, 11 HAND (kind, a (2), b (3), c (2)),
+12 LETGO. Nothing is sent before a LOOK of somebody who was chosen. The one who looks takes screens of 64 to 8192 points a side and at most 9 million, unpacks for at most 8 ms at a time, and ends the line when more than 400,000 bytes wait.
+
+**Helping.** Who shows decides, in a sign of the page outside of the machine (`host/band.js`): a strip above the screen that says who sees it, with "Stop", and a question that only a real click on it answers. No program and no frame can press it, and the yes holds until it is taken back, once.
+Then HAND frames become events of the machine: keys 1 to 400, places on the screen, three buttons, at most 400 a second. One's own mouse, finger or key keeps the helper's out for 1.5 s and lets go of what they hold; Escape (the back button on a phone) and the strip end it.
+What a helper can do is everything in this machine, and nothing outside of it. As long as somebody helps (`Machine.helped`) the machine's ways out are shut: no file given to or asked from the computer around it, nothing onto its clipboard, no full screen, no installing, no computers but the built-in ones
+(a line that was open is closed when it is used), no page of the browser outside that wasn't there, no invitation given or taken, no microphone, no showing to more people. Two things follow from "everything": the helper can send files from here through Tin Can, and a program that was left behind can later do
+what every program can. That is why the kernel lets only `/sys/apps/tincan.lx` open the microphone or show the screen, and why the press that ended the helping counts for neither. For two guests everything passes through the page in the middle, which with a changed Lantern could see it and take the helper's place; the question says so.
 
 **The other side is a stranger.** `lib/wire.tlw` has what programs need for that: `WireMsg` reads a message and never past its end, `wire_clean` makes a text of one line without invisible or
 turning letters, `wire_file_name` a name without a path, not hidden, never `.lx`. A program that keeps something about a person looks at the serial number, too. Tin Can writes a file only after a yes, beside what is in `/home/Downloads`, up to 16 MB if there is room, and doesn't open it.
@@ -340,5 +371,5 @@ heard for a second and a half is drawn as a mere light and touches nobody; who l
 waits for the next. The messages are listed at the top of the file, and every number in them is checked: nonsense from a guest ends only the line to that guest. In Tin Can the one in the middle opens the race for
 all (`Say.Race`), and a guest can ask for one (`Say.Wish`).
 
-The tests join whole machines: `tests/os/wire*.test.js`,
-with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari.
+The tests join whole machines: `tests/os/wire*.test.js`, and `tests/host/voice.test.js`, `show.test.js` and `band.test.js` try the parts of the page,
+with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari, and one for sound (`fake_sound.js`) with their habits.

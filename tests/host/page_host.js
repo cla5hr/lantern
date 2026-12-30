@@ -8,8 +8,9 @@ var tabs = [];
 function Element(tag, tab) { this.tagName = tag; this.tab = tab; this.style = { cssText: '' }; this.children = []; this.attributes = []; this.on = {}; this.textContent = ''; this.value = ''; this.id = ''; this.parent = null; }
 var E = Element.prototype;
 Object.defineProperty(E, 'firstChild', { get: function () { return this.children[0] || null; } });
+Object.defineProperty(E, 'parentNode', { get: function () { return this.parent && this.parent.children.indexOf(this) >= 0 ? this.parent : null; } });
 E.appendChild = function (c) { return this.insertBefore(c, null); };
-E.insertBefore = function (c, at) { var i = at ? this.children.indexOf(at) : this.children.length; this.children.splice(i, 0, c); c.parent = this; return c; };
+E.insertBefore = function (c, at) { if (c.parentNode) c.parent.removeChild(c); var i = at ? this.children.indexOf(at) : this.children.length; this.children.splice(i, 0, c); c.parent = this; return c; };
 E.removeChild = function (c) { this.children = this.children.filter(function (x) { return x !== c; }); return c; };
 E.setAttribute = function (n, v) { this.attributes.push({ name: n, value: v }); };
 E.removeAttribute = function () { };
@@ -17,7 +18,7 @@ E.addEventListener = function (n, f) { (this.on[n] = this.on[n] || []).push(f); 
 E.removeEventListener = function (n, f) { this.on[n] = (this.on[n] || []).filter(function (g) { return g !== f; }); };
 E.focus = E.blur = E.select = E.setSelectionRange = function () { };
 E.click = function () { this.tab.touched.push('click on ' + this.tagName); };
-E.getBoundingClientRect = function () { return { left: 0, top: this.tab.el('visit') ? 36 : 0, width: this.width, height: this.height }; };
+E.getBoundingClientRect = function () { return { left: 0, top: this.tab.el('visit') ? 36 : this.tab.el('shown') ? 38 : 0, width: this.width, height: this.height }; };
 E.getContext = function () { return { putImageData: function () { }, fillRect: function () { } }; };
 E.find = function (id) { var i, r; if (this.id === id) return this; for (i = 0; i < this.children.length; i++) { r = this.children[i].find(id); if (r) return r; } return null; };
 
@@ -37,7 +38,7 @@ function Tab(browser, href, session) {
   ['screen', 'keys', 'note'].forEach(function (id) { var e = new Element(id === 'screen' ? 'canvas' : id === 'keys' ? 'textarea' : 'div', self); e.id = id; body.appendChild(e); });
   ['info', 'kernel', 'system'].forEach(function (id) { var e = new Element('script', self); e.id = id; e.textContent = part(browser.html, id); body.appendChild(e); });
   doc = { body: body, head: head, documentElement: root, hidden: false, fullscreenElement: null, activeElement: null,
-    getElementById: function (id) { return root.find(id); }, createElement: function (t) { if (t !== 'div' && t !== 'button') reach('element ' + t); return new Element(t, self); },
+    getElementById: function (id) { return root.find(id); }, createElement: function (t) { if (t === 'audio' && browser.room) return browser.room.cfg().Sound(); if (t !== 'div' && t !== 'button') reach('element ' + t); return new Element(t, self); },
     addEventListener: E.addEventListener, on: {}, execCommand: function (c) { reach('command ' + c); return true; } };
   this.doc = doc;
   var loc = { search: u.search, hash: u.hash, protocol: u.protocol, host: u.host, hostname: u.hostname, pathname: u.pathname, href: href, reload: function () { if (!self.gone) self.gone = loc.href; } };
@@ -51,6 +52,7 @@ function Tab(browser, href, session) {
   lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function () { return database(browser); } }; });
   var nav = { clipboard: { writeText: function (t) { reach('clipboard ' + t); return Promise.resolve(); } } };
   this.nav = nav; if (browser.persist) nav.storage = { persist: function () { reach('persist'); return Promise.resolve(true); } };
+  if (browser.room) { win.MediaStream = browser.room.cfg().Stream; win.AudioContext = browser.room.cfg().Context; nav.mediaDevices = browser.room.cfg().media; }      // from fake_sound.js: this browser has sound tracks and a microphone
   if (browser.sticks) nav.getGamepads = function () { return browser.sticks; };
   lazy(nav, 'locks', function () { return { request: function (n, o, f) { return new Promise(function (yes) { setTimeout(function () { if (browser.held[n]) { f(null); yes(); return; } browser.held[n] = self; Promise.resolve(f({})).then(yes); }, 0); }); } }; });
   function Channel(name) { this.name = name; this.onmessage = null; this.tab = self; browser.ears.push(this); }
@@ -63,8 +65,9 @@ function Tab(browser, href, session) {
   // Timers of a tab end with it.
   function timer(f, ms) { var t = setTimeout(function () { if (self.closed) return; try { f(); } catch (e) { self.log.push('threw ' + (e && e.stack || e)); } }, ms); self.timers.push(t); if (self.timers.length > 500) self.timers.splice(0, 250); return t; }
   this.fire = function (target, name, more) { var e = Object.assign({ isTrusted: true, preventDefault: function () { }, stopPropagation: function () { }, target: target, button: 0, buttons: 0, clientX: 0, clientY: 0 }, more || {}); (target.on[name] || []).slice().forEach(function (f) { f(e); }); if (target !== win) (win.on[name] || []).slice().forEach(function (f) { f(e); }); return e; };
+  var Rtc = browser.RTC && function (c) { reach('RTCPeerConnection'); return new browser.RTC(c); }; if (Rtc && browser.room) Rtc.prototype.addTransceiver = true;
   new Function('window', 'document', 'navigator', 'BroadcastChannel', 'WebSocket', 'fetch', 'XMLHttpRequest', 'Image', 'Worker', 'RTCPeerConnection', 'setTimeout', 'MessageChannel', 'ImageData', 'console', 'process', 'global', 'globalThis', 'require', code)(
-    win, doc, nav, browser.without.channels ? undefined : Channel, Socket, none('fetch'), none('XMLHttpRequest'), none('Image'), none('Worker'), browser.RTC && function (c) { reach('RTCPeerConnection'); return new browser.RTC(c); }, timer, undefined, Picture, { log: function (l) { self.log.push(String(l)); } }, undefined, undefined, undefined, undefined);
+    win, doc, nav, browser.without.channels ? undefined : Channel, Socket, none('fetch'), none('XMLHttpRequest'), none('Image'), none('Worker'), Rtc, timer, undefined, Picture, { log: function (l) { self.log.push(String(l)); } }, undefined, undefined, undefined, undefined);
 }
 Tab.prototype.el = function (id) { return this.root.find(id); };
 Tab.prototype.button = function (re) { var v = this.el('visit'); return v ? v.children.filter(function (c) { return c.tagName === 'button' && c.style.display !== 'none' && re.test(c.textContent); })[0] || null : null; };

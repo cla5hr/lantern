@@ -32,7 +32,14 @@ if (file) visit = guest.begin(file);
 var app = require('./app.js').create(window, visit);        // installed, or able to be
 var k = data('kernel'), system = require('./inflate.js').inflate(data('system'), info.systemBytes);
 // The other Lantern (host/wire.js). Not in a visit, and nothing happens before the user wants it. Browsers without WebRTC, and Moth: it says so.
-var wire = visit ? null : require('./wire.js').create({ RTC: typeof RTCPeerConnection === 'function' ? RTCPeerConnection : null, base: link.base(window.location), now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); } });
+// Voices need a browser with sound tracks; an older one joins without them.
+var band = visit ? null : require('./band.js').create(window), Rtc = typeof RTCPeerConnection === 'function' ? RTCPeerConnection : null, voice = null;
+if (band && Rtc && window.MediaStream && Rtc.prototype && Rtc.prototype.addTransceiver) voice = {
+  media: navigator.mediaDevices || null, Sound: function () { return document.createElement('audio'); }, Stream: window.MediaStream, Context: window.AudioContext || window.webkitAudioContext || null, pressed: band.pressed,
+  now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); }
+};
+var wire = visit ? null : require('./wire.js').create({ RTC: Rtc, voice: voice, screen: Rtc && { pressed: band.pressed, now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); } }, base: link.base(window.location), now: function () { return performance.now(); }, timer: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, log: function (l) { console.log(l); } });
+if (band) { band.canvas = canvas; band.watch(wire); }
 var bare = function () { try { window.history.replaceState(null, '', window.location.href.split('#')[0]); } catch (e) { } }; // an invitation is good for once: it doesn't stay in the address
 // One's own Lantern has started: what was kept in a visit arrives in it. `saves`: it is the one whose disk is stored.
 function arrive(api, saves) {
@@ -51,7 +58,7 @@ function go() { window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: /[?&]small(&|$)/.test(window.location.search) ? 67108864 : Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
   system: system, net: require('./net.js').create({ relay: !visit && (info.relay || (app.native ? { line: app.line } : null)) || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
-  outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire,
+  outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire, band: band,
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
 }); }
 if (hash.slice(0, 3) === '#a=') bare();                // an answer, but nobody here has asked

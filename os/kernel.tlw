@@ -35,7 +35,7 @@ struct Proc {
     ctx: [64]i32,                         // first: pc, r1..r31, then f0..f15
     pid: i32, state: i32, stopped: bool,  // state: 0 free, 1 ready, 2 waiting
     wait: i32, wake: i32, retry: bool, polled: i32,
-    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, own: bool, behind: bool, unsaved: bool, wire: bool,        // wire: tell it when the connection to the other Lantern changes
+    parent: i32, name: str, cpu_us: i32, cpu_ms: i32, asked: i32, intr: bool, own: bool, behind: bool, unsaved: bool, wire: bool, voices: bool, screens: bool,        // wire: tell it when the connection to the other Lantern changes; voices, screens: when something about talking, or about screens does
     code: i32, code_size: i32,
     h: [MAX_HANDLE]Handle,
     cwd: str, watch: [4]str,              // directories whose changes it wants to hear of
@@ -47,6 +47,8 @@ var _exits: [512]i32;                     // pid, code pairs of the last program
 var _exit_at: i32;
 var _conns: [MAX_CONN]i32;                // owner pid, 0 = free
 var _wires: [40]i32;                      // the same for the channels to another Lantern
+var _talker: i32;                         // who opened the microphone
+var _shower: i32; var _looker: i32; var _seen: i32;      // who shows the screen; who looks at somebody's, and whose
 var _clip: str;
 var _now: i32;
 var _shell: i32;                          // pid of the desktop
@@ -411,6 +413,7 @@ fn proc_end(p: *Proc, code: i32) {
     for i in 0..MAX_HANDLE { _close(&p.h[i]); }
     for i in 0..MAX_CONN { if _conns[i] == p.pid { port_out(0x50, i); port_out(0x58, 0); _conns[i] = 0; } }
     for i in 0..40 { if _wires[i] == p.pid { port_out(0xB9, i); _wires[i] = 0; } }
+    if _talker == p.pid { _talk(VoiceDo.Leave, 0); } if _shower == p.pid { _screen(ScreenDo.Stop, 0); _shower = 0; } if _looker == p.pid { _screen(ScreenDo.Leave, _seen); _looker = 0; }
     _pool_put_all(&_code, p.pid);
     _pool_put_all(&_mem, p.pid);
     _exits[_exit_at] = p.pid; _exits[_exit_at + 1] = code; _exit_at = (_exit_at + 2) & 511;
@@ -888,6 +891,8 @@ fn _syscall(p: *Proc, n: i32) {
         }
         78 => { if port_in(0xA3) == 0 { r = Err.Denied; } else { port_out(0xA3, a); } }
         80, 81, 82, 83, 84, 85, 86, 87, 89 => r = _wire_call(p, n, a, b, c),
+        102, 103 => r = _voice_call(p, n, a, b, c, d),
+        104, 105 => r = _screen_call(p, n, a, b, c),
         73 => { let w = win_find(a); if w == null || !_ok(b, 16) { r = Err.BadArg; } else { *(b as *Rect) = wm_frame(w); } }
         72 => { let w = win_find(a); r = w == null ? Err.BadArg : wm_zone(w, b); }
         60 => {
@@ -1040,10 +1045,47 @@ fn _wire_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
     port_out(0xB7, (&req[0]) as i32); let r = port_in(0xB5);
     return r < 0 ? Err.NoSpace : r;
 }
+// Talking: 102 and 103. What is allowed is decided outside of the machine (host/voice.js); here the microphone is bound to the program that opened it.
+// Only Tin Can may ask for these two: a program that somebody left here must not wait for the next click with it. (/sys can't be written to.)
+fn _is_can(p: *Proc) -> bool { return p.name == "/sys/apps/tincan.lx"; }
+fn _talk(what: i32, value: i32) -> i32 { var req: [2]i32 = [what, value]; port_out(0xC8, (&req[0]) as i32); if what == VoiceDo.Leave { _talker = 0; } return port_in(0xC8); }
+fn _voice_call(p: *Proc, n: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    var req: [5]i32;
+    if n == 103 {
+        if !_ok(b, sizeof(WireVoice)) || a < -1 || a >= WIRE_PEOPLE { return Err.BadArg; }
+        req[0] = a; port_out(0xC9, (&req[0]) as i32); p.voices = true; *(b as *WireVoice) = WireVoice { flags: req[1], level: req[2], volume: req[3], why: req[4] };
+        return req[1];
+    }
+    if a == VoiceDo.Name { if b as u32 >= WIRE_PEOPLE || !_ok(c, d) || d > 100 { return Err.BadArg; } req[0] = c; req[1] = d; req[2] = b; port_out(0xCA, (&req[0]) as i32); return port_in(0xC8); }
+    if a < 0 || a > VoiceDo.Volume || (a == VoiceDo.Volume && ((b & 255) >= WIRE_PEOPLE || b < 0 || b >> 8 > 100)) { return Err.BadArg; }
+    if a < VoiceDo.Volume && !_is_can(p) { return Err.Denied; }
+    if _talker != 0 && _talker != p.pid && a < VoiceDo.Volume { return Err.Exists; }      // another program does this
+    let r = _talk(a, b); if r >= 0 && (a == VoiceDo.Talk || a == VoiceDo.Listen) { _talker = p.pid; }
+    return r;
+}
+// Screens: 104 and 105. Who sees ours, and who may use mouse and keys, is decided outside, too (host/show.js, host/band.js).
+fn _screen(what: i32, who: i32) -> i32 { var req: [6]i32 = [what, who, 0, 0, 0, 0]; port_out(0xCB, (&req[0]) as i32); return port_in(0xC8); }
+fn _screen_call(p: *Proc, n: i32, a: i32, b: i32, c: i32) -> i32 {
+    if n == 105 {
+        if !_ok(b, sizeof(WireSight)) || a as u32 >= WIRE_PEOPLE { return Err.BadArg; } let s = b as *WireSight; var q: [20]i32; p.screens = true;
+        if c != 0 { if s.tw < 1 || s.th < 1 || s.tw > 8192 || s.th > 8192 || (c & 3) != 0 || !_ok(c, s.tw * s.th * 4) { return Err.BadArg; } q[1] = c; q[2] = s.tw * s.th; q[3] = s.tw; q[4] = s.th; q[5] = s.sx; q[6] = s.sy; q[7] = s.sw; q[8] = s.sh; q[9] = s.all ? 1 : 0; }
+        q[0] = a; port_out(0xCC, (&q[0]) as i32); s.flags = q[10]; s.width = q[11]; s.height = q[12]; s.px = q[13]; s.py = q[14]; s.shape = q[15]; s.x = q[16]; s.y = q[17]; s.w = q[18]; s.h = q[19]; return s.flags;
+    }
+    if a < 0 || a > ScreenDo.Hand || (a >= ScreenDo.Look && b as u32 >= WIRE_PEOPLE) { return Err.BadArg; }
+    if a == ScreenDo.Hand { if !_ok(c, sizeof(WireHand)) { return Err.BadArg; } if _looker != p.pid || _seen != b { return Err.Denied; } let h = c as *WireHand; var req: [6]i32 = [a, b, h.kind, h.a, h.b, h.c]; port_out(0xCB, (&req[0]) as i32); return port_in(0xC8); }
+    if a > ScreenDo.Look && (_looker != p.pid || _seen != b) { return Err.Denied; }
+    if a <= ScreenDo.Show && !_is_can(p) { return Err.Denied; }
+    if a <= ScreenDo.Show && _shower != 0 && _shower != p.pid { return Err.Exists; }
+    let r = _screen(a, b);
+    if a == ScreenDo.Show && r > 0 { _shower = p.pid; } if a == ScreenDo.Stop { _shower = 0; } if a == ScreenDo.Look && r >= 0 { _looker = p.pid; _seen = b; } if a == ScreenDo.Leave { _looker = 0; }
+    return r;
+}
 fn _poll_wire() {
     for k in 0..64 {
         let news = port_in(0xB6); if news == 0 { return; }  // 1: how it stands; from 2: a channel
         if news == 1 { for q in procs[..] { if q != null && q.wire { var e = Event { kind: Ev.Wire, x: -1 }; k_event(q.pid, &e); } } continue; }
+        if news == 42 { for q in procs[..] { if q != null && q.voices { var e = Event { kind: Ev.Wire, x: -2 }; k_event(q.pid, &e); } } continue; }
+        if news >= 43 { for q in procs[..] { if q != null && q.screens { var e = Event { kind: Ev.Wire, x: 40 - news }; k_event(q.pid, &e); } } continue; }
         if news - 2 < 40 && _wires[news - 2] != 0 { var e = Event { kind: Ev.Wire, x: news - 2 }; k_event(_wires[news - 2], &e); }
     }
 }
