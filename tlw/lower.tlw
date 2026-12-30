@@ -14,10 +14,11 @@ enum V {
     Mem,        // at base (see Base in tlw/ir.tlw; r, sym) + off, and + (register x << sh) if idx
     Cmp         // a comparison to jump on: branch instruction off on registers r and n
 }
-struct Val { k: u8, base: u8, sh: i8, ut: bool, mut: bool, idx: bool, t: *Type, r: i32, n: i32, off: i32, x: i32, sym: *Sym, name: *Name, v: f64 }
+struct Val { k: u8, base: u8, sh: i8, ut: bool, mut: bool, idx: bool, t: *Type, r: i32, n: i32, off: i32, x: i32, sym: *Sym, name: *Name, v: f64,
+    at: i32, at_off: i32 }                           // of a variable that a debugger can see: its slot + 1, for the second half of a slice + 4
 struct Local { name: *Name, val: *Val, next: *Local }
 struct Deferred { s: *Node, next: *Deferred }
-struct Scope { up: *Scope, names: *Local, defers: *Deferred }
+struct Scope { up: *Scope, names: *Local, defers: *Deferred, vis: i32 }
 struct Loop { label: *Name, cont: *Block, brk: *Block, scope: *Scope }
 
 var _nowhere: Ins;                                   // instructions that can never run go here
@@ -29,7 +30,10 @@ struct Lower {
     inst: *Inst, d: *Decl, file: *File, f: *Func, scope: *Scope, loops: Vec<Loop>, line: i32,
     had: *Node, had_v: *Val,                         // what lval has worked out about a field that is not a place, for expr
     cur: *Block, code: Vec<Ins>,                     // the block being filled, and its instructions so far
-    started: i32, in_defer: bool, label: *Name, ret_loc: *Val, serial: i32, late: Vec<Ins>
+    started: i32, in_defer: bool, label: *Name, ret_loc: *Val, serial: i32, late: Vec<Ins>,
+    // Made to be looked into (tlw build --look): what each variable holds is also in a place of its own on the stack, and every
+    // statement begins with a `hint` that a debugger can replace. vis: the newest variable that can be seen (from 1).
+    look: bool, vis: i32, quiet: bool, still: bool
 }
 impl Lower {
     fn fail(self, n: *Node) { if n != null { fail_at(n.file, n.line, n.col); } else { fail_at(self.file, self.line, 0); } }
@@ -71,9 +75,25 @@ impl Lower {
         self.cur = &dead_block;
     }
 
+    // ---- for debuggers ----
+    fn hint(self) { if self.look && !self.still && self.cur.live { self.emit(Op.Hint, 0, 0, self.vis).imm = 8; } }
+    fn note(self, n: *Name, t: *Type, slot: i32, ref: bool) {
+        if !self.look { return; }
+        size_of(t);
+        self.f.vars.push(LookVar { name: n.s, t: t, slot: slot, ref: ref, up: self.vis }); self.vis = self.f.vars.len;
+    }
+    fn nul(self, r: i32) -> i32 { if self.look && !self.quiet { self.emit(Op.Chk, 0, r, 0).imm = 1; } return r; }     // stops at the very place where a null pointer is used
+    fn shadow(self, l: *Val) {                       // a variable in registers: a copy of it for the debugger
+        if l.at == 0 { return; }
+        let m = self.val(V.Mem, l.t);
+        m.base = Base.Slot; m.r = l.at - 1; m.off = l.at_off;
+        if l.t.k == Ty.Slice { self.store_at(I32, m, l.r, 0); self.store_at(I32, m, l.n, 4); } else { self.store_at(l.t, m, l.r, 0); }
+    }
+    fn follow(self, n: *Name, l: *Val) { if self.look { let k = size_of(l.t); l.at = self.slot(k, l.t.align) + 1; self.note(n, l.t, l.at - 1, false); } }
+
     // ---- scopes ----
-    fn push(self) { let s = made::<Scope>(&temp); s.up = self.scope; self.scope = s; }
-    fn pop(self) { let s = self.scope; if self.cur.live { self.run_defers(s); } self.scope = s.up; }
+    fn push(self) { let s = made::<Scope>(&temp); s.up = self.scope; s.vis = self.vis; self.scope = s; }
+    fn pop(self) { let s = self.scope; if self.cur.live { self.run_defers(s); } self.scope = s.up; self.vis = s.vis; }
     fn run_defers(self, s: *Scope) {
         let all = s.defers;
         var d = all;
@@ -106,6 +126,7 @@ impl Lower {
         else { l = self.temp_(t); }
         l.mut = mut; l.name = name;
         self.add_name(name, l);
+        if l.k == V.Var { self.follow(name, l); } else { self.note(name, t, l.r, false); }
         return l;
     }
 
@@ -193,6 +214,7 @@ impl Lower {
             else if t.k == Ty.Float { if v.k == V.Con { self.emit(Op.Fconst, l.r, 0, 0).set_float(v.v); } else { self.emit(Op.Fmov, l.r, self.reg(v), 0); } }
             else if v.k == V.Con && v.v != 0.0 { self.emit(Op.Li, l.r, 0, 0).imm = to_int32(v.v); }
             else { self.emit(Op.Mov, l.r, self.reg(v), 0); }
+            self.shadow(l);
             return;
         }
         if is_agg(t) { self.copy(l, v, t); return; }
@@ -266,17 +288,17 @@ impl Lower {
                 if b.t.k != Ty.Ptr { format(said(), "cannot dereference ", b.t.name); self.fail(e); }
                 if b.t.to == VOID { said().add("cannot dereference *void"); self.fail(e); }
                 size_of(b.t.to);
-                return self.mem(b.t.to, self.reg(b));
+                return self.mem(b.t.to, self.nul(self.reg(b)));
             }
             N.Field => {
                 var b = self.place_or_value(e.a);
                 let len = e.name.s == "len";
                 if b.t.k == Ty.Slice && (len || e.name.s == "ptr") {
                     let t = len ? I32 : ptr_type(b.t.to);
-                    if b.k == V.Var { let v = self.var_(t, len ? b.n : b.r, 0); v.mut = b.mut; v.name = e.name; return v; }
+                    if b.k == V.Var { let v = self.var_(t, len ? b.n : b.r, 0); v.mut = b.mut; v.name = e.name; v.at = b.at; v.at_off = len ? 4 : 0; return v; }
                     if b.k == V.Mem { if b.idx { b = self.mem(b.t, self.addr(b)); } return self.part(t, b, len ? 4 : 0); }
                 }
-                if b.t.k == Ty.Ptr { b = self.mem(b.t.to, self.reg(self.load(b))); }
+                if b.t.k == Ty.Ptr { b = self.mem(b.t.to, self.nul(self.reg(self.load(b)))); }
                 if b.t.k != Ty.Struct {
                     if b.k == V.Slice || (b.t.k == Ty.Array && len) { self.had = e; self.had_v = b; return null; }
                     self.no_field(b.t.k == Ty.Ptr ? "pointer to pointer" : b.t.name, e);
@@ -302,7 +324,7 @@ impl Lower {
                 let i = self.reg(iv);
                 if t.k == Ty.Slice { self.emit(Op.Chk, i, b.n, 0); b = self.mem(el, b.r); }
                 else if t.k == Ty.Array { self.emit(Op.Chk, i, self.li(t.n), 0); }
-                else { b = self.mem(el, self.reg(b)); }
+                else { b = self.mem(el, self.nul(self.reg(b))); }
                 if iv.k == V.Con && abs(iv.v * es) < 16777216.0 { return self.part(el, b, iv.v as i32 * es); }
                 // indexed addressing only for single values: struct fields and nested elements need a plain address
                 if (es == 1 || es == 2 || es == 4 || es == 8) && !is_agg(el) { let r = self.part(el, b, 0); r.idx = true; r.x = i; r.sh = ctz(es); return r; }
@@ -474,7 +496,10 @@ impl Lower {
             N.Range => return self.range(e),
             N.Addr => {
                 if e.a.k == N.Name && self.local(e.a.name) == null { let d = find(e.a.name, e.a.file); if d != null && d.k == D.Fn { return self.expr(e.a, want); } }
+                let quiet = self.quiet;
+                self.quiet = true;                   // an address may be worked out from null, too
                 let l = self.lval(e.a);
+                self.quiet = quiet;
                 if l == null { said().add("cannot take the address of a temporary value"); self.fail(e); }
                 if l.k == V.Var { format(said(), "cannot take the address of '", e.a.name != null ? e.a.name.s : "this", "'"); self.fail(e); }
                 return self.in_reg(ptr_type(l.t), self.addr(l));

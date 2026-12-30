@@ -202,6 +202,7 @@ In `lib/`, on the machine in `/sys/share/tallow/lib`. Each file begins with an e
 | `gfx.tlw` | drawing and text on a surface |
 | `ui.tlw` | windows and controls; `ui_text.tlw`, `ui_files.tlw` for editing text and opening files |
 | `game.tlw` | the frame of a game: time, keys, controllers, sound, scores |
+| `look.tlw`, `look_py.tlw`, `ui_look.tlw` | looking into another program: its calls, variables, one line after the other (`tlw build --look`, `os.md`) |
 | `theme.tlw`, `basket.tlw`, `finder.tlw`, `wallmove.tlw` | the colours of all windows, the wastebasket, the search of the launcher, the wallpapers that move |
 
 What `new`, `str_dup`, `str_cat`, `file_read` and `StrBuf.copy` return belongs to the caller, who frees it. `items()`, `str()` and `get()` of a

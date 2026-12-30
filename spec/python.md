@@ -71,6 +71,18 @@ translates a function anew for every place where it is entered again, so one big
 
 *The terminal.* While it waits for a line Python asks the terminal for its prompt, indentation and history (call 39, code 6 to a terminal: `spec/os.md`), and takes Ctrl+C for itself (`Job.Own`).
 
+### Looking into a program
+
+`python --look FILE.py` is how the Editor and `look` start a program. The compiler then puts `B.Line` before each statement of files that are not on the system
+disk (`py/look.tlw`); without `--look` there are none and nothing is slower. With them a program takes 8 to 20 % longer. The interpreter tells about itself with
+`look_do(0, 8, table, why)` (`spec/os.md`): `table` is an array of words, `PyT` in `lib/look_types.tlw`, with the addresses of the current frame, instruction and
+exception, the files that were compiled and the lines with statements. It stands still when a file was compiled (so that red dots find their lines), at a line that is wanted, and before an
+exception that nobody will catch unwinds the frames. The one who looks (`lib/look_py.tlw`) writes three things into the table: whether to stand still at every line, up to which frame,
+and 2048 bits for lines. So a loop or a recursion that is passed over runs at full speed. Everything else, frames, dictionaries, objects, he reads from the memory of the interpreter;
+the places of the fields stand in `lib/look_py.tlw` as numbers and have to follow `py/ob.tlw` (`tests/os/look_py.test.js` notices if they don't).
+
+A Python program that was started without `--look` can be looked into as well (Monitor): its calls and variables are there, but it only goes on, not line by line.
+
 ## Tests
 
 `tests/py/`: `programs/` (programs and what a real 3.12 printed), `errors.txt` and `syntax.txt` (mistakes and how they are explained), limits, turtle, and the whole computer. They need no Python. `make.js` writes the expected

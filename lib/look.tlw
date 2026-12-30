@@ -1,0 +1,818 @@
+// Looking into another program: hold it, see where it is and what its variables hold, let it go on. What a debugger is made of.
+//
+//     var k: Looker;
+//     let pid = k.start("/tmp/game.lx", args, 0, 1);      // held before its first instruction; or k.attach(pid)
+//     k.stop_at("/home/game.tlw", 12, "i == 3");
+//     k.go(How.Go);
+//     while k.wait() { ... k.frames, k.text(...) ... k.go(How.Over); }      // with windows: Ev.Look instead of wait
+//
+// Names, types and lines come from the program file, if it was made with `tlw build --look` (toolchain/look.js describes
+// them). Without them there are still addresses, registers and memory. A program file may be a stranger's: every number in it is checked.
+// The calls of the system are 106 to 109, see spec/os.md; the kernel's side is os/look.tlw.
+import "lib/std.tlw";
+import "lib/num.tlw";
+import "lib/look_types.tlw";
+import "lib/look_py.tlw";
+
+fn look_do(pid: i32, what: LookDo, a: i32, b: i32) -> i32 { return sys(106, pid, what, a, b); }
+fn look_state(pid: i32, out: *Held) -> i32 { return sys(107, pid, 0, out); }
+fn look_read(pid: i32, at: i32, buf: []u8) -> i32 { return sys(108, pid, at, buf); }      // bytes it got
+fn look_words(pid: i32, which: i32, buf: []u8) -> str { let n = sys(109, pid, buf, which); return buf[..max(0, min(n, buf.len))]; }      // which: 0 what it said when it crashed, 1 the path of its file
+
+// ---- what the program file tells ------------------------------------------------------------------------
+struct LkFile { name: str, own: bool, path: str }                 // own: the user's; path: where it is on this disk
+struct LkField { name: str, t: i32, off: i32 }                    // of a struct; of an enum: a name and its value
+struct LkType { k: i32, name: str, size: i32, to: i32, n: i32, fields: []LkField }     // k: a letter, see toolchain/look.js
+struct LkVar { name: str, t: i32, ref: bool, off: i32, up: i32 }  // ref: the place holds its address
+struct LkRow { at: i32, line: i32, file: i32, vis: i32 }          // at: from the start of the function; vis: -1, or a statement begins, and this is the newest variable seen there
+struct LkFunc { name: str, file: i32, line: i32, end: i32, at: i32, size: i32, frame: i32, ra: i32, ready: i32, own: bool, ret: i32, vars: []LkVar, rows: []LkRow }
+struct LkInfo { file: []u8, code: i32, folder: str, files: []LkFile, types: []LkType, funcs: []LkFunc, globals: []LkVar, mem: Arena }     // file: the program file, code: bytes of its code
+
+struct _Rd { b: []u8, at: i32, bad: bool, mem: *Arena }
+impl _Rd {
+    fn num(self) -> i32 {
+        var v = 0; var s = 0;
+        loop {
+            if self.at >= self.b.len || s > 28 { self.bad = true; return 0; }
+            let c = self.b[self.at] as i32;
+            self.at++; v |= (c & 127) << s; s += 7;
+            if c < 128 { break; }
+        }
+        if v < 0 { self.bad = true; return 0; }
+        return v;
+    }
+    fn sign(self) -> i32 {                           // may use all 32 bits
+        var v = 0 as u32; var s = 0;
+        loop {
+            if self.at >= self.b.len || s > 28 { self.bad = true; return 0; }
+            let c = self.b[self.at] as u32;
+            self.at++; v |= (c & 127) << s; s += 7;
+            if c < 128 { break; }
+        }
+        return (v >> 1) as i32 ^ -((v & 1) as i32);
+    }
+    fn text(self) -> str {
+        let n = self.num();
+        if n > self.b.len - self.at { self.bad = true; return ""; }
+        self.at += n;
+        return self.b[self.at - n..self.at];
+    }
+    fn count(self, least: i32) -> i32 {              // how many follow; each takes at least that many bytes
+        let n = self.num();
+        if self.bad || n > (self.b.len - self.at) / least { self.bad = true; return 0; }
+        return n;
+    }
+    fn below(self, most: i32) -> i32 { let v = self.num(); if v >= most { self.bad = true; return 0; } return v; }
+}
+// Reads the program file b, which has to stay; false: it tells nothing.
+fn lk_parse(b: []u8, o: *LkInfo) -> bool {
+    *o = LkInfo {};
+    if b.len < 36 { return false; }
+    var head: [8]i32;
+    memcopy(&head[0], b.ptr, 32);
+    let n = head[7];
+    if head[0] != 0x314B4357 || head[1] <= 0 || head[1] > b.len - 32 { return false; }
+    o.file = b; o.code = head[1];
+    if n < 5 || n > b.len - 32 - head[1] { return false; }
+    var r = _Rd { b: b[b.len - n..], mem: &o.mem };
+    if !str_starts(r.b, "LOOK\x01") { return false; }
+    r.at = 5;
+    o.folder = r.text();
+    let nf = r.count(2);
+    o.files = arena_array(&o.mem, null as *LkFile, nf);
+    for &f in o.files { f.name = r.text(); f.own = r.num() != 0; }
+    let nt = r.count(3);
+    o.types = arena_array(&o.mem, null as *LkType, nt);
+    for &t in o.types {
+        if r.at < r.b.len { t.k = r.b[r.at]; r.at++; }
+        t.name = r.text(); t.size = r.num();
+        match t.k {
+            'p', 's' => t.to = r.below(nt),
+            'a' => { t.to = r.below(nt); t.n = r.num(); }
+            'e' => { t.fields = arena_array(&o.mem, null as *LkField, r.count(2)); for &f in t.fields { f.name = r.text(); f.off = r.sign(); } }
+            't' => { t.fields = arena_array(&o.mem, null as *LkField, r.count(3)); for &f in t.fields { f.name = r.text(); f.t = r.below(nt); f.off = r.num(); } }
+            'i', 'u', 'b', 'f', 'v', 'n', 'c' => {}
+            else => r.bad = true,
+        }
+        if r.bad { return _spoiled(o); }
+    }
+    o.funcs = arena_array(&o.mem, null as *LkFunc, r.count(11));
+    var base = 0;
+    for &f in o.funcs {
+        f.name = r.text(); f.file = r.below(nf); f.line = r.num(); f.end = r.num();
+        base += (r.num() & 0xFFFFFF) * 16;
+        f.at = base; f.size = (r.num() & 0xFFFFFF) * 4; f.frame = r.num(); f.ra = r.num() - 1; f.ready = (r.num() & 0xFFFFFF) * 4; f.own = r.num() != 0;
+        if r.bad || base < 0 || base > o.code || f.size > o.code - base || f.ra > f.frame || (f.ra & 3) != 0 && f.ra >= 0 { return _spoiled(o); }
+        if f.own {
+            f.ret = r.below(nt);
+            f.vars = arena_array(&o.mem, null as *LkVar, r.count(5));
+            for i, &v in f.vars { v.name = r.text(); v.t = r.below(nt); v.ref = r.num() != 0; v.off = r.num(); v.up = r.num(); if v.up > i { r.bad = true; } }
+        }
+        f.rows = arena_array(&o.mem, null as *LkRow, r.count(2));
+        var at = 0; var line = f.line; var file = f.file;
+        for &w in f.rows {
+            at += (r.num() & 0xFFFFFF) * 4;
+            let x = r.sign_word();
+            line += x >> 3 ^ -(x >> 2 & 1);
+            if (x & 2) != 0 { file = r.below(nf); }
+            *w = LkRow { at: at, line: line, file: file, vis: (x & 1) != 0 ? r.num() : -1 };
+            if at < 0 || at >= max(f.size, 1) || line < 0 || w.vis > f.vars.len { r.bad = true; }
+            if r.bad { return _spoiled(o); }
+        }
+    }
+    o.globals = arena_array(&o.mem, null as *LkVar, r.count(4));
+    for &g in o.globals { g.name = r.text(); g.up = r.below(nf); g.t = r.below(nt); g.off = r.num(); }        // up: its file
+    if r.bad { return _spoiled(o); }
+    return true;
+}
+impl _Rd {
+    fn sign_word(self) -> i32 { let v = self.sign(); return v << 1 ^ v >> 31; }       // the whole word, as it was written
+}
+fn _spoiled(o: *LkInfo) -> bool { o.mem.free(); let b = o.file; let c = o.code; *o = LkInfo { file: b, code: c }; return false; }
+
+// ---- the other program --------------------------------------------------------------------------------------
+enum How { Go, Over, Into, Out, To, One }            // on; one line; into a call; out of this function; until the line of stop_to; one instruction
+struct LkStop { path: str, line: i32, cond: str, off: bool, real: i32, hits: i32, at: Vec<i32> }      // real: the line it came to lie on, 0 = there is nothing to stop at
+struct LkFrame { f: *LkFunc, pc: i32, sp: i32, line: i32, file: i32, vis: i32 }      // file: -1, nothing is known
+struct _Was { sp: i32, f: *LkFunc, name: str, text: str, old: str, turn: i32, now: i32 }      // what a variable was worth when it was last shown
+struct LkPage { from: i32, len: i32, b: [256]u8 }
+const _MOST = 300;                                   // calls that are followed
+struct Looker {
+    pid: i32, info: LkInfo, known: bool, h: Held, over: bool, code: i32,        // known: info tells names; over: it has ended, with this code
+    frames: Vec<LkFrame>, more: bool,                // innermost first; more: there are others behind the last
+    stops: Vec<LkStop>, stop: i32, note: str,        // stop: the one it stands at, or -1; note: what is wrong with its condition
+    how: How, from: LkFrame, back: i32, back_sp: i32, first: i32,       // the step that is being made: from where, where that function returns to
+    came: *LkFunc,                                   // this function has just come back
+    to: Vec<i32>, seen: [32]LkPage, turn: i32, _was: Vec<_Was>,
+    py: *PyIn, by_line: bool                         // py: it is a program in Python (lib/look_py.tlw), null: it isn't. by_line: it can go line by line
+}
+impl Looker {
+    fn load(self, path: str) {                       // what its file tells
+        var err = 0;
+        let b = file_read(path, &err);
+        if err < 0 { return; }
+        self.known = lk_parse(b, &self.info);
+        for &f in self.info.files {
+            var sb: StrBuf;
+            if f.name.len > 0 && f.name[0] != '/' && self.info.folder.len > 0 { format(&sb, self.info.folder, str_ends(self.info.folder, "/") ? "" : "/"); }
+            sb.add(f.name);
+            if !file_exists(sb.str()) { sb.clear(); format(&sb, "/sys/share/tallow/", f.name); if !file_exists(sb.str()) { sb.clear(); sb.add(f.name); } }
+            f.path = self.info.mem.dup(sb.str());
+            sb.free();
+        }
+    }
+    fn start(self, path: str, args: []str, hin: i32, hout: i32) -> i32 {        // a program, or a text in Python
+        var all: Vec<str>;
+        if lkpy_is(path) { all.push("--look"); all.push(path); for a in args { all.push(a); } } else if str_starts(path, "/sys/") { return Err.Denied; }
+        look_do(0, LookDo.Next, 0, 0);
+        let pid = proc_spawn(all.len > 0 ? "/sys/bin/python.lx" : path, all.len > 0 ? all.items() : args, hin, hout);
+        all.free();
+        if pid < 0 { return pid; }
+        self.begin(pid, path);
+        return pid;
+    }
+    fn attach(self, pid: i32) -> i32 {
+        let r = look_do(pid, LookDo.Take, 0, 0);
+        if r < 0 { return r; }
+        var b: [512]u8;
+        self.begin(pid, look_words(pid, 1, b));
+        return pid;
+    }
+    fn begin(self, pid: i32, path: str) { self.pid = pid; self.over = false; self.stop = -1; if !lkpy_is(path) && !str_starts(path, "/sys/") { self.load(path); } self.by_line = self.known; for &s in self.stops.items() { self._place(s); } }
+    fn end(self) {                                   // forgets everything but the stops
+        lkpy_end(self);
+        if self.pid != 0 && !self.over { look_do(self.pid, LookDo.Free, 0, 0); }
+        self.pid = 0; self.by_line = false; self.known = false; self.frames.clear(); self.to.clear(); self._forget(0); self.came = null; self.how = How.Go;
+        let b = self.info.file;
+        self.info.mem.free(); self.info = LkInfo {};
+        if b.ptr != null { free(b); }
+        for &s in self.stops.items() { s.at.clear(); s.real = 0; s.hits = 0; }
+    }
+
+    // ---- stops ----
+    fn stop_at(self, path: str, line: i32, cond: str) -> *LkStop {
+        self.stops.push(LkStop { path: str_dup(path), line: line, cond: str_dup(cond) });
+        self._place(self.stops.last());
+        return self.stops.last();
+    }
+    fn stop_away(self, i: i32) { let s = self.stops.at(i); free(s.path); free(s.cond); s.at.free(); self.stops.remove(i); }
+    fn _place(self, s: *LkStop) { s.real = self.places(s.path, s.line, &s.at); }
+    // The instructions at which the line begins (there is one in each version of a generic function), or the next line on which something
+    // happens; that line is returned, 0 = there is none.
+    fn places(self, path: str, line: i32, out: *Vec<i32>) -> i32 {
+        out.clear();
+        if self.py != null { return lkpy_places(self, path, line, out); }
+        var best = 0x7FFFFFFF;
+        for pass in 0..2 {
+            for &f in self.info.funcs {
+                if !f.own || f.end < line || self.info.files[f.file].path != path { continue; }
+                var low = 0x7FFFFFFF; var at = -1;
+                for &r in f.rows { if r.vis >= 0 && r.line >= line && r.line < low { low = r.line; at = r.at; } }
+                if pass == 0 { best = min(best, low); } else if low == best && at >= 0 { out.push(f.at + at); }
+            }
+            if best == 0x7FFFFFFF { return 0; }
+        }
+        return best;
+    }
+    fn _send(self) {                                 // tells the kernel where to stop
+        if self.py != null { lkpy_send(self); return; }
+        var l: Vec<i32>;
+        for &s in self.stops.items() { if !s.off { for a in s.at.items() { l.push(a); } } }
+        for a in self.to.items() { l.push(a); }
+        for &a in l.items() { *a += self.h.code; }
+        sort(l.items(), _lower);
+        var n = 0;                                   // one that is hard and soft is hard, and comes first
+        for a in l.items() { if n == 0 || (l.data[n - 1] & ~1) != (a & ~1) { l.data[n] = a; n++; } }
+        l.len = n;
+        look_do(self.pid, LookDo.Stops, l.data as i32, l.len);
+        l.free();
+    }
+    fn stops_changed(self) { if self.pid != 0 && !self.over { self._send(); } }      // while it runs; go() does it by itself
+    fn _rows(self, f: *LkFunc, soft: i32) { for &r in f.rows { if r.vis >= 0 { self.to.push(f.at + r.at | soft); } } }
+    // The innermost function of the user's own that is being carried out, -1: none.
+    fn own(self) -> i32 { for i, &f in self.frames.items() { if f.f != null && f.f.own { return i; } } return -1; }
+    fn go(self, how: How) {
+        if self.over { return; }
+        self.how = how; self.came = null; self.note = ""; self.stop = -1;
+        if how != How.To { self.to.clear(); }
+        if self.py != null { lkpy_go(self, how); return; }
+        self.back = 0; self.back_sp = 0; self.first = 0;
+        var floor = 0;
+        let k = self.own();
+        if how == How.One { self.to.clear(); self._send(); look_do(self.pid, LookDo.Step, 0, 0); return; }
+        if (how == How.Over || how == How.Into || how == How.Out) && k >= 0 {
+            self.from = self.frames.get(k);
+            floor = self.from.sp;
+            if how != How.Out { self._rows(self.from.f, 1); }
+            for i in k + 1..self.frames.len {        // where it comes back to
+                let g = self.frames.at(i);
+                if g.f != null && g.f.own { self.back = g.pc; self.back_sp = g.sp; self.to.push(g.pc - self.h.code | 1); break; }
+            }
+            if how == How.Out { floor = self.back_sp; }
+        }
+        if how == How.Into || k < 0 && how == How.Over { for &f in self.info.funcs { if f.own { for &r in f.rows { if r.vis >= 0 { self.to.push(f.at + r.at); break; } } } } }
+        self._send();
+        self.floor(floor);
+    }
+    fn floor(self, sp: i32) { self.first = sp; look_do(self.pid, LookDo.Go, sp, 0); }
+    fn hold(self) { look_do(self.pid, LookDo.Hold, 0, 0); }
+    // It stands still, or has ended: looks where. false: it only passed by a stop whose condition isn't true, and goes on already.
+    fn arrived(self) -> bool {
+        for &p in self.seen[..] { p.len = 0; }
+        if look_state(self.pid, &self.h) < 0 { self.over = true; self.frames.clear(); return true; }
+        if !self.h.held { return false; }
+        if self.py == null && self.h.tells != 0 { lkpy_begin(self); }
+        if self.py != null { return lkpy_arrived(self); }
+        self._unwind();
+        self.turn++; self._forget(self.h.regs[30]);
+        if self.h.why != LookWhy.Stop { return true; }
+        let at = self.h.regs[0] - self.h.code; let sp = self.h.regs[30];
+        self.note = "";
+        for i, &s in self.stops.items() {
+            if s.off { continue; }
+            for a in s.at.items() {
+                if a != at { continue; }
+                if s.cond.len > 0 { let v = self.value(s.cond, 0); if v.k == Lk.Bad { self.note = v.s; } else if !self.true_(&v) { continue; } }
+                s.hits++; self.stop = i;
+                return true;
+            }
+        }
+        if self.how == How.To || self.how == How.One { return true; }
+        if self.how == How.Go { self._send(); self.floor(0); return false; }
+        if self.back != 0 && self.h.regs[0] == self.back && sp == self.back_sp { self.came = self.from.f; return true; }
+        var deep = sp as u32 < self.first as u32;                       // a stop of the user's in a call that is being passed over
+        if deep && self.how == How.Into { for a in self.to.items() { if a == at { deep = false; } } }
+        if deep { self.floor(self.first); return false; }
+        let f = self.frames.at(0);
+        if self.how == How.Out || f.f == null || (sp == self.from.sp && f.line == self.from.line && f.f == self.from.f && self.h.regs[0] > self.from.pc) { self.floor(self.first); return false; }
+        return true;
+    }
+    fn wait(self) -> i32 {                           // until there is something to see. 1 it stands, 0 it has ended, below 0 the user pressed Ctrl+C
+        loop {
+            let r = look_do(self.pid, LookDo.Wait, 0, 0);
+            if r == Err.Again { return r; }
+            if self.arrived() { return self.over ? 0 : 1; }
+        }
+    }
+
+    // Why it crashed, for somebody who sees this for the first time. words: what the kernel says.
+    fn explain(self, sb: *StrBuf, words: str) {
+        if self.py != null { lkpy_explain(self, sb); return; }
+        let h = &self.h; let w = self.code_word(h.regs[0]);
+        format(sb, "It has crashed: ", words, ". ");
+        match h.cause {
+            2 => sb.add(h.info as u32 < 65536 ? "A pointer was followed that leads nowhere: one of those below is null." : "It used an address where there is no memory of its own."),
+            3 => sb.add("Something was divided by 0."),
+            4 => {
+                if h.info == 0 && h.info2 == 0 && w >> 18 != 0 { sb.add("A pointer was followed that leads nowhere: one of those below is null."); }
+                else if h.info2 == 0 { sb.add("There is no element in it at all."); } else if h.info < 0 { sb.add("Elements are counted from 0, none comes before that."); }
+                else { format(sb, "The last element has number ", h.info2 - 1, ", because they are counted from 0."); }
+            }
+            5 => { if h.info == 2 { sb.add("The calls went too deep: does a function call itself without an end?"); } }
+            else => {}
+        }
+    }
+
+    // ---- memory ----
+    fn mem(self, at: i32, to: []u8) -> bool {        // false: that isn't (all) memory of this program
+        var n = 0;
+        while n < to.len {
+            let a = at + n; let p = &self.seen[a >> 8 & 31];
+            if p.len == 0 || p.from != (a & -256) {
+                p.from = a & -256;
+                p.len = look_read(self.pid, p.from, p.b[..]);
+                if p.len <= 0 { p.len = 0; let k = look_read(self.pid, a, to[n..]); return k == to.len - n; }      // its pages may begin later
+            }
+            let k = min(to.len - n, p.len - (a & 255));
+            if k <= 0 { return false; }
+            memcopy(to.ptr + n, &p.b[a & 255], k);
+            n += k;
+        }
+        return true;
+    }
+    fn word(self, at: i32) -> i32 { var w: [1]i32; if self.mem(at, slice_of(&w[0] as *u8, 4)) { return w[0]; } return 0; }
+
+    // ---- where it is ----
+    fn func_at(self, at: i32) -> *LkFunc {           // at: from the beginning of the code
+        var lo = 0; var hi = self.info.funcs.len;
+        while lo < hi { let m = (lo + hi) >> 1; let f = &self.info.funcs[m]; if at < f.at { hi = m; } else if at >= f.at + f.size { lo = m + 1; } else { return f; } }
+        return null;
+    }
+    fn code_word(self, pc: i32) -> i32 {             // as it was before any stops
+        let at = pc - self.h.code; var w: [1]i32;
+        if (at & 3) != 0 || at < 0 || at > self.info.code - 4 { return 0; }
+        memcopy(&w[0], self.info.file.ptr + 32 + at, 4);
+        return w[0];
+    }
+    fn _is_return(self, pc: i32) -> bool { let op = self.code_word(pc - 4) & 255; return op == 0x57 || op == 0x58; }
+    fn _push(self, pc: i32, sp: i32) -> *LkFunc {
+        let top = self.frames.len == 0;
+        let at = pc - self.h.code - (top ? 0 : 4);
+        var r = LkFrame { f: self.func_at(at), pc: pc, sp: sp, file: -1 };
+        if r.f != null {
+            r.file = r.f.file; r.line = r.f.line;
+            for &w in r.f.rows {
+                if w.at > at - r.f.at { break; }
+                if !r.f.own || self.info.files[w.file].own { r.line = w.line; r.file = w.file; }
+                if w.vis >= 0 { r.vis = w.vis; }
+            }
+        }
+        self.frames.push(r);
+        return r.f;
+    }
+    fn _unwind(self) {
+        self.frames.clear(); self.more = false;
+        var pc = self.h.regs[0]; var sp = self.h.regs[30]; let ra = self.h.regs[31];
+        if self.info.file.len == 0 { self._push(pc, sp); return; }
+        loop {
+            let top = self.frames.len == 0;
+            if self.frames.len == _MOST { self.more = true; return; }
+            let f = self._push(pc, sp);
+            if !top && f != null && (f.name == "rt_start" || f.name == "__start") { self.frames.len--; return; }        // everything begins there
+            var next = 0;
+            if f == null { if !top { return; } next = ra; }
+            else if !top { if f.ra < 0 { return; } next = self.word(sp + f.ra); sp += f.frame; }
+            else {
+                let o = pc - self.h.code - f.at; let w = self.code_word(pc);
+                if self.h.why == LookWhy.Crash && self.h.cause == 2 {      // the translator only knows the function (spec/cpu.md)
+                    next = f.ra >= 0 ? self.word(sp + f.ra) : 0;
+                    if self._is_return(next) { sp += f.frame; self.frames.last().line = f.line; } else { next = ra; if f.ra < 0 { sp += f.frame; } }
+                }
+                else if o == 0 || (w & 255) == 0x5A { next = ra; }
+                else if o < f.ready || f.ra < 0 || w == 0x291 { next = ra; sp += f.frame; }      // 0x291: brk 2, the stack is full
+                else { next = self.word(sp + f.ra); sp += f.frame; }
+            }
+            if !self._is_return(next) { return; }
+            pc = next;
+        }
+    }
+    // Is a value (as text) another one than when it was last shown? 0 no, 1 yes: *old is what it was, 2 it is new. `name`: any that is the same each time.
+    fn was(self, k: i32, name: str, text: str, old: *str) -> i32 {
+        let f = self.frames.at(max(k, 0)); let sp = k < 0 ? -1 : f.sp; let of = k < 0 ? null as *LkFunc : f.f;
+        *old = "";
+        for &w in self._was.items() {
+            if w.sp != sp || w.f != of || w.name != name { continue; }
+            if w.text != text || w.turn != self.turn {
+                let same = w.text == text;
+                free(w.old); w.old = same ? null as str : w.text;
+                if !same { w.text = str_dup(text); }
+                w.turn = self.turn; w.now = same ? 0 : 1;
+            }
+            *old = w.old;
+            return w.now;
+        }
+        if self._was.len < 2000 { self._was.push(_Was { sp: sp, f: of, name: str_dup(name), text: str_dup(text), turn: self.turn, now: 2 }); }
+        return 2;
+    }
+    fn _forget(self, sp: i32) {                      // calls that are over: they lay below sp. 0: everything
+        var n = 0;
+        for &w in self._was.items() { if sp != 0 && w.sp as u32 >= sp as u32 { self._was.data[n] = *w; n++; } else { free(w.name); free(w.text); free(w.old); } }
+        self._was.len = n;
+    }
+    fn place(self, sb: *StrBuf, at: i32) -> bool {   // the name of an address in the code
+        let f = self.func_at(at - self.h.code);
+        if f == null { return false; }
+        let d = at - self.h.code - f.at;
+        sb.add(lk_name(f.name)); if d > 0 { format(sb, " + ", d); }
+        return true;
+    }
+    // The variables that can be seen in a frame, the innermost first; one that is hidden by another of the same name is left out.
+    fn vars(self, k: i32, out: *Vec<LkNode>) {
+        if self.py != null { lkpy_vars(self, k, out); return; }
+        out.clear();
+        if k < 0 || k >= self.frames.len { return; }
+        let f = self.frames.at(k);
+        if f.f == null || !f.f.own { return; }
+        var v = f.vis;
+        while v > 0 && v <= f.f.vars.len {
+            let x = &f.f.vars[v - 1];
+            v = x.up;
+            var hidden = false;
+            for &o in out.items() { if o.name == x.name { hidden = true; } }
+            if !hidden { out.push(LkNode { name: x.name, t: x.t, at: x.ref ? self.word(f.sp + x.off) : f.sp + x.off }); }
+        }
+    }
+    fn globals(self, out: *Vec<LkNode>) { if self.py != null { lkpy_globals(self, out); return; } out.clear(); for &g in self.info.globals { out.push(LkNode { name: g.name, t: g.t, at: self.h.data + g.off }); } }
+
+    // ---- values ----
+    fn type_(self, t: i32) -> *LkType { if self.py != null { return self.py.types.at(t); } return &self.info.types[t]; }
+    fn _is_list(self, t: *LkType) -> bool {           // a Vec: its elements are what one wants to see
+        return t.k == 't' && str_starts(t.name, "Vec<") && t.fields.len == 3 && self.type_(t.fields[0].t).k == 'p' && t.fields[1].name == "len" && t.fields[1].off == 4;
+    }
+    fn _is_map(self, t: *LkType) -> bool { return t.k == 't' && str_starts(t.name, "Map<") && t.fields.len == 3 && self._is_list(self.type_(t.fields[0].t)); }
+    fn _is_text(self, t: *LkType) -> bool { return t.k == 's' && t.name == "str" || t.k == 't' && t.name == "StrBuf" && t.fields.len == 3; }
+    fn _number(self, t: *LkType, at: i32, ok: *bool) -> f64 {      // of a type that is one number
+        var b: [2]i32;
+        *ok = t.size >= 1 && t.size <= 8 && self.mem(at, slice_of(&b[0] as *u8, t.size));
+        if !*ok { return 0; }
+        if t.k == 'f' { if t.size == 4 { return *(&b[0] as *f32); } return f64_make(b[0] as u32, b[1] as u32); }
+        if t.size == 1 { return t.k == 'i' ? (b[0] << 24 >> 24) as f64 : (b[0] & 255) as f64; }
+        if t.size == 8 { return (t.k == 'i' ? b[1] as f64 : (b[1] as u32) as f64) * 4294967296.0 + (b[0] as u32) as f64; }
+        if t.size == 2 { return t.k == 'i' ? (b[0] << 16 >> 16) as f64 : (b[0] & 0xFFFF) as f64; }
+        return t.k == 'i' || t.k == 'e' ? b[0] as f64 : (b[0] as u32) as f64;
+    }
+    // Where the elements of a slice, an array or a Vec lie, and how many there are. false: t is none of these.
+    fn elements(self, t: *LkType, at: i32, from: *i32, n: *i32) -> bool {
+        if t.k == 'a' { *from = at; *n = t.n; return true; }
+        if t.k == 's' || self._is_list(t) || t.k == 't' && self._is_text(t) { *from = self.word(at); *n = self.word(at + 4); return true; }
+        return false;
+    }
+    fn _quoted(self, sb: *StrBuf, at: i32, n: i32, most: i32) {
+        var b: [400]u8;
+        let k = max(0, min(n, min(most, 400)));
+        if !self.mem(at, b[..k]) { sb.add(NOT_ITS); return; }
+        sb.add_byte('"'); lk_escape(sb, b[..k]); sb.add_byte('"');
+        if n > k { format(sb, "… (", n, ")"); }
+    }
+    fn _until_0(self, sb: *StrBuf, at: i32, most: i32) {       // a text of C's
+        var b: [1]u8; var n = 0; while n < most && self.mem(at + n, b) && b[0] != 0 { n++; }
+        self._quoted(sb, at, n, 400);
+    }
+    // What is at `at` in one line, not much longer than `most`.
+    fn text(self, sb: *StrBuf, ti: i32, at: i32, most: i32) { if self.py != null { lkpy_text(self, sb, at, most); return; } self._text(sb, ti, at, sb.len + most, 0); }
+    fn _text(self, sb: *StrBuf, ti: i32, at: i32, end: i32, deep: i32) {
+        let t = self.type_(ti);
+        if deep > 6 || sb.len >= end { sb.add("…"); return; }
+        var ok = false;
+        match t.k {
+            'i', 'u' => { let v = self._number(t, at, &ok); if !ok { sb.add(NOT_ITS); return; } fmt_f64(sb, v); if t.size == 1 && t.k == 'u' && v >= 32 && v < 127 && deep == 0 { format(sb, "  '", ch(v as i32), "'"); } return; }
+            'f' => { let v = self._number(t, at, &ok); if ok { fmt_f64(sb, v); } else { sb.add(NOT_ITS); } return; }
+            'b' => { let v = self._number(t, at, &ok); sb.add(!ok ? NOT_ITS : v != 0.0 ? "true" : "false"); return; }
+            'e' => { let v = self._number(t, at, &ok); if !ok { sb.add(NOT_ITS); return; } for &f in t.fields { if f.off == v as i32 { format(sb, t.name, ".", f.name); return; } } fmt_f64(sb, v); return; }
+            'c' => {
+                let v = self.word(at);
+                if v == 0 { sb.add("null"); return; }
+                let f = self.func_at(v - self.h.code);
+                if f != null { sb.add(lk_name(f.name)); } else { format(sb, "0x", hex(v)); }
+                return;
+            }
+            'p' => {
+                let v = self.word(at); let o = self.type_(t.to);
+                var b: [1]u8;
+                if !self.mem(at, b) { sb.add(NOT_ITS); return; }
+                if v == 0 { sb.add("null"); return; }
+                if o.k == 'v' || !self.mem(v, b) { format(sb, "0x", hex(v)); return; }
+                if o.name == "char" { self._until_0(sb, v, 300); return; }      // C
+                sb.add("→ "); self._text(sb, t.to, v, end, deep + 1);
+                return;
+            }
+            'v', 'n' => return,
+        }
+        if self._is_text(t) { self._quoted(sb, self.word(at), self.word(at + 4), deep == 0 ? 400 : 40); return; }
+        var from = 0; var n = 0;
+        if self.elements(t, at, &from, &n) {
+            let to = t.k == 't' ? self.type_(t.fields[0].t).to : t.to; let size = self.type_(to).size;
+            if t.k == 'a' && self.type_(to).name == "char" { self._until_0(sb, from, n); return; }
+            if t.k == 'a' && self.type_(to).k == 'u' && size == 1 && deep > 0 { self._quoted(sb, from, n, 24); return; }
+            sb.add("[");
+            for i in 0..n {
+                if i > 0 { sb.add(", "); }
+                if sb.len >= end || i == 100 { format(sb, "… ", n, " in all"); break; }
+                self._text(sb, to, from + i * size, end, deep + 1);
+            }
+            sb.add("]");
+            return;
+        }
+        if self._is_map(t) {
+            var l: Vec<LkNode>;
+            self.kids(ti, at, 0, 20, &l);
+            sb.add("{");
+            for i, &x in l.items() { if i > 0 { sb.add(", "); } if sb.len >= end { sb.add("…"); break; } format(sb, x.name, ": "); self._text(sb, x.t, x.at, end, deep + 1); }
+            sb.add("}");
+            lk_free(&l);
+            return;
+        }
+        sb.add("{ ");
+        for i, &f in t.fields { if i > 0 { sb.add(", "); } if sb.len >= end { sb.add("…"); break; } format(sb, f.name, ": "); self._text(sb, f.t, at + f.off, end, deep + 1); }
+        sb.add(" }");
+    }
+    // How many parts can be opened below it (0: it is a single value).
+    fn count(self, ti: i32, at: i32) -> i32 {
+        if self.py != null { return lkpy_count(self, at); }
+        let t = self.type_(ti);
+        var from = 0; var n = 0;
+        if t.k == 'p' { let v = self.word(at); if v == 0 || self.type_(t.to).k == 'v' { return 0; } var b: [1]u8; if !self.mem(v, b) { return 0; } let o = self.type_(t.to); return o.k == 't' || o.k == 'a' || o.k == 's' ? self.count(t.to, v) : 1; }
+        if self._is_map(t) { return max(0, self.word(at + t.fields[0].off + 4)); }
+        if t.k == 's' || t.k == 'a' || self._is_list(t) { self.elements(t, at, &from, &n); return max(0, n); }
+        return t.k == 't' ? t.fields.len : 0;
+    }
+    // The parts first..first + most. Names are the caller's: lk_free(out).
+    fn kids(self, ti: i32, at: i32, first: i32, most: i32, out: *Vec<LkNode>) {
+        if self.py != null { lkpy_kids(self, at, first, most, out); return; }
+        let t = self.type_(ti);
+        var from = 0; var n = 0;
+        if t.k == 'p' {
+            let v = self.word(at); let o = self.type_(t.to);
+            if o.k == 't' || o.k == 'a' || o.k == 's' { self.kids(t.to, v, first, most, out); } else if first == 0 { out.push(LkNode { name: str_dup("*"), t: t.to, at: v }); }
+            return;
+        }
+        if self._is_map(t) {
+            let list = self.type_(t.fields[0].t); let e = self.type_(self.type_(list.fields[0].t).to);
+            if e.k != 't' || e.fields.len < 2 { return; }
+            let v = self.word(at + t.fields[0].off); n = self.word(at + t.fields[0].off + 4);
+            for i in first..min(n, first + most) {
+                var ok = false;
+                if e.fields.len > 3 { var b: [1]u8; if self.mem(v + i * e.size + e.fields[3].off, b) && b[0] == 0 { continue; } }      // was removed
+                var sb: StrBuf;
+                self.text(&sb, e.fields[0].t, v + i * e.size + e.fields[0].off, 40);
+                out.push(LkNode { name: sb.copy(), t: e.fields[1].t, at: v + i * e.size + e.fields[1].off });
+                sb.free();
+            }
+            return;
+        }
+        if (t.k == 's' || t.k == 'a' || self._is_list(t)) && self.elements(t, at, &from, &n) {
+            let to = t.k == 't' ? self.type_(t.fields[0].t).to : t.to;
+            for i in first..min(n, first + most) { var sb: StrBuf; format(&sb, "[", i, "]"); out.push(LkNode { name: sb.copy(), t: to, at: from + i * self.type_(to).size }); sb.free(); }
+            return;
+        }
+        for i in first..min(t.fields.len, first + most) { let f = &t.fields[i]; out.push(LkNode { name: str_dup(f.name), t: f.t, at: at + f.off }); }
+    }
+    // What the function that has just come back gave; false: nothing that could be shown.
+    fn gave(self, sb: *StrBuf) -> bool {
+        if self.came == null || !self.came.own { return false; }
+        let t = self.type_(self.came.ret); let r = &self.h.regs;
+        match t.k {
+            'v', 't', 'a' => return false,
+            'f' => fmt_f64(sb, self.h.floats[0]),
+            'b' => sb.add((*r)[1] != 0 ? "true" : "false"),
+            'i' => sb.add_int((*r)[1]),
+            'u' => fmt_uint(sb, (*r)[1] as u32),
+            'e' => { for &f in t.fields { if f.off == (*r)[1] { format(sb, t.name, ".", f.name); return true; } } sb.add_int((*r)[1]); }
+            's' => { if t.name == "str" { self._quoted(sb, (*r)[1], (*r)[2], 200); } else { format(sb, (*r)[2], " elements"); } }
+            else => { if (*r)[1] == 0 { sb.add("null"); } else if t.k == 'p' && self.type_(t.to).k != 'v' { sb.add("→ "); self.text(sb, t.to, (*r)[1], 200); } else { format(sb, "0x", hex((*r)[1])); } }
+        }
+        return true;
+    }
+
+    // ---- what is e worth? ----
+    fn true_(self, v: *LkVal) -> bool { self._load(v); if self.py != null && v.k != Lk.Num { return v.k == Lk.Text ? v.s.len > 0 && !v.yes : lkpy_count(self, v.at) > 0; } return v.k == Lk.Num ? v.v != 0.0 : v.k == Lk.Text; }
+    fn _load(self, v: *LkVal) {                      // from a place to the number or text in it, if it is one
+        if v.k != Lk.Place { return; }
+        if self.py != null { lkpy_load(self, v); return; }
+        let t = self.type_(v.t);
+        var ok = false;
+        if self._is_text(t) {
+            let n = max(0, min(self.word(v.at + 4), 4096)); let b = new [n]u8;       // stays until the end: these are short
+            if self.mem(self.word(v.at), b) { v.k = Lk.Text; v.s = b; } else { v.k = Lk.Bad; v.s = NOT_ITS; }
+            return;
+        }
+        if t.k == 't' || t.k == 'a' || t.k == 's' || t.k == 'v' { return; }
+        let x = self._number(t, v.at, &ok);
+        if ok { v.k = Lk.Num; v.v = x; } else { v.k = Lk.Bad; v.s = NOT_ITS; }
+    }
+    // Works out an expression as seen from frame k: variables, numbers, "texts", . [] () + - * / % == != < <= > >= && || !
+    fn value(self, e: str, k: i32) -> LkVal {
+        var p = _Calc { k: self, s: e, frame: k };
+        self.vars(k, &p.vars);
+        self.globals(&p.more);
+        let v = p.either();
+        p.blank();
+        p.vars.free(); p.more.free();
+        if v.k != Lk.Bad && p.at < e.len { return LkVal { k: Lk.Bad, s: "there is something behind it that I don't understand" }; }
+        return v;
+    }
+    fn show(self, sb: *StrBuf, v: *LkVal, most: i32) {
+        match v.k {
+            Lk.Bad => sb.add(v.s),
+            Lk.Num => { if v.yes { sb.add(self.py != null ? (v.v != 0.0 ? "True" : "False") : v.v != 0.0 ? "true" : "false"); } else { fmt_f64(sb, v.v); } }
+            Lk.Text => { if v.yes { sb.add(v.s); return; } sb.add_byte('"'); lk_escape(sb, v.s); sb.add_byte('"'); }
+            else => self.text(sb, v.t, v.at, most),
+        }
+    }
+}
+const NOT_ITS = "(not its memory)";
+fn _lower(a: *i32, b: *i32) -> bool { return *a < *b; }
+struct LkNode { name: str, t: i32, at: i32 }         // something with a value: its type, and where it is
+fn lk_free(l: *Vec<LkNode>) { for &x in l.items() { free(x.name); } l.free(); }
+fn lk_name(s: str) -> str { let k = str_rfind(s, ".tlw:"); return k < 0 ? s : s[k + 5..]; }      // private names carry their file
+fn str_rfind(s: str, p: str) -> i32 { var at = -1; loop { let k = str_find(s, p, at + 1); if k < 0 { return at; } at = k; } return at; }
+fn lk_escape(sb: *StrBuf, s: str) {                  // so that it is one line of proper text
+    var i = 0;
+    while i < s.len {
+        let c = s[i] as i32; let from = i;
+        if c == 10 { sb.add("\\n"); i++; } else if c == 9 { sb.add("\\t"); i++; } else if c == '"' || c == '\\' { sb.add_byte('\\'); sb.add_byte(c); i++; }
+        else if c < 32 || c == 127 { sb.add("\\x"); sb.add_byte("0123456789abcdef"[c >> 4]); sb.add_byte("0123456789abcdef"[c & 15]); i++; }
+        else { let u = utf8_next(s, &i); if u != 0xFFFD || i - from == 3 { sb.add(s[from..i]); } else { sb.add("\\x"); sb.add_byte("0123456789abcdef"[c >> 4]); sb.add_byte("0123456789abcdef"[c & 15]); i = from + 1; } }
+    }
+}
+
+enum Lk { Bad, Num, Text, Place }
+struct LkVal { k: Lk, v: f64, yes: bool, s: str, t: i32, at: i32 }        // Bad: s says why; yes: a number that is true or false, a text that is None; Place: type t at address `at`
+struct _Calc { k: *Looker, s: str, at: i32, deep: i32, frame: i32, vars: Vec<LkNode>, more: Vec<LkNode> }
+fn _bad(why: str) -> LkVal { return LkVal { k: Lk.Bad, s: why }; }
+fn _num(v: f64) -> LkVal { return LkVal { k: Lk.Num, v: v }; }
+fn _yes(b: bool) -> LkVal { return LkVal { k: Lk.Num, v: b ? 1.0 : 0.0, yes: true }; }
+impl _Calc {
+    fn blank(self) { while self.at < self.s.len && is_space(self.s[self.at]) { self.at++; } }
+    fn take(self, w: str) -> bool { self.blank(); if !str_starts(self.s[self.at..], w) { return false; } self.at += w.len; return true; }
+    fn takes(self, w: str) -> bool {                 // a word, in Python
+        if self.k.py == null { return false; }
+        self.blank(); let a = self.at; if self.word() == w { return true; } self.at = a; return false;
+    }
+    fn word(self) -> str { let a = self.at; while self.at < self.s.len && (is_alnum(self.s[self.at]) || self.s[self.at] == '_') { self.at++; } return self.s[a..self.at]; }
+    fn either(self) -> LkVal {
+        var a = self.both();
+        while a.k != Lk.Bad && (self.take("||") || self.takes("or")) { let b = self.both(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) || self.k.true_(&c)); }
+        return a;
+    }
+    fn both(self) -> LkVal {
+        var a = self.compared();
+        while a.k != Lk.Bad && (self.take("&&") || self.takes("and")) { let b = self.compared(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) && self.k.true_(&c)); }
+        return a;
+    }
+    fn compared(self) -> LkVal {
+        var a = self.sum();
+        if a.k == Lk.Bad { return a; }
+        var op = 0;
+        for i, w in ["==", "!=", "<=", ">=", "<", ">"] { if op == 0 && self.take(w) { op = i + 1; } }
+        if op == 0 && self.takes("is") { op = self.takes("not") ? 2 : 1; }
+        if op == 0 { if self.take("=") { return _bad("to compare, write =="); } return a; }
+        var b = self.sum();
+        if b.k == Lk.Bad { return b; }
+        self.k._load(&a); self.k._load(&b);
+        if a.k == Lk.Bad { return a; }
+        if b.k == Lk.Bad { return b; }
+        var c = 0;                                   // -1, 0, 1; 2: neither (NaN)
+        if self.k.py != null && op < 3 && (a.k != b.k || a.k == Lk.Text && a.yes != b.yes) { c = 2; }
+        else if a.k == Lk.Text && b.k == Lk.Text { c = str_cmp(a.s, b.s); c = c < 0 ? -1 : c > 0 ? 1 : 0; }
+        else if a.k == Lk.Num && b.k == Lk.Num { c = a.v < b.v ? -1 : a.v > b.v ? 1 : a.v == b.v ? 0 : 2; }
+        else { return _bad("these two can't be compared"); }
+        return _yes(op == 1 ? c == 0 : op == 2 ? c != 0 : op == 3 ? c == -1 || c == 0 : op == 4 ? c == 1 || c == 0 : op == 5 ? c == -1 : c == 1);
+    }
+    fn sum(self) -> LkVal {
+        var a = self.product();
+        loop {
+            if a.k == Lk.Bad { return a; }
+            let plus = self.take("+");
+            if !plus && !self.take("-") { return a; }
+            a = self.apply(a, self.product(), plus ? '+' : '-');
+        }
+    }
+    fn product(self) -> LkVal {
+        var a = self.single();
+        loop {
+            if a.k == Lk.Bad { return a; }
+            let op = self.take("*") ? '*' : self.k.py != null && self.take("//") ? '|' : self.take("/") ? '/' : self.take("%") ? '%' : 0;
+            if op == 0 { return a; }
+            a = self.apply(a, self.single(), op);
+        }
+    }
+    fn whole(self, v: *LkVal) -> bool { return v.k == Lk.Place && self.k.type_(v.t).k != 'f' || v.k == Lk.Num && v.v == trunc(v.v); }
+    fn apply(self, x: LkVal, y: LkVal, op: i32) -> LkVal {
+        var a = x; var b = y;
+        let whole = self.whole(&a) && self.whole(&b);
+        self.k._load(&a); self.k._load(&b);
+        if a.k == Lk.Bad { return a; }
+        if b.k == Lk.Bad { return b; }
+        if a.k != Lk.Num || b.k != Lk.Num { return _bad("only numbers can be reckoned with"); }
+        match op {
+            '+' => return _num(a.v + b.v),
+            '-' => return _num(a.v - b.v),
+            '*' => return _num(a.v * b.v),
+            else => {}
+        }
+        if b.v == 0.0 && (whole || self.k.py != null) { return _bad("division by zero"); }
+        if self.k.py != null { let q = a.v / b.v; return _num(op == '/' ? q : op == '|' ? floor(q) : a.v - floor(q) * b.v); }
+        if op == '/' { let q = a.v / b.v; return _num(whole ? trunc(q) : q); }
+        return _num(a.v - trunc(a.v / b.v) * b.v);
+    }
+    fn single(self) -> LkVal {
+        self.deep++;
+        if self.deep > 100 { return _bad("that is nested too deeply"); }
+        let r = self.single_();
+        self.deep--;
+        return r;
+    }
+    fn single_(self) -> LkVal {
+        if self.takes("not") { let v = self.compared(); if v.k == Lk.Bad { return v; } var c = v; return _yes(!self.k.true_(&c)); }
+        if self.take("!") { if self.take("=") { return _bad("something is missing before !="); } let v = self.single(); if v.k == Lk.Bad { return v; } var c = v; return _yes(!self.k.true_(&c)); }
+        if self.take("-") { return self.apply(_num(0), self.single(), '-'); }
+        if self.take("*") {
+            let v = self.single();
+            if v.k == Lk.Bad { return v; }
+            if v.k != Lk.Place || self.k.type_(v.t).k != 'p' { return _bad("this is no pointer"); }
+            return LkVal { k: Lk.Place, t: self.k.type_(v.t).to, at: self.k.word(v.at) };
+        }
+        var v: LkVal;
+        self.blank();
+        if self.at >= self.s.len { return _bad("something is missing at the end"); }
+        let c = self.s[self.at] as i32;
+        if self.take("(") { v = self.either(); if v.k == Lk.Bad { return v; } if !self.take(")") { return _bad("a ) is missing"); } }
+        else if is_digit(c) {
+            if c == '0' && self.at + 2 < self.s.len && (self.s[self.at + 1] | 32) == 'x' { var x = 0.0; self.at += 2; while self.at < self.s.len && hex_digit(self.s[self.at]) >= 0 { x = x * 16 + hex_digit(self.s[self.at]); self.at++; } return _num(x); }
+            var used = 0; let x = str_to_f64(self.s[self.at..], &used); self.at += max(used, 1);
+            return _num(x);
+        }
+        else if c == '\'' || c == '"' {
+            var sb: StrBuf;
+            self.at++;
+            loop {
+                if self.at >= self.s.len { return _bad("the closing quote is missing"); }
+                let d = self.s[self.at] as i32;
+                self.at++;
+                if d == c { break; }
+                if d == '\\' && self.at < self.s.len { let q = self.s[self.at] as i32; self.at++; sb.add_byte(q == 'n' ? 10 : q == 't' ? 9 : q == '0' ? 0 : q); } else { sb.add_byte(d); }
+            }
+            if c == '\'' && self.k.py == null { var i = 0; if sb.len == 0 { return _bad("a character is missing"); } return _num(utf8_next(sb.str(), &i)); }
+            return LkVal { k: Lk.Text, s: sb.str() };
+        }
+        else if is_alpha(c) || c == '_' {
+            let w = self.word();
+            if self.k.py != null {
+                if w == "None" { return LkVal { k: Lk.Text, s: w, yes: true }; }
+                if w == "len" && self.take("(") {
+                    var a = self.either(); if a.k == Lk.Bad { return a; } if !self.take(")") { return _bad("a ) is missing"); }
+                    let o = a; self.k._load(&a); return _num(a.k == Lk.Text ? utf8_len(a.s) : lkpy_count(self.k, o.at));
+                }
+            }
+            if w == (self.k.py != null ? "True" : "true") { return _yes(true); }
+            if w == (self.k.py != null ? "False" : "false") { return _yes(false); }
+            if self.k.py == null && (w == "null" || w == "NULL") { return _num(0); }
+            v = _bad("there is no variable of that name here");
+            for &x in self.vars.items() { if x.name == w { v = LkVal { k: Lk.Place, t: x.t, at: x.at }; } }
+            if v.k == Lk.Bad { for &x in self.more.items() { if x.name == w { v = LkVal { k: Lk.Place, t: x.t, at: x.at }; } } }
+            if v.k == Lk.Bad && self.k.py != null { return v; }
+            if v.k == Lk.Bad {                       // Mode.Loud
+                for &t in self.k.info.types {
+                    if t.k != 'e' || t.name != w && !(t.name.len == 0) { continue; }
+                    if t.name == w { if !self.take(".") { continue; } let n = self.word(); for &f in t.fields { if f.name == n { return _num(f.off); } } return _bad("that enum has no such name"); }
+                    for &f in t.fields { if f.name == w { return _num(f.off); } }
+                }
+                return v;
+            }
+        }
+        else { return _bad("I don't understand this"); }
+        loop {                                       // what follows it
+            let arrow = self.take("->");
+            if arrow || self.at + 1 < self.s.len && self.s[self.at] == '.' && !is_digit(self.s[self.at + 1]) && self.take(".") {
+                self.blank();
+                let w = self.word();
+                if v.k != Lk.Place { return _bad("this has no parts"); }
+                if self.k.py != null { if !lkpy_part(self.k, &v, w) { return _bad("it has no part of that name"); } continue; }
+                var t = self.k.type_(v.t);
+                if (t.k == 's' || t.k == 'a') && w == "len" { v = _num(t.k == 'a' ? t.n : self.k.word(v.at + 4)); continue; }
+                if t.k == 'p' { let to = self.k.word(v.at); if to == 0 { return _bad("the pointer is null"); } v.t = t.to; v.at = to; t = self.k.type_(v.t); }
+                var there = false;
+                if t.k == 't' { for &f in t.fields { if f.name == w && !there { there = true; v.t = f.t; v.at += f.off; } } }
+                if !there { return _bad("it has no part of that name"); }
+                continue;
+            }
+            if !self.take("[") { return v; }
+            var i = self.either();
+            if i.k == Lk.Bad { return i; }
+            if !self.take("]") { return _bad("a ] is missing"); }
+            self.k._load(&i);
+            if self.k.py != null && v.k == Lk.Place { if !lkpy_element(self.k, &v, &i) { return _bad("there is no such element"); } continue; }
+            if v.k != Lk.Place || i.k != Lk.Num { return _bad("this has no elements"); }
+            let t = self.k.type_(v.t);
+            var from = 0; var n = 0x7FFFFFFF; var to = t.to;
+            if t.k == 'p' && self.k._is_list(self.k.type_(t.to)) { v.at = self.k.word(v.at); v.t = t.to; }
+            let u = self.k.type_(v.t);
+            if u.k == 'p' { from = self.k.word(v.at); to = u.to; }
+            else if self.k.elements(u, v.at, &from, &n) { to = u.k == 't' ? self.k.type_(u.fields[0].t).to : u.to; }
+            else { return _bad("this has no elements"); }
+            if i.v < 0 || i.v >= n { return _bad("there is no element of that number"); }
+            v = LkVal { k: Lk.Place, t: to, at: from + i.v as i32 * self.k.type_(to).size };
+        }
+    }
+}

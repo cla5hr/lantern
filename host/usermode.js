@@ -149,7 +149,7 @@ function run(img, opts) {
         case 62: p = conns[a].recv(c); if (typeof p === 'number') v = p; else { copy(p, b); v = p.length; } break;
         case 63: v = conns[a].status(); break;
         case 64: conns[a].close(); break;
-        case 70: case 95: case 96: case 97: break;
+        case 70: case 95: case 96: case 97: case 106: break;
         case 71: finish(0); return;
         default: fail('unknown system call ' + n, cpu.pc - 4); return;
       }
@@ -158,7 +158,7 @@ function run(img, opts) {
   };
   cpu.onTrap = function (cause, epc, info, info2) {
     var m = isa.CAUSE_NAME[cause] || 'trap ' + cause;
-    if (cause === 4) m = 'index ' + info + ' out of bounds, length ' + info2;
+    if (cause === 4) m = !info && !info2 && cpu.M32[(epc - B) >> 2] >>> 18 ? 'used a null pointer' : 'index ' + info + ' out of bounds, length ' + info2;
     else if (cause === 2 && info) m += ' at ' + isa.hex(info) + (info >>> 0 < 65536 ? ' (null pointer?)' : '');
     else if (cause === 2) m += ' (null pointer?)';
     else if (cause === 5) m = info === 2 ? 'stack overflow' : 'break ' + info;

@@ -229,7 +229,8 @@ for (var n = 0; n < N; n++) {
   function save() { if (process.env.FUZZ_SAVE) { require('fs').writeFileSync('build/values.tlw', p.t); require('fs').writeFileSync('build/values.js', p.j); } }
   try { want = new Function('Buffer', p.j)(Buffer).join('\n'); } catch (e) { console.log('the reference of program ' + (seed + n) + ' fails: ' + e.message); save(); process.exit(1); }
   var modes = [[{}, {}], [{ noinline: true }, n % 3 === 0 ? { check: true } : {}]];
-  for (var m = 0; m < 2; m++) {
+  if (n % 2 === 0) modes.push([{ look: true }, n % 4 === 0 ? { check: true } : {}]);
+  for (var m = 0; m < modes.length; m++) {
     try { r = U.run(C.compile('z.tlw', Object.assign({ cache: true, extra: { 'z.tlw': p.t } }, modes[m][0])), Object.assign({ limit: 30000, ram: 32 << 20 }, modes[m][1])); got = r.out.replace(/\n$/, ''); if (r.error) got += '\n' + r.error + '\n' + r.trace.join('\n'); } catch (e) { got = e.message || e.stack; }
     if (got !== want) {
       var a = want.split('\n'), b = got.split('\n'), i = 0; while (a[i] === b[i]) i++;

@@ -22,7 +22,7 @@ function compare(n, text, more, opts) {
 
 if (mode === 'random') {
   var makers = ['fuzz.js', 'values.test.js'].map(function (f) { var src = fs.readFileSync(path.join(__dirname, f), 'utf8'); return new Function('var s;\n' + src.slice(src.indexOf('function rnd('), src.indexOf('var good = 0;')) + '\nreturn function (n) { s = n; return gen().t; };')(); });
-  for (var i = 0; i < N; i++) { var t = makers[i % 2](Math.imul(seed + i, 2654435761) >>> 0), plain = i % 5 === 4; compare(seed + i, t, plain ? ['--noinline'] : [], plain ? { noinline: true } : {}); }
+  for (var i = 0; i < N; i++) { var t = makers[i % 2](Math.imul(seed + i, 2654435761) >>> 0), plain = i % 5 === 4, look = i % 3 === 1; compare(seed + i, t, (plain ? ['--noinline'] : []).concat(look ? ['--look'] : []), Object.assign(plain ? { noinline: true } : {}, look ? { look: true } : {})); }
 } else {
   var bases = [], words = ['{', '}', '(', ')', '[', ']', ';', ',', ':', '.', '..', '..=', '=', '==', '+', '-', '*', '/', '%', '&', '&&', '|', '!', '~', '<', '>', '<<', '->', '=>', '::', '?', '+=', '0', '1', '-1', '300', '3.5', '0x80000000', '4294967295', '"text"', "'a'",
     'null', 'true', 'let', 'var', 'const', 'if', 'else', 'while', 'for', 'in', 'loop', 'match', 'return', 'break', 'continue', 'defer', 'fn', 'struct', 'enum', 'impl', 'type', 'new', 'as', 'sizeof', 'embed', 'i32', 'u32', 'u8', 'f64', 'f32', 'bool', 'str', 'void', 'self', 'args', 'main', 'min', 'abs', 'print', 'Vec', 'StrBuf', 'len', 'ptr'];

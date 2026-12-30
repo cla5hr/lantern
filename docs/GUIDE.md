@@ -66,6 +66,40 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * **As an app:** the web site can be installed, on Android, on an iPhone and on a computer, and then starts without the internet, too. For Android there is also a file, `lantern.apk`. [phone.md](phone.md) says how, and where
   your files are then.
 
+## Find a mistake: pause and look inside
+
+A program does what is written, not what was meant. The Editor can stop it in the middle and show what it has in its hands at that moment. It works for
+Tallow, Python and C.
+
+Try it with a program that is wrong on purpose. Open `/sys/share/tallow/examples/jars.tlw` in the Editor and press F5: five jars of pebbles, and the crown,
+meant for the fullest one, stands on the last. Close it, then:
+
+1. Click beside line 24, left of its number. A red dot appears: the program will pause there.
+2. Press F5. It stops before line 24, and beside the text you see the variables: `here` is 9, `most` is 0.
+3. Press F7 to carry out one line, and again. What has just changed is marked. With F5 it runs on to the red dot, for the next jar.
+4. `here` is 31 now. But `most` is still 0, and stays 0, whatever comes. So every jar looks fuller than the fullest one so far. Nobody ever writes `most = here;`.
+
+That line belongs under `best = i;`. Now click to the right of the last jar. The program crashes, and the Editor opens at the very line, with the reason in
+plain words and all variables as they were.
+
+| | |
+|---|---|
+| F5 | run, or go on until the next red dot; with Shift: end it |
+| F7 | one line; if nothing runs yet, begin and pause at the first line; if it runs, pause it now |
+| Shift+F7, Ctrl+F7 | into the function that is called; on until this function is over |
+| F9, or a click beside the line | a red dot, or away with it |
+| Shift+F9, or a right click there | pause only when something is true, such as `i == 10` |
+| Ctrl+F9 | run until this line |
+
+The same things are in the menu Run and, while it is paused, as buttons above. Things with parts open with a click. Point at a name in the text to see what it is
+worth, or ask in the field "What is … ?": `jars[1].pebbles * 2`. "How it came here" lists the functions that called each other; click one to look at its variables. The window of the paused
+program stays visible, with two bars in its title; it just doesn't answer. Lines you change meanwhile count when you run it again.
+
+One step deeper: "Machine" shows the instructions that the processor carries out for this line, its registers and the memory, and goes on by a single instruction.
+
+A program that is running already can be looked into as well: choose it in Monitor and press "Look inside". Only your own programs, not those of the system. One in Tallow
+or C shows its variables there if it was built with `tlw build --look` or `cc build --look`. In the terminal, `look jars.tlw` does all of this without a mouse.
+
 ## Build it
 
 Needs Node.js 20 or newer and nothing else.

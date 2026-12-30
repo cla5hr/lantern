@@ -1,0 +1,239 @@
+// "Pause and look inside": one program holds another, sees where it is and what is in its memory, and lets it go on.
+// Calls 106 to 109; lib/look.tlw makes a debugger of them.
+//
+// Who may: a program looks into those it has started itself. Programs of the system disk (the Editor, Monitor, look) may look into any
+// program of the user's, because there it was the user who pointed at it. Nobody looks into programs of the system disk, into one that
+// waits for him, or into one that somebody else holds. The exception is a program of the system disk that carries out the user's programs and
+// says so itself, with LookDo.Here: Python.
+// When the one who looks ends, all his stops go away and the other runs on as if nothing had been. When the other one ends, he is told.
+// Only memory that belongs to that program is read. What is written into it is `brk` for a stop, and single words of its data (LookDo.Put).
+import "lib/sys_types.tlw";
+import "lib/look_types.tlw";
+import "os/wm.tlw";
+import "os/kernel.tlw";
+
+const _BRK = 0x91 | 77 << 8;
+const _HINT = 0x99;
+const _MOST = 8192;                                  // stops at a time
+struct LookStop { at: i32, word: i32, soft: bool }   // word: what stood there before; soft: only counts at or above the floor
+struct Look {                                        // about the one that is looked into
+    by: i32,                                         // who looks, 0 = nobody
+    held: bool, why: i32, cause: i32, info: i32, info2: i32,
+    words: str,                                      // what it said when it crashed
+    stops: Vec<LookStop>,                            // the lowest address first
+    once: LookStop, back: i32, on: bool, floor: u32, // one instruction is being carried out: where it leads (0: nowhere); a stop to be put back; then it goes on. floor: for soft stops, how deep the stack may be
+    tells: i32, guest: i32,                          // it carries out programs of the user's and may be looked into, though it is of the system disk; guest: who, once it says so
+    since: i32, shown: bool                          // the windows say that it is held; since: when that changed
+}
+var _looked: i32;                                    // how many are looked into: most of the time nothing here costs anything
+var _run: [3]i32;                                    // pages read last: whose, from, to
+
+fn _said(q: *Proc, why: i32) {                       // tells the one who looks
+    let w = proc_of(q.look.by);
+    if w == null { return; }
+    var e = Event { kind: Ev.Look, x: q.pid, y: why };
+    k_event(w.pid, &e);
+    k_wake(Wait.Proc);
+}
+fn look_may(p: *Proc, q: *Proc) -> i32 {
+    if q == null { return Err.NotFound; }
+    if q == p { return Err.BadArg; }
+    if q.look.by == p.pid { return 0; }
+    if q.look.by != 0 { return Err.Exists; }
+    if str_starts(q.name, "/sys/") && q.look.tells == 0 || proc_below(p, q.pid) { return Err.Denied; }
+    return str_starts(p.name, "/sys/") || proc_below(q, p.pid) ? 0 : Err.Denied;
+}
+fn _word(at: i32) -> *i32 { return at as *i32; }
+fn _put(at: i32, word: i32) { *_word(at) = word; code_changed(at, 4); }     // also what was translated of it is forgotten
+fn _find(q: *Proc, at: i32) -> *LookStop {
+    var lo = 0; var hi = q.look.stops.len;
+    while lo < hi { let m = (lo + hi) >> 1; let s = q.look.stops.at(m); if s.at == at { return s; } if s.at < at { lo = m + 1; } else { hi = m; } }
+    return null;
+}
+fn _settle(q: *Proc) {                               // the one instruction is over, or given up
+    let k = &q.look;
+    if k.once.at != 0 { _put(k.once.at, k.once.word); k.once.at = 0; }
+    if k.back != 0 { if _find(q, k.back) != null { _put(k.back, _BRK); } k.back = 0; }
+}
+// These are the stops from now on: n addresses, each larger than the one before; with bit 0 a soft one, for stepping: calls that
+// lie deeper on the stack than the floor pass over it. What stays the same is not touched.
+fn look_stops(q: *Proc, list: *i32, n: i32) -> i32 {
+    if n < 0 || n > _MOST { return Err.TooMany; }
+    for i in 0..n { let a = list[i] & ~1; if (a & 3) != 0 || a < q.code || a >= q.code + q.code_size || i > 0 && a <= (list[i - 1] & ~1) { return Err.BadArg; } }
+    _settle(q);
+    let old = q.look.stops;
+    var now: Vec<LookStop>;
+    now.reserve(n);
+    var i = 0; var k = 0; var many = 0; var from = 0x7FFFFFFF; var to = 0;
+    while i < n || k < old.len {
+        let a = i < n ? list[i] & ~1 : 0x7FFFFFFF; let soft = i < n && (list[i] & 1) != 0; let b = k < old.len ? old.data[k].at : 0x7FFFFFFF;
+        if a == b { now.push(old.data[k]); now.last().soft = soft; i++; k++; continue; }
+        let at = min(a, b);
+        if a < b { now.push(LookStop { at: a, word: *_word(a), soft: soft }); *_word(a) = _BRK; i++; } else { *_word(b) = old.data[k].word; k++; }
+        many++; from = min(from, at); to = max(to, at + 4);
+        if many <= 24 { code_changed(at, 4); }
+    }
+    if many > 24 { code_changed(from, to - from); }
+    old.free();
+    q.look.stops = now;
+    return 0;
+}
+fn look_take(p: *Proc, q: *Proc) { if q.look.by == 0 { q.look.by = p.pid; _looked++; } }
+fn look_hold(q: *Proc, why: i32) {
+    let k = &q.look;
+    if k.held { return; }
+    _settle(q);
+    k.held = true; k.why = why; k.since = k_ms();
+    k_silence(q);
+    _said(q, why);
+}
+fn _leads(q: *Proc, pc: i32, w: i32) -> i32 {        // where the instruction w at pc leads
+    let r = &q.ctx; let op = w & 255;
+    let a = (w >> 8 & 31) == 0 ? 0 : (*r)[w >> 8 & 31]; let b = (w >> 13 & 31) == 0 ? 0 : (*r)[w >> 13 & 31];
+    match op {
+        0x2D => return pc + 8,
+        0x50..=0x55 => {
+            let yes = op == 0x50 ? a == b : op == 0x51 ? a != b : op == 0x52 ? a < b : op == 0x53 ? a >= b : op == 0x54 ? (a as u32) < b as u32 : a as u32 >= b as u32;
+            return yes ? pc + (w >> 18) * 4 : pc + 4;
+        }
+        0x56, 0x57 => return pc + (w >> 8) * 4,
+        0x58 => return a,
+        0x59 => return a & -4,
+        0x5A => return (*r)[31] & -4,
+        0x5B => { let n = w >> 13 & 0x7FFFF; if a as u32 < n as u32 && k_ok(pc + 4 + a * 4, 4) { return pc + *_word(pc + 4 + a * 4); } return pc + 4 + n * 4; }
+    }
+    return pc + 4;
+}
+// Goes on, or carries out a single instruction. -1: it had crashed, and there is nothing to go on with.
+fn look_go(q: *Proc, one: bool) -> i32 {
+    let k = &q.look;
+    if !k.held { return 0; }
+    if k.why == LookWhy.Crash { return -1; }
+    _settle(q);
+    if one { k.floor = 0; }
+    let pc = q.ctx[0]; let s = _find(q, pc);
+    let w = s != null ? s.word : k_mine(q, pc, 4) == 4 ? *_word(pc) : 0;
+    if (w & 255) == _HINT && s != null {             // made for this: nothing is left out
+        q.ctx[0] = pc + 4;
+        if one { k.why = LookWhy.Step; _said(q, k.why); return 0; }
+    }
+    else if s != null || one {
+        let to = _leads(q, pc, w);
+        if to == pc { k.why = one ? LookWhy.Step : LookWhy.Stop; _said(q, k.why); return 0; }       // it goes round on the spot
+        if s != null { _put(pc, w); k.back = pc; }
+        if (to & 3) == 0 && k_mine(q, to, 4) == 4 && to < CODE_END && _find(q, to) == null { k.once = LookStop { at: to, word: *_word(to) }; _put(to, _BRK); }
+        k.on = !one;
+    }
+    k.held = false; k.since = k_ms(); _run[0] = 0;
+    return 0;
+}
+fn look_free(q: *Proc) -> bool {                     // nobody looks any more. true: it had crashed and has to end now
+    let k = &q.look;
+    if k.by == 0 { return false; }
+    look_stops(q, null, 0);
+    k.stops.free();
+    let over = k.held && k.why == LookWhy.Crash;
+    k.by = 0; k.held = false; _looked--;
+    if k.shown { wm_held(q.pid, false); k.shown = false; }
+    return over;
+}
+// q has run into something else than a system call. true: that was one of our stops, or a crash that somebody wants to look at.
+fn look_trap(q: *Proc, cause: i32, info: i32, info2: i32, words: str) -> bool {
+    let k = &q.look;
+    if k.by == 0 || proc_of(k.by) == null { return false; }
+    let pc = q.ctx[0];
+    if cause == 5 && info == 77 && pc == k.once.at {
+        let on = k.on;
+        _settle(q);
+        if !on { look_hold(q, LookWhy.Step); }
+        return true;
+    }
+    if cause == 5 && info == 77 {
+        let s = _find(q, pc);
+        if s != null { _settle(q); }
+        if s != null && s.soft && q.ctx[30] as u32 < k.floor {        // quickly on: a function that calls itself comes by here often
+            if (s.word & 255) == _HINT { q.ctx[0] = pc + 4; } else { k.held = true; k.why = LookWhy.Stop; look_go(q, false); }
+            return true;
+        }
+        if s != null { look_hold(q, LookWhy.Stop); return true; }
+    }
+    free(k.words); k.words = str_dup(words);
+    k.cause = cause; k.info = info; k.info2 = info2;
+    look_hold(q, LookWhy.Crash);
+    return true;
+}
+fn look_ended(q: *Proc, code: i32) {                 // q is about to end
+    if q.look.by != 0 {
+        let w = proc_of(q.look.by);
+        q.look.by = 0; _looked--;                    // its code goes away with it
+        q.look.stops.free();
+        if w != null { var e = Event { kind: Ev.Look, x: q.pid, y: LookWhy.Ended, key: code }; k_event(w.pid, &e); }
+        k_wake(Wait.Proc);
+    }
+    if _looked == 0 { return; }
+    for i in 0..MAX_PROC { let o = procs[i]; if o != null && o != q && o.look.by == q.pid && look_free(o) { k_crash(o, o.look.words); } }
+}
+// How it stands, for the one who looks.
+fn look_state(q: *Proc, o: *Held) {
+    let k = &q.look;
+    o.held = k.held; o.why = k.held ? k.why : 0; o.cause = k.cause; o.info = k.info; o.info2 = k.info2;
+    o.tells = k.tells;
+    o.waits = q.state == 2 ? q.wait : 0;
+    o.code = q.code; o.code_size = q.code_size; o.data = q.data; o.data_size = q.data_size;
+    o.stack = k_mine(q, q.ctx[29], 8) == 8 ? *_word(q.ctx[29] + 4) : 0;
+    memcopy(&o.regs[0], &q.ctx[0], 128); memcopy(&o.floats[0], &q.ctx[32], 128);
+}
+// Copies up to n bytes of its memory while it is held; fewer where its pages end.
+fn look_read(q: *Proc, at: i32, to: i32, n: i32) -> i32 {
+    if !q.look.held { return Err.Again; }
+    if _run[0] != q.pid || at < _run[1] || at >= _run[2] { _run[0] = q.pid; _run[1] = at; _run[2] = at + k_mine(q, at, 0x7FFFFFFF); }
+    let k = min(n, _run[2] - at);
+    if k <= 0 { return 0; }
+    memcopy(to as *u8, at as *u8, k);
+    // our stops are nobody's business
+    for &s in q.look.stops.items() { if s.at < at + k && s.at + 4 > at { for i in 0..4 { let b = s.at + i - at; if b >= 0 && b < k { (to as *u8)[b] = s.word >> (i * 8); } } } }
+    return k;
+}
+// Before the screen is drawn: windows of held programs look like it. One that goes on for a moment only does not flicker.
+fn look_show(now: i32) -> i32 {                      // -> ms until it wants to be asked again
+    var next = NEVER;
+    if _looked == 0 { return next; }
+    for i in 0..MAX_PROC {
+        let q = procs[i];
+        if q == null || q.look.by == 0 || q.look.held == q.look.shown { continue; }
+        let left = q.look.held ? 0 : q.look.since + 80 - now;
+        if left > 0 { next = min(next, left); continue; }
+        q.look.shown = q.look.held;
+        wm_held(q.pid, q.look.held);
+    }
+    return next;
+}
+fn look_call(p: *Proc, n: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    if n == 106 && b == LookDo.Next { p.look_next = true; return 0; }
+    if n == 106 && b == LookDo.Here {
+        p.look.tells = c;
+        if p.look.by == 0 && p.look.guest != 0 { let w = proc_of(p.look.guest); p.look.guest = 0; if w != null { look_take(w, p); } }
+        if p.look.by == 0 { return 0; }
+        if d != 0 { look_hold(p, LookWhy.Here); }
+        return 1;
+    }
+    let q = proc_of(a);
+    if n == 106 && b == LookDo.Take { let r = look_may(p, q); if r == 0 { look_take(p, q); look_hold(q, LookWhy.Asked); } return r; }
+    if q == null { return Err.NotFound; }
+    if q.look.by != p.pid { return Err.Denied; }
+    match n {
+        106 => match b {
+            LookDo.Free => { if look_free(q) { k_crash(q, q.look.words); } }
+            LookDo.Hold => look_hold(q, LookWhy.Asked),
+            LookDo.Go => { q.look.floor = c as u32; if look_go(q, false) < 0 { look_free(q); k_crash(q, q.look.words); } }
+            LookDo.Step => { if look_go(q, true) < 0 { return Err.Closed; } }
+            LookDo.Stops => { if !k_ok(c, d * 4) { return Err.BadArg; } return look_stops(q, c as *i32, d); }
+            LookDo.Put => { if (c & 3) != 0 || c >= q.code && c < q.code + q.code_size || k_mine(q, c, 4) != 4 { return Err.BadArg; } *_word(c) = d; }
+            else => return Err.BadArg,
+        }
+        107 => { if !k_ok(c, sizeof(Held)) { return Err.BadArg; } look_state(q, c as *Held); }
+        108 => { if !k_ok(c, d) { return Err.BadArg; } return look_read(q, b, c, d); }
+        109 => { if !k_ok(b, c) { return Err.BadArg; } let s = d == 0 ? q.look.words : q.name; memcopy(b as *u8, s.ptr, min(c, s.len)); return s.len; }
+    }
+    return 0;
+}

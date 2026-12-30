@@ -1,0 +1,81 @@
+// What a debugger wants to know about a program (tlw build --look): names, types and places of its variables, and
+// which instruction belongs to which line. What the bytes mean is told in toolchain/look.js, which writes the same;
+// lib/look.tlw reads them.
+import "tlw/ir.tlw";
+
+var want_look: bool;
+var look_folder: str;                                // where the user's files are, if not beside lib/
+var look_body: StrBuf;                               // the functions, then the globals
+var _kinds: StrBuf;
+var _known: Vec<*Type>;                              // by number; new ones are described at the end
+var _base: i32;                                      // where the function before began
+
+var look_lib: str;                                   // another library than lib/: of C
+fn is_lib(f: *File) -> bool { return str_starts(f.path, "lib/") || look_lib.len > 0 && str_starts(f.path, look_lib); }      // not the user's own: stays as fast as ever
+fn _num(o: *StrBuf, n: i32) { var v = n as u32; while v > 127 { o.add_byte((v & 127 | 128) as i32); v >>= 7; } o.add_byte(v as i32); }
+fn _sign(n: i32) -> i32 { return n << 1 ^ n >> 31; }
+fn _text(o: *StrBuf, s: str) { _num(o, s.len); o.add(s); }
+fn _number(t: *Type) -> i32 { if t.look == 0 { _known.push(t); t.look = _known.len; size_of(t); } return t.look - 1; }
+
+// After a function was assembled: ready is the step at which its frame is complete, off says where its slots are.
+fn look_function(s: *Sym, steps: []Step, size: i32, frame: i32, ra: i32, ready: i32, off: []i32) {
+    let f = s.func; let o = &look_body;
+    _text(o, s.name); _num(o, f.file.no - 1); _num(o, f.line); _num(o, f.end); _num(o, (s.off - _base) >> 4); _base = s.off; _num(o, size >> 2);
+    var first = ready;
+    if !f.is_asm { while steps[first].op == 0 { first++; } }
+    _num(o, frame); _num(o, ra + 1); _num(o, f.is_asm ? 0 : steps[first].at >> 2);
+    let own = f.look && !f.is_asm;
+    _num(o, own as i32);
+    if own {
+        _num(o, _number(f.ret)); _num(o, f.vars.len);
+        for &v in f.vars.items() { _text(o, v.name); _num(o, _number(v.t)); _num(o, v.ref as i32); _num(o, off[v.slot]); _num(o, v.up); }
+    }
+    var n = 0;
+    for pass in 0..2 {                               // counts them, then writes them
+        var at = 0; var line = f.line; var file = f.file.no;
+        if pass == 1 { _num(o, n); n = 0; }
+        for &x in steps {
+            if x.op == 0 || x.line == 0 || f.is_asm { continue; }
+            let to = x.file as i32;
+            let stmt = x.op == Op.Hint && x.imm == 8;
+            if !stmt && x.line == line && to == file && n > 0 { continue; }
+            n++;
+            if pass == 1 {
+                _num(o, (x.at - at) >> 2);
+                _num(o, _sign(x.line - line) << 2 | (to != file ? 2 : 0) | (stmt ? 1 : 0));
+                if to != file { _num(o, to - 1); }
+                if stmt { _num(o, x.to); }
+            }
+            at = x.at; line = x.line; file = to;
+        }
+    }
+}
+fn look_globals(data: []*Sym) {                      // when all have their places
+    var n = 0;
+    for s in data { if s.decl != null && s.decl.k == D.Global && !is_lib(s.decl.file) { n++; } }
+    let o = &look_body;
+    _num(o, n);
+    for s in data { if s.decl != null && s.decl.k == D.Global && !is_lib(s.decl.file) { _text(o, s.decl.name.s); _num(o, s.decl.file.no - 1); _num(o, _number(s.decl.gtype)); _num(o, s.off); } }
+}
+fn look_begin(funcs: i32) { look_body.clear(); _kinds.clear(); _known.clear(); _base = 0; _num(&look_body, funcs); }
+fn look_write(out: *StrBuf) {
+    var i = 0;
+    while i < _known.len {                           // grows meanwhile
+        let t = _known.data[i]; let o = &_kinds;
+        i++;
+        o.add_byte(t.k == Ty.Int && !t.signed ? 'u' : "iebfvnpsact"[t.k] as i32);
+        _text(o, t.name); _num(o, t.size);
+        match t.k {
+            Ty.Ptr, Ty.Slice => _num(o, _number(t.to)),
+            Ty.Array => { _num(o, _number(t.to)); _num(o, t.n); }
+            Ty.Enum => { _num(o, t.vals.len); for &v in t.vals { _text(o, v.name.s); _num(o, _sign(v.v)); } }
+            Ty.Struct => { _num(o, t.fields.len); for &f in t.fields { _text(o, f.name.s); _num(o, _number(f.t)); _num(o, f.off); } }
+            else => {}
+        }
+    }
+    out.add("LOOK"); _num(out, 1); _text(out, look_folder);
+    _num(out, files.len);
+    for f in files.items() { _text(out, f.path); _num(out, is_lib(f) ? 0 : 1); }
+    _num(out, _known.len);
+    out.add(_kinds.str()); out.add(look_body.str());
+}

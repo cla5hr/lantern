@@ -1,0 +1,286 @@
+// Runs in the desktop's place and looks into other programs: system calls 106 to 109, and lib/look.tlw above them.
+import "lib/look.tlw";
+
+const CHILD = "/tmp/child.lx"; const SOURCE = "tests/os/look_child.tlw";
+fn check(good: bool, name: str) { var sb: StrBuf; format(&sb, good ? "ok " : "FAIL ", name); log(sb.str()); sb.free(); }
+fn same(got: i32, want: i32, name: str) { var sb: StrBuf; format(&sb, got == want ? "ok " : "FAIL ", name); if got != want { format(&sb, ": ", got, " instead of ", want); } log(sb.str()); sb.free(); }
+fn says(got: str, want: str, name: str) { var sb: StrBuf; format(&sb, got == want ? "ok " : "FAIL ", name); if got != want { format(&sb, ": ", got, " instead of ", want); } log(sb.str()); sb.free(); }
+var _line: StrBuf;
+fn args2(a: str, b: str) -> []str { let v = new [b.len > 0 ? 2 : 1]str; v[0] = a; if b.len > 0 { v[1] = b; } return v; }
+fn child(a: str, b: str, hout: i32) -> i32 { return proc_spawn(CHILD, args2(a, b), -1, hout); }
+fn held(a: str, b: str) -> i32 { look_do(0, LookDo.Next, 0, 0); return child(a, b, -1); }
+fn wait(pid: i32) -> i32 { return look_do(pid, LookDo.Wait, 0, 0); }
+fn shown(k: *Looker, f: i32, e: str) -> str {        // what an expression is worth, as text
+    _line.clear();
+    var v = k.value(e, f);
+    k.show(&_line, &v, 200);
+    return _line.str();
+}
+fn t_calls() {
+    var h: Held;
+    // who may
+    same(look_do(77777, LookDo.Take, 0, 0), Err.NotFound, "nobody of that number");
+    var v: [8]ProcInfo; proc_list(v);
+    let me = v[0].pid;
+    same(look_do(me, LookDo.Take, 0, 0), Err.BadArg, "oneself");
+    let p = child("sleep", "", -1);
+    same(look_state(p, &h), Err.Denied, "asking about one that isn't held");
+    same(look_do(p, LookDo.Go, 0, 0), Err.Denied, "sending on one that isn't mine");
+    sleep(20);
+    same(look_do(p, LookDo.Take, 0, 0), 0, "take a program that sleeps");
+    same(look_do(p, LookDo.Take, 0, 0), 0, "twice does no harm");
+    same(look_state(p, &h), 0, "how it stands"); check(h.held && h.why == LookWhy.Asked && h.waits != 0 || h.held && h.waits == 0, "held because I asked");
+    check(h.regs[0] >= h.code && h.regs[0] < h.code + h.code_size && h.regs[30] < h.stack, "its pc and its stack are its own");
+    proc_list(v); var st = 0; for &i in v[..] { if i.pid == p { st = i.state; } } same(st, 4, "the list says so");
+    // a second one must not take it, a program of the user may not look at others or at the system
+    var pp: [2]i32; pipe(&pp);
+    var sb: StrBuf; format(&sb, p); var s2: StrBuf; format(&s2, me);
+    let nv: [3]str = ["nosy", sb.str(), s2.str()];
+    var b: [200]u8;
+    let q = proc_spawn(CHILD, nv, -1, pp[1]); proc_wait(q);
+    let n = sys_read(pp[0], b); says(str_trim(b[..max(n, 0)]), "-3 -12", "others are refused");
+    let other = child("sleep", "", -1); sb.clear(); format(&sb, other);
+    let nv2: [2]str = ["nosy", sb.str()];
+    proc_wait(proc_spawn(CHILD, nv2, -1, pp[1]));
+    let n2 = sys_read(pp[0], b); says(str_trim(b[..max(n2, 0)]), "-12", "a program of the user looks only below itself"); proc_kill(other);
+    // memory: only its own
+    var w: [64]u8;
+    check(look_read(p, h.data, w) == 64 || h.data_size < 64, "its data can be read");
+    same(look_read(p, h.stack - 8, w[..4]), 4, "the end of its stack");
+    same(look_read(p, &w[0] as i32, w), 0, "my own memory isn't its memory");
+    same(look_read(p, 0x11000, w), 0, "the kernel isn't either"); same(look_read(p, 0, w), 0, "nor nothing"); same(look_read(p, -16, w), 0, "nor the end of the world");
+    same(sys(108, p, h.data, 0x100, 64), Err.BadArg, "nor may it be written anywhere");
+    // stops
+    let code = h.code;
+    let bad: [3]i32 = [code + 2, code + h.code_size, code - 4];
+    for a in bad { var one: [1]i32 = [a]; same(sys(106, p, 5, &one[0], 1), Err.BadArg, "a stop at a wrong place"); }
+    var two: [2]i32 = [code + 8, code + 4]; same(sys(106, p, 5, &two[0], 2), Err.BadArg, "stops in the wrong order");
+    same(sys(106, p, 5, 0x11000, 1), Err.BadArg, "a list that isn't mine"); same(sys(106, p, 5, &two[0], 100000), Err.TooMany, "too many stops");
+    let many = new [2000]i32; for i, &x in many { *x = code + 4 * i; }
+    let was = new [8000]u8; look_read(p, code, was);
+    same(look_do(p, LookDo.Stops, many.ptr as i32, 2000), 0, "2000 stops");
+    same(*(code as *i32) & 255, 0x91, "they are there");
+    let now = new [8000]u8; look_read(p, code, now); check(was[..] == now[..], "but not to be seen");
+    same(look_do(p, LookDo.Stops, 0, 0), 0, "none"); let raw = slice_of(code as *u8, 8000); check(raw == was, "everything is as it was");
+    look_do(p, LookDo.Stops, many.ptr as i32, 2000); same(look_do(p, LookDo.Free, 0, 0), 0, "let go of it"); check(raw == was, "that takes the stops away, too");
+    same(look_state(p, &h), Err.Denied, "it isn't mine any more");
+    proc_kill(p);
+    // held from the beginning; one instruction after the other
+    let e = held("exit", ""); check(e > 0, "started and held");
+    look_state(e, &h); same(h.why, LookWhy.Start, "before it begins"); check(h.regs[0] >= h.code, "pc at the entry");
+    var steps = 0; var last = h.regs[0]; var moved = 0;
+    while steps < 100000 { if look_do(e, LookDo.Step, 0, 0) != 0 || wait(e) != LookWhy.Step { break; } look_state(e, &h); if h.regs[0] != last { moved++; } last = h.regs[0]; steps++; }
+    check(steps > 20 && steps < 100000 && moved > steps / 2, "it runs to its end one instruction at a time");
+    same(look_do(e, LookDo.Take, 0, 0), Err.NotFound, "then it is gone"); same(wait(e), Err.NotFound, "and there is nothing to wait for"); same(proc_wait(e), 5, "with the right code");
+    var ev: Event; var seen = 0; while sys(45, &ev, 0) > 0 { if ev.kind == Ev.Look && ev.x == e { seen = ev.y; if ev.y == LookWhy.Ended { same(ev.key, 5, "the event tells its code"); } } } same(seen, LookWhy.Ended, "and that it has ended");
+    same(proc_spawn("/sys/bin/child.lx", args2("exit", ""), -1, -1), Err.NotFound, "there is no such program");
+    // code that was translated long ago gets its stop, and it can go on
+    let s = child("spin", "", -1); sleep(250);
+    look_do(s, LookDo.Take, 0, 0); look_state(s, &h);
+    check(h.regs[0] > h.code, "taken while it was busy");
+    var here: [1]i32 = [h.regs[0]];
+    look_do(s, LookDo.Stops, &here[0] as i32, 1);
+    var hits = 0; for i in 0..20 { look_do(s, LookDo.Go, 0, 0); if wait(s) != LookWhy.Stop { break; } look_state(s, &h); if h.regs[0] == here[0] { hits++; } }
+    same(hits, 20, "twenty times round, stopped each time");
+    look_do(s, LookDo.Free, 0, 0); let t0 = cpu_of(s); sleep(60); check(cpu_of(s) > t0, "then it runs on by itself"); 
+    look_do(s, LookDo.Take, 0, 0); let t1 = cpu_of(s); sleep(60); same(cpu_of(s), t1, "and while it is held it uses no time"); proc_kill(s);
+    same(wait(s), Err.NotFound, "killed while it was held");
+    // when the one who looks ends
+    let w1 = proc_spawn(CHILD, args2("watch", "spin"), -1, pp[1]); same(proc_wait(w1), 3, "somebody who looked has ended");
+    let n3 = sys_read(pp[0], b); let all = str_trim(b[..max(n3, 0)]); let orphan = parse_int(all[..max(str_find_char(all, 10, 0), 0)], null);
+    let t2 = cpu_of(orphan); sleep(60); check(orphan > 0 && cpu_of(orphan) > t2, "his program goes on without him"); proc_kill(orphan);
+    let w2 = proc_spawn(CHILD, args2("watch", "null"), -1, pp[1]); same(proc_wait(w2), 3, "another one, whose program had crashed");
+    let n4 = sys_read(pp[0], b); let a4 = str_trim(b[..max(n4, 0)]); let o4 = parse_int(a4[..max(str_find_char(a4, 10, 0), 0)], null);
+    sleep(5); check(o4 > 0 && cpu_of(o4) < 0, "that one is gone, too");
+}
+fn cpu_of(pid: i32) -> i32 { var v: [64]ProcInfo; let n = proc_list(v); for i in 0..n { if v[i].pid == pid { return v[i].cpu_ms; } } return -1; }
+
+fn at(k: *Looker) -> str { _line.clear(); if k.over { return "over"; } let i = k.own(); if i < 0 { return "nowhere"; } let f = k.frames.at(i); format(&_line, lk_name(f.f.name), " ", f.line); return _line.str(); }
+fn calls(k: *Looker) -> str { _line.clear(); for &f in k.frames.items() { if f.f != null && f.f.own { format(&_line, f.f.name, ":", f.line, " "); } } return str_trim(_line.str()); }
+fn t_lines() {
+    var k: Looker;
+    k.stop_at(SOURCE, 22, "");
+    check(k.start(CHILD, args2("work", "4"), -1, -1) > 0, "started");
+    check(k.known, "its file tells names"); same(k.stops.at(0).real, 22, "the stop lies on its line");
+    same(k.wait(), 1, "it stands before it begins"); says(at(&k), "nowhere", "in nothing of the user's");
+    k.go(How.Go); same(k.wait(), 1, "the first stop"); says(at(&k), "work 22", "where it was wanted"); says(calls(&k), "work:22 main:32", "called by main");
+    says(shown(&k, 0, "i"), "0", "i"); says(shown(&k, 0, "p"), "{ x: 3, y: 4 }", "a struct"); says(shown(&k, 0, "p.x * 2 + 1"), "7", "reckoning");
+    says(shown(&k, 0, "list"), "[0]", "a Vec"); says(shown(&k, 0, "list.len"), "1", "its length"); says(shown(&k, 0, "rounds"), "4", "a parameter"); says(shown(&k, 0, "total"), "0", "a global");
+    says(shown(&k, 1, "args[1]"), "\"4\"", "a text in the frame above"); says(shown(&k, 0, "mood"), "there is no variable of that name here", "one that doesn't exist yet");
+    var v: Vec<LkNode>; k.vars(0, &v); var names: StrBuf; for &x in v.items() { format(&names, x.name, " "); } says(names.str(), "i list p rounds ", "what can be seen, the newest first");
+    k.go(How.Over); k.wait(); says(at(&k), "work 23", "over a call"); says(shown(&k, 0, "total"), "0", "0 + 0");
+    k.go(How.Over); k.wait(); says(at(&k), "work 20", "round the loop"); says(shown(&k, 0, "p.x"), "4", "one more");
+    k.go(How.Over); k.wait(); says(at(&k), "work 21", "the first line in it"); k.go(How.Over); k.wait(); says(at(&k), "work 22", "the stop again"); same(k.stop, 0, "known as a stop");
+    k.go(How.Into); k.wait(); says(at(&k), "add 9", "into a call"); says(shown(&k, 0, "a + b"), "1", "its parameters");
+    k.go(How.Over); k.wait(); says(at(&k), "add 10", "one line"); says(shown(&k, 0, "sum"), "1", "sum");
+    k.go(How.Over); k.wait(); says(at(&k), "work 22", "back in the line of the call"); var g: StrBuf; check(k.gave(&g) && g.str() == "1", "what it gave");
+    k.go(How.Over); k.wait(); says(at(&k), "work 23", "and on"); says(shown(&k, 0, "total"), "1", "total");
+    k.stops.at(0).off = true; k.stop_at(SOURCE, 24, ""); same(k.stops.at(1).real, 25, "a line on which nothing happens: the next one");
+    k.go(How.Go); k.wait(); says(at(&k), "work 25", "after the loop"); says(shown(&k, 0, "list"), "[0, 1, 4, 9]", "squares");
+    k.go(How.Over); k.wait(); says(at(&k), "work 26", "enum line done"); says(shown(&k, 0, "mood"), "Mood.Loud", "an enum by name"); says(shown(&k, 0, "mood == Mood.Loud"), "true", "compared by name");
+    k.go(How.Over); k.wait(); says(shown(&k, 0, "text"), "\"done\"", "a StrBuf"); says(shown(&k, 0, "text.len == 4 && !(i == 3)"), "there is no variable of that name here", "i is over");
+    k.go(How.Out); k.wait(); says(at(&k), "main 32", "out"); g.clear(); check(k.gave(&g), "with a value"); says(g.str(), "18", "4 + 7 + 7");
+    k.go(How.Go); same(k.wait(), 0, "it ends"); check(k.over, "over"); same(proc_wait(k.pid), 18, "with its code");
+    k.end(); while k.stops.len > 0 { k.stop_away(0); }
+    // a function that calls itself: a step over stays in the same call
+    k.stop_at(SOURCE, 14, "n == 5");
+    k.start(CHILD, args2("fac", ""), -1, -1); k.wait(); k.go(How.Go); k.wait();
+    says(at(&k), "fac 14", "a stop with a condition"); says(shown(&k, 0, "n"), "5", "it was true"); same(k.stops.at(0).hits, 1, "once");
+    says(calls(&k), "fac:14 fac:14 fac:14 fac:14 fac:14 fac:14 main:33", "six deep");
+    k.go(How.Over); k.wait(); says(at(&k), "fac 15", "over the whole rest"); says(shown(&k, 0, "n"), "5", "in the same call"); says(shown(&k, 0, "below"), "24", "4!");
+    k.go(How.Out); k.wait(); says(at(&k), "fac 14", "out to the one before"); says(shown(&k, 0, "n"), "6", "its n"); g.clear(); check(k.gave(&g) && g.str() == "120", "5! came back");
+    k.stops.at(0).off = true; k.to.clear(); 
+    k.places(SOURCE, 15, &k.to); k.go(How.To); k.wait(); says(at(&k), "fac 15", "run to a line");
+    k.go(How.Go); k.wait(); check(k.over, "to the end"); same(proc_wait(k.pid), 3628800 & 255, "10!"); k.end();
+    k.stops.at(0).off = false; free(k.stops.at(0).cond); k.stops.at(0).cond = str_dup("m == 1");
+    k.start(CHILD, args2("fac", ""), -1, -1); k.wait(); k.go(How.Go); k.wait(); says(k.note, "there is no variable of that name here", "a wrong condition stops, and says why"); k.stops.at(0).off = true;
+    k.go(How.Go); k.wait(); k.end(); while k.stops.len > 0 { k.stop_away(0); }
+    // crashes
+    let crash: [4]str = ["null", "bounds", "panic", "deep"]; let line: [4]str = ["main 35", "main 36", "main 37", "deep 74"]; let said: [4]str = ["used a null pointer", "index 8 out of bounds, length 1", "", "stack overflow"];
+    for i in 0..4 {
+        k.start(CHILD, args2(crash[i], ""), -1, -1); k.wait(); k.go(How.Go); same(k.wait(), 1, crash[i]);
+        same(k.h.why, LookWhy.Crash, "it has crashed"); says(at(&k), line[i], "at the very line");
+        var b: [300]u8; let t = look_words(k.pid, 0, b);
+        if i == 2 { check(str_ends(t, "told to, number 42"), "its last words"); } else { says(t, said[i], "why"); }
+        if i == 0 { says(shown(&k, k.own(), "p"), "null", "the pointer"); }
+        if i == 3 { check(k.more && k.frames.len == 300, "300 calls and more"); let a = parse_int(shown(&k, 1, "n"), null); let c = parse_int(shown(&k, 2, "n"), null); same(a, c + 1, "n in each of them"); }
+        k.go(How.Go); same(k.wait(), 0, "then it ends"); same(proc_wait(k.pid), 101, "as a crash"); k.end();
+    }
+    // print, to see that nothing is lost or doubled
+    var pp: [2]i32; pipe(&pp); var b: [500]u8;
+    k.stop_at(SOURCE, 40, "");
+    k.start(CHILD, args2("print", ""), -1, pp[1]); k.wait(); var n = 0; k.go(How.Go);
+    while k.wait() == 1 && n < 100 { n++; k.go(How.Over); }
+    let got = sys_read(pp[0], b); says(b[..max(got, 0)], "line 0\nline 1\nline 2\nline 3\nline 4\n", "output while stepping"); check(n >= 5, "stopped on the way"); k.end(); k.stop_away(0);
+    // without --look there are only addresses
+    k.start("/tmp/plain.lx", args2("null", ""), -1, -1); k.wait(); check(!k.known, "an ordinary program tells nothing"); k.go(How.Go); k.wait(); same(k.h.why, LookWhy.Crash, "but that it crashed"); check(k.frames.len >= 1 && k.frames.at(0).f == null, "somewhere"); k.go(How.One); k.end();
+}
+fn t_speed() {                                       // a program that is being looked at, but has no stops, is as fast as ever
+    var k: Looker;
+    let p = child("spin", "", -1); sleep(300);
+    k.attach(p); k.arrived();
+    let a0 = k.word(k.h.data + total_at(&k)); let t0 = cpu_of(p);
+    k.go(How.Go); sleep(500); k.hold(); k.wait(); let a1 = k.word(k.h.data + total_at(&k)); let t1 = cpu_of(p);
+    k.stop_at(SOURCE, 46, ""); k.go(How.Go); sleep(500); k.hold(); k.wait(); let a2 = k.word(k.h.data + total_at(&k)); let t2 = cpu_of(p);
+    println("rounds per ms: ", (a1 - a0) / max(t1 - t0, 1), " looked at, ", (a2 - a1) / max(t2 - t1, 1), " with a stop elsewhere");
+    check((a2 - a1) / max(t2 - t1, 1) * 2 > (a1 - a0) / max(t1 - t0, 1), "a stop elsewhere costs nothing");
+    k.end(); proc_kill(p);
+}
+fn total_at(k: *Looker) -> i32 { for &g in k.info.globals { if g.name == "total" { return g.off; } } return 0; }
+fn t_window() {
+    var k: Looker; var pp: [2]i32; pipe(&pp); var b: [500]u8;
+    let p = child("window", "", pp[1]); sleep(200);
+    var w: [8]WinInfo; let n = sys(52, &w[0], 8); same(n, 1, "it has a window");
+    log("@key"); sleep(200); var got = pipe_ready(pp[0]) > 0 ? sys_read(pp[0], b) : 0; check(got > 0, "keys arrive");
+    same(k.attach(p), p, "looked into while it waits for events"); k.arrived(); sleep(150);
+    log("@shot held"); sleep(50);
+    log("@key"); log("@click"); sleep(200);
+    k.go(How.Go); sleep(250); same(pipe_ready(pp[0]), 0, "keys and clicks for a held window are dropped");
+    log("@shot free"); sleep(50);
+    log("@key"); sleep(200); check(pipe_ready(pp[0]) > 0, "and arrive again afterwards: it has the keyboard back"); log("@click"); sleep(100);
+    k.hold(); k.wait(); sleep(150); log("@close"); sleep(300);
+    same(look_state(p, &k.h), Err.NotFound, "the X ends a held program at once"); k.arrived(); check(k.over, "and I notice"); k.end();
+    let q = child("loud", "", -1); sleep(100); k.attach(q); sleep(30); log("@quiet"); sleep(30); k.end(); proc_kill(q);
+}
+var _x: u32 = 7;
+fn r(n: i32) -> i32 { _x = _x * 1664525 + 1013904223; return ((_x >> 8) % n as u32) as i32; }
+// Stops, steps and pauses anywhere and at any time: the program must come to the same result, and nothing may stay in its code.
+fn t_wild() {
+    let want = proc_wait(child("long", "", -1)); check(want >= 0 && want < 128, "the result without us");
+    var h: Held; var good = 0; var clean = 0; var stopped = 0; var ended = 0;
+    for round in 0..50 {
+        let p = held("long", ""); look_state(p, &h);
+        let raw = slice_of(h.code as *u8, h.code_size); let was = new [h.code_size]u8; memcopy(was.ptr, raw.ptr, was.len);
+        let list = new [400]i32; var gone = false;
+        let place = new [h.code_size / 4]bool; var q = 0;      // not where there are numbers between the instructions
+        while q < place.len { let w = *((was.ptr + q * 4) as *i32); place[q] = true; q += (w & 255) == 0x5B ? 1 + (w >> 13 & 0x7FFFF) : (w & 255) == 0x2D ? 2 : 1; }
+        for i in 0..300 {
+            var why = 0;
+            match r(8) {
+                0, 1 => {
+                    let n = r(r(3) == 0 ? 400 : 12); let from = r(4) == 0 ? h.regs[0] - 40 : h.code + r(h.code_size - 8192) & -4; let step = 4 * (1 + r(r(2) == 0 ? 2 : 6)); var k = 0;
+                    for q in 0..n { let a = from + q * step; if a >= h.code && a < h.code + h.code_size && place[(a - h.code) >> 2] { list[k] = a | r(2); k++; } }
+                    if look_do(p, LookDo.Stops, list.ptr as i32, k) != 0 { check(false, "stops"); }
+                }
+                2, 3, 4 => { for q in 0..1 + r(20) { look_do(p, LookDo.Step, 0, 0); why = wait(p); } }
+                5 => { look_do(p, LookDo.Go, r(3) == 0 ? 0 : h.regs[30] + r(5) * 16 - 16, 0); if r(2) == 0 { sleep(r(3)); } else { yield(); } look_do(p, LookDo.Hold, 0, 0); why = wait(p); }
+                6 => { look_do(p, LookDo.Go, 0, 0); sleep(r(2)); look_do(p, LookDo.Hold, 0, 0); why = wait(p); }
+                else => { if r(6) == 0 { look_do(p, LookDo.Free, 0, 0); if raw != was { check(false, "let go, but not clean"); } yield(); why = look_do(p, LookDo.Take, 0, 0) == Err.NotFound ? LookWhy.Ended as i32 : 0; } }
+            }
+            if why == LookWhy.Crash { check(false, "it crashed"); }
+            if why == LookWhy.Stop { stopped++; }
+            if why == LookWhy.Ended || look_state(p, &h) < 0 { gone = true; break; }
+        }
+        if gone { ended++; } else { look_do(p, LookDo.Stops, 0, 0); if raw == was { clean++; } look_do(p, LookDo.Go, 0, 0); }
+        if proc_wait(p) == want { good++; } free(was); free(list); free(place);
+        var e: Event; while sys(45, &e, 0) > 0 {}
+    }
+    println("wild: ", stopped, " stops, ", ended, " ended on the way");
+    same(good, 50, "always the same result"); same(clean + ended, 50, "and nothing left in its code"); check(stopped > 100, "many stops");
+}
+// Program files that somebody has damaged: what they tell may be wrong, but nothing may happen to the one who reads it.
+fn t_damaged() {
+    let file = file_read(CHILD, null); let copy = new [file.len]u8;
+    var head: [8]i32; memcopy(&head[0], file.ptr, 32); let from = file.len - head[7];
+    var k: Looker; k.start(CHILD, args2("work", "4"), -1, -1); k.wait(); k.stop_at(SOURCE, 22, ""); k.go(How.Go); k.wait();
+    k.info.mem.free();
+    var read = 0; var used = 0; var v: Vec<LkNode>; var kids: Vec<LkNode>; var sb: StrBuf; let t0 = time_ms();
+    for round in 0..4000 {
+        memcopy(copy.ptr, file.ptr, file.len);
+        var n = file.len;
+        for i in 0..1 + r(r(3) == 0 ? 40 : 3) { let at = r(20) == 0 ? r(32) : from + r(r(2) == 0 ? 400 : head[7]); copy[at] = r(3) == 0 ? 255 as u8 : r(256) as u8; }
+        if r(10) == 0 { n = r(file.len); }
+        k.info = LkInfo {};
+        k.known = lk_parse(copy[..n], &k.info);
+        for &f in k.info.files { f.path = f.name; }
+        if k.known { read++; }
+        k._unwind();
+        for i in 0..min(k.frames.len, 4) {
+            k.vars(i, &v);
+            for &x in v.items() { sb.clear(); k.text(&sb, x.t, x.at, 200); if sb.len > 3000 { check(false, "far too much text"); } if k.count(x.t, x.at) > 0 { k.kids(x.t, x.at, 0, 10, &kids); for &q in kids.items() { k.text(&sb, q.t, q.at, 50); used++; } lk_free(&kids); kids.clear(); } }
+        }
+        k.globals(&v); for &x in v.items() { sb.clear(); k.text(&sb, x.t, x.at, 100); }
+        var to: Vec<i32>; k.places(SOURCE, r(80), &to); to.free();
+        for e in ["list[1] + p.x * 2", "text.len == 4", "args[0]", "*p", "i"] { var x = k.value(e, 0); sb.clear(); k.show(&sb, &x, 100); }
+        k.info.mem.free();
+    }
+    println("damaged: ", read, " still readable, ", used, " parts looked at, ", time_ms() - t0, " ms");
+    check(read > 300 && read < 3900 && used > 1000, "4000 damaged files");
+    // expressions
+    k.info = LkInfo {}; k.known = lk_parse(file, &k.info); k.arrived(); var fine = 0;
+    let bits: []str = ["p", ".x", "list", "[", "]", "(", ")", "1", " ", "+", "-", "*", "/", "%", "==", "<", "!", "&&", "||", "i", "\"", "'", "text", ".len", "0x", "9", ".", "null", "Mood", ".Loud", "=", "\\", "total"];
+    for round in 0..20000 {
+        sb.clear(); for i in 0..1 + r(9) { sb.add(bits[r(bits.len)]); }
+        let e = sb.copy(); var x = k.value(e, 0); if x.k != Lk.Bad { fine++; } sb.clear(); k.show(&sb, &x, 60); free(e);
+    }
+    check(fine > 500, "20000 random expressions"); k.end();
+}
+// A program that says it is Python and has nothing but nonsense in its memory
+fn t_python() {
+    var v: Vec<LkNode>; var sb: StrBuf; var kids: Vec<LkNode>; let t0 = time_ms(); var stood = 0; var calls = 0; var seen = 0;
+    for seed in 1..9 {
+        var k: Looker; var a: StrBuf; format(&a, seed * 7919); k.stop_at("/home/x.py", 3, "a > 1"); k.stop_at("/home/x.py", 9, "");
+        k.start("/tmp/child.lx", args2("python", a.str()), -1, -1); k.wait(); k.go(How.Go); let hows: [5]How = [How.Go, How.Over, How.Into, How.Out, How.One];
+        for round in 0..100 {
+            let r = look_do(k.pid, LookDo.Wait, 0, 0); if r < 0 { break; }
+            stood++; let here = k.arrived(); if k.over { break; } if k.py == null { check(false, "it isn't taken for Python"); break; }
+            for i in 0..min(k.frames.len, 3) {
+                calls++; k.vars(i, &v);
+                for &x in v.items() { seen++; sb.clear(); k.text(&sb, x.t, x.at, 200); if sb.len > 4000 { check(false, "far too much text"); } if k.count(x.t, x.at) > 0 { k.kids(x.t, x.at, 0, 10, &kids); for &q in kids.items() { k.text(&sb, q.t, q.at, 50); } lk_free(&kids); } }
+                k.globals(&v); for &x in v.items() { sb.clear(); k.text(&sb, x.t, x.at, 100); }
+            }
+            for j in 0..8 { let w = k.word(k.h.tells + 8) + j * 4; sb.clear(); k.text(&sb, 0, k.word(w), 200); k.kids(0, k.word(w), 0, 20, &kids); lk_free(&kids); }
+            sb.clear(); k.explain(&sb, ""); for e in ["a[0].b", "len(a) > 1 and not b", "x"] { var x = k.value(e, 0); k.show(&sb, &x, 50); }
+            if here { k.go(hows[round % 5]); }
+        }
+        k.end(); a.free();
+    }
+    println("python: ", stood, " pauses, ", calls, " calls, ", seen, " variables, ", time_ms() - t0, " ms");
+    check(stood > 700 && calls > 300 && seen > 500, "a Python made of nonsense"); sb.free();
+}
+fn main(args: []str) -> i32 {
+    for n in ["child", "plain"] { var a: StrBuf; format(&a, "/sys/share/", n, ".lx"); var c: StrBuf; format(&c, "/tmp/", n, ".lx"); file_write(c.str(), file_read(a.str(), null)); }
+    match str_trim(file_read("/sys/share/test", null)) { "calls" => t_calls(), "lines" => t_lines(), "speed" => t_speed(), "window" => t_window(), "wild" => t_wild(), "damaged" => t_damaged(), "python" => t_python(), else => {} }
+    sys(71, 0);
+    return 0;
+}

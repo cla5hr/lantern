@@ -66,9 +66,10 @@ function storeOp(t) { return t.k === 'float' ? (t === F64 ? 'fst' : 'fsw') : t.s
 function Program(host) {
   this.host = host; this.files = []; this.src = {}; this.names = new Map(); this.methods = new Map();
   this.structs = new Map(); this.insts = new Map(); this.queue = []; this.data = new Map(); this.strs = new Map();
-  this.fns = []; this.sigCache = new Map();
+  this.fns = []; this.sigCache = new Map(); this.look = false;      // look: for a debugger, see look.js
 }
 var PP = Program.prototype;
+PP.isLib = function (file) { return file.indexOf('lib/') === 0; };      // not the user's own: stays as fast as ever
 PP.fail = function (msg, n) { throw new CompileError(msg, n && n.file, n && n.line, n && n.col, n && this.src[n.file]); };
 function normalise(path) {
   var out = [];
@@ -276,7 +277,7 @@ PP.globalSym = function (d) { // storage for a global variable or constant table
   var t = this.globalType(d); d.sym = '$' + this.key(d.name, d.file);
   var size = this.size(t, d);
   if (t === VOID) this.fail('void variable', d);
-  var out = { size: size, align: Math.max(4, t.align), relocs: [], bytes: null };
+  var out = { size: size, align: Math.max(4, t.align), relocs: [], bytes: null, decl: d };
   this.data.set(d.sym, out);
   if (d.e) { out.bytes = new Uint8Array(size); this.fill(out, 0, t, d.e); }
   return d.sym;

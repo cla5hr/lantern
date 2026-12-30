@@ -24,8 +24,8 @@ var os = read('spec/os.md'), kernel = read('os/kernel.tlw'), calls = [], arms = 
 os.slice(os.indexOf('## 3.')).split('\n').forEach(function (l) { var a = /^\| (\d+) \| `(\w+)\((.*)$/.exec(l), re = / (\d+) `\w+\(/g, b; if (!a) return; calls.push(+a[1]); while ((b = re.exec(a[3]))) calls.push(+b[1]); });
 arm.lastIndex = from; while ((m = arm.exec(kernel)) && m.index < kernel.indexOf('unknown call', from)) m[1].split(', ').forEach(function (n) { arms.push(+n); });
 function up(a, b) { return a - b; } same('the list of system calls', calls.sort(up), arms.sort(up));
-var types = read('lib/sys_types.tlw'), kinds = /enum Ev \{ ([^}]*) \}/.exec(types)[1].replace(' = 1', '').split(', ');
-kinds.forEach(function (k, i) { var n = k.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(); check('event ' + n, new RegExp('\\b' + (i + 1) + '\\s+' + n + '\\b').test(os.replace(/\n/g, ' '))); });
+var types = read('lib/sys_types.tlw'), kinds = /enum Ev \{ ([^}]*) \}/.exec(types)[1].trim().split(', '), at = 0;
+kinds.forEach(function (k) { var v = k.split(' = '); at = v[1] ? +v[1] : at + 1; var i = at - 1, n = v[0].replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(); check('event ' + n, new RegExp('\\b' + (i + 1) + '\\s+' + n + '\\b').test(os.replace(/\n/g, ' '))); });
 
 // ---- the language ----
 var dir = 'build/tmp-truth' + process.pid; fs.mkdirSync(dir, { recursive: true });

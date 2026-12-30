@@ -25,6 +25,7 @@ impl Lower {
         let label = self.label;                      // of the loop that s is, if any
         self.label = null;
         self.line = s.line;
+        if s.k != N.Block && s.k != N.While && s.k != N.Defer && s.k != N.Label { self.hint(); }
         match s.k {
             N.Label => { self.label = s.name; self.stmt(s.a); }
             N.Block => self.body(s),
@@ -43,19 +44,24 @@ impl Lower {
             N.While => {
                 let a = self.block(); let b = self.block(); let z = self.block();
                 self.jmp(a); self.start(a);
-                if s.a != null { self.cond(s.a, b, z); } else { self.jmp(b); }
+                if s.a != null { self.hint(); self.cond(s.a, b, z); } else { self.jmp(b); }
                 self.loop_(label, s.b, a, z, b);
                 self.jmp(a); self.start(z);
             }
             N.For => {
                 self.push();
+                let still = self.still;
+                self.still = true;
                 if s.a != null { self.stmt(s.a); }
+                self.still = still;
                 let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
                 self.jmp(a); self.start(a);
-                if s.b != null { self.cond(s.b, b, z); } else { self.jmp(b); }
+                if s.b != null { self.hint(); self.cond(s.b, b, z); } else { self.jmp(b); }
                 self.loop_(label, s.list[0], c, z, b);
                 self.jmp(c); self.start(c);
+                self.still = true;
                 if s.c != null { self.stmt(s.c); }
+                self.still = still;
                 self.jmp(a); self.start(z); self.pop();
             }
             N.RangeFor => self.range_for(s, label),
@@ -106,6 +112,7 @@ impl Lower {
             m.mut = mut; m.name = s.name;
             self.into(m, e, false);
             self.add_name(s.name, m);
+            self.note(s.name, t, m.r, false);
             return;
         }
         var v = self.expr(e, t);
@@ -159,9 +166,10 @@ impl Lower {
         let x = self.var_(t, i, 0);
         x.name = s.name;
         self.add_name(s.name, x);
+        self.follow(s.name, x);
         if s.name.taken == self.serial { said().add("cannot take the address of a loop variable"); self.fail(s); }
         let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
-        self.jmp(a); self.start(a);
+        self.jmp(a); self.start(a); self.shadow(x); self.hint();
         if s.op != 0 { self.br(ge, end, i, b, z); } else { self.br(ge, i, end, z, b); }
         self.loop_(label, s.c, c, z, b);
         self.jmp(c); self.start(c);
@@ -187,8 +195,8 @@ impl Lower {
         let a = self.block(); let b = self.block(); let c = self.block(); let z = self.block();
         self.emit(Op.Mov, i, 0, 0);
         self.push();
-        self.jmp(a); self.start(a); self.br(Op.Bge, i, n, z, b); self.start(b);
-        if s.name2 != null { let x = self.var_(I32, i, 0); x.name = s.name2; self.add_name(s.name2, x); }
+        self.jmp(a); self.start(a); self.hint(); self.br(Op.Bge, i, n, z, b); self.start(b);
+        if s.name2 != null { let x = self.var_(I32, i, 0); x.name = s.name2; self.add_name(s.name2, x); self.follow(s.name2, x); self.shadow(x); }
         self.new_reg(false);
         var at: *Val;
         if (es == 1 || es == 2 || es == 4 || es == 8) && !is_agg(el) { at = self.mem(el, p); at.idx = true; at.x = i; at.sh = ctz(es); }
@@ -349,13 +357,14 @@ impl Lower {
         var off = 0;
         if is_agg(i.ret) { size_of(i.ret); self.ret_loc = self.mem(i.ret, self.int_param(&ni, &off)); }
         let vals = many::<*Val>(&temp, d.params.len);
+        let agg = many::<i32>(&temp, d.params.len);
         for k, &p in d.params {
             let t = i.params[k];
             var l = self.scope.names;
             while l != null { if l.name == p.name { self._fail_param(p, "duplicate parameter '", p.name.s, "'"); } l = l.next; }
             if t == VOID { self._fail_param(p, "a parameter cannot be void", "", ""); }
             size_of(t);
-            if is_agg(t) { let m = self.mem(t, self.int_param(&ni, &off)); m.name = p.name; self.add_name(p.name, m); continue; }
+            if is_agg(t) { let m = self.mem(t, self.int_param(&ni, &off)); m.name = p.name; self.add_name(p.name, m); agg[k] = m.r; continue; }
             if t.k == Ty.Slice { let q = self.int_param(&ni, &off); vals[k] = self.pair(t, q, self.int_param(&ni, &off)); }
             else if t.k == Ty.Float {
                 let r = self.new_reg(true);
@@ -366,13 +375,17 @@ impl Lower {
             else { vals[k] = self.in_reg(t, self.int_param(&ni, &off)); }
         }
         for k, &p in d.params {
-            if vals[k] == null { continue; }
+            if vals[k] == null {                     // the place holds its address
+                if self.look { let m = self.temp_(I32); self.store_at(I32, m, agg[k], 0); self.note(p.name, i.params[k], m.r, true); }
+                continue;
+            }
             self.store(self.declare_param(p, i.params[k]), vals[k]);
         }
         self.line = d.line;
         self.body(d.body);
         self.line = d.end_line;
         if self.cur.live {
+            self.hint();
             if i.ret != VOID { format(said(), "'", d.name.s, "' can end without returning a ", i.ret.name); fail_at(self.file, d.end_line, 0); }
             self.leave(0, 0, 0, -1);
         }
@@ -398,11 +411,12 @@ var _lower: Lower;
 fn lower(i: *Inst) -> *Func {
     let d = i.decl;
     let f = made::<Func>(&keep);
-    f.sym = i.sym; f.file = d.file; f.line = d.line;
+    f.sym = i.sym; f.file = d.file; f.line = d.line; f.end = max(d.end_line, d.line); f.ret = i.ret; f.look = want_look && !is_lib(d.file);
     if d.is_asm { f.is_asm = true; f.steps = asm_parse(d, &f.nlabels); return f; }
     let s = &_lower;
     s.inst = i; s.d = d; s.file = d.file; s.f = f; s.line = d.line;
     s.scope = null; s.label = null; s.ret_loc = null; s.started = 0; s.in_defer = false; s.loops.len = 0; s.code.len = 0;
+    s.look = f.look; s.vis = 0; s.quiet = false; s.still = false;
     f.cls.push(0);
     s.run();
     temp.reset();
