@@ -281,6 +281,9 @@ Ctrl+Alt with an arrow: zones; with 1–3: workspaces, with Shift the window com
 Alt or Shift of the window. Everything else goes to the focused window, F5 as well. Browsers keep Ctrl+W, Ctrl+N, Ctrl+T and Ctrl+Tab for
 themselves, on Windows also Alt+F4 (it closes the browser): programs need another way for what these do, and texts for users should not name them alone.
 
+When the screen gets a new size, what was wholly in sight stays so, in width and in height each by itself: a window that doesn't fit is pulled in, one that is too large and can be resized gets zone 15, and both go back to their own place with the next size that has room for it, unless they
+were moved meanwhile. What the user had put half outside keeps 60 points in sight.
+
 **Game controllers** (`os/joy.tlw`). A window can have keys for the buttons (call 97): then the left stick and the four arrows are arrow keys unless the map says
 something else, an arrow that is held repeats, the right stick moves the pointer, and pressing it down clicks. In all other windows the left stick moves the pointer, A clicks
 (or is Enter, when the arrows were used last), X is the right button, B Escape, the right stick the wheel, Start the launcher, L and R page up and down. The page around the

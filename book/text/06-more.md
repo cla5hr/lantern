@@ -110,6 +110,40 @@ When this note arrives, it's already old, by a tenth of a second perhaps. At 60 
 
 That means there are six slightly different races at the same time, and in each of them somebody is quite sure of having been first. That's why the time at the gate counts, and each measures their own. It isn't perfect. Every fast game that you can play over the internet lives with this, and hides it as well as it can.
 
+## A voice, and who may open it
+
+Since version 1.4 you can also talk. Press *Talk*, and your friends hear you. For the sound itself Lantern does nothing at all: every browser has machinery for voices, made by people who have worked on nothing else for years.
+
+What Lantern does have to think about is something else. A microphone is an ear in your room. So the page asks for it at one single place, and only if you've pressed something yourself less than five seconds ago. No packet from outside leads there. If your friend's Lantern says "please switch yours on", it lights a sign on your screen, and that's all it can do. And when you leave the talk, the ear isn't covered but taken away: the browser's own red dot goes out.
+
+With six people somebody has to mix. That's the browser in the middle again. It gives Lea everybody's voices in one stream, except her own, because nobody wants to hear themselves a tenth of a second late.
+
+## Come and have a look
+
+![shoulder w=80](Mira's screen. Jonas has just opened the calculator for her: the hand with his name shows where he is, and the strip at the top says what he may do.)
+
+*Show…* lets a friend see your screen. A screen has nearly a million points, sixty times a second. That can't go over a string. But most of the time nearly all of it stays the same.
+
+So the screen is cut into tiles, 32 points wide and high, and only tiles that have changed are sent. A tile of one colour is three bytes. In a tile with letters, each point is described by a question: is it the same as the one to the left? As the one above? Mostly the answer is yes, and answers that are expected cost next to nothing: the packer learns how likely each answer is, and spends a small part of a bit on the likely ones. The whole desktop then takes about 45 KB, and a letter that you type about 100 bytes.
+
+Pictures and games would be too much, done exactly. They're sent roughly at first, as gentle waves, the way photos are stored. When they've stood still for a good half second, the exact version follows. If you watch closely you can see it happen: blurred, and then, with a tiny jerk, sharp.
+
+## "May I?"
+
+And then there's the thing for which people drive to their parents on Sundays. *May I use your mouse?*
+
+Say yes, and your friend's hand appears on your screen, with their name on it. They can click and type as if they sat beside you. It's very practical, and it's the most dangerous button in this whole computer. So a few things are nailed down:
+
+- The question and the strip with "Stop" are drawn by the page, not by the machine. Nothing inside can press them, and neither can your friend, who's inside.
+- Your own hand always wins. Move your mouse, and theirs lets go. *Escape* ends it at once.
+- As long as somebody helps, the machine's doors to the outside are shut: no files from your real computer, nothing onto its clipboard, no internet, no microphone, no inviting others.
+
+::: story What went wrong
+The microphone opens only if somebody pressed something in the last five seconds. That sounded safe. Then I imagined this: a friend helps you, and leaves a little program behind that waits. You press *Escape* to end the helping. And that's a press, a real one, by you. The program could have used it to open your microphone, a second after your friend was gone. So now the press that ends the helping counts for nothing, and only one program of all may ask for the microphone.
+
+It's always like that with doors. The lock is fine, and somebody comes in while you're locking up.
+:::
+
 ## The other end is a stranger too
 
 Over the string comes what the other side sends, and the other side could be anybody, with a Lantern they've changed. So everything that arrives is treated the way Moth treats web pages. Is the message as long as it says? Does it name a channel that exists? Is it more than we allowed? A text is freed of letters that can't be seen or that reverse the direction of writing. A file name can't contain a path. A file is written only after you've said "Take", and is never opened. Whoever breaks the rules is cut off.
@@ -122,6 +156,127 @@ Not every pair of networks can be joined. In offices and on mobile phones, route
 
 ::: word In one sentence
 Computers can talk directly; they only need two people to introduce them, and to agree on an order they don't need a clock, only a way of counting.
+:::
+
+@chapter freeze A computer in a file
+> What is a running computer? If you can answer that exactly, you can put it into your pocket.
+
+You're writing something at your desk. Four windows are open, and one sentence is half finished. Then you have to go. Wouldn't it be good to press one button, and find everything on your phone just as it was, with the sentence still half finished and the cursor blinking behind it?
+
+With a normal computer that's hard. Where would you even begin? In Lantern it's almost easy, because this whole book has been about the answer. A running computer is numbers, and you know where they are:
+
+- its memory, 256 megabytes of it
+- the finger, which says what comes next
+- a handful of notes in the devices: what the timer is set to, which keys are down
+- the disk
+
+That's all. There is nothing else. The windows are in there, since a window is a list of numbers in memory. So is the half-finished sentence. Write these numbers into a file, put them into another Lantern, and it does the only thing it can do: go on with the next order. It has no way of noticing that a day has passed, or that it's in another country.
+
+![frozen w=66](Frozen. The card shows the moment that went into the file.)
+
+## Making it fit
+
+256 megabytes would be a heavy parcel. But most of the memory is free, and the system knows which part, because it keeps a list. Free pages stay behind. (For another reason, too: they may hold what somebody deleted, and that's nobody's business.) Then the rest is packed, and a whole running computer is a file of seven and a half megabytes.
+
+If you send it to a friend through Tin Can, it's even less. The two Lanterns first compare what they have in common, the disk with all the programs. If that's the same, it isn't sent. What remains is a few hundred kilobytes: your computer, minus everything that all Lanterns have. It's there before you've said "it's coming".
+
+## What can't come along
+
+Some things aren't inside the computer. A line to a web site ends at *this* browser. A string to a friend is tied to *this* tin. These are cut, and every program is told exactly what it would be told if the line had just gone dead. They know that case; it happens every day.
+
+And one thing has to change on arrival: the clock. It would be a pity if the computer went on living in last Tuesday.
+
+## The stranger's computer
+
+A file like that can come from anybody, and there's a whole computer in it, with programs of its own, perhaps with another operating system. You know the answer already from {page:link}: it gets a house of its own. The frozen computer goes on as a *visit*. Your own one is frozen meanwhile, in the memory of the page, and not a byte of it changes. The visitor has no wire, no helper and no way to your files. When you press *Back*, it's gone.
+
+If it's your own computer that you brought along, you'll want to keep it. *Mine…* does that, with a question that only you can answer. The computer that was here before is put on a shelf first, all of it. Only when it's lying there safely does the new one take its place, and there's a button to change them back.
+
+## Turning back time
+
+And now comes the best part, and it cost very little, because everything was already there.
+
+If you can freeze a computer once, you can do it every two seconds. Then you have not one moment but a whole row of them. And if something has gone wrong, the text deleted, the game lost, the wrong folder emptied, you take one of the earlier moments and go on from there.
+
+![rewind w=74](Hold Ctrl+Alt+Z. Each little picture is a moment of the whole computer.)
+
+Hold Ctrl+Alt+Z, and the last minutes go past as pictures. Let go, and it's then. Not only the text is back, as with *undo*: everything is. All windows, all files, the game with the ball in the air.
+
+Two seconds, 256 megabytes, that would be 128 megabytes a second, though. It works because so little happens. Memory is divided into pages of 4,096 bytes, 66,000 of them. In two seconds of writing about 150 change, and in two seconds of thinking a single one. So for every page a sum is worked out, one number that says: this is how it looks. Only if the sum is a different one is the page copied. All the others are shared: ten moments, one page, ten fingers pointing at it. While you sit there and think, a moment costs next to nothing.
+
+::: story What went wrong
+Everything rests on that sum. If two different pages had the same one, a change would go unseen, and the computer would come back slightly wrong, which is worse than not at all.
+
+The first sum took eight bytes at a time and multiplied them by a large odd number. That's a good, quick way. But whoever looks for trouble finds it: change two particular bits at the same time, in the right places, and the second undoes in the sum what the first one did. Two changes, and the sum says "nothing happened". Now each step also turns the number around, like stirring instead of only pouring, and multiplies once more. Each bit reaches all the others before the next ones arrive.
+:::
+
+## What stays
+
+There's a rule here that no computer can break. If you've sent a letter and then turn back time, you haven't written it any more, but your friend still has it. What has left the machine has left it. Lantern says so each time.
+
+And turning back is itself something you may regret. So the moment you left is kept, too, for ten minutes, with a button *Undo*. You can go back to the future.
+
+::: try Try it
+Open the editor and write a line. Wait a few seconds, then delete everything. Hold Ctrl+Alt+Z, look for the picture in which the line is still there, and let go.
+:::
+
+::: code In the real code
+`host/freeze.js` takes a machine apart and puts it together. `host/rewind.js` keeps the moments; the sum is a small piece of WebAssembly, written byte by byte. The test lets a machine work, freezes and thaws it again and again in the middle of that, and compares what comes out with a machine that was left alone.
+:::
+
+::: word In one sentence
+A running computer is a large number; and what is a number can be copied, sent, kept and taken up again.
+:::
+
+@chapter look Stop, and let me see
+> A program does something wrong. It's no use staring at the text. You'd have to be able to stop it, and look inside.
+
+Every program is wrong at first. You've met that yourself by now. And when it's wrong, everybody does the same: they write `print` in five places, run it again, look at the numbers, and move the `print`s somewhere else. It works. It's like finding a leak by drilling holes.
+
+A better tool is called a *debugger*. You click beside a line, a red dot appears, and you press F5. The program runs, and when it arrives at that line, it stops. Not ended: stopped, in the middle of what it was doing, its window still open. Beside your text stand all its variables, with their values at this moment.
+
+![look w=92](Paused before line 24. On the right: what every variable holds. What has just changed is marked.)
+
+Then you press F7, and it does one line. A value changes and turns yellow. Another line. You watch the program think. And at some point you see it do something that you never meant.
+
+## How do you stop a program?
+
+You might expect a sentry that checks before each order whether there's a red dot. That would be awfully slow. The trick is much cheekier.
+
+A program is numbers in memory, and the debugger may write into memory. So it takes the order at that line, remembers it, and puts another one in its place: one that means "something is wrong here". There has been such an order since {page:traps}. The program runs at full speed, without a clue, until it steps on it. A trap. The kernel wakes up, looks who it was, sees that somebody is interested in this program, and doesn't end it but holds it.
+
+And going on? The real order has to be done now, but the trap is standing in its place. So: put the real order back, set a second trap directly behind it, let the program do one single step, and put the first trap back. All of that happens in some millionths of a second. If you know it from films: it's how you change the painting for a copy while the guard looks the other way.
+
+## Whose number is that?
+
+Memory holds `31`, at a place with a seven-digit number. How does the debugger know that this is `here`, and that it's a number of pebbles?
+
+It can't know. The compiler threw the names away long ago; the machine doesn't need them. So the compiler has to write them down while it still knows, in a book beside the program: *line 24 begins at this order. From here to there `best` lives in pocket 9, after that on the stack. A `Jar` is a name, a number and a colour, in this order.* For the small program with the jars that's a few pages. The debugger reads this book backwards, from the numbers to the names.
+
+Sometimes the honest answer is "not here at the moment". A compiler that saves work also throws values away as soon as nobody needs them, and then there's nothing to show.
+
+## When it falls
+
+The nicest use needs no dot at all. If a program runs into something impossible, a tenth element where there are only nine, it used to be ended, with a message. Now, if you've started it in the editor, it's held at that very moment. You see the line, and why: *index 5 out of bounds, length 5. The last element has number 4, because they are counted from 0.* And beside it `i = 5`, and how it came here. The scene of the accident, with everything still lying where it fell.
+
+::: story What went wrong
+On its first C program, the debugger itself crashed. The report said where: in a piece of code that puts letters together. But there was nothing wrong there. The names in the report had come from another build of the editor, in which something else stood at that address: the right number, looked up in the wrong book.
+
+The debugger's own book had the right place. The editor had just thrown away what the compiler had printed, and its cursor still stood somewhere in the text that was gone.
+:::
+
+## Both together
+
+Turning back time and looking inside were built side by side, by two of my helpers who didn't know each other's work. When both were finished, I paused a program at a red dot, let it run on, turned the whole computer back by eleven seconds, and looked. It stood at the dot again. Press F7, and it goes on from there, a second time.
+
+Nobody had written a single line for that. It simply has to be so. The program that stands still, the red dot, the trap in its place, the list of variables: all of it is numbers in memory. And you know what can be done with those.
+
+::: try Try it
+Open `/sys/share/tallow/examples/jars.tlw` in the editor. The program has two mistakes in it, on purpose, and says at the top how to look for them.
+:::
+
+::: word In one sentence
+A debugger stops time for one program, and reads the book that the compiler has left behind, backwards.
 :::
 
 @chapter cc The other language

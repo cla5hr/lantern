@@ -65,6 +65,20 @@ Nothing in the page is a port. No library is used, no font, no icon set, no soun
 - **Nothing is lost by mistake:** <kbd>Ctrl</kbd>+<kbd>Z</kbd> in Files takes back the last step, and the wastebasket keeps things for thirty days.
 - **Make it yours:** eight sets of colours, light and dark, or two of your own; six wallpapers that move.
 
+### Take it with you, or turn it back
+
+A running computer is a large number, and numbers can be copied. *Carry on* in the start menu freezes the whole Lantern, with every open window and the half-written sentence, into one file of about 7 MB. Open it on another device, and the cursor blinks where you left it.
+
+<p align="center"><img src="book/img/rewind.png" width="640" alt="The last minutes as a row of pictures"></p>
+
+And if something went wrong, hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Z</kbd>: the last minutes go past as pictures. Let go, and it's then. Not just the text: all windows, all files, and the game with the ball in the air.
+
+### Pause, and look inside
+
+<p align="center"><img src="book/img/look.png" width="720" alt="A program, paused at a red dot, with all its variables"></p>
+
+Click beside a line and press <kbd>F5</kbd>: the program stops there, and all its variables stand beside the text. <kbd>F7</kbd> does one line. When a program crashes, you see the very line, and why. For Tallow, Python and C.
+
 ### Twelve games
 
 With the keyboard, the mouse, a finger, or an Xbox or PlayStation controller.
@@ -114,8 +128,12 @@ where to get it (one free file, 1.5 MB). Drop it on the window, and about a seco
 
 <p align="center"><img src="book/img/sheet.png" width="760" alt="Three people draw on one sheet, each in their own browser"></p>
 
-**Tin Can** connects Lanterns from browser to browser, up to six people: chat, files, one sheet to draw on together, games for two, and a race for all six. You send a friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
+**Tin Can** connects Lanterns from browser to browser, up to six people: talk and chat, files, one sheet to draw on together, games for two, and a race for all six. You send a friend a link, they send you back a short code. No server carries what you say. For a friend outside your own
 network, your browser asks two public servers how its address looks from outside, and only then. Some networks don't let two computers talk directly; Tin Can says so if that happens.
+
+<p align="center"><img src="book/img/shoulder.png" width="720" alt="A friend helps: their hand moves on this screen, with their name on it"></p>
+
+Show a friend your screen, and if you say yes, let them use your mouse and keys. Their hand carries their name, your own hand always wins, and <kbd>Esc</kbd> ends it at once. While somebody helps, Lantern's doors to your real computer are shut.
 
 ## The processor as a chip
 
@@ -133,7 +151,7 @@ what a number is to a machine, what a processor does, how a language becomes ins
 
 ## Real web sites, and games of your own
 
-A web page can't open network connections, so a small helper does it. It needs [Node.js](https://nodejs.org) and nothing else.
+In the **Android app**, Moth opens real web sites by itself: type an address. In a browser, a web page can't open network connections, so a small helper does it. It needs [Node.js](https://nodejs.org) and nothing else.
 
 ```
 node relay/relay.js                     # Moth can now open real web sites

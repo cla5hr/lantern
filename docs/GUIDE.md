@@ -62,7 +62,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * Add `?interp` to the address to run without WebAssembly. Everything works, more slowly.
 * The browser's zoom (Ctrl and +) makes everything larger if it is too small for you.
 * **On a phone or tablet** a tap is a click, holding a finger still is the right button, and lists, texts and web pages move with the finger. A tap on a text field brings the keyboard.
-  Windows fill a small screen. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides.
+  Windows fill a small screen. When the screen gets smaller, a window that doesn't fit any more is pulled in, and goes back when there is room again. Games that need keys, and the terminal, show buttons for them; turn the phone and they move to the sides.
 * **As an app:** the web site can be installed, on Android, on an iPhone and on a computer, and then starts without the internet, too. For Android there is also a file, `lantern.apk`. [phone.md](phone.md) says how, and where
   your files are then.
 
