@@ -33,6 +33,10 @@ check('the file is empty', disk(h).files[there].length === 0); flushed = 0; chec
 check('it looks as before', screen() === before); check('the file has its text again', String(disk(h).files[there]) === 'Dear reader, ' && disk(h).problems.length === 0, String(disk(h).files[there]));
 h.type('hello'); h.wait(300); check('one goes on writing', screen() !== before); h.key('z', 2); h.wait(300);
 check('there is a way forward again', e.fore() && e.undo()); h.wait(400); check('it looks as after it', screen() === after); check('and the file is empty again', disk(h).files[there].length === 0); check('only once', !e.fore() && !e.undo());
+// let go too early, and turned back once more: what was there before the first time can still be had
+h.key('a', 2); h.type('all of it'); h.key('s', 2); h.wait(900); step('more of it'); after = screen(); e.turn(e.list().length - 2); h.wait(400); clock += 3000; before = screen(); e.turn(e.list().length - 2); h.wait(400); clock += 3000;
+check('forward from the second time', e.undo()); h.wait(400); check('that is where the first one went', screen() === before); check('and forward from the first', e.fore() && e.undo()); h.wait(400); check('it looks as before both', screen() === after); check('no further', !e.fore() && !e.undo());
+e.turn(e.list().length - 2); clock += 400000; e.turn(e.list().length - 2); clock += 300000; check('each for ten minutes', e.undo() && !e.fore());
 
 // ---- at random ----
 var kept = [], i, k, x, bad1 = '', turns = 0, undone = 0, t, exact, was;
