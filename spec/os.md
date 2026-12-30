@@ -452,7 +452,7 @@ the page, and the new one gets fresh memory, never the old one's. Its disk is no
 `lantern-home-aside`), and only when it is there the new one takes its place, in one transaction; if the power fails anywhere between, one's own is still there or on the shelf. The shelf has two places, and "Bring back the one from before" changes the two. (`host/carry.js`)
 
 **From Lantern to Lantern** it goes through the page's own channel, `carry`, which programs can neither open nor see. Messages: 0 OFFER (bytes without the system, bytes of the system, its check sum, when) 1 TAKE (1: that system is here) 2 NO 3 SIZE 4 PIECE 5 END (check sum)
-6 STOP 7 HAVE. The other side is asked first, and again when it has arrived; who said no is not asked again for a minute, and more than was offered is not taken.
+6 STOP 7 HAVE. The other side is asked first, and again when it has arrived; who said no, or saw an offer taken back three times, is not asked again for a minute, and more than was offered is not taken.
 
 **Turned back** (`host/rewind.js`, only with the translator). About every two seconds in which something was done, the page keeps a moment: a sum of each page tells which have changed, and only those are copied; pages and pieces of the disk that are the same are shared by all
 moments that have them. At rest there is nothing to do. Older moments stand further apart. They may take 128 MB of the browser's memory, 48 on a device with 4 GB, 64 on a phone with more, and with less there are none. Going back puts pages and disk where they differ, throws away
