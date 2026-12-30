@@ -565,7 +565,7 @@ function start(cfg) {
     if (q && q.addEventListener) q.addEventListener('change', function () { resized(); watchScale(); }, { once: true });
   }
   if (cfg.Jit && window.matchMedia) watchScale();
-  api = { machine: null, store: null, wake: wake, away: false, carry: carry };      // away: one's own Lantern rests, another one is visited
+  api = { machine: null, store: null, wake: wake, away: false, carry: carry, turn: turn };      // away: one's own Lantern rests, another one is visited
   var first = true, used = -10000;
   ['mousedown', 'mouseup', 'keydown', 'touchend'].forEach(function (n) { window.addEventListener(n, function (e) { if (e.isTrusted !== false) used = now(); }, true); });
   if (cfg.visit) { // an empty disk in memory; what is stored in the browser is not even opened

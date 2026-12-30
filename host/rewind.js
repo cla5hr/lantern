@@ -74,7 +74,8 @@ function engine(o) {
     }
     for (; p < sum.length; p++) sum[p] = -1;
     now.state = F.state(m); now.picture = glance(m); now.bytes = rest(now, old);
-    R.cost = o.now() - t0; return now;
+    if (old) R.cost = (R.cost * 2 + o.now() - t0) / 3;      // the first one copies everything and says nothing about the next
+    return now;
   }
   function keep() {
     var x = take(), i, age; last = o.now(); work = touched = 0; if (!x) return false;
@@ -91,7 +92,7 @@ function engine(o) {
   R.touch = function () { touched = o.now(); };      // a key, a click: something will have changed
   // After each turn of the machine: r is what Machine.run said, ms how long it took. Moments are taken when it has done something and just come to rest.
   R.ran = function (r, ms) {
-    var t = o.now(), gap = Math.max(o.every, Math.min(R.cost * 200, 10000)), due; if (!m || !R.on) return;
+    var t = o.now(), gap = Math.max(o.every, Math.min(R.cost * 100, 6000)), due; if (!m || !R.on) return;
     work += ms; if (!touched && (work < 30 || work < (t - last) * 0.02)) return;
     due = Math.max(last + gap, touched ? Math.min(touched + 300, last + gap * 2) : 0);
     if (t >= due && (r !== 0 || t >= due + gap)) keep();
