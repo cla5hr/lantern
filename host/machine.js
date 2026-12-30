@@ -261,7 +261,7 @@ P.wireOut = function (p, v) {
   else if (p === 0xb1) this.wireGot = this.helped() ? -6 : w.take(new TextDecoder().decode(this.block(v)));
   else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
   else if (p === 0xb5) this.wireGot = w.open(String.fromCharCode.apply(null, this.block(v).subarray(0, 40)), d[a + 2]);
-  else if (p === 0xb6) this.wireAt = v & 63;
+  else if (p === 0xb6) this.wireAt = w.pages && w.pages(v & 63) ? 63 : v & 63;
   else if (p === 0xb7) { this.wireGot = -1; if (w.next(this.wireAt) >= 0 && w.next(this.wireAt) <= d[a + 1]) { b = w.recv(this.wireAt); this.put(d[a], b); this.wireGot = b.length; } }
   else if (p === 0xb8) this.wireGot = w.send(this.wireAt, this.block(v));
   else if (p === 0xba) { b = w.who(d[a]); d[a + 1] = b[0]; d[a + 2] = b[1]; d[a + 3] = b[2]; d[a + 4] = b[3]; d[a + 5] = b[4]; }
