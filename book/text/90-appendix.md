@@ -70,7 +70,7 @@ The left column is the number of the order in hex; it stands in the lowest eight
 @html </div>
 
 @plain app-hearth All requests to the kernel
-> Ninety-one numbered requests. This is everything a program on Lantern can ask of the world.
+> A hundred and ten numbered requests. This is everything a program on Lantern can ask of the world.
 
 A program puts the number into the order `sys`, and what the kernel needs to know into the registers `a0`, `a1` and so on. Afterwards the answer is in `a0`. If it is negative, something went wrong: −1 means "not found", −3 "exists already", −4 "no space", −12 "not allowed". The exact form of each request is in `spec/os.md`.
 
@@ -95,6 +95,9 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | 11 | `random` | a random number |
 | 56 | `sys_info` | how much memory, how busy, awake since when? |
 | 71 | `power` | switch off, start again, or erase the disk and start again |
+| 98, 99 | `carry carry_state` | freeze the whole computer, send it, turn it back; how is that going? |
+| 106, 107 | `look_do look_state` | hold another program, let it go on, one order at a time; where does it stand, and why? |
+| 108, 109 | `look_read look_words` | what is in its memory? What did it say when it fell? |
 
 ## Memory
 
@@ -141,6 +144,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | 48, 67 | `screen screen_copy` | how big is the screen? A picture of a part of it |
 | 95 | `theme_get theme_set` | the colours of all windows |
 | 96, 97 | `joy_state win_joy` | how does the game controller stand? Its buttons shall be these keys |
+| 88 | `win_pad` | show these keys on the glass, for fingers |
 | 74, 75 | `win_hole outside_name` | the Porthole: show a page from outside, and what it's called |
 
 ## Between programs, and to the outside
@@ -161,12 +165,17 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | 80–82 | `wire_state wire_do wire_text` | the other Lantern: is there one? Invite, join, hang up |
 | 83, 84 | `wire_open wire_close` | a channel to a program over there |
 | 85–87 | `wire_send wire_recv wire_peer` | send and receive; is anybody listening? |
+| 89 | `wire_who` | who is there, and how far away? |
+| 102, 103 | `wire_talk wire_voice` | join the talk, be quiet; who is speaking just now? |
+| 104, 105 | `wire_screen wire_sight` | show the screen, look at a friend's, ask for the mouse; what is to be seen there? |
+| 110–112 | `store_ask store_state store_read` | the Store: the list, or a package; is it there yet? |
+| 113 | `store_try` | a package in an empty Lantern of its own |
 | 13 | `log` | a line for whoever is looking for a mistake |
 
 @html </div>
 
 @plain app-shell All commands of the terminal
-> Fifty-eight programs and the shell. `help NAME` tells more.
+> Fifty-nine programs and the shell. `help NAME` tells more.
 
 @html <div class="cols">
 
@@ -219,6 +228,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 | `sh` | runs a script |
 | `tlw` | compiles and runs Tallow programs |
 | `cc` | compiles and runs C programs |
+| `look` | pauses a program and looks inside |
 | `python` | runs Python programs |
 | `flit` | runs JavaScript |
 | `linux` | runs one command in Linux |
@@ -262,6 +272,7 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 - **Meta and an arrow, or Ctrl+Alt and an arrow:** the window takes half of the screen, a quarter, or all of it
 - **Meta+1 to Meta+3, or Ctrl+Alt+1 to 3:** another workspace; with Shift the window comes along
 - **Print, or Ctrl+Alt+P:** a picture of the screen; with Alt or Shift only of the window
+- **Hold Ctrl+Alt+Z:** turn the whole computer back, up to the last minutes
 - **F11:** Lantern on the whole screen
 - **F10, or Alt and the first letter:** open a menu
 - **Enter and Escape:** the first and the last answer to a question
@@ -285,6 +296,8 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 - **Ctrl+Tab, Alt+1 to Alt+9, Alt+W:** another tab, close this one
 - **F5:** run the program, or show the page in Moth
 - **Shift+F5:** stop it
+- **F9, or a click beside the line:** a red dot, where the program pauses
+- **F7, Shift+F7, Ctrl+F7:** one line; into the function; until it's over
 - **F6, F8:** the output, the next message
 - **Ctrl+F, Ctrl+H, F3:** find, replace, find the next one
 - **Ctrl+G:** go to a line
@@ -294,6 +307,15 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 - **Ctrl+/:** turn program lines into comments and back
 - **Alt+Z:** wrap long lines
 - **Ctrl++, Ctrl+-, Ctrl+0:** larger, smaller, normal letters
+
+## Writer
+
+- **Ctrl+S, Ctrl+O, Alt+N, Ctrl+P:** save, open, new, print
+- **Ctrl+B, Ctrl+I, Ctrl+U:** bold, italic, underlined
+- **"- ", "1. " or "[] " at the start:** a list; Tab goes deeper
+- **Ctrl+F, Ctrl+H, F3:** find, replace, find the next one
+- **Ctrl+Z, Ctrl+Y:** undo, redo
+- **Ctrl+Shift+V:** paste only the text
 
 ## Paint
 
@@ -347,6 +369,14 @@ A program puts the number into the order `sys`, and what the kernel needs to kno
 - **Alt+T, Alt+W, Alt+1 to Alt+9:** tabs
 - **Ctrl and a click:** open an address or a file
 - **help:** everything else
+
+## Switchback, where roads are built
+
+- **Arrows:** move the chosen point, with Shift further
+- **Page up, Page down:** higher, lower
+- **Tab, Delete:** the next point, take it away
+- **Z, Y:** take back, do again
+- **R, F, Escape:** ride from here, fly over it, back
 
 ## Launcher
 

@@ -409,7 +409,7 @@ Go to `lantern.example` in Moth and press the button. For some seconds nothing m
 
 ## What exactly is happening
 
-Moth asks `lantern.example` for the page `computer.html`. What it gets is the very file you opened at the beginning, all nine and a half megabytes. Lantern hands out its own source text.
+Moth asks `lantern.example` for the page `computer.html`. What it gets is the very file you opened at the beginning, all eleven and a half megabytes. Lantern hands out its own source text.
 
 Moth reads it like any other page. It finds a drawing surface and a long script. The script is Lantern's processor, the 360 lines from Part 2. Flit takes the script and runs it. The script unpacks the kernel, puts it into a block of 128 megabytes, and moves the finger to the first order. Hearth starts. Hearth starts the desktop. The desktop paints a sky.
 

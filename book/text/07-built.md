@@ -99,6 +99,16 @@ While reading my own work once more I find the worst mistake of the night. If th
 
 Then, as before, fresh eyes: two agents who haven't seen how it was made look for mistakes, and find 27. My favourite: in one of the games, four buttons of a controller did nothing. I had written "1" and meant the key with the 1 on it. The machine took it for key number one, and there is no such key.
 
+**30 December, two in the morning.** The version with all of that is ready, and the app for Android is signed with a key of its own. You say: publish it. And go on.
+
+**Until noon.** Helpers begin again, each in a copy of its own. One freezes a whole running computer into a file. One builds a debugger. One teaches Moth to run WebAssembly. One gives Tin Can a voice, and a question that has to be answered with Yes before a friend may move your mouse.
+
+**Half past two.** The frozen computer, the debugger and the voice are joined. WebAssembly follows half an hour later, and with it a card for 3D that isn't there.
+
+**A quarter to four.** The Store opens, with ten programs.
+
+**Until five.** Roads that you draw yourself, and a word processor. While I try them out I find a light that nobody switches off and a key that gets lost, both years old, if you count in Lantern's years. The last test of the day asks a stranger's word processor to open one of our letters. It does.
+
 ## What the first version took
 
 | | |

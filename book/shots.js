@@ -60,6 +60,10 @@ var shots = {
   bluster: [{}, function (h) { open(h, 'bluster'); h.key('Enter'); h.wait(6000); }],
   coldfire: [{}, function (h) { open(h, 'terminal'); h.type('/sys/apps/switchback.lx ride 0 10 &\nexit\n'); h.wait(+process.env.RIDE || 16500); }],
   hundred: [{}, function (h) { open(h, 'terminal'); h.type('/sys/apps/switchback.lx ride 0 9 &\nexit\n'); h.wait(+process.env.RIDE || 16500); }],
+  paper: [{}, function (h) { open(h, 'writer'); h.wait(600); h.key('n', 4); h.wait(700); keys(h, ['right', 'right', 'Enter'], 200); h.wait(900); }],
+  invite: [{}, function (h) { open(h, 'writer'); h.wait(600); h.key('n', 4); h.wait(700); keys(h, ['down', 'Enter'], 200); h.wait(900); }],
+  workshop: [{}, function (h) { open(h, 'switchback'); h.wait(2500); h.key('b'); h.wait(1500); h.key('Escape'); h.wait(1500); keys(h, ['right', 'e'], 700); h.wait(7000); h.move(5, 5); h.wait(200); }],
+  ownride: [{}, function (h) { open(h, 'switchback'); h.wait(2500); h.key('b'); h.wait(1500); h.key('Escape'); h.wait(1500); keys(h, ['right', 'Enter'], 500); h.wait(+process.env.RIDE || 16000); }],
   switchback: [{}, function (h) { open(h, 'terminal'); h.type('/sys/apps/switchback.lx ride 3 0 &\nexit\n'); h.wait(+process.env.RIDE || 16000); }],
   chess: [{}, function (h) { // two at one board, twelve moves each
     open(h, 'chess'); h.key('Tab'); for (var i = 0; i < 4; i++) { h.key('Enter'); h.wait(100); } h.key('Tab', 1); h.key('Enter'); h.wait(500); var b = title(h);

@@ -167,14 +167,14 @@ if p != null { p.wings = 4; }
 | Orders the processor knows | 123 |
 | Registers | 32 for whole numbers, 16 for fractions |
 | Memory | 256 MB, of which 8 MB for programs |
-| System calls | 96 |
+| System calls | 110 |
 | Programs that may run at once | 64 |
 | Your disk | 64 MB, at most 2,048 files and folders |
-| Programs, games, commands | 17, 12 (and Laurels), 58 |
+| Programs, games, commands | 20, 12 (and Laurels), 59 |
 | Sites in the built-in internet | 14 |
 | Chinese characters drawn | 1,771 |
-| Orders in the browser Moth | about 680,000 |
-| Functions in it | about 5,700 |
-| Size of the page | 9.7 MB; unpacked, the system disk alone has 16 MB |
+| Orders in the browser Moth | about 770,000 |
+| Functions in it | about 6,500 |
+| Size of the page | 11.6 MB; unpacked, the system disk alone has 20 MB |
 | From switching on to the greeting | about a quarter of a second on the machine itself |
-| Test programs | 156 |
+| Test programs | 217 |

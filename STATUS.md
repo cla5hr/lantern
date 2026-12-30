@@ -6,6 +6,18 @@ Updated 2026-12-30.
 - Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 30 December: `node tests/run.js`, 156 of 156 test programs in 570 s.
 - Not tried: sound by ear, a real phone (neither the page nor the Android app), a real game controller, a real Safari, two Lanterns in two different networks, the chip on a board.
 
+## Version 1.4 (30 December): the Store, Writer, look inside, WebAssembly, carry on, own roads
+- **Carry on, turn back** (`host/freeze.js`, calls 98 and 99): the whole running computer in one file, or sent to a friend; Ctrl+Alt+Z runs the last minutes backwards.
+- **Tin Can**: talk, show the screen, let a friend use mouse and keys after a question (calls 102 to 105). Both sides need 1.4.
+- **Look inside** (`os/look.tlw`, `lib/look.tlw`, calls 106 to 109): red dots, one line at a time, variables, for Tallow, C and Python; in the Editor, in Monitor, and as `look` in the terminal.
+- **WebAssembly and WebGL** in Moth (`flit/wasm.tlw`, `spec/flit.md`; `moth/gl*.tlw`, `spec/web.md`). Checked against Node with random and damaged modules.
+- **The Store** (`apps/store/`, `store/`, calls 110 to 113): ten programs, each can be tried in an empty Lantern of its own first. The web site has to carry the folder `store/`.
+- **Writer** (`apps/writer/`, `spec/leaf.md`): pages, styles, lists, tables, pictures, footnotes, contents; PDF and .docx. All four templates were opened in the real Microsoft Word: no complaint, 1, 2, 1 and 1 pages.
+- **Roads of one's own** in Switchback (`apps/switchback/shop.tlw`, `mend.tlw`, `plan.tlw`): drawn, tried out by the game's drivers, sent as a link, raced together. Races between 1.3 and 1.4 are refused with a message.
+- **The Android app** has lines to the internet of its own, so that Moth reaches real pages without the helper. **No Android has seen this yet**, only the stand-in (`docs/phone.md` has a list for the first real phone).
+- Found while joining: keys were lost on the page with the roads while a road was being built (also in 1.3); words of a menu stayed lit when the pointer left over the title of the window (`tests/os/pointer.test.js` walks through 21 programs now).
+- Not tried: talking and showing the screen between two homes, a real voice, a finger in Writer, Firefox and Safari with 1.4, two people on a road of one's own in real browsers (only in the test).
+
 ## Version 1.3 (30 December): an app, six carts, controllers, search, wastebasket, colours
 - **App** (`docs/phone.md`). The web site can be installed (`tools/site.js`, `phone/sw.js`); in Chrome 159 it counts as installable and starts without a network. The Android app (`tools/apk.js`, `phone/app.smali`, `tools/dex.js`) is made without Android's tools and was
   checked by a second reader, a type check of every instruction, a table of Android's calls and a stand-in for Android. **No Android has seen it yet.** The real key is made by the owner, once: `node tools/apk.js --new-key FILE`.

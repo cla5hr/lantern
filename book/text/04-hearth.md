@@ -326,7 +326,7 @@ Chinese characters are put together from parts. In the file, 明 ("bright") is w
 Round things are made by dots that are partly coloured, and Lantern's letters are paths of a pen from which the machine makes every size and thickness.
 :::
 
-@chapter programs The seventeen programs
+@chapter programs The twenty programs
 > A computer is what you can do with it. A walk through everything on the desktop, and what is clever inside.
 
 **The desktop** itself is a program like any other. It paints the wallpaper, keeps the icons and the bar at the bottom, and opens the launcher. If you type `12*(3+4)` in the launcher, it shows the result, because it uses the same arithmetic as the calculator.
@@ -385,7 +385,7 @@ For **undo**, Paint keeps for each step only the piece of the picture that was c
 ![monitor w=46](The Monitor: what is running, and what it costs.)
 ![settings w=48](Settings. The skies are painted by the machine, not stored, and six of them move.)
 
-**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper, the colours of all windows and the clock, shows what a game controller does, and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with friends, **Python** is a language to begin with, and **Burrow** is a small second computer that runs a real Linux. You'll find these three in Part 7.
+**The Music box** gets the next chapter. **Monitor** shows what the processor and memory are doing and can end a program that hangs. **Settings** changes the wallpaper, the colours of all windows and the clock, shows what a game controller does, and can save a copy of all your files. **Welcome** takes you on a short tour. **Terminal** gets a chapter of its own, and **Moth** gets a whole part of the book. **Porthole** is a window to the outside, and it closes Part 6. **Tin Can** connects you with friends, **Python** is a language to begin with, and **Burrow** is a small second computer that runs a real Linux. **Writer** is for letters and reports, the **Store** brings more programs, and **Carry on** takes your whole Lantern along to another device. You'll find these six in Part 7.
 
 ## Colours for everybody
 
@@ -410,7 +410,7 @@ Clicking is like pointing at things in a foreign country. You get along, but onl
 
 Two programs work together here. The **terminal** is the window: it shows letters and passes on keys. The **shell** reads what you type and does it. It takes a line apart into words, the first word is the name of a program, the rest is handed to that program. The shell starts it and waits until it's done.
 
-Lantern has a little over fifty such small programs. They all are in the appendix, {page:app-shell}. These will get you far:
+Lantern has nearly sixty such small programs. They all are in the appendix, {page:app-shell}. These will get you far:
 
 | Type | and it … |
 |---|---|

@@ -158,6 +158,53 @@ Not every pair of networks can be joined. In offices and on mobile phones, route
 Computers can talk directly; they only need two people to introduce them, and to agree on an order they don't need a clock, only a way of counting.
 :::
 
+@chapter road Draw a mountain
+> Twelve roads are in Switchback, and somebody had to build them. This time it's you, and it takes one line.
+
+You press on an empty map, and pull a line from the top to the bottom, with a few bends. You let go. A few seconds later there are hills around the line, with trees, lamps, houses and a windmill, and a button: *Ride*.
+
+![workshop w=88](The workshop. The road crosses itself twice, on bridges. Below: how steep it is. On the right: what it will look like.)
+
+It feels like a trick. So where does the mountain come from?
+
+## The road was there first
+
+In the real world there's a mountain, and somebody lays a road on it. Here it's the other way round. The road comes first, and then the land is grown around it. Close to the road the ground has to be as high as the road; further away it may do as it likes, and there the same rules of chance take over that make the hills in the twelve built-in roads.
+
+Your line itself is kept as a handful of points, twenty or thirty. Between them the computer draws a curve that goes through every point and has no corner anywhere. That's an old and lovely piece of mathematics; whole cars have been designed with it. Pull a point, and the curve follows. Pull it up in the lower picture, and the road rises, with the hill below it.
+
+## Can anybody get down there?
+
+Not every line is a road. A bend can be so tight that no cart gets round. A slope can go up where it should go down. And if the line crosses itself, there has to be a bridge, high enough for the carts below with their lamps.
+
+All of that can be measured, and the bottom line says it in plain words: *Too tight after 340 m.* With a button that smooths it. But a road can obey every rule and still be impossible, because one thing comes to another. How do you find out? You let somebody try.
+
+The game has drivers of its own; they race against you. So while you're still pulling points, some of them come down your road, thousands of steps in the blink of an eye, without a picture. If none of them reaches the gate, it isn't a road yet, and you're told where they got stuck. If they do, you know something else, too: how long it takes. That's where the times for the three medals come from. Nobody has to think them up, and nobody can cheat with them. A road from a friend brings no times along; your own drivers go down it first.
+
+![ownride w=80](Shoelace, one of three examples. In the corner: the line it was made from.)
+
+## A mountain in a message
+
+A finished road, with its land and sky, takes a few hundred bytes. The largest of the three examples has 681. That's less than half a page of this book.
+
+It works because the mountain isn't in there, only what it's made from: the points, a few choices like *pines* and *snow*, and one number from which chance begins. Whoever has the same number gets the same hills, down to the last tree. You know this from {page:link}: a whole road fits into a link. The link to the first one I drew with the mouse has 269 letters.
+
+And you know from {page:wire} what else fits. If you invite friends to a race, you can choose your own road. It's sent ahead, each Lantern grows the mountain by itself, all six compare a check sum, and only then the lights go on. Afterwards there's a button for your friends: *Keep the road*.
+
+::: story What went wrong
+Three examples come with the workshop, to show what's possible. The first was called The Snail: twice round a hill with a village on it, and out again. It looked beautiful on the map. Then the checker looked at it, the same one that looks at yours, and refused. The road ran into itself in two places, and there was no bridge at either. It was pulled about for a while, and what came out had two loops and looked like something else. So it's called Shoelace.
+
+And one more. When two Lanterns raced on a busy computer, the test sometimes failed, and sometimes not. That's the worst kind. In the end I slowed the whole machine down to an eighth, on purpose. Now it failed every time, and the reason was plain: while a mountain was growing in the background, the page with the roads lost every key you pressed. That mistake was older than the workshop. It had been in the game since the roads had a page, and on a fast computer nobody had time to see it.
+:::
+
+::: try Try it
+*Switchback*, *Build your own road*, and draw your way to school or to work. Then press *Land* and choose snow.
+:::
+
+::: word In one sentence
+Don't send the mountain; send what it grows from.
+:::
+
 @chapter freeze A computer in a file
 > What is a running computer? If you can answer that exactly, you can put it into your pocket.
 
@@ -332,6 +379,59 @@ Get *Anthill*, press *Read its text*, and look for the function `step_ant`. That
 
 ::: word In one sentence
 Trust begins with being able to look, and a trial costs nothing if you can throw the whole computer away afterwards.
+:::
+
+@chapter write A sheet of paper
+> A word processor looks like the most boring program there is. It's one of the hardest.
+
+Writer is for letters, reports and invitations. You type, and it stands on a page. Bold, a list, a picture, a table; it saves, and it makes a PDF. You've known that all your life. So what's hard about it?
+
+![paper w=72](Writer, with one of the four texts that are begun already.)
+
+## Everything hangs on everything
+
+Put a word into the first line of a long report. The first line is now too long, so its last word moves to the second. Perhaps the second pushes one into the third. The paragraph gets a line longer. Everything below moves down, and at the foot of page one a line no longer fits. It goes to page two. There a heading now stands at the very bottom, all alone, with its text on page three; that's ugly, so it goes along. On page nine a footnote has to follow the word it belongs to. And in the table of contents the numbers are wrong.
+
+All of that, for one word. And it has to happen before the next key comes, or it feels like writing in honey.
+
+The answer is the one you've met in this book again and again: remember what you've already worked out. Each paragraph keeps its lines. If you change one, only that one is broken into lines anew. The others are merely put in their new places, and moving is cheap. In a text of two hundred pages, a key takes less than two thousandths of a second.
+
+## The same line, everywhere
+
+There's a rule that you never notice until somebody breaks it: a line has to end at the same word on the screen, in the PDF and on paper. If it doesn't, the report that had two pages at home has three at the printer's, and the last one holds a single word.
+
+So Writer doesn't measure in pixels. It measures in hundredths of a point, which is about four thousandths of a millimetre, and always in whole numbers. Whether you see the page large or small on a phone, the lines are worked out for the same sheet of A4. Only then is it drawn, at whatever size.
+
+The letters go into the PDF the way they're made in Lantern: as strokes of a round pen. Each one is a small drawing. But a drawing can't be searched, so each drawing also carries a note, *I'm an e*. You can look for a word in the PDF, and copy it.
+
+## In a stranger's language
+
+Others have to be able to read what you've written, and most of them don't own a Lantern. So Writer also speaks *.docx*, the language of the best-known word processor in the world. The description of that format has several thousand pages. Writer knows the part that letters and reports are made of, and what it can't take over, it says.
+
+![invite w=72](The invitation. The lamps are a picture; the rest is text.)
+
+When everything was finished, I opened the four texts in the real program, invisibly, and had it make a picture of each. It was the first time that this program saw anything from Lantern. All was there: the heading, the numbers of the pages, the footnote, the lamps. Only the numbers in the table stuck to the lines, because nobody had told it how much air there should be. One line later there was air.
+
+## If the light goes out
+
+While you write, a copy of your text lies beside it, a few seconds old. You never see it. It's thrown away when you save. But if the computer goes off in the middle of a sentence, then the next time you open Writer it says: *There is a rescued text. Go on with it?*
+
+I tried that the rude way. I wrote a letter, added *P.S. This line was never saved*, and closed the page of the browser. Then I opened it again. The line was there.
+
+::: story What went wrong
+Thirty-nine checks had pressed every button in Writer with the mouse, and all had passed. Then a small test for phones asked which shape the pointer had. The answer was: an arrow. Over a text it should be the thin sign for writing.
+
+Lantern tells a program that the mouse has moved only when it reaches another button; everything else would be a waste of work. And for Lantern, the whole sheet of paper was one single button. So the little hand over a link, the arrows at the edge of a column: all of it had been written, and nobody had ever seen it. Every button had been pressed. Nobody had looked at the pointer.
+
+So now there's a test that does nothing but look. In 21 programs it walks across the window with the mouse, step by step, and at each place it asks: does it look just as if the mouse had jumped here? On its first day it found the same thing in two other programs. And it found something else, a relative of that light in the start menu ({page:diary}). If you left the word *File* at the top through the title of the window, it stayed lit. In three programs, since the first day. No crash, no wrong number. Just a small lamp that somebody forgot to switch off.
+:::
+
+::: try Try it
+Start *Writer*, press Alt+N and choose the invitation. Change it for somebody you'd like to see. Then *Save as PDF* in the menu *File*, and give it to your computer.
+:::
+
+::: word In one sentence
+A word processor is a machine that keeps a thousand small promises at once, and has two thousandths of a second for it.
 :::
 
 @chapter cc The other language

@@ -5,7 +5,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 <p align="center"><img src="book/img/lantern.gif" width="768" alt="Lantern: the desktop, a terminal, two games and the web browser"></p>
 
-<p align="center"><code>0 dependencies</code> &nbsp; <code>110,000 lines in its own language</code> &nbsp; <code>156 of 156 test programs pass</code> &nbsp; <code>1 HTML file, 9.7 MB</code></p>
+<p align="center"><code>0 dependencies</code> &nbsp; <code>125,000 lines in its own language</code> &nbsp; <code>156 of 156 test programs pass</code> &nbsp; <code>1 HTML file, 11.6 MB</code></p>
 
 <p align="center"><i>Built by Claude, an AI, from one person's wish. The <a href="book/lantern-book.pdf">book</a> tells how it went, mistakes included.</i></p>
 
@@ -15,7 +15,7 @@ Its own processor. Its own programming language. Its own operating system.<br>It
 
 ## Try it
 
-Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 7 MB; nothing gets installed, and what you save stays in your browser.
+Open **[cla5hr.github.io/lantern](https://cla5hr.github.io/lantern/)**. That's all. The first time it loads about 8.5 MB; nothing gets installed, and what you save stays in your browser.
 
 It is made for phones and tablets, too: a tap is a click, lists move with the finger, and games that need keys show buttons. **And it can be an app**, with an icon of its own, that starts without the internet:
 
@@ -73,6 +73,12 @@ A running computer is a large number, and numbers can be copied. *Carry on* in t
 
 And if something went wrong, hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Z</kbd>: the last minutes go past as pictures. Let go, and it's then. Not just the text: all windows, all files, and the game with the ball in the air.
 
+### Write a letter
+
+<p align="center"><img src="book/img/paper.png" width="640" alt="A report in Writer, with a table of contents"></p>
+
+**Writer** is a word processor with real pages: styles, lists, tables, pictures, footnotes, and a table of contents that keeps itself right. It makes PDFs, reads and writes `.docx`, and knows Hebrew and Arabic, which run from the right. If the light goes out in the middle of a sentence, it offers you a copy that is a few seconds old.
+
 ### Pause, and look inside
 
 <p align="center"><img src="book/img/look.png" width="720" alt="A program, paused at a red dot, with all its variables"></p>
@@ -98,6 +104,10 @@ Moth runs **WebAssembly** and **WebGL**. There is no graphics card in Lantern, s
 With the keyboard, the mouse, a finger, or an Xbox or PlayStation controller.
 
 <p align="center"><img src="book/img/switchback.png" width="720" alt="Switchback: carts race down a mountain at dusk"><br><b>Switchback</b>: race down a mountain at night, on twelve roads, alone or with up to five friends. Real 3D, without a graphics card: the processor works out every dot</p>
+
+**Or build your own road.** Pull a line down an empty map, and a mountain grows around it: hills, trees, lamps, a windmill. The game's own drivers try it out while you draw. The whole road fits into a link of a few hundred letters, and friends can race you on it.
+
+<p align="center"><img src="book/img/workshop.png" width="720" alt="The workshop: a road with two loops, seen from above, with its heights below"></p>
 
 | | |
 |---|---|
