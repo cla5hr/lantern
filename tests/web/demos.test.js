@@ -12,7 +12,7 @@ require('../../tools/build.js').build({ programs: true, quiet: true, tolerant: t
   [['desk', 1024, 700, [58, 678], 280], ['phone', 360, 640, null, 356]].forEach(function (s) {
     var W = s[1], H = s[2], h = new headless.Headless(img, { width: W, height: H, net: require('../../host/net.js').create({ system: img.system, log: function () { } }), check: args.indexOf('--check') >= 0, limit: 90000 });
     function shot(n) { if (dir) h.shot(path.join(dir, 'demo-' + s[0] + '-' + n + '.png')); }
-    function text() { h.clip = null; h.key('a', 2); h.wait(120); h.key('c', 2); h.wait(150); return h.clip || ''; }
+    function text() { h.clip = null; h.key('a', 2); h.wait(120); h.key('c', 2); for (var i = 0; i < 40 && !h.clip; i++) h.wait(150); return h.clip || ''; }      // on a busy computer it takes longer
     function go(u) { h.key('l', 2); h.wait(120); h.type(u); h.key('Enter'); h.wait(2500); }
     function waits(re, ms) { var t; for (var i = 0; i < ms; i += 500) { h.wait(500); t = text(); if (re.test(t)) return t; } return t; }
     // the lit paper (from where the canvas begins, s[4]), pixels much brighter in red than in blue: how many, the middle, how tall
