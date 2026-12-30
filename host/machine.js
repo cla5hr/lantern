@@ -9,30 +9,38 @@
 //   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
 //   link {base: address for links, file: from link.js or null, ask(what)} = the file in the page's address
 //   wire: from wire.js or null = the other Lantern
+//   onCarry(what) = the user would like to do something with the whole computer (host/carry.js), carry() what can be done
 //   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
-var isa = require('./isa.js');
+var isa = require('./isa.js'), freeze = require('./freeze.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
 
 // User disk: 64 KiB chunks made on demand. dirty lists chunks changed since the last commit.
-function Store(sectors) { this.sectors = sectors; this.chunks = []; this.dirty = {}; this.onFlush = null; }
+function Store(sectors) { this.sectors = sectors; this.chunks = []; this.dirty = {}; this.onFlush = null; this.kept = null; }      // kept: which pieces somebody else holds, too (host/rewind.js)
 Store.prototype.io = function (write, sector, mem, at, n) {
   var off = sector * 512, left = n * 512;
   if (sector < 0 || sector + n > this.sectors) return 1;
   while (left > 0) {
     var c = Math.floor(off / 65536), o = off % 65536, k = Math.min(65536 - o, left), d = this.chunks[c];
     if (write) {
-      if (!d) d = this.chunks[c] = new Uint8Array(65536);
+      if (!d) d = this.chunks[c] = new Uint8Array(65536); else if (this.kept !== null && this.kept[c]) { d = this.chunks[c] = d.slice(); this.kept[c] = 0; }
       d.set(mem.subarray(at, at + k), o); this.dirty[c] = true;
     } else if (d) mem.set(d.subarray(o, o + k), at); else mem.fill(0, at, at + k);
     off += k; at += k; left -= k;
   }
   return 0;
 };
+// The disk as it is now, to be held: from here on nothing in these pieces changes. back: as it was then, all at once.
+Store.prototype.keep = function () { if (this.kept === null) this.kept = new Uint8Array(Math.ceil(this.sectors / 128)); this.kept.fill(1); return this.chunks.slice(); };
+Store.prototype.back = function (chunks) {
+  var n = Math.max(chunks.length, this.chunks.length), c, any = false;
+  for (c = 0; c < n; c++) if (this.chunks[c] !== chunks[c]) { this.chunks[c] = chunks[c] || new Uint8Array(65536); this.dirty[c] = true; any = true; }
+  if (this.kept !== null) this.kept.fill(1); if (any) this.flush();
+};
 Store.prototype.flush = function () { var d = this.dirty; this.dirty = {}; if (this.onFlush) this.onFlush(d, this.chunks); };
 
 function Machine(opts) {
   var self = this;
-  this.o = opts; this.names = (opts.outside || []).map(function (s) { return new TextEncoder().encode(String(s).slice(0, 60)); }); this.name = null;
+  this.o = opts; this.outside(opts.outside);
   this.cpu = new opts.Cpu({ ram: opts.ram, jit: opts.Jit || null, portIn: function (p) { return self.portIn(p); }, portOut: function (p, v) { self.portOut(p, v); } });
   this.t0 = opts.now();
   this.width = opts.width; this.height = opts.height;
@@ -44,20 +52,28 @@ function Machine(opts) {
   this.pcm = opts.samples || new (require('./samples.js').Samples)(opts.now); this.pcm.reset(); this.stream = 0; this.took = 0;
   this.slot = 0; this.conns = []; this.far = []; this.netBuf = 0; this.netGot = 0; this.news = 0;
   this.testStatus = 0; this.line = ''; this.clip = null;
+  this.pools = []; this.held = {}; this.at = [0, 0]; this.wires = [];              // for freezing: where the kernel's lists of memory are; the keys and buttons that are down (keys, -1 - button, -10 - controller), the pointer; channels to others that are not open now
   this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
   this.wireNews = []; this.wireGot = 0; this.wireAt = 0; this.called = 0;
   this.watch = null; this.fbw = this.fbh = 0; this.page = -1; this.px = this.py = -1; this.shape = 0;      // for host/show.js: who wants to know when something is on the screen; size of the picture; the pointer
-  if (opts.wire) { opts.wire.closeAll(); if (opts.wire.show) opts.wire.show.machine(this); opts.wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (opts.onWake) opts.onWake(); }; }
+  this.join(opts.wire);
   this.cpu.reset(CODE + opts.kernel.entry);
   this.cpu.M32.set(opts.kernel.code, (CODE - B) >> 2);
   this.cpu.U8.set(opts.kernel.data, DATA - B);
 }
 var P = Machine.prototype;
 // Somebody else has mouse and keys (host/show.js): as long as that is so, nothing here reaches out of the machine. No files to or from the computer around it, not its clipboard, no other
-// computers but the built-in ones, no page around that isn't there already, no new invitations; and host/voice.js opens no microphone.
+// computers but the built-in ones, no page around that isn't there already, no new invitations, no freezing and no turning back; and host/voice.js opens no microphone.
 P.helped = function () { return !!this.o.wire && this.o.wire.helped(); };
+P.outside = function (names) { this.names = (names || []).map(function (s) { return new TextEncoder().encode(String(s).slice(0, 60)); }); this.name = null; };
+// The other Lantern: channels that programs had open before there was one are opened again.
+P.join = function (wire) {
+  var self = this, i; this.o.wire = wire; if (!wire) return;
+  wire.closeAll(); if (wire.show) wire.show.machine(this); wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (self.o.onWake) self.o.onWake(); };
+  if (this.wires.length) { for (i = 0; i < 40; i++) if (this.wires[i]) wire.reopen(i, this.wires[i]); this.wires = []; wire.onNews(-1); }
+};
 P.time = function () { return this.o.now() - this.t0; };
 // Memory as the machine names it; empty if not all of it is there.
 P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
@@ -102,6 +118,7 @@ P.portIn = function (p) {
     case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
     case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: return this.wireIn(p);
     case 0xc8: return this.called;
+    case 0xc0: case 0xc1: case 0xc3: return this.o.carry && !this.helped() ? this.o.carry(p - 0xc0) | 0 : 0;
   }
   return 0;
 };
@@ -115,7 +132,7 @@ P.portOut = function (p, v) {
     case 0x01: this.on = false; this.cpu.stop = true; if (this.o.onPower) this.o.onPower(v, this.testStatus); return;
     case 0x02: this.testStatus = v; return;
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
-    case 0x22: this.fb = v; this.fbw = this.width; this.fbh = this.height; if (this.o.onFrameBuffer) this.o.onFrameBuffer(v, this.width, this.height); return;
+    case 0x22: this.fb = v; this.fbw = this.width; this.fbh = this.height; if (this.o.onFrameBuffer) this.o.onFrameBuffer.call(this, v, this.width, this.height); return;
     case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
     case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
     case 0x25: this.shape = v; if (this.o.onCursor) this.o.onCursor(v); return;
@@ -173,6 +190,8 @@ P.portOut = function (p, v) {
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba: this.wireOut(p, v); return;
     case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: this.callOut(p, v); return;
+    case 0xc0: if (this.o.onCarry && !this.helped()) this.o.onCarry(v); return;
+    case 0xc2: if (this.pools.length < 4) this.pools.push(v); return;
     case 0x93: // places on the screen that are keys for fingers
       if (!this.o.onPad) return;
       a = (v - B) >> 2; d = this.cpu.M32; c = [];
@@ -189,6 +208,8 @@ P.portOut = function (p, v) {
 P.sound = function () { var s = this.snd[this.voice]; if (this.o.onSound) this.o.onSound(this.voice, s[0], s[1], s[2]); };
 P.send = function (t, a, b, c) { // input event; moves are merged
   if (t >= 3 && t <= 6) { this.px = a; this.py = b; if (this.watch) this.o.wire.show.moved(); }
+  if (t === 1) this.held[a] = 1; else if (t === 2) delete this.held[a]; else if (t === 4) this.held[-1 - (c & 7)] = 1; else if (t === 5) delete this.held[-1 - (c & 7)]; else if (t === 12) { if (a & 256) this.held[-10 - (a & 3)] = 1; else delete this.held[-10 - (a & 3)]; }
+  if ((t === 3 || t === 4) && a !== -32768) this.at = [a, b];
   var l = this.input.length ? this.input[this.input.length - 1] : null;
   if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else if (t === 12 && l && l[0] === 12 && l[1] === a && !((l[2] ^ b) & 0x1ffff)) { l[2] = b; l[3] = c; } // the same buttons: only the sticks moved
   else this.input.push([t, a | 0, b | 0, c | 0]);
@@ -217,7 +238,9 @@ P.linkOut = function (p, v) {
 };
 // The other Lantern (host/wire.js, lib/wire.tlw).
 P.wireIn = function (p) {
-  var w = this.o.wire, m; if (!w) return p === 0xb7 ? -1 : p === 0xb5 ? this.wireGot : 0;
+  var w = this.o.wire, m;
+  if (p === 0xb6) { m = this.wireNews.shift() || 0; if (!this.wireNews.length) this.cpu.pending &= ~16; return m; }
+  if (!w) return p === 0xb7 ? -1 : p === 0xb5 ? this.wireGot : 0;
   switch (p) {
     case 0xb0: return w.state();
     case 0xb1: return w.why();
@@ -225,13 +248,12 @@ P.wireIn = function (p) {
     case 0xb3: return w.rtt();
     case 0xb4: return w.text().length;
     case 0xb5: return this.wireGot;
-    case 0xb6: m = this.wireNews.shift() || 0; if (!this.wireNews.length) this.cpu.pending &= ~16; return m;
     case 0xb7: return w.next(this.wireAt);
   }
   return w.peer(this.wireAt);
 };
 P.wireOut = function (p, v) {
-  var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; return; }
+  var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; if (p === 0xb9) this.wires[v & 63] = ''; return; }
   if (p === 0xb0) { if (!(v < 4 && this.helped())) w.act(v); }
   else if (p === 0xb1) this.wireGot = this.helped() ? -6 : w.take(new TextDecoder().decode(this.block(v)));
   else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
@@ -283,4 +305,24 @@ P.run = function (ms) {
   }
   return null;
 };
-module.exports = { Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };
+// ---- frozen and thawed (host/freeze.js) ----
+// Goes on until the kernel is in the middle of nothing: a program runs, or all of them wait. false: it doesn't come to that.
+P.settle = function (ms) {
+  var end = this.o.now() + (ms || 500);
+  while (this.on && !this.cpu.waiting && !(this.cpu.M32[(isa.ST.SREG >> 2) + isa.SR.STATUS] & 2)) { if (this.o.now() > end || this.cpu.run(200) === 'halt') return false; }
+  return this.on;
+};
+P.freeze = function (light) { return this.settle() ? freeze.take(this, light) : null; };      // all of it, as an object for freeze.pack or thaw; the machine itself goes on. light: without the user's disk, which thaw then takes from opts
+// A new machine that goes on where that one stood. opts as for Machine; kernel, system, ram and user come from what was frozen.
+function thaw(opts, shot) {
+  var o = {}, k, m, w = opts.width, h = opts.height; for (k in opts) o[k] = opts[k];
+  o.kernel = { code: new Int32Array(0), data: new Uint8Array(0), bss: 0, entry: 0 }; o.system = shot.system; o.ram = shot.ram; o.width = shot.state.width; o.height = shot.state.height; if (!shot.light) o.user = freeze.disk(shot, Store);
+  m = new Machine(o); freeze.into(m, shot); m.moved(1, w, h);
+  return m;
+}
+// The kernel is told that the world around it is another one: 1 thawed, 2 turned back.
+P.moved = function (what, w, h) {
+  if (this.o.onFrameBuffer && this.fb) this.o.onFrameBuffer.call(this, this.fb, this.width, this.height);
+  this.send(13, what, 0, 0); if (what === 1 || w !== this.width || h !== this.height) this.resize(w, h);
+};
+module.exports = { thaw: thaw, Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };

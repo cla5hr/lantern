@@ -19,7 +19,7 @@ var VOICES = 40, SCREENS = 41;                                        // news th
 var IS = { ABSENT: 0, IDLE: 1, MAKING: 2, INVITED: 3, ANSWERING: 4, ANSWERED: 5, CONNECTING: 6, CONNECTED: 7, ENDED: 8 };
 var WHY = { HUNG_UP: 1, LEFT: 2, LOST: 3, NO_WAY: 4, BROWSER: 5, RULES: 6, VERSION: 7 };
 var TOOK = { INVITATION: 1, ANSWER: 2, NOTHING: -1, DAMAGED: -2, NEWER: -3, OWN: -4, OTHER: -5, NOT_NOW: -6 };
-var PEOPLE = 5, CHANNELS = 8, MESSAGE = 16384, WINDOW = 131072, EXTRA = 8, FRAMES = 4000, VERSION = 2;      // EXTRA: what a message counts for besides its bytes; FRAMES: a second at most
+var PEOPLE = 5, CHANNELS = 8, MESSAGE = 16384, WINDOW = 131072, EXTRA = 8, FRAMES = 4000, VERSION = 2, OWN = 'carry';      // EXTRA: what a message counts for besides its bytes; FRAMES: a second at most
 var HELLO = 0, OPEN = 1, CLOSE = 2, DATA = 3, CREDIT = 4, PING = 5, PONG = 6, BYE = 7, GROUP = 8, VIA = 9, ABLE = 10, VOICE = 11, SCREEN = 12, CAN = { TALK: 1, SHOW: 2 };
 // What the browser asks how its address looks from outside. Only after the user chose "over the internet".
 var ASK = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'];
@@ -160,9 +160,9 @@ function talk(o) {
       c.taken = s; o.news(i);
     }
   };
-  T.open = function (name) { // the number of the channel; -1: it is open already, -2: no such name, -3: too many
+  T.open = function (name, where) { // the number of the channel; -1: it is open already, -2: no such name, -3: too many
     var i, c, k = -3; if (!/^[a-z0-9-]{1,16}$/.test(name)) return -2;
-    for (i = CHANNELS - 1; i >= 0; i--) { if (chans[i].name === name) return -1; if (!chans[i].name) k = i; }
+    for (i = CHANNELS - 1; i >= 0; i--) { if (chans[i].name === name) return -1; if (!chans[i].name && (where === undefined || where === i)) k = i; }
     if (k < 0) return k;
     c = chans[k]; c.name = name; c.epoch = c.epoch + 1 & 255; empty(c);
     if (on) { say(k); pair(k); }
@@ -368,9 +368,10 @@ function smooth(old, ms) { ms = Math.max(1, Math.min(9999, ms)); return old ? Ma
 // cfg: {RTC: RTCPeerConnection or null, base: the address for links, now(), timer(f, ms), stop(timer), log}. can: what this Lantern can besides (CAN), voice, screen: for host/voice.js and host/show.js. The machine sets `onNews(channel, -1
 // for the state of the connection, VOICES, or SCREENS + a person)`, the page `onSign()`: what its signs say may have changed.
 function create(cfg) {
-  var W = { onNews: null, onSign: null }, V = null, S = null, names = [], waiting = null, spoiled = 0, people = [], cur = 0, guest = false, mine = 0, last = 0, rest = cfg.RTC ? IS.IDLE : IS.ABSENT, why = 0;      // cur: whose connection was begun last; mine: a guest's own number; rest: the state when nobody is there
+  var W = { onNews: null, onSign: null }, own = null, V = null, S = null, names = [], waiting = null, spoiled = 0, people = [], cur = 0, guest = false, mine = 0, last = 0, rest = cfg.RTC ? IS.IDLE : IS.ABSENT, why = 0;      // cur: whose connection was begun last; mine: a guest's own number; rest: the state when nobody is there
   if (cfg.can === undefined) cfg.can = (cfg.voice ? CAN.TALK : 0) | (cfg.screen ? CAN.SHOW : 0);
-  function news(c) { if (W.onNews) W.onNews(c); if (c >= VOICES && W.onSign) W.onSign(); }
+  // The page has a channel of its own to each person (host/carry.js), the last one. Programs can neither open nor see it.
+  function news(c) { if (own && (c < 0 || c < VOICES && c % CHANNELS === CHANNELS - 1)) { own(c < 0 ? -1 : c); if (c >= 0) return; } if (W.onNews) W.onNews(c); if (c >= VOICES && W.onSign) W.onSign(); }
   function making(p) { var s = p.line.state(); return s > IS.IDLE && s < IS.CONNECTED; }
   function busy() { return making(people[cur]); }
   function there(p) { return p.line.state() === IS.CONNECTED || p.via; }
@@ -504,10 +505,13 @@ function create(cfg) {
   W.hangUp = function () { var i; for (i = PEOPLE - 1; i >= 0; i--) if (people[i].line.state() !== IS.ENDED) people[i].line.hangUp(); };
   function of(c) { return c >= 0 && c < PEOPLE * CHANNELS ? people[c / CHANNELS | 0].talk : people[0].talk; }
   function at(c) { return c >= 0 && c < PEOPLE * CHANNELS ? c % CHANNELS : -1; }
-  W.open = function (name, who) { var r; who = who || 0; if (!people[who]) return -2; r = people[who].talk.open(name); return r < 0 ? r : who * CHANNELS + r; };
-  W.close = function (c) { of(c).close(at(c)); };
+  W.own = function (f) { var i, t; own = null; for (i = 0; i < PEOPLE; i++) { t = people[i].talk; if (!f) { if (t.name(CHANNELS - 1) === OWN) t.close(CHANNELS - 1); } else if (t.name(CHANNELS - 1) !== OWN) { t.close(CHANNELS - 1); t.open(OWN, CHANNELS - 1); } } own = f; };      // f(channel, or -1), null closes them; its number is person * CHANNELS + CHANNELS - 1
+  function ours(c) { return own !== null && at(c) === CHANNELS - 1; }
+  W.open = function (name, who) { var r; who = who || 0; if (!people[who] || name === OWN) return -2; r = people[who].talk.open(name); return r < 0 ? r : who * CHANNELS + r; };
+  W.reopen = function (c, name) { return ours(c) || name === OWN ? -2 : of(c).open(name, at(c)); };      // with the number it had before (host/freeze.js)
+  W.close = function (c) { if (!ours(c)) of(c).close(at(c)); };
   W.closeAll = function () { W.quiet(); for (var c = 0; c < PEOPLE * CHANNELS; c++) W.close(c); };
-  W.name = function (c) { return of(c).name(at(c)); };
+  W.name = function (c) { return ours(c) ? '' : of(c).name(at(c)); };
   W.peer = function (c) { return of(c).peer(at(c)); };
   W.send = function (c, b) { return of(c).send(at(c), b); };
   W.next = function (c) { return of(c).next(at(c)); };

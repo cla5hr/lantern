@@ -29,7 +29,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * The lantern at the bottom left opens the launcher, and so does Ctrl+Space; type to find programs, files, settings, words inside your texts, pages of the built-in internet, or the answer to a sum.
   Small mistakes in typing are forgiven. On the bare desktop you can simply start to type.
 * `help` in the terminal lists the commands.
-* Seventeen programs and twelve games are there, and Laurels, which keeps the results of the games.
+* Eighteen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
@@ -50,6 +50,11 @@ address: a copy of the page opened from somewhere else starts with an empty disk
   Tin Can shows who speaks, and has a slider for how loud you hear each of them. Closing Tin Can closes the microphone. Headphones are best when several people talk.
 * **Show your screen, get help:** "Show…" in Tin Can shows the whole screen of your Lantern to one friend or to all. Nothing else of your computer is seen. A red strip above the screen says who sees it, with "Stop". If you like, one of them may use your mouse and keys: you are asked each time, your own mouse always wins, and Esc ends it.
   They can do everything in your Lantern then, as if they sat there: read, change and delete your files, and send them to themselves. Nothing outside of it: not your computer's own files, not its clipboard, not your microphone, not the internet. Allow it only to people you would also let sit at your desk.
+* **Carry on elsewhere:** "Carry on" in the launcher freezes the whole computer as it is, with open windows, half-written text and a running game, into one file (about 8 MB; more with a large game). Take the file to another device, a phone for example, drop it on the Lantern there
+  or choose "Open a frozen computer", and it goes on where it stood. Over there it is a visit first: the strip at the top says so, what that Lantern had before rests untouched, and "Back to my own" returns to it. "Make it mine…" puts the visitor in its place; the old one is put aside, and "Bring back the one from before"
+  gets it again. If two Lanterns are joined by Tin Can, "Computer…" there sends it straight over. The file holds everything, your files and what is open, and is not locked: give it only to people who may see that.
+* **Turn it back:** something deleted, spoilt, lost? Hold Ctrl+Alt+Z and watch the last minutes run backwards; let go, and the computer goes on from there, files and all. Tapped only, the keys show a strip of pictures to choose from; so does "Turn it back" in "Carry on" and in the menu of the bar (right click). "Undo" returns
+  to where you were. What was sent to a friend or saved outside stays as it is. "Carry on" also switches this off.
 * Moth starts at Wickfinder, the search page of the built-in internet. Alt+T, Alt+W and Alt+N open and close tabs and windows:
   the usual Ctrl+T, Ctrl+W and Ctrl+N belong to the browser around it, and Ctrl+W closes the whole computer.
 * **The computer inside the computer:** open `lantern.example` in Moth and press "Switch on the one inside". Moth loads the page
@@ -206,6 +211,8 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   still carries voices, but the screen it shows comes slowly. A game or a film on a screen that is shown arrives at a few pictures a second: this is made for windows and letters.
 * **Six people at most,** and the browser of whoever invited passes everything on: that person could read it with a changed Lantern, and when they leave, all are apart. Bluster and Chess are for two; Switchback is for up to six,
   and whoever invited opens the race, chooses the road and starts it. A tab in the background is slowed down by the browser: files then take longer, a match waits, and in a race the moth steers for you.
+* **A frozen computer is a copy, not a link:** what you do on one device afterwards doesn't reach the other. Its lines are cut: a page that was loading, Tin Can, Porthole and Linux's network begin anew. A Lantern that is older than the file refuses it and says so.
+* **Turning back needs memory:** up to 128 MB for the last minutes, less on phones, and none on devices with 2 GB or without WebAssembly. With very much open at once (Linux, or many large pages) it reaches back less far, or not at all.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
   has. No video, WebGL, WebAssembly, service workers or fonts from the net.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are

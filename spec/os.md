@@ -60,6 +60,7 @@ wait at the ports 0x80–0x86; a, b = where they were dropped, -1, -1 = chosen i
 Type 12: how a game controller stands: a = its place 0–3 | its make << 4 (1 PlayStation, 2 Nintendo) | 256 if it is there, b = 17 buttons as bits
 (`Btn`) | left trigger << 17 | right trigger << 24, 0–127 each, c = both sticks as four signed bytes, left x, left y, right x, right y. It comes with every change, and about
 60 times a second as long as anything is held or leans.
+Type 13: the machine is not where it was (section 9): a = 1 it has been thawed, 2 turned back, 3 it is about to be frozen: everything that waits in memory for the disk is written now.
 
 Key codes: printable keys use the unshifted ASCII code (letters lower case). Others:
 8 backspace, 9 tab, 13 enter, 27 escape, 127 delete, 256 left, 257 right, 258 up, 259 down,
@@ -89,7 +90,7 @@ changed on the way, 4 it needs a newer page, 5 it holds too much; 9: this is no 
 0xA1 W chooses: 0 the file, 1 its name, 2 the address that links begin with; 0xA1 R: how many bytes that is. 0xA2 W address of
 `{ptr, position, len}`: copy a part of it. 0xA3 W 1 asks the user, outside of the machine, whether to keep the file; 0xA3 R: 1 if somebody can be asked.
 
-**The other Lanterns** (section 8). Up to five others can be there, person 0 to 4, each with eight channels; a channel's number is person × 8 + 0 to 7. 0xB0 R: how it stands (`WireIs`: 0 there is no wire here, 1 nothing yet, 2 making an invitation, 3 the link is ready, 4 making an
+**The other Lanterns** (section 8). Up to five others can be there, person 0 to 4, each with seven channels; a channel's number is person × 8 + 0 to 6 (the eighth is the page's own, section 9). 0xB0 R: how it stands (`WireIs`: 0 there is no wire here, 1 nothing yet, 2 making an invitation, 3 the link is ready, 4 making an
 answer, 5 the code is ready, 6 joining, 7 joined, 8 ended), 0xB1 R: why it ended (`WireWhy`), 0xB2 R: `WireFlag`, 0xB3 R: milliseconds there and back, for person 0. 0xB0 W: 1 invite in the
 same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up, 6 call off only what was begun last, from 16 on: the end with person 0, 1, … 0xB4 R: bytes of the link or code to pass on, 0xB4 W
 address of `{ptr, position, len}`: copy a part of it. 0xB1 W address of `{ptr, len}`: a text that was pasted. 0xB5 W address of `{ptr, len, person}`: open the channel of that name. 0xB6 W chooses
@@ -99,6 +100,10 @@ a channel 0–39; for that one 0xB7 R: bytes of the next message, -1 none; 0xB7 
 0xC8 W address of `{what, value}`: talking (`VoiceDo`, but not Name), 0xC9 W address of `{person or -1, then room for four numbers}`: `WireVoice` of that one or of oneself, 0xCA W address of `{ptr, len, person}`: what the signs of the
 page call that person. 0xCB W address of `{what, a, and for Hand kind, three numbers}`: `ScreenDo`; 0xCC W address of `{person, address of points or 0, how many, tw, th, sx, sy, sw, sh, all, then room for ten numbers}`: `WireSight`.
 0xC8 R: how the last of these went (0 or more, or an `Err`). In 0xB6, 42 is news about talking, 43 + person news about screens. 0xCD to 0xCF are free.
+
+**The whole machine** (section 9). 0xC0 R: `CarryIs`, what the page can do with it: 1 freeze it, 2 open a frozen one, 4 turn it back, 8 moments for that are kept, 16 turning back can be undone, 32 the computer that was here
+before is on the shelf, 64 this one is on a visit, 128 something is under way, 256 the browser keeps its disk. 0 = none of this. 0xC0 W: `CarryDo` | person << 8, a wish; the page asks the user. 0xC1 R: how much of what is under way is done, 0 to 100, or -1.
+0xC2 W, at the start, once for each of its lists of free memory: address of `{first address, pages, address of the lengths, address of the owners}`, so that the page needn't take what is unused. 0xC3 R: how many seconds it can be turned back.
 
 ## 2. Program files (`.lx`)
 
@@ -206,13 +211,15 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 80 | `wire_state(out: *WireInfo)` | the other Lanterns, all together: `{state, why, flags, rtt, bytes of the link or code}` → state (`WireIs`). Who asked once gets WIRE with x = -1 when it changes |
 | 81 | `wire_do(what)` / `wire_do(0, ptr, len)` | `WireDo`: 1 invite in the same house, 2 over the internet, 3 accept the invitation that waits, 4 forget it, 5 hang up, 6 call off what was begun last, 16 + n the end with person n → state; 0: a text that was pasted → `WireTook`: 1 an invitation, 2 the answer, below 0 what is wrong with it |
 | 82 | `wire_text(at, buf, len)` | the link or code to pass on, from byte `at` → bytes |
-| 83 | `wire_open(name, len, who)` | a channel to person 0–4, whether somebody is there or not; 1 to 16 of a–z, 0–9 and - → its number. -3 = a program here has it open, -9 = all eight are, -12 = no wire here |
+| 83 | `wire_open(name, len, who)` | a channel to person 0–4, whether somebody is there or not; 1 to 16 of a–z, 0–9 and - → its number. -3 = a program here has it open, -9 = all seven are, -12 = no wire here |
 | 84 | `wire_close(ch)` | the end of a program closes its channels |
 | 85 | `wire_send(ch, ptr, len)` | a message of up to 16,384 bytes, whole or not at all. -11 = too much is on its way (WIRE tells when to go on), -10 = nobody has it open over there |
 | 86 | `wire_recv(ch, buf, max)` | the next message → its length. -11 = none, -10 = none, and nobody has it open over there, -4 = it is larger than `max` and stays |
 | 87 | `wire_peer(ch)` | 1: a program over there has it open, too |
 | 88 | `win_pad(id, list: []PadKey)` | up to 16 places in the window that are keys for fingers while it is in front; none takes them away. `ui.pad` in `lib/ui.tlw` draws such buttons |
 | 89 | `wire_who(who, out: *WirePerson)` | about person 0–4: `{state, why, flags, ms there and back, serial}` → state: 7 is there, 8 not any more. The serial number changes when it is somebody else |
+| 98 | `carry(what, who)` | a wish for the whole machine, `CarryDo`: 1 freeze it into a file, 2 send it to person `who` of the wire, 3 open a frozen one, 4 bring back the one from before, 5 show the last minutes, 6 keep them, 7 don't, 8 undo turning back, 9 forget the ones from before. The page asks the user; the answer never comes in here. A program that wants to be out of the picture ends first or at once. -12: nobody here can do that |
+| 99 | `carry_state(out: *CarryInfo)` | `{can (CarryIs, port 0xC0), done, seconds}` |
 | 102 | `wire_talk(what, value)` / `wire_name(who, name)` | `VoiceDo`: 0 leave the talk, 1 talk (the browser is asked for the microphone), 2 only listen, 3 mute, 4 speak again, 5 how loud: person \| 0–100 << 8. Only Tin Can may do 0 to 4; 1, 2 and 4 work only within 5 s after a click or a key in the page, and not while somebody else has mouse and keys: -12. -3 = another program does this. The end of the program closes the microphone. 6: the signs of the page call that person so (up to 100 bytes; what can't be seen is left out) |
 | 103 | `wire_voice(who, out: *WireVoice)` | person 0–4, or -1 for oneself: `{flags (VoiceIs), level, volume, why (VoiceWhy)}` → the flags. Who asked once gets WIRE with x = -2 when it changes |
 | 104 | `wire_screen(what, a)` / `wire_hand(who, h: *WireHand)` | `ScreenDo`: 1 show the screen to the persons in the bits a (-1 all; only within 5 s after a click or a key) → how many, 0 stop that; both only for Tin Can; 2 look at the screen that person a shows, 3 leave it, 4 ask for mouse and keys there, 5 give them back. -12 = not now or not this program, -10 = nobody shows one there, or that Lantern can't. All of it ends with the program. 6: something that mouse or keys do over there: `{kind, a, b, c}` like the events of port 0x30, kinds 1 to 6 |
@@ -373,3 +380,39 @@ all (`Say.Race`), and a guest can ask for one (`Say.Wish`).
 
 The tests join whole machines: `tests/os/wire*.test.js`, and `tests/host/voice.test.js`, `show.test.js` and `band.test.js` try the parts of the page,
 with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari, and one for sound (`fake_sound.js`) with their habits.
+
+## 9. A computer that is carried on elsewhere, and turned back
+
+A machine is its memory, its processor, its devices and the user's disk. All registers lie in the first page of memory, so little is left beside it: the program counter, what the timer and the screen were set to, keys
+that are down, which lines were open. The page can take all that at a **quiet moment**, when a program runs or all of them wait: then the kernel is in the middle of nothing (`Machine.settle`). `host/freeze.js` lifts it out of a machine and puts
+it into a new one, which goes on with the next instruction, whatever engine either of them has. Memory that is free by the kernel's lists stays out: nobody needs it, and it may hold what somebody threw away.
+
+What can't travel is cut, and each program hears of it as if the line had been cut: connections are over (0x52: 4), channels to other Lanterns are closed over there and opened again under the same name if there is still somebody, sound that waited is
+gone, a page of the browser outside is closed. Keys that were down are let go. Then comes event 13; the kernel tells the page anew what it had told the other one, windows that are too large for the screen get smaller, and games wait for the player.
+Machine time goes on where it stood; the clock is the new one.
+
+**The file** (`.lantern`). All numbers have 32 bits and begin with their lowest byte:
+
+    4C 41 4E 54 0D 0A 1A 46 | version of the file (16 bits), of the devices (16) | check sum of the rest of the head (crc32)
+    when (seconds) | bytes of memory | width, height of the screen | system disk: when it was made, its check sum, its bytes | sectors of the user's disk
+    then for each of the seven parts: bytes, bytes packed, check sum packed: picture, state, numbers of the pages, pages, numbers of the pieces of the disk, pieces, system disk
+    and the parts, raw deflate, one behind the other
+
+The system disk may be left out (0 packed bytes, but not 0 bytes): then only a Lantern with the same one can go on with it. Files that are saved always have it, because the programs in memory read from it and another version of Lantern has others. A newer
+version of the file or of the devices is refused: "devices" counts up when a kernel needs a port that older pages don't have.
+
+**It comes from a stranger.** Every length, number and sum is checked before anything is used, nothing is unpacked beyond the size that was said, and what may be said is bounded. A frozen machine can hold any program, even another kernel, so all that counts
+is what it can reach, and that is as little as in a visit (section 7): no wire, no helper, no files in or out, no pages outside, the clipboard only after a click or a key; port 0xC0 says 64 and hears nothing. One's own machine is frozen meanwhile, in the memory of
+the page, and the new one gets fresh memory, never the old one's. Its disk is not touched. "Make it mine" on the strip needs a real click and a second one on a card, both outside of the machine, and a tab that saves. Then one's own disk is written whole to a shelf (the database
+`lantern-home-aside`), and only when it is there the new one takes its place, in one transaction; if the power fails anywhere between, one's own is still there or on the shelf. The shelf has two places, and "Bring back the one from before" changes the two. (`host/carry.js`)
+
+**From Lantern to Lantern** it goes through the page's own channel, `carry`, which programs can neither open nor see. Messages: 0 OFFER (bytes without the system, bytes of the system, its check sum, when) 1 TAKE (1: that system is here) 2 NO 3 SIZE 4 PIECE 5 END (check sum)
+6 STOP 7 HAVE. The other side is asked first, and again when it has arrived; who said no is not asked again for a minute, and more than was offered is not taken.
+
+**Turned back** (`host/rewind.js`, only with the translator). About every two seconds in which something was done, the page keeps a moment: a sum of each page tells which have changed, and only those are copied; pages and pieces of the disk that are the same are shared by all
+moments that have them. At rest there is nothing to do. Older moments stand further apart. They may take 128 MB of the browser's memory, 48 on a device with 4 GB, 64 on a phone with more, and with less there are none. Going back puts pages and disk where they differ, throws away
+translated code that lay there, and saves the disk in one transaction. What was there before going back is kept as a moment, too, for ten minutes: that is the way to undo it. Whatever has left the machine, to a friend, a server or a file outside, has left it.
+
+For a debugger that wants to go back to the moment before something, the engine is `require('./rewind.js').engine({now, room, every, later, stop})`: `follow(machine)`; `ran(r, ms)` after each `Machine.run`, or `now()` for a moment at once; `list()` gives the moments, oldest first, each
+`{at, when, pages, disk, state, picture}`, where `pages[n]` is page n of memory (4,096 bytes from 0x10000 + n × 4096) or null if it was free; `turn(i)` goes to one of them, `undo()` forward again. "The moment before X" is then the last i for which X can't yet be seen in `list()[i].pages`, a search that doesn't touch the
+machine: `turn(i)`, then on in small steps until X happens. Between two moments nothing is recorded, so the way from one to the next is only the same if no input, time or network came in. There is no function of that name yet.

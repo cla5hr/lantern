@@ -43,10 +43,10 @@ if (band) { band.canvas = canvas; band.watch(wire); }
 var bare = function () { try { window.history.replaceState(null, '', window.location.href.split('#')[0]); } catch (e) { } }; // an invitation is good for once: it doesn't stay in the address
 // One's own Lantern has started: what was kept in a visit arrives in it. `saves`: it is the one whose disk is stored.
 function arrive(api, saves) {
-  function take(p) { if (!api.machine || !api.machine.on) return false; api.machine.give(new TextEncoder().encode(p.name), p.data, -2, -2, true); api.wake(); return true; }
+  function take(p) { if (!api.machine || !api.machine.on || api.away) return false; api.machine.give(new TextEncoder().encode(p.name), p.data, -2, -2, true); api.wake(); return true; }
   var p = guest.waiting();
   if (p && take(p) && saves) guest.forget();
-  if (saves) guest.listen(take, function (t) { return api.machine && api.machine.on ? wire.take(t) === 1 : false; });
+  if (saves) guest.listen(take, function (t) { return api.machine && api.machine.on && !api.away ? wire.take(t) === 1 : false; });
 }
 window.addEventListener('hashchange', function () { // another address in the same tab
   var now = String(window.location.hash || '');
@@ -54,10 +54,11 @@ window.addEventListener('hashchange', function () { // another address in the sa
   else if (!visit && now.slice(0, 3) === '#m=') { bare(); wire.invited(now); }
   else if (!visit && now.slice(0, 3) === '#a=') { bare(); wire.take(now.slice(1)); }        // the answer to our invitation, shared with the Android app
 });
+function net(system, own) { return require('./net.js').create({ relay: own && (info.relay || (app.native ? { line: app.line } : null)) || null, system: system, storage: own ? store() : null, page: source, log: function (l) { console.log(l); } }); }
 function go() { window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: /[?&]small(&|$)/.test(window.location.search) ? 67108864 : Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
-  system: system, net: require('./net.js').create({ relay: !visit && (info.relay || (app.native ? { line: app.line } : null)) || null, system: system, storage: visit ? null : store(), page: source, log: function (l) { console.log(l); } }),
+  system: system, net: net(system, !visit), packed: function () { var t = document.getElementById('system').textContent.trim(); return t ? shell.fromBase64(t) : null; }, bare: function (s) { return net(s, false); }, storage: visit ? null : store(),
   outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire, band: band,
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
 }); }
