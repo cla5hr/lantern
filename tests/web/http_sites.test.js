@@ -86,6 +86,18 @@ ok(get('http://lantern.example/computer.html').status === 503, 'no computer in t
 ok(get('http://oddlamp.example/_stock.json').status === 404 && get('http://almanac.example/_top.html').status === 404, 'files with _ are not for visitors');
 ok(get('http://lodgings.example/~kettle').status === 301, 'folder without a slash'); ok(get('http://almanac.example/wick').status === 200, 'page without .html'); ok(get('http://www.almanac.example/').status === 301, 'www');
 
+// The system disk of a frozen computer comes from anybody: entries that aren't there, parents that come later, names without end; and a page that takes in another one very often.
+function disk(ents, names, data) { // ents: [parent, name at, its length, kind, data at, its length]
+  const at = 16 + ents.length * 32, b = Buffer.alloc(at + names.length + data.length); [0x5359534C, ents.length, names.length, 0].forEach((v, i) => b.writeUInt32LE(v, i * 4));
+  ents.forEach((e, i) => { e = e.slice(); if (e[3] === 1) e[4] += at + names.length; e.forEach((v, k) => b.writeInt32LE(v | 0, 16 + i * 32 + k * 4)); }); b.write(names, at, 'latin1'); data.copy(b, at + names.length); return b;
+}
+function odd(d) { try { const m = net.create({ system: d }); return m.answer({ host: 'x.example', path: '/', target: '/', method: 'GET', headers: {}, query: {} }); } catch (e) { return null; } }
+const many = Buffer.alloc(4096), chain = [], part = Buffer.alloc(1048576, 97), takes = Buffer.from('<!--#include b-->'.repeat(300)); many.writeUInt32LE(100000, 4); for (let i = 0; i < 20000; i++) chain.push([i - 1, 0, 200, 2, 0, 0]);
+ok(odd(Buffer.alloc(3)) && odd(many), 'a system disk with more entries than bytes'); ok(odd(disk([[1, 0, 3, 2, 0, 0], [0, 0, 3, 2, 0, 0], [-1, 0, 0x7fffffff, 2, 0, 0]], 'web', Buffer.alloc(0))), 'entries inside of each other, a name of two gigabytes');
+let since = Date.now(); ok(odd(disk(chain, 'web' + 'a'.repeat(300), Buffer.alloc(0))) && Date.now() - since < 5000, 'folders without end: ' + (Date.now() - since) + ' ms');
+const full = odd(disk([[-1, 0, 3, 2, 0, 0], [0, 3, 9, 2, 0, 0], [1, 12, 10, 1, 0, takes.length], [1, 22, 1, 1, takes.length, part.length]], 'webx.exampleindex.htmlb', Buffer.concat([takes, part])));
+ok(full && Buffer.from(full.subarray(0, 15)).toString() === 'HTTP/1.1 200 OK' && full.length > 1048576 && full.length < 8388608, 'a page that takes in another one 300 times: ' + (full && full.length));
+
 bad.slice(0, 30).forEach(b => console.log('  FAILED ' + b));
 console.log('sites: ' + pages + ' pages on ' + hosts.length + ' hosts, ' + links + ' links followed; ' + good + ' checks passed, ' + bad.length + ' failed');
 process.exit(bad.length ? 1 : 0);
