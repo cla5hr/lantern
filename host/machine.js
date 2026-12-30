@@ -76,8 +76,8 @@ P.join = function (wire) {
   if (this.wires.length) { for (i = 0; i < 40; i++) if (this.wires[i]) wire.reopen(i, this.wires[i]); this.wires = []; wire.onNews(-1); }
 };
 P.time = function () { return this.o.now() - this.t0; };
-// Memory as the machine names it; empty if not all of it is there.
-P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
+// Memory as the machine names it; empty if not all of it is there. Much of it takes time that no instruction pays for: then the slice ends, and run() looks at the clock.
+P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); if (n > 4096) this.cpu.stop = true; return this.cpu.U8.subarray(a, a + n); };
 P.put = function (addr, data) { var to = this.bytes(addr, data.length); if (to.length === data.length) to.set(data); };
 P.portIn = function (p) {
   var c;
@@ -136,7 +136,7 @@ P.portOut = function (p, v) {
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
     case 0x22: this.fb = v; this.fbw = this.width; this.fbh = this.height; if (this.o.onFrameBuffer) this.o.onFrameBuffer.call(this, v, this.width, this.height); return;
     case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
-    case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
+    case 0x24: this.cpu.stop = true; if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); if (this.watch) this.watch(this.dx, this.dy, v & 0xffff, v >>> 16); return;
     case 0x25: this.shape = v; if (this.o.onCursor) this.o.onCursor(v); return;
     case 0x26: if (this.o.onScreen && !((v === 1 || v === 6) && this.helped())) this.o.onScreen(v); return;
     case 0x40: this.disk = v; return;
@@ -144,7 +144,7 @@ P.portOut = function (p, v) {
     case 0x42: this.addr = v; return;
     case 0x43: this.count = v; return;
     case 0x44:
-      this.status = 1;
+      this.status = 1; if (this.count > 8) this.cpu.stop = true;
       if (v === 3) { if (this.disk === 1) this.o.user.flush(); this.status = 0; return; }
       a = (this.addr - B) >>> 0;
       if (this.count < 0 || this.sector < 0 || a + this.count * 512 > this.cpu.ram) return;
@@ -164,7 +164,7 @@ P.portOut = function (p, v) {
       this.conns[s] = this.o.net && !(this.far[s] && this.helped()) ? this.o.net.open(host, d[a + 2], d[a + 3], function () { self.news |= 1 << s; self.cpu.pending |= 8; if (self.o.onWake) self.o.onWake(); }) : null;
       return;
     case 0x53: this.netBuf = v; return;
-    case 0x54: c = this.conns[this.slot]; if (c && this.far[this.slot] && this.helped()) { c.close(); c = this.conns[this.slot] = null; } this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
+    case 0x54: this.cpu.stop = true; c = this.conns[this.slot]; if (c && this.far[this.slot] && this.helped()) { c.close(); c = this.conns[this.slot] = null; } this.netGot = c ? c.send(new Uint8Array(this.bytes(this.netBuf, v))) : 0; return;
     case 0x56: c = this.conns[this.slot]; this.netGot = 0; if (c) { d = c.recv(v); this.put(this.netBuf, d); this.netGot = d.length; } return;
     case 0x58: c = this.conns[this.slot]; if (c) c.close(); this.conns[this.slot] = null; return;
     case 0x60: this.voice = v & 3; return;
@@ -183,7 +183,7 @@ P.portOut = function (p, v) {
       a = (v - B) >> 2; d = this.cpu.M32; c = this.hatch[0]; if (!c || !c.data) return;
       this.put(d[a], c.data.subarray(d[a + 1], d[a + 1] + d[a + 2])); return;
     case 0x86: this.hatch.shift(); return;
-    case 0x87: this.parcel = [this.block(v)]; return;
+    case 0x87: this.parcel = this.o.onFile ? [this.block(v)] : null; return;
     case 0x88: if (this.parcel) this.parcel.push(this.block(v)); return;
     case 0x89: c = this.parcel; this.parcel = null; if (v && c && this.o.onFile && !this.helped()) this.o.onFile(new TextDecoder().decode(c[0]), c.slice(1)); return;
     case 0x8a: if (this.o.onAsk && !this.helped()) this.o.onAsk(v); return;

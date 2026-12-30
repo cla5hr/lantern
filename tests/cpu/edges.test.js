@@ -116,5 +116,12 @@ function ports() {
   function pickPort() { var x = rnd(0x90); return rnd(4) ? [0x40, 0x41, 0x42, 0x43, 0x44, 0x44, 0x50, 0x51, 0x53, 0x54, 0x56, 0x71, 0x72, 0x83, 0x85, 0x87, 0x88, 0x89, 0x86][rnd(19)] : x; }
   check('ports survive wild numbers', !err, last + ': ' + (err && err.stack.slice(0, 300)));
   check('no more memory goes out than there is, in time', got <= RAM && Date.now() - t < 20000, got + ' bytes, ' + (Date.now() - t) + ' ms');
+  // ---- a kernel that asks for much, again and again: the slice ends after each, so that the page can go on. The clock goes on by 1 ms whenever it is looked at ----
+  [[0x72, 't0', 'the clipboard'], [0x88, 't0', 'a file for outside'], [0x54, 't1', 'a line'], [0x44, 't3', 'the disk'], [0x24, 't1', 'the screen']].forEach(function (w) {
+    var n = 0, time = 0, c, out, x = new Mach.Machine({ Cpu: Cpu, Jit: Jit, ram: RAM, kernel: { code: new Int32Array(build('fn main\n  li t0, 0x800000\n  li t1, 0x300000\n  sw t1, 0(t0)\n  li t1, 65536\n  sw t1, 4(t0)\n  lis t3, 1\n  li t2, 0x40\n  out t3, t2, 0\n  li t2, 0x42\n  out t0, t2, 0\n  lis t1, 128\n  li t2, 0x43\n  out t1, t2, 0\n  li t2, 0x87\n  out t0, t2, 0\n  li t2, ' + w[0] + '\nagain:\n  out ' + w[1] + ', t2, 0\n  j again\n')), data: new Uint8Array(4), bss: 0, entry: 0 }, system: new Uint8Array(512), user: new Mach.Store(4096), width: 64, height: 48, now: function () { return time++; }, onClip: function () { }, onFile: function () { }, onPresent: function () { } });
+    c = x.cpu; out = c.portOut; c.portOut = function (p, v) { if (p === w[0] && ++n > 3000) c.stop = true; out.call(c, p, v); }; x.run(5); check('much at once ends a slice: ' + w[2], n > 0 && n < 10 && !c.halted, n + ' times' + (c.halted ? ', halted' : ''));
+  });
+  // ---- files for outside are not even collected where none can go out ----
+  m.o.onFile = null; m.portOut(0x87, 0x20000); m.portOut(0x88, 0x20000); check('files that can\'t go out are not collected', m.parcel === null);
   console.log('engines at their edges: ' + pass + ' passed, ' + fail + ' failed'); process.exit(fail ? 1 : 0);
 }
