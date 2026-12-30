@@ -373,6 +373,53 @@ Doom isn't part of Lantern. It belongs to others and has its own licence. To get
 The best test for something new is something old that never heard of it.
 :::
 
+@chapter gl A card that isn't there
+> Big web pages bring real programs along, and some of them draw in three dimensions. For that, other computers have a graphics card. This one has a processor that somebody made up.
+
+A web page can hold a program in JavaScript. You know what that costs: each line is read, turned into orders, watched while it runs, and turned into better orders. For most pages that's fine. But somebody who has written a big program in C, a photo editor for example, doesn't want to write it again in JavaScript.
+
+So browsers agreed on a second language. No human being writes in it. It's made by compilers, and it looks almost like the orders of a processor: take this number, take that number, add. It's called **WebAssembly**, and you've met it already: Lantern itself runs on it in your browser. Now Moth understands it as well.
+
+## Trust nobody
+
+Orders that come from a stranger, and run at nearly full speed. That sounds like a bad idea. What makes it a good one is that every program is checked *before* it runs, all of it:
+
+- Does each order get the kind of number it expects?
+- Does each jump land at a place where one may land?
+- Does it only call what it said it would call?
+
+One mistake, and nothing of it runs. What remains is the memory. The program gets a piece of its own, and at each access one comparison asks: is that still inside? If not, it's stopped. It costs a few orders each time. It's worth them.
+
+![race w=78](The same sum twice, for each point of a picture. Left in JavaScript, right in WebAssembly.)
+
+Go to `playground.example` and open *A race*. Both sides get the same few milliseconds in turn, and at the end both have the same picture. The right one is there about four times as fast.
+
+## Every pixel by hand
+
+The second thing big pages want is a graphics card. That's a second computer inside a computer, with thousands of small processors that can only do one thing: work out what colour a point has, all points at once. A page talks to it through **WebGL**. It sends triangles, and two little programs called *shaders*. The first says where the corners of a triangle are. The second is asked for each single point: what colour are you?
+
+Lantern has no such card. So Moth does what a card does, one point after the other. You know how from {page:games}: which points lie in the triangle, and which triangle is in front.
+
+![glow w=78](A paper lantern, 3,120 triangles. Take it with the mouse and turn it.)
+
+The new thing is the shaders, for they are programs from a stranger, in a language of their own. And here the two halves of this chapter meet. Moth translates a shader into WebAssembly. Then it's simply one more strange program: it's checked, it gets its own memory, and it can't get out. Nobody had to build a second lock.
+
+After that the way goes on as always. WebAssembly becomes orders for Wick, and those become WebAssembly once more, this time for the real browser outside. A sine in the glow of the paper lantern is translated three times before it lights a point.
+
+::: story What went wrong
+A script that never ends has to be stopped. For that, the engine counts what a script does, and looks at the clock every thousand steps. One script did nothing but make lists with a million places, again and again. For the counter that was *one* step. So hundreds of such lists were made before anybody looked at the clock, and the stop came a second late. I found it because a test failed on a busy day, and I nearly said "well, the computer was busy".
+
+Now a list costs as much as it is long.
+:::
+
+## How good is it?
+
+A small scene, a cube with a picture on it, can be drawn up to three hundred times a second. The paper lantern takes about fifteen milliseconds for a picture. A big game that was made for a graphics card would show you one picture, and then you could go and make tea.
+
+::: word In one sentence
+A strange program may run fast if it's checked before, and may only touch what is its own.
+:::
+
 @chapter python The friendly language
 > Ask a teacher which language to begin with, and you'll probably hear "Python". So Lantern should have it.
 

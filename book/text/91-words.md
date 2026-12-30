@@ -133,6 +133,7 @@ if p != null { p.wings = 4; }
 - **Recursion.** When a function solves a problem by calling itself for a smaller one.
 - **Register.** One of the few places for numbers inside the processor.
 - **Relay.** Lantern's helper for real web sites.
+- **Shader.** A small program that says what colour each point of a triangle has.
 - **Shape.** What objects that are built alike have in common, in a JavaScript engine.
 - **Shell.** The program that understands what you type in a terminal.
 - **Simulation.** A program works out what a thing would do that doesn't exist yet.
@@ -152,6 +153,7 @@ if p != null { p.wings = 4; }
 - **Verilog.** A language in which one writes down what a chip is, not what it does step by step.
 - **Virtual machine.** A computer that exists only as a program.
 - **WebAssembly.** A compact language that browsers run at nearly full speed.
+- **WebGL.** The way in which web pages draw in three dimensions, with a graphics card or, here, without.
 - **WebRTC.** The way in which two browsers can talk directly to each other.
 - **Window manager.** Decides which window lies on top and who gets the click.
 

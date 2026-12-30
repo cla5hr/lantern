@@ -196,7 +196,7 @@ Most mistakes aren't stupid; they are correct thoughts with one case missing.
 @chapter limits What it can't do
 > An honest list. It is part of the thing.
 
-**Moth isn't Chrome.** It shows many real pages well: encyclopedias, news in text form, forums, blogs. Large web applications such as mail programs, maps or video sites ask for things that aren't there: video, WebGL, WebAssembly, background workers. X-Frame-Options and Content-Security-Policy, two ways in which sites protect themselves, are ignored.
+**Moth isn't Chrome.** It shows many real pages well: encyclopedias, news in text form, forums, blogs. Large web applications such as mail programs, maps or video sites ask for things that aren't there, video and background workers among them, or for a graphics card, which Moth has to replace by patience. X-Frame-Options and Content-Security-Policy, two ways in which sites protect themselves, are ignored.
 
 **No secrets in there.** Moth was tested against hostile pages for a day, not for years. Don't type passwords into it.
 

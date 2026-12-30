@@ -79,6 +79,12 @@ And if something went wrong, hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Z</kbd>: t
 
 Click beside a line and press <kbd>F5</kbd>: the program stops there, and all its variables stand beside the text. <kbd>F7</kbd> does one line. When a program crashes, you see the very line, and why. For Tallow, Python and C.
 
+### Web pages in three dimensions
+
+<p align="center"><img src="book/img/glow.png" width="640" alt="A paper lantern on a web page, drawn with WebGL"></p>
+
+Moth runs **WebAssembly** and **WebGL**. There is no graphics card in Lantern, so the browser works out every pixel itself. Try the paper lantern and the race at `playground.example`.
+
 ### Twelve games
 
 With the keyboard, the mouse, a finger, or an Xbox or PlayStation controller.
