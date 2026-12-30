@@ -4,7 +4,7 @@ var fs = require('fs'), path = require('path');
 var Program = require('./lower.js').Program, backend = require('./backend.js');
 var ROOT = path.join(__dirname, '..');
 var cache = new Map();   // with opts.cache: file contents, for test runs that compile hundreds of programs
-// opts: {entry, extra: {path: text}, noinline, dump, log}
+// opts: {entry, extra: {path: text}, noinline, look, dump, log}
 function compile(file, opts) {
   opts = opts || {};
   var rel = path.isAbsolute(file) ? path.relative(ROOT, file).replace(/\\/g, '/') : file.replace(/\\/g, '/');
@@ -23,7 +23,7 @@ function compile(file, opts) {
       for (var i = 0; i < tries.length; i++) if (fs.existsSync(tries[i]) && fs.statSync(tries[i]).isFile()) return binary ? fs.readFileSync(tries[i]) : fs.readFileSync(tries[i], 'utf8').replace(/\r\n/g, '\n');
       return null;
   }
-  var entry = opts.entry || 'rt_start';
+  var entry = opts.entry || 'rt_start'; prog.look = !!opts.look;
   try { prog.compile(rel, entry); }
   catch (e) { if (!(e instanceof RangeError)) throw e; e = new Error('error: ' + rel + ' is nested too deeply'); e.name = 'CompileError'; throw e; }
   var img = backend.build(prog, entry, opts);

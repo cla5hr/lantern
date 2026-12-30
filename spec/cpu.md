@@ -119,7 +119,9 @@ NaN payloads are not preserved by float registers, and which NaN an operation ma
 in them; canonicalise a NaN before taking its raw bits.
 
 `hint` codes: 1 = block of R[b] bytes at R[a] allocated, 2 = block at R[a] freed, 3 = stop checking (allocator
-internals), 4 = resume checking.
+internals), 4 = resume checking. In programs made for a debugger (`tlw build --look`) 8 = a statement begins here, 9 = a function
+has come back: the debugger puts `brk` in their place, and nothing is lost when that one is skipped.
+The bits of `chk` behind its two registers mean nothing to the processor; bit 18 says that R[b] is a pointer (`chk zero, p` traps if it is null).
 
 ## Traps and interrupts
 

@@ -45,7 +45,7 @@ function assemble(items, where) {
     switch (e.fmt) {
       case 'abcd': w |= it.d << 23; /* falls through */
       case 'abc': w |= it.c << 18; /* falls through */
-      case 'ab': w |= it.b << 13; /* falls through */
+      case 'ab': w |= it.b << 13 | it.note << 18; /* falls through */
       case 'a': w |= it.a << 8; break;
       case 'abi': case 'mem':
         if (!fits14(imm)) throw new Error((where || 'asm') + ': immediate out of range in ' + it.op + ' ' + imm);

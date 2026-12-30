@@ -100,7 +100,8 @@ a channel 0–39; for that one 0xB7 R: bytes of the next message, -1 none; 0xB7 
 ## 2. Program files (`.lx`)
 
 Header of eight u32: magic `WCK1` (0x314B4357), code bytes, data bytes, bss bytes, entry offset in
-code, relocation count, stack bytes, 0. Then code, data, relocations. The loader puts code in the
+code, relocation count, stack bytes, bytes for a debugger (0 in ordinary programs). Then code, data, relocations, and what a
+debugger wants to know: names, types and places of the variables, lines (`tlw build --look`; described in `toolchain/look.js`, read by `lib/look.tlw`). The loader puts code in the
 code zone (16-byte aligned) and data+bss anywhere (16-byte aligned, bss zeroed). Each relocation
 names a 32-bit word: bits 0–29 offset, bit 30 set = the word is in data (else in code), bit 31 set =
 add the data base (else the code base).

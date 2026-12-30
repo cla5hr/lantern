@@ -108,7 +108,8 @@ for (var n = 0; n < N; n++) {
   s = Math.imul(seed + n, 2654435761) >>> 0; var p = gen(), want, got, r = null;
   want = new Function(p.j)().map(function (x) { return x === '-0' ? '0' : x; }).join('\n');
   var modes = [[{}, {}], [{ noinline: true }, n % 4 === 0 ? { check: true } : {}]];
-  for (var m = 0; m < 2; m++) {
+  if (n % 3 === 0) modes.push([{ look: true }, n % 2 === 0 ? { check: true } : {}]);
+  for (var m = 0; m < modes.length; m++) {
     try { r = U.run(C.compile('z.tlw', Object.assign({ cache: true, extra: { 'z.tlw': p.t } }, modes[m][0])), Object.assign({ limit: 30000, ram: 32 << 20 }, modes[m][1])); got = r.out.trim(); if (r.error) got += '\n' + r.error + '\n' + r.trace.join('\n'); } catch (e) { got = e.stack; }
     if (got !== want) {
       var a = want.split('\n'), b = got.split('\n'), i = 0; while (a[i] === b[i]) i++;

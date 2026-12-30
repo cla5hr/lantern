@@ -4,7 +4,7 @@
 var fs = require('fs'), path = require('path'), C = require('../toolchain/compile.js'), isa = require('../host/isa.js');
 var argv = process.argv.slice(2), cmd = argv.shift();
 function usage() {
-  console.log('tlw build FILE.tlw [-o OUT.lx] [--stack N]\ntlw run [options] FILE.tlw [args...]   options: --interp --check --root DIR --shot FILE.png --events FILE.json --frames N --stdin FILE --time --limit MS\ntlw check FILE.tlw                   type-check only\ntlw asm FILE.tlw FUNCTION             show the generated code');
+  console.log('tlw build FILE.tlw [-o OUT.lx] [--stack N] [--look]   --look: with everything a debugger needs\ntlw run [options] FILE.tlw [args...]   options: --interp --check --root DIR --shot FILE.png --events FILE.json --frames N --stdin FILE --time --limit MS\ntlw check FILE.tlw                   type-check only\ntlw asm FILE.tlw FUNCTION             show the generated code');
   process.exit(2);
 }
 function guard(f) { try { return f(); } catch (e) { if (e.name === 'CompileError' || /^(link|.*asm|\S+\.tlw:)/.test(e.message)) { console.error(e.message); process.exit(1); } throw e; } }
@@ -12,13 +12,13 @@ var o = { args: [] }, file = null;
 while (argv.length) {
   var a = argv.shift();
   if (file && cmd === 'run') { o.args.push(a); continue; }
-  if (a === '-o') o.out = argv.shift(); else if (a === '--stack') o.stack = +argv.shift(); else if (a === '--interp') o.interp = true; else if (a === '--check') o.check = true;
+  if (a === '-o') o.out = argv.shift(); else if (a === '--stack') o.stack = +argv.shift(); else if (a === '--interp') o.interp = true; else if (a === '--look') o.look = true; else if (a === '--check') o.check = true;
   else if (a === '--time') o.time = true; else if (a === '--root' || a === '--shot' || a === '--stdin' || a === '--events' || a === '--frames' || a === '--limit') o[a.slice(2)] = argv.shift();
   else if (a[0] === '-' && a.length > 1) usage(); else if (!file) file = a; else o.args.push(a);
 }
 if (!file) usage();
 if (cmd === 'build' || cmd === 'check') {
-  var img = guard(function () { return C.compile(file); });
+  var img = guard(function () { return C.compile(file, { look: o.look }); });
   if (cmd === 'build') {
     var out = o.out || path.join(C.ROOT, 'build', path.basename(file, '.tlw') + '.lx');
     fs.writeFileSync(out, C.toFile(img, o.stack)); console.log(out + ': ' + img.code.length * 4 + ' bytes code, ' + img.data.length + ' data, ' + img.bss + ' bss');
@@ -26,7 +26,7 @@ if (cmd === 'build' || cmd === 'check') {
 } else if (cmd === 'asm') {
   var shown = false;
   guard(function () {
-    return C.compile(file, { dump: function (s) { return s === o.args[0]; }, log: function (s, items) {
+    return C.compile(file, { look: o.look, dump: function (s) { return s === o.args[0]; }, log: function (s, items) {
       shown = true;
       items.forEach(function (it) {
         if (it.label) return console.log(it.label + ':');
@@ -38,7 +38,7 @@ if (cmd === 'build' || cmd === 'check') {
   });
   if (!shown) { console.error((o.args[0] || 'the function') + ' is not in the program: unknown, never called, or built into its callers'); process.exit(1); }
 } else if (cmd === 'run') {
-  var t = Date.now(); img = guard(function () { return C.compile(file); }); var ct = Date.now() - t;
+  var t = Date.now(); img = guard(function () { return C.compile(file, { look: o.look }); }); var ct = Date.now() - t;
   if (o.events) o.events = JSON.parse(fs.readFileSync(o.events, 'utf8'));
   if (o.stdin) o.stdin = fs.readFileSync(o.stdin === '-' ? 0 : o.stdin);
   if (o.frames) o.frames = +o.frames; if (o.limit) o.limit = +o.limit;

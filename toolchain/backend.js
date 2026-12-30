@@ -186,7 +186,7 @@ function optimise(fn) {
 // ---- inlining --------------------------------------------------------------------
 function sizeOfFn(fn) { return fn.blocks.reduce(function (n, b) { return n + b.ins.length + 1; }, 0); }
 function inlinable(fn) {
-  if (fn.asm || fn.blocks.length > 10 || sizeOfFn(fn) > 26) return false;
+  if (fn.asm || fn.look || fn.blocks.length > 10 || sizeOfFn(fn) > 26) return false;
   var frame = fn.slots.reduce(function (n, s) { return n + s.size; }, 0);
   if (frame > 64) return false;
   return fn.blocks.every(function (b) { return b.term.op !== 'trap' && b.ins.every(function (x) { return x.op !== 'call' && x.op !== 'getsp' && x.inarg === undefined; }); });
@@ -380,7 +380,7 @@ function emit(fn, pool) {
     if (!fn.leaf) spMem('sw', RA, raOff);
     fn.savedI.forEach(function (r, i) { spMem('sw', r, saveI[i]); }); fn.savedF.forEach(function (r, i) { spMem('fst', r, saveF[i]); });
   }
-  fn.frame = frame; fn.raOff = fn.leaf ? -1 : raOff;
+  fn.frame = frame; fn.raOff = fn.leaf ? -1 : raOff; fn.slotOff = slotOff; fn.ready = items.length;     // ready: here the frame is complete
   var ps = [], pf = [];
   fn.blocks[0].ins.forEach(function (x) { if (x.op === 'param') (x.f ? pf : ps).push({ v: x.a, p: x.f ? x.n : x.n + 1 }); });
   results(ps, false); results(pf, true);
@@ -403,6 +403,7 @@ function emit(fn, pool) {
         if (x.t !== undefined) { r = rd(x.t, AT); if (r !== AT) put({ op: 'addi', a: AT, b: r, imm: 0 }); }
         sources(x.ia, 1, false); sources(x.fa, 0, true);
         if (x.sys !== undefined) put({ op: 'sys', imm: x.sys }); else if (x.sym !== undefined) put({ op: 'call', sym: x.sym }); else put({ op: 'callr', a: AT });
+        if (fn.look && x.sys === undefined) put({ op: 'hint', a: 0, b: 0, imm: 9 });      // here a debugger sees what came back
         results([{ v: x.r0, p: 1 }, { v: x.r1, p: 2 }], false); results([{ v: x.rf, p: 0 }], true);
         return;
       }
@@ -420,7 +421,7 @@ function emit(fn, pool) {
           break;
         default:
           o = { op: op };
-          if (x.imm !== undefined) o.imm = x.imm;
+          if (x.imm !== undefined) o.imm = x.imm; if (x.note) o.note = 1; if (x.vis !== undefined) o.vis = x.vis;
           if (isDef) o.a = d; else if (k.length) o.a = k[0] === 'f' ? rf(x.a, 7) : rd(x.a, S1);
           if (MEM[op]) {
             if (x.b !== undefined) { o.b = rd(x.b, S2); if (!fits14(o.imm)) { put({ op: 'li', a: AT, imm: o.imm }); put({ op: 'add', a: AT, b: AT, c: o.b }); o.b = AT; o.imm = 0; } put(o); }
@@ -504,7 +505,7 @@ function build(prog, entry, opts) {
     var f = table.get(s), items;
     if (f.asm) items = f.asm; else { sinkConstants(f); allocate(f); items = emit(f, constant); }
     if (opts.dump && opts.dump(s)) opts.log(s, items, f);
-    var o = asm.assemble(items, s);
+    var o = asm.assemble(items, s); o.items = items;
     addr.set(s, { seg: 'c', off: pos }); objs.push(o); o.base = pos;
     syms.push({ name: s, off: pos, size: o.size, file: f.file, frame: f.frame | 0, ra: f.asm ? -1 : f.raOff, lines: lineTable(items, f.file) });
     pos = (pos + o.size + 15) & -16;
@@ -531,15 +532,17 @@ function build(prog, entry, opts) {
     d.relocs.forEach(function (r) { var t = addr.get(r.sym); dv.setInt32(a.off + r.at, t.off + r.add, true); relocs.push({ seg: 'd', at: a.off + r.at, target: t.seg }); });
   });
   dataOrder.forEach(function (s) { if (s[0] === '$') syms.push({ name: s.slice(1), data: true, off: addr.get(s).off, size: prog.data.get(s).size }); });
-  return { code: code, data: data, bss: bss, relocs: relocs, entry: addr.get(entry).off, syms: syms };
+  return { code: code, data: data, bss: bss, relocs: relocs, entry: addr.get(entry).off, syms: syms,
+    look: prog.look ? require('./look.js').pack(prog, order.map(function (s, i) { return { sym: s, f: table.get(s), o: objs[i] }; }), dataOrder, addr) : null };
 }
 // Executable file: see "Program files" in spec/os.md
 function toFile(img, stack) {
-  var n = 32 + img.code.length * 4 + img.data.length + img.relocs.length * 4, out = new Uint8Array(n), dv = new DataView(out.buffer), p = 32;
-  [0x314B4357, img.code.length * 4, img.data.length, img.bss, img.entry, img.relocs.length, stack || 262144, 0].forEach(function (v, i) { dv.setUint32(i * 4, v, true); });
+  var look = img.look || [], n = 32 + img.code.length * 4 + img.data.length + img.relocs.length * 4 + look.length, out = new Uint8Array(n), dv = new DataView(out.buffer), p = 32;
+  [0x314B4357, img.code.length * 4, img.data.length, img.bss, img.entry, img.relocs.length, stack || 262144, look.length].forEach(function (v, i) { dv.setUint32(i * 4, v, true); });
   for (var i = 0; i < img.code.length; i++, p += 4) dv.setInt32(p, img.code[i], true);
   out.set(img.data, p); p += img.data.length;
   img.relocs.forEach(function (r) { dv.setUint32(p, (r.at | (r.seg === 'd' ? 0x40000000 : 0) | (r.target === 'd' ? 0x80000000 : 0)) >>> 0, true); p += 4; });
+  out.set(look, p);
   return out;
 }
 // Applies relocations for fixed load addresses; returns {code, data} ready to copy.

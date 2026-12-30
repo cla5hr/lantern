@@ -19,6 +19,9 @@ function Lower(prog, inst) {
   this.p = prog; this.inst = inst; this.env = inst.env; this.d = inst.decl; this.file = inst.decl.file;
   this.fn = { sym: inst.sym, blocks: [], cls: ['i'], slots: [], out: 0, name: inst.sym, file: this.file, line: inst.decl.line, asm: null };
   this.scope = null; this.loops = []; this.line = inst.decl.line; this.cur = null;
+  // Made to be looked into (tlw build --look): what each variable holds is also in a place of its own on the stack, and every
+  // statement begins with a `hint` that a debugger can replace. vars: a chain, `vis` is its newest visible link (from 1). See look.js.
+  this.look = this.fn.look = !!prog.look && !prog.isLib(this.file); this.fn.vars = []; this.vis = 0; this.quiet = this.still = false; this.fn.ret = inst.ret; this.fn.end = inst.decl.endLine || inst.decl.line;
   this.peeked = new Map();             // node -> what peekType found: asked once each, however deep `a ? b : c` are nested
 }
 var X = Lower.prototype;
@@ -39,8 +42,18 @@ X.br = function (cc, a, b, t, f) { if (this.cur.live) { this.cur.term = { op: 'b
 X.stop = function (term) { if (this.cur.live) { term.line = this.line; this.cur.term = term; } this.cur = { ins: [], live: false }; };
 
 // ---- scopes ----
-X.push = function () { this.scope = { up: this.scope, names: new Map(), defers: [], depth: this.scope ? this.scope.depth + 1 : 0 }; return this.scope; };
-X.pop = function () { var s = this.scope; if (this.cur.live) this.runDefers(s); this.scope = s.up; };
+X.push = function () { this.scope = { up: this.scope, names: new Map(), defers: [], depth: this.scope ? this.scope.depth + 1 : 0, vis: this.vis }; return this.scope; };
+X.pop = function () { var s = this.scope; if (this.cur.live) this.runDefers(s); this.scope = s.up; this.vis = s.vis; };
+// ---- for debuggers ----
+X.hint = function () { if (this.look && !this.still && this.cur.live) this.emit({ op: 'hint', a: 0, b: 0, imm: 8, vis: this.vis }); };
+X.note = function (name, t, slot, ref) { if (!this.look) return; this.size(t); this.fn.vars.push({ name: name, t: t, slot: slot, ref: !!ref, up: this.vis }); this.vis = this.fn.vars.length; };
+X.nul = function (r) { if (this.look && !this.quiet) this.emit({ op: 'chk', a: 0, b: r, note: 1 }); return r; };   // stops at the very place where a null pointer is used
+X.shadow = function (l) { // a variable in registers: a copy of it for the debugger
+  if (l.at === undefined) return;
+  var m = { slot: l.at, off: l.atOff || 0 };
+  if (l.t.k === 'slice') { this.storeAt(I32, m, l.r, 0); this.storeAt(I32, m, l.n, 4); } else this.storeAt(l.t, m, l.r);
+};
+X.follow = function (name, l) { if (this.look) { this.size(l.t); l.at = this.slot(l.t.size, l.t.align); this.note(name, l.t, l.at); } return l; };
 X.runDefers = function (s) {
   for (var i = s.defers.length - 1; i >= 0; i--) {
     var save = this.scope, d = s.defers.splice(i); this.scope = s; this.inDefer = true; this.stmt(d[0].s); this.inDefer = false; this.scope = save;
@@ -59,7 +72,8 @@ X.declare = function (name, t, mut, n) {
   if (!isAgg(t) && !this.taken.has(name)) {
     loc = { k: 'var', t: t, r: this.v(t.k === 'float' ? 'f' : 'i'), mut: mut, name: name };
     if (t.k === 'slice') loc.n = this.v('i');
-  } else { this.size(t); loc = { k: 'm', t: t, slot: this.slot(t.size, t.align), off: 0, mut: mut, name: name }; }
+    this.follow(name, loc);
+  } else { this.size(t); loc = { k: 'm', t: t, slot: this.slot(t.size, t.align), off: 0, mut: mut, name: name }; this.note(name, t, loc.slot); }
   this.scope.names.set(name, loc);
   return loc;
 };
@@ -130,7 +144,8 @@ X.zero = function (m, t) {
   if (n <= 32 && t.align >= 4) { for (i = 0; i < n; i += 4) this.storeAt(I32, m, 0, i); return; }
   this.emit({ op: 'mset', a: this.addr(m), b: 0, c: this.li(n) });
 };
-X.store = function (l, v) { // v already has type l.t
+X.store = function (l, v) { this.put(l, v); if (l.at !== undefined) this.shadow(l); };
+X.put = function (l, v) { // v already has type l.t
   var t = l.t;
   if (l.k === 'var') {
     if (t.k === 'slice') { // both halves may refer to the old value
@@ -212,15 +227,15 @@ X.lval = function (e) {
     case 'deref':
       b = this.expr(e.e); if (b.t.k !== 'ptr') this.fail('cannot dereference ' + b.t.name, e);
       if (b.t.to === VOID) this.fail('cannot dereference *void', e);
-      this.size(b.t.to); return { k: 'm', t: b.t.to, b: this.reg(b), off: 0, mut: true };
+      this.size(b.t.to); return { k: 'm', t: b.t.to, b: this.nul(this.reg(b)), off: 0, mut: true };
     case 'field':
       b = this.lval(e.e) || this.expr(e.e);
-      if (b.k === 'var' && b.t.k === 'slice') { if (e.name === 'len') return { k: 'var', t: I32, r: b.n, mut: b.mut, name: e.name }; if (e.name === 'ptr') return { k: 'var', t: ptr(b.t.of), r: b.r, mut: b.mut, name: e.name }; }
+      if (b.k === 'var' && b.t.k === 'slice') { if (e.name === 'len') return { k: 'var', t: I32, r: b.n, mut: b.mut, name: e.name, at: b.at, atOff: 4 }; if (e.name === 'ptr') return { k: 'var', t: ptr(b.t.of), r: b.r, mut: b.mut, name: e.name, at: b.at }; }
       if (b.k === 'm' && b.t.k === 'slice' && (e.name === 'len' || e.name === 'ptr')) {
         if (b.x !== undefined) b = { k: 'm', t: b.t, b: this.addr(b), off: 0 };
         return { k: 'm', t: e.name === 'len' ? I32 : ptr(b.t.of), b: b.b, slot: b.slot, sym: b.sym, off: b.off + (e.name === 'len' ? 4 : 0), mut: true };
       }
-      if (b.t.k === 'ptr') { t = b.t.to; b = { k: 'm', t: t, b: this.reg(b.k === 'var' || b.k === 'm' ? this.load(b) : b), off: 0 }; }
+      if (b.t.k === 'ptr') { t = b.t.to; b = { k: 'm', t: t, b: this.nul(this.reg(b.k === 'var' || b.k === 'm' ? this.load(b) : b)), off: 0 }; }
       if (b.t.k !== 'struct') { if (b.k === 's' || b.t.k === 'array' && e.name === 'len') { this.had = { e: e, v: b }; return null; } this.fail((b.t.k === 'ptr' ? 'pointer to pointer' : b.t.name) + " has no field '" + e.name + "'", e); }
       f = this.p.fields(b.t).get(e.name);
       if (!f) this.fail(b.t.name + " has no field '" + e.name + "'", e);
@@ -240,7 +255,7 @@ X.lval = function (e) {
       var i = this.reg(iv);
       if (t.k === 'slice') { this.emit({ op: 'chk', a: i, b: b.n }); b = { b: b.p, off: 0 }; }
       else if (t.k === 'array') this.emit({ op: 'chk', a: i, b: this.li(t.n) });
-      else b = { b: this.reg(b), off: 0 };
+      else b = { b: this.nul(this.reg(b)), off: 0 };
       if (iv.k === 'c' && Math.abs(iv.v * es) < 1 << 24) return { k: 'm', t: el, b: b.b, slot: b.slot, sym: b.sym, off: b.off + iv.v * es, mut: true };
       var sh = es === 1 ? 0 : es === 2 ? 1 : es === 4 ? 2 : es === 8 ? 3 : -1;
       // indexed addressing only for single values: struct fields and nested elements need a plain address
@@ -391,7 +406,7 @@ X.expr = function (e, want) {
     case 'range': return this.range(e);
     case 'addr':
       if (e.e.k === 'name' && !this.local(e.e.name)) { d = this.p.find(e.e.name, e.e.file); if (d && d.k === 'fn') return this.expr(e.e, want); }
-      l = this.lval(e.e);
+      v = this.quiet; this.quiet = true; l = this.lval(e.e); this.quiet = v;      // an address may be worked out from null, too
       if (!l || l.k === 'var') this.fail(l ? "cannot take the address of '" + (e.e.name || 'this') + "'" : 'cannot take the address of a temporary value', e);
       return { t: ptr(l.t), k: 'r', r: this.addr(l) };
     case 'un':
@@ -708,9 +723,11 @@ X.panic = function (n, es) {
 
 // ---- statements ----
 X.body = function (b) { this.push(); for (var i = 0; i < b.body.length; i++) this.stmt(b.body[i]); this.pop(); };
+var HEADED = { block: true, 'while': true, defer: true };     // the others begin with a hint
 X.stmt = function (s) {
   var t, l, v, r, a, b, z, self = this;
   this.line = s.line;
+  if (this.look && !HEADED[s.k]) this.hint();
   switch (s.k) {
     case 'block': return this.body(s);
     case 'expr': v = this.expr(s.e); return;
@@ -723,7 +740,7 @@ X.stmt = function (s) {
       if (s.e.k === 'struct' && !t) t = this.type(s.e.type);
       if (t && isAgg(t)) { // build in place; the name is not visible inside its own initialiser
         this.size(t); var m = { k: 'm', t: t, slot: this.slot(t.size, t.align), off: 0, mut: s.mut, name: s.name };
-        this.into(m, s.e); this.scope.names.set(s.name, m); return;
+        this.into(m, s.e); this.scope.names.set(s.name, m); this.note(s.name, t, m.slot); return;
       }
       v = this.expr(s.e, t);
       if (!t) { t = v.t; if (t === NULLT) this.fail("give '" + s.name + "' a type", s); if (t === F32) t = F64; if (t.k === 'int' && t.size < 4 && v.k === 'c' && v.ut) t = I32; }
@@ -749,13 +766,13 @@ X.stmt = function (s) {
       this.start(z); return;
     case 'while':
       a = this.block(); b = this.block(); z = this.block();
-      this.jmp(a); this.start(a); if (s.c) this.cond(s.c, b, z); else this.jmp(b);
+      this.jmp(a); this.start(a); if (s.c) { this.hint(); this.cond(s.c, b, z); } else this.jmp(b);
       this.loop(s, a, z, b); this.jmp(a); this.start(z); return;
     case 'cfor':
-      this.push(); if (s.init) this.stmt(s.init);
+      this.push(); r = this.still; this.still = true; if (s.init) this.stmt(s.init); this.still = r;
       a = this.block(); b = this.block(); var c = this.block(); z = this.block();
-      this.jmp(a); this.start(a); if (s.c) this.cond(s.c, b, z); else this.jmp(b);
-      this.loop(s, c, z, b); this.jmp(c); this.start(c); if (s.step) this.stmt(s.step); this.jmp(a);
+      this.jmp(a); this.start(a); if (s.c) { this.hint(); this.cond(s.c, b, z); } else this.jmp(b);
+      this.loop(s, c, z, b); this.jmp(c); this.start(c); this.still = true; if (s.step) this.stmt(s.step); this.still = r; this.jmp(a);
       this.start(z); this.pop(); return;
     case 'range_for':
       v = this.expr(s.a, I32); r = this.expr(s.b, I32);
@@ -764,10 +781,10 @@ X.stmt = function (s) {
       this.push();
       var end = r.k === 'c' ? this.li(r.v) : this.op2('mov', this.reg(r)), i = this.v('i'), ge = t === U32 ? 'bgeu' : 'bge', first = this.reg(v);
       this.emit({ op: 'mov', a: i, b: first });
-      this.scope.names.set(s.name, { k: 'var', t: t, r: i, mut: false, name: s.name });
+      l = { k: 'var', t: t, r: i, mut: false, name: s.name }; this.scope.names.set(s.name, l); this.follow(s.name, l);
       if (this.taken.has(s.name)) this.fail('cannot take the address of a loop variable', s);
       a = this.block(); b = this.block(); c = this.block(); z = this.block();
-      this.jmp(a); this.start(a);
+      this.jmp(a); this.start(a); this.shadow(l); this.hint();
       if (s.inc) this.br(ge, end, i, b, z); else this.br(ge, i, end, z, b);
       this.loop(s, c, z, b); this.jmp(c); this.start(c);
       if (s.inc) { var d = this.block(); this.br('beq', i, end, z, d); this.start(d); }
@@ -800,8 +817,8 @@ X.each = function (s) {
   else { v = v.k === 'var' || v.k === 'm' ? this.load(v) : v; if (t.k !== 'slice') this.fail('cannot loop over ' + t.name + (t.k === 'struct' ? ' (did you mean .items()?)' : ''), s.e); p = this.op2('mov', v.p); n = this.op2('mov', v.n); }
   var es = this.size(t.of), i = this.v('i'), a = this.block(), b = this.block(), c = this.block(), z = this.block(), l;
   this.emit({ op: 'mov', a: i, b: 0 }); this.push();
-  this.jmp(a); this.start(a); this.br('bge', i, n, z, b); this.start(b);
-  if (s.index) this.scope.names.set(s.index, { k: 'var', t: I32, r: i, mut: false, name: s.index });
+  this.jmp(a); this.start(a); this.hint(); this.br('bge', i, n, z, b); this.start(b);
+  if (s.index) { l = { k: 'var', t: I32, r: i, mut: false, name: s.index }; this.scope.names.set(s.index, l); this.follow(s.index, l); this.shadow(l); }
   var q = this.v('i'); var at = (es === 1 || es === 2 || es === 4 || es === 8) && t.of.k !== 'struct' && t.of.k !== 'array' ? { k: 'm', t: t.of, b: p, off: 0, x: i, sh: 31 - Math.clz32(es) } : { k: 'm', t: t.of, b: this.op3('add', p, this.scale(i, es)), off: 0 };
   if (s.ref) { l = this.declare(s.name, ptr(t.of), false, s); this.store(l, { t: ptr(t.of), k: 'r', r: this.addr(at) }); }
   else { l = this.declare(s.name, t.of, false, s); this.store(l, this.load(at)); }
@@ -923,18 +940,21 @@ X.run = function () {
     if (self.scope.names.has(p.name)) self.fail("duplicate parameter '" + p.name + "'", p);
     if (t === VOID) self.fail('a parameter cannot be void', p);
     self.size(t);
-    if (isAgg(t)) { r = int(); self.scope.names.set(p.name, { k: 'm', t: t, b: r, off: 0, mut: true, name: p.name }); return; }
+    if (isAgg(t)) { r = int(); self.scope.names.set(p.name, { k: 'm', t: t, b: r, off: 0, mut: true, name: p.name }); pend.push([p, t, null, r]); return; }
     var v;
     if (t.k === 'slice') { var q = int(); v = { t: t, k: 's', p: q, n: int() }; }
     else if (t.k === 'float') { r = self.v('f'); if (nf < 8) self.emit({ op: 'param', a: r, n: nf++, f: true }); else { off = (off + 7) & -8; self.emit({ op: 'fld', a: r, inarg: off }); off += 8; } v = { t: t, k: 'r', r: r }; }
     else v = { t: t, k: 'r', r: int() };
     pend.push([p, t, v]);
   });
-  pend.forEach(function (x) { var l = self.declare(x[0].name, x[1], true, x[0]); self.store(l, x[2]); });
+  pend.forEach(function (x) {
+    if (!x[2]) { if (self.look) { var s = self.slot(4, 4); self.storeAt(I32, { slot: s, off: 0 }, x[3]); self.note(x[0].name, x[1], s, true); } return; }
+    var l = self.declare(x[0].name, x[1], true, x[0]); self.store(l, x[2]); });
   this.line = d.line;
   this.body(d.body);
   this.line = d.endLine;
   if (this.cur.live) {
+    this.hint();
     if (inst.ret !== VOID) this.p.fail("'" + d.name + "' can end without returning a " + inst.ret.name, { file: this.file, line: d.endLine });
     this.stop({ op: 'ret', vals: [], f: -1 });
   }
