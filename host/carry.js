@@ -119,7 +119,7 @@ function create(o) {
   C.act = function (v) { // what the machine would like; the one of a visit may not ask for anything
     var what = v & 255; if (own || busy) return;
     if (what === DO.SAVE) save(); else if (what === DO.OPEN) o.choose(); else if (what === DO.ASIDE) aside(); else if (what === DO.SEND) send(v >> 8 & 7); else if (what === DO.FORGET) { if (o.turn) o.turn.reset(o.machine()); forget(); }
-    else if (o.turn && what === DO.MOMENTS) setTimeout(function () { o.turn.open(false); }, 250); else if (o.turn && (what === DO.ON || what === DO.OFF)) o.turn.set(what === DO.ON); else if (o.turn && what === DO.UNDO) setTimeout(o.turn.forward, 250);
+    else if (o.turn && what === DO.MOMENTS) setTimeout(function () { o.turn.open(false); }, 250); else if (o.turn && (what === DO.ON || what === DO.OFF)) o.turn.set(what === DO.ON); else if (o.turn && what === DO.UNDO) setTimeout(forward, 250);
   };
   // All that is still on its way to the disk goes there, then the picture is taken. null: it doesn't come to rest.
   function freeze(light) { var m = o.machine(), i; if (!m || !m.on) return null; o.letGo(); m.send(13, 3, 0, 0); for (i = 0; i < 40 && m.on && (m.input.length || i < 3); i++) m.run(5); return m.on ? m.freeze(light) : null; }
@@ -240,6 +240,10 @@ function create(o) {
   function aside() {
     if (!o.mine() || !put.list.length) return;
     ask({ title: 'Bring back the one from before?', careful: true, text: ['Its files take the place of those that are here now, and Lantern starts again. What is here now is put aside in its place, so you can change your mind.', 'What is open and not saved is lost: save it first.'], buttons: put.list.map(function (x) { return ['From before ' + moment(x.when), true, function () { bring(x); }]; }).concat([['Cancel', false]]) });
+  }
+  function forward() {                                      // what was done since it was turned back is gone then: after a minute that may be work
+    var n = Math.round(o.turn.since() / 60000); if (n < 1) { o.turn.forward(); return; }
+    ask({ title: 'Undo turning it back?', careful: true, text: ['You turned this computer back ' + n + (n > 1 ? ' minutes' : ' minute') + ' ago. What was done here since then is gone after this, and nothing brings it back.'], buttons: [['Undo it', true, o.turn.forward], ['Cancel', false]] });
   }
   function forget() {                                       // Settings wish for it when everything is erased; but any program can, so it is asked for here
     if (!put.list.length) return;

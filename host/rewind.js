@@ -51,6 +51,7 @@ function engine(o) {
   R.list = function () { return list; };
   R.can = function () { return list.length > 0; };
   R.fore = function () { return fore !== null; };
+  R.since = function () { return fore ? o.now() - fore.at : 0; };      // how long ago it was turned back
   R.seconds = function () { return list.length ? Math.max(0, Math.round((o.now() - list[0].at) / 1000)) : 0; };
   R.reset = function (machine) { list = []; fore = null; spare = []; m = null; h = null; sum = null; last = o.now(); work = touched = 0; if (wait !== null) { o.stop(wait); wait = null; } if (machine) R.follow(machine); };
   R.follow = function (machine) {
@@ -136,7 +137,7 @@ function create(o) {
   R.set = function (on) { R.on = on; try { if (on) o.storage.removeItem(flag); else o.storage.setItem(flag, 'off'); } catch (e) { } if (!on) R.reset(); R.follow(o.machine()); };
   R.bits = function () { var m = o.machine(); return !m || !m.cpu.jit || !(o.room > 0) ? 0 : C.CAN.BACK | (R.on ? C.CAN.ON : 0) | (R.fore() ? C.CAN.UNDO : 0); };
   function said(ms) { C.word('Turned back by ' + span(ms) + '. What was sent to others or saved outside stays as it is.', R.fore() ? ['Undo', R.forward] : null, 20000); }
-  R.forward = function () { if (!o.free() || shut) return; o.letGo(); if (R.undo()) C.word('This is where you were before you turned it back.'); o.pause(false); };
+  R.forward = function () { if (!o.free() || shut) return; o.letGo(); if (R.undo()) C.word('This is where you were before you turned it back.' + (R.fore() ? ' You had turned it back once before that.' : ''), R.fore() ? ['Undo that, too', R.forward] : null, 20000); o.pause(false); };
   // hold: the keys are down. As long as they are it runs backwards, and where they are let go it goes on; only tapped, the strip stays.
   R.open = function (hold) {
     var L, at, end, all, box, big, ctx, head, clock, row, cells = [], born = Date.now(), t = null, now, m = o.machine(), i, had = false;
