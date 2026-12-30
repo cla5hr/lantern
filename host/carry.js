@@ -20,7 +20,7 @@ function why(w) {
 var STRONG = 'background: #f6c177; color: #241c3c; border: 1px solid #f6c177', PLAIN = 'background: transparent; color: #fff3dc; border: 1px solid #6b5f91';
 function el(tag, css, text) { var e = document.createElement(tag); e.style.cssText = css; if (text !== undefined) e.textContent = text; return e; }
 function press(label, strong, f) { var b = el('button', 'min-height: 40px; margin: 8px 8px 0 0; padding: 0 16px; border-radius: 9px; cursor: pointer; font: 600 15px system-ui, sans-serif; ' + (strong ? STRONG : PLAIN), label); b.type = 'button'; b.addEventListener('click', function (e) { if (!e || e.isTrusted !== false) f(); }); return b; }
-// o: {title, picture: {w, h, rgb}, text: [paragraphs], going: true for a bar that shows how far it is, buttons: [[label, strong, what it does]], the last one also for Escape}
+// o: {title, picture: {w, h, rgb}, text: [paragraphs], going: true for a bar that shows how far it is, buttons: [[label, strong, what it does]], the last one also for Escape, calm: true if somebody else makes it come up: then what is just being typed doesn't press a button}
 function card(o, shut) {
   var C = {}, all = el('div', 'position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: rgba(13, 11, 20, 0.72)'), box = el('div', 'box-sizing: border-box; width: 92%; max-width: 480px; max-height: 94%; overflow: auto; padding: 18px 20px 20px; border-radius: 14px; background: #1f1936; color: #fff3dc; font: 15px/1.45 system-ui, sans-serif; border: 1px solid #463b6e; box-shadow: 0 12px 50px rgba(0, 0, 0, 0.5)');
   var born = Date.now(), pic, line, i, last = null, first = null, open = true, bar = null;
@@ -40,7 +40,8 @@ function card(o, shut) {
   ['keydown', 'keyup', 'paste'].forEach(function (n) { window.addEventListener(n, keys, true); });
   C.close = function () { if (!open) return; open = false; ['keydown', 'keyup', 'paste'].forEach(function (n) { window.removeEventListener(n, keys, true); }); document.body.removeChild(all); if (shut) shut(C); };
   C.far = function (part) { if (bar) bar.style.width = Math.max(2, Math.round(part * 100)) + '%'; };
-  if (first || C.buttons.length) (o.careful ? C.buttons[C.buttons.length - 1] : first || C.buttons[0]).focus();
+  if (o.calm) { box.tabIndex = -1; box.style.outline = 'none'; box.focus(); }
+  else if (first || C.buttons.length) (o.careful ? C.buttons[C.buttons.length - 1] : first || C.buttons[0]).focus();
   return C;
 }
 function shown(p) { // a canvas with a small picture
@@ -153,7 +154,7 @@ function create(o) {
     F.shown(b, h, function (p) {
       text = 'It goes on where it stood, with everything that was open. That is a visit: your own Lantern rests meanwhile, and nothing in it changes.';
       if (own) text = 'It goes on where it stood. The one you are visiting now is gone then; your own Lantern rests, and nothing in it changes.';
-      ask({ title: from || 'A whole computer', picture: p, text: ['Frozen on ' + moment(h.when) + '. ' + size(h.size) + ', screen ' + h.width + ' × ' + h.height + '.', text, h.sum !== sumOf() ? 'It comes from another version of Lantern and brings that along.' : ''], buttons: [['Go on with it', true, function () { go(b); }]].concat(keep ? [['Put the file into Downloads', false, function () { away(); keep(); }]] : [], [['Cancel', false, away]]) });
+      ask({ title: from || 'A whole computer', calm: !!from, picture: p, text: ['Frozen on ' + moment(h.when) + '. ' + size(h.size) + ', screen ' + h.width + ' × ' + h.height + '.', text, h.sum !== sumOf() ? 'It comes from another version of Lantern and brings that along.' : ''], buttons: [['Go on with it', true, function () { go(b); }]].concat(keep ? [['Put the file into Downloads', false, function () { away(); keep(); }]] : [], [['Cancel', false, away]]) });
     });
   };
   function go(b) {
@@ -257,7 +258,7 @@ function create(o) {
   }
   // ---- from Lantern to Lantern, over the wire that Tin Can has made (host/wire.js), in a channel of the page's own ----
   // OFFER size without a system, size of the system, its check sum, time / TAKE 1: we have that system / NO 1: not now / SIZE of all / PIECE bytes / END check sum / STOP / HAVE
-  var out = null, come = null, no = {}, W = o.wire;      // out: {who, shot, all, at, crc, bar}, come: {who, most, all, at, bar, sys}; no: who was told no, and when
+  var out = null, come = null, no = {}, undone = {}, W = o.wire;      // out: {who, shot, all, at, crc, bar}, come: {who, most, all, at, bar, sys}; no: who was told no, and when; undone: how often who took an offer back
   function line(who) { return who * 8 + 7; }
   function msg(kind) { var b = [kind], i, v; for (i = 1; i < arguments.length; i++) { v = arguments[i]; b.push(v & 255, v >> 8 & 255, v >> 16 & 255, v >>> 24); } return new Uint8Array(b); }
   function num(b, i) { return i * 4 + 5 > b.length ? 0 : (b[i * 4 + 1] | b[i * 4 + 2] << 8 | b[i * 4 + 3] << 16 | b[i * 4 + 4] << 24) >>> 0; }
@@ -301,15 +302,15 @@ function create(o) {
       n = num(b, 0); if (busy || now || out || come || own || no[who] && Date.now() - no[who] < 60000 || n < F.HEAD || n + num(b, 1) > MOST) { W.send(line(who), msg(2)); return; }
       x = num(b, 2) === sumOf() >>> 0;
       n += x ? 0 : num(b, 1);
-      ask({ title: called(who) + ' would like to send you a computer', text: ['Frozen on ' + moment(num(b, 3)) + ', ' + size(n) + '. It is shown to you first; your own Lantern stays as it is.'], buttons: [['Take it', true, function () {
+      ask({ title: called(who) + ' would like to send you a computer', calm: true, text: ['Frozen on ' + moment(num(b, 3)) + ', ' + size(n) + '. It is shown to you first; your own Lantern stays as it is.'], buttons: [['Take it', true, function () {
         if (W.send(line(who), msg(1, x ? 1 : 0)) <= 0) { tell('It can’t be sent', 'The connection was lost.'); return; }
         come = { who: who, most: n + 4096, all: null, at: 0, bar: word('Waiting for it…', ['Stop', function () { if (come) { W.send(line(who), msg(6)); done2(''); } }], 0) };
       }], ['No', false, function () { no[who] = Date.now(); W.send(line(who), msg(2)); }]] }).who = who;
     }
-    else if (out && out.who === who && !out.all && k === 1 && b.length === 5) { if (num(b, 0) === 1 || !out.sys) begin2(out.parts); else F.pack(out.shot, { system: out.sys, sum: sumOf() }, function (p) { if (out && !out.all) begin2(p); }); }
+    else if (out && out.who === who && !out.all && !out.taken && k === 1 && b.length === 5) { out.taken = true; if (num(b, 0) === 1 || !out.sys) begin2(out.parts); else F.pack(out.shot, { system: out.sys, sum: sumOf() }, function (p) { if (out && !out.all) begin2(p); }); }
     else if (out && out.who === who && k === 2) done1('The answer was no.');
     else if (out && out.who === who && k === 7) done1('It is over there now. What you do here from now on stays here.');
-    else if (k === 6) { if (out && out.who === who) done1('It was stopped over there.'); else if (come && come.who === who) done2('It was stopped over there.'); else if (now && now.who === who) now.close(); }
+    else if (k === 6) { if (out && out.who === who) done1('It was stopped over there.'); else if (come && come.who === who) done2('It was stopped over there.'); else if (now && now.who === who) { now.close(); undone[who] = (undone[who] || 0) + 1; if (undone[who] > 2) { undone[who] = 0; no[who] = Date.now(); } } }      // offering and taking it back again and again is as good as a no
     else if (come && come.who === who && k === 3 && b.length === 5 && !come.all) { n = num(b, 0); try { if (n < F.HEAD || n > come.most) throw 0; come.all = new Uint8Array(n); } catch (e) { W.send(line(who), msg(6)); done2('It did not arrive.'); } }
     else if (come && come.who === who && k === 4 && come.all) { if (b.length < 2 || come.at + b.length - 1 > come.all.length) { W.send(line(who), msg(6)); done2('It did not arrive.'); return; } come.all.set(b.subarray(1), come.at); come.at += b.length - 1; come.bar.say('It is coming… ' + Math.round(come.at / come.all.length * 100) + ' %'); }
     else if (come && come.who === who && k === 5 && come.all) { x = come.all; if (come.at !== x.length || num(b, 0) !== F.crc32(x) >>> 0) { W.send(line(who), msg(6)); done2('It did not arrive whole.'); return; } W.send(line(who), msg(7)); done2(''); C.open(x, null, 'The computer from ' + (people() > 1 ? 'friend ' + (who + 1) : 'your friend')); }
