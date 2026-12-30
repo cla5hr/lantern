@@ -18,7 +18,7 @@ struct _Draw {                                   // the drawing that is going on
     x0: i32, y0: i32, x1: i32, y1: i32,          // nothing outside of this is touched
     nv: i32, rec: i32, step: i32,                // how many varyings; bytes of a triangle; bytes of a vertex
     st: *u8, spans: i32, px: i32, tris: i32, tri: i32,                                         // the stage; how many runs, pixels, bytes of triangles; tri: where the current one lies
-    ztest: bool, zwrite: bool, late: bool, slow: bool, sten: *GlSten,                          // late: depths are written only after the shader, because it may discard
+    ztest: bool, zwrite: bool, late: bool, slow: bool, sten: *GlSten,                          // late: depths and stencil are written only after the shader, because it may discard
     mode: i32, keep: u32, ok: bool, sw: f64, sh: f64, sx: f64, sy: f64, guard: f64, pixels: i32,
     z0: f64, zx: f64, zy: f64, cut_z: bool
 }
@@ -180,7 +180,7 @@ fn _flush() {                                    // the pixel shader works on wh
         var s = (_d.st + _SP) as *i32;
         for i in 0..n {
             let y = s[1]; let k = s[2]; let at = y * _d.t.w + s[0]; let from = gl_at(_d.c, s[4]) as *u32; let m = disc ? gl_at(_d.c, s[5]) as *i32 : null;
-            if _d.late { _depths(s[0], y, k, s[3], m); }
+            if _d.late { if _d.slow { for j in 0..k { if m[j] != 0 && !_seen(s[0] + j, y) { m[j] = 0; } } } else { _depths(s[0], y, k, s[3], m); } }
             if _d.t.px != null { _colours(_d.t.px + at, from, k, m); }
             s += 6;
         }
@@ -290,15 +290,17 @@ fn _row_any(y: i32, a: i32, n: i32) {            // any comparison, and depths b
 fn _stencil(op: i32, v: i32) -> i32 {
     match op { 0 => return 0, 0x1E01 => return _d.sten.ref_ & 255, 0x1E02 => return min(v + 1, 255), 0x1E03 => return max(v - 1, 0), 0x150A => return ~v & 255, 0x8507 => return v + 1 & 255, 0x8508 => return v - 1 & 255, else => return v, }
 }
-fn _row_slow(y: i32, a: i32, n: i32) {           // with a stencil
-    let q = _d.t.ds + y * _d.t.w + a; let s = _d.sten; var from = -1;
-    for i in 0..n {
-        let d = _depth_at(a + i, y); let o = q[i]; let v = (o & 255) as i32; var good = _passes(s.func, s.ref_ & 255 & s.mask, v & s.mask); var op = s.fail; var word = o;
-        if good { if !_d.ztest || _passes(_d.c.zfunc, d, (o >> 8) as i32) { op = s.pass; if _d.zwrite { word = d as u32 << 8 | o & 255; } } else { op = s.zfail; good = false; } }
-        let to = _stencil(op, v);
-        q[i] = word & ~(s.write & 255) as u32 | (to & s.write & 255) as u32;
-        if good { if from < 0 { from = i; } } else if from >= 0 { _emit_run(a + from, y, i - from); from = -1; }
-    }
+fn _seen(x: i32, y: i32) -> bool {               // with a stencil: is this pixel seen? Writes stencil and depth
+    let q = _d.t.ds + y * _d.t.w + x; let s = _d.sten; let d = _depth_at(x, y); let o = *q; let v = (o & 255) as i32; var good = _passes(s.func, s.ref_ & 255 & s.mask, v & s.mask); var op = s.fail; var word = o;
+    if good { if !_d.ztest || _passes(_d.c.zfunc, d, (o >> 8) as i32) { op = s.pass; if _d.ztest && _d.c.zmask { word = d as u32 << 8 | o & 255; } } else { op = s.zfail; good = false; } }
+    let to = _stencil(op, v);
+    *q = word & ~(s.write & 255) as u32 | (to & s.write & 255) as u32;
+    return good;
+}
+fn _row_slow(y: i32, a: i32, n: i32) {
+    var from = -1;
+    if _d.late { _emit_run(a, y, n); return; }
+    for i in 0..n { if _seen(a + i, y) { if from < 0 { from = i; } } else if from >= 0 { _emit_run(a + from, y, i - from); from = -1; } }
     if from >= 0 { _emit_run(a + from, y, n - from); }
 }
 
@@ -511,6 +513,7 @@ fn gl_draw(c: *GlCtx, mode: i32, first: i32, count: i32, x: *GlIndex, copies: i3
     if x.p != null { most = 0; for i in 0..count { let v = _number(x, 0, i); if v > most { most = v; } } ticks(count >> 3); }
     if !_enough(c, p, most, copies) { gl_err(c, Ge.Operation); return true; }
     for i in 0..p.samp.len { for j in 0..i { if p.units[i] == p.units[j] && (p.cubes >> i & 1) != (p.cubes >> j & 1) { gl_err(c, Ge.Operation); return true; } } }
+    if c.fb != null { for i in 0..p.samp.len { let u = &c.tex[p.units[i] & 7]; let t = (p.cubes >> i & 1) != 0 ? u.cube : u.t2; if t != null && t == c.fb.at[0].tex { gl_err(c, Ge.Operation); return true; } } }      // from and into the same picture
     if !_stage_room(c) { gl_err(c, Ge.Memory); return true; }
     if !_ready(c, p) { return true; }
     gl_records(c, p);
@@ -518,7 +521,7 @@ fn gl_draw(c: *GlCtx, mode: i32, first: i32, count: i32, x: *GlIndex, copies: i3
     let d = &_d; let on = c.on;
     d.st = gl_at(c, c.stage); d.nv = p.nvary; d.rec = GLR_TRI + (p.nvary + 2) * 24; d.step = GLR_VERTEX + p.nvary * 8;
     d.ztest = (on & Gc.Depth) != 0 && d.t.depth; let sten = (on & Gc.Stencil) != 0 && d.t.stencil; d.zwrite = d.ztest && c.zmask;
-    d.late = d.zwrite && d.frag.use.discards && !sten; d.slow = sten; if d.late { d.zwrite = false; } d.cut_z = false; d.sten = &c.sten[0];
+    d.late = (d.zwrite || sten) && d.frag.use.discards; d.slow = sten; if d.late { d.zwrite = false; } d.cut_z = false; d.sten = &c.sten[0];
     _how(c);
     _box(c, &d.t, true);
     if d.x0 >= d.x1 || d.y0 >= d.y1 { return true; }
