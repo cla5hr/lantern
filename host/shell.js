@@ -137,7 +137,7 @@ function start(cfg) {
   function fit() {
     var d = window.devicePixelRatio || 1, vw = window.innerWidth, top = cfg.visit ? cfg.visit.height() : cfg.band ? cfg.band.height() : 0, vh = window.innerHeight - top, view = window.visualViewport, k = Math.max(1, Math.round(d)), u, w, h;
     if (vw === lastWidth && touched && unit) u = unit;
-    else { while (k > 1 && Math.min(vw, vh) * d / k < 480) k--; u = k / d; if (touched && d >= 2 && Math.min(vw, vh) < 480) u = Math.min(vw, vh) / 480; }
+    else { while (k > 1 && Math.min(vw, vh) * d / k < 480) k--; u = k / d; if (touched && d >= 2 && Math.min(vw, vh) < 480) u = Math.min(vw, vh) / 480; else if (vw / u < 480 && vw > 0) u = vw / 480; } // a very narrow window: smaller, for otherwise its right side would be missing
     unit = u; lastWidth = vw;
     if (touched && view && view.height > 0) vh = Math.min(vh, view.height - top);
     w = Math.max(480, Math.floor(vw / u + 0.01)); h = Math.max(320, Math.floor(vh / u + 0.01));
