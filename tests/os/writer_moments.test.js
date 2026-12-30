@@ -43,4 +43,12 @@ t.key('a', CTRL); t.type('lamp, lamps\n\n\n\n'); t.key('s', CTRL); t.wait(300); 
 t.key('Enter'); t.wait(300); seen = [page()]; t.h.move(t.x + 510, t.y + 500); t.wait(300); seen.push(page()); t.check('Enter shows the place', seen[0], seen[1]);
 t.key('Tab'); t.type('moon'); t.key('Enter'); t.wait(300); seen = [page()]; t.h.move(t.x + 500, t.y + 500); t.wait(300); seen.push(page()); t.check('and what was put in its place', seen[0], seen[1]); t.key('Escape');
 var long = ''; for (var i = 0; i < 400; i++) long += 'So it goes on and on. '; t.key('a', CTRL); t.h.m.setClip(Buffer.from(long)); t.key('v', CTRL); t.wait(300); t.key('End', CTRL); t.wait(200); var end = look(44, 596, 56, 616); t.key('Home', CTRL); t.wait(200); t.check('the page of the caret, also in a long paragraph', look(44, 596, 56, 616) !== end, true);
+t.key('F4', ALT); t.wait(300); t.key('ArrowLeft'); t.key('Enter'); t.wait(300);
+
+// a copy as Markdown puts its pictures beside it: not over a picture of somebody that is called the same
+var png = require('../../host/png.js').png, D = '/home/Downloads/'; function pic(c) { return new Uint8Array(png(new Uint8Array(60 * 40 * 4).fill(255).map(function (v, i) { return i & 3 ? v : c; }), 60, 40)); }
+function copyMd() { t.h.click(t.x + 26, t.y + 13); t.wait(300); t.h.click(t.x + 80, t.y + 270); t.wait(400); t.key('Enter'); t.wait(500); if (t.files().files[D + 'trip.md'] && again) { t.key('Enter'); t.wait(500); } t.key('Enter'); t.wait(300); } var again = false;
+t.h.m.give(Buffer.from('trip-1.png'), pic(10), 700, 640); t.wait(700); t.launch('writer'); t.type('My trip '); saveAs(D + 'trip.leaf'); t.h.m.give(Buffer.from('lake.png'), pic(200), t.x + 300, t.y + 300); t.wait(900); copyMd(); again = true;
+t.check('a picture of the same name stays as it was', Buffer.from(pic(10)).equals(t.files().files[D + 'trip-1.png'] || Buffer.alloc(0)), true); t.check('and the copy has its own', [t.file(D + 'trip.md').trim(), Buffer.from(pic(200)).equals(t.files().files[D + 'trip-2-1.png'] || Buffer.alloc(0))], ['My trip ![lake](trip-2-1.png)', true]);
+copyMd(); t.check('made once more, the same files', Object.keys(t.files().files).filter(function (k) { return /trip.*png/.test(k); }).length, 2);
 t.done();
