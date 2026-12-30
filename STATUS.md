@@ -16,6 +16,10 @@ Updated 2026-12-30.
 - **Roads of one's own** in Switchback (`apps/switchback/shop.tlw`, `mend.tlw`, `plan.tlw`): drawn, tried out by the game's drivers, sent as a link, raced together. Races between 1.3 and 1.4 are refused with a message.
 - **The Android app** has lines to the internet of its own, so that Moth reaches real pages without the helper. **No Android has seen this yet**, only the stand-in (`docs/phone.md` has a list for the first real phone).
 - Found while joining: keys were lost on the page with the roads while a road was being built (also in 1.3); words of a menu stayed lit when the pointer left over the title of the window (`tests/os/pointer.test.js` walks through 21 programs now).
+- Three reviewers with fresh eyes found 37 faults, all proved with a case, repaired and covered by a check (one of them by eye only): what strangers can send (a page could end Moth through WebGL; a frozen computer with a nonsense disk left no way back; a friend's question was answered by what one was just typing; sound could fill the memory),
+  daily use (two windows with the same text, in Writer and in the Editor; the rescue copy after "Don't save" and Cancel; pictures beside a Markdown copy; turning back twice), and looking inside (wrong lines after a change of the text, `&&` that didn't stop, Python in `with` and `finally`).
+- Decided afterwards: computers that were put aside are erased only after a question of the page; undoing a turn back asks when minutes have passed; "Surprise me" leaves one's own road in its file.
+- `tests/os/narrow.test.js` opens every program at the width of a phone and looks for controls that stick out; it found five in Settings and the Store.
 - Not tried: talking and showing the screen between two homes, a real voice, a finger in Writer, Firefox and Safari with 1.4.
 - Tried in two real Chrome windows, joined for real: a race on a road that one of them had just drawn (both tables the same), showing the screen of a window of phone size, helping, taking back, stopping.
 

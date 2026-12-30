@@ -107,7 +107,11 @@ Then, as before, fresh eyes: two agents who haven't seen how it was made look fo
 
 **A quarter to four.** The Store opens, with ten programs.
 
-**Until five.** Roads that you draw yourself, and a word processor. While I try them out I find a light that nobody switches off and a key that gets lost, both years old, if you count in Lantern's years. The last test of the day asks a stranger's word processor to open one of our letters. It does.
+**Until five.** Roads that you draw yourself, and a word processor. While I try them out I find a light that nobody switches off and a key that gets lost, both years old, if you count in Lantern's years. A stranger's word processor is asked to open one of our letters. It does.
+
+**In the evening.** Fresh eyes once more: three helpers who haven't seen how it was made. They find 37 mistakes, and each one comes with a proof. A web page could end the whole browser with one very large number. A stranger's frozen computer could leave you standing in front of *One moment…* for ever. Two windows with the same text, and the one that saved last won without a word.
+
+I find a few myself, by looking at the screen instead of at the numbers. When a friend showed you their screen, their mouse was a thin sliver. The part that fills shapes can't do shapes with a dent, and an arrow has two of them. A hundred checks had passed over it. Now it's an arrow.
 
 ## What the first version took
 
