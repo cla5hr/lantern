@@ -171,12 +171,36 @@ function create(o) {
   }
   // Another machine in the place of the running one. The memory of the old one has to be given back first, and browsers take a moment for that.
   function swap(store, s, then) {
-    var tries = 0; if (out) { W.send(line(out.who), msg(6)); done1(''); } if (come) { W.send(line(come.who), msg(6)); done2(''); } leave(o.machine()); o.stop(); if (s && !store) o.guest(strip = strip || begin());
+    var tries = 0; if (out) { W.send(line(out.who), msg(6)); done1(''); } if (come) { W.send(line(come.who), msg(6)); done2(''); } leave(o.machine()); o.stop(); if (s && !store) { if (strip && strip.file) { strip.end(); strip = null; } o.guest(strip = strip || begin()); }
     (function again() { setTimeout(function () { if (o.begin(store, s)) then(true); else if (++tries < 3) again(); else then(false); }, tries ? 500 : 60); })();
   }
   function home(then) { // back to one's own, exactly where it stood
     var mine = own; own = null; shot = null; if (strip) { strip.end(); strip = null; } o.guest(null); free();
     swap(mine.store, mine.shot, function (ok) { if (!ok) swap(mine.store, null, function () { if (then) then(); }); else if (then) then(); });
+  }
+
+  // ---- a package that is tried in a machine of its own (host/store.js) ----
+  // One's own is put to rest as for a frozen one, and a new one starts from nothing: an empty disk, the rights of a visit, and the package as the file of its visit. then('back', 'keep' or 'no') comes when one's own is there again.
+  C.test = function (file, then) {
+    var c; if (busy || own || now) return false; busy = true;
+    setTimeout(function () {
+      var mine = { store: o.store(), shot: freeze(true) }; if (!mine.shot) { free(); then('no'); return; }
+      c = ask({ title: 'One moment…' }); own = mine; o.guest(strip = trial(file, then));
+      swap(null, null, function (ok) { c.close(); busy = false; if (ok) o.fit(); else home(function () { then('no'); }); });
+    }, 60);
+    return true;
+  };
+  function trial(file, then) { // its strip
+    var bar = document.createElement('div'), words = document.createElement('div'), S = { file: { state: 1, name: file.name, data: file.data } }, b, noes = 0, name = '“' + file.name.replace(/\.pack$/, '') + '”', over = false;
+    look.style(bar, look.BAR); look.style(words, look.WORDS); bar.id = 'visit'; bar.setAttribute('role', 'status'); bar.appendChild(words);
+    function add(strong, f) { var e = look.button('', strong); e.addEventListener('click', look.real(f)); bar.appendChild(e); return e; }
+    function end(how) { if (busy || !own) return; busy = true; over = true; home(function () { then(how); }); }
+    function keep() { if (busy || now || !own) return; ask({ title: 'Keep ' + name + '?', careful: true, text: ['It goes into your own Lantern. There it can do what every program can: read and change all your files. So keep it if you know whom it comes from, or have read its text.', 'What you did with it here is gone.'], buttons: [['Keep it', true, function () { end('keep'); }], ['Not now', false, function () { noes++; }]] }); }
+    b = [add(true, keep), add(false, function () { end('back'); })];
+    S.fit = function () { var small = window.innerWidth < 900, l = 'You are trying ' + name + ' in an empty Lantern of its own. Your own one rests, and nothing here can reach it.'; words.textContent = small ? 'Trying ' + name : l; bar.title = l; b[0].textContent = small ? 'Keep' : 'Keep it…'; b[1].textContent = small ? 'Back' : 'Back to my own'; };
+    S.height = function () { return bar.offsetHeight || 36; }; S.ask = function (what) { if (what === 1 && noes < 2) keep(); };
+    S.end = function () { window.removeEventListener('resize', S.fit); if (bar.parentNode || bar.parent) document.body.removeChild(bar); if (!over) { over = true; then('back'); } };      // also when a frozen computer comes in its place
+    window.addEventListener('resize', S.fit); document.body.insertBefore(bar, document.body.firstChild); S.fit(); return S;
   }
 
   // ---- the strip above the screen ----

@@ -1,0 +1,264 @@
+// A package: a program in one file (NAME.pack), from the Store or from a friend. It is a zip archive with only plain things in it:
+//   about.txt                 what it is: lines "key: value", an empty line, some sentences
+//   main.tlw or main.py       the program, as text: a finished one (.lx) is refused, for nobody could read what it does
+//   picture.png               how it looks, if it likes
+//   and up to 60 more texts, pictures and tunes that it needs, in small letters, at most one folder deep
+//
+//   var p: Pack;
+//   let why = pack_open(bytes, &p);          // "" = all is well, else one sentence
+//   p.about.name  p.get("main.tlw")          // views into p, which holds its own copy
+//   p.drop();
+//
+// It comes from a stranger: everything is checked before anything is used, by the same rules here and in tools/store.js (tests/host/store.test.js
+// compares the two), and nothing here runs or writes any of it. The rules in words: spec/os.md, section 10.
+import "lib/sys_zip.tlw";
+
+const LANTERN = 104;                             // this version of the system, 1.4: goes up with every release that a program can ask for ("needs")
+const PACK_MOST = 1500000;                       // bytes of the whole file
+const PACK_OPEN = 4000000;                       // of everything in it, unpacked
+const PACK_FILES = 64;
+const PACK_GROUPS = "Everyday|Learning|Music|Games|Worlds";
+const PACK_ENDS = "tlw py txt md json csv png glow tune";      // what may be in one
+const _TEXTS = "tlw py txt md json csv";                       // of these: what has to be good to read
+const _RESERVED = " player awards store lantern home system ";      // names that mean something else where programs keep things
+
+// draw: the lines that draw its icon, one after the other as they stand there. All of it are views into the text.
+struct About { id: str, name: str, version: i32, group: str, by: str, line: str, needs: i32, words: str, terminal: bool, draw: str, text: str, newer: bool }
+struct PackFile { name: str, data: []u8 }        // data: views into Pack._all
+struct Pack { about: About, files: Vec<PackFile>, python: bool, size: i32, _all: Vec<u8> }
+
+// ---- what about.txt says ---------------------------------------------------------------------------------
+// Characters that nobody sees, or that turn the direction of writing around: they can make a text look like another one.
+fn _turns(c: i32) -> bool { return c == 0x61C || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069); }
+fn _hidden(c: i32) -> bool { return c < 32 || (c >= 127 && c < 160) || c == 0xAD || c == 0x34F || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180F) || (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x2800 || c == 0x3000 || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF0 && c < 0x10000) || c >= 0xE0000; }
+fn pack_plain(s: str) -> bool {                          // one line that shows all that is in it
+    var i = 0;
+    while i < s.len { if _hidden(utf8_next(s, &i)) { return false; } }
+    return true;
+}
+fn pack_readable(s: str) -> bool {                       // a text of several lines, for people or as a program
+    var i = 0;
+    while i < s.len { let c = utf8_next(s, &i); if (c < 32 && c != 10 && c != 9) || (c >= 127 && c < 160) || c == 0xFFFD || c == 0xFEFF || _turns(c) { return false; } }
+    return true;
+}
+fn pack_id_ok(s: str) -> bool {
+    if s.len < 2 || s.len > 20 || s[0] < 'a' || s[0] > 'z' || s[s.len - 1] == '-' { return false; }
+    for c in s { if !(c >= 'a' && c <= 'z') && !is_digit(c) && c != '-' { return false; } }
+    let k = str_find(_RESERVED, s, 0);
+    return !(k > 0 && _RESERVED[k - 1] == ' ' && _RESERVED[k + s.len] == ' ');
+}
+fn _count_in(s: str, most: i32) -> i32 {                 // 1 to 9999…, digits only; 0 = it is none
+    if s.len == 0 || s.len > 6 || s[0] == '0' { return 0; }
+    var v = 0;
+    for c in s { if !is_digit(c) { return 0; } v = v * 10 + c - '0'; }
+    return v <= most ? v : 0;
+}
+fn _words_in(s: str, least: i32, most: i32) -> bool { return s.len <= most * 3 && utf8_len(s) >= least && utf8_len(s) <= most && pack_plain(s) && str_trim(s).len == s.len; }
+fn _one_of(s: str, list: str) -> bool { var a = 0; for i in 0..=list.len { if i == list.len || list[i] == '|' { if list[a..i] == s { return true; } a = i + 1; } } return false; }
+// "" or what is wrong with it. newer: it asks for a newer Lantern; then the rest of it may say things that we don't know.
+fn about_read(t: str, a: *About) -> str {
+    *a = About {};
+    if t.len > 8000 { return "about.txt is too long."; }
+    if !pack_readable(t) { return "about.txt has characters in it that can't be read."; }
+    var had = 0; var i = 0; var last = 0; var ends = false; var why = "";
+    while i < t.len {
+        var j = str_find_char(t, 10, i); if j < 0 { j = t.len; }
+        let l = t[i..j]; let from = i; i = min(j + 1, t.len);
+        if l.len == 0 { ends = true; break; }
+        let c = str_find(l, ": ", 0);
+        if c <= 0 { return "about.txt: each line begins with a word and a colon, and an empty line comes before the description."; }
+        let k = l[..c]; let v = l[c + 2..]; var n = 0; var ok = true;
+        match k {
+            "id" => { n = 1; a.id = v; ok = pack_id_ok(v); }
+            "name" => { n = 2; a.name = v; ok = _words_in(v, 1, 24); }
+            "version" => { n = 3; a.version = _count_in(v, 9999); ok = a.version > 0; }
+            "group" => { n = 4; a.group = v; ok = _one_of(v, PACK_GROUPS); }
+            "by" => { n = 5; a.by = v; ok = _words_in(v, 1, 40); }
+            "about" => { n = 6; a.line = v; ok = _words_in(v, 4, 90); }
+            "needs" => { n = 7; let d = str_find_char(v, '.', 0); let x = d > 0 ? _count_in(v[..d], 99) : 0; let y = d > 0 ? (v[d + 1..] == "0" ? 0 : _count_in(v[d + 1..], 99)) : 0; ok = x > 0 && (y > 0 || str_ends(v, ".0")); a.needs = x * 100 + y; if ok && a.needs > LANTERN { a.newer = true; } }
+            "words" => { n = 8; a.words = v; ok = _words_in(v, 1, 120); }
+            "runs" => { n = 9; a.terminal = v == "terminal"; ok = a.terminal || v == "window"; }
+            "draw" => { n = 10; if a.draw.len == 0 { a.draw = t[from..j]; } else if last == 10 { a.draw = slice_of(a.draw.ptr, j - from + ((&t[from]) as i32 - a.draw.ptr as i32)); } else { ok = false; } ok = ok && v.len <= 200 && a.draw.len <= 4000 && about_draws(v); }
+            else => { if why.len == 0 { why = "about.txt has a line that this Lantern doesn't know."; } continue; }
+        }
+        if n != 10 && (had >> n & 1) != 0 { return "about.txt says something twice."; }
+        had |= 1 << n; last = n;
+        if !ok && why.len == 0 { why = _WRONG[n]; }
+    }
+    a.text = str_trim(t[i..]);
+    if a.newer && pack_id_ok(a.id) && _words_in(a.name, 1, 24) && a.version > 0 { return ""; }      // enough to say that it needs a newer one
+    a.newer = false;
+    if why.len > 0 { return why; }
+    for k in 1..8 { if (had >> k & 1) == 0 { return _MISSING[k]; } }
+    if !ends || a.text.len < 20 || a.text.len > 1500 { return "The description in about.txt has to have 20 to 1500 letters."; }
+    return "";
+}
+const _WRONG: [11]str = ["", "The id in about.txt can't be used: 2 to 20 of a-z, 0-9 and -, beginning with a letter.", "The name in about.txt has to have 1 to 24 letters.", "The version in about.txt has to be a whole number from 1 to 9999.",
+    "The group in about.txt has to be Everyday, Learning, Music, Games or Worlds.", "\"by\" in about.txt has to have 1 to 40 letters.", "\"about\" in about.txt has to have 4 to 90 letters.", "\"needs\" in about.txt has to be a version of Lantern, like 1.4.",
+    "\"words\" in about.txt has to have 1 to 120 letters.", "\"runs\" in about.txt has to be window or terminal.", "A line \"draw\" in about.txt can't be drawn."];
+const _MISSING: [8]str = ["", "about.txt says no id.", "about.txt says no name.", "about.txt says no version.", "about.txt says no group.", "about.txt doesn't say whom it is by.", "about.txt has no line \"about\".", "about.txt doesn't say which Lantern it needs."];
+// Splits a line that draws: "disc f6c177 12 12 9". Gives the shape (0 none, 1 box, 2 disc, 3 line, 4 poly), its colour, its numbers.
+fn draw_split(l: str, c: *u32, v: *[16]f64, n: *i32) -> i32 {
+    let a = str_find_char(l, ' ', 0); if a < 0 { return 0; }
+    let kind = l[..a]; let k = kind == "box" ? 1 : kind == "disc" ? 2 : kind == "line" ? 3 : kind == "poly" ? 4 : 0;
+    if k == 0 || l.len < a + 8 || l[a + 7] != ' ' { return 0; }
+    var h = 0; for d in l[a + 1..a + 7] { let x = hex_digit(d); if x < 0 { return 0; } h = h * 16 + x; }
+    *c = (0xFF000000 | ((h & 255) << 16) as u32 | (h & 0xFF00) as u32 | (h >> 16) as u32); *n = 0;
+    var i = a + 8;
+    while i <= l.len {
+        let from = i; var x = 0.0; var f = 1.0; var dot = false; var digits = 0; let neg = i < l.len && l[i] == '-'; if neg { i++; }
+        while i < l.len && l[i] != ' ' { if l[i] == '.' && !dot { dot = true; } else if is_digit(l[i]) && digits < 6 { x = x * 10 + (l[i] as i32 - '0'); digits++; if dot { f *= 10; } } else { return 0; } i++; }
+        if digits == 0 || i == from || *n == 16 { return 0; }
+        x = (neg ? -x : x) / f; if x < -4 || x > 28 { return 0; }
+        (*v)[*n] = x; *n = *n + 1; i++;
+    }
+    return *n == (k == 1 || k == 3 ? 5 : k == 2 ? 3 : *n) && (k != 4 || (*n >= 6 && *n % 2 == 0)) ? k : 0;
+}
+fn about_draws(v: str) -> bool { var c: u32 = 0; var p: [16]f64; var n = 0; return draw_split(v, &c, &p, &n) != 0; }
+
+// ---- the archive -----------------------------------------------------------------------------------------
+fn _w16(d: []u8, i: i32) -> i32 { return d[i] as i32 | d[i + 1] as i32 << 8; }
+fn _w32(d: []u8, i: i32) -> i32 { return _w16(d, i) | _w16(d, i + 2) << 16; }
+fn _end_of(name: str) -> str { let k = str_rfind_char(name, '.'); return k < 0 ? "" : name[k + 1..]; }
+fn _in_list(e: str, list: str) -> bool { var a = 0; for i in 0..=list.len { if i == list.len || list[i] == ' ' { if list[a..i] == e { return true; } a = i + 1; } } return false; }
+fn _name_ok(s: str) -> bool {                            // small letters, so that no two names mean the same file; one folder deep at most
+    if s.len < 3 || s.len > 48 { return false; }
+    var deep = 0;
+    for i, c in s {
+        if c == '/' { deep++; if i == 0 || i + 1 == s.len || s[i - 1] == '.' { return false; } continue; }
+        if !(c >= 'a' && c <= 'z') && !is_digit(c) && c != '-' && c != '_' && c != '.' { return false; }
+        if c == '.' && (i == 0 || s[i - 1] == '/' || s[i - 1] == '.') { return false; }
+    }
+    return deep <= 1;
+}
+// Takes an archive apart that has nothing in it but whole files, one behind the other, and says the same about each of them at both places where a zip does: so
+// every other program that opens it shows the same files. ends: which are allowed. "" or what is wrong.
+const _ODD = "It is damaged, or no package.";
+fn zip_strict(d: []u8, ends: str, most: i32, files: *Vec<PackFile>, all: *Vec<u8>) -> str {
+    let end = d.len - 22;
+    if end < 30 || _w32(d, end) != 0x06054B50 || _w16(d, end + 20) != 0 || _w32(d, end + 4) != 0 { return _ODD; }
+    let n = _w16(d, end + 10); let dir = _w32(d, end + 16);
+    if n == 0 || n != _w16(d, end + 8) || dir < 30 || dir > end || _w32(d, end + 12) != end - dir { return _ODD; }
+    var total = 0; var at = 0; var i = dir;
+    for pass in 0..2 {                                   // first everything that is said about them, and only if that is all right the contents
+        at = 0; i = dir;
+        for k in 0..n {
+            if i > end - 46 || _w32(d, i) != 0x02014B50 { return _ODD; }
+            let nl = _w16(d, i + 28); let way = _w16(d, i + 10); let packed = _w32(d, i + 20); let size = _w32(d, i + 24);
+            if nl > 48 || i + 46 + nl > end || _w16(d, i + 30) != 0 || _w16(d, i + 32) != 0 || _w32(d, i + 42) != at || (way != 0 && way != 8) || (_w16(d, i + 8) & 1) != 0 { return _ODD; }
+            if packed < 0 || size < 0 || at > dir - 30 - nl || packed > dir - 30 - nl - at || (way == 0 && packed != size) || _w32(d, at) != 0x04034B50 || _w16(d, at + 28) != 0 { return _ODD; }
+            for b in 0..24 { if d[at + 4 + b] != d[i + 6 + b] { return _ODD; } }      // version, flags, way, time, sum, sizes, length of the name
+            let name = d[i + 46..i + 46 + nl]; let body = at + 30 + nl;
+            if d[at + 30..body] != name { return _ODD; }
+            if pass == 0 {
+                if !_name_ok(name) || !_in_list(_end_of(name), ends) { return "There is something in it that doesn't belong into a package."; }
+                if size > most - total { return "It is too large."; }
+                total += size;
+            } else {
+                let from = all.len;
+                if way == 0 { memcopy(all.data + from, &d[body], packed); all.len += packed; } else if !inflate_limit(d[body..body + packed], Zf.Raw, all, size) || all.len - from != size { return _ODD; }
+                let s = all.items()[from..];
+                if crc32(0, s) != _w32(d, i + 16) as u32 { return _ODD; }
+                for &f in files.items() { if f.name == name { return _ODD; } }
+                files.push(PackFile { name: name, data: s });      // where it lies is put right below
+            }
+            at = body + packed; i += 46 + nl;
+        }
+        if at != dir || i != end { return _ODD; }
+        if pass == 0 { all.reserve(total + 2048); }
+    }
+    at = 0; for &f in files.items() { let n = f.data.len; f.data = all.items()[at..at + n]; at += n; }      // while it was unpacked it may have moved
+    return "";
+}
+impl Pack {
+    fn get(self, name: str) -> []u8 { for &f in self.files.items() { if f.name == name { return f.data; } } var none: []u8; return none; }
+    fn drop(self) { for &f in self.files.items() { free(f.name); } self.files.free(); self._all.free(); }
+}
+fn pack_open(d: []u8, p: *Pack) -> str {
+    *p = Pack {};
+    if d.len > PACK_MOST { return "It is too large for a package."; }
+    var why = zip_strict(d, PACK_ENDS, PACK_OPEN, &p.files, &p._all);
+    for &f in p.files.items() { f.name = str_dup(f.name); }
+    if why.len == 0 { why = _pack_look(p); }
+    if why.len > 0 { p.drop(); *p = Pack {}; return why; }
+    p.size = d.len;
+    return "";
+}
+fn _pack_look(p: *Pack) -> str {
+    if p.files.len > PACK_FILES { return "There are too many files in it."; }
+    let t = p.get("about.txt"); if t.len == 0 { return "It is a zip file, but no package: about.txt is missing."; }
+    let why = about_read(t, &p.about); if why.len > 0 { return why; }
+    let a = p.get("main.tlw").len > 0; let b = p.get("main.py").len > 0; p.python = b;
+    if p.about.newer { return ""; }
+    if a == b { return "There has to be one main.tlw or one main.py in it."; }
+    for &f in p.files.items() {
+        if f.data.len == 0 { return "There is an empty file in it."; }
+        if _in_list(_end_of(f.name), _TEXTS) && !pack_readable(f.data) { return "A text in it has characters that can't be read, or that show it in another order than it has."; }
+    }
+    return p.get("picture.png").len > 300000 ? "Its picture is too large." : "";
+}
+
+// ---- check sums -----------------------------------------------------------------------------------------------
+const _K: [64]u32 = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+fn _round(h: *[8]u32, p: *u8) {
+    var w: [64]u32; var v = *h;
+    for i in 0..16 { w[i] = p[i * 4] as u32 << 24 | p[i * 4 + 1] as u32 << 16 | p[i * 4 + 2] as u32 << 8 | p[i * 4 + 3] as u32; }
+    for i in 16..64 { let a = w[i - 15]; let b = w[i - 2]; w[i] = w[i - 16] + (rotl(a, 25) ^ rotl(a, 14) ^ a >> 3) + w[i - 7] + (rotl(b, 15) ^ rotl(b, 13) ^ b >> 10); }
+    for i in 0..64 {
+        let e = v[4]; let a = v[0];
+        let t = v[7] + (rotl(e, 26) ^ rotl(e, 21) ^ rotl(e, 7)) + ((e & v[5]) ^ (~e & v[6])) + _K[i] + w[i];
+        let u = (rotl(a, 30) ^ rotl(a, 19) ^ rotl(a, 10)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]));
+        v[7] = v[6]; v[6] = v[5]; v[5] = e; v[4] = v[3] + t; v[3] = v[2]; v[2] = v[1]; v[1] = a; v[0] = t + u;
+    }
+    for i in 0..8 { (*h)[i] += v[i]; }
+}
+// SHA-256 as 64 letters. The caller frees them.
+fn sha256(d: []u8) -> str {
+    var h: [8]u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var i = 0; while i + 64 <= d.len { _round(&h, d.ptr + i); i += 64; }
+    var last: [128]u8; let n = d.len - i; memcopy(&last[0], d.ptr + i, n); last[n] = 0x80;
+    let end = n < 56 ? 64 : 128; let bits = d.len as u32;
+    last[end - 5] = bits >> 29; last[end - 4] = bits >> 21; last[end - 3] = bits >> 13; last[end - 2] = bits >> 5; last[end - 1] = bits << 3;
+    _round(&h, &last[0]); if end == 128 { _round(&h, &last[64]); }
+    var sb: StrBuf; for x in h { fmt_hex(&sb, x); }
+    return sb.str();
+}
+
+// ---- the list of the Store -------------------------------------------------------------------------------------
+// An archive, too: list.txt says for each program "ID VERSION BYTES SHA256", ID.txt is its about.txt, ID.png its picture. The first line is "lantern-store 1 DAY".
+struct Offer { about: About, bytes: i32, sum: str, picture: []u8 }
+struct Offers { items: Vec<Offer>, day: str, left: i32, _files: Vec<PackFile>, _all: Vec<u8> }      // left: how many of its lines could not be used
+const LIST_MOST = 4000000; const LIST_OPEN = 12000000; const LIST_ITEMS = 400;
+fn list_open(d: []u8, l: *Offers) -> str {
+    *l = Offers {};
+    if d.len > LIST_MOST { return "The list is too large."; }
+    var why = zip_strict(d, "txt png", LIST_OPEN, &l._files, &l._all);
+    for &f in l._files.items() { f.name = str_dup(f.name); }
+    let t = _list_get(l, "list.txt");
+    if why.len == 0 && !str_starts(t, "lantern-store ") { why = "That is no list of the Store."; }
+    if why.len == 0 && !str_starts(t, "lantern-store 1 ") { why = "The list needs a newer Lantern."; }
+    if why.len > 0 || !pack_readable(t) { list_drop(l); return why.len > 0 ? why : "The list is damaged."; }
+    var i = str_find_char(t, 10, 0); if i < 0 { i = t.len; }
+    l.day = str_trim(t["lantern-store 1 ".len..i]); if l.day.len > 20 { l.day = ""; }
+    i++;
+    while i < t.len && l.items.len < LIST_ITEMS {
+        var j = str_find_char(t, 10, i); if j < 0 { j = t.len; }
+        let s = t[i..j]; i = j + 1; if s.len == 0 { continue; }
+        let a = str_find_char(s, ' ', 0); let b = a < 0 ? -1 : str_find_char(s, ' ', a + 1); let c = b < 0 ? -1 : str_find_char(s, ' ', b + 1);
+        l.left++;
+        if c < 0 || s.len != c + 65 || !pack_id_ok(s[..a]) { continue; }
+        var o = Offer { bytes: _count_in6(s[b + 1..c]), sum: s[c + 1..] };
+        for x in o.sum { if !is_digit(x) && (x < 'a' || x > 'f') { o.bytes = 0; } }
+        let at = str_cat(s[..a], ".txt"); let pt = str_cat(s[..a], ".png");
+        let bad = about_read(_list_get(l, at), &o.about); o.picture = _list_get(l, pt); free(at); free(pt);
+        if bad.len > 0 || o.bytes == 0 || o.bytes > PACK_MOST || o.about.id != s[..a] || o.about.version != _count_in(s[a + 1..b], 9999) { continue; }
+        for &k in l.items.items() { if k.about.id == o.about.id { o.bytes = 0; } }
+        if o.bytes > 0 { l.items.push(o); l.left--; }
+    }
+    return "";
+}
+fn _count_in6(s: str) -> i32 { if s.len > 7 { return 0; } var v = 0; for c in s { if !is_digit(c) { return 0; } v = v * 10 + c - '0'; } return v; }
+fn _list_get(l: *Offers, name: str) -> []u8 { for &f in l._files.items() { if f.name == name { return f.data; } } var none: []u8; return none; }
+fn list_drop(l: *Offers) { for &f in l._files.items() { free(f.name); } l._files.free(); l._all.free(); l.items.free(); *l = Offers {}; }

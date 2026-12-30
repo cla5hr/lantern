@@ -148,7 +148,7 @@ function start(cfg) {
   // What a machine may reach outside of itself. In a visit (host/visit.js, host/carry.js) that is next to nothing.
   function rights(system) {
     var v = cfg.visit;
-    return { net: v && cfg.bare ? cfg.bare(system) : cfg.net, outside: cfg.outside && !v ? cfg.outside.map(function (o) { return o.name; }) : null, onFile: files && !v ? offer : null, onAsk: files && !v ? choose : null, link: v && v !== linked ? { base: cfg.link && cfg.link.base } : cfg.link, wire: v ? null : cfg.wire || null };
+    return { net: v && cfg.bare ? cfg.bare(system) : cfg.net, outside: cfg.outside && !v ? cfg.outside.map(function (o) { return o.name; }) : null, onFile: files && !v ? offer : null, onAsk: files && !v ? choose : null, link: v && v !== linked ? { base: cfg.link && cfg.link.base, file: v.file || null, ask: v.file ? v.ask : null } : cfg.link, store: v ? null : shop, wire: v ? null : cfg.wire || null };
   }
   // shot: a frozen machine that goes on (host/freeze.js); then false = there is no memory for it.
   function begin(store, shot) {
@@ -339,6 +339,9 @@ function start(cfg) {
     guest: function (v) { cfg.visit = v; api.away = !!v; }, letGo: letGo, turn: turn, still: still, focus: function () { if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); },
     promote: function (store) { var r = rights(cfg.system), k; for (k in r) if (k !== 'wire') machine.o[k] = r[k]; machine.o.user = store; api.store = store; machine.outside(r.outside); machine.join(r.wire); carry.wire(); turn.follow(machine); look(); resized(); wake(); }
   });
+  // The way to the Store's shelf, and the machine of its own in which a package can be tried; that one wants a real click or key a moment ago.
+  var shop = linked || !cfg.shop ? null : require('./store.js').create({ site: cfg.shop.site, fetch: cfg.shop.fetch, open: !cfg.shop.site && cfg.net && cfg.net.outside ? cfg.net.open : null, later: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); },
+    test: cfg.Jit ? function (file, then) { return now() - used < 5000 && carry.test(file, then); } : null });
   if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement, inside = !!(cfg.app && cfg.app.native);      // inside: the Android app around us, always in the whole screen

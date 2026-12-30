@@ -1,0 +1,130 @@
+// Candle hours: time to work and time to rest, by turns. What burns is kept as the moment when it will be over,
+// so it goes on while the window is closed.
+import "lib/ui.tlw";
+import "lib/ui_files.tlw";
+import "lib/kept.tlw";
+
+enum Phase { Work, Rest, Long }
+const WORK: [4]i32 = [25, 50, 15, 0]; const REST: [4]i32 = [5, 10, 3, 0];      // minutes of the ways to share the time; the last one is the user's own
+struct Burned { day: i32, minutes: i32, what: str }
+var _phase: i32; var _way: i32; var _own_work: i32 = 30; var _own_rest: i32 = 5;
+var _end: i32; var _left: i32; var _on: bool;            // on: it burns until _end (seconds of the clock); else _left seconds are left
+var _done: Vec<Burned>; var _row: i32;                   // _row: candles since the last long break
+var _what: TextField; var _ui: *Ui; var _seed: u32 = 77;
+
+fn minutes(phase: i32) -> i32 { let w = _way == 3 ? _own_work : WORK[_way]; let r = _way == 3 ? _own_rest : REST[_way]; return phase == Phase.Work ? w : phase == Phase.Rest ? r : r * 3; }
+fn left() -> i32 { return _on ? max(0, _end - ui_now()) : _left; }
+
+// ---- what is kept: settings.txt says how things stand, days.txt has a line for each candle that burned down ----
+fn keep() {
+    var sb: StrBuf; format(&sb, _phase, " ", _way, " ", _own_work, " ", _own_rest, " ", _end, " ", _left, " ", _on ? 1 : 0, " ", _row, "\n", _what.text(), "\n");
+    kept_write("candle", "settings.txt", sb.str()); sb.free();
+}
+fn keep_days() {
+    var sb: StrBuf; for &b in _done.items() { format(&sb, b.day, " ", b.minutes, " ", b.what, "\n"); }
+    kept_write("candle", "days.txt", sb.str()); sb.free();
+}
+fn number(s: str, at: *i32) -> i32 {                     // the next number of a line, 0 if there is none
+    while *at < s.len && s[*at] == ' ' { *at += 1; }
+    let from = *at; while *at < s.len && s[*at] != ' ' { *at += 1; }
+    var ok = false; let v = parse_int(s[from..*at], &ok); return ok ? v : 0;
+}
+fn load() {
+    let t = kept_read("candle", "settings.txt"); let nl = str_find_char(t, 10, 0);
+    if nl > 0 {
+        let l = t[..nl]; var i = 0;
+        _phase = max(0, min(number(l, &i), 2)); _way = max(0, min(number(l, &i), 3)); _own_work = max(1, min(number(l, &i), 180)); _own_rest = max(1, min(number(l, &i), 60));
+        _end = number(l, &i); _left = max(1, min(number(l, &i), 540 * 60)); _on = number(l, &i) == 1; _row = max(0, number(l, &i)) % 4; _what.set(str_trim(t[nl + 1..]));
+        if _on && _end - ui_now() > minutes(_phase) * 60 { _on = false; _left = minutes(_phase) * 60; }      // the clock was turned back
+    } else { _left = minutes(0) * 60; }
+    free(t);
+    let d = kept_read("candle", "days.txt"); var a = 0;  // kept: the words are pieces of it
+    while a < d.len {
+        var b = str_find_char(d, 10, a); if b < 0 { b = d.len; }
+        let l = d[a..b]; a = b + 1; var i = 0; let day = number(l, &i); let m = number(l, &i);
+        if day > 0 && m > 0 { _done.push(Burned { day: day, minutes: m, what: str_trim(l[min(i, l.len)..]) }); }
+    }
+}
+fn next_phase(burned: bool) {                            // what comes after this one; it waits to be lit
+    if _phase == Phase.Work {
+        if burned { _done.push(Burned { day: ui_now() / 86400, minutes: minutes(0), what: str_dup(str_trim(_what.text())) }); while _done.len > 2000 { _done.remove(0); } keep_days(); _row++; }
+        _phase = burned && _row % 4 == 0 && _row > 0 ? Phase.Long : Phase.Rest; if _phase == Phase.Long { _row = 0; }
+    } else { _phase = Phase.Work; }
+    _on = false; _left = minutes(_phase) * 60; keep();
+}
+fn light() {
+    if _on { _left = left(); _on = false; } else { _end = ui_now() + _left; _on = true; }
+    keep();
+}
+var _bell: i32 = -1; var _rung: i32;
+fn ring() {                                              // a bell: a low tone and two that fade sooner
+    if _bell < 0 { _bell = pcm_open(22050, 1); if _bell < 0 { return; } }
+    let n = 22050 * 2; let d = new [n]i16; let hz: [3]f64 = [523.3, 1046.5, 1569.8];
+    for i in 0..n { let t = i / 22050.0; var v = 0.0; for k in 0..3 { v += wave_of(hz[k] * t) * fade(t * (1.6 + k * 1.7)) * (0.5 - k * 0.13); } d[i] = (v * 15000) as i32; }
+    pcm_write(_bell, slice_of(d.ptr as *u8, n * 2)); free(d); _rung = time_ms();
+}
+fn wave_of(turns: f64) -> f64 { let x = turns - floor(turns); let y = x < 0.5 ? x * 4 - 1 : 3 - x * 4; return y * (1.5 - 0.5 * y * y); }      // close to a sine
+fn fade(x: f64) -> f64 { let a = max(0.0, 1.0 - x / 8); let b = a * a; let c = b * b; return c * c; }      // about e to the -x
+
+// ---- the candle ------------------------------------------------------------------------------------------------
+fn chance(n: i32) -> i32 { _seed = _seed * 1664525 + 1013904223; return (_seed >> 8) as i32 % n; }
+var _lean: f64; var _tall: f64 = 1.0;
+fn draw_candle(cx: i32, foot: i32, tall: i32, wide: i32, part: f64, burns: bool) {
+    let g = &_ui.g; let h = max(10, (tall * part) as i32); let top = foot - h; let x = cx - wide / 2;
+    let wax = hexc(0xFFF1D6); let shade = hexc(0xE3CDA4);
+    if burns { for i in 0..5 { g.disc(cx as f64, top - 26.0, wide * (0.9 + i * 0.28), 0x0A4FA8FF); } }
+    g.round(cx - wide * 9 / 10, foot - 6, wide * 18 / 10, 14, 7, hexc(0x8A5A3C)); g.round(cx - wide * 9 / 10 + 4, foot - 5, wide * 18 / 10 - 8, 3, 1, hexc(0xB98050));
+    g.round(x, top, wide, h, min(8, h / 2), shade); g.round(x, top, wide * 3 / 4, h, min(8, h / 2), wax);
+    if h > 40 { g.round(x - 3, top + 3, 11, min(h - 16, 34), 5, wax); g.round(x + wide - 14, top + 2, 9, min(h - 20, 22), 4, shade); }      // drops that ran down
+    g.round(x + 3, top + 2, wide - 6, 5, 2, burns ? hexc(0xFFE0A0) : hexc(0xF3E2C0));
+    g.line(cx as f64, top + 3.0, cx + 0.6, top - 8.0, 2.4, hexc(0x4A3B30));
+    if burns {
+        _lean = _lean * 0.8 + (chance(100) - 50) * 0.012; _tall = _tall * 0.8 + (0.86 + chance(30) * 0.01) * 0.2;
+        for i in 0..14 { let t = i / 13.0; let r = (1.0 - t) * (3.0 + 16 * t) * 1.05 + 0.8; g.disc(cx + _lean * t * t * 14, top - 10.0 - t * 34 * _tall, r, mix(hexc(0xF08A24), hexc(0xFFC04A), (t * 256) as i32)); }
+        for i in 0..8 { let t = i / 7.0; g.disc(cx + _lean * t * t * 7, top - 9.0 - t * 17 * _tall, (1.0 - t) * (2.0 + 9 * t) + 0.8, hexc(0xFFF4C4)); }
+    } else if part < 1 { g.disc(cx + 0.6, top - 9.0, 1.8, hexc(0xD9772B)); }
+}
+
+fn time_words(sb: *StrBuf, s: i32) { if s >= 3600 { format(sb, s / 3600, ":"); fmt_pad(sb, s / 60 % 60, 2, '0'); } else { sb.add_int(s / 60); } sb.add(":"); fmt_pad(sb, s % 60, 2, '0'); }
+fn main(args: []str) -> i32 {
+    var room: [2]i32; sys(48, &room); let ui = ui_open("Candle hours", min(600, room[0] - 4), min(470, room[1] - 34), WinFlag.Resizable | WinFlag.Centred);
+    _ui = ui; load(); let small = font(13, 0); let mid = font(18, Face.Bold); var own = false; let born = time_ms();
+    if _on && left() == 0 { next_phase(true); }          // it burned down while nobody was looking
+    while ui.next_in(_on ? 90 : -1) {
+        if _on && left() == 0 {
+            let was = _phase; next_phase(true); ring();
+            notify(was == Phase.Work ? _phase == Phase.Long ? "The candle has burned down\nFour of them: now a long break." : "The candle has burned down\nNow a break." : "The break is over\nShall we light the next one?");
+        }
+        var sb: StrBuf; time_words(&sb, left()); let clock = sb.str(); var head: StrBuf; format(&head, _on ? clock : "Candle hours", _on ? _phase == Phase.Work ? " to go" : " of break" : ""); ui.title(head.str()); head.free();
+        ui.clear(); let g = &ui.g; let W = ui.w; let low = ui.h < 400; let shelf = ui.h - (low ? 0 : 118); let cw = min(200, W * 34 / 100); var act = 0;
+        if ui.focus == 0 { if ui.key() == ' ' { act = 1; } else if ui.key() == 's' { act = 2; } }
+        // the candle, on a dark wall so that it shines in light themes as well
+        g.gradient(0, 0, cw, shelf, hexc(0x2B2140), hexc(0x4A3350)); let whole = minutes(_phase) * 60; let part = _phase == Phase.Work ? left() as f64 / max(whole, 1) : 1.0 - left() as f64 / max(whole, 1);
+        draw_candle(cw / 2, shelf - 30, shelf - 120, 46, max(0.04, min(part, 1.0)), _on && _phase == Phase.Work);
+        // the time
+        let x = cw + 22; let w = W - x - 20; var y = low ? 10 : 22; let say = _phase == Phase.Work ? _on ? "Work until it is down" : _left < whole ? "It waits for you" : "Ready when you are" : _phase == Phase.Rest ? "A break: look out of the window" : "A long break: go outside";
+        ui.label_in(rect(x, y, w, 24), say, mid, C_INK, 0); y += low ? 24 : 32; ui.label_in(rect(x, y, w, 64), clock, font(60, Face.Bold), _on ? C_ACCENT_DARK : C_INK, 0); y += low ? 68 : 80; sb.free();
+        ui.label_in(rect(x, y, w, 18), "What is it for?", small, C_DIM, 0); if ui.field(rect(x, y + 20, w, 32), &_what, "A chapter, a letter, the dishes…") { ui.focus = 0; } if ui.ev.kind == Ev.KeyDown { keep(); } y += 64;
+        let bw = min(142, w - 78); if ui.button_is(rect(x, y, bw, 36), _on ? "Pause" : _phase == Phase.Work ? _left < whole ? "Light it again" : "Light it" : "Begin the break", true, true) { act = 1; }
+        if ui.button(rect(x + bw + 8, y, min(80, w - bw - 8), 36), "Skip") { act = 2; } y += 50;
+        if ui.tabs(rect(x, y, w, 30), w > 270 ? "25 + 5|50 + 10|15 + 3|My own" : "25|50|15|Own", &_way) { _on = false; _left = minutes(_phase) * 60; keep(); }
+        y += 40;
+        if _way == 3 && y + 26 < shelf {                 // how long, in minutes
+            for k in 0..2 { let v = k == 0 ? &_own_work : &_own_rest; let bx = x + k * (w / 2); var s: StrBuf; format(&s, *v, k == 0 ? " work" : " rest"); if ui.slider(rect(bx, y, w / 2 - 84, 24), v, 1, k == 0 ? 90 : 30) && !_on { _left = minutes(_phase) * 60; own = true; } ui.label_in(rect(bx + w / 2 - 80, y, 76, 24), s.str(), small, C_INK, 0); s.free(); }
+            if own && !ui.down { own = false; keep(); }
+        }
+        // the shelf: today's candles, and the last seven days
+        if !low {
+            g.fill(0, shelf, W, 118, C_PANEL); g.fill(0, shelf, W, 6, hexc(0x8A5A3C)); let today = ui_now() / 86400; var n = 0; var sum = 0; var days: [7]i32; var most = 60;
+            for &b in _done.items() { if b.day == today { n++; sum += b.minutes; } if today - b.day >= 0 && today - b.day < 7 { days[6 - (today - b.day)] += b.minutes; } } for d in days { most = max(most, d); }
+            let bars = W >= 520 ? 190 : 0; let room2 = W - 40 - bars; let each = min(26, room2 / max(n, 1)); var k = 0; var under = "";
+            for &b in _done.items() { if b.day == today { let bx = 20 + k * each; let h = max(12, min(44, b.minutes * 8 / 10)); let r = rect(bx, shelf + 70 - h, 16, h); g.round(r.x, r.y, r.w, r.h, 3, hexc(0xE3CDA4)); g.round(r.x, r.y, 11, r.h, 3, hexc(0xFFF1D6)); g.line(bx + 8.0, r.y + 1.0, bx + 8.0, r.y - 5.0, 1.4, hexc(0x8A6A50)); g.fill(bx - 2, shelf + 70, 20, 2, C_LINE); if ui.zone(900 + k, rect(bx, shelf + 10, each, 64)) && b.what.len > 0 { under = b.what; } k++; } }
+            var t: StrBuf; if n == 0 { t.add("Today's candles will stand here"); } else if under.len > 0 { t.add(under); } else { format(&t, n, n == 1 ? " candle today, " : " candles today, ", sum, " minutes"); } ui.label_in(rect(20, shelf + 80, room2, 26), t.str(), ui.fnt, C_DIM, 0); t.free();
+            if bars > 0 { for i in 0..7 { let bx = W - bars + 4 + i * 24; let h = days[i] * 56 / most; g.round(bx, shelf + 78 - max(h, 2), 16, max(h, 2), 2, i == 6 ? C_ACCENT : C_DIM); ui.label_in(rect(bx - 4, shelf + 84, 24, 18), ui_part("Mo|Tu|We|Th|Fr|Sa|Su", (today - 6 + i + 3) % 7), small, C_DIM, 1); } }
+        }
+        ui.done();
+        if act == 1 { light(); ui.again = true; } else if act == 2 { next_phase(false); ui.again = true; }
+        if _bell >= 0 && time_ms() - _rung > 3000 { pcm_stop(_bell, true); _bell = -1; }
+    }
+    keep(); return 0;
+}

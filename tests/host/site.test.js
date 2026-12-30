@@ -9,8 +9,8 @@ function page(n) { return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<title>' +
 
 function files() {
   var f = S.site(page('one')), t = f['index.html'].toString(), m = JSON.parse(f['manifest.webmanifest']), again = false, real;
-  check('the page keeps all it had', t.replace(/<link id="site-[^\n]*\n/g, '').replace(/<script id="site-worker">[^]*?<\/script>\n/, '') === page('one'));
-  check('what was put in is in its head, once', (t.match(/id="site-/g) || []).length === 3 && t.indexOf('id="site-worker"') < t.indexOf('</head>'));
+  check('the page keeps all it had', t.replace(/<(link|meta) id="site-[^\n]*\n/g, '').replace(/<script id="site-worker">[^]*?<\/script>\n/, '') === page('one'));
+  check('what was put in is in its head, once', (t.match(/id="site-/g) || []).length === 4 && t.indexOf('id="site-worker"') < t.indexOf('</head>'));
   check('the worker knows its page', f['sw.js'].toString().indexOf("'" + crypto.createHash('sha256').update(f['index.html']).digest('hex') + "'") > 0 && f['sw.js'].toString().indexOf('@HASH@') < 0);
   check('all paths are relative', [m.start_url, m.scope].concat(m.icons.map(function (i) { return i.src; })).every(function (p) { return !/^\/|:/.test(p); }) && !/(href|src)="(\/|https?:)/.test(t));
   check('icons of every kind', ['any', 'maskable'].every(function (p) { return [192, 512].every(function (n) { return m.icons.some(function (i) { return i.purpose === p && i.sizes === n + 'x' + n; }); }); }));

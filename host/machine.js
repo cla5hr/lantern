@@ -9,6 +9,7 @@
 //   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
 //   link {base: address for links, file: from link.js or null, ask(what)} = the file in the page's address
 //   wire: from wire.js or null = the other Lantern
+//   store: from store.js or null = the way to the list of the Store and its packages
 //   onCarry(what) = the user would like to do something with the whole computer (host/carry.js), carry() what can be done
 //   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
 var isa = require('./isa.js'), freeze = require('./freeze.js');
@@ -56,7 +57,7 @@ function Machine(opts) {
   this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
-  this.wireNews = []; this.wireGot = 0; this.wireAt = 0; this.called = 0;
+  this.wireNews = []; this.wireGot = 0; this.wireAt = 0; this.called = 0; this.shopped = 0;
   this.watch = null; this.fbw = this.fbh = 0; this.page = -1; this.px = this.py = -1; this.shape = 0;      // for host/show.js: who wants to know when something is on the screen; size of the picture; the pointer
   this.join(opts.wire);
   this.cpu.reset(CODE + opts.kernel.entry);
@@ -118,6 +119,7 @@ P.portIn = function (p) {
     case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
     case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: return this.wireIn(p);
     case 0xc8: return this.called;
+    case 0xd0: case 0xd1: case 0xd2: case 0xd3: c = this.o.store; return !c || this.helped() ? 0 : p === 0xd0 ? c.state() : p === 0xd1 ? c.have() : p === 0xd2 ? c.all() : this.shopped;
     case 0xc0: case 0xc1: case 0xc3: return this.o.carry && !this.helped() ? this.o.carry(p - 0xc0) | 0 : 0;
   }
   return 0;
@@ -190,6 +192,7 @@ P.portOut = function (p, v) {
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba: this.wireOut(p, v); return;
     case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: this.callOut(p, v); return;
+    case 0xd0: case 0xd1: case 0xd3: this.storeOut(p, v); return;
     case 0xc0: if (this.o.onCarry && !this.helped()) this.o.onCarry(v); return;
     case 0xc2: if (this.pools.length < 4) this.pools.push(v); return;
     case 0x93: // places on the screen that are keys for fingers
@@ -283,6 +286,13 @@ P.screenOut = function (p, a) {
   } else if (x === 0) { s.stop(); r = 0; } else if (x === 1) { r = s.show(y); if (r === -1) r = -12; else if (r < 0) r = -10; }
   else if (x === 2 || x === 3) r = s.look(y, x === 2) ? 0 : -10; else if (x === 4 || x === 5) r = s.ask(y, x === 4) ? 0 : -10; else if (x === 6) r = s.hand(y, d[a + 2], d[a + 3], d[a + 4], d[a + 5]) ? 0 : -12;
   this.called = r;
+};
+// The Store (host/store.js): 0xD0 {what, ptr, len of a name}: asks; 0xD1 {ptr, position, len}: a part of what came; 0xD3 {ptr, len of a name, ptr, len}: a package to try in a machine of its own.
+P.storeOut = function (p, v) {
+  var s = this.o.store, a = (v - B) >> 2, d = this.cpu.M32; this.shopped = 0; if (!s || this.helped()) return;
+  if (p === 0xd1) { if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], s.part(d[a + 1], Math.min(d[a + 2], 1 << 24))); return; }
+  if (p === 0xd0) this.shopped = s.ask(d[a], new TextDecoder().decode(this.bytes(d[a + 1], Math.min(d[a + 2], 40)))) ? 1 : 0;
+  else this.shopped = s.test(new TextDecoder().decode(this.bytes(d[a], Math.min(d[a + 1], 60))), new Uint8Array(this.bytes(d[a + 2], d[a + 3]))) ? 1 : 0;
 };
 P.setClip = function (bytes) { this.clip = bytes; this.send(7, 0, 0, 0); };
 P.resize = function (w, h) { this.width = w; this.height = h; this.send(8, w, h, 0); };

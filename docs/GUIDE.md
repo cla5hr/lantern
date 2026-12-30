@@ -19,6 +19,7 @@ requests by itself.
 | JavaScript engine | Flit | `flit/` | Tallow |
 | Built-in internet | | `web/`, `host/sites.js` | HTML |
 | Helper for live web sites and for games of your own | | `relay/` | JavaScript (Node) |
+| The Store and its shelf | | `apps/store/`, `host/store.js`, `lib/pack.tlw`, `lib/shelf.tlw`, `store/`, `tools/store.js` | Tallow, Python, JavaScript |
 | The app for phones | | `phone/`, `host/app.js`, `tools/site.js`, `tools/apk.js` | JavaScript, Android's assembly language |
 
 ## Use it
@@ -29,7 +30,7 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * The lantern at the bottom left opens the launcher, and so does Ctrl+Space; type to find programs, files, settings, words inside your texts, pages of the built-in internet, or the answer to a sum.
   Small mistakes in typing are forgiven. On the bare desktop you can simply start to type.
 * `help` in the terminal lists the commands.
-* Eighteen programs and twelve games are there, and Laurels, which keeps the results of the games.
+* Nineteen programs and twelve games are there, and Laurels, which keeps the results of the games.
 * **Write a program on the machine itself:** `tlw new party` in the terminal makes one with a window; open it in the editor and press F5.
   The tutorial is at `almanac.example/tutorial.html` in Moth.
 * **Linux in a window:** open Burrow (typing "linux" finds it) and do what its first page says; see [below](#linux).
@@ -41,6 +42,10 @@ address: a copy of the page opened from somewhere else starts with an empty disk
 * Drop files from your computer on the window to bring them in; `give` in the terminal, or the menu in Files, takes them out again.
 * **Send a program to a friend:** "Share as a link…" in the Editor (menu File) or in Files (right click), or `share party.tlw` in the terminal. The link is then
   on the clipboard. The whole file is inside it, so nothing is uploaded and nobody needs an account; for the same reason it can't be taken back. Texts, pictures and tunes work as well.
+* **More programs:** open the Store. On the web site, in the Android app and with the helper it asks for its list when you open it, and for a program when you press "Get". A page that was opened as a file has no way out; there, and everywhere else, drop a package
+  (`NAME.pack`) on the window. What you got stands in the launcher; "Yours" in the Store removes it again and asks whether what it kept goes, too.
+* **Give your own to others:** "Make a package…" in the Editor or in Files asks for a name, a few words and a picture, and makes one file, or a link if it is small. To put it on the shelf for everybody, see [store/README.md](../store/README.md).
+* **A package from somebody else** is shown first, with its text. "Try it in a visit" runs it in an empty Lantern of its own while yours sleeps; "Keep it…" puts it into yours.
 * **Open such a link,** and you are a visitor: a strip at the top of the page says so. The Lantern below it is an empty one, not yours. You can read what was sent, run it, and
   "Keep the file" puts it into Downloads in your own Lantern. Nothing is started unless you say so.
 * **Join a friend's Lantern:** open Tin Can and choose "Invite somebody in the same house" (you share one Wi-Fi) or "somewhere else". You get a link; send it by mail or chat. Your friend
@@ -112,6 +117,7 @@ node tools/tlw.js run FILE.tlw                                # runs one Tallow 
 node tools/cc.js run FILE.c                                   # the same for one C program
 node tools/togo.js                                            # makes build/lantern-to-go/, a folder to take to another computer
 node tools/site.js                                            # makes build/site/, the web site that can be installed as an app
+node tools/store.js check                                     # checks the programs in store/, which site.js puts beside the page
 node tools/apk.js                                             # makes build/lantern.apk, the app for Android, with a key for tests
 ```
 
@@ -237,6 +243,7 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
   through nearly every chat program, the example programs take 300 to 2,200. Beyond 8,000 many programs cut them; Lantern says how long a link is, and says so when one arrives cut. A
   program that imports files of your own does not run at a friend's.
 * **A visit protects your Lantern, a kept program does not.** What you keep and then start in your own Lantern can reach all files there, like every program. Read it first, or know whom it comes from.
+* **The Store has no walls either.** A program from it can do what every program can: read and change all your files. On the list is only what somebody has read, and that is all the safety there is; a package from elsewhere had nobody but you. The check sums on the list find damage, not a web site in wrong hands.
 * **Not every network lets two browsers join.** Many company and mobile networks don't, and Lantern has no server that could step in; after 40 seconds Tin Can says so. In the same house both have to be on the same
   Wi-Fi, and guest networks often keep their devices apart. Each invitation is good for one friend and one time, and shouldn't wait too long: Firefox gives up after a while and then shows a new code.
 * **Who joins learns your address,** as every web site does, and the invitation contains it. "Somewhere else" also lets your browser ask a server of Google and one of Cloudflare how that address looks

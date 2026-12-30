@@ -1,0 +1,167 @@
+// What the Store knows and does: its list, what is on its way, what is being set up, the package from somebody else. Drawing is in main.tlw.
+import "lib/ui_pict.tlw";
+import "lib/shelf.tlw";
+
+enum Way { None, Open, Test = 2 }
+var pane: *Ui;
+var offers: Offers; var offers_old: bool;                // offers_old: from the disk, not asked for today
+var got: Vec<*Got>;                                      // what is there already
+var said: str; var said_bad: bool;                       // the line at the bottom
+var visiting: bool;                                      // this machine is one for visitors
+struct Work { id: str, name: str, kind: i32, tried: bool }       // kind: 0 nothing, 1 the list is on its way, 2 a package is, 3 it is set up, 4 it is tried in a visit
+var work: Work; var queue: Vec<str>;                    // ids that come after it
+var _make: Making; var shop_pack: Pack; var _asked: i32;
+var guest: Pack; var guest_bytes: []u8; var guest_name: str; var guest_why: str; var guest_there: bool; var guest_done: bool;      // the package that the user opened
+
+fn say(s: str) { said = s; said_bad = false; }
+fn complain(s: str) { said = s; said_bad = true; }
+fn can(way: i32) -> bool { var i: StoreInfo; store_state(&i); return (i.is & way) != 0; }
+fn offer_of(id: str) -> *Offer { for &o in offers.items.items() { if o.about.id == id { return o; } } return null; }
+fn got_of(id: str) -> *Got { for g in got.items() { if g.id == id { return g; } } return null; }
+fn newer(g: *Got) -> bool { let o = g.store ? offer_of(g.id) : null; return o != null && !o.about.newer && o.about.version > g.about.version; }      // one from somebody else is never replaced without a question
+fn look_shelf() { shelf_free(&got); shelf_list(&got); }
+fn working() -> bool { return work.kind != 0; }
+fn waits(id: str) -> bool { for q in queue.items() { if q == id { return true; } } return false; }
+
+// ---- the list -------------------------------------------------------------------------------------------
+fn old_list() {                                          // the one from last time, so that there is something to look at
+    let d = kept_read("store", "list"); if d.len == 0 { free(d); return; }
+    list_drop(&offers); if list_open(d, &offers).len == 0 { offers_old = true; } free(d);
+}
+fn ask_list() {
+    if working() || visiting { return; }
+    if store_ask(StoreDo.List, "") < 0 { return; }
+    work = Work { kind: 1 }; _asked = time_ms(); say("");
+}
+fn why_not(w: i32) -> str {
+    return w == StoreWhy.Gone ? "It is not there any more. Look again in a little while: the shelf may be changing just now." : w == StoreWhy.Large ? "More came than there should be, so it was thrown away."
+        : w == StoreWhy.Cut ? "The line broke in the middle. Nothing of it was kept; try again." : w == StoreWhy.Slow ? "Nothing came for half a minute. Try again later." : w == StoreWhy.Odd ? "Something else answered than the Store. In a hotel or a train the network sometimes wants you to sign in first." : "There is no way to it at the moment. Is this device connected to the internet?";
+}
+fn _bytes() -> []u8 { var i: StoreInfo; store_state(&i); let d = new [i.have]u8; let n = store_read(0, d); return d[..max(n, 0)]; }
+
+// ---- getting ------------------------------------------------------------------------------------------------
+fn get(o: *Offer) {                                      // the package of one from the list; the next ones wait
+    if o.about.newer { complain("It needs a newer Lantern. Load the page again to get the newest."); return; }
+    if working() { if work.id != o.about.id && !waits(o.about.id) { queue.push(str_dup(o.about.id)); } return; }
+    var sb: StrBuf; format(&sb, o.about.id, "-", o.about.version); let r = store_ask(StoreDo.Package, sb.str()); sb.free();
+    if r < 0 { complain("From here there is no way to the Store's shelf."); return; }
+    work = Work { kind: 2, id: str_dup(o.about.id), name: str_dup(o.about.name) }; say("");
+}
+fn _over() {                                             // the next one, if one waits
+    if work.id.len > 0 { free(work.id); } if work.name.len > 0 { free(work.name); } work = Work {};
+    if shop_pack.files.len > 0 { shop_pack.drop(); } shop_pack = Pack {};
+    while queue.len > 0 && !working() { let id = queue.remove(0); let o = offer_of(id); if o != null { let s = said; let b = said_bad; get(o); if s.len > 0 && b { complain(s); } } free(id); }
+}
+fn stop_work() { for q in queue.items() { free(q); } queue.clear(); if work.kind == 1 || work.kind == 2 { store_ask(StoreDo.Nothing, ""); } if work.kind == 3 { make_stop(&_make); } say(""); _over(); }
+fn _set(d: []u8, store: bool, sum: str) {                // shop_pack is open: makes the program out of it
+    let r = make_start(&_make, &shop_pack, store, sum); work.kind = 3;
+    if r != 0 { _made_it(); }
+}
+fn _made_it() {
+    told.clear();
+    forget_pictures(); if _make.state == 1 { format(&told, "“", work.name, "” is here. You find it in the launcher, too."); say(told.str()); guest_done = guest_there && guest.about.id == work.id; }
+    else { format(&told, "“", work.name, "” could not be set up. ", _make.why); let k = str_find_char(_make.said.str(), 10, 0); if k > 0 { format(&told, " ", _make.said.str()[..min(k, 160)]); } complain(told.str()); }
+    look_shelf(); _over();
+}
+fn size_words(n: i32) -> str { var sb: StrBuf; ui_size(&sb, n); return sb.str(); }
+var told: StrBuf;                                 // what `said` shows when it is put together
+fn part_done() -> i32 { var i: StoreInfo; store_state(&i); let o = work.kind == 2 ? offer_of(work.id) : null; let all = o != null ? o.bytes : i.all; return work.kind == 3 ? 95 : all > 0 ? min(90, (i.have as f64 * 90 / all) as i32) : 0; }
+// Looks how far things are. Called with every frame; true if something changed.
+fn look_on() -> bool {
+    if work.kind == 0 { return false; }
+    if work.kind == 3 { if make_go(&_make) != 0 { _made_it(); return true; } pane.soon(60); return false; }
+    var i: StoreInfo; let is = store_state(&i);
+    if work.kind == 4 {
+        if i.tried == TriedIs.Busy { pane.soon(200); return false; }
+        work.kind = 0; if i.tried == TriedIs.Keep { keep_guest(); } else if i.tried == TriedIs.Back { say("You are back in your own Lantern. Nothing of the visit is left."); } else { complain("It could not be tried just now. Close some windows and try again."); }
+        return true;
+    }
+    if is & StoreIs.Busy { pane.soon(100); return false; }
+    if is & StoreIs.Failed {
+        let list = work.kind == 1; told.clear(); if !list { format(&told, "“", work.name, "” did not come. "); } told.add(why_not(i.why)); complain(told.str()); _over(); return true;
+    }
+    if (is & StoreIs.Here) == 0 { _over(); return true; }
+    let d = _bytes(); store_ask(StoreDo.Nothing, "");
+    if work.kind == 1 {
+        var l: Offers; let why = list_open(d, &l);
+        if why.len > 0 { complain(why); } else { forget_pictures(); list_drop(&offers); offers = l; offers_old = false; kept_write("store", "list", d); if l.items.len == 0 { complain("The list is empty."); } }
+        free(d); _over(); return true;
+    }
+    let o = offer_of(work.id); let sum = sha256(d); var why = "";
+    if o == null { why = "It is not on the list any more."; }
+    else if d.len != o.bytes || sum != o.sum { why = "What came is not what the list says, so it was thrown away. Load the list again; if it stays like that, something is wrong on the way."; }
+    else { why = pack_open(d, &shop_pack); if why.len == 0 && (shop_pack.about.id != work.id || shop_pack.about.version != o.about.version) { why = "There is another program in it than the list says."; } }
+    if why.len > 0 { told.clear(); format(&told, "“", work.name, "” was not set up. ", why); complain(told.str()); _over(); } else { _set(d, true, sum); }
+    free(d); free(sum); return true;
+}
+
+// ---- a package that the user brought along ---------------------------------------------------------------------
+fn guest_drop() { forget_pictures(); if guest.files.len > 0 { guest.drop(); } guest = Pack {}; if guest_bytes.len > 0 { free(guest_bytes); } guest_bytes = null; guest_why = ""; guest_there = false; guest_done = false; if guest_name.len > 0 { free(guest_name); guest_name = ""; } }
+fn guest_open(path: str) {
+    guest_drop(); guest_there = true; guest_name = str_dup(ui_path_name(path));
+    var st: Stat; let r = file_stat(path, &st);
+    if r < 0 || st.kind != 1 { guest_why = r < 0 ? ui_error(r) : "That is a folder."; return; }
+    if st.size > PACK_MOST { guest_why = "It is too large for a package."; return; }
+    var err = 0; guest_bytes = file_read(path, &err); if err < 0 { guest_why = ui_error(err); return; }
+    guest_why = pack_open(guest_bytes, &guest);
+}
+fn try_guest() {
+    if working() || guest_why.len > 0 { return; }
+    var sb: StrBuf; format(&sb, guest.about.id, ".pack"); let r = store_try(sb.str(), guest_bytes); sb.free();
+    if r < 0 { complain("It could not be tried just now. Press the button once more."); return; }
+    work = Work { kind: 4 }; say("");
+}
+fn keep_guest() {                                        // the user has said yes
+    if working() || pack_open(guest_bytes, &shop_pack).len > 0 { return; }
+    work = Work { id: str_dup(guest.about.id), name: str_dup(guest.about.name) };
+    let sum = sha256(guest_bytes); _set(guest_bytes, false, sum); free(sum);
+}
+// Puts the texts of a program somewhere where nothing happens to the program when they are changed, and shows them.
+fn _show_text(id: str, python: bool, many: bool) {
+    var sb: StrBuf; format(&sb, "/tmp/", id); if many { ui_run("files", sb.str()); }
+    format(&sb, python ? "/main.py" : "/main.tlw"); let r = ui_run("editor", sb.str()); if r < 0 { complain(ui_error(r)); } sb.free();
+}
+fn read_guest() {
+    let dir = str_cat("/tmp/", guest.about.id); tree_delete(dir); file_mkdir(dir);
+    for &f in guest.files.items() { let p = ui_path_join(dir, f.name); let k = str_find_char(f.name, '/', 0); if k > 0 { file_mkdir(p[..dir.len + 1 + k]); } let r = file_write(p, f.data); if r < 0 { complain(ui_error(r)); } free(p); }
+    _show_text(guest.about.id, guest.python, guest.files.len > 3); free(dir);
+}
+fn _copy(from: str, to: str, n: *i32) {
+    var v: Vec<DirEntry>; file_mkdir(to); dir_list(from, &v);
+    for &e in v.items() { let a = ui_path_join(from, e.name); let b = ui_path_join(to, e.name); if e.dir { _copy(a, b, n); } else if !str_ends(e.name, ".lx") && e.name != "got.txt" { let d = file_read(a, null); file_write(b, d); free(d); *n += 1; } free(a); free(b); }
+    dir_free(&v);
+}
+fn read_got(g: *Got) { let a = shelf_at(g.id, ""); let b = str_cat("/tmp/", g.id); var n = 0; tree_delete(b); _copy(a, b, &n); _show_text(g.id, g.python, n > 3); free(a); free(b); }
+
+// ---- pictures -------------------------------------------------------------------------------------------------------
+struct Shot { id: str, w: i32, s: Surface, bad: bool }
+var _shots: Vec<Shot>; var _drawn: bool;                 // _drawn: one was unpacked in this frame; the next one comes in the next
+fn forget_pictures() { for &x in _shots.items() { free(x.id); if x.s.px != null { free(x.s.px); } } _shots.clear(); }
+fn _picture_of(id: str, own: *bool) -> []u8 {            // own: the caller frees it
+    if guest_there && id == "*" { return guest.get("picture.png"); }
+    let o = offer_of(id); if o != null && o.picture.len > 0 { return o.picture; }
+    let p = shelf_at(id, "picture.png"); let d = file_read(p, null); free(p); *own = true; return d;
+}
+fn shrink(s: *Surface, w: i32, h: i32) -> Surface {     // each dot is the middle of those that it stands for
+    let o = pict_new(w, h);
+    for y in 0..h {
+        let y0 = y * s.h / h; let y1 = max(y0 + 1, (y + 1) * s.h / h);
+        for x in 0..w {
+            let x0 = x * s.w / w; let x1 = max(x0 + 1, (x + 1) * s.w / w); var a: u32 = 0; var b: u32 = 0; var c: u32 = 0;
+            for j in y0..y1 { let p = s.px + j * s.stride; for i in x0..x1 { let v = p[i]; a += v & 255; b += v >> 8 & 255; c += v >> 16 & 255; } }
+            let n = ((x1 - x0) * (y1 - y0)) as u32; *(o.px + y * w + x) = 0xFF000000 | c / n << 16 | b / n << 8 | a / n;
+        }
+    }
+    return o;
+}
+// The picture of a program, w dots wide; null: there is none, or it comes with one of the next frames.
+fn picture(id: str, w: i32) -> *Surface {
+    for &x in _shots.items() { if x.w == w && x.id == id { return x.bad ? null : &x.s; } }
+    if _drawn { pane.soon(1); return null; }
+    _drawn = true; if _shots.len > 80 { forget_pictures(); }
+    var x = Shot { id: str_dup(id), w: w, bad: true }; var s: Surface; var own = false; let d = _picture_of(id, &own);
+    if d.len > 0 && d.len <= 300000 && pict_decode(d, &s) { if s.w >= 16 && s.h >= 16 && s.w <= 1600 && s.h <= 1200 && s.h <= s.w * 2 { x.s = shrink(&s, w, max(1, w * s.h / s.w)); x.bad = false; } free(s.px); }
+    if own { free(d); }
+    _shots.push(x); pane.soon(1); return x.bad ? null : &_shots.last().s;
+}
+fn new_frame() { _drawn = false; }

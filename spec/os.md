@@ -105,6 +105,11 @@ page call that person. 0xCB W address of `{what, a, and for Hand kind, three num
 before is on the shelf, 64 this one is on a visit, 128 something is under way, 256 the browser keeps its disk. 0 = none of this. 0xC0 W: `CarryDo` | person << 8, a wish; the page asks the user. 0xC1 R: how much of what is under way is done, 0 to 100, or -1.
 0xC2 W, at the start, once for each of its lists of free memory: address of `{first address, pages, address of the lengths, address of the owners}`, so that the page needn't take what is unused. 0xC3 R: how many seconds it can be turned back.
 
+**The Store** (section 10). 0xD0 R: `StoreIs` | `StoreWhy` << 8 | `TriedIs` << 16. `StoreIs`: 1 there is a way to its shelf, 2 a package can be tried in a machine of its own, 4 something is on its way, 8 all of it is here, 16 it failed; `StoreWhy`: 1 no answer, 2 nothing is there,
+3 too much, 4 no proper answer, 5 only a part, 6 nothing for 30 seconds; `TriedIs`, how the last try ended: 1 it still runs, 2 the user went back, 3 the user wants to keep it, 4 it could not be tried. 0xD0 W: address of `{what, ptr, len}`: asks, `StoreDo`: 0 never mind, 1 the list, 2 the package with
+this name, as "ants-3". 0xD1 R: how many bytes came; W: address of `{ptr, position, len}`: copies a part of them there. 0xD2 R: how many it will be, 0 = nobody knows. 0xD3 W: address of `{ptr, len of a name, ptr, len}`: tries this package; R: 1 if the last wish at 0xD0 or 0xD3 was taken. In a visit,
+and while a friend's hands are on the machine, all of them read 0 and hear nothing. No address goes through these ports: where the shelf lies, only the page knows (`host/store.js`).
+
 ## 2. Program files (`.lx`)
 
 Header of eight u32: magic `WCK1` (0x314B4357), code bytes, data bytes, bss bytes, entry offset in
@@ -229,6 +234,10 @@ directory, -6 not a directory, -7 not empty, -8 read only, -9 too many, -10 clos
 | 103 | `wire_voice(who, out: *WireVoice)` | person 0–4, or -1 for oneself: `{flags (VoiceIs), level, volume, why (VoiceWhy)}` → the flags. Who asked once gets WIRE with x = -2 when it changes |
 | 104 | `wire_screen(what, a)` / `wire_hand(who, h: *WireHand)` | `ScreenDo`: 1 show the screen to the persons in the bits a (-1 all; only within 5 s after a click or a key) → how many, 0 stop that; both only for Tin Can; 2 look at the screen that person a shows, 3 leave it, 4 ask for mouse and keys there, 5 give them back. -12 = not now or not this program, -10 = nobody shows one there, or that Lantern can't. All of it ends with the program. 6: something that mouse or keys do over there: `{kind, a, b, c}` like the events of port 0x30, kinds 1 to 6 |
 | 105 | `wire_sight(who, s: *WireSight, to)` | how it stands with person 0–4 (`SightIs`), the size of the screen there, its pointer; with `to`: copies the part sx, sy, sw, sh of it, made as large as tw × th, there; only what is new, or all → the flags. Who asked once gets WIRE with x = -3 - person when something changes |
+| 110 | `store_ask(what, name)` | the Store asks for its list (1), a package (2, "ants-3"), or for nothing any more (0). One thing at a time → 0, or -10: there is no way |
+| 111 | `store_state(out: *StoreInfo)` | `{is (StoreIs), why (StoreWhy), tried (TriedIs), have, all}`: how it goes → `is`. There is no event for it: look again until it isn't Busy |
+| 112 | `store_read(at, buf)` | what came, from byte `at` → bytes |
+| 113 | `store_try(name, data)` | a package in a machine of its own (section 10), within 5 s after a click or a key. This machine sleeps meanwhile; then `tried` says how it ended |
 
 **Looking into a program** (`os/look.tlw` in the kernel, `lib/look.tlw` for programs, `bin/look.tlw` on the command line). One program may look into
 another that it has started itself, or that was started below it. Programs of the system disk may look into every program of the user, because there it
@@ -311,7 +320,8 @@ can still damage another program.
 tools, `/sys/web/**` built-in internet, `/sys/share/**`). `/home` is the user's disk and persists
 between visits. `/tmp` lives in memory. Files dropped on the page go to `/home/Downloads`, or to the folder shown in the
 window under the pointer. `/home/.settings` holds one `key=value` per line. The Daybook keeps `/home/Daybook/YYYY-MM-DD.txt`; the
-desktop says lines of today's page that begin with a time when it is that late.
+desktop says lines of today's page that begin with a time when it is that late. Programs from the Store lie in `/home/.programs`,
+what they keep in `/home/.kept` (section 10).
 
 At every start the kernel walks through the user's disk. If it is damaged it is put in order; files whose directory is lost go to `/home/Recovered` as "file N"
 and "folder N", and a message in the corner says so. `file_write` (`lib/sys.tlw`) writes a new file beside the old one, `.saving-PID`, and renames it, so that a full disk
@@ -444,3 +454,52 @@ translated code that lay there, and saves the disk in one transaction. What was 
 For a debugger that wants to go back to the moment before something, the engine is `require('./rewind.js').engine({now, room, every, later, stop})`: `follow(machine)`; `ran(r, ms)` after each `Machine.run`, or `now()` for a moment at once; `list()` gives the moments, oldest first, each
 `{at, when, pages, disk, state, picture}`, where `pages[n]` is page n of memory (4,096 bytes from 0x10000 + n × 4096) or null if it was free; `turn(i)` goes to one of them, `undo()` forward again. "The moment before X" is then the last i for which X can't yet be seen in `list()[i].pages`, a search that doesn't touch the
 machine: `turn(i)`, then on in small steps until X happens. Between two moments nothing is recorded, so the way from one to the next is only the same if no input, time or network came in. There is no function of that name yet.
+
+## 10. Packages and the Store
+
+**A package** (`NAME.pack`, at most 1,500,000 bytes, 4,000,000 unpacked, 64 files) is a zip archive with texts, pictures and tunes, and nothing else: `about.txt`, one `main.tlw` or one `main.py`, `picture.png` if it likes, and what the program needs. Names have 3 to 48 small letters,
+digits, `-`, `_` and dots, are at most one folder deep and end in `tlw py txt md json csv png glow tune`. A finished program (`.lx`) is refused: nobody could read what it does. The compiler of the machine makes it, so what runs is what can be read. Between, before and after its files the
+archive has nothing, and the two places where zip says the same thing have to agree. `about.txt`, 8,000 bytes at most:
+
+    id: ants                      2 to 20 small letters, digits and "-"; the name of its folder. The same id later is the same program
+    name: Anthill                 1 to 24 letters. Names of Lantern's own programs are refused
+    version: 1                    1 to 9999
+    group: Worlds                 Everyday, Learning, Music, Games or Worlds
+    by: The Lantern project       1 to 40
+    about: Watch a colony find its way, with nobody in charge          4 to 90
+    needs: 1.4                    the oldest Lantern that can run it. `const LANTERN` in `lib/pack.tlw` is this one: raise it with each release
+    words: ants colony nature     if it likes: the search finds these, too, up to 120
+    runs: window                  or terminal
+    draw: disc 8a5a3c 12 21 9     its icon, if it likes, on 24 × 24: "box COLOUR x y w h r", "disc COLOUR x y r", "line COLOUR x0 y0 x1 y1 width", "poly COLOUR x y x y x y …"; one line each, all together
+
+    and after an empty line the description, 20 to 1500 bytes.
+
+A line that nobody knows is a mistake, unless `needs` names a newer Lantern: then the program is shown, and that it needs a newer one. In names and lines, characters are refused that nobody sees or that turn the direction of writing around. The rules are written twice, in `lib/pack.tlw` for the machine and
+in `tools/store.js` for whoever builds the shelf; `tests/host/store.test.js` gives both the same thousands of damaged ones and compares what they say.
+
+**What was got** lies in `/home/.programs/ID/`: the files of the package, `ID.lx` for one in Tallow, and `got.txt`: `store` or `friend`, version, SHA-256 of the package. The desktop shows it in the launcher, and the search finds it. It is on the user's disk like every other file, so copies of the disk and frozen computers
+have it. A program keeps its own things in `/home/.kept/ID/` (`lib/kept.tlw`), games that use `lib/game.tlw` in `/home/.games/ID.txt`. *Getting:* everything goes into `.programs/.new-ID` and is compiled there. Only when that is whole, the old one moves to `.old-ID`, the new one to its place, and the old one is deleted. The desktop puts
+in order at the start what a power cut left: `.new-` goes away, `.old-` comes back if its place is empty. So there is the old one, or the new one, or none, never a half (`lib/shelf.tlw`; `tests/os/store_shelf.test.js` cuts the power at each write). *Removing* puts the folder into the wastebasket and asks whether what the program keeps goes, too.
+Files that it saved elsewhere, where the user said, stay. While it is compiled nothing of it runs; a compiler that needs more than two minutes is stopped.
+
+**The list** is such an archive, too: `list.txt` begins with `lantern-store 1 DAY`, then a line `ID VERSION BYTES SHA256` for each program; `ID.txt` is its `about.txt`, `ID.png` its picture. 4,000,000 bytes, 12,000,000 unpacked, 400 programs. A line that is wrong is left out and counted. The Store keeps the last good list
+(`/home/.kept/store/list`) and says of which day it is.
+
+**The way to it.** `tools/site.js` puts `store/list`, `store/ID-VERSION.pack` and a page for people beside the web site and marks the page (`<meta id="site-store">`). There the page asks with the browser's `fetch`: same address, no cookies, no referrer, redirections are failures. With the helper and in the Android app it goes over a line
+(ports 0x50) to `HOME` (`host/link.js`), TLS, port 443, and nowhere else. A plain file on a disk, a page without the mark, a visit and a computer inside a computer have no way. The machine can ask for two things, the list and a package that it names by id and version; it can't say an address. The list is
+asked for when the user opens the Store, a package after "Get". Nothing else is sent. Who runs the server sees what every server sees: that somebody's address asked for it.
+
+**Trying one.** A package that is not from the list is a stranger's. The Store shows what it says about itself and its text, and offers "Try it in a visit": the page freezes the user's machine (section 9), starts another in fresh memory with an empty disk and the rights of a visitor (section 7), and gives it the package as the file
+of that visit. The strip above the screen, outside of the machine, says so. "Back to my own" wakes the first one as it was. "Keep it…" asks once more, with a real click, and says that the program can then read and change all files; the first machine hears only "keep" and installs the bytes that it had itself, not anything the visit
+made. A link (section 7) with a package in it opens the same way.
+
+**What is promised, and what isn't.** Programs in Lantern have no walls between them (section 4). A program that was got or kept can do what every program can: read and change all of the user's files, and use the net where there is one. Nothing here changes that, and the Store says it on its front page. What stands between is people:
+on the list is only what somebody has read (`store/README.md`).
+
+| Who | can | can't |
+|---|---|---|
+| a hostile package | do anything that a program can, once the user keeps it; call itself *almost* like another one; have the id of a program that somebody else made, and so find what that one kept: the question before keeping it says that there is one already and whom it came from | run before "Try", "Keep" or "Get"; write outside of its folder while it is installed; hide a finished program or invisible letters; have the name of one of Lantern's own; fill the memory or the disk by unpacking; leave a half behind |
+| a hostile list | show wrong words and pictures, leave programs out, stay old | start anything; make the Store take a package whose sum is another one than the list says; replace a program without a click on "Get" or "Update" |
+| a hostile server, or whoever has the account of the web site | send another list *and* other packages that fit to it. The sums come from the same place as the packages, so they help against damage and half loads, not against this. The same server also sends the page itself, all of Lantern: who has it has everything anyway | reach a Lantern that doesn't open the Store; be sent more than a name and a version |
+| somebody on the way | see that the site is asked | change anything: it is TLS, checked by the browser, or by the helper or the app |
+| a program in the machine | ask for the list or a package, and so tell the site's server a few bits by which ones it asks for; put something into `/home/.programs` itself, as with every other file | ask for another address; try a package without a click or key of the user in the last 5 seconds; answer "Keep it" on the strip |

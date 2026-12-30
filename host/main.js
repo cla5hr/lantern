@@ -60,7 +60,7 @@ function go() { window.lantern = shell.start({
   canvas: canvas, keys: document.getElementById('keys'), status: status, Jit: Jit, ram: /[?&]small(&|$)/.test(window.location.search) ? 67108864 : Jit ? 268435456 : 134217728, disk: 'lantern-home',
   kernel: { code: new Int32Array(k.buffer, 0, info.codeBytes >> 2), data: k.subarray(info.codeBytes), bss: info.bss, entry: info.entry },
   system: system, net: net(system, !visit), packed: function () { var t = document.getElementById('system').textContent.trim(); return t ? shell.fromBase64(t) : null; }, bare: function (s) { return net(s, false); }, storage: visit ? null : store(),
-  outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire, band: band,
+  outside: !visit && info.outside || null, visit: visit, app: app, link: { base: link.base(window.location), file: file, ask: visit ? visit.ask : null }, wire: wire, band: band, shop: { site: !visit && document.getElementById('site-store') && /^https?:$/.test(window.location.protocol) ? 'store/' : null, fetch: function (a, o) { return window.fetch(a, o); } },
   begun: visit ? null : arrive, log: function (l) { console.log(l); }
 }); }
 if (hash.slice(0, 3) === '#a=') bare();                // an answer, but nobody here has asked
