@@ -323,6 +323,10 @@ window under the pointer. `/home/.settings` holds one `key=value` per line. The 
 desktop says lines of today's page that begin with a time when it is that late. Programs from the Store lie in `/home/.programs`,
 what they keep in `/home/.kept` (section 10).
 
+A road for Switchback, `/home/Roads/NAME.road` or a `.road` in `/home/Downloads`, is a file of at most 1600 bytes: the points on the map with what lies between them, up to three short cuts, and ten numbers about the
+country. `apps/switchback/plan.tlw` describes and reads it. The reader checks the sum, the lengths and the range of every number before anything is built; what is formally right but can't be driven is still built, within
+bounds (3.2 km, 1.9 km of land), and `apps/switchback/mend.tlw` says what is wrong with it. Best times and lights of earlier runs hang on a check sum of points and short cuts, so a changed road begins anew and a renamed one doesn't.
+
 At every start the kernel walks through the user's disk. If it is damaged it is put in order; files whose directory is lost go to `/home/Recovered` as "file N"
 and "folder N", and a message in the corner says so. `file_write` (`lib/sys.tlw`) writes a new file beside the old one, `.saving-PID`, and renames it, so that a full disk
 or a power cut leaves the old version.
@@ -415,6 +419,9 @@ at the one in the middle. A note is some steps old when it arrives: the cart is 
 heard for a second and a half is drawn as a mere light and touches nobody; who leaves is replaced by one of the machine's drivers; when the one in the middle leaves, everybody is told and finishes alone; who comes during a race
 waits for the next. The messages are listed at the top of the file, and every number in them is checked: nonsense from a guest ends only the line to that guest. In Tin Can the one in the middle opens the race for
 all (`Say.Race`), and a guest can ask for one (`Say.Wish`).
+
+If the road is one that somebody has built, its file (section 5) goes to the others when it is chosen, at the latest right before the start, and the start names its check sum. It is a stranger's file: it is read
+by the same reader as every other, held in memory only, and gets onto the disk when "Keep" is pressed. This is version 2 of the race's messages; both sides say theirs first, and a Lantern with another one declines and says why.
 
 The tests join whole machines: `tests/os/wire*.test.js`, and `tests/host/voice.test.js`, `show.test.js` and `band.test.js` try the parts of the page,
 with a stand-in for WebRTC (`tests/host/fake_rtc.js`) that has the texts of Chrome, Firefox and Safari, and one for sound (`fake_sound.js`) with their habits.

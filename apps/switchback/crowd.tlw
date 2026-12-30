@@ -12,19 +12,22 @@
 // Messages, the first byte tells the kind:                                          numbers of 2 and 4 bytes: the low byte first
 //   to the captain     Hello version, name | Ready round | At round, step (4), state
 //   from the captain   Plan version, your slot, what is on (0 choosing, 1 a race, 2 the table), road, hard, how many, then for each: slot, points (2), length of the name, name
-//                      Start round, road, hard, turn, seed (4), how many people, their slots | Go round | World round, step (4), how many, then for each: cart, state
+//                      Start round, road, hard, turn, seed (4), how many people, their slots, and with CROWD_OWN the check sum of its file (4) | Go round | World round, step (4), how many, then for each: cart, state
+//                      Road, the file of a road that somebody has built (plan.tlw): it comes before the first Plan or Start whose road is CROWD_OWN, and is meant from then on
 //                      Left slot | Over round, how many carts, for each: time (2), then for each person of the race: points (2)
 //   state (30)         x, y, z (4 each, 1/1000 m), speeds x, y, z (2 each, 1/100 m/s), direction (2, 1/10000), keys, way | bits (1 slides left, 2 right, 4 off the ground, 8 the machine drives, 16 nothing heard) << 2,
 //                      place on the way (2), flame (1/160), push, falls: steps (1), carried: steps (1), time at the gate (2, 0: not there yet)
 // The others may send anything: every number is checked. A captain who sends nonsense ends it all, somebody else only their own part.
 import "apps/switchback/race.tlw";
 import "apps/switchback/hills.tlw";
+import "apps/switchback/plan.tlw";
 import "lib/wire.tlw";
 
-const CROWD_VERSION = 1; const _STATE = 30; const _OFTEN = 4;      // _OFTEN: steps between two notes
+const CROWD_VERSION = 2; const _STATE = 30; const _OFTEN = 4;      // _OFTEN: steps between two notes
+const CROWD_OWN = 200;                                         // the road is none of the twelve, but the one in `file`
 const CROWD_NAME = 24; const LAST_CALL = 45;                   // LAST_CALL: seconds for the others when the first is down
 const PRIZE: [CARTS]i32 = [10, 7, 5, 3, 2, 1];
-enum Cm { Hello = 1, Ready, At, Plan, Start, Go, World, Left, Over }
+enum Cm { Hello = 1, Ready, At, Plan, Start, Go, World, Left, Over, Road }
 enum Stage { Lobby, Build, Ride, Over }                        // Build: the roads are made; Over: the table hangs
 enum CrowdGone { No, Left, Rules, Version }
 struct Soul { on: bool, name: str, points: i32, ready: bool, left: bool }      // left: gone in the middle of the race
@@ -34,12 +37,13 @@ struct Crowd {
     captain: bool, me: i32, soul: [CARTS]Soul, name: str, gone: CrowdGone, stage: Stage, waits: bool,      // me: my slot, -1: not known yet; waits: the others race without me
     road: i32, hard: i32, round: i32, seed: u32, turn: i32, seat: [CARTS]i32, people: i32,      // hard: 3 is without rivals
     race: *Race, out: Vec<Letter>, fresh: bool, went: bool, kick: i32, told: Vec<u8>,       // fresh: a new race; went: the clock runs; kick: a slot to be cut off, -1 nobody; told: slots that have just left
+    file: []u8, file_new: bool, file_at: i32,                  // the road that the captain has built; file_new: chosen at file_at, and not sent yet
     t0: f64, since: i32, rtt: i32, _news: [CARTS]_News, _heard: [CARTS]i32, _last: [CARTS]i32, _said: i32      // t0: when step 0 was, in ms; _heard: at which step something came last; _last: the step of the newest note
 }
 fn crowd_open(c: *Crowd, captain: bool, name: str, race: *Race) {
     memfill(c, 0, sizeof(Crowd)); c.captain = captain; c.race = race; c.name = str_dup(name); c.me = captain ? 0 : -1; c.kick = -1; c.hard = 1; if captain { c.soul[0] = Soul { on: true, name: str_dup(name) }; }
 }
-fn crowd_close(c: *Crowd) { for &l in c.out.items() { free(l.d); } c.out.free(); c.told.free(); for &s in c.soul[..] { if s.name.len > 0 { free(s.name); } } if c.name.len > 0 { free(c.name); } memfill(c, 0, sizeof(Crowd)); c.kick = -1; }
+fn crowd_close(c: *Crowd) { for &l in c.out.items() { free(l.d); } c.out.free(); c.told.free(); free(c.file); for &s in c.soul[..] { if s.name.len > 0 { free(s.name); } } if c.name.len > 0 { free(c.name); } memfill(c, 0, sizeof(Crowd)); c.kick = -1; }
 fn _send(c: *Crowd, to: i32, m: *Vec<u8>) { let d = new [m.len]u8; memcopy(d.ptr, m.data, m.len); c.out.push(Letter { to: to, d: d }); m.free(); }
 fn _send_all(c: *Crowd, m: *Vec<u8>) { for s in 1..CARTS { if c.soul[s].on { let d = new [m.len]u8; memcopy(d.ptr, m.data, m.len); c.out.push(Letter { to: s, d: d }); } } m.free(); }
 fn _put16(m: *Vec<u8>, v: i32) { m.push(v & 255); m.push(v >> 8 & 255); }
@@ -52,16 +56,22 @@ fn crowd_mine(c: *Crowd) -> i32 { for i in 0..c.people { if c.seat[i] == c.me { 
 
 // ---- before the race ----
 fn _plan(c: *Crowd) {                                          // who is there, and what is meant to happen: to all, after each change
-    if !c.captain { return; }
+    if !c.captain || c.file_new { return; }
     for to in 1..CARTS { if !c.soul[to].on { continue; }
         var m: Vec<u8>; m.push(Cm.Plan); m.push(CROWD_VERSION); m.push(to); m.push(c.stage == Stage.Build || c.stage == Stage.Ride ? 1 : c.stage == Stage.Over ? 2 : 0); m.push(c.road); m.push(c.hard); m.push(crowd_here(c));
         for s in 0..CARTS { let q = &c.soul[s]; if !q.on { continue; } m.push(s); _put16(&m, q.points); m.push(q.name.len); for b in q.name { m.push(b); } } _send(c, to, &m); }
 }
-fn crowd_pick(c: *Crowd, road: i32, hard: i32) { if c.captain && (c.road != road || c.hard != hard) { c.road = road; c.hard = hard; if c.stage == Stage.Over { c.stage = Stage.Lobby; } _plan(c); } }
+// The captain chooses. file: a road of the captain's own, then road is CROWD_OWN. The others get it when the choice has stood for a moment, so that looking through many costs nothing.
+fn crowd_pick(c: *Crowd, road: i32, hard: i32, file: []u8, now: i32) {
+    if !c.captain { return; } if road == CROWD_OWN && !(c.file == file) { free(c.file); c.file = new [file.len]u8; memcopy(c.file.ptr, file.ptr, file.len); c.file_new = true; c.file_at = now; c.road = road; c.hard = hard; if c.stage == Stage.Over { c.stage = Stage.Lobby; } return; }
+    if c.file_new && road == CROWD_OWN { c.hard = hard; return; } _pick(c, road, hard);
+}
+fn _file_out(c: *Crowd, to: i32) { var m: Vec<u8>; m.push(Cm.Road); for b in c.file { m.push(b); } if to > 0 { _send(c, to, &m); } else { _send_all(c, &m); } }
+fn _pick(c: *Crowd, road: i32, hard: i32) { if c.captain && (c.road != road || c.hard != hard) { c.road = road; c.hard = hard; if c.stage == Stage.Over { c.stage = Stage.Lobby; } _plan(c); } }
 fn crowd_lobby(c: *Crowd) { if c.captain && c.stage == Stage.Over { c.stage = Stage.Lobby; _plan(c); } }      // the captain chooses again, and the others see it
 fn crowd_start(c: *Crowd, seed: u32, now: i32) {              // the captain: off with everybody who is there
-    if !c.captain || c.gone != CrowdGone.No { return; } var m: Vec<u8>; c.round = c.round + 1 & 255; c.seed = seed; c.people = 0; for s in 0..CARTS { if c.soul[s].on { c.seat[c.people] = s; c.people++; } } c.turn = c.round % c.people;
-    m.push(Cm.Start); m.push(c.round); m.push(c.road); m.push(c.hard); m.push(c.turn); wire_put32(&m, seed as i32); m.push(c.people); for i in 0..c.people { m.push(c.seat[i]); } _send_all(c, &m); _begin(c, now);
+    if !c.captain || c.gone != CrowdGone.No { return; } if c.road == CROWD_OWN && c.file_new { c.file_new = false; _file_out(c, 0); } var m: Vec<u8>; c.round = c.round + 1 & 255; c.seed = seed; c.people = 0; for s in 0..CARTS { if c.soul[s].on { c.seat[c.people] = s; c.people++; } } c.turn = c.round % c.people;
+    m.push(Cm.Start); m.push(c.round); m.push(c.road); m.push(c.hard); m.push(c.turn); wire_put32(&m, seed as i32); m.push(c.people); for i in 0..c.people { m.push(c.seat[i]); } if c.road == CROWD_OWN { wire_put32(&m, crc32(0, c.file) as i32); } _send_all(c, &m); _begin(c, now);
 }
 fn _begin(c: *Crowd, now: i32) { c.stage = Stage.Build; c.fresh = true; c.went = false; c.waits = false; c.since = now; c._said = 0; for i in 0..CARTS { c._news[i].have = false; c._heard[i] = 0; c._last[i] = -1; c.soul[i].ready = false; c.soul[i].left = false; } }
 // When the road is there: puts the carts on it. The same on all sides.
@@ -76,6 +86,7 @@ fn crowd_lay(c: *Crowd, road: *Road) {
 }
 // The captain: when all are ready, or somebody lets the others wait too long, the clock starts.
 fn crowd_tick(c: *Crowd, now: i32) {
+    if c.captain && c.file_new && now - c.file_at > 400 { c.file_new = false; _file_out(c, 0); _plan(c); }
     if !c.captain || c.stage != Stage.Build || !c.soul[0].ready || c.went { return; } var all = true; for i in 0..c.people { let s = &c.soul[c.seat[i]]; if s.on && !s.left && !s.ready { all = false; } }
     if !all && now - c.since < 20000 { return; } var m: Vec<u8>; m.push(Cm.Go); m.push(c.round); _send_all(c, &m); c.went = true; c.t0 = now; c.stage = Stage.Ride;
 }
@@ -166,22 +177,25 @@ fn _from_guest(c: *Crowd, slot: i32, kind: i32, m: *WireMsg) -> bool {      // f
     match kind {
         Cm.Hello => {
             let v = m.u8(); if m.bad { return false; } if s.on { _lost(c, slot); } if v != CROWD_VERSION { var a: Vec<u8>; a.push(Cm.Plan); a.push(CROWD_VERSION); _send(c, slot, &a); return true; }
-            if s.name.len > 0 { free(s.name); } let points = s.left ? s.points : 0; let was = s.left; *s = Soul { on: true, name: wire_clean(m.rest(), CROWD_NAME), points: points, left: was }; _plan(c);
+            if s.name.len > 0 { free(s.name); } let points = s.left ? s.points : 0; let was = s.left; *s = Soul { on: true, name: wire_clean(m.rest(), CROWD_NAME), points: points, left: was }; if c.road == CROWD_OWN && !c.file_new { _file_out(c, slot); } _plan(c);
         }
         Cm.Ready => { let round = m.u8(); if m.bad { return false; } if round == c.round && s.on { s.ready = true; } }
         Cm.At => {
             let round = m.u8(); let step = m.u32(); if m.bad || m.left() != _STATE { return false; } if round != c.round || c.stage != Stage.Ride || !s.on || s.left { return true; }
             for i in 0..c.people { if c.seat[i] == slot && step > c._last[i] && step >= 0 && step < c.race.step + 600 { _note(c, i, step, m); break; } }
         }
-        else => return kind > Cm.Over as i32,                 // something newer is left alone
+        else => return kind > Cm.Road as i32,                 // something newer is left alone
     }
     return true;
 }
+fn _road_ok(c: *Crowd, road: i32) -> bool { return road < ROADS || road == CROWD_OWN && c.file.len > 0; }
+// Is this the file of a road that is long enough for a race?
+fn crowd_good(d: []u8) -> bool { let p = new Plan; let r = new Road; let at = new [PLAN_POINTS]i32; var ok = plan_read(d, p) == PlanIs.Good; if ok { plan_build(p, r, at); ok = r.ways > 0 && r.way[0].n >= 100; } road_clear(r); free(r); free(p); free(at); return ok; }
 fn _note(c: *Crowd, i: i32, step: i32, m: *WireMsg) { let n = &c._news[i]; n.have = true; n.step = step; c._last[i] = step; for k in 0.._STATE { n.d[k] = m.u8(); } }
 fn _from_captain(c: *Crowd, kind: i32, m: *WireMsg, now: i32) -> bool {
     match kind {
         Cm.Plan => {
-            if m.u8() != CROWD_VERSION { c.gone = CrowdGone.Version; return true; } let me = m.u8(); let racing = m.u8(); let road = m.u8(); let hard = m.u8(); let n = m.u8(); if m.bad || racing > 2 || me < 1 || me >= CARTS || road >= ROADS || hard > 3 || n < 1 || n > CARTS { return false; }
+            if m.u8() != CROWD_VERSION { c.gone = CrowdGone.Version; return true; } let me = m.u8(); let racing = m.u8(); let road = m.u8(); let hard = m.u8(); let n = m.u8(); if m.bad || racing > 2 || me < 1 || me >= CARTS || !_road_ok(c, road) || hard > 3 || n < 1 || n > CARTS { return false; }
             var seen: [CARTS]bool; var got: [CARTS]Soul;
             for i in 0..n { let s = m.u8(); let points = _u16(m); let long = m.u8(); if m.bad || s >= CARTS || seen[s] || long > m.left() { for &q in got[..] { if q.name.len > 0 { free(q.name); } } return false; } seen[s] = true; let from = m.d[m.at..m.at + long]; m.at += long; got[s] = Soul { on: true, name: wire_clean(from, CROWD_NAME), points: points }; }
             let ride = c.stage == Stage.Build || c.stage == Stage.Ride;
@@ -189,9 +203,12 @@ fn _from_captain(c: *Crowd, kind: i32, m: *WireMsg, now: i32) -> bool {
             c.me = me; c.road = road; c.hard = hard; c.waits = racing == 1 && !ride; if racing == 0 && c.stage == Stage.Over { c.stage = Stage.Lobby; }
         }
         Cm.Start => {
-            let round = m.u8(); let road = m.u8(); let hard = m.u8(); let turn = m.u8(); let seed = m.u32() as u32; let n = m.u8(); if m.bad || road >= ROADS || hard > 3 || n < 1 || n > CARTS || m.left() != n || turn >= n { return false; }
-            var seat: [CARTS]i32; var seen: [CARTS]bool; var mine = false; for i in 0..n { let s = m.u8(); if s >= CARTS || seen[s] { return false; } seen[s] = true; seat[i] = s; if s == c.me { mine = true; } } if !mine { c.waits = true; return true; }
+            let round = m.u8(); let road = m.u8(); let hard = m.u8(); let turn = m.u8(); let seed = m.u32() as u32; let n = m.u8(); if m.bad || !_road_ok(c, road) || hard > 3 || n < 1 || n > CARTS || m.left() != n + (road == CROWD_OWN ? 4 : 0) || turn >= n { return false; }
+            var seat: [CARTS]i32; var seen: [CARTS]bool; var mine = false; for i in 0..n { let s = m.u8(); if s >= CARTS || seen[s] { return false; } seen[s] = true; seat[i] = s; if s == c.me { mine = true; } } if road == CROWD_OWN && m.u32() as u32 != crc32(0, c.file) { return false; } if !mine { c.waits = true; return true; }
             c.round = round; c.road = road; c.hard = hard; c.turn = turn; c.seed = seed; c.people = n; c.seat = seat; _begin(c, now);
+        }
+        Cm.Road => {                                             // nobody builds anything before all of it has been looked at
+            let d = m.rest(); if !crowd_good(d) { return false; } if c.stage == Stage.Build && c.road == CROWD_OWN { return false; } free(c.file); c.file = new [d.len]u8; memcopy(c.file.ptr, d.ptr, d.len);
         }
         Cm.Go => { let round = m.u8(); if m.bad { return false; } if round == c.round && c.stage == Stage.Build { c.went = true; c.stage = Stage.Ride; c.t0 = now - c.rtt / 2.0; } }
         Cm.World => {
@@ -204,7 +221,7 @@ fn _from_captain(c: *Crowd, kind: i32, m: *WireMsg, now: i32) -> bool {
             let round = m.u8(); let n = m.u8(); if m.bad || round != c.round || c.stage != Stage.Ride && c.stage != Stage.Build { return !m.bad; } if !c.soul[max(0, c.me)].ready { c.stage = Stage.Lobby; return true; } let r = c.race; if n != r.n || m.left() != n * 2 + c.people * 2 { return false; }
             for i in 0..n { r.cart[i].done = _u16(m); } _places(r); for i in 0..c.people { c.soul[c.seat[i]].points = _u16(m); } c.stage = Stage.Over; c.waits = false;
         }
-        else => return kind > Cm.Over as i32,
+        else => return kind > Cm.Road as i32,
     }
     return true;
 }

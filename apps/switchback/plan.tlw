@@ -1,0 +1,161 @@
+// A road that somebody has built: points on a map, what lies between them, and the country around. Here is the file it is kept in, how that is read, and how it becomes
+// a Road like the twelve of the game (road.tlw). Nothing here draws or waits; both sides of a race over the wire work it out for themselves and get the same.
+//
+// The file (NAME.road, at most PLAN_BYTES), numbers of two bytes with the low one first:
+//   S W R D, version (1), check sum of all that follows (4, crc32)
+//   length of the name, the name in UTF-8 | place, sky, trees, kind of trees, houses, lamps, what is in the air, landmark, hills, seed: a byte each
+//   how many points, how many short cuts | then column by column, for all points: x, z, height (2 each: the difference to the point before; x and z in 1/4 m, height in 1/10 m),
+//   width (1/10 m), what it lies on (Lie), soil, edges (left | right << 4), kind of country, land on the left, on the right (m), ramp that ends here (1/10 m), waves behind it
+//   each short cut: from which point, how far to the next (1/256), to which, how far, sides (1: leaves on the right, 2: comes back on the right), bulge (1/50), width, soil, edge
+// In columns of differences it packs well: a road is some 300 to 600 bytes in a link. What isn't in the ranges below is refused, whoever wrote it.
+import "apps/switchback/hills.tlw";
+import "lib/wire.tlw";
+import "lib/inflate.tlw";
+
+const PLAN_POINTS = 96; const PLAN_CUTS = 3; const PLAN_NAME = 40; const PLAN_BYTES = 1600; const PLAN_VERSION = 1;
+const PLAN_REACH = 4000.0; const PLAN_HIGH = 900.0;            // how far a point may lie from the middle of the map, and how high
+const PLAN_LONG = 3200.0; const PLAN_SPAN = 1900.0; const PLAN_SHORT = 300.0;      // m: the longest road, how wide the land around it may be, and the shortest road for a race
+const RUN_IN = 28.0; const RUN_OUT = 40.0;                     // m before the first point, where the carts stand, and behind the last, where they roll out
+const _BITS = 1660;
+enum Lie { Ground, Tunnel, Bridge }
+enum PlanIs { Good, Damaged, Newer, Large }
+struct Knot { x: f64, z: f64, y: f64, wide: f64, jump: f64, waves: i32, lie: i32, soil: i32, el: i32, er: i32, zone: i32, ml: i32, mr: i32 }      // a point, and the road from here to the next one
+struct Cut { from: i32, fs: f64, to: i32, ts: f64, a: i32, b: i32, out: f64, wide: f64, soil: i32, edge: i32 }      // a, b: -1 left, 1 right
+struct Plan {
+    name: [44]u8, name_n: i32, place: i32, sky: i32, trees: i32, leaf: i32, farms: i32, lamps: i32, air: i32, mark: i32, rough: i32, seed: i32,
+    n: i32, cuts: i32, cut: [PLAN_CUTS]Cut, k: [PLAN_POINTS]Knot
+}
+// How many of each there are to choose from; their names are in the workshop (shop.tlw).
+const PLACES = 9; const SKIES = 12; const TREES = 5; const LEAVES = 8; const FARMS = 4; const LAMPS = 4; const AIRS = 8; const MARKS = 3; const HILLSIDES = 5; const ZONES = 11;
+const _MOSTS: [9]i32 = [PLACES, SKIES, TREES, LEAVES, FARMS, LAMPS, AIRS, MARKS, HILLSIDES];
+
+fn plan_new(p: *Plan) { memfill(p, 0, sizeof(Plan)); p.trees = 2; p.farms = 2; p.lamps = 2; p.rough = 2; p.mark = 1; p.seed = 7; plan_call(p, "My road"); }
+fn plan_name(p: *Plan) -> str { return p.name[..p.name_n]; }
+fn plan_call(p: *Plan, s: []u8) {                              // gives it a name, after everything is taken out that can't be seen or can't be in the name of a file
+    let c = wire_clean(s, PLAN_NAME); var n = 0; for b in c { p.name[n] = b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' ? '-' : b; n++; } free(c);
+    while n > 0 && p.name[0] == '.' { for i in 1..n { p.name[i - 1] = p.name[i]; } n--; } p.name_n = n; if n == 0 { let s = "A road"; for i in 0..s.len { p.name[i] = s[i]; } p.name_n = s.len; }
+}
+fn _far(a: *Knot, b: *Knot) -> f64 { return sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)); }
+fn _step_of(v: f64, k: f64) -> f64 { return rint(v * k) / k; }
+// Puts all numbers where the file can hold them, so that what is seen in the workshop is what will be kept: the lowest point has the height 0, no two points lie on each other.
+fn plan_tidy(p: *Plan) {
+    for j in 0..p.n { let k = &p.k[j]; k.x = _step_of(clamp(k.x, -PLAN_REACH, PLAN_REACH), 4); k.z = _step_of(clamp(k.z, -PLAN_REACH, PLAN_REACH), 4); } var i = 1; while i < p.n { if _far(&p.k[i - 1], &p.k[i]) < 6 { plan_drop(p, i == p.n - 1 ? i - 1 : i); if p.n < 2 { break; } i = max(1, i - 1); continue; } i++; }
+    var low = 1e9; for j in 0..p.n { low = min(low, p.k[j].y); }
+    for j in 0..p.n { let k = &p.k[j]; k.y = _step_of(clamp(k.y - low, 0, PLAN_HIGH), 10); k.wide = _step_of(clamp(k.wide, 5, 16), 10); k.jump = _step_of(clamp(k.jump, 0, 2), 10); k.waves = max(0, min(8, k.waves)); k.ml = max(-40, min(40, k.ml)); k.mr = max(-40, min(40, k.mr)); }
+    for j in 0..p.cuts { let c = &p.cut[j]; c.from = max(0, min(p.n - 1, c.from)); c.to = max(0, min(p.n - 1, c.to)); c.fs = floor(clamp(c.fs, 0, 0.999) * 256) / 256; c.ts = floor(clamp(c.ts, 0, 0.999) * 256) / 256; c.out = _step_of(clamp(c.out, 0.2, 4), 50); c.wide = _step_of(clamp(c.wide, 3, 6), 10); }
+}
+fn plan_drop(p: *Plan, i: i32) {                               // takes point i away; the short cuts stay where they are as well as they can
+    if i < 0 || i >= p.n { return; } for j in 0..p.cuts { let c = &p.cut[j]; if c.from >= i && c.from > 0 { c.fs = c.from == i ? 0.5 : c.fs; c.from--; } if c.to >= i && c.to > 0 { c.ts = c.to == i ? 0.5 : c.ts; c.to--; } }
+    for j in i + 1..p.n { p.k[j - 1] = p.k[j]; } p.n--;
+}
+fn plan_add(p: *Plan, i: i32, k: *Knot) -> bool {              // puts a point before number i
+    if p.n >= PLAN_POINTS || i < 0 || i > p.n { return false; } for var j = p.n; j > i; j-- { p.k[j] = p.k[j - 1]; } p.k[i] = *k; p.n++;
+    for j in 0..p.cuts { let c = &p.cut[j]; if c.from >= i { c.from++; } if c.to >= i { c.to++; } } return true;
+}
+fn plan_uncut(p: *Plan, i: i32) { if i < 0 || i >= p.cuts { return; } for j in i + 1..p.cuts { p.cut[j - 1] = p.cut[j]; } p.cuts--; }
+
+// ---- to and from bytes ----
+fn _col(o: *Vec<u8>, p: *Plan, which: i32) {                   // one column, as differences where that is said above
+    var was = 0; for hi in 0..(which < 3 ? 2 : 1) { was = 0; for i in 0..p.n { let k = &p.k[i];
+        let v = _value(k, which); if which < 3 { let d = v - was; was = v; o.push(d >> (8 * hi) & 255); } else { o.push(v & 255); } } }
+}
+fn _value(k: *Knot, which: i32) -> i32 {
+    match which { 0 => return rint(k.x * 4) as i32, 1 => return rint(k.z * 4) as i32, 2 => return rint(k.y * 10) as i32, 3 => return rint(k.wide * 10) as i32, 4 => return k.lie, 5 => return k.soil, 6 => return k.el | k.er << 4, 7 => return k.zone, 8 => return k.ml, 9 => return k.mr, 10 => return rint(k.jump * 10) as i32, else => return k.waves }
+    return 0;
+}
+fn plan_write(p: *Plan, o: *Vec<u8>) {                         // after plan_tidy
+    for c in "SWRD" { o.push(c); } o.push(PLAN_VERSION); let sum = o.len; for i in 0..4 { o.push(0); } let from = o.len;
+    o.push(p.name_n); for c in plan_name(p) { o.push(c); } for v in [p.place, p.sky, p.trees, p.leaf, p.farms, p.lamps, p.air, p.mark, p.rough, p.seed] { o.push(v); }
+    o.push(p.n); o.push(p.cuts); for c in 0..12 { _col(o, p, c); }
+    for j in 0..p.cuts { let c = &p.cut[j]; for v in [c.from, (c.fs * 256) as i32, c.to, (c.ts * 256) as i32, (c.a > 0 ? 1 : 0) | (c.b > 0 ? 2 : 0), rint(c.out * 50) as i32, rint(c.wide * 10) as i32, c.soil, c.edge] { o.push(v); } }
+    let s = crc32(0, o.items()[from..]); for i in 0..4 { o.set(sum + i, (s >> (8 * i)) as i32 & 255); }
+}
+fn _bytes_way(p: *Plan) -> i32 { return p.n * 15 + p.cuts * 9 + 2; }
+// What makes this road this road, whatever it is called and whatever sky is over it: best times hang on that.
+fn plan_mark(p: *Plan) -> u32 { var o: Vec<u8>; plan_write(p, &o); let s = crc32(p.n as u32, o.items()[o.len - _bytes_way(p)..]); o.free(); return s; }
+// Reads a file from anybody. Only when it says Good something stands in p, and then all of it is within the ranges.
+fn plan_read(d: []u8, p: *Plan) -> PlanIs {
+    if d.len < 5 || d[0] != 'S' || d[1] != 'W' || d[2] != 'R' || d[3] != 'D' { return PlanIs.Damaged; } if d[4] > PLAN_VERSION { return PlanIs.Newer; } if d.len > PLAN_BYTES + 200 { return PlanIs.Large; }
+    var m = WireMsg { d: d, at: 5 }; let sum = m.u32() as u32; if m.bad || d[4] != PLAN_VERSION || crc32(0, d[9..]) != sum { return PlanIs.Damaged; }
+    let q = new Plan; defer free(q); let long = m.u8(); if long < 1 || long > PLAN_NAME || long > m.left() { return PlanIs.Damaged; } plan_call(q, d[m.at..m.at + long]); m.at += long;
+    var v: [10]i32; for i in 0..10 { v[i] = m.u8(); if i < 9 && v[i] >= _MOSTS[i] { return PlanIs.Damaged; } }
+    q.place = v[0]; q.sky = v[1]; q.trees = v[2]; q.leaf = v[3]; q.farms = v[4]; q.lamps = v[5]; q.air = v[6]; q.mark = v[7]; q.rough = v[8]; q.seed = v[9];
+    let n = m.u8(); let cuts = m.u8(); if m.bad || n > PLAN_POINTS || cuts > PLAN_CUTS || m.left() != n * 15 + cuts * 9 { return PlanIs.Damaged; } q.n = n; q.cuts = cuts;
+    let at = m.at; var c0 = at;
+    for c in 0..12 { var was = 0; for i in 0..n {
+        let k = &q.k[i]; var b = d[c0 + i] as i32; if c < 3 { b |= d[c0 + n + i] as i32 << 8; if b > 32767 { b -= 65536; } was += b; b = was; } let s = b > 127 ? b - 256 : b; var ok = true;
+        match c {
+            0 => { k.x = b / 4.0; ok = abs(k.x) <= PLAN_REACH; } 1 => { k.z = b / 4.0; ok = abs(k.z) <= PLAN_REACH; } 2 => { k.y = b / 10.0; ok = b >= 0 && k.y <= PLAN_HIGH; } 3 => { k.wide = b / 10.0; ok = b >= 50 && b <= 160; }
+            4 => { k.lie = b; ok = b <= 2; } 5 => { k.soil = b; ok = b <= Soil.Wet as i32; } 6 => { k.el = b & 15; k.er = b >> 4; ok = k.el <= Edge.Drift as i32 && k.er <= Edge.Drift as i32; } 7 => { k.zone = b; ok = b < ZONES; }
+            8 => { k.ml = s; ok = abs(s) <= 40; } 9 => { k.mr = s; ok = abs(s) <= 40; } 10 => { k.jump = b / 10.0; ok = b <= 20; } else => { k.waves = b; ok = b <= 8; }
+        }
+        if !ok { return PlanIs.Damaged; }
+    } c0 += c < 3 ? n * 2 : n; }
+    for i in 1..n { if _far(&q.k[i - 1], &q.k[i]) < 5.5 { return PlanIs.Damaged; } }
+    m.at = c0; for j in 0..cuts { var b: [9]i32; for i in 0..9 { b[i] = m.u8(); } if b[0] >= n || b[2] >= n || b[4] > 3 || b[5] < 10 || b[5] > 200 || b[6] < 30 || b[6] > 60 || b[7] > Soil.Wet as i32 || b[8] > Edge.Drift as i32 { return PlanIs.Damaged; }
+        q.cut[j] = Cut { from: b[0], fs: b[1] / 256.0, to: b[2], ts: b[3] / 256.0, a: b[4] & 1 != 0 ? 1 : -1, b: b[4] & 2 != 0 ? 1 : -1, out: b[5] / 50.0, wide: b[6] / 10.0, soil: b[7], edge: b[8] }; }
+    if m.bad { return PlanIs.Damaged; } *p = *q; return PlanIs.Good;
+}
+
+// ---- from points to a road ----
+// The mean of w points on both sides, k times. Beyond the ends the line goes on as if it were turned around the last point: so ends stay where they are.
+fn line_even(a: []f64, w: i32, k: i32) {
+    let n = a.len; if n < 2 { return; } let t = new [n + 2 * w + 1]f64; defer free(t);
+    for r in 0..k { for i in 0..t.len { let j = i - w; t[i] = j < 0 ? 2 * a[0] - a[min(n - 1, -j)] : j >= n ? 2 * a[n - 1] - a[max(0, 2 * (n - 1) - j)] : a[j]; }
+        var sum = 0.0; for i in 0..2 * w + 1 { sum += t[i]; } for i in 0..n { a[i] = sum / (2 * w + 1); sum += t[i + 2 * w + 1] - t[i]; } }
+}
+fn _slope_at(p: *Plan, i: i32, end: bool, x: *f64, z: *f64) {      // how the curve through the points leaves point i (or, end, arrives at i + 1), per stretch i … i + 1
+    let b = &p.k[i]; let c = &p.k[i + 1]; let d2 = max(1.0, sqrt(_far(b, c))); let ux = c.x - b.x; let uz = c.z - b.z;
+    if !end { if i == 0 { *x = ux; *z = uz; return; } let a = &p.k[i - 1]; let d1 = max(1.0, sqrt(_far(a, b))); *x = d2 * ((b.x - a.x) / d1 - (c.x - a.x) / (d1 + d2)) + ux; *z = d2 * ((b.z - a.z) / d1 - (c.z - a.z) / (d1 + d2)) + uz; return; }
+    if i + 2 >= p.n { *x = ux; *z = uz; return; } let e = &p.k[i + 2]; let d3 = max(1.0, sqrt(_far(c, e))); *x = ux + d2 * ((e.x - c.x) / d3 - (e.x - b.x) / (d2 + d3)); *z = uz + d2 * ((e.z - c.z) / d3 - (e.z - b.z) / (d2 + d3));
+}
+// Makes the road. at: for each point of the plan the number of the point of the road that lies there. The road ends early where it would be too long or leave the land; it has
+// no ways at all if there are fewer than two points. The time this takes and the memory have a limit, whatever stands in the plan.
+fn plan_build(p: *Plan, r: *Road, at: []i32) {
+    road_clear(r); for &a in at { *a = 0; } if p.n < 2 { return; }
+    // first a fine line, about one point for each metre
+    var fx: Vec<f64>; var fz: Vec<f64>; defer fx.free(); defer fz.free(); var mark: [PLAN_POINTS]i32; var tx = 0.0; var tz = 0.0; _slope_at(p, 0, false, &tx, &tz); var l = max(0.01, sqrt(tx * tx + tz * tz));
+    for i in 0..RUN_IN as i32 { let d = RUN_IN - i; fx.push(p.k[0].x - tx / l * d); fz.push(p.k[0].z - tz / l * d); } var used = 1; let most = (PLAN_LONG + RUN_IN) as i32;
+    for i in 0..p.n - 1 {
+        let a = &p.k[i]; let b = &p.k[i + 1]; let n = max(4, _far(a, b) as i32); mark[i] = fx.len; if fx.len + n > most { break; } var vx = 0.0; var vz = 0.0; _slope_at(p, i, false, &tx, &tz); _slope_at(p, i, true, &vx, &vz);
+        for q in 0..n { var x = 0.0; var z = 0.0; road_curve(a.x, a.z, tx, tz, b.x, b.z, vx, vz, q as f64 / n, &x, &z); fx.push(x); fz.push(z); } used = i + 2; tx = vx; tz = vz;
+    }
+    let end = &p.k[used - 1]; mark[used - 1] = fx.len; if used < 2 { return; } l = max(0.01, sqrt(tx * tx + tz * tz)); for i in 0..=RUN_OUT as i32 { fx.push(end.x + tx / l * i); fz.push(end.z + tz / l * i); }
+    line_even(fx.items(), 4, 2); line_even(fz.items(), 4, 2);
+    let m = fx.len; let way = new [m]f64; defer free(way); for i in 1..m { let x = fx.get(i) - fx.get(i - 1); let z = fz.get(i) - fz.get(i - 1); way[i] = way[i - 1] + sqrt(x * x + z * z); }
+    // then points at equal distances, the height, and all that changes slowly
+    let n = min(_BITS, max(8, (way[m - 1] / STEP + 0.5) as i32 + 1)); let long = min(way[m - 1], (n - 1) * STEP * 1.01); let y = &r.way[0]; let all = new [n]Bit; let k_of = new [n]i32; defer free(k_of); var j = 0; var v: [8][]f64; for &c in v[..] { *c = new [n]f64; } defer _free8(&v);
+    for i in 0..n { let s = long * i / (n - 1); while j < m - 2 && way[j + 1] < s { j++; } let t = clamp((s - way[j]) / max(1e-6, way[j + 1] - way[j]), 0, 1); v[0][i] = road_lerp(fx.get(j), fx.get(j + 1), t); v[1][i] = road_lerp(fz.get(j), fz.get(j + 1), t); }
+    for i in 0..used { at[i] = min(n - 1, (way[min(m - 1, mark[i])] / long * (n - 1) + 0.5) as i32); if i > 0 { at[i] = min(n - 1, max(at[i], at[i - 1] + 1)); } }
+    for i in used..p.n { at[i] = n - 1; }
+    var q = 0; for i in 0..n {
+        while q < used - 2 && i >= at[q + 1] { q++; } let a = &p.k[q]; let b = &p.k[q + 1]; k_of[i] = i > at[used - 1] ? -1 : i < at[0] ? -2 : q; let u = (i - at[q]) as f64 / max(1, at[q + 1] - at[q]); let t = clamp(u, 0, 1); let fall = (a.y - b.y) / max(1.0, (at[q + 1] - at[q]) * STEP);
+        v[2][i] = road_lerp(a.y, b.y, t) + (i < at[0] ? (at[0] - i) * STEP * clamp(fall, 0.03, 0.12) : i > at[used - 1] ? (at[used - 1] - i) * STEP * clamp(fall, 0.02, 0.10) : 0.0); v[3][i] = road_lerp(a.wide, b.wide, t) / 2;
+        let g = a.lie == Lie.Ground || k_of[i] < 0; v[4][i] = g ? 0.0 : a.lie == Lie.Tunnel ? 16.0 : a.zone == 6 || a.zone == 8 ? -3.5 : -14.0; v[5][i] = a.ml; v[6][i] = a.mr;
+    }
+    let base = p.place == 4 ? 14.0 : 7.0; for &h in v[2] { *h += base; }      // above the sea, or the water of the marsh
+    line_even(v[2], 7, 2); line_even(v[3], 5, 1); line_even(v[4], 1, 1); line_even(v[5], 6, 1); line_even(v[6], 6, 1);
+    var x0 = 1e9; var x1 = -1e9; var z0 = 1e9; var z1 = -1e9; var last = n; let vl = v[7]; let vr = new [n]f64; defer free(vr);
+    for i in 0..n {
+        let b = &all[i]; let k = &p.k[max(0, k_of[i] == -1 ? used - 2 : k_of[i])]; let free_ = k_of[i] < 0; b.x = v[0][i]; b.z = v[1][i]; b.y = v[2][i]; b.half = v[3][i]; b.lift = v[4][i]; b.ml = v[5][i]; b.mr = v[6][i]; b.soil = k.soil; b.zone = k.zone; b.tube = !free_ && k.lie == Lie.Tunnel; b.span = !free_ && k.lie == Lie.Bridge;
+        b.el = _edge_for(k.el, b, free_); b.er = _edge_for(k.er, b, free_); vl[i] = edge_room(b.el); vr[i] = edge_room(b.er); x0 = min(x0, b.x); x1 = max(x1, b.x); z0 = min(z0, b.z); z1 = max(z1, b.z); if last == n && (x1 - x0 > PLAN_SPAN || z1 - z0 > PLAN_SPAN) { last = i; }
+    }
+    line_even(vl, 3, 1); line_even(vr, 3, 1); for i in 0..n { all[i].vl = max(0.05, vl[i]); all[i].vr = max(0.05, vr[i]); }
+    for i in 0..n { let b = &all[i]; let c = &all[min(n - 1, i + 1)]; let a = &all[max(0, i - 1)]; let x = c.x - a.x; let z = c.z - a.z; let d = max(1e-9, sqrt(x * x + z * z)); b.dx = x / d; b.dz = z / d; }
+    for i in 0..n { let c = &all[min(n - 1, i + 1)]; let a = &all[max(0, i - 1)]; vl[i] = (a.dz * c.dx - a.dx * c.dz) / (2 * STEP); } line_even(vl, 2, 1);
+    for i in 0..n { let b = &all[i]; b.bend = vl[i]; b.lean = clamp(-b.bend * 2.6, -0.1, 0.1); }      // the road tilts by itself: the outer side of a bend lies higher
+    for i in 0..used { let k = &p.k[i]; if k.jump > 0 { for e in 0..6 { let o = at[i] - 1 - e; if o >= 14 { let t = 1 - e / 6.0; all[o].up += k.jump * t * t; } } } if k.waves > 0 && i < used - 1 { for e in 0..k.waves * 4 { let o = at[i] + e; if o < at[i + 1] - 7 { all[o].up += 0.4 * (0.5 - 0.5 * gm_cos(e * PI / 2)); } } } }
+    y.b = all; y.n = last; r.ways = 1; r.long = (last - 1) * STEP; for i in 0..p.n { at[i] = min(at[i], last - 1); }
+    for i in 0..p.cuts { plan_cut(p, r, at, i); }
+}
+fn _free8(v: *[8][]f64) { for c in (*v)[..] { free(c); } }
+fn _edge_for(e: i32, b: *Bit, open: bool) -> i32 {             // what can be there at all: rock in a tunnel, something to hold on to on a bridge
+    if b.tube { return Edge.Rock; } if b.span { return e == Edge.Bare || e == Edge.Wall || e == Edge.Rail ? e : Edge.Rail as i32; } return open && (e == Edge.Cliff || e == Edge.Bare) ? Edge.Open as i32 : e;
+}
+fn plan_spot(p: *Plan, at: []i32, k: i32, s: f64) -> i32 { if k >= p.n - 1 { return at[max(0, p.n - 1)]; } return at[k] + ((at[k + 1] - at[k]) * s) as i32; }      // the point of the road at a place between two points of the plan
+// Adds short cut i if it can be one; false if not.
+fn plan_cut(p: *Plan, r: *Road, at: []i32, i: i32) -> bool {
+    let c = &p.cut[i]; let y = &r.way[0]; let f = plan_spot(p, at, c.from, c.fs); let t = plan_spot(p, at, c.to, c.ts); if f < 18 || t > y.n - 26 || t - f < 14 { return false; } let a = &y.b[f]; let b = &y.b[t]; if a.tube || b.tube || a.span || b.span { return false; }
+    let x = b.x - a.x; let z = b.z - a.z; let d = sqrt(x * x + z * z); if d < 12 || d > 300 || a.y - b.y > d * 0.5 || b.y - a.y > d * 0.05 { return false; }
+    let w = road_cut(r, f, c.a, t, c.b, c.out, c.wide, c.soil, c.edge); if w == null { return false; } var tight = 0.0; for j in 1..w.n - 1 { tight = max(tight, abs(w.b[j].bend)); } if tight > 0.17 || w.n > 460 { free(w.b); w.b = w.b[..0]; r.ways--; return false; } return true;
+}
