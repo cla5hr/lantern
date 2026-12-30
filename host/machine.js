@@ -33,7 +33,7 @@ Store.prototype.flush = function () { var d = this.dirty; this.dirty = {}; if (t
 
 function Machine(opts) {
   var self = this;
-  this.o = opts; this.names = (opts.outside || []).map(function (s) { return new TextEncoder().encode(String(s).slice(0, 60)); }); this.name = null;
+  this.o = opts; this.outside(opts.outside);
   this.cpu = new opts.Cpu({ ram: opts.ram, jit: opts.Jit || null, portIn: function (p) { return self.portIn(p); }, portOut: function (p, v) { self.portOut(p, v); } });
   this.t0 = opts.now();
   this.width = opts.width; this.height = opts.height;
@@ -50,12 +50,19 @@ function Machine(opts) {
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
   this.wireNews = []; this.wireGot = 0; this.wireAt = 0;
-  if (opts.wire) { opts.wire.closeAll(); opts.wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (opts.onWake) opts.onWake(); }; }
+  this.join(opts.wire);
   this.cpu.reset(CODE + opts.kernel.entry);
   this.cpu.M32.set(opts.kernel.code, (CODE - B) >> 2);
   this.cpu.U8.set(opts.kernel.data, DATA - B);
 }
 var P = Machine.prototype;
+P.outside = function (names) { this.names = (names || []).map(function (s) { return new TextEncoder().encode(String(s).slice(0, 60)); }); this.name = null; };
+// The other Lantern: channels that programs had open before there was one are opened again.
+P.join = function (wire) {
+  var self = this, i; this.o.wire = wire; if (!wire) return;
+  wire.closeAll(); wire.onNews = function (c) { if (self.wireNews.indexOf(c + 2) < 0) self.wireNews.push(c + 2); self.cpu.pending |= 16; if (self.o.onWake) self.o.onWake(); };
+  if (this.wires.length) { for (i = 0; i < 40; i++) if (this.wires[i]) wire.reopen(i, this.wires[i]); this.wires = []; wire.onNews(-1); }
+};
 P.time = function () { return this.o.now() - this.t0; };
 // Memory as the machine names it; empty if not all of it is there.
 P.bytes = function (addr, n) { var a = (addr - B) >>> 0; if (!(n >= 0) || a + n > this.cpu.ram) return new Uint8Array(0); return this.cpu.U8.subarray(a, a + n); };
@@ -113,7 +120,7 @@ P.portOut = function (p, v) {
     case 0x01: this.on = false; this.cpu.stop = true; if (this.o.onPower) this.o.onPower(v, this.testStatus); return;
     case 0x02: this.testStatus = v; return;
     case 0x12: this.timer = v > 0 ? this.time() + v : -1; return;
-    case 0x22: this.fb = v; if (this.o.onFrameBuffer) this.o.onFrameBuffer(v, this.width, this.height); return;
+    case 0x22: this.fb = v; if (this.o.onFrameBuffer) this.o.onFrameBuffer.call(this, v, this.width, this.height); return;
     case 0x23: this.dx = v & 0xffff; this.dy = v >>> 16; return;
     case 0x24: if (this.o.onPresent) this.o.onPresent(this.dx, this.dy, v & 0xffff, v >>> 16); return;
     case 0x25: if (this.o.onCursor) this.o.onCursor(v); return;
@@ -271,17 +278,17 @@ P.settle = function (ms) {
   while (this.on && !this.cpu.waiting && !(this.cpu.M32[(isa.ST.SREG >> 2) + isa.SR.STATUS] & 2)) { if (this.o.now() > end || this.cpu.run(200) === 'halt') return false; }
   return this.on;
 };
-P.freeze = function () { return this.settle() ? freeze.take(this) : null; };      // all of it, as an object for freeze.pack or thaw; the machine itself goes on
+P.freeze = function (light) { return this.settle() ? freeze.take(this, light) : null; };      // all of it, as an object for freeze.pack or thaw; the machine itself goes on. light: without the user's disk, which thaw then takes from opts
 // A new machine that goes on where that one stood. opts as for Machine; kernel, system, ram and user come from what was frozen.
 function thaw(opts, shot) {
   var o = {}, k, m, w = opts.width, h = opts.height; for (k in opts) o[k] = opts[k];
-  o.kernel = { code: new Int32Array(0), data: new Uint8Array(0), bss: 0, entry: 0 }; o.system = shot.system; o.ram = shot.ram; o.width = shot.state.width; o.height = shot.state.height; o.user = freeze.disk(shot, Store);
+  o.kernel = { code: new Int32Array(0), data: new Uint8Array(0), bss: 0, entry: 0 }; o.system = shot.system; o.ram = shot.ram; o.width = shot.state.width; o.height = shot.state.height; if (!shot.light) o.user = freeze.disk(shot, Store);
   m = new Machine(o); freeze.into(m, shot); m.moved(1, w, h);
   return m;
 }
 // The kernel is told that the world around it is another one: 1 thawed, 2 turned back.
 P.moved = function (what, w, h) {
-  if (this.o.onFrameBuffer && this.fb) this.o.onFrameBuffer(this.fb, this.width, this.height);
+  if (this.o.onFrameBuffer && this.fb) this.o.onFrameBuffer.call(this, this.fb, this.width, this.height);
   this.send(13, what, 0, 0); if (what === 1 || w !== this.width || h !== this.height) this.resize(w, h);
 };
 module.exports = { thaw: thaw, Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };

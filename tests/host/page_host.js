@@ -22,7 +22,8 @@ E.getContext = function () { return { putImageData: function () { }, fillRect: f
 E.find = function (id) { var i, r; if (this.id === id) return this; for (i = 0; i < this.children.length; i++) { r = this.children[i].find(id); if (r) return r; } return null; };
 
 function Browser(html) {
-  this.html = html; this.local = {}; this.disk = {}; this.held = {}; this.ears = []; this.commits = 0; this.without = {};
+  this.html = html; this.local = {}; this.disk = {}; this.held = {}; this.ears = []; this.commits = 0; this.without = {}; this.bases = {}; // more databases: name -> store -> key -> value; disk is the one of the user
+  this.power = Infinity; this.full = null;      // how many more commits there will be before the power fails; full(name of the database, bytes): true = no room for these
 }
 Browser.prototype.open = function (href, session) { return new Tab(this, href, session || {}); };
 function part(html, id) { var m = new RegExp('<script type="[a-z/]+" id="' + id + '">([^<]*)</script>').exec(html); return m[1]; }
@@ -43,12 +44,12 @@ function Tab(browser, href, session) {
   var loc = { search: u.search, hash: u.hash, protocol: u.protocol, host: u.host, hostname: u.hostname, pathname: u.pathname, href: href, reload: function () { if (!self.gone) self.gone = loc.href; } };
   this.loc = loc;
   Object.assign(win, { requestAnimationFrame: function (f) { timer(f, 16); }, location: loc, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1, atob: atob, focus: function () { }, addEventListener: E.addEventListener, removeEventListener: E.removeEventListener,
-    history: { replaceState: function (a, b, to) { loc.href = to; loc.hash = ''; } }, URL: { createObjectURL: function () { reach('download'); return 'blob:'; }, revokeObjectURL: function () { } },
+    history: { replaceState: function (a, b, to) { loc.href = to; loc.hash = ''; } }, URL: { createObjectURL: function (b) { reach('download'); self.given = b; return 'blob:'; }, revokeObjectURL: function () { } },
     open: function () { reach('window.open'); return null; } });
   function lazy(o, n, get) { Object.defineProperty(o, n, { get: function () { reach(n); return get(); } }); }
   lazy(win, 'localStorage', function () { return storage(browser.local, self.touched, 'localStorage'); });
   Object.defineProperty(win, 'sessionStorage', { get: function () { if (browser.without.session) throw new Error('SecurityError'); return storage(self.session, self.touched, 'sessionStorage'); } });
-  lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function () { return database(browser); } }; });
+  lazy(win, 'indexedDB', function () { return browser.without.disk ? undefined : { open: function (name) { return database(browser, name); } }; });
   var nav = { clipboard: { writeText: function (t) { reach('clipboard ' + t); return Promise.resolve(); } } };
   this.nav = nav; if (browser.persist) nav.storage = { persist: function () { reach('persist'); return Promise.resolve(true); } };
   if (browser.sticks) nav.getGamepads = function () { return browser.sticks; };
@@ -71,16 +72,26 @@ Tab.prototype.button = function (re) { var v = this.el('visit'); return v ? v.ch
 Tab.prototype.text = function () { return this.el('visit') ? this.el('visit').children[0].textContent : ''; };
 Tab.prototype.close = function () { var self = this, h = this.browser.held, k; this.closed = true; this.timers.forEach(clearTimeout); if (this.win.lantern && this.win.lantern.machine) this.win.lantern.machine.on = false; this.browser.ears = this.browser.ears.filter(function (c) { return c.tab !== self; }); for (k in h) if (h[k] === this) delete h[k]; };
 Tab.prototype.reloaded = function () { this.close(); return this.browser.open(this.gone || this.loc.href, this.session); };
-function database(b) {
-  var rq = {};
+function database(b, name) {
+  var rq = {}, main = name === 'lantern-home';
+  function of(store) { var d; if (main) return b.disk; d = b.bases[name] = b.bases[name] || {}; return d[store] = d[store] || {}; }
+  function copy(v) { return v && v.slice && v.buffer ? v.slice() : JSON.parse(JSON.stringify(v)); }
   setTimeout(function () {
-    rq.result = { createObjectStore: function () { }, transaction: function (n, mode) {
-      var tx = {}, puts = {};
-      if (mode === 'readwrite') setTimeout(function () { for (var k in puts) b.disk[k] = puts[k]; b.commits++; tx.oncomplete({}); }, 0);
-      tx.abort = function () { };
-      tx.objectStore = function () { return { put: function (v, k) { puts[k] = v.slice(); }, openCursor: function () { var c = {}, keys = Object.keys(b.disk), i = 0; function step() { setTimeout(function () { c.result = i < keys.length ? { key: +keys[i], value: b.disk[keys[i]].slice(), continue: function () { i++; step(); } } : null; c.onsuccess(); }, 0); } step(); return c; } }; };
+    rq.result = { createObjectStore: function () { }, close: function () { }, transaction: function (n, mode) {
+      var tx = {}, todo = [], bytes = 0, over = false;
+      if (mode === 'readwrite') setTimeout(function () {
+        if (over || b.power <= 0) return; over = true;
+        if (b.full && b.full(name, bytes)) { if (tx.onabort) tx.onabort({}); return; }
+        b.power--; todo.forEach(function (f) { f(); }); b.commits++; if (tx.oncomplete) tx.oncomplete({});
+      }, 0);
+      tx.abort = function () { if (!over) { over = true; if (tx.onabort) setTimeout(tx.onabort, 0); } };
+      tx.objectStore = function (store) {
+        return { put: function (v, k) { v = copy(v); bytes += v.length || 0; todo.push(function () { of(store)[k] = v; }); }, clear: function () { todo.push(function () { var o = of(store), k; for (k in o) delete o[k]; }); },
+          openCursor: function () { var c = {}, o = of(store), keys = Object.keys(o), i = 0; function step() { setTimeout(function () { c.result = i < keys.length ? { key: +keys[i], value: copy(o[keys[i]]), continue: function () { i++; step(); } } : null; c.onsuccess(); }, 0); } step(); return c; } };
+      };
       return tx;
     } };
+    if (rq.onupgradeneeded && !main) rq.onupgradeneeded();
     rq.onsuccess();
   }, 0);
   return rq;

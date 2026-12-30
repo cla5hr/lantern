@@ -49,11 +49,12 @@ function leave() { // the same page without the link: one's own Lantern
   window.location.reload();
 }
 
+var BAR = 'box-sizing: border-box; display: flex; align-items: center; height: 36px; padding: 0 8px 0 14px; background: #f6c177; color: #241c3c; font: 14px system-ui, sans-serif; cursor: default; user-select: none; -webkit-user-select: none', WORDS = 'flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis';
+function real(f) { return function (e) { if (!e || e.isTrusted !== false) f(); }; }
 // file: from link.parse. Gives {file, height(), ask(what)}; ask(1): a program would like the user to keep the file.
 function begin(file) {
   var bar = document.createElement('div'), words = document.createElement('div'), keep = button('Keep the file', true), home = button('To my own Lantern', false), no = button('Not now', false), good = file.state === link.STATE.GOOD, done = false, quiet = 0, noes = 0, since = 0, said = ['', ''], name = '“' + file.name + '”';
-  style(bar, 'box-sizing: border-box; display: flex; align-items: center; height: 36px; padding: 0 8px 0 14px; background: #f6c177; color: #241c3c; font: 14px system-ui, sans-serif; cursor: default; user-select: none; -webkit-user-select: none');
-  style(words, 'flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis');
+  style(bar, BAR); style(words, WORDS);
   bar.id = 'visit'; bar.setAttribute('role', 'status');
   bar.appendChild(words); bar.appendChild(keep); bar.appendChild(no); bar.appendChild(home);
   function say(long, short) { said = [long, short]; fit(); }
@@ -66,7 +67,6 @@ function begin(file) {
     else if (good) say('You are visiting: somebody sent you ' + name + '. Nothing here can reach your own Lantern.', 'A visit: ' + name);
     else say('You are visiting, but what should be here did not arrive whole.', 'A visit');
   }
-  function real(f) { return function (e) { if (!e || e.isTrusted !== false) f(); }; }
   keep.addEventListener('click', real(function () {
     if (done || !good || Date.now() - since < 500) return; // the buttons just moved: that click was meant for something else
     done = true; show(false);
@@ -83,4 +83,4 @@ function begin(file) {
   window.addEventListener('resize', fit);
   return { file: file, height: function () { return bar.offsetHeight || 36; }, ask: function (what) { if (what === 1 && good && !done && !bar.asking && Date.now() > quiet) show(true); } };
 }
-module.exports = { begin: begin, hand: hand, listen: listen, waiting: waiting, forget: forget, leave: leave, KEPT: KEPT, POST: POST };
+module.exports = { style: style, button: button, real: real, BAR: BAR, WORDS: WORDS, begin: begin, hand: hand, listen: listen, waiting: waiting, forget: forget, leave: leave, KEPT: KEPT, POST: POST };

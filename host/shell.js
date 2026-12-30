@@ -1,7 +1,7 @@
 'use strict';
 // The page around the machine: canvas, input, sound, persistence. Conservative JavaScript:
 // it has to run in Moth too.
-var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, Cpu = require('./cpu.js').Cpu, Samples = require('./samples.js').Samples;
+var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, thaw = require('./machine.js').thaw, freeze = require('./freeze.js'), Cpu = require('./cpu.js').Cpu, Samples = require('./samples.js').Samples;
 var CURSORS = ['default', 'text', 'pointer', 'move', 'nwse-resize', 'wait', 'ew-resize', 'ns-resize', 'none', 'nesw-resize'];
 var CODES = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, Delete: 127, ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Home: 260, End: 261, PageUp: 262, PageDown: 263, Insert: 264, Shift: 265, Control: 266, Alt: 267, Meta: 268, PrintScreen: 269, ContextMenu: 270 };
 for (var fk = 1; fk <= 12; fk++) CODES['F' + fk] = 270 + fk;
@@ -61,8 +61,9 @@ function openStore(name, sectors, ready) {
   rq.onupgradeneeded = function () { rq.result.createObjectStore('chunks'); };
   rq.onerror = finish; rq.onblocked = finish;
   rq.onsuccess = function () {
-    var db = rq.result, all = db.transaction('chunks').objectStore('chunks').openCursor(), pending = null, busy = false;
+    var db = rq.result, all = db.transaction('chunks').objectStore('chunks').openCursor(), pending = null, busy = false, held = false;
     function save() {
+      if (held) return;
       var set = pending, tx, os, k; pending = null; busy = true;
       function failed() {
         var n; busy = false;
@@ -77,6 +78,15 @@ function openStore(name, sectors, ready) {
       tx.oncomplete = function () { busy = false; if (!store.persistent) { store.persistent = true; if (store.onTrouble) store.onTrouble(); } if (pending) save(); };
       tx.onabort = failed;
     }
+    // Another disk in the place of this one, all of it in one step or not at all (host/carry.js).
+    store.replace = function (chunks, done) {
+      var was = pending, tx, os, k; held = true; pending = null;
+      function end(ok) { var n; if (!held) return; held = false; if (ok) { store.chunks = chunks; store.dirty = {}; } else if (was) { pending = pending || {}; for (n in was) if (!(n in pending)) pending[n] = was[n]; } if (pending && !busy) save(); done(ok); }
+      try {
+        tx = db.transaction('chunks', 'readwrite'); tx.oncomplete = function () { end(true); }; tx.onabort = function () { end(false); };
+        os = tx.objectStore('chunks'); os.clear(); for (k = 0; k < chunks.length; k++) if (chunks[k]) os.put(chunks[k], k);
+      } catch (e) { if (tx) { try { tx.abort(); } catch (e2) { } } end(false); }
+    };
     all.onerror = finish;
     all.onsuccess = function () {
       var c = all.result;
@@ -116,7 +126,7 @@ Sound.prototype.set = function (i, wave, vol, hz16) {
   v.gain.gain.setTargetAtTime(vol / 255 * (wave === 1 || wave === 4 ? 1 : 0.5), t, 0.004);
 };
 
-// cfg: {visit: from host/visit.js, or nothing; app: from host/app.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, Jit or null, ram, net, disk (name of the IndexedDB), log}
+// cfg: {visit: from host/visit.js, or nothing; app: from host/app.js, or nothing; link: {base, file, ask} for the machine, begun(api, saves) once it runs; outside: [{url, name}] of pages to show in a window, or nothing; canvas, status(text), kernel, system, packed(): the same as it came with the page, or null, bare(system): the network of a visit, Jit or null, ram, net, disk (name of the IndexedDB), log}
 function start(cfg) {
   var canvas = cfg.canvas, ctx = canvas.getContext('2d', { alpha: false }), sound = new Sound(), machine = null, image = null, queued = false, wakeAt = null, channel = null;
   var touched = false, shape = 0, unsaved = false, unit = 0, lastWidth = 0; // touched: fingers were used last, not a mouse; shape: of the pointer (Cursor); unit: how large one of our pixels is on the page
@@ -135,23 +145,33 @@ function start(cfg) {
     canvas.style.width = w * u + 'px'; canvas.style.height = h * u + 'px'; canvas.style.imageRendering = u * d > 1 && Math.abs(u * d - Math.round(u * d)) < 0.01 ? 'pixelated' : 'auto';
     return [w, h];
   }
-  function begin(store) {
-    var s = fit(), mem, seen = false;
-    onHole(null); setPads([]);
+  // What a machine may reach outside of itself. In a visit (host/visit.js, host/carry.js) that is next to nothing.
+  function rights(system) {
+    var v = cfg.visit;
+    return { net: v && cfg.bare ? cfg.bare(system) : cfg.net, outside: cfg.outside && !v ? cfg.outside.map(function (o) { return o.name; }) : null, onFile: files && !v ? offer : null, onAsk: files && !v ? choose : null, link: v && v !== linked ? { base: cfg.link && cfg.link.base } : cfg.link, wire: v ? null : cfg.wire || null };
+  }
+  // shot: a frozen machine that goes on (host/freeze.js); then false = there is no memory for it.
+  function begin(store, shot) {
+    var s = fit(), me, seen = !!shot, more = rights(shot ? shot.system : cfg.system), k;
+    onHole(null); setPads([]); off = null;
+    if (!store) store = new Store(131072);
+    if (!store.replace) store.replace = function (chunks, done) { store.chunks = chunks; store.dirty = {}; done(true); };
     store.onTrouble = function () { cfg.status(store.persistent ? '' : 'Changes can no longer be saved in this browser.'); look(); };
     var opts = {
-      Cpu: Cpu, Jit: cfg.Jit, ram: cfg.ram, kernel: cfg.kernel, system: cfg.system, user: store, width: s[0], height: s[1], now: now, net: cfg.net,
-      onFrameBuffer: function (addr, w, h) { image = new ImageData(new Uint8ClampedArray(machine ? machine.cpu.buffer : mem, addr - 65536, w * h * 4), w, h); },
+      Cpu: Cpu, Jit: cfg.Jit, ram: cfg.ram, kernel: cfg.kernel, system: cfg.system, user: store, width: s[0], height: s[1], now: now,
+      onFrameBuffer: function (addr, w, h) { try { image = new ImageData(new Uint8ClampedArray((this.cpu || machine.cpu).buffer, addr - 65536, w * h * 4), w, h); } catch (e) { image = null; } },
       onPresent: function (x, y, w, h) { if (!seen && image && !plain()) { seen = true; cfg.status(''); } if (image) ctx.putImageData(image, 0, 0, x, y, w, h); },
       onCursor: function (n) { shape = n; canvas.style.cursor = CURSORS[n & 255] || 'default'; },
       onSound: function (v, w, a, f) { sound.set(v, w, a, f); }, samples: sound.samples,
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
-      onPower: function (mode) { if (mode !== 1 && cfg.wire) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { machine = null; image = null; begin(store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(store); }; } },
+      onPower: function (mode) { if (mode !== 1 && cfg.wire && !cfg.visit) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { if (machine !== me) return; machine = null; image = null; begin(api.store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(api.store); }; } },
       onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
-      onWake: wake, outside: cfg.outside ? cfg.outside.map(function (o) { return o.name; }) : null, onHole: onHole, onPad: setPads, onFile: files && !cfg.visit ? offer : null, onAsk: files && !cfg.visit ? choose : null, onScreen: screen, link: cfg.link, wire: cfg.wire || null
+      onWake: wake, onHole: onHole, onPad: setPads, onScreen: screen, carry: carry ? carry.can : null, onCarry: carry ? carry.act : null
     };
-    machine = null;
+    for (k in more) opts[k] = more[k];
+    machine = null; image = null; api.store = store;
+    if (shot) { try { machine = thaw(opts, shot); } catch (e) { if (cfg.log) cfg.log('' + e); return false; } api.store = machine.o.user; cfg.status(''); }
     while (!machine) { // first without the translator, then with less and less memory
       try { machine = new Machine(opts); }
       catch (e) {
@@ -161,8 +181,9 @@ function start(cfg) {
       }
     }
     if (cfg.log) cfg.log('engine: ' + (machine.cpu.jit ? 'translator' : 'interpreter') + ', ' + (machine.cpu.ram >> 20) + ' MB');
-    api.machine = machine; api.store = store; unsaved = false; look();
+    api.machine = me = machine; unsaved = false; look();
     wake();
+    return true;
   }
   // A page of the browser outside in one of our windows (one of cfg.outside, from the helper in relay/). It lies on the canvas and
   // is cut to the parts that no window of ours covers, so there the pointer goes to it by itself, and elsewhere to us.
@@ -231,7 +252,7 @@ function start(cfg) {
   // Slices of the machine run as separate tasks, so the page stays responsive.
   function tick() {
     queued = false;
-    if (!machine) return;
+    if (!machine || paused) return;
     var r = machine.run(10);
     if (r === null) return;
     if (r === 0) wake(); else if (r > 0) later(r);
@@ -245,9 +266,10 @@ function start(cfg) {
   var files = typeof FileReader !== 'undefined' && typeof Blob !== 'undefined' && window.URL && window.URL.createObjectURL;
   // list: [path, File, or null for a folder]. They are read one after the other and handed over; when the machine
   // has not taken much of what came before, the next ones wait.
-  function bring(list, x, y) {
+  function bring(list, x, y, only) { // only: nothing but a frozen computer is wanted
     var m = machine; if (!m || !list.length) return;
     list = list.slice(0, 5000); m.coming += list.length;
+    function frozen(b) { return carry && b.length >= 16 && freeze.is(b); }      // a whole computer (host/carry.js)
     function next() {
       var it, r, n = 0, i;
       if (!list.length || machine !== m) return;
@@ -256,11 +278,9 @@ function start(cfg) {
       it = list.shift();
       function done(data) { m.coming--; m.give(toBytes(it[0]), data, x, y); wake(); next(); }
       if (!it[1]) { done(new Uint8Array(0)); return; }
-      if (it[1].size > 67108864) { done(null); return; }
-      r = new FileReader();
-      r.onload = function () { done(new Uint8Array(r.result)); };
-      r.onerror = function () { done(null); };
-      r.readAsArrayBuffer(it[1]);
+      function read(from, f) { r = new FileReader(); r.onload = function () { f(new Uint8Array(r.result)); }; r.onerror = function () { done(null); }; r.readAsArrayBuffer(from); }
+      function all() { read(it[1], function (b) { if (!frozen(b)) { if (only) { m.coming--; carry.no(); } else done(b); return; } m.coming--; next(); carry.open(b, b.length > 67108864 || cfg.visit ? null : function () { m.coming++; done(b); }); }); }
+      if (it[1].size <= 67108864) all(); else read(it[1].slice(0, 16), function (b) { if (frozen(b) && it[1].size < 500000000) all(); else if (only) { m.coming--; carry.no(); } else done(null); });
     }
     next();
   }
@@ -282,11 +302,11 @@ function start(cfg) {
     if (!items.length && data.files) for (i = 0; i < data.files.length; i++) out.push([data.files[i].name, data.files[i]]);
     close();
   }
-  function choose(kind) { // 1 files, 2 a folder, 3 one file
+  function choose(kind, only) { // 1 files, 2 a folder, 3 one file
     var f = document.createElement('input'), m = machine, open = 1; m.coming++; // while the question is open something may still come
     f.type = 'file'; f.multiple = kind === 1 || kind === 2 && inside; if (kind === 2 && !inside) f.webkitdirectory = true; f.style.display = 'none';
     function gone() { m.coming -= open; open = 0; if (f.parentNode) f.parentNode.removeChild(f); }
-    f.onchange = function () { var l = [], i; for (i = 0; i < f.files.length; i++) l.push([f.files[i].webkitRelativePath || f.files[i].name, f.files[i]]); bring(l, -1, -1); gone(); };
+    f.onchange = function () { var l = [], i; for (i = 0; i < f.files.length; i++) l.push([f.files[i].webkitRelativePath || f.files[i].name, f.files[i]]); bring(l, -1, -1, only === true); gone(); };
     f.oncancel = gone;
     window.addEventListener('focus', function back() { window.removeEventListener('focus', back); setTimeout(function () { if (!f.files || !f.files.length) gone(); }, 3000); }); // where nobody tells of a cancel
     document.body.appendChild(f); f.click();
@@ -303,6 +323,12 @@ function start(cfg) {
   var dragAt = null;
 
   // ---- the page itself ----
+  var linked = cfg.visit, paused = false, api, carry = linked ? null : require('./carry.js').create({      // the whole computer, frozen and thawed
+    system: cfg.system, packed: cfg.packed || function () { return null; }, disk: cfg.disk, storage: cfg.storage, wire: cfg.wire, offer: offer, choose: function () { if (files) choose(3, true); }, fit: resized, touched: function () { return touched; },
+    machine: function () { return machine; }, store: function () { return api.store; }, mine: function () { return first; }, keeps: function () { return first && api.store.persistent === true; }, begin: begin, stop: function () { machine = null; image = null; api.machine = null; }, pause: function (on) { paused = on; if (!on) wake(); },
+    guest: function (v) { cfg.visit = v; api.away = !!v; }, letGo: letGo, still: function (on) { send(10, on || document.hidden ? 1 : 0, 0, 0); }, focus: function () { if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); },
+    promote: function (store) { var r = rights(cfg.system), k; for (k in r) if (k !== 'wire') machine.o[k] = r[k]; machine.o.user = store; api.store = store; machine.outside(r.outside); machine.join(r.wire); look(); resized(); wake(); }
+  });
   if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.
   var root = document.documentElement, inside = !!(cfg.app && cfg.app.native);      // inside: the Android app around us, always in the whole screen
@@ -324,7 +350,7 @@ function start(cfg) {
     if (document.fullscreenElement && k && k.lock) k.lock().catch(function () { }); else if (k && k.unlock) k.unlock();
     look();
   });
-  window.addEventListener('beforeunload', function (e) { if ((unsaved || hole || cfg.wire && cfg.wire.state() > 1 && cfg.wire.state() < 8) && machine && machine.on) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', function (e) { if ((unsaved || hole || cfg.visit && !linked || cfg.wire && cfg.wire.state() > 1 && cfg.wire.state() < 8) && machine && machine.on) { e.preventDefault(); e.returnValue = ''; } });
 
   function mods(e) { return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (e.repeat ? 16 : 0); }
   function pos(e) { var r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(canvas.width - 1, Math.floor((e.clientX - r.left) * canvas.width / r.width))), Math.max(0, Math.min(canvas.height - 1, Math.floor((e.clientY - r.top) * canvas.height / r.height)))]; }
@@ -338,7 +364,8 @@ function start(cfg) {
   canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
   canvas.addEventListener('wheel', function (e) { var p = pos(e), d = e.deltaY || 0; if (e.deltaMode === 1) d *= 30; else if (e.deltaMode === 2) d *= 400; send(6, p[0], p[1], Math.round(d)); e.preventDefault(); }, { passive: false });
   var down = {}; // keys held: let go of them when the page loses the keyboard, nobody tells us later
-  window.addEventListener('blur', function () { for (var c in down) send(2, +c, 0, 0); down = {}; });
+  function letGo() { for (var c in down) send(2, +c, 0, 0); down = {}; }
+  window.addEventListener('blur', letGo);
   // Another tab is in front: games pause and fall silent as if their window had lost the keyboard.
   document.addEventListener('visibilitychange', function () { sound.samples.sleep(document.hidden); send(10, document.hidden ? 1 : 0, 0, 0); });
   // Buttons for fingers that a program has drawn (win_pad): a finger on one holds down its key. Several at a time, and a finger may
@@ -529,16 +556,16 @@ function start(cfg) {
     if (q && q.addEventListener) q.addEventListener('change', function () { resized(); watchScale(); }, { once: true });
   }
   if (cfg.Jit && window.matchMedia) watchScale();
-  var api = { machine: null, store: null, wake: wake };
+  api = { machine: null, store: null, wake: wake, away: false, carry: carry };      // away: one's own Lantern rests, another one is visited
   var first = true, used = -10000;
+  ['mousedown', 'mouseup', 'keydown', 'touchend'].forEach(function (n) { window.addEventListener(n, function (e) { if (e.isTrusted !== false) used = now(); }, true); });
   if (cfg.visit) { // an empty disk in memory; what is stored in the browser is not even opened
-    ['mousedown', 'mouseup', 'keydown', 'touchend'].forEach(function (n) { window.addEventListener(n, function (e) { if (e.isTrusted !== false) used = now(); }, true); });
     begin(new Store(131072));
     return api;
   }
   claim(cfg.disk, function (mine) {
     first = mine;
-    openStore(cfg.disk, 131072, function (store) { if (!mine) { store.persistent = false; store.onFlush = null; } begin(store); if (cfg.begun) cfg.begun(api, mine && store.persistent); });
+    openStore(cfg.disk, 131072, function (store) { if (!mine) { store.persistent = false; store.onFlush = null; } begin(store); if (mine) carry.load(); if (cfg.begun) cfg.begun(api, mine && store.persistent); });
   });
   return api;
 }

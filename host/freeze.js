@@ -38,13 +38,13 @@ function state(m) {
   if (w) for (i = 0; i < 40; i++) s.names.push(w.name(i) || ''); else s.names = m.wires;
   return s;
 }
-function take(m) {
+function take(m, light) {
   var M = m.cpu.M32, U = m.cpu.U8, free = unused(m), list = [], i, out, ch = m.o.user.chunks, c = [], d;
   for (i = 0; i < free.length; i++) if (!free[i] && !empty(M, i)) list.push(i);
   out = new Uint8Array(list.length * PAGE); for (i = 0; i < list.length; i++) out.set(U.subarray(list[i] * PAGE, (list[i] + 1) * PAGE), i * PAGE);
-  for (i = 0; i < ch.length; i++) if (ch[i]) c.push(i);
+  if (!light) for (i = 0; i < ch.length; i++) if (ch[i]) c.push(i);
   d = new Uint8Array(c.length * CHUNK); for (i = 0; i < c.length; i++) d.set(ch[c[i]], i * CHUNK);
-  return { when: Math.floor(Date.now() / 1000), ram: m.cpu.ram, state: state(m), pages: list, memory: out, sectors: m.o.user.sectors, chunks: c, disk: d, system: m.o.system, picture: picture(m, 320, 240) };
+  return { light: light === true, when: Math.floor(Date.now() / 1000), ram: m.cpu.ram, state: state(m), pages: list, memory: out, sectors: m.o.user.sectors, chunks: c, disk: d, system: m.o.system, picture: picture(m, 320, 240) };
 }
 // The user's disk as it was, for a new machine.
 function disk(shot, Store) { var s = new Store(shot.sectors), i; for (i = 0; i < shot.chunks.length; i++) s.chunks[shot.chunks[i]] = shot.disk.slice(i * CHUNK, (i + 1) * CHUNK); return s; }
@@ -187,7 +187,7 @@ function squeeze(data, then) {
 // ---- the file ------------------------------------------------------------------------------------------------------------------
 // Which system disk it is: when it was built, and its check sum.
 function made(system) { var at = 40; return system.length > at + 4 ? new DataView(system.buffer, system.byteOffset, system.length).getInt32(at, true) : 0; }
-// how: {system: the packed system disk, a function that gives it, or null: it stays out; sum: its check sum, if known; own: true = without the
+// how: {system: the packed system disk, or a function that gives it; true: it is packed here, nothing: it stays out; sum: its check sum, if known; own: true = without the
 // browser's packer; tell(0 to 1)}. then([parts of the file]) or then(null). The first part is the head.
 function pack(shot, how, then) {
   var head = writer(), raw = {}, done = [], k = 0, sum = how.sum !== undefined ? how.sum : link.crc32(shot.system) | 0, all = 0, been = 0, p = shot.picture;
@@ -199,7 +199,7 @@ function pack(shot, how, then) {
     if (b) { done.push(b); been += raw[PARTS[k]].length; k++; }
     if (how.tell) how.tell(been / all);
     if (k === PARTS.length) { finish(); return; }
-    if (PARTS[k] === 'system') { b = typeof how.system === 'function' ? how.system() : how.system; next(b || new Uint8Array(0)); return; }
+    if (PARTS[k] === 'system' && how.system !== true) { b = typeof how.system === 'function' ? how.system() : how.system; next(b || new Uint8Array(0)); return; }
     deflate(raw[PARTS[k]], how.own ? 'own' : '', next);
   }
   function finish() {
