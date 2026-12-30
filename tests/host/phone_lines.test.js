@@ -106,7 +106,8 @@ async function lines() {
   p.routes[WEB + ':80'] = servers.cut.port; c = line(q, 'echo.test', 80); await until(function () { return c.status() === 3; }); check('the net goes away in the middle: no words among the bytes', c.status() === 3 && text(c) === 'half', [c.status(), text(c)]); check('all let go again', await gone(q), [p.main.f.threads, p.threads.length, p.socks.size]);
   // not faster than the page
   p.routes[WEB + ':80'] = servers.big.port; p.routes[WEB + ':443'] = servers['tls big'].port;
-  for (t of [80, 443]) { c = line(q, 'safe.test', t, t === 80 ? 0 : 1); await opened(c); c.send(Buffer.from(t === 80 ? '6000000' : 'x')); x = -1; await until(function () { var was = x; x = c.waiting(); return x > 900000 && x === was; }); await wait(60); check('waits for the page, port ' + t, c.waiting() > 900000 && c.waiting() <= 1048576, c.waiting()); r = t === 80 ? 6000000 : 3000064; await until(function () { return drain(c).length >= r; }); check('and goes on as it takes', drain(c).length === r, drain(c).length); c.close(); }
+  for (t of [80, 443]) { c = line(q, 'safe.test', t, t === 80 ? 0 : 1); await opened(c); c.send(Buffer.from(t === 80 ? '6000000' : 'x')); x = -1; await until(function () { var was = x; x = c.waiting(); return x > 900000 && x === was; }); await wait(60); check('waits for the page, port ' + t, c.waiting() > 900000 && c.waiting() <= 1048576, c.waiting()); await p.pass(25000); check('even if that takes it 25 seconds, port ' + t, c.status() === 2 && c.waiting() <= 1048576, [c.status(), c.waiting()]); r = t === 80 ? 6000000 : 3000064; await until(function () { return drain(c).length >= r; }); check('and goes on as it takes', drain(c).length === r, drain(c).length); c.close(); }
+  p.routes[WEB + ':80'] = servers.big.port; c = line(q, 'echo.test', 80); await opened(c); c.send(Buffer.from('6000000')); await until(function () { return c.waiting() > 900000; }); c.ws.send('+900000000'); c.ws.send('+900000000'); c.ws.send('+900000000'); x = -1; await until(function () { var was = x; x = c.waiting(); return x > 1500000 && x === was; }); await wait(60); check('a page that says it used more than it got: not more than it got', c.waiting() > 1500000 && c.waiting() <= 2097152 && !p.crashed, [c.waiting(), p.crashed]); c.close();
   p.routes[WEB + ':80'] = servers.deaf.port; c = line(q, 'echo.test', 80); await opened(c); b = new Uint8Array(65536); for (i = 0, r = 0; r < 20; i++) { if (c.send(b)) r = 0; else { r++; await wait(5); } } x = c.ws.bufferedAmount; check('a server that takes nothing: the page has to wait', c.send(b) === 0 && x > 1048576 && x < 1200000, x); await p.pass(75000); check('and after a silent minute it is over', c.status() === 3); check('with all its threads', await gone(q), [p.main.f.threads, p.threads.length]);
   // silence
   p.routes[WEB + ':80'] = servers.echo.port; c = line(q, 'echo.test', 80); await opened(c); for (i = 0; i < 5; i++) { await p.pass(40000); c.send(Buffer.from('.')); await until(function () { return drain(c).length > i; }); } check('somebody who says something now and then stays', c.status() === 2 && text(c) === '.....', [c.status(), text(c)]); await p.pass(58000); check('nearly a minute', c.status() === 2); await p.pass(13000); check('a minute', c.status() === 3);
@@ -145,6 +146,27 @@ async function nonsense() {
   q = { p: new Phone(dex, 35, { 'index.html': Buffer.from('x') }, SEED), a: PH.page() }; p = q.p; p.start(); p.names['echo.test'] = [WEB]; p.routes[WEB + ':80'] = servers.echo.port; all.push(p); q.n = NET.create({ relay: { line: q.a.line } }); i = line(q, 'echo.test', 80); j = line(q, 'echo.test', 80); j.close(); check('a line before there is a channel', i.status() === 1); p.load(q.a.ear); check('goes out as soon as there is one', await opened(i) === 2 && p.calls.length === 1, p.calls);
 }
 
+// ---- closed between any two steps -----------------------------------------------------------------------------------------------------
+// The user goes away at the very moment when a thread of the line is about to call something of Android, once for each such call. No time goes by
+// afterwards: whoever then still waits for something would wait for ever.
+async function moments() {
+  var first = {}, order = [], q, p, k, hit, near, c, i, port, list;      // the thread of the window can only do this while it does nothing else: p.m.deep
+  async function one(at, nth) { // at null: only finds out which calls there are
+    q = phone(); p = q.p; hit = null; k = {}; near = false; port = p.main.f.port.ear; p.names = { 'safe.test': ['8.8.8.8', WEB] }; p.routes['8.8.8.8:443'] = 'refused'; p.routes[WEB + ':443'] = servers['tls big'].port;
+    p.hook = function (name) {
+      if (p.m.thread === null || hit) return; k[name] = (k[name] || 0) + 1; var id = name + ' ' + k[name];
+      if (at === null) { if (!first[id] && k[name] <= nth) { first[id] = 1; order.push(id); } return; }
+      if (id === at) near = true; if (near && !p.m.deep) { hit = id; p.on(port, 'onMessage(Landroid/webkit/WebMessagePort;Landroid/webkit/WebMessage;)V', [{}, { text: '#aac' }]); }
+    };
+    function say(t) { p.on(port, 'onMessage(Landroid/webkit/WebMessagePort;Landroid/webkit/WebMessage;)V', [{}, { text: t }]); }
+    say('#aaos443 safe.test'); await until(function () { return hit || !p.main.f.threads || p.log.some(function (l) { return /^app says #aak/.test(l); }); }); if (!hit) say('#aadhello'); await until(function () { return hit || at === null && p.threads.some(function (t) { return t.waits === 'room'; }); });
+    if (at === null) { p.hook = null; say('#aac'); return await gone(q); }                 // what is called after the end is no moment to end it
+    return hit && await gone(q) && !p.crashed ? null : [at, hit, p.main.f.threads, p.threads.map(function (t) { return t.name + ' ' + t.waits; }), p.socks.size, p.crashed];
+  }
+  for (i = 0; i < 3; i++) await one(null, 3); list = []; for (i = 0; i < order.length; i++) { c = await one(order[i]); if (c) list.push(c); }
+  check('closed at any of ' + order.length + ' moments: everything is let go', order.length > 60 && !list.length, [order.length].concat(list.slice(0, 4)));
+}
+
 // ---- everything at once, in many orders ------------------------------------------------------------------------------------------------
 async function storm(seed) { // lines that are opened, used and closed at random, while the threads run in another order each time
   var q = phone({ seed: seed }), p = q.p, x = seed, l = [], i, k, c, n, names = ['echo.test', 'safe.test', 'big.test', 'bye.test', 'cut.test', 'silent.test', 'nobody.test', 'home.test', 'refused.test'], faults = [];
@@ -168,7 +190,7 @@ async function storm(seed) { // lines that are opened, used and closed at random
 var guard = setTimeout(function () { console.log('FAIL it hangs; --seed ' + SEED); process.exit(1); }, 100000 * (+process.env.LANTERN_PATIENCE || 1)), t0 = Date.now();
 (async function () {
   function lap(w) { if (verbose) console.log('-- ' + w + ' ' + (Date.now() - t0) + ' ms'); }
-  addresses(); lap('addresses'); await begin(); await lines(); lap('lines'); await nonsense(); lap('nonsense');
+  addresses(); lap('addresses'); await begin(); await lines(); lap('lines'); await nonsense(); lap('nonsense'); await moments(); lap('moments');
   for (var i = 0; i < 12; i++) { var f = await storm(SEED + i); check('a storm, --seed ' + (SEED + i), !f.length, f); } lap('storms');
   check('no thread ever fell over', all.every(function (p) { return !p.crashed; }), all.map(function (p) { return p.crashed; }).filter(Boolean)[0]);
   all.forEach(function (p) { p.close(); }); clearTimeout(guard); if (bad) console.log('--seed ' + SEED);

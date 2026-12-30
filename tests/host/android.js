@@ -9,7 +9,8 @@
 // without a route leads nowhere. phone.calls has every address the app tried, phone.lookups every name. Nothing leaves this computer.
 //
 //   var p = new Phone(dex, 35, {'index.html': bytes});  p.start(intent);  p.load(js)  the page is there;  p.on(object, 'method()V', [arguments])
-//   p.pass(ms)  time goes by for the app (p.live = true: real time instead);  p.seed  the order of the threads
+//   p.pass(ms)  time goes by for the app (p.live = true: real time instead);  p.seed  the order of the threads;  p.hook(name, object)  hears of every
+//   call into Android just before it happens, in whatever thread
 var fs = require('fs'), path = require('path'), net = require('net'), tls = require('tls'), D = require('./dex_check.js'), APP = require('../../host/app.js'), ADR = require('../../relay/addresses.js');
 var table = D.api(fs.readFileSync(path.join(__dirname, 'android_api.txt'), 'utf8'));
 function need(ok, what) { if (!ok) throw new Error(what); }
@@ -77,13 +78,13 @@ function Phone(dex, sdk, assets, seed) { // assets: {name: bytes}
   function random() { var t = self.seed = self.seed + 0x6D2B79F5 | 0; t = Math.imul(t ^ t >>> 15, 1 | t); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
   function few(n) { return Math.floor(random() * n); }
   function steps(t, n) { // some steps of a thread, until it waits
-    var was = self.m.thread, r, e; self.m.thread = t;
+    var was = self.m.thread, r, e; self.m.thread = t; t.runs = true;
     try { while (n-- > 0 && t.ready) { e = t.err; t.err = null; r = e ? t.gen.throw(e) : t.gen.next(t.give); t.give = undefined; if (r.done) { t.ready = false; over(t); } else if (r.value instanceof D.Wait) { t.ready = false; t.waits = r.value.what; r.value.promise.then(function (v) { t.give = v; t.ready = true; kick(); }, function (e) { t.err = e; t.ready = true; kick(); }); } } }
     catch (e) { t.ready = false; over(t); self.crashed = self.crashed || (e.e ? 'uncaught ' + e.e.type + ' ' + e.e.message : e.stack); }
-    self.m.thread = was;
+    self.m.thread = was; t.runs = false;
   }
   function over(t) { self.threads = self.threads.filter(function (x) { return x !== t; }); }
-  function ready() { return self.threads.filter(function (t) { return t.ready; }); }
+  function ready() { return self.threads.filter(function (t) { return t.ready && !t.runs; }); }
   function due() { return self.queue.length && self.queue[0].at <= self.time() ? self.queue[0] : null; }
   this.between = function () { if (self.deep || !self.threads.length || few(12)) return; var l = ready(); if (l.length) { self.deep = true; steps(l[few(l.length)], 1 + few(30)); self.deep = false; } };
   function kick() { if (!self.pumping) { self.pumping = true; setImmediate(pump); } }
@@ -165,7 +166,7 @@ function Phone(dex, sdk, assets, seed) { // assets: {name: bytes}
   this.close = function () { self.socks.forEach(function (o) { if (o.node) o.node.destroy(); }); };
 
   function uri(t) { return { text: t, u: new URL(t) }; } this.uri = uri;
-  var world = { between: this.between, make: function (n) { var t = 'L' + n.replace(/\./g, '/') + ';'; return self.m.is(t, 'Ljava/lang/Throwable;') ? { type: t } : { made: n }; }, call: function (n, on, a, kind) { var s = n.replace(/^.*\.(?=[^.]+\.[^.]+$)/, ''); if (!CALLS[s]) throw new Error('stand-in without ' + s); return CALLS[s](on, a, kind); }, get: function (n, on) { return /SDK_INT/.test(n) ? self.sdk : /\.(NO_PROXY|MILLISECONDS|ISO_8859_1|CONSUMED)$/.test(n) ? (/CONSUMED/.test(n) ? 'consumed' : n.replace(/^.*\./, '')) : on[n.replace(/^.*\./, '')]; } };
+  var world = { between: this.between, make: function (n) { var t = 'L' + n.replace(/\./g, '/') + ';'; return self.m.is(t, 'Ljava/lang/Throwable;') ? { type: t } : { made: n }; }, call: function (n, on, a, kind) { var s = n.replace(/^.*\.(?=[^.]+\.[^.]+$)/, ''); if (!CALLS[s]) throw new Error('stand-in without ' + s); if (self.hook) self.hook(s, on); return CALLS[s](on, a, kind); }, get: function (n, on) { return /SDK_INT/.test(n) ? self.sdk : /\.(NO_PROXY|MILLISECONDS|ISO_8859_1|CONSUMED)$/.test(n) ? (/CONSUMED/.test(n) ? 'consumed' : n.replace(/^.*\./, '')) : on[n.replace(/^.*\./, '')]; } };
   this.m = new D.Machine(dex, table, world); var P = 'Lio/github/cla5hr/lantern/';
   this.main = this.m.create(P + 'Main;'); this.on(this.main, '<init>()V', []);
 }
