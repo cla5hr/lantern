@@ -166,7 +166,7 @@ function start(cfg) {
       onConsole: function (l) { if (cfg.log) cfg.log(l); },
       onClip: function (b) { copyOut(new TextDecoder().decode(b)); },
       onPower: function (mode) { if (mode !== 1 && cfg.wire && !cfg.visit) cfg.wire.hangUp(); if (mode === 1) { cfg.status('Starting…'); setTimeout(function () { if (machine !== me) return; machine = null; image = null; begin(api.store); }, 50); } else if (mode === 2) cfg.status('The system stopped because of an internal error. Reload the page to start again.'); else { ctx.fillStyle = '#0d0b14'; ctx.fillRect(0, 0, canvas.width, canvas.height); cfg.status('Lantern is off. Press any key to switch it on.'); off = function () { off = null; cfg.status('Starting…'); begin(api.store); }; } },
-      onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
+      onHalt: function (t) { cfg.status('The machine stopped (cause ' + t.cause + ', address 0x' + (t.epc >>> 0).toString(16) + '). Reload the page to start again.'); if (turn && turn.can()) { stopped = true; require('./carry.js').word('The machine stopped. The last minutes are still there.', ['Turn it back', function () { turn.open(false); }], 0); } if (cfg.log) cfg.log('HALT ' + JSON.stringify(t)); },
       onWake: wake, onHole: onHole, onPad: setPads, onScreen: screen, carry: carry ? carry.can : null, onCarry: carry ? carry.act : null
     };
     for (k in more) opts[k] = more[k];
@@ -181,7 +181,7 @@ function start(cfg) {
       }
     }
     if (cfg.log) cfg.log('engine: ' + (machine.cpu.jit ? 'translator' : 'interpreter') + ', ' + (machine.cpu.ram >> 20) + ' MB');
-    api.machine = me = machine; unsaved = false; look();
+    api.machine = me = machine; unsaved = false; look(); if (carry) { carry.wire(); turn.close(); turn.follow(machine); }
     wake();
     return true;
   }
@@ -253,14 +253,15 @@ function start(cfg) {
   function tick() {
     queued = false;
     if (!machine || paused) return;
-    var r = machine.run(10);
+    var t = now(), r = machine.run(10);
     if (r === null) return;
+    if (turn) turn.ran(r, now() - t);
     if (r === 0) wake(); else if (r > 0) later(r);
   }
   function later(ms) { if (wakeAt) clearTimeout(wakeAt); wakeAt = setTimeout(function () { wakeAt = null; wake(); }, ms); }
   function wake() { if (queued) return; queued = true; if (channel) channel.port2.postMessage(0); else setTimeout(tick, 0); }
   if (typeof MessageChannel !== 'undefined') { channel = new MessageChannel(); channel.port1.onmessage = tick; }
-  function send(t, a, b, c) { if (machine) { machine.send(t, a, b, c); wake(); } }
+  function send(t, a, b, c) { if (machine) { machine.send(t, a, b, c); if (turn && (t === 1 || t === 4)) turn.touch(); wake(); } }
 
   // ---- files from and for the computer around us ----
   var files = typeof FileReader !== 'undefined' && typeof Blob !== 'undefined' && window.URL && window.URL.createObjectURL;
@@ -323,11 +324,19 @@ function start(cfg) {
   var dragAt = null;
 
   // ---- the page itself ----
+  var stopped = false, turn = cfg.visit ? null : require('./rewind.js').create({      // the last minutes, to go back to
+    now: now, room: room(), every: touched0() ? 4000 : 2000, later: function (f, ms) { return setTimeout(f, ms); }, stop: function (t) { clearTimeout(t); }, storage: cfg.storage, machine: function () { return machine; }, free: function () { return !!machine && !paused && !carry.shows(); },
+    pause: function (on) { paused = on; if (!on) { if (stopped && machine.on) { stopped = false; cfg.status(''); } wake(); } }, still: still, letGo: letGo, focus: function () { if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); }
+  });
+  // How much of the browser's memory the last minutes may take: on phones and small machines little, or nothing at all.
+  function touched0() { return !!(navigator.maxTouchPoints > 1 && Math.min(window.innerWidth, window.innerHeight) < 600); }
+  function room() { var g = navigator.deviceMemory || (touched0() ? 3 : 8); return cfg.Jit && g > 2 ? (g <= 4 ? 48 : touched0() ? 64 : 128) * 1048576 : 0; }
+  function still(on) { send(10, on || document.hidden ? 1 : 0, 0, 0); }
   var linked = cfg.visit, paused = false, api, carry = linked ? null : require('./carry.js').create({      // the whole computer, frozen and thawed
     system: cfg.system, packed: cfg.packed || function () { return null; }, disk: cfg.disk, storage: cfg.storage, wire: cfg.wire, offer: offer, choose: function () { if (files) choose(3, true); }, fit: resized, touched: function () { return touched; },
     machine: function () { return machine; }, store: function () { return api.store; }, mine: function () { return first; }, keeps: function () { return first && api.store.persistent === true; }, begin: begin, stop: function () { machine = null; image = null; api.machine = null; }, pause: function (on) { paused = on; if (!on) wake(); },
-    guest: function (v) { cfg.visit = v; api.away = !!v; }, letGo: letGo, still: function (on) { send(10, on || document.hidden ? 1 : 0, 0, 0); }, focus: function () { if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); },
-    promote: function (store) { var r = rights(cfg.system), k; for (k in r) if (k !== 'wire') machine.o[k] = r[k]; machine.o.user = store; api.store = store; machine.outside(r.outside); machine.join(r.wire); look(); resized(); wake(); }
+    guest: function (v) { cfg.visit = v; api.away = !!v; }, letGo: letGo, turn: turn, still: still, focus: function () { if (cfg.keys && !touched) cfg.keys.focus({ preventScroll: true }); },
+    promote: function (store) { var r = rights(cfg.system), k; for (k in r) if (k !== 'wire') machine.o[k] = r[k]; machine.o.user = store; api.store = store; machine.outside(r.outside); machine.join(r.wire); carry.wire(); turn.follow(machine); look(); resized(); wake(); }
   });
   if (cfg.wire) window.addEventListener('pagehide', function () { cfg.wire.hangUp(); }); // the friend is told at once
   // Full screen, asked for by a program, can also have the keys that the browser keeps otherwise.

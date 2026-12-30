@@ -15,19 +15,26 @@ var isa = require('./isa.js'), freeze = require('./freeze.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
 
 // User disk: 64 KiB chunks made on demand. dirty lists chunks changed since the last commit.
-function Store(sectors) { this.sectors = sectors; this.chunks = []; this.dirty = {}; this.onFlush = null; }
+function Store(sectors) { this.sectors = sectors; this.chunks = []; this.dirty = {}; this.onFlush = null; this.kept = null; }      // kept: which pieces somebody else holds, too (host/rewind.js)
 Store.prototype.io = function (write, sector, mem, at, n) {
   var off = sector * 512, left = n * 512;
   if (sector < 0 || sector + n > this.sectors) return 1;
   while (left > 0) {
     var c = Math.floor(off / 65536), o = off % 65536, k = Math.min(65536 - o, left), d = this.chunks[c];
     if (write) {
-      if (!d) d = this.chunks[c] = new Uint8Array(65536);
+      if (!d) d = this.chunks[c] = new Uint8Array(65536); else if (this.kept !== null && this.kept[c]) { d = this.chunks[c] = d.slice(); this.kept[c] = 0; }
       d.set(mem.subarray(at, at + k), o); this.dirty[c] = true;
     } else if (d) mem.set(d.subarray(o, o + k), at); else mem.fill(0, at, at + k);
     off += k; at += k; left -= k;
   }
   return 0;
+};
+// The disk as it is now, to be held: from here on nothing in these pieces changes. back: as it was then, all at once.
+Store.prototype.keep = function () { if (this.kept === null) this.kept = new Uint8Array(Math.ceil(this.sectors / 128)); this.kept.fill(1); return this.chunks.slice(); };
+Store.prototype.back = function (chunks) {
+  var n = Math.max(chunks.length, this.chunks.length), c, any = false;
+  for (c = 0; c < n; c++) if (this.chunks[c] !== chunks[c]) { this.chunks[c] = chunks[c] || new Uint8Array(65536); this.dirty[c] = true; any = true; }
+  if (this.kept !== null) this.kept.fill(1); if (any) this.flush();
 };
 Store.prototype.flush = function () { var d = this.dirty; this.dirty = {}; if (this.onFlush) this.onFlush(d, this.chunks); };
 

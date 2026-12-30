@@ -48,18 +48,20 @@ function shown(p) { // a canvas with a small picture
   for (i = k = 0; i < d.length; i += 4) { d[i] = p.rgb[k++]; d[i + 1] = p.rgb[k++]; d[i + 2] = p.rgb[k++]; d[i + 3] = 255; }
   x = c.getContext('2d'); if (x) x.putImageData(new ImageData(d, p.w, p.h), 0, 0); return c;
 }
-// A word that goes away by itself. button: [label, what it does], or nothing
+// A word that goes away by itself (ms 0: when it is told to). button: [label, what it does], or nothing
 var said = null;
 function word(text, button, ms) {
   var b = el('div', 'position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 15; box-sizing: border-box; max-width: 94%; display: flex; align-items: center; padding: 10px 14px; border-radius: 12px; background: #1f1936; color: #fff3dc; font: 15px/1.4 system-ui, sans-serif; border: 1px solid #463b6e; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45)'), t = null;
-  if (said) said(); b.id = 'word'; b.setAttribute('role', 'status'); b.appendChild(el('div', 'flex: 1 1 auto', text));
+  var line = el('div', 'flex: 1 1 auto', text); if (said) said(); b.id = 'word'; b.setAttribute('role', 'status'); b.appendChild(line);
   function gone() { if (said !== gone) return; said = null; clearTimeout(t); if (b.parentNode || b.parent) document.body.removeChild(b); }
   if (button) { var p = press(button[0], true, function () { gone(); button[1](); }); p.style.margin = '0 0 0 14px'; p.style.flex = 'none'; b.appendChild(p); }
-  document.body.appendChild(b); said = gone; t = setTimeout(gone, ms || 9000); return gone;
+  document.body.appendChild(b); said = gone; if (ms !== 0) t = setTimeout(gone, ms || 9000);
+  gone.say = function (text) { line.textContent = text; }; return gone;
 }
 
 // ---- the shelf: disks that were put aside, each whole, the newest first ----------------------------------------------------------
 // A database of its own beside that of one's disk. A disk goes there in one step together with the list, so the list never names something that is not there whole.
+var PIECE = 16000, MOST = 400000000;                    // of a computer that is sent
 var SLOTS = ['a', 'b', 'c'], KEEP = 2;                 // one place more than are kept: when two disks change places, there is a moment with both on the shelf
 function shelf(name, storage) {
   var S = { list: [] }, mem = {}, flag = name + '-there';
@@ -101,7 +103,7 @@ function shelf(name, storage) {
 
 // ---- for the page (host/shell.js) ------------------------------------------------------------------------------------------------
 // o: {machine(), store(), mine(): is this tab the one that saves, keeps(): and does the browser let it, begin(store, shot): starts, false = no memory for it, pause(on), guest(strip or null), promote(store, shot): the running machine gets the
-// rights of one's own, offer(name, parts), choose(), letGo(): keys up, still(on): games wait, fit(), focus(), system, packed(), disk: name, storage, log}
+// rights of one's own, offer(name, parts), choose(), turn: the last minutes (host/rewind.js) or null, letGo(): keys up, still(on): games wait, fit(), focus(), system, packed(), disk: name, storage, log}
 function create(o) {
   var C = {}, own = null, shot = null, busy = false, done = -1, now = null, sum = null, put = shelf(o.disk + '-aside', o.storage), strip = null;      // own: {store, shot} of one's own Lantern while another one is here; shot: what that one came from
   function sumOf() { if (sum === null) sum = F.crc32(o.system) | 0; return sum; }
@@ -110,12 +112,13 @@ function create(o) {
   function free() { busy = false; done = -1; }
   C.guest = function () { return own !== null; };
   C.can = function (i) { // for the ports of the machine
-    if (i === 1) return own ? -1 : done; if (i === 3) return 0;
-    return own ? CAN.GUEST : CAN.FREEZE | CAN.OPEN | (put.list.length ? CAN.ASIDE : 0) | (busy ? CAN.BUSY : 0) | (o.keeps() ? CAN.KEEPS : 0);
+    if (i === 1) return own ? -1 : done; if (i === 3) return o.turn ? o.turn.seconds() : 0;
+    return own ? CAN.GUEST : CAN.FREEZE | CAN.OPEN | (put.list.length ? CAN.ASIDE : 0) | (busy ? CAN.BUSY : 0) | (o.keeps() ? CAN.KEEPS : 0) | (o.turn ? o.turn.bits() : 0);
   };
   C.act = function (v) { // what the machine would like; the one of a visit may not ask for anything
     var what = v & 255; if (own || busy) return;
-    if (what === DO.SAVE) save(); else if (what === DO.OPEN) o.choose(); else if (what === DO.ASIDE) aside(); else if (what === DO.FORGET) put.clear(function () { });
+    if (what === DO.SAVE) save(); else if (what === DO.OPEN) o.choose(); else if (what === DO.ASIDE) aside(); else if (what === DO.SEND) send(v >> 8 & 7); else if (what === DO.FORGET) { put.clear(function () { }); if (o.turn) o.turn.reset(o.machine()); }
+    else if (o.turn && what === DO.MOMENTS) setTimeout(function () { o.turn.open(false); }, 250); else if (o.turn && (what === DO.ON || what === DO.OFF)) o.turn.set(what === DO.ON); else if (o.turn && what === DO.UNDO) setTimeout(o.turn.forward, 250);
   };
   // All that is still on its way to the disk goes there, then the picture is taken. null: it doesn't come to rest.
   function freeze(light) { var m = o.machine(), i; if (!m || !m.on) return null; o.letGo(); m.send(13, 3, 0, 0); for (i = 0; i < 40 && m.on && (m.input.length || i < 3); i++) m.run(5); return m.on ? m.freeze(light) : null; }
@@ -133,12 +136,12 @@ function create(o) {
         for (i = 0; i < parts.length; i++) n += parts[i].length; name = fileName(s.when);
         b = [['Save the file', true, function () { o.offer(name, parts); if (!own) word('What you do here from now on is not in the file any more.'); }]];
         try { f = new File(parts, name, { type: 'application/octet-stream' }); if (o.touched() && navigator.canShare && navigator.canShare({ files: [f] })) b.unshift(['Send it…', true, function () { navigator.share({ files: [f] }).then(null, function () { }); }]); } catch (e) { }
-        ask({ title: 'Your computer is frozen', picture: s.picture, text: [name + ', ' + size(n), 'Take the file to the other device and drop it on the Lantern there, or press “Open a frozen computer” in “Carry on elsewhere”. It goes on exactly here. Everything is in it, your files, too: give it only to people who may see them.'], buttons: b.concat([['Not now', false]]) });
+        ask({ title: 'Your computer is frozen', picture: s.picture, text: [name + ', ' + size(n), 'Take the file to the other device and drop it on the Lantern there, or press “Open a frozen computer” in “Carry on”. It goes on exactly here. Everything is in it, your files, too: give it only to people who may see them.'], buttons: b.concat([['Not now', false]]) });
       });
     }, 300);
   }
   C.save = save;
-  C.no = function () { tell('That is something else', 'This file is no frozen computer. They end with “.lantern”, and “Freeze it into a file” in “Carry on elsewhere” makes them.'); };
+  C.no = function () { tell('That is something else', 'This file is no frozen computer. They end with “.lantern”, and “Freeze it into a file” in “Carry on” makes them.'); };
 
   // ---- out of a file ----
   // b: the bytes, which begin like one; keep(): puts it among the files instead, or null
@@ -168,7 +171,7 @@ function create(o) {
   }
   // Another machine in the place of the running one. The memory of the old one has to be given back first, and browsers take a moment for that.
   function swap(store, s, then) {
-    var tries = 0; leave(o.machine()); o.stop(); if (s && !store) o.guest(strip = strip || begin());
+    var tries = 0; if (out) { W.send(line(out.who), msg(6)); done1(''); } if (come) { W.send(line(come.who), msg(6)); done2(''); } leave(o.machine()); o.stop(); if (s && !store) o.guest(strip = strip || begin());
     (function again() { setTimeout(function () { if (o.begin(store, s)) then(true); else if (++tries < 3) again(); else then(false); }, tries ? 500 : 60); })();
   }
   function home(then) { // back to one's own, exactly where it stood
@@ -192,7 +195,7 @@ function create(o) {
   function mine() {
     if (busy || !own) return;
     if (!o.mine()) { tell('That is not possible in this tab', 'Lantern is open in another tab, too, and only that one saves. Close it, load this page again and open the file once more.'); return; }
-    ask({ title: 'Make this computer yours?', careful: true, text: ['Its files take the place of those in your own Lantern here' + (o.keeps() ? ', and from now on it is saved in this browser.' : '. This browser keeps nothing, so it is gone when the tab is closed.'), 'Your own is put aside, not erased: “Carry on elsewhere” in the launcher can bring it back.' + (put.list.length >= KEEP ? ' The one that was put aside on ' + moment(put.list[put.list.length - 1].when) + ' is forgotten then.' : ''),
+    ask({ title: 'Make this computer yours?', careful: true, text: ['Its files take the place of those in your own Lantern here' + (o.keeps() ? ', and from now on it is saved in this browser.' : '. This browser keeps nothing, so it is gone when the tab is closed.'), 'Your own is put aside, not erased: “Carry on” in the launcher can bring it back.' + (put.list.length >= KEEP ? ' The one that was put aside on ' + moment(put.list[put.list.length - 1].when) + ' is forgotten then.' : ''),
       'Do this with a computer of your own, or of somebody you trust: its programs can then reach what Lantern can reach.'], buttons: [['Make it mine', true, take], ['Cancel', false]] });
   }
   function take() {
@@ -228,8 +231,76 @@ function create(o) {
       }, x.slot);
     });
   }
+  // ---- from Lantern to Lantern, over the wire that Tin Can has made (host/wire.js), in a channel of the page's own ----
+  // OFFER size without a system, size of the system, its check sum, time / TAKE 1: we have that system / NO 1: not now / SIZE of all / PIECE bytes / END check sum / STOP / HAVE
+  var out = null, come = null, no = {}, W = o.wire;      // out: {who, shot, all, at, crc, bar}, come: {who, most, all, at, bar, sys}; no: who was told no, and when
+  function line(who) { return who * 8 + 7; }
+  function msg(kind) { var b = [kind], i, v; for (i = 1; i < arguments.length; i++) { v = arguments[i]; b.push(v & 255, v >> 8 & 255, v >> 16 & 255, v >>> 24); } return new Uint8Array(b); }
+  function num(b, i) { return i * 4 + 5 > b.length ? 0 : (b[i * 4 + 1] | b[i * 4 + 2] << 8 | b[i * 4 + 3] << 16 | b[i * 4 + 4] << 24) >>> 0; }
+  function people() { var n = 0, i; if (W) for (i = 0; i < 5; i++) if (W.who(i)[0] === 7) n++; return n; }
+  function called(who) { return people() > 1 ? 'Friend ' + (who + 1) : 'Your friend'; }
+  C.reaches = function (who) { return !!W && !own && W.peer(line(who)) === 1; };
+  function part(b, at) { var p = new Uint8Array(Math.min(PIECE, b.length - at) + 1); p[0] = 4; p.set(b.subarray(at, at + PIECE), 1); return p; }
+  function done1(text) { if (!out) return; out.bar(); out = null; if (text) word(text); }
+  function done2(text) { if (!come) return; come.bar(); come = null; if (text) word(text); }
+  function send(who) {
+    var off = false, c;
+    if (out || come) { tell('One after the other', 'Another computer is still on its way.'); return; }
+    if (!C.reaches(who)) { tell('It can’t be sent there', people() ? 'The Lantern over there is older than this one. Load the page again on the other side.' : 'Nobody is joined with you at the moment. Begin with Tin Can, on both devices.'); return; }
+    busy = true; c = ask({ title: 'Freezing…', going: true, buttons: [['Stop', false, function () { off = true; free(); }]] });
+    setTimeout(function () {
+      var s = off ? null : freeze(); if (off) return; if (!s) { free(); tell('It does not work at the moment', 'The computer is too busy to be frozen. Try again when it is quieter.'); return; }
+      F.pack(s, { sum: sumOf(), tell: function (p) { if (!off) c.far(p); } }, function (parts) {
+        var n = 0, i, sys; if (off) return; free(); if (!parts) { tell('It did not work', 'The browser could not pack it.'); return; }
+        for (i = 0; i < parts.length; i++) n += parts[i].length; sys = o.packed();
+        ask({ title: 'Send this computer?', picture: s.picture, text: [called(who) + ' gets it as it is now, ' + size(n) + ': the open windows and all your files. Whoever has it can read everything in it.', 'You keep yours: this is a copy.'], buttons: [['Send it', true, function () {
+          if (!C.reaches(who) || W.send(line(who), msg(0, n, sys ? sys.length : 0, sumOf(), s.when)) <= 0) { tell('It can’t be sent', 'The connection was lost.'); return; }
+          out = { who: who, shot: s, sys: sys, parts: parts, all: null, at: 0, bar: word('Waiting for a yes…', ['Stop', function () { if (out) { W.send(line(who), msg(6)); done1(''); } }], 0) };
+        }], ['Cancel', false]] });
+      });
+    }, 300);
+  }
+  function begin2(parts) { // the pieces begin
+    var i, n = 0, all; if (!parts) { W.send(line(out.who), msg(6)); done1('It did not work.'); return; }
+    for (i = 0; i < parts.length; i++) n += parts[i].length; all = new Uint8Array(n); for (i = n = 0; i < parts.length; i++) { all.set(parts[i], n); n += parts[i].length; }
+    out.all = all; out.shot = out.parts = null; W.send(line(out.who), msg(3, n)); pump();
+  }
+  function pump() {
+    var r; if (!out || !out.all) return;
+    while (out.at < out.all.length) { r = W.send(line(out.who), part(out.all, out.at)); if (r === 0) break; if (r < 0) { done1('The connection was lost. The computer did not arrive.'); return; } out.at += PIECE; }
+    if (out.at >= out.all.length && !out.end) { if (W.send(line(out.who), msg(5, F.crc32(out.all))) > 0) out.end = true; }
+    out.bar.say('On its way… ' + Math.min(100, Math.round(out.at / out.all.length * 100)) + ' %');
+  }
+  function got(who, b) { // b comes from another person's browser: any bytes at all
+    var k = b[0], n, x;
+    if (k === 0 && b.length === 17) {
+      n = num(b, 0); if (busy || now || out || come || own || no[who] && Date.now() - no[who] < 60000 || n < F.HEAD || n + num(b, 1) > MOST) { W.send(line(who), msg(2)); return; }
+      x = num(b, 2) === sumOf() >>> 0;
+      n += x ? 0 : num(b, 1);
+      ask({ title: called(who) + ' would like to send you a computer', text: ['Frozen on ' + moment(num(b, 3)) + ', ' + size(n) + '. It is shown to you first; your own Lantern stays as it is.'], buttons: [['Take it', true, function () {
+        if (W.send(line(who), msg(1, x ? 1 : 0)) <= 0) { tell('It can’t be sent', 'The connection was lost.'); return; }
+        come = { who: who, most: n + 4096, all: null, at: 0, bar: word('Waiting for it…', ['Stop', function () { if (come) { W.send(line(who), msg(6)); done2(''); } }], 0) };
+      }], ['No', false, function () { no[who] = Date.now(); W.send(line(who), msg(2)); }]] }).who = who;
+    }
+    else if (out && out.who === who && !out.all && k === 1 && b.length === 5) { if (num(b, 0) === 1 || !out.sys) begin2(out.parts); else F.pack(out.shot, { system: out.sys, sum: sumOf() }, function (p) { if (out && !out.all) begin2(p); }); }
+    else if (out && out.who === who && k === 2) done1('The answer was no.');
+    else if (out && out.who === who && k === 7) done1('It is over there now. What you do here from now on stays here.');
+    else if (k === 6) { if (out && out.who === who) done1('It was stopped over there.'); else if (come && come.who === who) done2('It was stopped over there.'); else if (now && now.who === who) now.close(); }
+    else if (come && come.who === who && k === 3 && b.length === 5 && !come.all) { n = num(b, 0); try { if (n < F.HEAD || n > come.most) throw 0; come.all = new Uint8Array(n); } catch (e) { W.send(line(who), msg(6)); done2('It did not arrive.'); } }
+    else if (come && come.who === who && k === 4 && come.all) { if (b.length < 2 || come.at + b.length - 1 > come.all.length) { W.send(line(who), msg(6)); done2('It did not arrive.'); return; } come.all.set(b.subarray(1), come.at); come.at += b.length - 1; come.bar.say('It is coming… ' + Math.round(come.at / come.all.length * 100) + ' %'); }
+    else if (come && come.who === who && k === 5 && come.all) { x = come.all; if (come.at !== x.length || num(b, 0) !== F.crc32(x) >>> 0) { W.send(line(who), msg(6)); done2('It did not arrive whole.'); return; } W.send(line(who), msg(7)); done2(''); C.open(x, null, 'The computer from ' + (people() > 1 ? 'friend ' + (who + 1) : 'your friend')); }
+  }
+  C.wire = function () { // the machine has just been made
+    if (!W) return;
+    W.own(own ? null : function (c) {
+      var who = (c - 7) / 8, b; if (c >= 0) while ((b = W.recv(c))) got(who, b);
+      if (out && !C.reaches(out.who)) done1('The connection was lost. The computer did not arrive.'); if (come && !C.reaches(come.who)) done2('The connection was lost.');
+      pump();
+    });
+  };
   C.load = function () { put.load(function () { }); };
+  C.shows = function () { return busy || now !== null; };
   C.shelf = put; C.ask = ask; C.freeze = freeze;
   return C;
 }
-module.exports = { create: create, card: card, word: word, shelf: shelf, moment: moment, fileName: fileName, size: size, shown: shown, CAN: CAN, DO: DO };
+module.exports = { create: create, el: el, press: press, card: card, word: word, shelf: shelf, moment: moment, fileName: fileName, size: size, shown: shown, CAN: CAN, DO: DO };
