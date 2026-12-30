@@ -223,9 +223,9 @@ That's all. There is nothing else. The windows are in there, since a window is a
 
 ## Making it fit
 
-256 megabytes would be a heavy parcel. But most of the memory is free, and the system knows which part, because it keeps a list. Free pages stay behind. (For another reason, too: they may hold what somebody deleted, and that's nobody's business.) Then the rest is packed, and a whole running computer is a file of seven and a half megabytes.
+256 megabytes would be a heavy parcel. But most of the memory is free, and the system knows which part, because it keeps a list. Free pages stay behind. (For another reason, too: they may hold what somebody deleted, and that's nobody's business.) Then the rest is packed, and a whole running computer is a file of nine megabytes.
 
-If you send it to a friend through Tin Can, it's even less. The two Lanterns first compare what they have in common, the disk with all the programs. If that's the same, it isn't sent. What remains is a few hundred kilobytes: your computer, minus everything that all Lanterns have. It's there before you've said "it's coming".
+If you send it to a friend through Tin Can, it's even less. The two Lanterns first compare what they have in common, the disk with all the programs. If that's the same, it isn't sent. What remains is about one megabyte: your computer, minus everything that all Lanterns have. It's there before you've said "it's coming".
 
 ## What can't come along
 
@@ -235,9 +235,9 @@ And one thing has to change on arrival: the clock. It would be a pity if the com
 
 ## The stranger's computer
 
-A file like that can come from anybody, and there's a whole computer in it, with programs of its own, perhaps with another operating system. You know the answer already from {page:link}: it gets a house of its own. The frozen computer goes on as a *visit*. Your own one is frozen meanwhile, in the memory of the page, and not a byte of it changes. The visitor has no wire, no helper and no way to your files. When you press *Back*, it's gone.
+A file like that can come from anybody, and there's a whole computer in it, with programs of its own, perhaps with another operating system. You know the answer already from {page:link}: it gets a house of its own. The frozen computer goes on as a *visit*. Your own one is frozen meanwhile, in the memory of the page, and not a byte of it changes. The visitor has no wire, no helper and no way to your files. When you press *Back to my own*, it's gone.
 
-If it's your own computer that you brought along, you'll want to keep it. *Mine…* does that, with a question that only you can answer. The computer that was here before is put on a shelf first, all of it. Only when it's lying there safely does the new one take its place, and there's a button to change them back.
+If it's your own computer that you brought along, you'll want to keep it. *Make it mine…* does that, with a question that only you can answer. The computer that was here before is put on a shelf first, all of it. Only when it's lying there safely does the new one take its place, and there's a button to change them back.
 
 ## Turning back time
 
@@ -292,15 +292,15 @@ You might expect a sentry that checks before each order whether there's a red do
 
 A program is numbers in memory, and the debugger may write into memory. So it takes the order at that line, remembers it, and puts another one in its place: one that means "something is wrong here". There has been such an order since {page:traps}. The program runs at full speed, without a clue, until it steps on it. A trap. The kernel wakes up, looks who it was, sees that somebody is interested in this program, and doesn't end it but holds it.
 
-And going on? The real order has to be done now, but the trap is standing in its place. So: put the real order back, set a second trap directly behind it, let the program do one single step, and put the first trap back. All of that happens in some millionths of a second. If you know it from films: it's how you change the painting for a copy while the guard looks the other way.
+And going on? The real order has to be done now, but the trap is standing in its place. So: put the real order back, set a second trap directly behind it, let the program do one single step, and put the first trap back. All of that happens in some millionths of a second. If you know it from films: it's how you change the painting for a copy while the guard looks the other way. (At a red dot it's easier still. There the compiler has left an order that does nothing, and nobody misses that one.)
 
 ## Whose number is that?
 
 Memory holds `31`, at a place with a seven-digit number. How does the debugger know that this is `here`, and that it's a number of pebbles?
 
-It can't know. The compiler threw the names away long ago; the machine doesn't need them. So the compiler has to write them down while it still knows, in a book beside the program: *line 24 begins at this order. From here to there `best` lives in pocket 9, after that on the stack. A `Jar` is a name, a number and a colour, in this order.* For the small program with the jars that's a few pages. The debugger reads this book backwards, from the numbers to the names.
+It can't know. The compiler threw the names away long ago; the machine doesn't need them. So the compiler has to write them down while it still knows, in a book beside the program: *line 24 begins at this order. `best` lies on the stack, eight bytes up. A `Jar` is a name, a number and a colour, in this order.* For the small program with the jars that's a few pages. The debugger reads this book backwards, from the numbers to the names.
 
-Sometimes the honest answer is "not here at the moment". A compiler that saves work also throws values away as soon as nobody needs them, and then there's nothing to show.
+For that, it has to give up a habit. Usually it saves work: it keeps several things in the same pocket, one after the other, and throws each away as soon as nobody needs it. The honest answer would often be "not here any more". So a program that somebody wants to look into is translated differently. Every variable gets a place of its own and stays there. That's slower, but nothing is missing.
 
 ## When it falls
 
@@ -762,7 +762,7 @@ return-void
 
 Put a text into pocket 0. Call `post` with it. Go home. That's the back button of the phone, which tells Lantern that it was pressed. Lantern takes it for the Escape key.
 
-There are 900 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 180 lines make the box, and it weighs less than seven megabytes.
+There are 1,800 such lines. They open a window with a web page in it and hand out the page from the box. When Lantern wants to save a file, they ask where. And when Moth wants to see a real web site, they fetch it, which no page may do by itself; more than half of them are for that. More isn't needed, because everything else is in the page already. An assembler of ours makes a program out of them, another 170 lines make the box, and it weighs less than nine megabytes.
 
 ## A seal, and why it matters
 
@@ -775,7 +775,7 @@ So the secret key is the most valuable part of an app, and it isn't in the proje
 And because the box doesn't come from Google's shop, Android warns you when you open it. It's right to do that. It can't know who we are.
 
 ::: story How do you test an app without a phone?
-By pretending, once again. First, a second program takes the finished box apart, written without a look at the one that makes it. Then it walks through the 900 lines and asks at each one what Android asks before it starts a program: is there really a text in pocket 0, does this call exist, and did it exist already in the oldest Android that we promise? Each call was compared with Google's own list, and one of them was younger than we thought. To see whether the examiner itself is awake, 23 mistakes were built in on purpose. It found all of them.
+By pretending, once again. First, a second program takes the finished box apart, written without a look at the one that makes it. Then it walks through the 1,800 lines and asks at each one what Android asks before it starts a program: is there really a text in pocket 0, does this call exist, and did it exist already in the oldest Android that we promise? Each call was compared with Google's own list, and one of them was younger than we thought. To see whether the examiner itself is awake, 29 mistakes were built in on purpose. It found all of them.
 
 Then the program runs, and around it stands a theatre: a phone made of cardboard that says "back was pressed", "the file can't be saved there", "your memory is needed, goodbye".
 
