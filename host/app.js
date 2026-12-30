@@ -11,7 +11,7 @@
 //   a.changed, a.back: called when bits() may have changed, and when the back button of the phone was pressed
 var IS = { CAN: 32, APP: 64, HAND: 128, OUTSIDE: 1024 };              // HostIs in lib/sys_types.tlw
 var HOST = 'lantern.localhost', PIECE = 393216;        // the address inside the Android app (phone/app.smali), bytes that go to it at once
-// Bytes go over the channel as text, for older Androids know nothing else: each byte is the letter with its number.
+// Bytes go over the channel as text, for Android's knows nothing else: each byte is the letter with its number.
 function toText(b) { var s = '', i; for (i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); return s; }
 function toBytes(s, at) { var n = s.length - at, b = new Uint8Array(n), i; for (i = 0; i < n; i++) b[i] = s.charCodeAt(at + i); return b; }
 
