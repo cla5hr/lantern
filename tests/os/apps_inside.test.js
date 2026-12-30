@@ -38,6 +38,10 @@ t.find(); t.key('g', 2); t.wait(200); t.type('25'); t.key('Enter'); t.wait(200);
 t.check('a dot moves with its line', p('_it.k.stops', 2).map(function (s) { return s.line; }), [29]);
 t.key('F5'); held('F5 runs the new one', 'line 29'); t.check('now `most` changes', [vars().most, vars().best], ['31', '1']);
 t.key('F9'); t.key('F5'); t.wait(1500); t.shot('right'); t.h.click(800, 636); t.wait(200); t.key('F5', 1); t.wait(500); t.check('Shift+F5 ends it', [p('_it.live'), p('_done')], [false, p('_done')]);
+// started anew after it had been stopped in the middle: nothing of the pause is left in sight
+function signs() { var c = {}; for (var y = 6; y < 22; y++) for (var x = 600; x < 780 - 72; x++) c[t.h.pixel(t.x + x, t.y + y)] = 1; return Object.keys(c).length; }
+t.key('g', 2); t.wait(200); t.type('24'); t.key('Enter'); t.wait(200); t.key('F9'); t.key('F5'); held('a dot again', 'line 24'); t.check('buttons for steps', signs() > 1, true); t.key('F5', 1); t.wait(500); t.key('F9'); t.key('F5'); until(function () { return p('_it.live') && !p('_it.held'); }); t.wait(1200); t.shot('anew');
+t.check('no mark and no buttons for steps while it runs', [p('_it.held'), p('_it.line'), signs()], [false, 0, 1]); t.h.click(800, 636); t.wait(200); t.key('F5', 1); t.wait(500); t.check('ended', p('_it.live'), false);
 // a program without windows: one line after the other from its beginning
 t.key('o', 2); t.wait(400); t.type('sums.tlw'); t.key('Enter'); t.wait(500); t.key('F7'); held('F7 begins at the first line', 'line 12'); t.shot('first');
 t.key('F7'); held('next', 'line 13'); t.key('F7', 1); held('into the call', 'line 5'); t.check('three things', vars().items, /^\[{ name: "lamp"/); t.key('F7', 2); held('and out again', 'total gave 42');
