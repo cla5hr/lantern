@@ -51,4 +51,10 @@ function copyMd() { t.h.click(t.x + 26, t.y + 13); t.wait(300); t.h.click(t.x + 
 t.h.m.give(Buffer.from('trip-1.png'), pic(10), 700, 640); t.wait(700); t.launch('writer'); t.type('My trip '); saveAs(D + 'trip.leaf'); t.h.m.give(Buffer.from('lake.png'), pic(200), t.x + 300, t.y + 300); t.wait(900); copyMd(); again = true;
 t.check('a picture of the same name stays as it was', Buffer.from(pic(10)).equals(t.files().files[D + 'trip-1.png'] || Buffer.alloc(0)), true); t.check('and the copy has its own', [t.file(D + 'trip.md').trim(), Buffer.from(pic(200)).equals(t.files().files[D + 'trip-2-1.png'] || Buffer.alloc(0))], ['My trip ![lake](trip-2-1.png)', true]);
 copyMd(); t.check('made once more, the same files', Object.keys(t.files().files).filter(function (k) { return /trip.*png/.test(k); }).length, 2);
+
+// a phone that lies on its side (932 x 480, as host/shell.js makes it): every dialog can be ended with a finger, and the window doesn't grow out of the screen
+t.key('F4', ALT); t.wait(300); t.key('ArrowLeft'); t.key('Enter'); t.wait(300); OPTS.width = 932; OPTS.height = 480; light(); t.h.click(40, 460); t.wait(400); t.type('writer'); t.key('Enter'); t.wait(900); t.find(); t.type('hello');
+function tap(x, y) { t.h.click(x, y); t.wait(300); } function format(up) { tap(180, 43); for (var i = 0; i < up; i++) t.key('ArrowUp'); t.key('Enter'); t.wait(300); }
+var low = function () { return look(8, 382, 200, 406); }, foot = low(); format(2); t.shot('low-styles'); tap(284 + 9, 208 - 0); tap(624, 398); t.key('n', ALT); t.wait(300); t.key('ArrowLeft'); t.key('Enter'); t.wait(400); t.shot('low-new'); tap(626, 407);
+t.check('the lower edge is still in the window', low(), foot); t.key('S', CTRL | SHIFT); t.wait(400); t.key('a', CTRL); t.type('/home/Documents/low.leaf'); t.shot('low-save'); tap(703, 400); t.check('styles, templates, saving: with a finger', [text('/home/Documents/low.leaf'), /^look text .*bold/m.test(t.file('/home/Documents/low.leaf') || '')], ['hello', true]);
 t.done();
