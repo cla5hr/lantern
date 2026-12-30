@@ -48,6 +48,11 @@ exports.damage = function (bytes, r) {
   }
   return new Uint8Array(b);
 };
+// a null of a type of the module's own (typed function references) is newer than Flit, not wrong: it says so
+(function () {
+  var hex = '0061736d0100000001040160000003020100' + '0a07010500d0001a0b', got = W.flit([{ name: 'n', src: 'var h = "' + hex + '", b = new Uint8Array(h.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(h.substr(i * 2, 2), 16); try { new WebAssembly.Module(b); print("taken"); } catch (e) { print(e.message); }' }]), said = got.error || got.get('n') || '';
+  if (!/^this kind of reference is not known here/.test(said)) { bad++; console.log('FAILED a newer reference: ' + said); } else words.push('newer references are told apart');
+})();
 (function () {
   var list = [], n = all ? 24000 : 4000, i, k; for (i = 0; list.length < n; i++) { var m = G.make(seed + 900000 + i, 12).bytes, r = G.rng(seed + i); for (k = 0; k < 40; k++) list.push(exports.damage(m, r)); }
   var node = list.map(function (b) { return WebAssembly.validate(b); }), same = 0, later = 0, yes = 0;
