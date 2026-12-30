@@ -1,0 +1,213 @@
+// WebAssembly, before the translation of a function (flit/wasm_gen.tlw): which of its locals live in registers, and what has to be saved
+// around calls. Nobody keeps registers for his caller, so what somebody still wants after a call must lie in the frame by then.
+//
+// The function is cut into nodes: stretches without jumps in or out, a call at most at their end. Three questions are asked about
+// every node and every local (128 of them at most, the ones used most):
+//   live   does somebody still read this value?              (backwards)
+//   dirty  may the register be newer than the frame?         (forwards; a call leaves nothing dirty)
+//   need   is the register read before the next call?        (backwards; the call itself reads what it must save)
+// So a call saves what is dirty and live, and brings back what is needed. Two locals that are never alive at the same place share a register.
+import "flit/wasm.tlw";
+
+const WP_LOCALS = 128;
+struct WNode { use_: [4]u32, def: [4]u32, live: [4]u32, after: [4]u32, dirty: [4]u32, need: [4]u32, a: i32, z: i32, next: i32, e: i32, ne: i32, call: bool }      // a, z: its first and last operation; after: live behind it; next: the node after it or -1; e, ne: other ways out
+struct WHome { local: i32, t: i32, weight: f64, lo: i32, hi: i32, r: i32, r2: i32, frame: i32 }        // r: its register, 0 none (floats: number + 32); r2 for the second word; lo, hi: from which operation to which it matters
+var wp_nodes: Vec<WNode>; var wp_homes: Vec<WHome>; var wp_types: Vec<u8>; var wp_of: Vec<i32>;         // types of all locals; its number in wp_homes, -1 if there is none, -2 if it is never used
+var wp_calls: bool; var wp_out: i32; var wp_labels: i32; var wp_first: *u8;                             // are there calls? places for arguments on the stack; blocks; the first operation
+var _to: Vec<i32>; var _at: Vec<i32>;            // where nodes go, as numbers of blocks; the node at which each block is left (or begins again)
+struct _P { op: i32, id: i32, used: bool, other: bool }
+var _open: Vec<_P>; var _n: i32; var _ord: i32;
+
+fn wasm_call_like(op: i32, q: *u8) -> bool {     // does this operation leave the translated code? q: behind it
+    match op {
+        0x10, 0x11, 0x40, 0x25, 0x26, 0x7F, 0x80, 0x81, 0x82, 0xAE, 0xAF, 0xB0, 0xB1, 0xB4, 0xB5 => return true,
+        0xFC => { var p = q; let k = leb_u(&p); return k >= 4 && k != 16; }
+        else => return false,
+    }
+}
+fn wasm_bit(s: *[4]u32, i: i32) -> bool { return ((*s)[i >> 5] >> (i & 31) & 1) != 0; }
+fn _set(s: *[4]u32, i: i32) { (*s)[i >> 5] |= 1 << (i & 31); }
+fn _read(i: i32) { let c = wp_of.data[i]; if c >= 0 { let d = wp_nodes.at(_n); if !wasm_bit(&d.def, c) { _set(&d.use_, c); } _range(c, _ord); } }
+fn _write(i: i32) { let c = wp_of.data[i]; if c >= 0 { _set(&wp_nodes.at(_n).def, c); _range(c, _ord); } }
+fn _range(c: i32, at: i32) { let h = wp_homes.at(c); if at < h.lo { h.lo = at; } if at > h.hi { h.hi = at; } }
+fn _node(falls: bool) {                          // the next operation begins a new node; falls: the one before runs into it
+    if _n >= 0 { let d = wp_nodes.at(_n); d.z = _ord; if falls { d.next = _n + 1; } }
+    _n = wp_nodes.len;
+    wp_nodes.push(WNode { a: _ord + 1, next: -1, e: _to.len });
+}
+fn _goes(i: i32) { let b = _open.at(_open.len - 1 - i); b.used = true; _to.push(b.id); wp_nodes.at(_n).ne++; }
+
+// How often each local is used, loops counting eight times; the 128 with the most get a number
+fn _weigh(q0: *u8, end: *u8, np: i32) {
+    var q = q0; var w: Vec<f64>; var here = 1.0; var up: Vec<f64>;
+    for i in 0..wp_types.len { w.push(0.0); }
+    while q < end {
+        let op = *q; var p = q + 1;
+        if op == 0x02 || op == 0x03 || op == 0x04 { up.push(here); if op == 0x03 && here < 200000.0 { here *= 8.0; } }
+        else if op == 0x0B { if up.len > 0 { here = *up.last(); up.len--; } }
+        else if op >= 0x20 && op <= 0x22 { let i = leb_u(&p); w.data[i] += here; }
+        q = wasm_next(q);
+    }
+    up.free();
+    let n = wp_types.len; var count = 0;
+    for i in 0..n { if w.data[i] > 0.0 { count++; } }
+    var least = 0.0;
+    if count > WP_LOCALS {                       // the smallest weight that still gets in
+        var top: Vec<f64>;
+        for x in w.items() { if x > 0.0 { top.push(x); } }
+        sort(top.items(), _more);
+        least = top.data[WP_LOCALS - 1]; top.free();
+    }
+    for i in 0..n {
+        let x = w.data[i];
+        if x > 0.0 && x >= least && wp_homes.len < WP_LOCALS { wp_of.push(wp_homes.len); wp_homes.push(WHome { local: i, t: wp_types.data[i], weight: x, lo: 0x7FFFFFFF, hi: -1 }); } else { wp_of.push(x > 0.0 ? -1 : -2); }
+    }
+    w.free();
+}
+fn _more(a: *f64, b: *f64) -> bool { return *a > *b; }
+
+fn wasm_plan(m: *WModule, f: *WFn) -> bool {     // false: too much of something
+    let s = m.sigs.at(f.sig); var q = m.bytes.ptr + f.at;
+    wp_nodes.clear(); wp_homes.clear(); wp_types.clear(); wp_of.clear(); _to.clear(); _at.clear(); _open.clear();
+    wp_calls = false; wp_out = 0; _n = -1; _ord = 0;
+    for i in 0..s.np { wp_types.push(s.t[i]); }
+    let groups = leb_u(&q);
+    for g in 0..groups { let n = leb_u(&q); let t = *q; q += 1; for i in 0..n { wp_types.push(t); } }
+    wp_first = q;
+    _weigh(q, m.bytes.ptr + f.end, s.np);
+    _block(2);
+    _node(false); wp_nodes.data[0].a = 0;
+    while _open.len > 0 {
+        let op = *q; let p0 = q + 1; var p = p0; var dead = false;
+        _ord++; q = wasm_next(q);
+        if wasm_call_like(op, p0) {
+            if op == 0x10 || op == 0x11 {
+                let c = m.sigs.at(op == 0x10 ? m.fns.at(leb_u(&p)).sig : leb_u(&p));
+                var a: WAbi; for i in 0..c.np { wasm_abi(&a, c.t[i]); }
+                wp_out = max(wp_out, max(a.n, c.nr > 1 ? c.nr : 0));
+            }
+            wp_calls = true; wp_nodes.at(_n).call = true;
+            _node(true);
+            if wp_nodes.len > 20000 { return false; }
+            continue;
+        }
+        match op {
+            0x20 => _read(leb_u(&p)),
+            0x21, 0x22 => _write(leb_u(&p)),
+            0x02 => _block(op),
+            0x03 => { _block(op); _node(true); _at.data[_at.len - 1] = _n; }
+            0x04 => { _block(op); _at.push(-1); _to.push(_at.len - 1); wp_nodes.at(_n).ne++; _open.last().other = true; _node(true); }        // the number behind its own is where it goes if not
+            0x05 => { let b = _open.last(); b.other = false; b.used = true; _to.push(b.id); wp_nodes.at(_n).ne++; _node(false); _at.data[b.id + 1] = _n; }
+            0x0B => _close(true),
+            0x0C => { _goes(leb_u(&p)); dead = true; }
+            0x0D => { _goes(leb_u(&p)); _node(true); }
+            0x0E => { let n = leb_u(&p); for i in 0..n + 1 { _goes(leb_u(&p)); } dead = true; }
+            0x00, 0x0F => { dead = true; }
+            else => {}
+        }
+        if dead {
+            loop {
+                q = wasm_dead(q);
+                let b = _open.last();
+                if *q == 0x05 { b.other = false; q += 1; _ord++; _node(false); _at.data[b.id + 1] = _n; break; }
+                q += 1; _ord++;
+                if b.used || b.other || _open.len == 1 { _close(false); break; }
+                _open.len--;
+            }
+        }
+        if wp_nodes.len > 20000 { return false; }
+    }
+    wp_nodes.last().z = _ord; wp_labels = _at.len;
+    _solve(s.np);
+    return true;
+}
+fn _block(op: i32) { _open.push(_P { op: op, id: _at.len }); _at.push(-1); }
+fn _close(falls: bool) {                         // an `end` that somebody reaches
+    let b = *_open.last();
+    _node(falls);
+    if b.op != 3 { _at.data[b.id] = _n; }
+    if b.other { _at.data[b.id + 1] = _n; }
+    _open.len--;
+}
+
+fn _solve(np: i32) {
+    let nodes = wp_nodes.data; let n = wp_nodes.len; let to = _to.data; let at = _at.data;
+    for i in 0.._to.len { to[i] = at[to[i]]; }
+    for var again = true; again; {
+        again = false;
+        for var i = n - 1; i >= 0; i-- {
+            let d = nodes + i;
+            for k in 0..4 {
+                var o: u32 = d.next >= 0 ? nodes[d.next].live[k] : 0;
+                for j in d.e..d.e + d.ne { o |= nodes[to[j]].live[k]; }
+                d.after[k] = o;
+                let l = d.use_[k] | o & ~d.def[k];
+                if l != d.live[k] { d.live[k] = l; again = true; }
+            }
+        }
+    }
+    for k in 0..4 { nodes[0].dirty[k] = nodes[0].live[k]; }
+    for var again = true; again; {
+        again = false;
+        for i in 0..n {
+            let d = nodes + i;
+            if d.call { continue; }
+            for k in 0..4 {
+                let o = d.dirty[k] | d.def[k];
+                if o == 0 { continue; }
+                if d.next >= 0 { let x = nodes + d.next; if (x.dirty[k] | o) != x.dirty[k] { x.dirty[k] |= o; if d.next <= i { again = true; } } }
+                for j in d.e..d.e + d.ne { let x = nodes + to[j]; if (x.dirty[k] | o) != x.dirty[k] { x.dirty[k] |= o; if to[j] <= i { again = true; } } }
+            }
+        }
+    }
+    for var again = true; again; {
+        again = false;
+        for var i = n - 1; i >= 0; i-- {
+            let d = nodes + i;
+            for k in 0..4 {
+                var o: u32 = 0;
+                if d.call { o = (d.dirty[k] | d.def[k]) & d.after[k]; }
+                else {
+                    if d.next >= 0 { o = nodes[d.next].need[k]; }
+                    for j in d.e..d.e + d.ne { o |= nodes[to[j]].need[k]; }
+                }
+                let l = d.use_[k] | o & ~d.def[k];
+                if l != d.need[k] { d.need[k] = l; again = true; }
+            }
+        }
+    }
+    for i in 0..n {
+        let d = nodes + i;
+        for k in 0..4 {
+            var b = d.live[k]; while b != 0 { let c = k * 32 + ctz(b as i32); b &= b - 1; _range(c, d.a); }
+            b = d.after[k]; while b != 0 { let c = k * 32 + ctz(b as i32); b &= b - 1; _range(c, d.z); }
+        }
+    }
+    _assign();
+}
+
+// ---- registers for them -----------------------------------------------------------------------------------------------------
+// The heaviest first, each into the first register that is free wherever it matters. a0, a1, f0 only where nothing is called
+const _INTS: [14]u8 = [9, 10, 11, 12, 8, 7, 6, 5, 4, 3, 16, 17, 2, 1]; const _FLOATS: [9]u8 = [1, 2, 3, 4, 5, 6, 8, 9, 0];
+fn _free_in(r: i32, h: *WHome) -> bool {
+    for &x in wp_homes.items() { if (x.r == r || x.r2 == r) && x.lo <= h.hi && h.lo <= x.hi { return false; } }
+    return true;
+}
+fn _pick(h: *WHome, not: i32) -> i32 {
+    if wasm_float(h.t) { for i in 0..(wp_calls ? 8 : 9) { let r = 32 + _FLOATS[i] as i32; if _free_in(r, h) { return r; } } }
+    else { for i in 0..(wp_calls ? 12 : 14) { let r = _INTS[i] as i32; if r != not && _free_in(r, h) { return r; } } }
+    return 0;
+}
+fn _assign() {
+    loop {
+        var b: *WHome = null;
+        for &h in wp_homes.items() { if h.weight > 0.0 && (b == null || h.weight > b.weight) { b = h; } }
+        if b == null { break; }
+        b.weight = 0.0;
+        if b.hi < 0 { continue; }                // only in code nobody reaches
+        let r = _pick(b, 0);
+        if r == 0 { continue; }
+        if wasm_pair(b.t) { let k = _pick(b, r); if k == 0 { continue; } b.r2 = k; }
+        b.r = r;
+    }
+}

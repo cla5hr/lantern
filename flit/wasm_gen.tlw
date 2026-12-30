@@ -1,0 +1,1076 @@
+// WebAssembly, third part: from the code of a module to instructions of the machine, one function at a time, when it is called first or
+// for the second time. flit/wasm_plan.tlw has said which locals live in registers; the rest happens in one pass over the operations.
+//
+// Values that WebAssembly has on its stack are kept as what they are for as long as possible (struct _V): constants, a register, the register of
+// a local, a place in the frame. At the beginning of a block all of them go into the frame or stay constants, so that every way
+// through the function finds the same picture. What a block leaves behind is in fixed registers (_R1 …), several values in the frame.
+//
+// Registers: s8 … s11 are shared by all functions (wasm_run.tlw). at, t6 and s7 never hold anything for longer than one operation.
+// Frame: arguments on the stack for functions called from here, locals, values of the stack, the way back.
+import "flit/wasm.tlw";
+import "flit/wasm_plan.tlw";
+import "flit/wasm_run.tlw";
+
+enum _O {
+    Add = 1, Sub, Mul, Mulh, Mulhu, Div, Divu, Rem, Remu, And, Or, Xor, Shl, Shr, Sar, Rotl, Seq, Sne, Slt, Sltu, Sle, Sleu, Clz = 0x19, Ctz, Popc, Sxb, Sxh, Zxh, Sel,
+    Addi = 0x20, Muli, Andi, Ori, Xori, Shli, Shri, Sari, Slti, Sltui, Seqi, Snei, Lis, Li, Sgti, Sgtui, Lw, Lh, Lhu, Lb, Lbu, Sw, Sh, Sb, Fld, Fst, Flw, Fsw,
+    Beq = 0x50, Bne, Blt, Bge, Bltu, Bgeu, J, Call, Callr, Jr, Ret, Switch,
+    Fadd = 0x60, Fsub, Fmul, Fdiv, Fmin, Fmax, Fsqrt, Fneg, Fabs, Ffloor, Fceil, Ftrunc, Frint, Fmov, Fsgl, Feq = 0x70, Flt, Fle, Fitod, Futod, Fdtoi, Fdtou, Fgetlo = 0x78, Fgethi, Fmake
+}
+const _S1 = 28; const _S2 = 15; const _S3 = 23; const _SP = 30; const _RA = 31; const _INST = 24; const _BASE = 25; const _LEN = 26; const _FUEL = 27;
+const _R1 = 14; const _R2 = 13; const _RF = 7; const _F1 = 14; const _F2 = 15;              // the result of a block; two floats for one operation
+const _MOST = 36000;                             // instructions; the machine translates at most 40,000 in one piece
+
+// ---- memory for the code ------------------------------------------------------------------------------------------------------
+struct _Block { next: *_Block, at: i32, used: i32, size: i32 }
+var wasm_code_bytes: i32;                        // of all modules
+fn _code_get(m: *WModule, n: i32) -> i32 {
+    let need = (n + 15) & ~15; var b = m.code as *_Block;
+    if b == null || b.used + need > b.size {
+        let size = (max(need, min(m.bytes.len, 65536)) + 4095) & ~4095;
+        if wasm_code_bytes + size > 4 << 20 { return 0; }
+        let at = code_mem(0, size, 0);
+        if at <= 0 { return 0; }
+        b = new _Block { next: b, at: at, size: size };
+        m.code = b as *void; wasm_code_bytes += size;
+    }
+    b.used += need;
+    return b.at + b.used - need;
+}
+fn wasm_code_free(m: *WModule) {
+    var b = m.code as *_Block; m.code = null;
+    while b != null { let x = b.next; code_mem(1, b.at, 0); wasm_code_bytes -= b.size; free(b); b = x; }
+}
+
+// The ways in: 16 bytes for each function, which never move. First they lead to wasm_lazy, later to the translation
+const _PRE = 48;                                 // before them three ways into wasm_image_in
+fn _way(at: i32, f: i32) { let p = at as *u32; p[0] = (_O.Li | _S3 << 8) as u32; p[1] = f as u32; p[2] = (_O.J | (wasm_image_in as i32 - (at + 8)) >> 2 << 8) as u32; }
+fn wasm_stubs(m: *WModule) -> bool {
+    if m.stubs != 0 { return true; }
+    let n = _PRE + m.fns.len * 16; let at = _code_get(m, n);
+    if at == 0 { return false; }
+    _way(at, wasm_lazy as i32); _way(at + 16, wasm_import as i32); _way(at + 32, wasm_cross as i32);
+    m.stubs = at + _PRE;
+    for i in 0..m.fns.len {
+        let f = m.fns.at(i); f.entry = m.stubs + i * 16;
+        let p = f.entry as *u32; let to = i < m.nfi ? at + 16 : at;
+        p[0] = (_O.Li | _S2 << 8) as u32; p[1] = i as u32;
+        p[2] = (_O.Sw | _S2 << 8 | _INST << 13 | W_CALLEE << 18) as u32;
+        p[3] = (_O.J | (to - (f.entry + 12)) >> 2 << 8) as u32;
+    }
+    code_mem(2, at, n);
+    return true;
+}
+
+// ---- writing instructions --------------------------------------------------------------------------------------------------------
+struct _Fix { at: i32, lab: i32, base: i32 }     // a place to fill in: base < 0 a branch, j or call; otherwise an entry of the switch at base
+struct _Ext { at: i32, to: i32 }                 // a call of something outside
+struct _Late { kind: i32, lab: i32, back: i32, r: i32 }           // code behind the function, for what is rare
+enum _Lt { Tick = 0, FromF32, ToF32 }
+var _out: Vec<u32>; var _fix: Vec<_Fix>; var _ext: Vec<_Ext>; var _lab: Vec<i32>; var _late: Vec<_Late>; var _traps: [12]i32; var _far: bool;
+fn _e(w: i32) { _out.push(w as u32); }
+fn _abc(op: i32, a: i32, b: i32, c: i32) { _e(op | a << 8 | b << 13 | c << 18); }
+fn _abi(op: i32, a: i32, b: i32, i: i32) { _e(op | a << 8 | b << 13 | i << 18); }
+fn _sel(a: i32, b: i32, c: i32, d: i32) { _e(_O.Sel | a << 8 | b << 13 | c << 18 | d << 23); }
+fn _small(i: i32) -> bool { return i >= -8192 && i < 8192; }
+fn _li(r: i32, v: i32) { if v >= -262144 && v < 262144 { _e(_O.Lis | r << 8 | v << 13); } else { _e(_O.Li | r << 8); _e(v); } }
+fn _mv(a: i32, b: i32) { if a != b { _abi(_O.Addi, a, b, 0); } }
+fn _fmv(a: i32, b: i32) { if a != b { _abc(_O.Fmov, a, b, 0); } }
+fn _word(a: i32, base: i32, off: i32) { if _small(off) { _abi(_O.Lw, a, base, off); } else { _li(a, off); _abc(_O.Add, a, a, base); _abi(_O.Lw, a, a, 0); } }     // a isn't base
+fn _label() -> i32 { _lab.push(-1); return _lab.len - 1; }
+fn _place(l: i32) { _lab.data[l] = _out.len; }
+fn _go(l: i32) { _fix.push(_Fix { at: _out.len, lab: l, base: -1 }); _e(_O.J); }
+fn _if(op: i32, a: i32, b: i32, l: i32) {        // op: Beq … Bgeu; the opposites stand side by side
+    if _far { _abi(op ^ 1, a, b, 2); _go(l); return; }
+    _fix.push(_Fix { at: _out.len, lab: l, base: -1 }); _abi(op, a, b, 0);
+}
+fn _trap(why: i32) -> i32 { if _traps[why] < 0 { _traps[why] = _label(); } return _traps[why]; }
+fn _call(to: i32) { _ext.push(_Ext { at: _out.len, to: to }); _e(_O.Call); }
+fn _outside(f: i32) { _e(_O.Li | _S3 << 8); _e(f); _call(wasm_out as i32); }                 // a function written in Tallow, on the program's stack
+
+// ---- values -------------------------------------------------------------------------------------------------------------------------
+// One word of a value, or a whole float. Const: v (a float: its bits in both words); Temp: a register that belongs to this value; Home: the one of a
+// local, which may change later (_unbind); Mem: a place in the frame. Cond: only between a comparison and the jump behind it: op, a, b as for _if
+enum _K { Const = 0, Temp, Home, Mem, Cond }
+struct _V { t: i32, k: i32, v: i32, k2: i32, w: i32, op: i32 }
+var _v: Vec<_V>; var _busy: u32; var _fbusy: u32;                            // registers that belong to values
+var _temps: [22]u8; var _nt: i32; var _ftemps: [16]u8; var _nft: i32;       // those that can
+var _frame: i32; var _loc_at: i32; var _val_at: i32; var _framed: bool; var _touched: bool;             // size of the frame, where locals and values begin in it; touched: it was needed though there is none
+fn _slot(i: i32) -> i32 { _touched = true; return _val_at + i * 8; }
+fn _own(r: i32) { _busy |= 1 << r; }
+fn _drop(r: i32) { _busy &= ~(1 << r); }
+fn _temp() -> i32 {
+    loop {
+        for i in 0.._nt { let r = _temps[i] as i32; if (_busy >> r & 1) == 0 { _own(r); return r; } }
+        _evict(false);
+    }
+}
+fn _ftemp() -> i32 {
+    loop {
+        for i in 0.._nft { let r = _ftemps[i] as i32; if (_fbusy >> r & 1) == 0 { _fbusy |= 1 << r; return r; } }
+        _evict(true);
+    }
+}
+fn _evict(f: bool) {                             // the value deepest in the stack makes room
+    for i in 0.._v.len {
+        let x = _v.at(i);
+        if wasm_float(x.t) == f && (x.k == _K.Temp || !f && x.k2 == _K.Temp) { _to_slot(i, false); return; }
+    }
+    panic("wasm: no register left");
+}
+fn _to_slot(i: i32, all: bool) {                 // all: constants, too
+    let x = _v.at(i); let at = _slot(i);
+    if wasm_float(x.t) {
+        if x.k == _K.Temp || x.k == _K.Home { _abi(_O.Fst, x.v, _SP, at); if x.k == _K.Temp { _fbusy &= ~(1 << x.v); } x.k = _K.Mem; x.v = at; }
+        else if x.k == _K.Const && all { let r = _ftemp(); _const_f(r, x.v, x.w); _abi(_O.Fst, r, _SP, at); _fbusy &= ~(1 << r); x.k = _K.Mem; x.v = at; }
+        return;
+    }
+    _word_out(&x.k, &x.v, at, all);
+    if wasm_pair(x.t) { _word_out(&x.k2, &x.w, at + 4, all); }
+}
+fn _word_out(k: *i32, v: *i32, at: i32, all: bool) {
+    if *k == _K.Mem || *k == _K.Const && !all { return; }
+    if *k == _K.Const { let r = *v == 0 ? 0 : _temp(); if r != 0 { _li(r, *v); _drop(r); } _abi(_O.Sw, r, _SP, at); }
+    else { _abi(_O.Sw, *v, _SP, at); if *k == _K.Temp { _drop(*v); } }
+    *k = _K.Mem; *v = at;
+}
+fn _flush(below: i32, all_from: i32) { for i in 0..below { _to_slot(i, i >= all_from); } }
+fn _pop() -> _V { _v.len--; return _v.data[_v.len]; }
+fn _rel(x: *_V) {                                // its registers are free again
+    if wasm_float(x.t) { if x.k == _K.Temp { _fbusy &= ~(1 << x.v); } return; }
+    if x.k == _K.Temp { _drop(x.v); } if x.k2 == _K.Temp { _drop(x.w); }
+    if x.k == _K.Cond { if x.k2 & 1 != 0 { _drop(x.v); } if x.k2 & 2 != 0 { _drop(x.w); } }
+}
+fn _push1(t: i32, k: i32, v: i32) { _v.push(_V { t: t, k: k, v: v }); }
+fn _push2(t: i32, k: i32, v: i32, k2: i32, w: i32) { _v.push(_V { t: t, k: k, v: v, k2: k2, w: w }); }
+fn _const_f(r: i32, lo: i32, hi: i32) {
+    if lo != 0 { _li(_S2, lo); } if hi != 0 { _li(_S1, hi); }
+    _abc(_O.Fmake, r, lo != 0 ? _S2 : 0, hi != 0 ? _S1 : 0);
+}
+// Where to read a word of a value that was popped: a constant or a place in the frame goes into scr first
+fn _in(k: i32, v: i32, scr: i32) -> i32 {
+    if k == _K.Const { if v == 0 { return 0; } _li(scr, v); return scr; }
+    if k == _K.Mem { _abi(_O.Lw, scr, _SP, v); return scr; }
+    return v;
+}
+fn _lo(x: *_V, scr: i32) -> i32 { return _in(x.k, x.v, scr); }
+fn _hi(x: *_V, scr: i32) -> i32 { return _in(x.k2, x.w, scr); }
+fn _fin(x: *_V, scr: i32) -> i32 { if x.k == _K.Const { _const_f(scr, x.v, x.w); return scr; } if x.k == _K.Mem { _abi(_O.Fld, scr, _SP, x.v); return scr; } return x.v; }
+fn _solid(x: *_V, all: bool) {                   // out of the frame into registers of its own; all: constants other than 0 as well
+    if x.k == _K.Mem || all && x.k == _K.Const && x.v != 0 { let r = _temp(); _in(x.k, x.v, r); x.k = _K.Temp; x.v = r; }
+    if wasm_pair(x.t) && (x.k2 == _K.Mem || all && x.k2 == _K.Const && x.w != 0) { let r = _temp(); _in(x.k2, x.w, r); x.k2 = _K.Temp; x.w = r; }
+}
+
+// ---- locals, and where results go -------------------------------------------------------------------------------------------------------
+var _m: *WModule; var _q: *u8; var _node: i32; var _ord: i32; var _bad: bool;               // the next operation; the node of the plan we are in
+var _places: Vec<i32>;                           // of each local in the frame, or -1
+struct _Sure { r: i32, n: i32 }                  // the register of a local, checked: n bytes from there on lie in the memory
+var _sure: [8]_Sure; var _nsure: i32;
+fn _home(i: i32) -> *WHome { let c = wp_of.data[i]; if c < 0 { return null; } let h = wp_homes.at(c); return h.r != 0 ? h : null; }
+fn _unbind(r: i32) {                             // the register of a local gets another value: whoever still means the old one takes a copy
+    for i in 0.._v.len {
+        let x = _v.at(i);
+        if wasm_float(x.t) || x.k == _K.Cond { continue; }
+        if x.k == _K.Home && x.v == r { let n = _temp(); _mv(n, r); _v.at(i).k = _K.Temp; _v.at(i).v = n; }
+        if x.k2 == _K.Home && x.w == r { let n = _temp(); _mv(n, r); _v.at(i).k2 = _K.Temp; _v.at(i).w = n; }
+    }
+    for var i = 0; i < _nsure; { if _sure[i].r == r { _nsure--; _sure[i] = _sure[_nsure]; } else { i++; } }
+}
+fn _funbind(r: i32) { for i in 0.._v.len { let x = _v.at(i); if wasm_float(x.t) && x.k == _K.Home && x.v == r { let n = _ftemp(); _fmv(n, r); _v.at(i).k = _K.Temp; _v.at(i).v = n; } } }
+fn _aim() -> *WHome { let op = *_q; if op != 0x21 && op != 0x22 { return null; } var p = _q + 1; return _home(leb_u(&p)); }          // the result goes straight into a local
+var _dk: i32; var _d: i32; var _d2: i32;
+fn _dst(t: i32) -> i32 {                         // a register for the result, written by one instruction that has read everything: _d; then _done
+    let h = _aim();
+    if h != null { _dk = _K.Home; _d2 = 0; if wasm_float(t) { _d = h.r - 32; _funbind(_d); } else { _d = h.r; _unbind(_d); } return _d; }
+    _dk = _K.Temp; _d = wasm_float(t) ? _ftemp() : _temp();
+    return _d;
+}
+fn _done(t: i32) { _push1(t, _dk, _d); }
+fn _set1(d: i32, k: i32, v: i32) { if k == _K.Const { _li(d, v); } else { _mv(d, v); } }
+fn _words(h: *WHome, k: i32, v: i32, k2: i32, w: i32) {          // two words, registers or constants, into the two of a local
+    let a = h.r; let b = h.r2;
+    if k2 == _K.Const || w != a { _set1(a, k, v); _set1(b, k2, w); }
+    else if k == _K.Const || v != b { _set1(b, k2, w); _set1(a, k, v); }
+    else { _mv(_S3, v); _mv(b, w); _mv(a, _S3); }
+}
+fn _pair(t: i32, k: i32, v: i32, k2: i32, w: i32) {              // a result of two words. Registers here may be anybody's, also at and t6
+    let h = _aim();
+    if h != null { _unbind(h.r); _unbind(h.r2); _words(h, k, v, k2, w); _push2(t, _K.Home, h.r, _K.Home, h.r2); return; }
+    var x = _V { t: t, k: k, v: v, k2: k2, w: w };
+    if k != _K.Const { x.v = _temp(); _mv(x.v, v); x.k = _K.Temp; }
+    if k2 != _K.Const { x.w = _temp(); _mv(x.w, w); x.k2 = _K.Temp; }
+    _v.push(x);
+}
+fn _get_local(i: i32) {
+    let t = wp_types.data[i] as i32; let h = _home(i);
+    if h != null { if wasm_float(t) { _push1(t, _K.Home, h.r - 32); } else if wasm_pair(t) { _push2(t, _K.Home, h.r, _K.Home, h.r2); } else { _push1(t, _K.Home, h.r); } return; }
+    let at = _loc_at + _places.data[i] * 8;
+    if wasm_float(t) { let r = _ftemp(); _abi(_O.Fld, r, _SP, at); _push1(t, _K.Temp, r); return; }
+    let r = _temp(); _abi(_O.Lw, r, _SP, at);
+    if wasm_pair(t) { let r2 = _temp(); _abi(_O.Lw, r2, _SP, at + 4); _push2(t, _K.Temp, r, _K.Temp, r2); } else { _push1(t, _K.Temp, r); }
+}
+fn _set_local(i: i32, tee: bool) {
+    let h = _home(i); var x = _pop();
+    if h == null {
+        let at = _loc_at + _places.data[i] * 8;
+        if wasm_float(x.t) { _abi(_O.Fst, _fin(&x, _F1), _SP, at); }
+        else { _abi(_O.Sw, _lo(&x, _S1), _SP, at); if wasm_pair(x.t) { _abi(_O.Sw, _hi(&x, _S1), _SP, at + 4); } }
+        if tee { _v.push(x); } else { _rel(&x); }
+        return;
+    }
+    if wasm_float(x.t) {
+        let r = h.r - 32;
+        if x.k != _K.Home || x.v != r { _funbind(r); if x.k == _K.Const { _const_f(r, x.v, x.w); } else if x.k == _K.Mem { _abi(_O.Fld, r, _SP, x.v); } else { _fmv(r, x.v); } }
+    }
+    else if !wasm_pair(x.t) { if x.k != _K.Home || x.v != h.r { _unbind(h.r); if x.k == _K.Const { _li(h.r, x.v); } else if x.k == _K.Mem { _abi(_O.Lw, h.r, _SP, x.v); } else { _mv(h.r, x.v); } } }
+    else if x.k != _K.Home || x.v != h.r || x.k2 != _K.Home || x.w != h.r2 { _solid(&x, false); _unbind(h.r); _unbind(h.r2); _words(h, x.k, x.v, x.k2, x.w); }
+    _rel(&x);
+    if tee { _get_local(i); }
+}
+
+// ---- several registers at once: arguments, parameters -------------------------------------------------------------------------------------
+var _mt: [80]i32; var _mf: [80]i32; var _mn: i32;                            // to, from; floats + 32
+fn _move(to: i32, from: i32) { if to != from { _mt[_mn] = to; _mf[_mn] = from; _mn++; } }
+fn _mv_any(to: i32, from: i32) { if to >= 32 { _fmv(to - 32, from - 32); } else { _mv(to, from); } }
+fn _moves() {
+    while _mn > 0 {
+        var some = false;
+        for var i = 0; i < _mn; {
+            var read = false;
+            for j in 0.._mn { if _mf[j] == _mt[i] { read = true; } }
+            if read { i++; continue; }
+            _mv_any(_mt[i], _mf[i]); _mn--; _mt[i] = _mt[_mn]; _mf[i] = _mf[_mn]; some = true;
+        }
+        if !some {                               // only rings are left: one of them is opened
+            let r = _mf[0]; let s = r >= 32 ? 32 + _F1 : _S1;
+            _mv_any(s, r);
+            for j in 0.._mn { if _mf[j] == r { _mf[j] = s; } }
+        }
+    }
+}
+
+// ---- around calls -------------------------------------------------------------------------------------------------------------------------
+fn _frame_of(c: i32) -> i32 { return _loc_at + _places.data[wp_homes.at(c).local] * 8; }
+fn _keep(c: i32, store: bool, at: i32) {         // the local with this number of the plan: to the frame or back
+    let h = wp_homes.at(c);
+    if h.r >= 32 { _abi(store ? _O.Fst : _O.Fld, h.r - 32, _SP, at); return; }
+    if h.r != 0 { _abi(store ? _O.Sw : _O.Lw, h.r, _SP, at); if h.r2 != 0 { _abi(store ? _O.Sw : _O.Lw, h.r2, _SP, at + 4); } }
+}
+fn _save() {                                     // before the arguments move
+    let d = wp_nodes.at(_node);
+    for k in 0..4 { var b = (d.dirty[k] | d.def[k]) & d.after[k]; while b != 0 { let c = k * 32 + ctz(b as i32); b &= b - 1; if wp_homes.at(c).r != 0 { _keep(c, true, _frame_of(c)); } } }
+}
+fn _restore() {                                  // after the call: what the next node wants
+    let d = wp_nodes.at(_node);
+    for k in 0..4 { var b = wp_nodes.data[d.next].need[k]; while b != 0 { let c = k * 32 + ctz(b as i32); b &= b - 1; if wp_homes.at(c).r != 0 { _keep(c, false, _frame_of(c)); } } }
+}
+fn _next(falls: bool) {                          // the plan began a new node here, too
+    _node++;
+    if _node >= wp_nodes.len || wp_nodes.data[_node].a != _ord + (_node == 0 ? 0 : 1) { _bad = true; _node = wp_nodes.len - 1; }
+}
+
+// ---- memory ----------------------------------------------------------------------------------------------------------------------------------
+var _ab: i32;                                    // the register the offset returned belongs to: at or s9
+fn _address(x: *_V, off: i32, n: i32) -> i32 {   // checks n bytes at x + off. at, t6 and s7 are used up
+    let low = _m.mems.data[0].min as f64 * 65536.0; let far = off as u32 as f64; let end = far + n;
+    if end > 268435456.0 { _go(_trap(Wx.Bounds)); _ab = _BASE; return 0; }                   // more than there can ever be; what follows is never reached
+    if x.k == _K.Const {
+        let a = far + (x.v as u32 as f64);
+        if a + n <= low { if a < 8184.0 { _ab = _BASE; return a as i32; } _li(_S1, a as i32); _abc(_O.Add, _S1, _S1, _BASE); _ab = _S1; return 0; }
+    }
+    let r = _lo(x, _S2); let need = end as i32; let local = x.k == _K.Home; var i = 0;
+    if local { while i < _nsure && _sure[i].r != r { i++; } }
+    if !local || i == _nsure || _sure[i].n < need {
+        if end > low { _li(_S3, need); _if(_O.Bltu, _LEN, _S3, _trap(Wx.Bounds)); }
+        if need < 8192 { _abi(_O.Addi, _S1, _LEN, 0 - need); } else { _li(_S1, 0 - need); _abc(_O.Add, _S1, _S1, _LEN); }
+        _if(_O.Bltu, _S1, r, _trap(Wx.Bounds));
+        if local { if i == 8 { i = need & 7; } else if i == _nsure { _nsure++; } _sure[i] = _Sure { r: r, n: need }; }
+    }
+    _abc(_O.Add, _S1, _BASE, r); _ab = _S1;
+    if far < 8184.0 { return off; }
+    _li(_S3, off); _abc(_O.Add, _S1, _S1, _S3);
+    return 0;
+}
+fn _check_nan(f: i32, kind: i32, r: i32, base: i32, off: i32) { // a float of 32 bits that is no number keeps its bits: that takes longer, behind the function
+    let l = _Late { kind: kind, lab: _label(), back: _label(), r: r | base << 4 | off << 9 };
+    _abc(_O.Feq, _S2, f, f); _if(_O.Beq, _S2, 0, l.lab);
+    if kind == _Lt.ToF32 { _abi(_O.Fsw, f, base, off); }
+    _place(l.back); _late.push(l);
+}
+const _LOADS: [14]u8 = [0x30, 0x30, 0x3A, 0x38, 0x33, 0x34, 0x31, 0x32, 0x33, 0x34, 0x31, 0x32, 0x30, 0x30];           // 0x28 … 0x35
+const _STORES: [9]u8 = [0x35, 0x35, 0x3B, 0x39, 0x37, 0x36, 0x37, 0x36, 0x35];                                   // 0x36 … 0x3E
+fn _load(op: i32, off: i32) {
+    var x = _pop(); let t = wasm_mem_type(op); let o = _address(&x, off, wasm_mem_size(op)); let ab = _ab; let w = _LOADS[op - 0x28] as i32;
+    _rel(&x);
+    if t != Wt.I64 { let d = _dst(t); _abi(w, d, ab, o); if t == Wt.F32 { _check_nan(d, _Lt.FromF32, d, ab, o); } _done(t); return; }
+    _abi(w, _S2, ab, o);
+    if op == 0x29 { _abi(_O.Lw, _S3, ab, o + 4); _pair(t, _K.Temp, _S2, _K.Temp, _S3); }
+    else if op == 0x31 || op == 0x33 || op == 0x35 { _pair(t, _K.Temp, _S2, _K.Const, 0); }
+    else { _abi(_O.Sari, _S3, _S2, 31); _pair(t, _K.Temp, _S2, _K.Temp, _S3); }
+}
+fn _store(op: i32, off: i32) {
+    var y = _pop(); var x = _pop(); let t = wasm_mem_type(op); let o = _address(&x, off, wasm_mem_size(op)); let ab = _ab; let w = _STORES[op - 0x36] as i32;
+    if !wasm_float(t) { _abi(w, _lo(&y, _S2), ab, o); if op == 0x37 { _abi(_O.Sw, _hi(&y, _S2), ab, o + 4); } }
+    else if y.k == _K.Const {
+        let v = t == Wt.F32 ? f32_out(y.v, y.w) : y.v;
+        if v != 0 { _li(_S2, v); } _abi(_O.Sw, v != 0 ? _S2 : 0, ab, o);
+        if t == Wt.F64 { if y.w != 0 { _li(_S2, y.w); } _abi(_O.Sw, y.w != 0 ? _S2 : 0, ab, o + 4); }
+    }
+    else { let f = _fin(&y, _F1); if t == Wt.F64 { _abi(w, f, ab, o); } else { _check_nan(f, _Lt.ToF32, f, ab, o); } }
+    _rel(&x); _rel(&y);
+}
+fn _write_late() {
+    for i in 0.._late.len {
+        let l = _late.data[i]; let r = l.r & 15; let base = l.r >> 4 & 31; let off = l.r >> 9;
+        _place(l.lab);
+        match l.kind {
+            _Lt.Tick => {                        // l.r: the node; what it needs is kept on the stack
+                let d = wp_nodes.at(l.r); var n = 8;
+                for k in 0..4 { var b = d.need[k]; while b != 0 { if wp_homes.at(k * 32 + ctz(b as i32)).r != 0 { n += 8; } b &= b - 1; } }
+                _abi(_O.Addi, _SP, _SP, 0 - n); _abi(_O.Sw, _RA, _SP, 0);
+                for pass in 0..2 {
+                    var at = 8;
+                    for k in 0..4 { var b = d.need[k]; while b != 0 { let c = k * 32 + ctz(b as i32); b &= b - 1; if wp_homes.at(c).r != 0 { _keep(c, pass == 0, at); at += 8; } } }
+                    if pass == 0 { _outside(wasm_tick as i32); }
+                }
+                _abi(_O.Lw, _RA, _SP, 0); _abi(_O.Addi, _SP, _SP, n);
+            }
+            _Lt.FromF32 => {                     // see f32_in
+                _abi(_O.Lw, _S2, base, off);
+                _abi(_O.Shri, _S1, _S2, 22); _abi(_O.Andi, _S1, _S1, 1); _abi(_O.Xori, _S1, _S1, 1); _abi(_O.Shli, _S3, _S2, 29); _abc(_O.Or, _S1, _S1, _S3);
+                _abi(_O.Sari, _S2, _S2, 3); _li(_S3, 0x7FF80000); _abc(_O.Or, _S2, _S2, _S3); _abc(_O.Fmake, r, _S1, _S2);
+            }
+            else => {                            // see f32_out
+                _abc(_O.Fgethi, _S3, r, 0); _abi(_O.Shri, _S3, _S3, 31); _abi(_O.Shli, _S3, _S3, 31);
+                _abc(_O.Fgethi, _S2, r, 0); _abi(_O.Shli, _S2, _S2, 13); _abi(_O.Shri, _S2, _S2, 10); _abc(_O.Or, _S3, _S3, _S2);
+                _abc(_O.Fgetlo, _S2, r, 0); _abi(_O.Shri, _S2, _S2, 29); _abc(_O.Or, _S3, _S3, _S2);
+                _abc(_O.Fgetlo, _S2, r, 0); _abi(_O.Andi, _S2, _S2, 1); _abi(_O.Xori, _S2, _S2, 1); _abi(_O.Shli, _S2, _S2, 22); _abc(_O.Or, _S3, _S3, _S2);
+                _li(_S2, 0x7F800000); _abc(_O.Or, _S3, _S3, _S2); _abi(_O.Sw, _S3, base, off);
+            }
+        }
+        _go(l.back);
+    }
+    for why in 0..12 { if _traps[why] >= 0 { _place(_traps[why]); _li(1, why); _call(wasm_trapped as i32); } }
+}
+
+// ---- blocks ------------------------------------------------------------------------------------------------------------------------------------
+struct _Bl { op: i32, h: i32, np: i32, nr: i32, lab: i32, other: i32, used: bool, p: *u8, r: *u8 }        // op 1: the function itself; h: how many values lie below
+var _open: Vec<_Bl>;
+fn _ret() { if wp_calls { _abi(_O.Lw, _RA, _SP, _frame - 8); } if _framed { _abi(_O.Addi, _SP, _SP, _frame); } _e(_O.Ret); }
+fn _copy(x: *_V, at: i32) {                      // a value to a place in the frame
+    if wasm_float(x.t) { _abi(_O.Fst, _fin(x, _F1), _SP, at); return; }
+    if x.k != _K.Mem || x.v != at { _abi(_O.Sw, _lo(x, _S1), _SP, at); }
+    if wasm_pair(x.t) && (x.k2 != _K.Mem || x.w != at + 4) { _abi(_O.Sw, _hi(x, _S1), _SP, at + 4); }
+}
+fn _there(b: *_Bl) -> bool {                     // is everything where a jump to this block wants it?
+    let n = b.op == 3 ? b.np : b.nr;
+    if b.op == 1 { return false; }
+    if n == 0 { return true; }
+    if b.op == 3 || n > 1 {
+        for i in 0..n { let x = _v.at(_v.len - n + i); let at = _val_at + (b.h + i) * 8; if x.k != _K.Mem || x.v != at || wasm_pair(x.t) && (x.k2 != _K.Mem || x.w != at + 4) { return false; } }
+        return true;
+    }
+    let x = _v.last();
+    if x.k != _K.Temp { return false; }
+    return wasm_float(x.t) ? x.v == _RF : x.v == _R1 && (!wasm_pair(x.t) || x.k2 == _K.Temp && x.w == _R2);
+}
+fn _deliver(b: *_Bl) {                           // brings it there; for the function itself: and goes back. The values stay on our list
+    let n = b.op == 3 ? b.np : b.nr; let own = b.op == 1;
+    if n == 1 && b.op != 3 {
+        let x = _v.last(); let r = own ? 1 : _R1; let r2 = own ? 2 : _R2;
+        if wasm_float(x.t) { let f = own ? 0 : _RF; if x.k == _K.Const { _const_f(f, x.v, x.w); } else if x.k == _K.Mem { _abi(_O.Fld, f, _SP, x.v); } else { _fmv(f, x.v); } }
+        else {
+            let two = wasm_pair(x.t);
+            if x.k == _K.Temp || x.k == _K.Home { _move(r, x.v); } if two && (x.k2 == _K.Temp || x.k2 == _K.Home) { _move(r2, x.w); }
+            _moves();
+            if x.k == _K.Mem { _abi(_O.Lw, r, _SP, x.v); } else if x.k == _K.Const { _li(r, x.v); }
+            if two { if x.k2 == _K.Mem { _abi(_O.Lw, r2, _SP, x.w); } else if x.k2 == _K.Const { _li(r2, x.w); } }
+        }
+    }
+    else { for i in 0..n { _copy(_v.at(_v.len - n + i), own ? _frame + i * 8 : _slot(b.h + i)); } }
+    if own { _ret(); }
+}
+fn _found(b: *_Bl, t: *u8, n: i32, fixed: bool) {                // the values a block starts or ends with, where _deliver put them
+    _v.len = b.h; _busy = 0; _fbusy = 0;
+    if fixed && n == 1 {
+        let k = t[0] as i32;
+        if wasm_float(k) { _fbusy = 1 << _RF; _push1(k, _K.Temp, _RF); } else if wasm_pair(k) { _own(_R1); _own(_R2); _push2(k, _K.Temp, _R1, _K.Temp, _R2); } else { _own(_R1); _push1(k, _K.Temp, _R1); }
+        return;
+    }
+    for i in 0..n { let k = t[i] as i32; let at = _slot(b.h + i); if wasm_pair(k) { _push2(k, _K.Mem, at, _K.Mem, at + 4); } else { _push1(k, _K.Mem, at); } }
+}
+fn _goto(b: *_Bl) { b.used = true; if !_there(b) { _deliver(b); } if b.op != 1 { _go(b.lab); } }
+fn _begin(op: i32) {
+    let b = wasm_block(_m, &_q); var c = _V {};
+    if op == 4 { c = _pop(); if c.k != _K.Cond { _solid(&c, true); c = _truth(&c); } }
+    _flush(_v.len, _v.len - b.np);
+    let x = _Bl { op: op, h: _v.len - b.np, np: b.np, nr: b.nr, lab: _label(), other: op == 4 ? _label() : -1, p: b.p, r: b.r };
+    if op == 4 { _if(c.op ^ 1, c.v, c.w, x.other); _rel(&c); _next(true); }
+    if op == 3 { _place(x.lab); _nsure = 0; _next(true); _tick(); }
+    _open.push(x);
+}
+fn _tick() {
+    let l = _Late { kind: _Lt.Tick, lab: _label(), back: _label(), r: _node };
+    _abi(_O.Addi, _FUEL, _FUEL, -1); _if(_O.Blt, _FUEL, 0, l.lab); _place(l.back); _late.push(l);
+}
+fn _truth(x: *_V) -> _V { let r = _lo(x, _S1); return _V { t: Wt.I32, k: _K.Cond, v: r, k2: x.k == _K.Temp ? 1 : 0, op: _O.Bne }; }       // an i32 as a condition; what it owned the condition owns
+fn _else(falls: bool) {
+    let b = _open.last();
+    if falls { _goto(b); }
+    _place(b.other); b.other = -1; _nsure = 0;
+    _found(b, b.p, b.np, false);
+    _next(false);
+}
+fn _end(falls: bool) {
+    let b = _open.data[_open.len - 1];
+    _next(falls);
+    _open.len--;
+    if b.op == 1 { if falls { _deliver(&b); } return; }
+    if falls && (b.op == 3 || !b.used && b.other < 0) { return; }            // nobody jumps here: everything stays as it is
+    if falls && !_there(&b) { _deliver(&b); }
+    _nsure = 0;
+    if b.other >= 0 {                            // an `if` without `else`: then it leaves what it was given
+        if b.nr > 0 { if falls { _go(b.lab); } _place(b.other); _found(&b, b.p, b.np, false); if !_there(&b) { _deliver(&b); } } else { _place(b.other); }
+    }
+    if b.op != 3 { _place(b.lab); }
+    _found(&b, b.r, b.nr, true);
+}
+
+// ---- numbers -------------------------------------------------------------------------------------------------------------------------------------
+// One word while something is worked out: the kind (Const, or anything else for a register) and the value, as a slice, which travels in two registers
+fn _h(k: i32, v: i32) -> []u8 { return slice_of(v as *u8, k); }
+fn _low(x: *_V) -> []u8 { return _h(x.k, x.v); }                             // of a value that is _solid
+fn _high(x: *_V) -> []u8 { return _h(x.k2, x.w); }
+fn _fits(x: *_V, scr: i32) -> []u8 { return x.k == _K.Const ? _h(_K.Const, x.v) : _h(_K.Temp, _lo(x, scr)); }
+fn _reg(x: []u8, scr: i32) -> i32 { return _in(x.len, x.ptr as i32, scr); }
+fn _op(op: i32, d: i32, x: []u8, y: []u8) -> []u8 {              // Add, Sub, And, Or, Xor into d, or less than that. s7 is used up
+    let a = x.ptr as i32; let b = y.ptr as i32;
+    if y.len == _K.Const {
+        if x.len == _K.Const { return _h(_K.Const, op == _O.Add ? a + b : op == _O.Sub ? a - b : op == _O.And ? a & b : op == _O.Or ? a | b : a ^ b); }
+        if b == 0 { return op == _O.And ? y : x; }
+        if b == -1 && op == _O.And { return x; }
+        if _small(op == _O.Sub ? 0 - b : b) { _abi(op == _O.And ? _O.Andi : op == _O.Or ? _O.Ori : op == _O.Xor ? _O.Xori : _O.Addi, d, a, op == _O.Sub ? 0 - b : b); }
+        else { _li(_S3, b); _abc(op, d, a, _S3); }
+        return _h(_K.Temp, d);
+    }
+    if x.len == _K.Const && op != _O.Sub { return _op(op, d, y, x); }
+    _abc(op, d, _reg(x, _S3), b);
+    return _h(_K.Temp, d);
+}
+fn _sh(op: i32, d: i32, x: []u8, n: i32) -> []u8 {               // Shli, Shri, Sari by 0 … 32
+    let a = x.ptr as i32;
+    if n == 0 { return x; }
+    if n == 32 { return op == _O.Sari ? _sh(op, d, x, 31) : _h(_K.Const, 0); }
+    if x.len == _K.Const { return _h(_K.Const, op == _O.Shli ? a << n : op == _O.Sari ? a >> n : (a as u32 >> n) as i32); }
+    _abi(op, d, a, n);
+    return _h(_K.Temp, d);
+}
+fn _both(t: i32, lo: []u8, hi: []u8) { _pair(t, lo.len, lo.ptr as i32, hi.len, hi.ptr as i32); }
+fn _fuse(q: *u8) -> bool { return *q == 0x0D || *q == 0x04 && (q[1] & 0xC0) == 0x40 || *q == 0x45 && _fuse(q + 1); }        // does a jump follow? It takes the comparison as it is
+fn _cond(op: i32, a: i32, b: i32, own: i32) { _v.push(_V { t: Wt.I32, k: _K.Cond, v: a, w: b, k2: own, op: op }); }
+fn _flag(yes: bool) {                            // at is 0 or not: the result of a comparison
+    if _fuse(_q) { _cond(yes ? _O.Bne : _O.Beq, _S1, 0, 0); return; }
+    let d = _dst(Wt.I32); if yes { _mv(d, _S1); } else { _abi(_O.Xori, d, _S1, 1); } _done(Wt.I32);
+}
+const _IS: [10]u8 = [0x50, 0x51, 0x52, 0x54, 0x52, 0x54, 0x53, 0x55, 0x53, 0x55]; const _SET: [10]u8 = [0x11, 0x12, 0x13, 0x14, 0x13, 0x14, 0x15, 0x16, 0x15, 0x16];       // eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
+const _IMM: [10]u8 = [0x2A, 0x2B, 0x28, 0x29, 0x2E, 0x2F, 0x28, 0x29, 0x2E, 0x2F];
+fn _compare(k: i32, x: *_V, y: *_V) {            // 32 bits
+    if _fuse(_q) {
+        let a = _lo(x, _S1); let b = _lo(y, _S2); let own = (x.k == _K.Temp ? 1 : 0) | (y.k == _K.Temp ? 2 : 0);
+        if k >= 4 && k < 8 { _cond(_IS[k] as i32, b, a, own >> 1 | (own & 1) << 1); } else { _cond(_IS[k] as i32, a, b, own); }
+        return;
+    }
+    let u = (k & 1) != 0 && k > 1;
+    if y.k == _K.Const {
+        let c = k < 6 ? y.v : k < 8 ? y.v + 1 : y.v - 1;
+        if _small(c) && _small(y.v) && (!u || c >= 0 && y.v >= 0) { let a = _lo(x, _S1); let d = _dst(Wt.I32); _abi(_IMM[k] as i32, d, a, c); _rel(x); _done(Wt.I32); return; }
+    }
+    let a = _lo(x, _S1); let b = _lo(y, _S2); let d = _dst(Wt.I32); let turn = k == 4 || k == 5 || k >= 8;
+    _abc(_SET[k] as i32, d, turn ? b : a, turn ? a : b);
+    _rel(x); _rel(y); _done(Wt.I32);
+}
+fn _int2(op: i32, x: *_V, y: *_V) {              // 0x6A … 0x78
+    let t = Wt.I32; let c = y.k == _K.Const; let v = y.v;
+    match op {
+        0x6A, 0x6B, 0x71, 0x72, 0x73 => {
+            let a = _fits(x, _S1); let b = _fits(y, _S2); let d = _dst(t);
+            let r = _op(op == 0x6A ? _O.Add : op == 0x6B ? _O.Sub : op == 0x71 ? _O.And : op == 0x72 ? _O.Or : _O.Xor, d, a, b);
+            _set1(d, r.len, r.ptr as i32);
+        }
+        0x6C => {
+            if x.k == _K.Const { let k = x.v; *x = *y; *y = _V { t: t, v: k }; _int2(op, x, y); return; }
+            let a = _lo(x, _S1);
+            if c && v > 0 && (v & v - 1) == 0 { let d = _dst(t); _abi(_O.Shli, d, a, ctz(v)); }
+            else if c && _small(v) { let d = _dst(t); _abi(_O.Muli, d, a, v); }
+            else { let b = _lo(y, _S2); let d = _dst(t); _abc(_O.Mul, d, a, b); }
+        }
+        0x6D, 0x6E, 0x6F, 0x70 => {
+            let a = _lo(x, _S1);
+            if c && v > 0 && (v & v - 1) == 0 && (op == 0x6E || op == 0x70) { let d = _dst(t); if op == 0x6E { _abi(_O.Shri, d, a, ctz(v)); } else { let r = _op(_O.And, d, _h(_K.Temp, a), _h(_K.Const, v - 1)); _set1(d, r.len, r.ptr as i32); } }
+            else {
+                let b = _lo(y, _S2);
+                if !c || v == 0 { _if(_O.Beq, b, 0, _trap(Wx.Zero)); }
+                if op == 0x6D && (!c || v == -1) { let l = _label(); _abi(_O.Addi, _S3, b, 1); _if(_O.Bne, _S3, 0, l); _li(_S3, 0x80000000 as i32); _if(_O.Beq, a, _S3, _trap(Wx.Overflow)); _place(l); }
+                let d = _dst(t); _abc(op == 0x6D ? _O.Div : op == 0x6E ? _O.Divu : op == 0x6F ? _O.Rem : _O.Remu, d, a, b);
+            }
+        }
+        else => {
+            let a = _lo(x, _S1);
+            if c && op < 0x77 { let d = _dst(t); _abi(op == 0x74 ? _O.Shli : op == 0x75 ? _O.Sari : _O.Shri, d, a, v & 31); }
+            else {
+                var b = 0;
+                if op == 0x78 { if c { _li(_S3, 32 - (v & 31) & 31); } else { _abc(_O.Sub, _S3, 0, _lo(y, _S2)); } b = _S3; } else { b = _lo(y, _S2); }
+                let d = _dst(t); _abc(op == 0x74 ? _O.Shl : op == 0x75 ? _O.Sar : op == 0x76 ? _O.Shr : _O.Rotl, d, a, b);
+            }
+        }
+    }
+    _rel(x); _rel(y); _done(t);
+}
+
+// ---- 64 bits, in two halves -------------------------------------------------------------------------------------------------------------------
+fn _less64(a: *_V, b: *_V, u: bool) {            // at = a < b
+    _solid(a, true); _solid(b, true);
+    let ah = _hi(a, 0); let bh = _hi(b, 0);
+    _abc(_O.Sltu, _S1, _lo(a, 0), _lo(b, 0)); _abc(u ? _O.Sltu : _O.Slt, _S2, ah, bh); _abc(_O.Seq, _S3, ah, bh); _sel(_S1, _S3, _S1, _S2);
+}
+fn _compare64(k: i32, x: *_V, y: *_V) {          // eq ne lt_s …; 10: is it 0?
+    if k < 2 || k == 10 {
+        var r = _h(_K.Const, 0);
+        _solid(x, false);
+        if k == 10 { r = _op(_O.Or, _S1, _low(x), _high(x)); }
+        else { _solid(y, false); let a = _op(_O.Xor, _S1, _low(x), _low(y)); let b = _op(_O.Xor, _S2, _high(x), _high(y)); r = _op(_O.Or, _S1, a, b); }
+        _set1(_S1, r.len, r.ptr as i32);
+        _rel(x); _rel(y);
+        if _fuse(_q) { _flag(k == 1); return; }
+        let d = _dst(Wt.I32); _abi(k == 1 ? _O.Snei : _O.Seqi, d, _S1, 0); _done(Wt.I32);
+        return;
+    }
+    let u = (k & 1) != 0;
+    if k == 2 || k == 3 || k >= 8 { _less64(x, y, u); } else { _less64(y, x, u); }
+    _rel(x); _rel(y); _flag(k < 6);
+}
+fn _add64(x: *_V, y: *_V) {
+    _solid(x, false); _solid(y, false);
+    let t = Wt.I64; let a = _low(x); let b = _low(y);
+    if b.len == _K.Const && b.ptr == null || a.len == _K.Const && a.ptr == null { let hi = _op(_O.Add, _S2, _high(x), _high(y)); _both(t, b.len == _K.Const && b.ptr == null ? a : b, hi); return; }
+    let lo = _op(_O.Add, _S1, a, b); var carry = _h(_K.Temp, _S2);
+    if lo.len == _K.Const { carry = _h(_K.Const, (lo.ptr as u32) < a.ptr as u32 ? 1 : 0); } else { _abc(_O.Sltu, _S2, _S1, a.len != _K.Const ? a.ptr as i32 : b.ptr as i32); }
+    let hi = _op(_O.Add, _S3, _high(x), _high(y));
+    _both(t, lo, _op(_O.Add, _S3, hi, carry));
+}
+fn _sub64(x: *_V, y: *_V) {
+    _solid(x, false); _solid(y, false);
+    let a = _low(x); let b = _low(y);
+    if b.len == _K.Const && b.ptr == null { _both(Wt.I64, a, _op(_O.Sub, _S2, _high(x), _high(y))); return; }
+    let p = _reg(a, _S1); let q = _reg(b, _S3);
+    _abc(_O.Sltu, _S2, p, q); _abc(_O.Sub, _S1, p, q);
+    let hi = _op(_O.Sub, _S3, _high(x), _high(y));
+    _both(Wt.I64, _h(_K.Temp, _S1), _op(_O.Sub, _S3, hi, _h(_K.Temp, _S2)));
+}
+fn _mul64(x: *_V, y: *_V) {
+    _solid(x, true); _solid(y, true);
+    let a = _lo(x, 0); let b = _lo(y, 0);
+    _abc(_O.Mulhu, _S1, a, b);
+    if y.k2 != _K.Const { _abc(_O.Mul, _S2, a, y.w); _abc(_O.Add, _S1, _S1, _S2); }
+    if x.k2 != _K.Const { _abc(_O.Mul, _S2, x.w, b); _abc(_O.Add, _S1, _S1, _S2); }
+    _abc(_O.Mul, _S2, a, b);
+    _pair(Wt.I64, _K.Temp, _S2, _K.Temp, _S1);
+}
+fn _shift64(op: i32, x: *_V, y: *_V) {           // 0x86 shl, 0x87 shr_s, 0x88 shr_u, 0x89 rotl, 0x8A rotr
+    let t = Wt.I64;
+    _solid(x, op > 0x88 || y.k != _K.Const);
+    if y.k == _K.Const {
+        var n = y.v & 63; var lo = _low(x); var hi = _high(x);
+        if op == 0x8A { n = 64 - n & 63; }
+        let far = n >= 32; n &= 31;
+        if op == 0x86 {
+            if far { _both(t, _h(_K.Const, 0), _sh(_O.Shli, _S1, lo, n)); return; }
+            if n > 0 { let a = _sh(_O.Shli, _S1, hi, n); let b = _sh(_O.Shri, _S2, lo, 32 - n); hi = _op(_O.Or, _S2, a, b); }
+            _both(t, _sh(_O.Shli, _S1, lo, n), hi);
+            return;
+        }
+        if op < 0x89 {
+            let o = op == 0x87 ? _O.Sari : _O.Shri;
+            if far { _both(t, _sh(o, _S1, hi, n), _sh(o, _S2, hi, 32)); return; }
+            if n > 0 { let a = _sh(_O.Shri, _S1, lo, n); let b = _sh(_O.Shli, _S2, hi, 32 - n); lo = _op(_O.Or, _S2, a, b); }
+            _both(t, lo, _sh(o, _S1, hi, n));
+            return;
+        }
+        if far { let s = lo; lo = hi; hi = s; }
+        if n == 0 { _both(t, lo, hi); return; }
+        var a = _sh(_O.Shli, _S1, lo, n); var b = _sh(_O.Shri, _S2, hi, 32 - n);
+        var l = _op(_O.Or, _S1, a, b);
+        if l.len != _K.Const && l.ptr as i32 == _S2 { _mv(_S1, _S2); l = _h(_K.Temp, _S1); }                 // t6 is needed again
+        a = _sh(_O.Shli, _S2, hi, n); b = _sh(_O.Shri, _S3, lo, 32 - n);
+        _both(t, l, _op(_O.Or, _S2, a, b));
+        return;
+    }
+    if y.k == _K.Mem { let r = _temp(); _in(y.k, y.v, r); y.k = _K.Temp; y.v = r; }
+    if y.k2 == _K.Temp { _drop(y.w); } y.k2 = _K.Const;
+    let n = y.v; let lo = _lo(x, 0); let hi = _hi(x, 0);
+    match op {
+        0x86 => {
+            _abi(_O.Xori, _S1, n, -1); _abi(_O.Shri, _S2, lo, 1); _abc(_O.Shr, _S2, _S2, _S1); _abc(_O.Shl, _S3, hi, n); _abc(_O.Or, _S3, _S3, _S2);
+            _abc(_O.Shl, _S1, lo, n); _abi(_O.Andi, _S2, n, 32); _sel(_S3, _S2, _S1, _S3); _sel(_S1, _S2, 0, _S1);
+            _pair(t, _K.Temp, _S1, _K.Temp, _S3);
+        }
+        0x87, 0x88 => {
+            _abi(_O.Xori, _S1, n, -1); _abi(_O.Shli, _S2, hi, 1); _abc(_O.Shl, _S2, _S2, _S1); _abc(_O.Shr, _S3, lo, n); _abc(_O.Or, _S3, _S3, _S2);
+            _abc(op == 0x87 ? _O.Sar : _O.Shr, _S1, hi, n); _abi(_O.Andi, _S2, n, 32); _sel(_S3, _S2, _S1, _S3);
+            if op == 0x88 { _sel(_S1, _S2, 0, _S1); } else { let r = _temp(); _abi(_O.Sari, r, hi, 31); _sel(_S1, _S2, r, _S1); _drop(r); }
+            _pair(t, _K.Temp, _S3, _K.Temp, _S1);
+        }
+        else => {
+            let k = _temp(); let u = _temp();
+            if op == 0x8A { _abc(_O.Sub, k, 0, n); } else { _mv(k, n); }
+            _abi(_O.Andi, _S2, k, 32); _sel(_S1, _S2, hi, lo); _sel(u, _S2, lo, hi);
+            _abi(_O.Xori, _S2, k, -1); _abi(_O.Shri, _S3, u, 1); _abc(_O.Shr, _S3, _S3, _S2);           // lo = lo << k | hi >> 32 - k, and the same the other way round
+            _abc(_O.Shl, u, u, k); _abc(_O.Shl, k, _S1, k); _abc(_O.Or, k, k, _S3);
+            _abi(_O.Shri, _S3, _S1, 1); _abc(_O.Shr, _S3, _S3, _S2); _abc(_O.Or, u, u, _S3);
+            _mv(_S1, k); _mv(_S2, u); _drop(k); _drop(u);
+            _rel(x); _rel(y); x.k = _K.Const; x.k2 = _K.Const; y.k = _K.Const;
+            _pair(t, _K.Temp, _S1, _K.Temp, _S2);
+        }
+    }
+}
+fn _int64(op: i32, x: *_V, y: *_V) {             // 0x7C … 0x8A without division
+    match op {
+        0x7C => _add64(x, y), 0x7D => _sub64(x, y), 0x7E => _mul64(x, y),
+        0x83, 0x84, 0x85 => {
+            _solid(x, false); _solid(y, false);
+            let o = op == 0x83 ? _O.And : op == 0x84 ? _O.Or : _O.Xor;
+            let lo = _op(o, _S1, _low(x), _low(y));
+            _both(Wt.I64, lo, _op(o, _S2, _high(x), _high(y)));
+        }
+        else => _shift64(op, x, y),
+    }
+    _rel(x); _rel(y);
+}
+fn _count64(op: i32, x: *_V) {                   // clz, ctz, popcnt
+    _solid(x, true);
+    let lo = _lo(x, 0); let hi = _hi(x, 0);
+    if op == 0x7B { _abc(_O.Popc, _S1, lo, 0); _abc(_O.Popc, _S2, hi, 0); _abc(_O.Add, _S1, _S1, _S2); }
+    else {
+        let a = op == 0x79 ? hi : lo; let b = op == 0x79 ? lo : hi; let o = op == 0x79 ? _O.Clz : _O.Ctz;
+        _abc(o, _S1, b, 0); _abi(_O.Addi, _S1, _S1, 32); _abc(o, _S2, a, 0); _sel(_S1, a, _S2, _S1);
+    }
+    _pair(Wt.I64, _K.Temp, _S1, _K.Const, 0);
+    _rel(x);
+}
+
+// ---- floats, conversions -----------------------------------------------------------------------------------------------------------------------
+fn _floats(op: i32, t: i32, x: *_V, y: *_V) {    // op as for 64 bits: 0x99 … 0xA6
+    let two = op >= 0xA0;
+    let a = _fin(x, _F1); let b = two ? _fin(y, _F2) : 0;
+    let d = _dst(t);
+    if op == 0xA6 {
+        _abc(_O.Fgethi, _S1, a, 0); _abi(_O.Shli, _S1, _S1, 1); _abi(_O.Shri, _S1, _S1, 1); _abc(_O.Fgethi, _S2, b, 0); _abi(_O.Shri, _S2, _S2, 31); _abi(_O.Shli, _S2, _S2, 31);
+        _abc(_O.Or, _S1, _S1, _S2); _abc(_O.Fgetlo, _S2, a, 0); _abc(_O.Fmake, d, _S2, _S1);
+    }
+    else if op < 0x9B { _abc(op == 0x99 ? _O.Fabs : _O.Fneg, d, a, 0); }
+    else {
+        let o = [_O.Fceil as u8, _O.Ffloor, _O.Ftrunc, _O.Frint, _O.Fsqrt, _O.Fadd, _O.Fsub, _O.Fmul, _O.Fdiv, _O.Fmin, _O.Fmax];
+        _abc(o[op - 0x9B] as i32, d, a, b);
+        if t == Wt.F32 { _abc(_O.Fsgl, d, d, 0); }
+    }
+    _rel(x); _rel(y); _done(t);
+}
+fn _compare_f(k: i32, x: *_V, y: *_V) {          // eq ne lt gt le ge
+    let a = _fin(x, _F1); let b = _fin(y, _F2); let turn = k == 3 || k == 5; let o = k < 2 ? _O.Feq : k < 4 ? _O.Flt : _O.Fle;
+    if _fuse(_q) || k == 1 { _abc(o, _S1, turn ? b : a, turn ? a : b); _rel(x); _rel(y); _flag(k != 1); return; }
+    let d = _dst(Wt.I32); _abc(o, d, turn ? b : a, turn ? a : b); _rel(x); _rel(y); _done(Wt.I32);
+}
+fn _convert(op: i32, x: *_V) {                   // 0xA7 … 0xC4, what needs no help from outside
+    match op {
+        0xA7 => { if x.k2 == _K.Temp { _drop(x.w); } _push1(Wt.I32, x.k, x.v); return; }
+        0xA8, 0xA9, 0xAA, 0xAB => {
+            let a = _fin(x, _F1); let u = (op & 1) != 0;
+            _abc(u ? _O.Fdtou : _O.Fdtoi, _S1, a, 0); _abc(_O.Ftrunc, _F2, a, 0); _abc(u ? _O.Futod : _O.Fitod, _F1, _S1, 0); _abc(_O.Feq, _S2, _F1, _F2); _if(_O.Beq, _S2, 0, _trap(Wx.NotInt));
+            let d = _dst(Wt.I32); _mv(d, _S1); _done(Wt.I32);
+        }
+        0xAC, 0xAD => {
+            if x.k == _K.Mem { let r = _temp(); _in(x.k, x.v, r); x.k = _K.Temp; x.v = r; }
+            if op == 0xAD { _push2(Wt.I64, x.k, x.v, _K.Const, 0); return; }
+            let r = _temp(); _abi(_O.Sari, r, x.v, 31); _push2(Wt.I64, x.k, x.v, _K.Temp, r); return;
+        }
+        0xB2, 0xB3, 0xB7, 0xB8 => {
+            let a = _lo(x, _S1); let t = op < 0xB7 ? Wt.F32 : Wt.F64; let d = _dst(t);
+            _abc(op == 0xB2 || op == 0xB7 ? _O.Fitod : _O.Futod, d, a, 0); if t == Wt.F32 { _abc(_O.Fsgl, d, d, 0); }
+            _done(t);
+        }
+        0xB6 => { let a = _fin(x, _F1); let d = _dst(Wt.F32); _abc(_O.Fsgl, d, a, 0); _done(Wt.F32); }
+        0xB9, 0xBA => {                          // hi * 2^32 is exact, so the sum is rounded once
+            let lo = _lo(x, _S1); let hi = _hi(x, _S2);
+            _abc(op == 0xB9 ? _O.Fitod : _O.Futod, _F1, hi, 0); _li(_S3, 0x41F00000); _abc(_O.Fmake, _F2, 0, _S3); _abc(_O.Fmul, _F1, _F1, _F2); _abc(_O.Futod, _F2, lo, 0);
+            let d = _dst(Wt.F64); _abc(_O.Fadd, d, _F1, _F2); _done(Wt.F64);
+        }
+        0xBB => { x.t = Wt.F64; _v.push(*x); return; }
+        0xBC => { let a = _fin(x, _F1); _check_nan(a, _Lt.ToF32, a, _INST, W_TMP); let d = _dst(Wt.I32); _abi(_O.Lw, d, _INST, W_TMP); _done(Wt.I32); }
+        0xBD => { let a = _fin(x, _F1); _abc(_O.Fgetlo, _S1, a, 0); _abc(_O.Fgethi, _S2, a, 0); _pair(Wt.I64, _K.Temp, _S1, _K.Temp, _S2); }
+        0xBE => { _abi(_O.Sw, _lo(x, _S1), _INST, W_TMP); let d = _dst(Wt.F32); _abi(_O.Flw, d, _INST, W_TMP); _check_nan(d, _Lt.FromF32, d, _INST, W_TMP); _done(Wt.F32); }
+        0xBF => { let lo = _lo(x, _S1); let hi = _hi(x, _S2); let d = _dst(Wt.F64); _abc(_O.Fmake, d, lo, hi); _done(Wt.F64); }
+        0xC0, 0xC1 => { let a = _lo(x, _S1); let d = _dst(Wt.I32); _abc(op == 0xC0 ? _O.Sxb : _O.Sxh, d, a, 0); _done(Wt.I32); }
+        else => { let a = _lo(x, _S1); if op == 0xC4 { _mv(_S1, a); } else { _abc(op == 0xC2 ? _O.Sxb : _O.Sxh, _S1, a, 0); } _abi(_O.Sari, _S2, _S1, 31); _pair(Wt.I64, _K.Temp, _S1, _K.Temp, _S2); }
+    }
+    _rel(x);
+}
+fn _select() {
+    var z = _pop(); var y = _pop(); var x = _pop(); let t = x.t;
+    if wasm_float(t) {
+        let a = _fin(&x, _F1); let b = _fin(&y, _F2); let c = _lo(&z, _S3); let d = _dst(t);
+        if d == b { _abi(_O.Beq, c, 0, 2); _fmv(d, a); if d == a { _abc(_O.Fmov, d, d, 0); } } else { _fmv(d, a); _abi(_O.Bne, c, 0, 2); _fmv(d, b); }
+        _rel(&x); _rel(&y); _rel(&z); _done(t);
+        return;
+    }
+    if wasm_pair(t) {
+        _solid(&x, true); _solid(&y, true);
+        let c = _lo(&z, _S3);
+        _sel(_S1, c, _lo(&x, 0), _lo(&y, 0)); _sel(_S2, c, _hi(&x, 0), _hi(&y, 0));
+        _rel(&x); _rel(&y); _rel(&z);
+        _pair(t, _K.Temp, _S1, _K.Temp, _S2);
+        return;
+    }
+    let a = _lo(&x, _S1); let b = _lo(&y, _S2); let c = _lo(&z, _S3); let d = _dst(t);
+    _sel(d, c, a, b);
+    _rel(&x); _rel(&y); _rel(&z); _done(t);
+}
+fn _global(i: i32, write: bool) {
+    let g = _m.globs.at(i); let t = g.t; var base = _INST; var off = W_INST + i * 8;
+    if i < _m.ngi && g.mut_ { _word(_S3, _INST, off); base = _S3; off = 0; }
+    else if off > 8184 { _li(_S3, off); _abc(_O.Add, _S3, _S3, _INST); base = _S3; off = 0; }
+    if write {
+        var x = _pop();
+        if wasm_float(t) { _abi(_O.Fst, _fin(&x, _F1), base, off); }
+        else { _abi(_O.Sw, _lo(&x, _S1), base, off); if wasm_pair(t) { _abi(_O.Sw, _hi(&x, _S1), base, off + 4); } }
+        _rel(&x);
+        return;
+    }
+    if wasm_pair(t) { _abi(_O.Lw, _S1, base, off); _abi(_O.Lw, _S2, base, off + 4); _pair(t, _K.Temp, _S1, _K.Temp, _S2); return; }
+    let d = _dst(t); _abi(wasm_float(t) ? _O.Fld : _O.Lw, d, base, off); _done(t);
+}
+
+// ---- calls ------------------------------------------------------------------------------------------------------------------------------------------
+fn _args(types: *u8, n: i32) {                   // the last n values go where the function called expects them
+    var a: WAbi; let first = _v.len - n;
+    for i in 0..n {
+        let x = _v.at(first + i); let t = types[i] as i32; let at = wasm_abi(&a, t);
+        if at >= 32 { _copy(x, (at - 32) * 8); }
+        else if at >= 16 { if x.k == _K.Temp || x.k == _K.Home { _move(at + 16, x.v + 32); } }
+        else { if x.k == _K.Temp || x.k == _K.Home { _move(at + 1, x.v); } if wasm_pair(t) && (x.k2 == _K.Temp || x.k2 == _K.Home) { _move(at + 2, x.w); } }
+    }
+    _moves();
+    a = WAbi {};
+    for i in 0..n {                              // floats made of constants need at and t6, which are nobody's
+        let x = _v.at(first + i); let t = types[i] as i32; let at = wasm_abi(&a, t);
+        if at >= 32 { continue; }
+        if at >= 16 { if x.k == _K.Const { _const_f(at - 16, x.v, x.w); } else if x.k == _K.Mem { _abi(_O.Fld, at - 16, _SP, x.v); } continue; }
+        if x.k == _K.Const { _li(at + 1, x.v); } else if x.k == _K.Mem { _abi(_O.Lw, at + 1, _SP, x.v); }
+        if wasm_pair(t) { if x.k2 == _K.Const { _li(at + 2, x.w); } else if x.k2 == _K.Mem { _abi(_O.Lw, at + 2, _SP, x.w); } }
+    }
+}
+fn _came_back(n: i32, t: *u8, nr: i32) {         // instead of n values there are the results; what lives on is brought back
+    _v.len -= n; _busy = 0; _fbusy = 0;
+    if nr == 1 {
+        let k = t[0] as i32;
+        if wasm_float(k) { _fbusy = 1; _push1(k, _K.Temp, 0); } else { _own(1); if wasm_pair(k) { _own(2); _push2(k, _K.Temp, 1, _K.Temp, 2); } else { _push1(k, _K.Temp, 1); } }
+    }
+    else {
+        for i in 0..nr {
+            let k = t[i] as i32; let at = _slot(_v.len);
+            if wasm_float(k) { _abi(_O.Fld, _F1, _SP, i * 8); _abi(_O.Fst, _F1, _SP, at); _push1(k, _K.Mem, at); continue; }
+            _abi(_O.Lw, _S1, _SP, i * 8); _abi(_O.Sw, _S1, _SP, at);
+            if wasm_pair(k) { _abi(_O.Lw, _S1, _SP, i * 8 + 4); _abi(_O.Sw, _S1, _SP, at + 4); _push2(k, _K.Mem, at, _K.Mem, at + 4); } else { _push1(k, _K.Mem, at); }
+        }
+    }
+    _restore(); _next(true);
+}
+fn _call_fn(i: i32) {
+    let s = _m.sigs.at(_m.fns.at(i).sig);
+    _save(); _flush(_v.len - s.np, 0x7FFFFFFF); _args(s.t, s.np);
+    _call(_m.stubs + i * 16);
+    _came_back(s.np, s.t + s.np, s.nr);
+}
+fn _call_table(sig: i32, k: i32) {
+    let s = _m.sigs.at(sig); var x = _pop();
+    _save();
+    let i = _lo(&x, _S3);
+    _word(_S1, _INST, W_INST + _m.globs.len * 8 + k * 4); _abi(_O.Lw, _S2, _S1, 8);
+    _if(_O.Bgeu, i, _S2, _trap(Wx.Element));
+    _abi(_O.Lw, _S1, _S1, 12); _abi(_O.Shli, _S2, i, 2); _abc(_O.Add, _S1, _S1, _S2); _abi(_O.Lw, _S3, _S1, 0);
+    _if(_O.Beq, _S3, 0, _trap(Wx.Empty));
+    _abi(_O.Lw, _S2, _S3, 8); _li(_S1, s.id); _if(_O.Bne, _S1, _S2, _trap(Wx.Kind));
+    _rel(&x);
+    _flush(_v.len - s.np, 0x7FFFFFFF); _args(s.t, s.np);
+    // one of another instance goes the long way
+    _abi(_O.Sw, _S3, _INST, W_CALLEE); _abi(_O.Lw, _S1, _S3, 4); _abi(_O.Lw, _S2, _S3, 0); _abc(_O.Seq, _S1, _S1, _INST);
+    _li(_S3, _m.stubs - 16); _sel(_S2, _S1, _S2, _S3); _e(_O.Callr | _S2 << 8);
+    _came_back(s.np, s.t + s.np, s.nr);
+}
+// A function of wasm_run.tlw with the last n values, up to two constants, and the instance if it wants it
+fn _help(f: i32, n: i32, c1: i32, c2: i32, nc: i32, inst: bool, result: i32) {
+    _save(); _flush(_v.len - n, 0x7FFFFFFF);
+    let first = _v.len - n;
+    for pass in 0..2 {
+        var r = 1;
+        for i in 0..n {
+            let x = _v.at(first + i);
+            if wasm_float(x.t) { if pass == 1 { _fmv(0, _fin(x, 0)); } continue; }
+            let ref_ = wasm_is_ref(x.t);
+            for half in 0..(wasm_pair(x.t) || ref_ ? 2 : 1) {
+                let k = half == 0 ? x.k : x.k2; let v = half == 0 ? x.v : x.w;
+                if k == _K.Temp || k == _K.Home { if pass == 0 { _move(r, v); } } else if pass == 1 { if k == _K.Const { _li(r, v); } else { _abi(_O.Lw, r, _SP, v); } }
+                r++;
+            }
+        }
+        if pass == 0 { _moves(); continue; }
+        if nc > 0 { _li(r, c1); r++; } if nc > 1 { _li(r, c2); r++; }
+        if inst { _mv(r, _INST); }
+    }
+    if f == wasm_div as i32 {                    // most numbers are small: both without a high word
+        let slow = _label(); let done = _label();
+        _abc(_O.Or, _S1, 2, 4); _if(_O.Bne, _S1, 0, slow); _if(_O.Beq, 3, 0, slow);
+        _abc(c1 < 0x81 ? _O.Divu : _O.Remu, 1, 1, 3); _li(2, 0); _go(done);
+        _place(slow); _outside(f); _place(done);
+    }
+    else { _outside(f); }
+    _came_back(n, wasm_types(result), result == 0 ? 0 : 1);
+}
+fn _more_ops(k: i32) {
+    let i32_ = Wt.I32 as i32;
+    if k < 4 { var x = _pop(); let a = _fin(&x, _F1); let d = _dst(i32_); _abc((k & 1) != 0 ? _O.Fdtou : _O.Fdtoi, d, a, 0); _rel(&x); _done(i32_); return; }
+    if k < 8 { _help(wasm_to_long as i32, 1, 256 + 0xAE + (k - 4), 0, 1, false, Wt.I64); return; }
+    let a = leb_u(&_q); let b = k == 8 || k == 10 || k == 12 || k == 14 ? leb_u(&_q) : 0;
+    match k {
+        8 => _help(wasm_mem_init as i32, 3, a, 0, 1, true, 0),
+        9 => _help(wasm_drop as i32, 0, _m.elems.len + a, 0, 1, true, 0),
+        10 => _help(wasm_mem_copy as i32, 3, 0, 0, 0, true, 0),
+        11 => _help(wasm_mem_fill as i32, 3, 0, 0, 0, true, 0),
+        12 => _help(wasm_tab_init as i32, 3, b, a, 2, true, 0),
+        13 => _help(wasm_drop as i32, 0, a, 0, 1, true, 0),
+        14 => _help(wasm_tab_copy as i32, 3, a, b, 2, true, 0),
+        15 => _help(wasm_tab_grow as i32, 2, a, 0, 1, true, i32_),
+        16 => { _word(_S1, _INST, W_INST + _m.globs.len * 8 + a * 4); let d = _dst(i32_); _abi(_O.Lw, d, _S1, 8); _done(i32_); }
+        else => _help(wasm_tab_fill as i32, 3, a, 0, 1, true, 0),
+    }
+}
+
+// ---- a whole function --------------------------------------------------------------------------------------------------------------------------
+fn _fold(op: i32, g: u32) -> bool {              // everything it needs is known already
+    let n = g >> 16 != 0 ? 2 : 1;
+    for i in 1..n + 1 { let x = _v.at(_v.len - i); if x.k != _K.Const || wasm_pair(x.t) && x.k2 != _K.Const { return false; } }
+    var a: [2]i32; var b: [2]i32;
+    let y = _v.last(); if n == 2 { b[0] = y.v; b[1] = y.w; }
+    let x = _v.at(_v.len - n); a[0] = x.v; a[1] = x.w;
+    if wasm_calc(op, &a[0], &b[0]) != 0 { return false; }
+    _v.len -= n;
+    let t = (g & 255) as i32;
+    _push2(t, _K.Const, a[0], _K.Const, wasm_pair(t) || wasm_float(t) ? a[1] : 0);
+    return true;
+}
+fn _calculate(op: i32, g: u32) {
+    if wasm_call_like(op, null) {
+        if op < 0x83 { _help(wasm_div as i32, 2, op, 0, 1, false, Wt.I64); }
+        else if op < 0xB2 { _help(wasm_to_long as i32, 1, op, 0, 1, false, Wt.I64); }
+        else { _help(wasm_to_real as i32, 1, op, 0, 1, false, Wt.F32); }
+        return;
+    }
+    if _v.last().k != _K.Cond && _fold(op, g) { return; }
+    var y = _pop();
+    if g >> 16 == 0 {
+        if op == 0x45 {
+            if y.k == _K.Cond { _cond(y.op ^ 1, y.v, y.w, y.k2); return; }
+            let a = _lo(&y, _S1);
+            if _fuse(_q) { _cond(_O.Beq, a, 0, y.k == _K.Temp ? 1 : 0); return; }
+            let d = _dst(Wt.I32); _abi(_O.Seqi, d, a, 0); _rel(&y); _done(Wt.I32);
+        }
+        else if op == 0x50 { var z = _V {}; _compare64(10, &y, &z); }
+        else if op < 0x6A { let a = _lo(&y, _S1); let d = _dst(Wt.I32); _abc(op == 0x67 ? _O.Clz : op == 0x68 ? _O.Ctz : _O.Popc, d, a, 0); _rel(&y); _done(Wt.I32); }
+        else if op < 0x7C { _count64(op, &y); }
+        else if op < 0xA7 { var z = _V {}; _floats(op < 0x99 ? op + 14 : op, y.t, &y, &z); }
+        else { _convert(op, &y); }
+        return;
+    }
+    var x = _pop();
+    if op < 0x50 { _compare(op - 0x46, &x, &y); }
+    else if op < 0x5B { _compare64(op - 0x51, &x, &y); }
+    else if op < 0x61 { _compare_f(op - 0x5B, &x, &y); }
+    else if op < 0x67 { _compare_f(op - 0x61, &x, &y); }
+    else if op < 0x79 { _int2(op, &x, &y); }
+    else if op < 0x8B { _int64(op, &x, &y); }
+    else { _floats(op < 0x99 ? op + 14 : op, x.t, &x, &y); }
+}
+fn _br_if(i: i32) {
+    let b = _open.at(_open.len - 1 - i); var c = _pop();
+    if c.k != _K.Cond { _solid(&c, true); c = _truth(&c); }
+    if _there(b) { b.used = true; _if(c.op, c.v, c.w, b.lab); _rel(&c); _next(true); return; }
+    let l = _label();
+    _if(c.op ^ 1, c.v, c.w, l); _rel(&c);
+    _goto(b); _place(l);
+    _next(true);
+}
+fn _br_table(n: i32) {
+    var x = _pop();
+    if n == 0 { _rel(&x); _goto(_open.at(_open.len - 1 - leb_u(&_q))); return; }
+    if n > 4000 { _bad = true; }
+    let r = _lo(&x, _S1); let at = _out.len; var ways: Vec<_Fix>;            // ways: lab the place to jump to, base how many blocks out it leads
+    _rel(&x);
+    _e(_O.Switch | r << 8 | n << 13);
+    for k in 0..n + 1 {
+        let i = leb_u(&_q); let b = _open.at(_open.len - 1 - i); var l = b.lab;
+        b.used = true;
+        if !_there(b) {                          // moves first: a piece of code of its own, one for each block
+            l = -1;
+            for w in ways.items() { if w.base == i { l = w.lab; } }
+            if l < 0 { l = _label(); ways.push(_Fix { base: i, lab: l }); }
+        }
+        if k < n { _fix.push(_Fix { at: _out.len, lab: l, base: at }); _e(0); } else { _go(l); }
+    }
+    for w in ways.items() { _place(w.lab); _goto(_open.at(_open.len - 1 - w.base)); }
+    ways.free();
+}
+fn _ref_null(t: i32) { _push2(t, _K.Const, 0, _K.Const, t == Wt.Extern ? Vt.Null as i32 : 0); }
+fn _is_null() {
+    var x = _pop(); let t = Wt.I32;
+    if x.t == Wt.Extern { _solid(&x, false); let r = _op(_O.Or, _S1, _op(_O.Xor, _S1, _high(&x), _h(_K.Const, Vt.Null as i32)), _low(&x)); _set1(_S1, r.len, r.ptr as i32); } else { _mv(_S1, _lo(&x, _S1)); }
+    let d = _dst(t); _abi(_O.Seqi, d, _S1, 0); _rel(&x); _done(t);
+}
+fn _enter(s: *WSig) {                            // the frame, and the parameters to where they live
+    let first = wp_nodes.at(0); var a: WAbi;
+    if _framed { _abi(_O.Addi, _SP, _SP, 0 - _frame); }
+    if wp_calls || _frame > 512 { _abi(_O.Lw, _S1, _INST, W_LIMIT); _if(_O.Bltu, _SP, _S1, _trap(Wx.Deep)); }
+    if wp_calls { _abi(_O.Sw, _RA, _SP, _frame - 8); }
+    for pass in 0..2 {                           // registers first, then what came on the stack
+        a = WAbi {};
+        for i in 0..wp_types.len {
+            let t = wp_types.data[i] as i32; let c = wp_of.data[i]; let h = _home(i);
+            let at = i < s.np ? wasm_abi(&a, t) : -1; let live = h != null && wasm_bit(&first.live, c); let place = _loc_at + _places.data[i] * 8;
+            if c == -2 { continue; }             // nobody ever looks at it
+            if at >= 32 || at < 0 {
+                if pass == 0 { continue; }
+                let from = _frame + (at - 32) * 8;
+                if h != null {
+                    if !live { continue; }
+                    if at < 0 { if h.r >= 32 { _abc(_O.Fmake, h.r - 32, 0, 0); } else { _li(h.r, 0); if h.r2 != 0 { _li(h.r2, t == Wt.Extern ? Vt.Null as i32 : 0); } } }
+                    else { _keep(c, false, from); }
+                    continue;
+                }
+                if at < 0 { _abi(_O.Sw, 0, _SP, place); var z = 0; if t == Wt.Extern { _li(_S1, Vt.Null as i32); z = _S1; } _abi(_O.Sw, z, _SP, place + 4); }
+                else { _abi(_O.Lw, _S1, _SP, from); _abi(_O.Sw, _S1, _SP, place); _abi(_O.Lw, _S1, _SP, from + 4); _abi(_O.Sw, _S1, _SP, place + 4); }
+                continue;
+            }
+            if pass == 1 { continue; }
+            if h == null { if at >= 16 { _abi(_O.Fst, at - 16, _SP, place); } else { _abi(_O.Sw, at + 1, _SP, place); if wasm_pair(t) { _abi(_O.Sw, at + 2, _SP, place + 4); } } }
+            else if live { if at >= 16 { _move(h.r, at + 16); } else { _move(h.r, at + 1); if h.r2 != 0 { _move(h.r2, at + 2); } } }
+        }
+        if pass == 0 { _moves(); }
+    }
+    if wp_calls { _tick(); }
+}
+fn _pools() {                                    // what no local lives in
+    var used: u32 = 0; var fused: u32 = 0;
+    for &h in wp_homes.items() { if h.r >= 32 { fused |= 1 << h.r - 32; } else { used |= 1 << h.r | 1 << h.r2; } }
+    _nt = 0; _nft = 0;
+    for r in [2 as u8, 1, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 13, 14, 22, 21, 20, 19, 18, 17, 16] { if (used >> r & 1) == 0 { _temps[_nt] = r; _nt++; } }
+    for r in [0 as u8, 13, 12, 11, 10, 9, 8, 6, 5, 4, 3, 2, 1, 7] { if (fused >> r & 1) == 0 { _ftemps[_nft] = r; _nft++; } }
+}
+fn _write_fn(f: *WFn) -> bool {                  // false: it can't be done like this
+    let s = _m.sigs.at(f.sig);
+    _out.clear(); _fix.clear(); _ext.clear(); _lab.clear(); _late.clear(); _v.clear(); _open.clear(); _places.clear();
+    for i in 0..12 { _traps[i] = -1; }
+    var n = 0;
+    for i in 0..wp_types.len { if wp_of.data[i] != -2 && (_home(i) == null || wp_calls) { _places.push(n); n++; } else { _places.push(-1); } }
+    if n > 0 || wp_calls { _framed = true; }
+    _loc_at = wp_out * 8; _val_at = _loc_at + n * 8; _frame = _framed ? _val_at + f.depth * 8 + 8 : 0;
+    if _frame > 8000 { return false; }
+    _touched = false; _busy = 0; _fbusy = 0; _nsure = 0; _node = 0; _ord = 0; _bad = false; _q = wp_first;
+    _open.push(_Bl { op: 1, nr: s.nr, other: -1, lab: _label(), p: s.t, r: s.t + s.np });
+    _enter(s);
+    while _open.len > 0 {
+        if _bad || _out.len > _MOST { return false; }
+        if _operation() { continue; }
+        // nothing comes here any more: on with the next `else`, or the `end` of a block that somebody jumped out of
+        loop {
+            _q = wasm_dead(_q);
+            let b = _open.last(); let op = *_q;
+            _q += 1; _ord++;
+            if op == 0x05 { _else(false); break; }
+            if b.used || b.other >= 0 || _open.len == 1 { _end(false); break; }
+            _open.len--;
+        }
+    }
+    _write_late();
+    return !_bad && _out.len <= _MOST;
+}
+fn _operation() -> bool {                        // one operation. false: what follows is never reached
+    let op = *_q; _q += 1; _ord++;
+    let g = wasm_op_sig(op);
+    if g != 0 { _calculate(op, g); return true; }
+    if op >= 0x28 && op <= 0x3E { leb_u(&_q); let off = leb_u(&_q); if op < 0x36 { _load(op, off); } else { _store(op, off); } return true; }
+    match op {
+        0x00 => { _go(_trap(Wx.Unreachable)); return false; }
+        0x01 => {}
+        0x02, 0x03, 0x04 => _begin(op),
+        0x05 => _else(true),
+        0x0B => _end(true),
+        0x0C => { _goto(_open.at(_open.len - 1 - leb_u(&_q))); return false; }
+        0x0D => _br_if(leb_u(&_q)),
+        0x0E => { _br_table(leb_u(&_q)); return false; }
+        0x0F => { _deliver(_open.at(0)); return false; }
+        0x10 => _call_fn(leb_u(&_q)),
+        0x11 => { let i = leb_u(&_q); _call_table(i, leb_u(&_q)); }
+        0x1A => { var x = _pop(); _rel(&x); }
+        0x1B => _select(),
+        0x1C => { _q += 2; _select(); }
+        0x20 => _get_local(leb_u(&_q)),
+        0x21, 0x22 => _set_local(leb_u(&_q), op == 0x22),
+        0x23, 0x24 => _global(leb_u(&_q), op == 0x24),
+        0x25 => { let k = leb_u(&_q); _help(wasm_tab_get as i32, 1, k, 0, 1, true, _m.tabs.at(k).t); }
+        0x26 => _help(wasm_tab_set as i32, 2, leb_u(&_q), 0, 1, true, 0),
+        0x3F => { leb_u(&_q); let d = _dst(Wt.I32); _abi(_O.Shri, d, _LEN, 16); _done(Wt.I32); }
+        0x40 => { leb_u(&_q); _help(wasm_grow as i32, 1, 0, 0, 0, true, Wt.I32); }
+        0x41 => _push1(Wt.I32, _K.Const, leb_s(&_q)),
+        0x42 => { var hi = 0; let lo = leb_l(&_q, &hi); _push2(Wt.I64, _K.Const, lo, _K.Const, hi); }
+        0x43 => { let w = f32_in(*(_q as *i32)); _q += 4; _push2(Wt.F32, _K.Const, w.ptr as i32, _K.Const, w.len); }
+        0x44 => { let lo = *(_q as *i32); let hi = *((_q + 4) as *i32); _q += 8; _push2(Wt.F64, _K.Const, lo, _K.Const, hi); }
+        0xD0 => { _q += 1; _ref_null(_q[-1]); }
+        0xD1 => _is_null(),
+        0xD2 => { let k = leb_u(&_q); let d = _dst(Wt.Func); _word(d, _INST, W_INST + _m.globs.len * 8 + _m.tabs.len * 4 + k * 4); _done(Wt.Func); }
+        else => _more_ops(leb_u(&_q)),
+    }
+    return true;
+}
+fn _patch(at: i32) -> bool {                     // the places left open, once it is known where the code will lie. false: a branch leads too far
+    let p = _out.data;
+    for &f in _fix.items() {
+        let d = _lab.data[f.lab] - f.at;
+        if f.base >= 0 { p[f.at] = ((_lab.data[f.lab] - f.base) * 4) as u32; }
+        else if (p[f.at] & 255) as i32 == _O.J { p[f.at] |= (d << 8) as u32; }
+        else { if !_small(d) { return false; } p[f.at] |= (d << 18) as u32; }
+    }
+    for &x in _ext.items() { p[x.at] |= ((x.to - (at + x.at * 4)) >> 2 << 8) as u32; }
+    return true;
+}
+fn _reach() -> bool { for &f in _fix.items() { if f.base < 0 && (_out.data[f.at] & 255) as i32 != _O.J && !_small(_lab.data[f.lab] - f.at) { return false; } } return true; }
+fn wasm_compile(m: *WModule, k: i32) {           // f.made if it worked, otherwise f.no_code
+    let f = m.fns.at(k);
+    f.no_code = true; _m = m;
+    if (f.end - f.at) > 200000 || !gc_can((f.end - f.at) * 40 + 262144) || !wasm_plan(m, f) { return; }
+    ticks(f.end - f.at << 4);
+    _pools(); _framed = false; _far = wasm_mode == 3;
+    var tries = 0;
+    loop {
+        if tries == 4 || !_write_fn(f) { return; }
+        tries++;
+        if _touched && !_framed { _framed = true; continue; }
+        if !_far && !_reach() { _far = true; continue; }
+        break;
+    }
+    let at = _code_get(m, _out.len * 4);
+    if at == 0 || !_patch(at) { return; }
+    memcopy(at as *u8, _out.data, _out.len * 4);
+    code_mem(2, at, _out.len * 4);
+    let s = f.entry as *u32; s[0] = (_O.J | (at - f.entry) >> 2 << 8) as u32;
+    code_mem(2, f.entry, 16);
+    f.made = true; f.no_code = false;
+    if _out.cap > 65536 { _out.free(); }
+}

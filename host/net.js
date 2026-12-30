@@ -57,7 +57,7 @@ function archive(disk) {
 
 // ---- HTTP ----------------------------------------------------------------------------------------
 var REASON = { 200: 'OK', 204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently', 302: 'Found', 303: 'See Other', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 410: 'Gone', 418: 'I Am a Kettle', 500: 'Internal Server Error', 503: 'Service Unavailable' };
-var TYPE = { html: 'text/html; charset=utf-8', css: 'text/css', js: 'text/javascript', json: 'application/json', txt: 'text/plain; charset=utf-8', png: 'image/png', gif: 'image/gif', jpg: 'image/jpeg', bmp: 'image/bmp', ico: 'image/x-icon', xml: 'text/xml' };
+var TYPE = { html: 'text/html; charset=utf-8', css: 'text/css', js: 'text/javascript', json: 'application/json', txt: 'text/plain; charset=utf-8', png: 'image/png', gif: 'image/gif', jpg: 'image/jpeg', bmp: 'image/bmp', ico: 'image/x-icon', xml: 'text/xml', wasm: 'application/wasm' };
 function unescape_(s) { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch (e) { return s; } }
 function fields(s) { // a=1&b=2
   var out = {}, parts = s.split('&'), i, k;

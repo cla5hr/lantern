@@ -65,6 +65,22 @@ A function that runs often is translated into Wick instructions (memory for them
 The finale runs the Wick interpreter (`host/cpu.js`) inside Flit. What matters for it: integer arithmetic (`|0`, `>>>`, `&`, `<<`, Math.imul), typed array reads
 and writes, `switch` over dense integers, property reads on stable shapes (inline caches), calls, and variables captured by closures.
 
+## WebAssembly: `wasm.tlw`, `wasm_run.tlw`, `wasm_plan.tlw`, `wasm_gen.tlw`, `b_wasm.tlw`
+
+The first version of the standard whole, and what compilers use by default since: sign extension, saturating conversions, several results, bulk memory, reference types, mutable globals; i64 is a BigInt.
+The object `WebAssembly` is made when a script first says its name.
+
+* `wasm.tlw` reads a module and checks every function by the standard's rules. Nothing of a module runs that has not passed.
+* `wasm_plan.tlw` finds out which local is needed where, `wasm_gen.tlw` writes Wick instructions, a function at a time: one with a loop before its first call, others at the second. Every access to memory is compared with its end.
+* `wasm_run.tlw` holds instances, memories and tables, and an interpreter for what isn't translated: what runs once, and functions there is no room for (more than 36,000 instructions, or 4 MB of code in all). Both do exactly the same.
+* A loop counts down and looks up now and then, so that a module without end can be stopped like a script.
+* `b_wasm.tlw` is what scripts see. For other parts of the machine: `wasm_ready(vm)`, `wasm_made(vm, bytes, memory)`, `wasm_call(function, arguments)`; the shaders of WebGL are made this way.
+
+Limits: a module 64 MB, a function 7,654,321 bytes and 50,000 locals, a memory 192 MB (the machine has 256), a table 10 million entries, 1 MB of stack.
+Not there: threads and shared memory, SIMD, exceptions, tail calls, memories of 64 bits, garbage collected types.
+
+`flit --wasm-slow` always interprets, `--wasm-fast` translates before the first call. Tests: `tests/js/wasm.test.js` (random and damaged modules, the interface; Node is the judge), speed: `tests/js/wasm_speed.js`.
+
 ## Modules: `module.tlw`
 
 The engine links and runs modules, but knows neither addresses nor files. The host sets `vm.on_resolve` (name and importing file → address) and `vm.on_fetch` (please

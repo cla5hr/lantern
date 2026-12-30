@@ -86,7 +86,7 @@ function run(names, opts) {
 // Loads one whole page; with a file name in opts.shot in a window, whose last picture is saved there.
 function open(html, opts) {
   fs.mkdirSync(dir + '/home', { recursive: true }); if (!image) image = C.compile('tests/web/script_run.tlw');
-  var r = U.run(image, { args: ['-ms', String(opts.ms || 6000)].concat(opts.shot ? ['-shot'] : [], 'http://site.example/dir/page.html'), root: dir, check: !!opts.check, net: server({ '/dir/page.html': html }), limit: opts.limit || 60000, shot: opts.shot, ram: opts.ram });
+  var r = U.run(image, { args: ['-ms', String(opts.ms || 6000)].concat(opts.stop ? ['-stop' + opts.stop] : [], opts.shot ? ['-shot'] : [], 'http://site.example/dir/page.html'), root: dir, check: !!opts.check, net: server({ '/dir/page.html': html }), limit: opts.limit || 60000, shot: opts.shot, ram: opts.ram });
   r.out = Buffer.from(r.out, 'latin1').toString('utf8'); return r;
 }
 module.exports = { run: run, open: open, page: page, PRELUDE: PRELUDE };

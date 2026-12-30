@@ -1,0 +1,1088 @@
+// WebAssembly, second part: modules at work. Memories, tables, globals and instances, the ways in and out, what translated code
+// (flit/wasm_gen.tlw) calls, and an interpreter for what isn't translated: functions that run once, and those there is no room for.
+//
+// A value takes 8 bytes wherever it is kept: an i32 the first four, an i64 its low word first, an f64 its bits, an f32 the bits of the
+// same number as f64 (see f32_in), a reference from outside a Val, a function the address of its WFunc or 0.
+//
+// Translated code has a stack of its own, 1 MB, because the one of a program is short. What is written in Tallow runs on the program's: every
+// way from one to the other goes through the assembler below, which changes sp. _w says where either stack stands. An "activation" is
+// one way in; a trap or an exception leaves the innermost one in one jump. Registers of translated code that all functions share:
+//   s8 the instance   s9 its memory   s10 bytes in it   s11 rounds until somebody looks at the clock
+import "flit/wasm.tlw";
+import "flit/b_help.tlw";
+import "flit/b_typed.tlw";
+import "flit/b_bigint.tlw";
+import "flit/wasm_gen.tlw";
+
+struct WMem { c: Custom, p: *u8, len: i32, max: i32, room: i32, buf: *Obj, obj: *Obj }                    // p, len: offsets 8 and 12; max in pages
+struct WTable { c: Custom, n: i32, p: *i32, t: i32, max: u32, room: i32, obj: *Obj }                      // n, p: 8 and 12. Functions take 4 bytes each, others 8
+struct WGlobal { c: Custom, t: i32, mut_: bool, at: *i32, owner: *Cell, v: [2]i32, obj: *Obj }          // at: where the value is, in v or in an instance (owner)
+struct WFunc { entry: i32, inst: *WInst, id: i32, i: i32, sig: *WSig, js: *Obj, host: Val }              // 32 bytes. inst null: a function of JavaScript, host
+struct WInst {
+    c: Custom, limit: i32, mem: *WMem, callee: i32, tmp: i32, save: [2]i32,                                // from 8 on; callee: whom a way out is meant for
+    m: *WModule, tabs: **WTable, fns: **WFunc, own: *WFunc, cells: *i32, links: *Vals, gone: *u8, obj: *Obj   // gone: parts of tables, then of data, that were dropped
+}
+const W_LIMIT = 8; const W_MEM = 12; const W_CALLEE = 16; const W_TMP = 20; const W_SAVE = 24;
+const W_INST = 80;                               // sizeof(WInst), rounded up: the cells of the globals begin there, then the tables, then the functions
+const W_ROUNDS = 20000;                          // see wasm_tick
+struct _Ctx { wsp: i32, nsp: i32, fuel: i32, trap: i32, rec: *i32, base: i32, limit: i32 }              // the first four are known to the assembler
+var _w: _Ctx;
+enum Wx { None = 0, Thrown, Unreachable, Bounds, Zero, Overflow, NotInt, Empty, Element, Kind, TableBounds, Deep }        // why it stopped
+const _WHY: []str = ["", "", "unreachable code was reached", "memory access out of bounds", "integer divided by zero", "integer overflow", "number does not fit into an integer", "empty place in a table called", "table index out of bounds", "function of another type called", "table access out of bounds", ""];
+var wasm_mode: i32;                              // for tests: 1 interpret everything, 2 translate everything, 3 as if every function were large
+var wasm_errors: [3]*Obj;                        // prototypes of CompileError, LinkError, RuntimeError
+const _STACK = 1 << 20;
+
+// ---- the ways between the two stacks ------------------------------------------------------------------------------------------
+// Into translated code: registers from img (a0 … a7, f0 … f7), results back into it. 0: it was left by a trap or an exception
+asm fn wasm_go(entry: i32, inst: *WInst, img: *i32, sp_: i32) -> i32 {
+    addi sp, sp, -136
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw s1, 8(sp)
+    sw s2, 12(sp)
+    sw s3, 16(sp)
+    sw s4, 20(sp)
+    sw s5, 24(sp)
+    sw s6, 28(sp)
+    sw s7, 32(sp)
+    sw s8, 36(sp)
+    sw s9, 40(sp)
+    sw s10, 44(sp)
+    sw s11, 48(sp)
+    sw a2, 52(sp)
+    fst f8, 64(sp)
+    fst f9, 72(sp)
+    fst f10, 80(sp)
+    fst f11, 88(sp)
+    fst f12, 96(sp)
+    fst f13, 104(sp)
+    fst f14, 112(sp)
+    fst f15, 120(sp)
+    li t0, &_w
+    sw sp, 4(t0)
+    lw s11, 8(t0)
+    addi s8, a1, 0
+    addi t2, a0, 0
+    addi t3, a2, 0
+    addi sp, a3, 0
+    lis s9, 0
+    lis s10, 0
+    lw t1, 12(s8)
+    beq t1, zero, none
+    lw s9, 8(t1)
+    lw s10, 12(t1)
+none:
+    fld f0, 32(t3)
+    fld f1, 40(t3)
+    fld f2, 48(t3)
+    fld f3, 56(t3)
+    fld f4, 64(t3)
+    fld f5, 72(t3)
+    fld f6, 80(t3)
+    fld f7, 88(t3)
+    lw a0, 0(t3)
+    lw a1, 4(t3)
+    lw a2, 8(t3)
+    lw a3, 12(t3)
+    lw a4, 16(t3)
+    lw a5, 20(t3)
+    lw a6, 24(t3)
+    lw a7, 28(t3)
+    callr t2
+    li t0, &_w
+    lw sp, 4(t0)
+    lw t1, 52(sp)
+    sw a0, 0(t1)
+    sw a1, 4(t1)
+    fst f0, 32(t1)
+    lis a0, 1
+    j &_go_end
+}
+asm fn _go_end() {                               // jumped to (for the linker that is a call): sp where wasm_go left it, a0 the result
+    li t0, &_w
+    sw s11, 8(t0)
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw s1, 8(sp)
+    lw s2, 12(sp)
+    lw s3, 16(sp)
+    lw s4, 20(sp)
+    lw s5, 24(sp)
+    lw s6, 28(sp)
+    lw s7, 32(sp)
+    lw s8, 36(sp)
+    lw s9, 40(sp)
+    lw s10, 44(sp)
+    lw s11, 48(sp)
+    fld f8, 64(sp)
+    fld f9, 72(sp)
+    fld f10, 80(sp)
+    fld f11, 88(sp)
+    fld f12, 96(sp)
+    fld f13, 104(sp)
+    fld f14, 112(sp)
+    fld f15, 120(sp)
+    addi sp, sp, 136
+    ret
+}
+asm fn wasm_trapped(why: i32) {                  // called by translated code, never comes back
+    li t0, &_w
+    sw a0, 12(t0)
+    lw sp, 4(t0)
+    lis a0, 0
+    j &_go_end
+}
+// Out of translated code: calls the function in s7 on the program's stack, with the arguments that are in the registers. When it
+// comes back something may have gone wrong (_w.trap), and the memory may have grown
+asm fn wasm_out() {
+    addi sp, sp, -8
+    sw ra, 0(sp)
+    li t0, &_w
+    sw sp, 0(t0)
+    lw sp, 4(t0)
+    sw s11, 8(t0)
+    callr s7
+    li t0, &_w
+    lw t1, 12(t0)
+    beq t1, zero, fine
+    lw s11, 8(t0)
+    lw sp, 4(t0)
+    lis a0, 0
+    j &_go_end
+fine:
+    lw sp, 0(t0)
+    lw s11, 8(t0)
+    lw t1, 12(s8)
+    beq t1, zero, none
+    lw s9, 8(t1)
+    lw s10, 12(t1)
+none:
+    lw ra, 0(sp)
+    addi sp, sp, 8
+    ret
+}
+asm fn wasm_image_in() {                         // jumped to: s7 = fn(img, instance, stack). All arguments go into an image as wasm_go takes it
+    addi sp, sp, -104
+    sw a0, 0(sp)
+    sw a1, 4(sp)
+    sw a2, 8(sp)
+    sw a3, 12(sp)
+    sw a4, 16(sp)
+    sw a5, 20(sp)
+    sw a6, 24(sp)
+    sw a7, 28(sp)
+    fst f0, 32(sp)
+    fst f1, 40(sp)
+    fst f2, 48(sp)
+    fst f3, 56(sp)
+    fst f4, 64(sp)
+    fst f5, 72(sp)
+    fst f6, 80(sp)
+    fst f7, 88(sp)
+    sw ra, 96(sp)
+    addi a0, sp, 0
+    addi a1, s8, 0
+    addi a2, sp, 104
+    call &wasm_out
+    bne a0, zero, again
+    lw a0, 0(sp)
+    lw a1, 4(sp)
+    fld f0, 32(sp)
+    lw ra, 96(sp)
+    addi sp, sp, 104
+    ret
+again:
+    lw a0, 0(sp)
+    lw a1, 4(sp)
+    lw a2, 8(sp)
+    lw a3, 12(sp)
+    lw a4, 16(sp)
+    lw a5, 20(sp)
+    lw a6, 24(sp)
+    lw a7, 28(sp)
+    fld f0, 32(sp)
+    fld f1, 40(sp)
+    fld f2, 48(sp)
+    fld f3, 56(sp)
+    fld f4, 64(sp)
+    fld f5, 72(sp)
+    fld f6, 80(sp)
+    fld f7, 88(sp)
+    lw ra, 96(sp)
+    addi sp, sp, 104
+    lw t0, 20(s8)
+    jr t0
+}
+asm fn _fsgl(d: f64) -> f64 {
+    fsgl f0, f0
+    ret
+}
+
+// ---- activations ---------------------------------------------------------------------------------------------------------------
+// Before a way in, three words on the other stack say how things stood: the last activation, its stack, its own three words. An engine that ran
+// out of memory leaves native code without saying so (guard in vm.tlw); those activations lie below sp now and are taken away
+fn _tidy() { while _w.nsp != 0 && (_w.nsp as u32) < (stack_pointer() as u32) { _leave(); } }
+fn _leave() { let r = _w.rec; _w.nsp = r[0]; _w.wsp = r[1]; _w.rec = r[2] as *i32; }
+fn wasm_stack() {                                // makes the stack; gives it back in wasm_end
+    if _w.base != 0 { return; }
+    _w.base = rt_alloc(_STACK) as i32;
+    _w.limit = _w.base + 1024; _w.wsp = _w.base + _STACK - 64; _w.fuel = W_ROUNDS;
+}
+fn wasm_end() { if _w.base != 0 { rt_free(_w.base as *u8); } _w = _Ctx {}; wasm_forget(); }
+fn _mark_wasm() {
+    for i in 0..3 { gc_mark(wasm_errors[i] as *Cell); }
+    if _w.base == 0 { return; }
+    for var p = _w.wsp & -4; p < _w.base + _STACK - 64; p += 4 { gc_mark(gc_find(*(p as *i32))); }
+}
+fn wasm_begin(vm: *Vm) {                         // once for each engine: the errors are made in b_wasm.tlw
+    wasm_end();
+    gc_tracer(_mark_wasm);
+}
+fn wasm_trap(why: i32) { if _w.trap == 0 { _w.trap = why; } }
+fn _raise() {                                    // the trap becomes an exception
+    let why = _w.trap; let vm = the_vm;
+    _w.trap = 0;
+    if why == Wx.Thrown || why == Wx.None { return; }
+    if why == Wx.Deep { throw_deep(vm); return; }
+    throw_error(vm, wasm_errors[2], _WHY[why]);
+}
+fn wasm_tick() {                                 // W_ROUNDS rounds of loops and calls later: is there still time?
+    let vm = the_vm;
+    _w.fuel = W_ROUNDS; vm.fuel -= 1000;
+    if !vm_poll(vm) { wasm_trap(Wx.Thrown); }
+}
+fn _spend(n: i32) { _w.fuel -= n >> 6; if _w.fuel < 0 { the_vm.credit -= n >> 9; wasm_tick(); } }          // for operations that take as long as they are told
+
+// ---- calls ---------------------------------------------------------------------------------------------------------------------
+fn _put(img: *i32, stk: *i32, at: i32, v: *i32, t: i32) {        // one argument to its place (wasm_abi)
+    if at >= 32 { let q = stk + (at - 32) * 2; q[0] = v[0]; q[1] = v[1]; }
+    else if at >= 16 { let q = img + 8 + (at - 16) * 2; q[0] = v[0]; q[1] = v[1]; }
+    else { img[at] = v[0]; if wasm_pair(t) { img[at + 1] = v[1]; } }
+}
+fn _take(img: *i32, stk: *i32, at: i32, v: *i32, t: i32) {
+    if at >= 32 { let q = stk + (at - 32) * 2; v[0] = q[0]; v[1] = q[1]; }
+    else if at >= 16 { let q = img + 8 + (at - 16) * 2; v[0] = q[0]; v[1] = q[1]; }
+    else { v[0] = img[at]; v[1] = wasm_pair(t) ? img[at + 1] : 0; }
+}
+fn _take_args(s: *WSig, img: *i32, stk: *i32, v: *i32) { var a: WAbi; for i in 0..s.np { let t = s.t[i]; _take(img, stk, wasm_abi(&a, t), v + i * 2, t); } }
+fn _put_results(s: *WSig, img: *i32, stk: *i32, v: *i32) {
+    if s.nr == 1 { let t = s.t[s.np]; _put(img, stk, wasm_float(t) ? 16 : 0, v, t); }
+    else { for i in 0..s.nr { stk[i * 2] = v[i * 2]; stk[i * 2 + 1] = v[i * 2 + 1]; } }
+}
+// Calls any function, with its arguments in v and afterwards its results there. false: an exception is pending
+fn wasm_call(f: *WFunc, v: *i32) -> bool {
+    let vm = the_vm; let s = f.sig;
+    if f.inst == null { return _host_call(f, v); }
+    if native_full(vm) { throw_deep(vm); return false; }
+    _tidy();
+    var img: [24]i32; var a: WAbi;
+    for i in 0..s.np { wasm_abi(&a, s.t[i]); }
+    let r = (_w.wsp & -8) - 16; let n = max(a.n, s.nr > 1 ? s.nr : 0); let sp = r - n * 8;
+    if sp < _w.limit { throw_deep(vm); return false; }
+    let rec = r as *i32;
+    rec[0] = _w.nsp; rec[1] = _w.wsp; rec[2] = _w.rec as i32;
+    _w.rec = rec; _w.wsp = sp;
+    a = WAbi {};
+    for i in 0..s.np { let t = s.t[i]; _put(&img[0], sp as *i32, wasm_abi(&a, t), v + i * 2, t); }
+    let ok = wasm_go(f.entry, f.inst, &img[0], sp);
+    if s.nr == 1 { let t = s.t[s.np]; _take(&img[0], null, wasm_float(t) ? 16 : 0, v, t); }
+    else { let q = sp as *i32; for i in 0..s.nr * 2 { v[i] = q[i]; } }
+    _leave();
+    if ok == 0 { _raise(); return false; }
+    return true;
+}
+fn _host_call(f: *WFunc, v: *i32) -> bool {      // a function of JavaScript
+    let vm = the_vm; let s = f.sig;
+    let list = arr_new(vm, s.np);
+    for i in 0..s.np { list.elems[i] = wasm_to_js(vm, v + i * 2, s.t[i]); }
+    let r = call(vm, f.host, undef(), elems_of(list));
+    if is_exc(r) { return false; }
+    if s.nr == 0 { return true; }
+    if s.nr == 1 { return wasm_from_js(vm, r, s.t[s.np], v); }
+    if !is_obj(r) { throw_type(vm, "several results are expected in something that can be iterated"); return false; }
+    var it: Iter; let l = arr_new(vm, 0); var x = undef();
+    if !open_iter(vm, r, &it) { return false; }
+    loop {
+        let k = iter_more(vm, &it, &x);
+        if k < 0 { return false; }
+        if k == 0 { break; }
+        arr_push(l, x);
+        if l.elen > 1000 { break; }
+    }
+    if l.elen != s.nr { throw_type(vm, "another number of results than the function promises"); return false; }
+    for i in 0..s.nr { if !wasm_from_js(vm, l.elems[i], s.t[s.np + i], v + i * 2) { return false; } }
+    return true;
+}
+fn _through(f: *WFunc, img: *i32, stk: *i32) -> i32 {            // from translated code to a function elsewhere
+    let s = f.sig; let n = max(s.np, s.nr) * 8; let keep = _w.wsp; let at = (keep - n) & -8;
+    if at < _w.limit { wasm_trap(Wx.Deep); return 0; }
+    let v = at as *i32;
+    memfill(v as *u8, 0, n);
+    _w.wsp = at;
+    _take_args(s, img, stk, v);
+    let ok = wasm_call(f, v);
+    _tidy();
+    _w.wsp = keep;
+    if ok { _put_results(s, img, stk, v); } else { wasm_trap(Wx.Thrown); }
+    return 0;
+}
+fn wasm_import(img: *i32, inst: *WInst, stk: *i32) -> i32 { return _through(inst.fns[inst.callee], img, stk); }
+fn wasm_cross(img: *i32, inst: *WInst, stk: *i32) -> i32 { return _through(inst.callee as *WFunc, img, stk); }
+// A function for which there is no translation. 1: there is one now, start it. 0: it has been interpreted
+fn wasm_lazy(img: *i32, inst: *WInst, stk: *i32) -> i32 {
+    let k = inst.callee; let f = inst.m.fns.at(k); let s = inst.m.sigs.at(f.sig);
+    f.heat++;
+    if !f.made && !f.no_code && wasm_mode != 1 && (f.loops || f.heat > 1 || wasm_mode >= 2) { wasm_compile(inst.m, k); }
+    if f.made { inst.tmp = f.entry; return 1; }
+    let keep = _w.wsp;
+    let n = max(s.np, s.nr) * 8; let at = (keep - n) & -8;
+    if at < _w.limit { wasm_trap(Wx.Deep); return 0; }
+    let v = at as *i32;
+    memfill(v as *u8, 0, n);
+    _w.wsp = at;
+    _take_args(s, img, stk, v);
+    if _interpret(inst, k, v) { _put_results(s, img, stk, v); }
+    _w.wsp = keep;
+    return 0;
+}
+
+// ---- numbers the machine doesn't know: 64 bits, and the exact bits of an f32 ----------------------------------------------------
+fn _two(lo: i32, hi: i32) -> []u8 { return slice_of(lo as *u8, hi); }        // comes back in a0, a1
+// A register holds an f32 as the same number in 64 bits. A NaN keeps its bits, moved to their place there, the quiet one set as the processor does it;
+// that it was a signalling one stays in the lowest bit, which any calculation (fsgl) takes away, as it should
+fn f32_in(b: i32) -> []u8 {
+    if (b & 0x7F800000) == 0x7F800000 && (b & 0x7FFFFF) != 0 { return _two(b << 29 | (b >> 22 & 1 ^ 1), b >> 3 | 0x7FF80000); }
+    var x = b; let d: f64 = *(&x as *f32);
+    return _two(f64_lo(d) as i32, f64_hi(d) as i32);
+}
+fn f32_out(lo: i32, hi: i32) -> i32 {
+    if (hi & 0x7FF00000) == 0x7FF00000 && ((hi & 0xFFFFF) | lo) != 0 { return (hi & 0x80000000 as i32) | 0x7F800000 | (hi & 0x7FFFF) << 3 | (lo as u32 >> 29) as i32 | ((lo & 1) ^ 1) << 22; }
+    var x = 0; *(&x as *f32) = f64_make(lo as u32, hi as u32);
+    return x;
+}
+var _q: [2]i32; var _rem: [2]i32;
+fn _real(lo: i32, hi: i32) -> f64 { return (hi as u32 as f64) * 4294967296.0 + (lo as u32 as f64); }
+fn _udiv(nl: i32, nh: i32, dl: i32, dh: i32) {   // _q, _rem; the divisor isn't 0
+    if nh == 0 && dh == 0 { _q[0] = (nl as u32 / dl as u32) as i32; _q[1] = 0; _rem[0] = (nl as u32 % dl as u32) as i32; _rem[1] = 0; return; }
+    var qh = 0; var h = nh;
+    if dh == 0 { qh = (nh as u32 / dl as u32) as i32; h = (nh as u32 % dl as u32) as i32; }
+    // the rest of the quotient has at most 32 bits: guess with 53 bits, which is at most one off, and begin one lower
+    var q = max(floor(min(_real(nl, h) / _real(dl, dh), 4294967295.0)) - 1.0, 0.0) as u32;
+    let ul = dl as u32; let uh = dh as u32; let pl = q * ul; let ph = mulhu(q, ul) + q * uh;
+    var rl = nl as u32 - pl; var rh = h as u32 - ph - ((nl as u32) < pl ? 1 : 0) as u32;
+    while rh > uh || rh == uh && rl >= ul { q++; rh = rh - uh - (rl < ul ? 1 : 0) as u32; rl -= ul; }
+    _q[0] = q as i32; _q[1] = qh; _rem[0] = rl as i32; _rem[1] = rh as i32;
+}
+fn wasm_div(al0: i32, ah0: i32, bl0: i32, bh0: i32, op: i32) -> []u8 {      // op: 0x7F div_s, 0x80 div_u, 0x81 rem_s, 0x82 rem_u
+    var al = al0; var ah = ah0; var bl = bl0; var bh = bh0;
+    if (bl | bh) == 0 { wasm_trap(Wx.Zero); return _two(0, 0); }
+    let signed = op == 0x7F || op == 0x81; let na = signed && ah < 0; let nb = signed && bh < 0;
+    if op == 0x7F && al == 0 && ah == 0x80000000 as i32 && (bl & bh) == -1 { wasm_trap(Wx.Overflow); return _two(0, 0); }
+    if na { al = 0 - al; ah = ~ah + (al == 0 ? 1 : 0); }
+    if nb { bl = 0 - bl; bh = ~bh + (bl == 0 ? 1 : 0); }
+    _udiv(al, ah, bl, bh);
+    let p = op < 0x81 ? &_q : &_rem; var lo = (*p)[0]; var hi = (*p)[1];
+    if op == 0x7F ? na != nb : op == 0x81 && na { lo = 0 - lo; hi = ~hi + (lo == 0 ? 1 : 0); }
+    return _two(lo, hi);
+}
+fn wasm_to_real(lo0: i32, hi0: i32, op: i32) -> f64 {            // 0xB4 f32 from i64_s, 0xB5 f32 from i64_u, 0xB9 f64 from i64_s, 0xBA f64 from i64_u
+    var lo = lo0; var hi = hi0; let minus = (op == 0xB4 || op == 0xB9) && hi < 0;
+    if minus { lo = 0 - lo; hi = ~hi + (lo == 0 ? 1 : 0); }
+    // not rounded twice: with more bits than an f64 has, those that decide nothing alone become one
+    if op < 0xB6 && (hi as u32) >= 0x200000 && (lo & 0x7FF) != 0 { lo = (lo | 0x800) & ~0x7FF; }
+    let d = _real(lo, hi); let r = op < 0xB6 ? _fsgl(d) : d;
+    return minus ? -r : r;
+}
+fn wasm_to_long(d: f64, op: i32) -> []u8 {       // 0xAE i64 from f32_s, 0xAF _u, 0xB0 from f64_s, 0xB1 _u; + 256: the nearest instead of a trap
+    let u = (op & 1) != 0; let x = trunc(d);
+    if d != d { if op < 256 { wasm_trap(Wx.NotInt); } return _two(0, 0); }
+    if u ? x < 0.0 : x < -9223372036854775808.0 { if op < 256 { wasm_trap(Wx.NotInt); } return u ? _two(0, 0) : _two(0, 0x80000000 as i32); }
+    if x >= (u ? 18446744073709551616.0 : 9223372036854775808.0) { if op < 256 { wasm_trap(Wx.NotInt); } return u ? _two(-1, -1) : _two(-1, 0x7FFFFFFF); }
+    let h = floor(x / 4294967296.0); let lo = x - h * 4294967296.0;
+    return _two((lo as u32) as i32, u ? (h as u32) as i32 : h as i32);
+}
+
+// ---- memory, tables --------------------------------------------------------------------------------------------------------------
+var _mem_type: CellType; var _tab_type: CellType; var _glob_type: CellType; var _inst_type: CellType; var _mod_type: CellType;
+fn _trace_mem(c: *Cell) { let m = c as *WMem; gc_mark(m.buf as *Cell); gc_mark(m.obj as *Cell); }
+fn _finish_mem(c: *Cell) { let m = c as *WMem; if m.p != null { rt_free(m.p); m.p = null; } }
+fn _trace_tab(c: *Cell) {
+    let t = c as *WTable;
+    gc_mark(t.obj as *Cell);
+    if t.p == null { return; }
+    if t.t == Wt.Func { for i in 0..t.n { let f = t.p[i]; if f != 0 { gc_mark(gc_find(f)); } } } else { for i in 0..t.n { gc_mark_val(slice_of(t.p[i * 2] as *Cell, t.p[i * 2 + 1])); } }
+}
+fn _finish_tab(c: *Cell) { let t = c as *WTable; if t.p != null { rt_free(t.p as *u8); t.p = null; } }
+fn _mark_slot(t: i32, p: *i32) { if t == Wt.Func { if p[0] != 0 { gc_mark(gc_find(p[0])); } } else if t == Wt.Extern { gc_mark_val(slice_of(p[0] as *Cell, p[1])); } }
+fn _trace_glob(c: *Cell) { let g = c as *WGlobal; gc_mark(g.owner); gc_mark(g.obj as *Cell); if g.owner == null { _mark_slot(g.t, &g.v[0]); } }
+fn _trace_inst(c: *Cell) {
+    let x = c as *WInst; let m = x.m;
+    gc_mark(x.mem as *Cell); gc_mark(x.links as *Cell); gc_mark(x.obj as *Cell);
+    if m == null { return; }
+    gc_mark(m as *Cell);
+    if x.tabs == null { return; }
+    for i in 0..m.tabs.len { gc_mark(x.tabs[i] as *Cell); }
+    for i in 0..m.globs.len { if i >= m.ngi || !m.globs.data[i].mut_ { _mark_slot(m.globs.data[i].t, x.cells + i * 2); } }
+    for i in 0..m.fns.len {                      // most are its own; what is imported may lie in another one
+        let f = x.fns[i];
+        if f == null { continue; }
+        let o = f.inst == x ? c : gc_find(f as i32);
+        if o == c { gc_mark(f.js as *Cell); gc_mark_val(f.host); } else { gc_mark(o); }
+    }
+}
+fn _finish_inst(c: *Cell) { let x = c as *WInst; if x.gone != null { rt_free(x.gone); x.gone = null; } }
+fn _finish_mod(c: *Cell) { let m = c as *WModule; wasm_code_free(m); wasm_free(m); }
+fn _new(size: i32, t: *CellType, name: str, trace: fn(*Cell), finish: fn(*Cell)) -> *Custom {
+    if t.name.len == 0 { t.name = name; t.trace = trace; t.finish = finish; }
+    let c = gc_alloc(Ck.Custom, size) as *Custom;
+    c.ct = t;
+    return c;
+}
+fn module_cell() -> *WModule { return _new(sizeof(WModule), &_mod_type, "wasm module", null, _finish_mod) as *WModule; }
+fn global_cell(t: i32, mut_: bool) -> *WGlobal { let g = _new(sizeof(WGlobal), &_glob_type, "wasm global", _trace_glob, null) as *WGlobal; g.t = t; g.mut_ = mut_; g.at = &g.v[0]; return g; }
+const _MAX_MEM = 3072;                           // pages: 192 MB; the whole computer has 256
+fn _mem_room(m: *WMem, bytes: i32) -> bool {     // makes place for that many, and more if it seems worth it. What is new is zero
+    if bytes <= m.room { return true; }
+    var n = bytes;
+    if m.p != null && bytes < 64 << 20 { n = min(bytes + max(bytes >> 2, 65536), min(m.max, _MAX_MEM) * WASM_PAGE); }
+    if !gc_can(n + 16) { n = bytes; if !gc_can(n + 16) { return false; } }
+    if n > 32 << 20 && !room(n + 50331648.0) { return false; }               // the rest of the page needs memory, too
+    let p = rt_alloc(n + 16);
+    if m.p != null { memcopy(p, m.p, m.len); rt_free(m.p); }
+    m.p = p; m.room = n;
+    ticks(n >> 9);
+    return true;
+}
+fn memory_new(vm: *Vm, min_: i32, max_: i32) -> *WMem {          // null: no room for it, nothing is pending
+    let m = _new(sizeof(WMem), &_mem_type, "wasm memory", _trace_mem, _finish_mem) as *WMem;
+    m.max = max_;
+    if min_ > _MAX_MEM || !_mem_room(m, min_ * WASM_PAGE) { return null; }
+    if m.p == null { m.p = rt_alloc(16); }
+    m.len = min_ * WASM_PAGE;
+    gc_external(m.room);
+    return m;
+}
+fn memory_grow(m: *WMem, more: i32) -> i32 {     // → pages there were, or -1
+    let old = m.len / WASM_PAGE;
+    if more as u32 > (min(m.max, _MAX_MEM) - old) as u32 || min(m.max, _MAX_MEM) < old { return -1; }
+    let size = (old + more) * WASM_PAGE; let was = m.p;
+    if !_mem_room(m, size) { return -1; }
+    if m.buf != null { _loosen(m); }             // JavaScript gets a new buffer, even if nothing was added
+    if m.p != was { gc_external(m.room); }
+    m.len = size;
+    return old;
+}
+fn _loosen(m: *WMem) { buffer_detach(m.buf); buffer_of(m.buf).keeper = null; m.buf = null; }
+fn memory_buffer(vm: *Vm, m: *WMem) -> *Obj { if m.buf == null { m.buf = buffer_lent(vm, m.p, m.len, m as *Cell); } return m.buf; }
+fn wtab_new(vm: *Vm, t: i32, min_: u32, max_: u32) -> *WTable {
+    let x = _new(sizeof(WTable), &_tab_type, "wasm table", _trace_tab, _finish_tab) as *WTable;
+    x.t = t; x.max = max_;
+    if t == Wt.Extern { if wtab_grow(x, min_, 0, Vt.Undef) < 0 { return null; } } else if wtab_grow(x, min_, 0, 0) < 0 { return null; }
+    if x.p == null { x.p = rt_alloc(8) as *i32; }
+    return x;
+}
+const _MAX_TABLE = 10000000;
+fn wtab_grow(t: *WTable, more: u32, lo: i32, hi: i32) -> i32 {
+    let old = t.n; let most = min(t.max as f64, _MAX_TABLE) as i32;
+    if more > (most - old) as u32 { return -1; }
+    let n = old + more as i32; let w = t.t == Wt.Func ? 4 : 8;
+    if n > t.room {
+        let k = min(n + (old > 0 ? n >> 1 : 0), most);
+        if !gc_can(k * w + 16) { return -1; }
+        let p = rt_alloc(k * w + 8) as *i32;
+        if t.p != null { memcopy(p, t.p, old * w); rt_free(t.p as *u8); }
+        t.p = p; t.room = k;
+        gc_external(k * w);
+    }
+    t.n = n;
+    for i in old..n { wtab_put(t, i, lo, hi); }
+    return old;
+}
+fn wtab_put(t: *WTable, i: i32, lo: i32, hi: i32) { if t.t == Wt.Func { t.p[i] = lo; } else { t.p[i * 2] = lo; t.p[i * 2 + 1] = hi; } }
+fn wtab_get(t: *WTable, i: i32, v: *i32) { if t.t == Wt.Func { v[0] = t.p[i]; v[1] = 0; } else { v[0] = t.p[i * 2]; v[1] = t.p[i * 2 + 1]; } }
+fn _within(at: i32, n: i32, all: i32) -> bool { return n as u32 <= all as u32 && at as u32 <= (all - n) as u32; }
+
+// What translated code calls through wasm_out. inst comes last where it is needed
+fn wasm_grow(more: i32, inst: *WInst) -> i32 { if inst.mem == null { return -1; } let r = memory_grow(inst.mem, more); if the_vm.fuel < 0 { _spend(64); } return r; }
+fn wasm_mem_copy(to: i32, from: i32, n: i32, inst: *WInst) {
+    let m = inst.mem;
+    if !_within(to, n, m.len) || !_within(from, n, m.len) { wasm_trap(Wx.Bounds); return; }
+    memcopy(m.p + to, m.p + from, n); _spend(n);
+}
+fn wasm_mem_fill(to: i32, v: i32, n: i32, inst: *WInst) {
+    let m = inst.mem;
+    if !_within(to, n, m.len) { wasm_trap(Wx.Bounds); return; }
+    memfill(m.p + to, v & 255, n); _spend(n);
+}
+fn wasm_mem_init(to: i32, from: i32, n: i32, k: i32, inst: *WInst) {
+    let m = inst.mem; let d = inst.m.datas.at(k); let all = inst.gone[inst.m.elems.len + k] != 0 ? 0 : d.n;
+    if !_within(to, n, m.len) || !_within(from, n, all) { wasm_trap(Wx.Bounds); return; }
+    memcopy(m.p + to, inst.m.bytes.ptr + (d.at + from), n); _spend(n);
+}
+fn wasm_drop(k: i32, inst: *WInst) { inst.gone[k] = 1; }
+fn wasm_tab_get(i: i32, k: i32, inst: *WInst) -> []u8 {
+    let t = inst.tabs[k]; var v: [2]i32;
+    if i as u32 >= t.n as u32 { wasm_trap(Wx.TableBounds); return _two(0, 0); }
+    wtab_get(t, i, &v[0]);
+    return _two(v[0], v[1]);
+}
+fn wasm_tab_set(i: i32, lo: i32, hi: i32, k: i32, inst: *WInst) { let t = inst.tabs[k]; if i as u32 >= t.n as u32 { wasm_trap(Wx.TableBounds); return; } wtab_put(t, i, lo, hi); }
+fn wasm_tab_grow(lo: i32, hi: i32, n: i32, k: i32, inst: *WInst) -> i32 { return wtab_grow(inst.tabs[k], n as u32, lo, hi); }
+fn wasm_tab_fill(i: i32, lo: i32, hi: i32, n: i32, k: i32, inst: *WInst) {
+    let t = inst.tabs[k];
+    if !_within(i, n, t.n) { wasm_trap(Wx.TableBounds); return; }
+    for j in i..i + n { wtab_put(t, j, lo, hi); }
+    _spend(n * 4);
+}
+fn wasm_tab_copy(to: i32, from: i32, n: i32, a: i32, b: i32, inst: *WInst) {
+    let t = inst.tabs[a]; let s = inst.tabs[b]; let w = t.t == Wt.Func ? 1 : 2;
+    if !_within(to, n, t.n) || !_within(from, n, s.n) { wasm_trap(Wx.TableBounds); return; }
+    memcopy(t.p + to * w, s.p + from * w, n * w * 4); _spend(n * 4);
+}
+fn wasm_tab_init(to: i32, from: i32, n: i32, k: i32, e: i32, inst: *WInst) { // k: the table
+    let t = inst.tabs[k]; let x = inst.m.elems.at(e); let all = inst.gone[e] != 0 ? 0 : x.n;
+    if !_within(to, n, t.n) || !_within(from, n, all) { wasm_trap(Wx.TableBounds); return; }
+    var q = inst.m.bytes.ptr + x.at; var v: [2]i32;
+    for i in 0..from + n {
+        if x.exprs { wasm_const(inst, &q, &v[0]); } else { let j = leb_u(&q); v[0] = inst.fns[j] as i32; v[1] = 0; }
+        if i >= from { wtab_put(t, to + i - from, v[0], v[1]); }
+    }
+    _spend((from + n) * 16);
+}
+// A constant of the module (checked by _const in wasm.tlw)
+fn wasm_const(inst: *WInst, q: **u8, out: *i32) {
+    var st: [36]i32; var n = 0;
+    loop {
+        let op = **q; *q += 1;
+        let s = &st[n * 2];
+        match op {
+            0x0B => { out[0] = st[0]; out[1] = st[1]; return; }
+            0x41 => { s[0] = leb_s(q); s[1] = 0; }
+            0x42 => { var h = 0; s[0] = leb_l(q, &h); s[1] = h; }
+            0x43 => { let w = f32_in(*(*q as *i32)); s[0] = w.ptr as i32; s[1] = w.len; *q += 4; }
+            0x44 => { s[0] = *(*q as *i32); s[1] = *((*q + 4) as *i32); *q += 8; }
+            0x23 => { let i = leb_u(q); s[0] = inst.cells[i * 2]; s[1] = inst.cells[i * 2 + 1]; }
+            0xD0 => { s[0] = 0; s[1] = **q == Wt.Extern ? Vt.Null as i32 : 0; *q += 1; }
+            0xD2 => { s[0] = inst.fns[leb_u(q)] as i32; s[1] = 0; }
+            else => {                            // + - * of the two before
+                let a = s - 4; let b = s - 2; let w = _whole(op, a[0], a[1], b[0], b[1]);
+                a[0] = w.ptr as i32; a[1] = w.len;
+                n -= 2;
+            }
+        }
+        n++;
+    }
+}
+fn _whole(op: i32, al: i32, ah: i32, bl: i32, bh: i32) -> []u8 {
+    match op {
+        0x6A => return _two(al + bl, 0), 0x6B => return _two(al - bl, 0), 0x6C => return _two(al * bl, 0),
+        0x7C => return _two(al + bl, ah + bh + (((al + bl) as u32) < al as u32 ? 1 : 0)),
+        0x7D => return _two(al - bl, ah - bh - ((al as u32) < bl as u32 ? 1 : 0)),
+        else => return _two(al * bl, mulhu(al as u32, bl as u32) as i32 + al * bh + ah * bl),
+    }
+}
+
+// ---- values to and from JavaScript --------------------------------------------------------------------------------------------------
+fn wasm_to_js(vm: *Vm, v: *i32, t: i32) -> Val {
+    match t {
+        Wt.I32 => return js_int(v[0]),
+        Wt.I64 => return big_from_64(v[0] as u32, v[1] as u32, true),
+        Wt.F32, Wt.F64 => return js_num(*(v as *f64)),
+        Wt.Extern => return slice_of(v[0] as *Cell, v[1]),
+        else => return v[0] == 0 ? js_null() : wasm_func_js(vm, v[0] as *WFunc),
+    }
+}
+fn wasm_from_js(vm: *Vm, x: Val, t: i32, v: *i32) -> bool {
+    match t {
+        Wt.I32 => { v[1] = 0; if is_int(x) { v[0] = as_int(x); return true; } return to_i32(vm, x, v); }
+        Wt.I64 => { let b = to_big(vm, x); if is_exc(b) { return false; } var lo: u32 = 0; var hi: u32 = 0; big_to_64(b, &lo, &hi); v[0] = lo as i32; v[1] = hi as i32; return true; }
+        Wt.F32, Wt.F64 => { var d = 0.0; if !to_num(vm, x, &d) { return false; } *(v as *f64) = d != d ? f64_make(0, 0x7FF80000) : t == Wt.F32 ? _fsgl(d) : d; return true; }
+        Wt.Extern => { let y = is_dbl(x) ? js_num(as_num(x)) : x; v[0] = y.ptr as i32; v[1] = y.len; return true; }
+        else => {
+            v[0] = 0; v[1] = 0;
+            if x.len == Vt.Null { return true; }
+            let f = wasm_func_of(x);
+            if f == null { throw_type(vm, "only null or a function that a WebAssembly module exports can go there"); return false; }
+            v[0] = f as i32;
+            return true;
+        }
+    }
+}
+// The JavaScript function for a function of a module: always the same one. Its data is the cell its WFunc lies in, env says where
+fn wasm_func_js(vm: *Vm, f: *WFunc) -> Val {
+    if f.js != null { return js_obj(f.js); }
+    var t: [12]u8; var n = 12; var i = f.i;
+    loop { n--; t[n] = '0' + i % 10; i /= 10; if i == 0 { break; } }
+    let o = native_new(vm, t[n..], f.sig.np, _exported);
+    let c = gc_find(f as i32);
+    func_data(o).data = cell_val(c); func_data(o).this_val = js_int(f as i32 - c as i32);
+    f.js = o;
+    return js_obj(o);
+}
+fn wasm_func_of(x: Val) -> *WFunc {
+    if !is_obj(x) || as_obj(x).c.cls != Cls.Function || func_data(as_obj(x)).native != _exported { return null; }
+    let d = func_data(as_obj(x));
+    return (d.data.ptr as i32 + as_int(d.this_val)) as *WFunc;
+}
+fn _exported(vm: *Vm, this: Val, args: []Val) -> Val {
+    let f = wasm_func_of(js_obj(vm.callee)); let n = max(f.sig.np, f.sig.nr);
+    if newing(vm) { return throw_type(vm, "a WebAssembly function is not a constructor"); }
+    var few: [16]i32;
+    if n <= 8 { return _with_room(vm, f, &few[0], args); }
+    _tidy();                                     // on the other stack, where the collector sees them, too
+    let keep = _w.wsp; let at = (keep - n * 8) & -8;
+    if at < _w.limit { return throw_deep(vm); }
+    memfill(at as *u8, 0, n * 8);
+    _w.wsp = at;
+    let r = _with_room(vm, f, at as *i32, args);
+    _w.wsp = keep;
+    return r;
+}
+fn _with_room(vm: *Vm, f: *WFunc, v: *i32, args: []Val) -> Val {
+    let s = f.sig;
+    for i in 0..s.np { if !wasm_from_js(vm, arg(args, i), s.t[i], v + i * 2) { return exc(); } }
+    if !wasm_call(f, v) { return exc(); }
+    if s.nr == 0 { return undef(); }
+    if s.nr == 1 { return wasm_to_js(vm, v, s.t[s.np]); }
+    let l = arr_new(vm, s.nr);
+    for i in 0..s.nr { l.elems[i] = undef(); }
+    for i in 0..s.nr { l.elems[i] = wasm_to_js(vm, v + i * 2, s.t[s.np + i]); }
+    return js_obj(l);
+}
+
+// ---- instances ------------------------------------------------------------------------------------------------------------------------
+struct WLink { mem: *WMem, tab: *WTable, glob: *WGlobal, func: *WFunc, host: Val }    // what is given for one import
+// Everything is there and fits (b_wasm.tlw has looked). null: an exception is pending
+fn instance_new(vm: *Vm, m: *WModule, given: []WLink) -> *WInst {
+    let ng = m.globs.len; let nt = m.tabs.len; let nf = m.fns.len;
+    let nown = nf - m.nfi;
+    var hosts = 0;
+    for &g in given { if g.func == null && g.glob == null && g.mem == null && g.tab == null { hosts++; } }
+    let x = _new(W_INST + ng * 8 + nt * 4 + nf * 4 + 8 + (nown + hosts) * sizeof(WFunc), &_inst_type, "wasm instance", _trace_inst, _finish_inst) as *WInst;
+    wasm_stack();
+    x.limit = _w.limit; x.m = m;
+    x.cells = (x as *u8 + W_INST) as *i32;
+    let tabs = (x.cells + ng * 2) as **WTable;
+    x.fns = (tabs + nt) as **WFunc; x.own = (((x.fns + nf) as i32 + 7) & -8) as *WFunc; x.tabs = tabs;
+    let links = gc_vals(m.imports.len); x.links = links;
+    for i in 0..m.imports.len { vals(links)[i] = undef(); }
+    x.gone = rt_alloc(m.elems.len + m.datas.len + 1);
+    if !wasm_stubs(m) { throw_range(vm, "no room for the code of this module"); return null; }
+    var h = x.own + nown;
+    for i in 0..nown {
+        let f = m.fns.at(m.nfi + i); let s = m.sigs.at(f.sig);
+        x.own[i] = WFunc { entry: f.entry, inst: x, id: s.id, i: m.nfi + i, sig: s, host: undef() };
+        x.fns[m.nfi + i] = x.own + i;
+    }
+    for i in 0..given.len {
+        let g = &given[i]; let im = m.imports.at(i);
+        match im.kind {
+            Wk.Func => {
+                if g.func != null { x.fns[im.i] = g.func; continue; }
+                // called from here by its stub; through a table of another instance it is a foreign function like any other
+                *h = WFunc { entry: m.fns.at(im.i).entry, id: m.sigs.at(m.fns.at(im.i).sig).id, i: im.i, sig: m.sigs.at(m.fns.at(im.i).sig), host: g.host };
+                x.fns[im.i] = h; h += 1;
+            }
+            Wk.Table => { x.tabs[im.i] = g.tab; }
+            Wk.Mem => { x.mem = g.mem; }
+            else => {
+                let p = x.cells + im.i * 2;
+                if g.glob.mut_ { p[0] = g.glob.at as i32; } else { p[0] = g.glob.at[0]; p[1] = g.glob.at[1]; }
+                vals(links)[i] = cell_val(g.glob as *Cell);
+            }
+        }
+    }
+    if m.mems.len > m.nmi {
+        let l = m.mems.last(); let most = l.has ? l.max as i32 : WASM_PAGES;
+        x.mem = memory_new(vm, l.min as i32, most);
+        if x.mem == null { throw_range(vm, "could not allocate the memory of this module"); return null; }
+    }
+    for i in m.nti..nt {
+        let t = m.tabs.at(i);
+        x.tabs[i] = wtab_new(vm, t.t, t.lim.min, t.lim.max);
+        if x.tabs[i] == null { throw_range(vm, "could not allocate a table of this module"); return null; }
+        if t.t == Wt.Extern { for j in 0..x.tabs[i].n { wtab_put(x.tabs[i], j, 0, Vt.Null); } }
+    }
+    for i in m.ngi..ng { var q = m.bytes.ptr + m.globs.at(i).init; wasm_const(x, &q, x.cells + i * 2); }
+    return x;
+}
+// The rest, in which something can go wrong: tables and memory are filled, the first function runs
+fn instance_start(vm: *Vm, x: *WInst) -> bool {
+    let m = x.m; var v: [2]i32;
+    for i, &e in m.elems.items() {
+        if e.mode == 0 {
+            var q = m.bytes.ptr + e.off;
+            wasm_const(x, &q, &v[0]);
+            wasm_tab_init(v[0], 0, e.n, e.table, i, x);
+            if _w.trap != 0 { _raise(); return false; }
+        }
+        if e.mode != 1 { x.gone[i] = 1; }
+    }
+    for i, &d in m.datas.items() {
+        if d.mode != 0 { continue; }
+        var q = m.bytes.ptr + d.off;
+        wasm_const(x, &q, &v[0]);
+        wasm_mem_init(v[0], 0, d.n, i, x);
+        if _w.trap != 0 { _raise(); return false; }
+        x.gone[m.elems.len + i] = 1;
+    }
+    if m.start < 0 { return true; }
+    return wasm_call(x.fns[m.start], &v[0]);
+}
+fn instance_global(x: *WInst, i: i32) -> *WGlobal {              // the object for one of its globals: always the same one for the same variable
+    let m = x.m; let d = m.globs.at(i);
+    if i < m.ngi { for k in 0..m.imports.len { let im = m.imports.at(k); if im.kind == Wk.Global && im.i == i { return vals(x.links)[k].ptr as *WGlobal; } } }
+    let g = global_cell(d.t, d.mut_);
+    g.at = x.cells + i * 2; g.owner = x as *Cell;
+    return g;
+}
+
+// ---- the interpreter ----------------------------------------------------------------------------------------------------------------------
+// Runs a list of words made from the code of a function the first time: jumps know where they lead and what they keep, code that can't be reached
+// is gone. Numbers of operations are those of the module; its own are
+enum _I { BrIfNot = 0x04, Else = 0x05, Get64 = 0xC8, Set64, Global = 0xCA, GlobalSet, GlobalAt, GlobalAtSet, IsNull = 0xD1, More = 0xE0 }          // More + n: 0xFC n
+var _ir: Vec<u32>; var _stm: Vec<_IrB>;
+struct _IrB { op: i32, h: i32, np: i32, nr: i32, at: i32, used: bool, other: i32, hop: i32 }     // at: where a loop begins; other: the jump of an `if` that failed; hop: the last word that waits for the end of the block, + 1; each names the one before
+fn _w1(a: i32) { _ir.push(a as u32); }
+fn _target(i: i32) {                             // three words: where to, how many values stay, down to which height
+    let b = _stm.at(_stm.len - 1 - i);
+    b.used = true;
+    if b.op == 3 { _w1(b.at); } else { _w1(b.hop); b.hop = _ir.len; }
+    _w1(b.op == 3 ? b.np : b.nr); _w1(b.h);
+}
+fn _land(hop: i32) { var i = hop; while i != 0 { let p = _ir.at(i - 1); i = *p as i32; *p = _ir.len as u32; } }
+fn _lower(m: *WModule, f: *WFn) {
+    var q = m.bytes.ptr + f.at; let s = m.sigs.at(f.sig); var h = 0;
+    let groups = leb_u(&q);
+    for g in 0..groups { leb_u(&q); q += 1; }
+    _ir.clear(); _stm.clear();
+    _stm.push(_IrB { op: 2, nr: s.nr, other: -1 });
+    while _stm.len > 0 {
+        let op = *q; q += 1;
+        var dead = false;
+        let g = wasm_op_sig(op);
+        if g != 0 { _w1(op); if g >> 16 != 0 { h--; } continue; }
+        if op >= 0x28 && op <= 0x3E { leb_u(&q); _w1(op); _w1(leb_u(&q)); if op >= 0x36 { h -= 2; } continue; }
+        match op {
+            0x00 => { _w1(0); dead = true; }
+            0x01 => {}
+            0x02, 0x03 => { let b = wasm_block(m, &q); if op == 3 { _w1(3); } _stm.push(_IrB { op: op, h: h - b.np, np: b.np, nr: b.nr, at: _ir.len - 1, other: -1 }); }
+            0x04 => { let b = wasm_block(m, &q); h--; _w1(_I.BrIfNot); _stm.push(_IrB { op: 4, h: h - b.np, np: b.np, nr: b.nr, other: _ir.len }); _w1(0); }
+            0x05, 0x0B => {
+                let b = _stm.last();
+                if op == 5 { b.used = true; _w1(_I.Else); _w1(b.hop); b.hop = _ir.len; _ir.data[b.other] = _ir.len as u32; b.other = -1; h = b.h + b.np; continue; }
+                if b.other >= 0 { _ir.data[b.other] = _ir.len as u32; }
+                _land(b.hop);
+                h = b.h + b.nr;
+                _stm.len--;
+                if _stm.len == 0 { _w1(0x0F); _w1(s.nr); }
+            }
+            0x0C => { _w1(op); _target(leb_u(&q)); dead = true; }
+            0x0D => { h--; _w1(op); _target(leb_u(&q)); }
+            0x0E => { let n = leb_u(&q); _w1(op); _w1(n); for i in 0..n + 1 { _target(leb_u(&q)); } dead = true; }
+            0x0F => { _w1(op); _w1(s.nr); dead = true; }
+            0x10 => { let i = leb_u(&q); let c = m.sigs.at(m.fns.at(i).sig); _w1(op); _w1(i); h += c.nr - c.np; }
+            0x11 => { let i = leb_u(&q); let c = m.sigs.at(i); _w1(op); _w1(i); _w1(leb_u(&q)); h += c.nr - c.np - 1; }
+            0x1A => { _w1(op); h--; }
+            0x1B => { _w1(0x1B); h -= 2; }
+            0x1C => { q += 2; _w1(0x1B); h -= 2; }
+            0x20, 0x21, 0x22 => { _w1(op); _w1(leb_u(&q)); if op == 0x20 { h++; } else if op == 0x21 { h--; } }
+            0x23, 0x24 => { let i = leb_u(&q); let at = i < m.ngi && m.globs.at(i).mut_; _w1((at ? _I.GlobalAt : _I.Global) + (op - 0x23)); _w1(i); h += op == 0x23 ? 1 : -1; }
+            0x25 => { _w1(op); _w1(leb_u(&q)); }
+            0x26 => { _w1(op); _w1(leb_u(&q)); h -= 2; }
+            0x3F => { leb_u(&q); _w1(op); h++; }
+            0x40 => { leb_u(&q); _w1(op); }
+            0x41 => { _w1(op); _w1(leb_s(&q)); h++; }
+            0x42 => { var hi = 0; let lo = leb_l(&q, &hi); _w1(0x42); _w1(lo); _w1(hi); h++; }
+            0x43 => { let w = f32_in(*(q as *i32)); q += 4; _w1(0x42); _w1(w.ptr as i32); _w1(w.len); h++; }
+            0x44 => { _w1(0x42); _w1(*(q as *i32)); _w1(*((q + 4) as *i32)); q += 8; h++; }
+            0xD0 => { _w1(0x42); _w1(0); _w1(*q == Wt.Extern ? Vt.Null as i32 : 0); q += 1; h++; }
+            0xD1 => _w1(_I.IsNull),
+            0xD2 => { _w1(op); _w1(leb_u(&q)); h++; }
+            0xFC => {
+                let k = leb_u(&q);
+                _w1(_I.More + k);
+                if k >= 8 { _w1(leb_u(&q)); if k == 8 || k == 10 || k == 12 || k == 14 { _w1(leb_u(&q)); } h += k == 9 || k == 13 ? 0 : k == 16 ? 1 : k == 15 ? -1 : -3; }
+            }
+            else => {}
+        }
+        if dead {
+            // on with the `else` or `end`; if nobody jumps to that end, what follows is dead as well
+            loop {
+                q = wasm_dead(q);
+                let b = _stm.last();
+                if *q == 0x05 || b.used || b.other >= 0 || _stm.len == 1 { break; }
+                q += 1;
+                _stm.len--;
+            }
+        }
+    }
+    f.irn = _ir.len;
+    f.ir = rt_alloc(_ir.len * 4) as *u32;
+    memcopy(f.ir, _ir.data, _ir.len * 4);
+    _ir.clear();
+    if _ir.cap > 65536 { _ir.free(); }
+}
+// Frames lie on the other stack, one below the other: 4 words (instruction, function, frame before, height before), locals, values
+fn _frame(m: *WModule, k: i32) -> i32 { let f = m.fns.at(k); return 16 + (f.nloc + f.depth + 1) * 8; }
+fn _interpret(inst: *WInst, k0: i32, v: *i32) -> bool {          // false: a trap, or an exception; both are noted in _w.trap
+    let m = inst.m; let keep = _w.wsp;
+    var k = k0; var f = m.fns.at(k); var s0 = m.sigs.at(f.sig);
+    if f.ir == null { _lower(m, f); }
+    var fp = ((keep - _frame(m, k)) & -8) as *i32;
+    if fp as i32 < _w.limit { wasm_trap(Wx.Deep); return false; }
+    fp[2] = 0;
+    var loc = fp + 4; var base = loc + f.nloc * 2;
+    memcopy(loc, v, s0.np * 8); memfill((loc + s0.np * 2) as *u8, 0, (f.nloc - s0.np) * 8);
+    _refs(m, f, s0.np, loc);
+    var s = base; var ip = f.ir; var ir = f.ir;
+    _w.wsp = fp as i32;
+    var why: i32 = Wx.None; var next = -1; var nargs = 0;
+    var to: *WFunc = null;
+    loop {
+        let op = *ip as i32; ip += 1;
+        match op {
+            0x00 => { why = Wx.Unreachable; }
+            0x03 => { _w.fuel--; if _w.fuel < 0 { wasm_tick(); why = _w.trap; } }
+            0x04 => { s -= 2; if s[0] == 0 { ip = ir + *ip; } else { ip += 1; } }
+            0x05 => { ip = ir + *ip; }
+            0x0C => { s = _keep(ip, base, s); ip = ir + *ip; }
+            0x0D => { s -= 2; if s[0] != 0 { s = _keep(ip, base, s); ip = ir + *ip; } else { ip += 3; } }
+            0x0E => { s -= 2; let i = min(s[0] as u32 as f64, *ip) as i32; ip += 1 + i * 3; s = _keep(ip, base, s); ip = ir + *ip; }
+            0x0F => {
+                let n = *ip as i32; let from = s - n * 2;
+                if fp[2] == 0 { memcopy(v, from, n * 8); _w.wsp = keep; return true; }
+                // back into the function that called
+                let u = fp[2] as *i32; k = u[1]; let g = m.fns.at(k);
+                s = u[3] as *i32; memcopy(s, from, n * 8); s += n * 2;
+                fp = u; f = g; ir = f.ir; ip = u[0] as *u32; loc = fp + 4; base = loc + f.nloc * 2;
+                _w.wsp = fp as i32;
+            }
+            0x10 => { next = *ip as i32; ip += 1; to = inst.fns[next]; }
+            0x11 => {
+                let t = inst.tabs[ip[1] as i32]; let g = m.sigs.at(ip[0] as i32);
+                s -= 2;
+                if s[0] as u32 >= t.n as u32 { why = Wx.Element; }
+                else { to = t.p[s[0]] as *WFunc; if to == null { why = Wx.Empty; } else if to.id != g.id { why = Wx.Kind; } else { next = to.inst == inst ? to.i : 0; } }
+                ip += 2;
+            }
+            0x1A => { s -= 2; }
+            0x1B => { s -= 4; if s[2] == 0 { s[-2] = s[0]; s[-1] = s[1]; } }
+            0x20 => { let p = loc + *ip * 2; ip += 1; s[0] = p[0]; s[1] = p[1]; s += 2; }
+            0x21 => { let p = loc + *ip * 2; ip += 1; s -= 2; p[0] = s[0]; p[1] = s[1]; }
+            0x22 => { let p = loc + *ip * 2; ip += 1; p[0] = s[-2]; p[1] = s[-1]; }
+            _I.Global => { let p = inst.cells + *ip * 2; ip += 1; s[0] = p[0]; s[1] = p[1]; s += 2; }
+            _I.GlobalSet => { let p = inst.cells + *ip * 2; ip += 1; s -= 2; p[0] = s[0]; p[1] = s[1]; }
+            _I.GlobalAt => { let p = inst.cells[*ip * 2] as *i32; ip += 1; s[0] = p[0]; s[1] = p[1]; s += 2; }
+            _I.GlobalAtSet => { let p = inst.cells[*ip * 2] as *i32; ip += 1; s -= 2; p[0] = s[0]; p[1] = s[1]; }
+            0x25 => { let w = wasm_tab_get(s[-2], *ip as i32, inst); ip += 1; s[-2] = w.ptr as i32; s[-1] = w.len; why = _w.trap; }
+            0x26 => { s -= 4; wasm_tab_set(s[0], s[2], s[3], *ip as i32, inst); ip += 1; why = _w.trap; }
+            0x3F => { s[0] = inst.mem.len / WASM_PAGE; s[1] = 0; s += 2; }
+            0x40 => { s[-2] = wasm_grow(s[-2], inst); why = _w.trap; }
+            0x41 => { s[0] = *ip as i32; s[1] = 0; ip += 1; s += 2; }
+            0x42 => { s[0] = ip[0] as i32; s[1] = ip[1] as i32; ip += 2; s += 2; }
+            _I.IsNull => { s[-2] = s[-2] == 0 && (s[-1] == 0 || s[-1] == Vt.Null) ? 1 : 0; s[-1] = 0; }
+            0xD2 => { s[0] = inst.fns[*ip] as i32; s[1] = 0; ip += 1; s += 2; }
+            else => {
+                if op >= 0x28 && op <= 0x3E {
+                    let store = op >= 0x36; let q = store ? s - 4 : s - 2; let at = q[0] as u32; let off = *ip; let mem = inst.mem; let n = wasm_mem_size(op);
+                    ip += 1;
+                    let sum = at + off;
+                    if sum < at || !_within(sum as i32, n, mem.len) { why = Wx.Bounds; }
+                    else { let p = mem.p + sum as i32; if store { _to_mem(op, p, q + 2); s -= 4; } else { _from_mem(op, p, q); } }
+                }
+                else if op >= _I.More { let r = _more(op - _I.More, ip, s, inst); s = r; ip += _MORE_WORDS[op - _I.More] as i32; why = _w.trap; }
+                else { let g = wasm_op_sig(op); if g >> 16 != 0 { s -= 2; } why = wasm_calc(op, s - 2, s); }
+            }
+        }
+        if why != Wx.None { wasm_trap(why); _w.wsp = keep; return false; }
+        if next >= 0 {                           // a call: to, and its number if it belongs to this instance
+            let j = next; next = -1;
+            _w.fuel--; if _w.fuel < 0 { wasm_tick(); if _w.trap != 0 { _w.wsp = keep; return false; } }
+            let g = m.fns.at(j); let sg = to.sig;
+            let own = to.inst == inst && !g.made;
+            if own { g.heat++; if !g.no_code && wasm_mode != 1 && (g.loops || g.heat > 1 || wasm_mode >= 2) { wasm_compile(m, j); } }
+            if own && !g.made {
+                if g.ir == null { _lower(m, g); }
+                let n = ((fp as i32 - _frame(m, j)) & -8) as *i32;
+                if n as i32 < _w.limit { wasm_trap(Wx.Deep); _w.wsp = keep; return false; }
+                s -= sg.np * 2;
+                fp[0] = ip as i32; fp[1] = k; fp[3] = s as i32;
+                n[2] = fp as i32;
+                fp = n; k = j; f = g; ir = g.ir; ip = ir; loc = fp + 4; base = loc + g.nloc * 2;
+                memcopy(loc, s, sg.np * 8); memfill((loc + sg.np * 2) as *u8, 0, (g.nloc - sg.np) * 8);
+                _refs(m, g, sg.np, loc);
+                s = base;
+                _w.wsp = fp as i32;
+            } else {
+                let a = s - sg.np * 2;
+                // the values lie high enough in this frame only if there are at least as many arguments as results
+                var ok = false;
+                if sg.nr <= sg.np || sg.nr <= 1 { ok = wasm_call(to, a); }
+                else {
+                    let b = (fp as i32 - max(sg.np, sg.nr) * 8) & -8;
+                    if b < _w.limit { wasm_trap(Wx.Deep); _w.wsp = keep; return false; }
+                    _w.wsp = b;
+                    memfill(b as *u8, 0, max(sg.np, sg.nr) * 8);
+                    memcopy(b as *u8, a, sg.np * 8);
+                    ok = wasm_call(to, b as *i32);
+                    if ok { memcopy(a, b as *u8, sg.nr * 8); }
+                }
+                _tidy();
+                _w.wsp = fp as i32;
+                if !ok { wasm_trap(Wx.Thrown); _w.wsp = keep; return false; }
+                s = a + sg.nr * 2;
+            }
+        }
+    }
+}
+fn _refs(m: *WModule, f: *WFn, np: i32, loc: *i32) {             // locals that begin as null, not as 0
+    var q = m.bytes.ptr + f.at; let groups = leb_u(&q); var i = np;
+    for g in 0..groups { let n = leb_u(&q); let t = *q; q += 1; if t == Wt.Extern { for j in i..i + n { loc[j * 2 + 1] = Vt.Null; } } i += n; }
+}
+fn _keep(ip: *u32, base: *i32, s: *i32) -> *i32 {                // a jump: ip[1] values go down to the height ip[2]
+    let n = ip[1] as i32; let d = base + ip[2] * 2;
+    if n > 0 { memcopy(d, s - n * 2, n * 8); }
+    return d + n * 2;
+}
+fn _from_mem(op: i32, p: *u8, r: *i32) {
+    r[1] = 0;
+    match op {
+        0x28, 0x35 => { r[0] = *(p as *i32); }
+        0x29, 0x2B => { r[0] = *(p as *i32); r[1] = *((p + 4) as *i32); }
+        0x2A => { let w = f32_in(*(p as *i32)); r[0] = w.ptr as i32; r[1] = w.len; }
+        0x2C => { r[0] = *(p as *i8); } 0x2D, 0x31 => { r[0] = *p; } 0x2E => { r[0] = *(p as *i16); } 0x2F, 0x33 => { r[0] = *(p as *u16); }
+        0x30 => { r[0] = *(p as *i8); r[1] = r[0] >> 31; } 0x32 => { r[0] = *(p as *i16); r[1] = r[0] >> 31; }
+        else => { r[0] = *(p as *i32); r[1] = r[0] >> 31; }
+    }
+}
+fn _to_mem(op: i32, p: *u8, r: *i32) {
+    match op {
+        0x36, 0x3E => { *(p as *i32) = r[0]; }
+        0x37, 0x39 => { *(p as *i32) = r[0]; *((p + 4) as *i32) = r[1]; }
+        0x38 => { *(p as *i32) = f32_out(r[0], r[1]); }
+        0x3A, 0x3C => { *p = r[0]; }
+        else => { *(p as *u16) = r[0]; }
+    }
+}
+const _MORE_WORDS: [18]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1];
+fn _more(k: i32, ip: *u32, s: *i32, inst: *WInst) -> *i32 {
+    let a = ip[0] as i32; let b = s - 6;
+    match k {
+        0, 2 => { let d = *((s - 2) as *f64); s[-2] = d as i32; s[-1] = 0; }
+        1, 3 => { let d = *((s - 2) as *f64); s[-2] = (d as u32) as i32; s[-1] = 0; }
+        4, 5, 6, 7 => { let w = wasm_to_long(*((s - 2) as *f64), 256 + 0xAE + (k - 4)); s[-2] = w.ptr as i32; s[-1] = w.len; }
+        8 => { wasm_mem_init(b[0], b[2], b[4], a, inst); return b; }
+        9 => wasm_drop(inst.m.elems.len + a, inst),
+        10 => { wasm_mem_copy(b[0], b[2], b[4], inst); return b; }
+        11 => { wasm_mem_fill(b[0], b[2], b[4], inst); return b; }
+        12 => { wasm_tab_init(b[0], b[2], b[4], ip[1] as i32, a, inst); return b; }
+        13 => wasm_drop(a, inst),
+        14 => { wasm_tab_copy(b[0], b[2], b[4], a, ip[1] as i32, inst); return b; }
+        15 => { s[-4] = wasm_tab_grow(s[-4], s[-3], s[-2], a, inst); s[-3] = 0; return s - 2; }
+        16 => { s[0] = inst.tabs[a].n; s[1] = 0; return s + 2; }
+        else => { wasm_tab_fill(b[0], b[2], b[3], b[4], a, inst); return b; }
+    }
+    return s;
+}
+fn wasm_trunc(d: f64, op: i32, out: *i32) -> i32 {               // 0xA8 i32 from f32_s, 0xA9 _u, 0xAA from f64_s, 0xAB _u
+    let u = (op & 1) != 0;
+    if !(u ? d > -1.0 && d < 4294967296.0 : d > -2147483649.0 && d < 2147483648.0) { return Wx.NotInt; }
+    *out = u ? (d as u32) as i32 : d as i32;
+    return 0;
+}
+// One calculation: a the first operand and the result, b the second. → why it can't be done, or 0
+fn wasm_calc(op: i32, a: *i32, b: *i32) -> i32 {
+    let x = a[0]; let y = b[0]; let ux = x as u32; let uy = y as u32;
+    if op < 0x50 {
+        a[1] = 0;
+        match op {
+            0x45 => { a[0] = x == 0 ? 1 : 0; } 0x46 => { a[0] = x == y ? 1 : 0; } 0x47 => { a[0] = x != y ? 1 : 0; }
+            0x48 => { a[0] = x < y ? 1 : 0; } 0x49 => { a[0] = ux < uy ? 1 : 0; } 0x4A => { a[0] = x > y ? 1 : 0; } 0x4B => { a[0] = ux > uy ? 1 : 0; }
+            0x4C => { a[0] = x <= y ? 1 : 0; } 0x4D => { a[0] = ux <= uy ? 1 : 0; } 0x4E => { a[0] = x >= y ? 1 : 0; } else => { a[0] = ux >= uy ? 1 : 0; }
+        }
+        return 0;
+    }
+    if op < 0x5B {
+        let h = a[1]; let g = b[1]; let uh = h as u32; let ug = g as u32;
+        a[1] = 0;
+        let same = x == y && h == g; let less = h < g || h == g && ux < uy; let below = uh < ug || uh == ug && ux < uy;
+        match op {
+            0x50 => { a[0] = (x | h) == 0 ? 1 : 0; } 0x51 => { a[0] = same ? 1 : 0; } 0x52 => { a[0] = same ? 0 : 1; } 0x53 => { a[0] = less ? 1 : 0; } 0x54 => { a[0] = below ? 1 : 0; }
+            0x55 => { a[0] = less || same ? 0 : 1; } 0x56 => { a[0] = below || same ? 0 : 1; } 0x57 => { a[0] = less || same ? 1 : 0; } 0x58 => { a[0] = below || same ? 1 : 0; }
+            0x59 => { a[0] = less ? 0 : 1; } else => { a[0] = below ? 0 : 1; }
+        }
+        return 0;
+    }
+    if op < 0x67 {
+        let d = *(a as *f64); let e = *(b as *f64);
+        a[1] = 0;
+        match op {
+            0x5B, 0x61 => { a[0] = d == e ? 1 : 0; } 0x5C, 0x62 => { a[0] = d != e ? 1 : 0; } 0x5D, 0x63 => { a[0] = d < e ? 1 : 0; }
+            0x5E, 0x64 => { a[0] = d > e ? 1 : 0; } 0x5F, 0x65 => { a[0] = d <= e ? 1 : 0; } else => { a[0] = d >= e ? 1 : 0; }
+        }
+        return 0;
+    }
+    if op < 0x79 {
+        match op {
+            0x67 => { a[0] = clz(x); } 0x68 => { a[0] = ctz(x); } 0x69 => { a[0] = popcount(x); }
+            0x6A => { a[0] = x + y; } 0x6B => { a[0] = x - y; } 0x6C => { a[0] = x * y; }
+            0x6D => { if y == 0 { return Wx.Zero; } if y == -1 && x == 0x80000000 as i32 { return Wx.Overflow; } a[0] = x / y; }
+            0x6E => { if y == 0 { return Wx.Zero; } a[0] = (ux / uy) as i32; }
+            0x6F => { if y == 0 { return Wx.Zero; } a[0] = y == -1 ? 0 : x % y; }
+            0x70 => { if y == 0 { return Wx.Zero; } a[0] = (ux % uy) as i32; }
+            0x71 => { a[0] = x & y; } 0x72 => { a[0] = x | y; } 0x73 => { a[0] = x ^ y; }
+            0x74 => { a[0] = x << (y & 31); } 0x75 => { a[0] = x >> (y & 31); } 0x76 => { a[0] = (ux >> (y & 31)) as i32; }
+            0x77 => { a[0] = rotl(x, y & 31); } else => { a[0] = rotl(x, 32 - (y & 31) & 31); }
+        }
+        return 0;
+    }
+    if op < 0x8B {
+        let h = a[1]; let g = b[1]; let n = y & 63;
+        match op {
+            0x79 => { a[0] = h != 0 ? clz(h) : 32 + clz(x); a[1] = 0; } 0x7A => { a[0] = x != 0 ? ctz(x) : 32 + ctz(h); a[1] = 0; } 0x7B => { a[0] = popcount(x) + popcount(h); a[1] = 0; }
+            0x7C, 0x7D, 0x7E => { let w = _whole(op, x, h, y, g); a[0] = w.ptr as i32; a[1] = w.len; }
+            0x7F, 0x80, 0x81, 0x82 => { let w = wasm_div(x, h, y, g, op); a[0] = w.ptr as i32; a[1] = w.len; return _w.trap; }
+            0x83 => { a[0] = x & y; a[1] = h & g; } 0x84 => { a[0] = x | y; a[1] = h | g; } 0x85 => { a[0] = x ^ y; a[1] = h ^ g; }
+            0x86 => { if n >= 32 { a[0] = 0; a[1] = x << n - 32; } else if n > 0 { a[0] = x << n; a[1] = h << n | (ux >> 32 - n) as i32; } }
+            0x87 => { if n >= 32 { a[0] = h >> n - 32; a[1] = h >> 31; } else if n > 0 { a[0] = (ux >> n) as i32 | h << 32 - n; a[1] = h >> n; } }
+            0x88 => { if n >= 32 { a[0] = (h as u32 >> n - 32) as i32; a[1] = 0; } else if n > 0 { a[0] = (ux >> n) as i32 | h << 32 - n; a[1] = (h as u32 >> n) as i32; } }
+            else => {
+                let k = op == 0x89 ? n : 64 - n & 63; let j = k & 31;
+                let lo = k >= 32 ? h : x; let hi = k >= 32 ? x : h;
+                if j == 0 { a[0] = lo; a[1] = hi; } else { a[0] = lo << j | (hi as u32 >> 32 - j) as i32; a[1] = hi << j | (lo as u32 >> 32 - j) as i32; }
+            }
+        }
+        return 0;
+    }
+    if op < 0xA7 {
+        let one = op < 0x99; let p = a as *f64; let d = *p; let e = *(b as *f64); var r = 0.0;
+        match one ? op + 14 : op {
+            0x99 => { a[1] &= 0x7FFFFFFF; return 0; } 0x9A => { a[1] ^= 0x80000000 as i32; return 0; } 0xA6 => { a[1] = a[1] & 0x7FFFFFFF | b[1] & 0x80000000 as i32; return 0; }
+            0x9B => { r = ceil(d); } 0x9C => { r = floor(d); } 0x9D => { r = trunc(d); } 0x9E => { r = rint(d); } 0x9F => { r = sqrt(d); }
+            0xA0 => { r = d + e; } 0xA1 => { r = d - e; } 0xA2 => { r = d * e; } 0xA3 => { r = d / e; } 0xA4 => { r = _least(d, e); } else => { r = _most(d, e); }
+        }
+        *p = one ? _fsgl(r) : r;
+        return 0;
+    }
+    match op {
+        0xA7 => { a[1] = 0; } 0xA8, 0xA9, 0xAA, 0xAB => { let r = wasm_trunc(*(a as *f64), op, a); a[1] = 0; return r; }
+        0xAC => { a[1] = x >> 31; } 0xAD => { a[1] = 0; }
+        0xAE, 0xAF, 0xB0, 0xB1 => { let w = wasm_to_long(*(a as *f64), op); a[0] = w.ptr as i32; a[1] = w.len; return _w.trap; }
+        0xB2 => { *(a as *f64) = _fsgl(x); } 0xB3 => { *(a as *f64) = _fsgl(ux); } 0xB4, 0xB5, 0xB9, 0xBA => { *(a as *f64) = wasm_to_real(x, a[1], op); }
+        0xB6 => { *(a as *f64) = _fsgl(*(a as *f64)); } 0xB7 => { *(a as *f64) = x; } 0xB8 => { *(a as *f64) = ux; }
+        0xBB, 0xBD, 0xBF => {}
+        0xBC => { a[0] = f32_out(x, a[1]); a[1] = 0; } 0xBE => { let w = f32_in(x); a[0] = w.ptr as i32; a[1] = w.len; }
+        0xC0 => { a[0] = x << 24 >> 24; } 0xC1 => { a[0] = x << 16 >> 16; } 0xC2 => { a[0] = x << 24 >> 24; a[1] = a[0] >> 31; } 0xC3 => { a[0] = x << 16 >> 16; a[1] = a[0] >> 31; } else => { a[1] = x >> 31; }
+    }
+    return 0;
+}
+asm fn _least(a: f64, b: f64) -> f64 {
+    fmin f0, f0, f1
+    ret
+}
+asm fn _most(a: f64, b: f64) -> f64 {
+    fmax f0, f0, f1
+    ret
+}

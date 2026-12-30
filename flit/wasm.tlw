@@ -1,0 +1,629 @@
+// WebAssembly, first part: takes a module apart and checks it. The bytes are a stranger's and the machine has no walls between
+// programs, so everything the later parts rely on (flit/wasm_gen.tlw, flit/wasm_run.tlw) is proved here: types, depths of
+// blocks, indexes of locals, functions, tables. Nothing below reads the bytes before wasm_parse has said yes to all of them.
+//
+// Known: the first version of the standard and sign extension, saturating conversions, multi-value, bulk memory, reference types,
+// mutable globals, sums in constants. A module that asks for more is refused with `feature` set: "right perhaps, but not here".
+import "flit/value.tlw";
+import "flit/gc.tlw";
+
+enum Wt { Any = 0, Extern = 0x6F, Func = 0x70, F64 = 0x7C, F32 = 0x7D, I64 = 0x7E, I32 = 0x7F }          // Any: whatever is wanted, in code nobody reaches
+enum Wk { Func = 0, Table, Mem, Global }
+const WASM_PAGE = 65536; const WASM_PAGES = 65536;                          // the most a type may name; what there is room for shows when it is made
+const WASM_LOCALS = 50000; const _MOST_BODY = 7654321; const _MOST_TABLE = 10000000; const _MOST_BYTES = 64 << 20;
+
+struct WSig { np: i32, nr: i32, t: *u8, id: i32 }                            // types of the parameters, behind them the results. id: equal for equal ones, in every module
+struct WImport { mod: str, name: str, kind: i32, i: i32 }                    // i: its number among those of its kind
+struct WFn {                                                                 // one function; at, end: its bytes from the locals on
+    sig: i32, at: i32, end: i32, nloc: i32, depth: i32, named: bool, loops: bool, calls: bool, no_code: bool,      // nloc: locals with the parameters; depth: of its stack; named: ref.func may ask for it; no_code: only to be interpreted
+    entry: i32, made: bool, heat: i32, ir: *u32, irn: i32         // see wasm_run.tlw
+}
+struct WLim { min: u32, max: u32, has: bool }
+struct WTab { t: i32, lim: WLim }
+struct WGlob { t: i32, mut_: bool, init: i32 }                               // init: where its first value is worked out, 0: imported
+struct WExport { name: str, kind: i32, i: i32 }
+struct WElem { mode: i32, table: i32, off: i32, t: i32, n: i32, at: i32, exprs: bool }     // mode 0: put into the table at the start, 1: when told, 2: only names functions
+struct WData { mode: i32, off: i32, at: i32, n: i32 }
+struct WModule {
+    c: Custom, bytes: []u8, sigs: Vec<WSig>, imports: Vec<WImport>, fns: Vec<WFn>, tabs: Vec<WTab>, mems: Vec<WLim>, globs: Vec<WGlob>,
+    exports: Vec<WExport>, elems: Vec<WElem>, datas: Vec<WData>, start: i32,
+    nfi: i32, nti: i32, nmi: i32, ngi: i32,                                  // how many of each kind are imported
+    ndata: i32, code: *void, stubs: i32                                       // code: memory for instructions; stubs: 16 bytes for each function, see wasm_gen.tlw
+}
+var wasm_why: str; var wasm_at: i32; var wasm_feature: bool;                // of the last module refused
+
+// ---- reading -----------------------------------------------------------------------------------------------------------
+var _b: *u8; var _p: i32; var _end: i32; var _m: *WModule;
+fn _no(why: str) { if wasm_why.len == 0 { wasm_why = why; wasm_at = _p; } _p = _end; }
+fn _later(why: str) { if wasm_why.len == 0 { wasm_feature = true; } _no(why); }
+fn _ok() -> bool { return wasm_why.len == 0; }
+fn _byte() -> i32 { if _p >= _end { _no("unexpected end"); return 0; } _p++; return _b[_p - 1]; }
+fn _u32() -> i32 {
+    if _p < _end && _b[_p] < 128 { _p++; return _b[_p - 1]; }
+    var v = 0;
+    for var s = 0; s < 35; s += 7 {
+        let c = _byte();
+        if s == 28 && c > 15 { _no("number too long"); return 0; }
+        v |= (c & 127) << s;
+        if c < 128 { return v; }
+    }
+    return 0;
+}
+fn _s32() -> i32 {
+    var v = 0;
+    for var s = 0; s < 35; s += 7 {
+        let c = _byte();
+        if s == 28 && (c & 0xF8) != 0 && (c & 0xF8) != 0x78 { _no("number too long"); return 0; }
+        v |= (c & 127) << s;
+        if c < 128 { return s < 28 && (c & 64) != 0 ? v | -1 << s + 7 : v; }
+    }
+    return 0;
+}
+fn _s64(hi: *i32) -> i32 {
+    var lo = 0; var h = 0;
+    for var s = 0; s < 70; s += 7 {
+        let c = _byte(); let x = c & 127;
+        if s == 63 && c != 0 && c != 127 { _no("number too long"); return 0; }
+        if s < 32 { lo |= x << s; if s == 28 { h = x >> 4; } } else { h |= x << s - 32; }
+        if c < 128 {
+            if (c & 64) != 0 { if s < 28 { lo |= -1 << s + 7; h = -1; } else if s == 28 { h |= -1 << 3; } else if s <= 56 { h |= -1 << s - 25; } }
+            *hi = h;
+            return lo;
+        }
+    }
+    return 0;
+}
+fn _name() -> str {
+    let n = _u32();
+    if n as u32 > (_end - _p) as u32 { _no("name runs over the end"); return ""; }
+    let s = slice_of(_b + _p, n); let at = _p;
+    if !_text_fine(s) { _no("name is not UTF-8"); return ""; }
+    _p = at + n;
+    return s;
+}
+fn _text_fine(s: str) -> bool {
+    var i = 0;
+    while i < s.len {
+        let c = s[i];
+        if c < 128 { i++; continue; }
+        let n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+        if c < 0xC2 || c > 0xF4 || i + n >= s.len { return false; }
+        let d = s[i + 1];
+        if c == 0xE0 && d < 0xA0 || c == 0xED && d > 0x9F || c == 0xF0 && d < 0x90 || c == 0xF4 && d > 0x8F { return false; }
+        for k in 1..n + 1 { if (s[i + k] & 0xC0) != 0x80 { return false; } }
+        i += n + 1;
+    }
+    return true;
+}
+fn _is_ref(t: i32) -> bool { return t == Wt.Func || t == Wt.Extern; }
+fn wasm_is_ref(t: i32) -> bool { return _is_ref(t); }
+fn _is_type(t: i32) -> bool { return t >= Wt.F64 && t <= Wt.I32 || _is_ref(t); }
+fn _type() -> i32 {
+    let t = _byte();
+    if _is_type(t) { return t; }
+    if t == 0x7B || t >= 0x63 && t <= 0x74 { _later("this kind of value is not known here"); } else { _no("not a type"); }
+    return Wt.I32;
+}
+fn _limits(most: u32, what: i32) -> WLim {
+    let f = _byte();
+    if f > 1 { if f < 8 || f == 0x40 && what == Wk.Table { _later("shared or 64-bit memory is not known here"); } else { _no("bad limits"); } }
+    var l = WLim { min: _u32() as u32, max: most, has: f == 1 };
+    if l.has { l.max = _u32() as u32; }
+    if l.min > most || what == Wk.Mem && l.max > most { _no("more than there can be"); }
+    if l.has && l.max < l.min { _no("the most is less than the least"); }
+    return l;
+}
+fn _count(what: i32) -> i32 { let n = _u32(); if n as u32 > what as u32 { _no("too many"); return 0; } return n; }
+
+// ---- types: equal signatures get equal numbers ---------------------------------------------------------------------------
+var _ids: Map<str, i32>;
+fn _sig_id(np: i32, t: []u8) -> i32 {
+    var sb: StrBuf;
+    sb.add_byte(np & 255); sb.add_byte(np >> 8); sb.add(t);
+    let p = _ids.get(sb.str());
+    if p != null { sb.free(); return *p; }
+    let id = _ids.len + 1;
+    if id > 200000 { _no("too many types"); sb.free(); return 0; }
+    _ids.put(sb.str(), id);
+    return id;
+}
+fn _sig_read(s: *WSig) {
+    let f = _byte();
+    if f != 0x60 { if f == 0x5E || f == 0x5F || f == 0x50 || f == 0x4F || f == 0x4E || f == 0x5D { _later("only functions are known as types here"); } else { _no("not the type of a function"); } return; }
+    let at = _p; let np = _count(1000);
+    for i in 0..np { _type(); }
+    let nr = _count(1000);
+    for i in 0..nr { _type(); }
+    if !_ok() { return; }
+    s.np = np; s.nr = nr; s.t = rt_alloc(np + nr + 1);
+    _p = at;
+    _u32(); for i in 0..np { s.t[i] = _byte(); }
+    _u32(); for i in 0..nr { s.t[np + i] = _byte(); }
+    s.id = _sig_id(np, slice_of(s.t, np + nr));
+}
+
+// ---- constants ------------------------------------------------------------------------------------------------------------
+// The value of a global, a place in a table or memory: a few constants. Its beginning is the result; wasm_const (wasm_run.tlw) works it out
+fn _const(want: i32) -> i32 {
+    let at = _p; var st: [16]u8; var n = 0;
+    loop {
+        let op = _byte(); var t = 0;
+        if !_ok() { return 0; }
+        match op {
+            0x0B => { if n != 1 || st[0] != want { _no("a constant of another type"); } return at; }
+            0x41 => { _s32(); t = Wt.I32; }
+            0x42 => { var h = 0; _s64(&h); t = Wt.I64; }
+            0x43 => { _skip(4); t = Wt.F32; }
+            0x44 => { _skip(8); t = Wt.F64; }
+            0x23 => {
+                let i = _u32();
+                if i as u32 >= _m.globs.len as u32 || _m.globs.data[i].mut_ { _no("not a global that stays the same"); return 0; }
+                t = _m.globs.data[i].t;
+            }
+            0xD0 => { t = _byte(); if !_is_ref(t) { if t >= 0x63 && t <= 0x74 { _later("this kind of reference is not known here"); } else { _no("not a reference"); } return 0; } }
+            0xD2 => { let i = _u32(); if i as u32 >= _m.fns.len as u32 { _no("no such function"); return 0; } _m.fns.data[i].named = true; t = Wt.Func; }
+            0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E => {
+                let k = op < 0x70 ? Wt.I32 : Wt.I64;
+                if n < 2 || st[n - 1] != k || st[n - 2] != k { _no("a constant of another type"); return 0; }
+                n--;
+                continue;
+            }
+            0xFB, 0xFD => { _later("this constant is not known here"); return 0; }
+            else => { _no("not a constant"); return 0; }
+        }
+        if n == 16 { _no("constant too long"); return 0; }
+        st[n] = t; n++;
+    }
+}
+fn _skip(n: i32) { if n as u32 > (_end - _p) as u32 { _no("unexpected end"); return; } _p += n; }
+
+// ---- the sections -----------------------------------------------------------------------------------------------------------
+const _ORDER: [13]u8 = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11];          // where a section stands: 12 (how much data) comes before 10 (code)
+fn wasm_parse(m: *WModule) -> bool {             // m.bytes is there. false: wasm_why, wasm_at
+    _m = m; _b = m.bytes.ptr; _p = 0; _end = m.bytes.len; wasm_why = ""; wasm_feature = false;
+    m.start = -1; m.ndata = -1;
+    let all = _end;
+    if all > _MOST_BYTES { _no("module too large"); return false; }
+    if all < 8 || *(_b as *u32) != 0x6D736100 { _no("this is no WebAssembly"); return false; }
+    if *(_b as *u32 + 1) != 1 { _no("made for another version"); return false; }
+    _p = 8;
+    var last = 0; var bodies = false; var nbodies = 0;
+    while _p < all && _ok() {
+        let id = _byte(); let n = _u32();
+        if !_ok() { break; }
+        if n as u32 > (all - _p) as u32 { _no("section runs over the end"); break; }
+        let stop = _p + n;
+        _end = stop;
+        if id == 0 { _name(); if _ok() { _p = stop; } }
+        else if id == 13 { _later("exceptions are not known here"); }
+        else if id > 12 { _no("no such section"); }
+        else {
+            if _ORDER[id] as i32 <= last { _no("section at a wrong place"); break; }
+            last = _ORDER[id];
+            if id == 10 { bodies = true; nbodies = _code(); } else { _section(id); }
+            if _ok() && _p != stop { _no("section has another length"); }
+        }
+        _end = all;
+    }
+    if _ok() && m.fns.len - m.nfi != nbodies { _no("functions without code, or code without functions"); }
+    if _ok() && m.ndata >= 0 && m.ndata != m.datas.len { _no("another number of data parts than promised"); }
+    _vals_free();
+    return _ok();
+}
+fn _section(id: i32) {
+    let m = _m;
+    if id == 8 { let i = _u32(); if i as u32 >= m.fns.len as u32 { _no("no such function"); return; } m.start = i; let s = &m.sigs.data[m.fns.data[i].sig]; if s.np + s.nr != 0 { _no("the first function takes or gives something"); } return; }
+    if id == 12 { m.ndata = _count(100000); return; }
+    let n = _count(id == 9 || id == 11 || id == 4 ? 100000 : 1000000);
+    if id == 5 && n > 1 { _later("more than one memory is not known here"); return; }
+    for i in 0..n {
+        if !_ok() { return; }
+        match id {
+            1 => _sig_read(m.sigs.add()),
+            2 => _import(),
+            3 => _function(),
+            4 => _table(),
+            5 => { if m.mems.len > 0 { _later("more than one memory is not known here"); return; } m.mems.push(_limits(WASM_PAGES, Wk.Mem)); }
+            6 => { let t = _type(); let f = _mutable(); let at = _const(t); m.globs.push(WGlob { t: t, mut_: f, init: at }); }
+            7 => _export(),
+            9 => _element(),
+            11 => {
+                let f = _u32();
+                if f as u32 > 2 { _no("bad data part"); return; }
+                if f == 2 { if _u32() != 0 { _no("no such memory"); return; } }
+                if f != 1 && m.mems.len == 0 { _no("no memory for the data"); return; }
+                let off = f == 1 ? 0 : _const(Wt.I32); let k = _u32(); let at = _p;
+                _skip(k);
+                m.datas.push(WData { mode: f == 1 ? 1 : 0, off: off, at: at, n: k });
+            }
+            else => {}
+        }
+    }
+    if id == 7 && _ok() { _twice(); }
+}
+fn _mutable() -> bool { let f = _byte(); if f > 1 { if f < 4 { _later("shared globals are not known here"); } else { _no("bad global"); } } return f == 1; }
+fn _function() {
+    let i = _u32();
+    if i as u32 >= _m.sigs.len as u32 { _no("no such type"); return; }
+    let f = _m.fns.add(); f.sig = i;
+}
+fn _table() {
+    if _p < _end && _b[_p] == 0x40 { _later("tables with a first value are not known here"); return; }
+    let t = _type();
+    if !_is_ref(t) { _no("a table holds references"); return; }
+    _m.tabs.push(WTab { t: t, lim: _limits(0xFFFFFFFF, Wk.Table) });
+    if _m.tabs.last().lim.min > _MOST_TABLE { _no("table too large"); }
+}
+fn _import() {
+    let m = _m; let mod = _name(); let name = _name(); let k = _byte(); var i = 0;
+    match k {
+        Wk.Func => { i = m.fns.len; _function(); m.nfi++; }
+        Wk.Table => { i = m.tabs.len; _table(); m.nti++; }
+        Wk.Mem => { i = m.mems.len; if i > 0 { _later("more than one memory is not known here"); return; } m.mems.push(_limits(WASM_PAGES, Wk.Mem)); m.nmi++; }
+        Wk.Global => { i = m.globs.len; let t = _type(); m.globs.push(WGlob { t: t, mut_: _mutable() }); m.ngi++; }
+        else => { if k == 4 { _later("exceptions are not known here"); } else { _no("cannot be imported"); } return; }
+    }
+    m.imports.push(WImport { mod: mod, name: name, kind: k, i: i });
+}
+fn _export() {
+    let m = _m; let name = _name(); let k = _byte(); let i = _u32();
+    let n = k == Wk.Func ? m.fns.len : k == Wk.Table ? m.tabs.len : k == Wk.Mem ? m.mems.len : k == Wk.Global ? m.globs.len : 0;
+    if k > 3 { _no("cannot be exported"); return; }
+    if i as u32 >= n as u32 { _no("exports what there isn't"); return; }
+    if k == Wk.Func { m.fns.data[i].named = true; }
+    m.exports.push(WExport { name: name, kind: k, i: i });
+}
+fn _twice() {
+    var seen: Map<str, bool>;
+    for &e in _m.exports.items() { if seen.has(e.name) { _no("the same name twice"); break; } seen.put(e.name, true); }
+    seen.free();
+}
+fn _element() {
+    let m = _m; let f = _u32();
+    if f as u32 > 7 { _no("bad part of a table"); return; }
+    var e = WElem { mode: (f & 1) == 0 ? 0 : (f & 2) == 0 ? 1 : 2, exprs: (f & 4) != 0, t: Wt.Func };
+    if e.mode == 0 {
+        if (f & 2) != 0 { e.table = _u32(); }
+        if e.table as u32 >= m.tabs.len as u32 { _no("no such table"); return; }
+        e.off = _const(Wt.I32);
+    }
+    if (f & 3) != 0 {
+        if e.exprs { e.t = _type(); if !_is_ref(e.t) { _no("a table holds references"); return; } }
+        else if _byte() != 0 { _no("bad part of a table"); return; }
+    }
+    if e.mode == 0 && _ok() && m.tabs.data[e.table].t != e.t { _no("the table holds something else"); return; }
+    e.n = _count(10000000); e.at = _p;
+    for i in 0..e.n {
+        if !_ok() { return; }
+        if e.exprs { _const(e.t); } else { let k = _u32(); if k as u32 >= m.fns.len as u32 { _no("no such function"); return; } m.fns.data[k].named = true; }
+    }
+    m.elems.push(e);
+}
+
+// ---- code -------------------------------------------------------------------------------------------------------------------
+// A stack of types and one of blocks, as in the appendix of the standard. What comes after a jump is checked with a stack that gives
+// any type asked for (dead), down to where the block began.
+struct _Ctl { op: i32, h: i32, dead: bool, np: i32, nr: i32, p: *u8, r: *u8 }
+var _st: *u8; var _sp: i32; var _top: i32; var _cap: i32; var _h: i32; var _dead: bool;     // h, dead: of the innermost block
+var _ctl: Vec<_Ctl>; var _loc: Vec<u8>;
+var _one: *u8;                                   // _one[t] = t: a list of one type is a place in here
+var _sigs: *u32;                                 // of an operation without anything behind it: first operand << 16 | second << 8 | result
+fn _vals_free() { if _st != null { rt_free(_st); _st = null; } _cap = 0; _ctl.free(); _loc.free(); }
+fn _push(t: i32) { if _sp == _cap { _more(); } _st[_sp] = t; _sp++; if _sp > _top { _top = _sp; } }
+fn _more() { let n = max(_cap * 2, 1024); let p = rt_alloc(n); if _st != null { memcopy(p, _st, _sp); rt_free(_st); } _st = p; _cap = n; }
+fn _pop(t: i32) -> i32 {                         // t: what it must be, or Any
+    if _sp == _h { if !_dead { _no("nothing on the stack"); } return t; }
+    _sp--;
+    let x = _st[_sp];
+    if x != t && x != Wt.Any && t != Wt.Any { _no("a value of another type"); }
+    return x;
+}
+fn _pops(t: *u8, n: i32) { for var i = n - 1; i >= 0; i-- { _pop(t[i]); } }
+fn _pushes(t: *u8, n: i32) { for i in 0..n { _push(t[i]); } }
+fn _enter(op: i32, p: *u8, np: i32, r: *u8, nr: i32) {
+    _ctl.push(_Ctl { op: op, h: _sp, np: np, nr: nr, p: p, r: r });
+    _h = _sp; _dead = false;
+    _pushes(p, np);
+}
+fn _leave() -> _Ctl {
+    let c = *_ctl.last();
+    _pops(c.r, c.nr);
+    if _sp != c.h { _no("values left over at the end of a block"); }
+    _ctl.len--;
+    if _ctl.len > 0 { let u = _ctl.last(); _h = u.h; _dead = u.dead; }
+    return c;
+}
+fn _never() { _sp = _h; _dead = true; _ctl.last().dead = true; }             // what follows is not reached
+fn _label(i: i32) -> *_Ctl { if i as u32 >= _ctl.len as u32 { _no("no such block"); return _ctl.at(0); } return _ctl.at(_ctl.len - 1 - i); }
+fn _block(op: i32) {
+    var np = 0; var nr = 0; var p = &_one[0]; var r = p;
+    let c = _p < _end ? _b[_p] : 0;
+    if c == 0x40 { _p++; }
+    else if _is_type(c) { _p++; nr = 1; r = &_one[c]; }
+    else if (c & 0xC0) == 0x40 { if c == 0x7B || c >= 0x63 && c <= 0x74 { _later("this kind of value is not known here"); } else { _no("not a type"); } return; }
+    else {
+        let i = _s33();
+        if i as u32 >= _m.sigs.len as u32 { _no("no such type"); return; }
+        let s = _m.sigs.at(i); np = s.np; nr = s.nr; p = s.t; r = s.t + np;
+    }
+    if op == 4 { _pop(Wt.I32); }
+    _pops(p, np);
+    _enter(op, p, np, r, nr);
+}
+fn _s33() -> i32 {                               // the number of a type: 33 bits with a sign, so that it can't be taken for one of the types themselves
+    var v = 0;
+    for var s = 0; s < 35; s += 7 {
+        let c = _byte();
+        if s == 28 && (c & 0xF0) != 0 && (c & 0xF0) != 0x70 { _no("number too long"); return 0; }
+        v |= (c & 127) << s;
+        if c < 128 { if (c & 64) != 0 { _no("no such type"); } return v; }
+    }
+    return 0;
+}
+fn _sig(a: i32, b: i32, r: i32) -> u32 { return (a << 16 | b << 8 | r) as u32; }
+fn _tables() {
+    if _sigs != null { return; }
+    _sigs = rt_alloc(1024) as *u32; _one = rt_alloc(128);
+    for i in 0..128 { _one[i] = i; }
+    let i = Wt.I32; let l = Wt.I64; let f = Wt.F32; let d = Wt.F64;
+    for op in 0x45..0xC5 {
+        _sigs[op] = op == 0x45 ? _sig(0, i, i) : op < 0x50 ? _sig(i, i, i) : op == 0x50 ? _sig(0, l, i) : op < 0x5B ? _sig(l, l, i) : op < 0x61 ? _sig(f, f, i) : op < 0x67 ? _sig(d, d, i)
+            : op < 0x6A ? _sig(0, i, i) : op < 0x79 ? _sig(i, i, i) : op < 0x7C ? _sig(0, l, l) : op < 0x8B ? _sig(l, l, l) : op < 0x92 ? _sig(0, f, f) : op < 0x99 ? _sig(f, f, f)
+            : op < 0xA0 ? _sig(0, d, d) : op < 0xA7 ? _sig(d, d, d) : 0;
+    }
+    let from = [l, f, f, d, d, i, i, f, f, d, d, i, i, l, l, d, i, i, l, l, f, f, d, i, l, i, i, l, l, l]; let to = [i, i, i, i, i, l, l, l, l, l, l, f, f, f, f, f, d, d, d, d, d, i, l, f, d, i, i, l, l, l];
+    for k in 0..30 { _sigs[0xA7 + k] = _sig(0, from[k], to[k]); }
+}
+const _LOAD_SIZE: [23]u8 = [2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3, 2, 3, 0, 1, 0, 1, 2];         // 0x28 … 0x3E: bytes, as a power of two
+fn wasm_mem_type(op: i32) -> i32 {               // of what a load brings or a store takes
+    match op {
+        0x28, 0x2C, 0x2D, 0x2E, 0x2F, 0x36, 0x3A, 0x3B => return Wt.I32,
+        0x2A, 0x38 => return Wt.F32, 0x2B, 0x39 => return Wt.F64,
+        else => return Wt.I64,
+    }
+}
+fn wasm_mem_size(op: i32) -> i32 { return 1 << _LOAD_SIZE[op - 0x28] as i32; }
+fn wasm_op_sig(op: i32) -> u32 { return _sigs[op]; }
+fn wasm_types(t: i32) -> *u8 { return &_one[t]; }
+fn _need_mem() { if _m.mems.len == 0 { _no("there is no memory"); } }
+fn _mem_index() { let i = _u32(); if i as u32 >= _m.mems.len as u32 { _no("no such memory"); } }
+fn _tab_index() -> i32 { let i = _u32(); if i as u32 >= _m.tabs.len as u32 { _no("no such table"); return Wt.Func; } return _m.tabs.data[i].t; }
+fn _elem_index() -> i32 { let i = _u32(); if i as u32 >= _m.elems.len as u32 { _no("no such part of a table"); return Wt.Func; } return _m.elems.data[i].t; }
+fn _data_index() { let i = _u32(); if _m.ndata < 0 { _no("the number of data parts must be known before the code"); } else if i as u32 >= _m.ndata as u32 { _no("no such data part"); } }
+fn _code() -> i32 {
+    _tables();
+    let n = _u32();
+    if n != _m.fns.len - _m.nfi { _no("functions without code, or code without functions"); return 0; }
+    let stop = _end;
+    for i in 0..n {
+        let k = _u32();
+        if !_ok() { return n; }
+        if k as u32 > (stop - _p) as u32 { _no("code runs over the end"); return n; }
+        if k > _MOST_BODY { _no("function too large"); return n; }
+        _end = _p + k;
+        let f = _m.fns.at(_m.nfi + i);
+        f.at = _p; f.end = _end;
+        _body(f);
+        if !_ok() { return n; }
+        _end = stop;
+    }
+    return n;
+}
+fn _body(f: *WFn) {
+    let s = _m.sigs.at(f.sig);
+    _loc.clear(); _ctl.clear(); _sp = 0; _top = 0; _h = 0; _dead = false;
+    for i in 0..s.np { _loc.push(s.t[i]); }
+    let groups = _u32();
+    for g in 0..groups {
+        let n = _u32(); let t = _type();
+        if !_ok() { return; }
+        if n as u32 > (WASM_LOCALS - _loc.len) as u32 { _no("too many locals"); return; }
+        for k in 0..n { _loc.push(t); }
+    }
+    _enter(2, &_one[0], 0, s.t + s.np, s.nr);
+    while _ctl.len > 0 {
+        if !_ok() { return; }
+        _op(f, _byte(), s);
+    }
+    if _ok() && _p != _end { _no("code behind the end of a function"); }
+    f.nloc = _loc.len; f.depth = _top;
+}
+fn _op(f: *WFn, op: i32, s: *WSig) {
+    let g = _sigs[op];
+    if g != 0 {
+        _pop((g >> 8 & 255) as i32);
+        if g >> 16 != 0 { _pop((g >> 16) as i32); }
+        _push((g & 255) as i32);
+        return;
+    }
+    if op >= 0x28 && op <= 0x3E {
+        let a = _u32();
+        if (a & 0x40) != 0 && a < 0x80 { _later("more than one memory is not known here"); return; }
+        if a as u32 > _LOAD_SIZE[op - 0x28] as u32 { _no("aligned to more than its size"); return; }
+        _u32(); _need_mem();
+        if op >= 0x36 { _pop(wasm_mem_type(op)); _pop(Wt.I32); } else { _pop(Wt.I32); _push(wasm_mem_type(op)); }
+        return;
+    }
+    match op {
+        0x00 => _never(),
+        0x01 => {}
+        0x02, 0x03, 0x04 => { _block(op); if op == 3 { f.loops = true; } }
+        0x05 => {
+            if _ctl.last().op != 4 { _no("else without if"); return; }
+            let c = _leave();
+            _enter(5, c.p, c.np, c.r, c.nr);
+        }
+        0x0B => {
+            let c = _leave();
+            if c.op == 4 { if c.np != c.nr { _no("if without else must leave what it takes"); } else { for i in 0..c.np { if c.p[i] != c.r[i] { _no("if without else must leave what it takes"); } } } }
+            _pushes(c.r, c.nr);
+        }
+        0x0C => { let l = _label(_u32()); if l.op == 3 { _pops(l.p, l.np); } else { _pops(l.r, l.nr); } _never(); }
+        0x0D => {
+            let l = _label(_u32()); let t = l.op == 3 ? l.p : l.r; let n = l.op == 3 ? l.np : l.nr;
+            _pop(Wt.I32); _pops(t, n); _pushes(t, n);
+        }
+        0x0E => _br_table(),
+        0x0F => { _pops(s.t + s.np, s.nr); _never(); }
+        0x10 => {
+            let i = _u32();
+            if i as u32 >= _m.fns.len as u32 { _no("no such function"); return; }
+            let c = _m.sigs.at(_m.fns.data[i].sig);
+            f.calls = true;
+            _pops(c.t, c.np); _pushes(c.t + c.np, c.nr);
+        }
+        0x11 => {
+            let i = _u32();
+            if i as u32 >= _m.sigs.len as u32 { _no("no such type"); return; }
+            if _tab_index() != Wt.Func { _no("no table of functions"); return; }
+            let c = _m.sigs.at(i);
+            f.calls = true;
+            _pop(Wt.I32); _pops(c.t, c.np); _pushes(c.t + c.np, c.nr);
+        }
+        0x1A => { _pop(Wt.Any); }
+        0x1B => {
+            _pop(Wt.I32);
+            let a = _pop(Wt.Any); let b = _pop(Wt.Any);
+            if _is_ref(a) || _is_ref(b) || a != b && a != Wt.Any && b != Wt.Any { _no("select needs two numbers of one type"); }
+            _push(a == Wt.Any ? b : a);
+        }
+        0x1C => { if _u32() != 1 { _no("select of more than one value"); return; } let t = _type(); _pop(Wt.I32); _pop(t); _pop(t); _push(t); }
+        0x20, 0x21, 0x22 => {
+            let i = _u32();
+            if i as u32 >= _loc.len as u32 { _no("no such local"); return; }
+            let t = _loc.data[i];
+            if op != 0x20 { _pop(t); }
+            if op != 0x21 { _push(t); }
+        }
+        0x23, 0x24 => {
+            let i = _u32();
+            if i as u32 >= _m.globs.len as u32 { _no("no such global"); return; }
+            let x = _m.globs.at(i);
+            if op == 0x23 { _push(x.t); } else { if !x.mut_ { _no("this global stays the same"); } _pop(x.t); }
+        }
+        0x25 => { let t = _tab_index(); _pop(Wt.I32); _push(t); }
+        0x26 => { let t = _tab_index(); _pop(t); _pop(Wt.I32); }
+        0x3F => { _mem_index(); _push(Wt.I32); }
+        0x40 => { _mem_index(); _pop(Wt.I32); _push(Wt.I32); }
+        0x41 => { _s32(); _push(Wt.I32); }
+        0x42 => { var h = 0; _s64(&h); _push(Wt.I64); }
+        0x43 => { _skip(4); _push(Wt.F32); }
+        0x44 => { _skip(8); _push(Wt.F64); }
+        0xD0 => { let t = _byte(); if !_is_ref(t) { if t >= 0x63 && t <= 0x74 { _later("this kind of reference is not known here"); } else { _no("not a reference"); } return; } _push(t); }
+        0xD1 => { let t = _pop(Wt.Any); if t != Wt.Any && !_is_ref(t) { _no("not a reference"); } _push(Wt.I32); }
+        0xD2 => { let i = _u32(); if i as u32 >= _m.fns.len as u32 { _no("no such function"); return; } if !_m.fns.data[i].named { _no("this function is named nowhere else"); } _push(Wt.Func); }
+        0xFC => _more_ops(),
+        0x06, 0x07, 0x08, 0x09, 0x0A, 0x12, 0x13, 0x14, 0x15, 0x18, 0x19, 0x1F, 0xD3, 0xD4, 0xD5, 0xD6, 0xFB, 0xFD, 0xFE => _later("this operation is not known here"),
+        else => _no("no such operation"),
+    }
+}
+fn _br_table() {
+    let n = _u32();
+    if n as u32 > 65520 { _no("too many places to jump to"); return; }
+    _pop(Wt.I32);
+    var want = -1;
+    for i in 0..n + 1 {
+        let l = _label(_u32());
+        if !_ok() { return; }
+        let t = l.op == 3 ? l.p : l.r; let k = l.op == 3 ? l.np : l.nr;
+        if want < 0 { want = k; } else if want != k { _no("places to jump to that take different things"); return; }
+        // each must take what is there; look, don't touch
+        let sp = _sp;
+        for var j = k - 1; j >= 0; j-- { _pop(t[j]); }
+        _sp = sp;
+    }
+    _never();
+}
+fn _more_ops() {
+    let op = _u32();
+    match op {
+        0, 1, 2, 3, 4, 5, 6, 7 => { _pop(op < 2 || op == 4 || op == 5 ? Wt.F32 : Wt.F64); _push(op < 4 ? Wt.I32 : Wt.I64); }
+        8 => { _data_index(); _mem_index(); _pop(Wt.I32); _pop(Wt.I32); _pop(Wt.I32); }
+        9 => _data_index(),
+        10 => { _mem_index(); _mem_index(); _pop(Wt.I32); _pop(Wt.I32); _pop(Wt.I32); }
+        11 => { _mem_index(); _pop(Wt.I32); _pop(Wt.I32); _pop(Wt.I32); }
+        12 => { let e = _elem_index(); if _tab_index() != e { _no("the table holds something else"); } _pop(Wt.I32); _pop(Wt.I32); _pop(Wt.I32); }
+        13 => { _elem_index(); }
+        14 => { let a = _tab_index(); if _tab_index() != a { _no("the table holds something else"); } _pop(Wt.I32); _pop(Wt.I32); _pop(Wt.I32); }
+        15 => { let t = _tab_index(); _pop(Wt.I32); _pop(t); _push(Wt.I32); }
+        16 => { _tab_index(); _push(Wt.I32); }
+        17 => { let t = _tab_index(); _pop(Wt.I32); _pop(t); _pop(Wt.I32); }
+        else => { if op == 18 { _later("this operation is not known here"); } else { _no("no such operation"); } }
+    }
+}
+
+// ---- for those who read checked code -------------------------------------------------------------------------------------
+fn leb_u(p: **u8) -> i32 {
+    var q = *p; var v: i32 = *q; q += 1;
+    if v < 128 { *p = q; return v; }
+    v &= 127;
+    for var s = 7; s < 35; s += 7 { let c = *q; q += 1; v |= (c & 127) << s; if c < 128 { break; } }
+    *p = q;
+    return v;
+}
+fn leb_s(p: **u8) -> i32 {
+    var q = *p; var v = 0;
+    for var s = 0; s < 35; s += 7 { let c = *q; q += 1; v |= (c & 127) << s; if c < 128 { if s < 28 && (c & 64) != 0 { v |= -1 << s + 7; } break; } }
+    *p = q;
+    return v;
+}
+fn leb_l(p: **u8, hi: *i32) -> i32 {
+    _p = 0; _b = *p; _end = 10;
+    let lo = _s64(hi);
+    *p += _p;
+    return lo;
+}
+fn wasm_next(q0: *u8) -> *u8 {                   // from an operation to the next one
+    var q = q0; let op = *q; q += 1;
+    match op {
+        0x02, 0x03, 0x04 => { let c = *q; if (c & 0xC0) == 0x40 { q += 1; } else { leb_u(&q); } }
+        0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3F, 0x40, 0xD2 => leb_u(&q),
+        0x11 => { leb_u(&q); leb_u(&q); }
+        0x0E => { let n = leb_u(&q); for i in 0..n + 1 { leb_u(&q); } }
+        0x1C => { q += 2; }
+        0x41, 0x42 => { while *q >= 128 { q += 1; } q += 1; }
+        0x43 => { q += 4; } 0x44 => { q += 8; }
+        0xD0 => { q += 1; }
+        0xFC => {
+            let k = leb_u(&q);
+            if k >= 8 { leb_u(&q); if k == 8 || k == 10 || k == 12 || k == 14 { leb_u(&q); } }
+        }
+        else => { if op >= 0x28 && op <= 0x3E { leb_u(&q); leb_u(&q); } }
+    }
+    return q;
+}
+fn wasm_dead(q0: *u8) -> *u8 {                   // after a jump: the `else` or `end` that closes the block it stands in
+    var q = q0; var deep = 0;
+    loop {
+        let op = *q;
+        if deep == 0 && (op == 0x05 || op == 0x0B) { return q; }
+        if op == 0x02 || op == 0x03 || op == 0x04 { deep++; } else if op == 0x0B { deep--; }
+        q = wasm_next(q);
+    }
+}
+struct WBlock { np: i32, nr: i32, p: *u8, r: *u8 }
+fn wasm_block(m: *WModule, q: **u8) -> WBlock {  // what the block at q (behind its first byte) takes and leaves
+    let c = **q;
+    if c == 0x40 { *q += 1; return WBlock { p: _one, r: _one }; }
+    if (c & 0xC0) == 0x40 { *q += 1; return WBlock { nr: 1, p: _one, r: &_one[c] }; }
+    let s = m.sigs.at(leb_u(q));
+    return WBlock { np: s.np, nr: s.nr, p: s.t, r: s.t + s.np };
+}
+// Where values travel when a function is called: the first in registers (0 … 7: a0 …, 16 … 23: f0 …), what finds no place there on the stack (32 + n).
+// Two words, for an i64 or a reference from outside, need two registers side by side. One result comes back in the first ones, several on the stack
+struct WAbi { i: i32, f: i32, n: i32 }
+fn wasm_pair(t: i32) -> bool { return t == Wt.I64 || t == Wt.Extern; }
+fn wasm_float(t: i32) -> bool { return t == Wt.F32 || t == Wt.F64; }
+fn wasm_abi(a: *WAbi, t: i32) -> i32 {
+    if wasm_float(t) { if a.f < 8 { a.f++; return 15 + a.f; } }
+    else { let k = wasm_pair(t) ? 2 : 1; if a.i + k <= 8 { a.i += k; return a.i - k; } }
+    a.n++;
+    return 31 + a.n;
+}
+fn wasm_forget() { for &e in _ids.entries() { free(e.key); } _ids.free(); }                    // the engine ends
+fn wasm_free(m: *WModule) {
+    for &s in m.sigs.items() { if s.t != null { rt_free(s.t); } }
+    for &f in m.fns.items() { if f.ir != null { rt_free(f.ir as *u8); } }
+    m.sigs.free(); m.imports.free(); m.fns.free(); m.tabs.free(); m.mems.free(); m.globs.free(); m.exports.free(); m.elems.free(); m.datas.free();
+    if m.bytes.ptr != null { rt_free(m.bytes.ptr); m.bytes = ""; }
+}

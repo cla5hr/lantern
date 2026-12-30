@@ -248,7 +248,9 @@ named in `tests/suites/versions.json` into `vendor/` (about 280 MB on disk). The
 * **A frozen computer is a copy, not a link:** what you do on one device afterwards doesn't reach the other. Its lines are cut: a page that was loading, Tin Can, Porthole and Linux's network begin anew. A Lantern that is older than the file refuses it and says so.
 * **Turning back needs memory:** up to 128 MB for the last minutes, less on phones, and none on devices with 2 GB or without WebAssembly. With very much open at once (Linux, or many large pages) it reaches back less far, or not at all.
 * **Moth is a small browser.** It shows many real pages well, but not web applications that need everything a current browser
-  has. No video, WebGL, WebAssembly, service workers or fonts from the net.
+  has. No video, service workers or fonts from the net.
+* **WebAssembly and WebGL** work in Moth (try the lantern and the race at `playground.example`), but there is no graphics card behind them: Moth works out every pixel by itself. Small scenes turn smoothly;
+  a big game made for a graphics card will be very slow or run out of memory. WebGL 2 is missing.
 * **Letters:** Latin, Greek, Cyrillic, Arabic, Hebrew, the main scripts of India, kana, Hangul, about 1,800 Chinese characters and the usual emoji are
   drawn; anything else shows as a box with its number. The editor shows Arabic and Hebrew in the order they are stored.
 * **Security of Moth:** same-origin rules, cookie rules and certificate checks are there and were tested against hostile pages, but not the

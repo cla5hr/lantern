@@ -1,0 +1,845 @@
+// Shaders, first part: the text of a program for the graphics (GLSL ES 1.00, as WebGL 1 has it) becomes a checked tree.
+// The text is a stranger's. The first mistake ends the work; glsl_log says where it is, in the form everybody knows: ERROR: 0:line: 'word' : what is wrong
+//
+// Everything lives in the arena of the shader and goes away with it. The second part, moth/glsl_code.tlw, makes WebAssembly from the tree.
+import "lib/std.tlw";
+import "lib/num.tlw";
+
+enum Gt { Void = 0, Float, Vec2, Vec3, Vec4, Int, IVec2, IVec3, IVec4, Bool, BVec2, BVec3, BVec4, Mat2, Mat3, Mat4, Sampler2D, SamplerCube, Struct = 32 }         // Struct + n: glsl_structs[n]
+const GT_NAMES: []str = ["void", "float", "vec2", "vec3", "vec4", "int", "ivec2", "ivec3", "ivec4", "bool", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4", "sampler2D", "samplerCube"];
+enum Gq { None = 0, Const, Attribute, Uniform, Varying, In, Out, InOut, Special }                  // Special: gl_…
+enum Go {                                        // expressions
+    Num = 0, Var, Field, Index, Swizzle, Call, Make, Neg, Not, Pre, Post, Mul, Div, Add, Sub, Lt, Gt, Le, Ge, Eq, Ne, And, Or, Xor, Pick, Set, Comma, Plus,
+    Rem, Shl, Shr, BAnd, BOr, BXor, BNot         // from here on only in our own functions
+}
+enum Gs { Expr = 0, Decl, If, For, Block, Break, Continue, Return, Discard }
+struct GX {                                      // one expression. t, n: its type; n > 0: an array of so many
+    op: i32, t: i32, n: i32, line: i32, konst: bool, a: *GX, b: *GX, c: *GX, next: *GX,              // next: the arguments of a call, from a on
+    sym: *GSym, fun: *GFn, num: f64, k: i32, memo: *i32                                                         // k: field number, swizzle (two bits each, count << 8), built-in function, operator of Set
+}
+struct GSym {
+    name: str, t: i32, n: i32, q: i32, line: i32, init: *GX, next: *GSym, level: i32,
+    fixed: bool,                                 // the counter of a loop: only the loop may change it
+    used: bool, written: bool,                   // does the program look at it? (statically, as the standard says)
+    // for glsl_code.tlw
+    at: *i32, mem: i32, wide: bool, pay: i32, slot: i32                         // where it is: numbers of locals, or memory
+}
+struct GStm { op: i32, line: i32, x: *GX, y: *GX, a: *GStm, b: *GStm, next: *GStm, sym: *GSym }                         // For: a begins it, x goes on?, y after each round, b the body
+struct GFn { name: str, t: i32, n: i32, params: *GSym, np: i32, body: *GStm, next: *GFn, ours: bool, line: i32, calls: i32, size: i32, busy: i32, index: i32, plain: i32, done: i32, wide: bool }        // plain: see glsl_code.tlw
+struct GStruct { name: str, fields: *GSym, comps: i32 }
+struct Glsl {                                    // a shader that was read
+    mem: Arena, stage: i32, ok: bool, log: StrBuf,                                                 // stage 0: vertices, 1: pixels
+    globals: *GSym, fns: *GFn, structs: Vec<GStruct>, main: *GFn, derivatives: bool, size: i32       // globals in the order of the text
+}
+
+// ---- words ------------------------------------------------------------------------------------------------------------------------
+enum _Tk { End = 0, Name, Int, Float, Op }       // Op: what: the character, or two of them, second << 8
+struct _Tok { k: i32, s: str, line: i32, op: i32, dull: bool, first: bool }                 // dull: a macro that isn't replaced again inside itself; first: of its line
+var _g: *Glsl; var _t: Vec<_Tok>; var _p: i32; var _bad: bool; var _ours: bool;
+fn _error(line: i32, what: str, why: str) {
+    if _bad { return; }
+    _bad = true;
+    format(&_g.log, "ERROR: 0:", line, ": '", what, "' : ", why, "\n");
+}
+fn _is_name(c: i32) -> bool { return is_alnum(c) || c == '_'; }
+fn _words(s: str, out: *Vec<_Tok>, line0: i32) {                // cuts text into words
+    var i = 0; var line = line0; var first = true;
+    while i < s.len {
+        let c = s[i];
+        if c == '\n' { line++; i++; first = true; continue; }
+        if c <= ' ' { i++; continue; }
+        if c == '\\' && i + 1 < s.len && (s[i + 1] == '\n' || s[i + 1] == '\r') { i += s[i + 1] == '\r' && i + 2 < s.len && s[i + 2] == '\n' ? 3 : 2; line++; continue; }
+        if c == '/' && i + 1 < s.len && s[i + 1] == '/' { while i < s.len && s[i] != '\n' { i++; } continue; }
+        if c == '/' && i + 1 < s.len && s[i + 1] == '*' {
+            let at = line; i += 2;
+            while i + 1 < s.len && !(s[i] == '*' && s[i + 1] == '/') { if s[i] == '\n' { line++; } i++; }
+            if i + 1 >= s.len { _error(at, "/*", "comment without end"); return; }
+            i += 2;
+            continue;
+        }
+        var t = _Tok { line: line, first: first }; first = false; let from = i;
+        if is_digit(c) || c == '.' && i + 1 < s.len && is_digit(s[i + 1]) {
+            t.k = _Tk.Int;
+            if c == '0' && i + 1 < s.len && (s[i + 1] | 32) == 'x' { i += 2; while i < s.len && is_alnum(s[i]) { i++; } }
+            else {
+                while i < s.len && is_digit(s[i]) { i++; }
+                if i < s.len && s[i] == '.' { t.k = _Tk.Float; i++; while i < s.len && is_digit(s[i]) { i++; } }
+                if i < s.len && (s[i] | 32) == 'e' {
+                    var j = i + 1; if j < s.len && (s[j] == '+' || s[j] == '-') { j++; }
+                    if j < s.len && is_digit(s[j]) { t.k = _Tk.Float; while j < s.len && is_digit(s[j]) { j++; } i = j; }
+                }
+                if i < s.len && _is_name(s[i]) { while i < s.len && _is_name(s[i]) { i++; } _error(line, s[from..i], "bad number"); return; }
+            }
+        }
+        else if _is_name(c) { t.k = _Tk.Name; while i < s.len && _is_name(s[i]) { i++; } }
+        else {
+            t.k = _Tk.Op; t.op = c; i++;
+            if i < s.len {
+                let d = s[i];
+                if d == c && (c == '+' || c == '-' || c == '&' || c == '|' || c == '^' || c == '=' || c == '<' || c == '>' || c == '#') || d == '=' && str_find_char("+-*/!<>%&|^", c, 0) >= 0 { t.op = c | d << 8; i++; }
+            }
+            if c >= 127 || str_find_char("+-*/%&|^=<>!~?:;,.()[]{}#", c, 0) < 0 { _error(line, s[from..i], "a character that has no meaning here"); return; }
+        }
+        t.s = s[from..i];
+        out.push(t);
+        if out.len > 200000 { _error(line, t.s, "shader too long"); return; }
+    }
+}
+
+// ---- lines that begin with # ------------------------------------------------------------------------------------------------------------
+struct _Macro { name: str, params: Vec<str>, takes: bool, body: Vec<_Tok>, line: bool }           // takes: it has brackets; line: __LINE__
+var _macros: Vec<_Macro>; var _budget: i32;
+fn _macro(name: str) -> i32 { for i in 0.._macros.len { if _macros.data[i].name == name { return i; } } return -1; }
+fn _define(name: str, value: str) { _macros.push(_Macro { name: name }); if value.len > 0 { _words(value, &_macros.last().body, 0); } }
+fn _undef(i: i32) { let m = _macros.at(i); m.params.free(); m.body.free(); _macros.remove(i); }
+// Words from `in` with macros replaced go to `out`
+fn _expand(in_: []_Tok, out: *Vec<_Tok>, deep: i32) {
+    var i = 0;
+    while i < in_.len && !_bad {
+        var t = in_[i]; let k = t.k == _Tk.Name && !t.dull ? _macro(t.s) : -1;
+        i++;
+        if k < 0 { out.push(t); continue; }
+        _budget--;
+        if _budget < 0 || deep > 60 || out.len > 200000 { _error(t.line, t.s, "too much comes out of this macro"); return; }
+        let m = _macros.at(k);
+        if m.line { var sb: StrBuf; fmt_int(&sb, t.line); out.push(_Tok { k: _Tk.Int, s: _g.mem.dup(sb.str()), line: t.line, first: t.first }); sb.free(); continue; }
+        var args: Vec<i32>;                      // where each argument begins; and behind the last one
+        if m.takes {
+            if i >= in_.len || in_[i].op != '(' { out.push(t); continue; }
+            var level = 0; args.push(i + 1);
+            loop {
+                if i >= in_.len { _error(t.line, t.s, "the brackets of a macro are not closed"); args.free(); return; }
+                let o = in_[i].k == _Tk.Op ? in_[i].op : 0; i++;
+                if o == '(' { level++; } else if o == ')' { level--; if level == 0 { break; } } else if o == ',' && level == 1 { args.push(i); }
+            }
+            args.push(i);
+            let given = args.len == 2 && args.data[1] - args.data[0] == 1 && m.params.len == 0 ? 0 : args.len - 1;
+            if given != m.params.len { _error(t.line, t.s, "this macro takes another number of arguments"); args.free(); return; }
+        }
+        // the body with the arguments (already expanded) in it, then once more, without this macro
+        var mid: Vec<_Tok>;
+        for x in m.body.items() {
+            var a = -1;
+            if x.k == _Tk.Name { for j in 0..m.params.len { if m.params.data[j] == x.s { a = j; } } }
+            if a >= 0 { _expand(in_[args.data[a]..args.data[a + 1] - 1], &mid, deep + 1); } else { mid.push(x); }
+            if mid.len > 200000 { break; }
+        }
+        for &x in mid.items() { x.line = t.line; x.first = false; if x.k == _Tk.Name && x.s == t.s { x.dull = true; } }
+        if mid.len > 0 { mid.data[0].first = t.first; }
+        _expand(mid.items(), out, deep + 1);
+        mid.free(); args.free();
+    }
+}
+fn glsl_among(list: str, w: str) -> bool {       // is w one of the words?
+    var i = 0;
+    while i < list.len { var j = i; while j < list.len && list[j] != ' ' { j++; } if list[i..j] == w { return true; } i = j + 1; }
+    return false;
+}
+fn _int_of(s: str) -> i32 {                      // decimal, 0x…, 0… (base eight)
+    var v = 0; let hex = s.len > 1 && (s[1] | 32) == 'x'; let oct = !hex && s.len > 1 && s[0] == '0';
+    for c in s[(hex ? 2 : 0)..] { v = v * (hex ? 16 : oct ? 8 : 10) + (is_digit(c) ? c - '0' : (c | 32) - 'a' + 10); }
+    return v;
+}
+var _e: []_Tok; var _ei: i32;                    // the condition of an #if
+fn _cond_unit(line: i32) -> i32 {
+    if _ei >= _e.len { _error(line, "#if", "the condition ends too early"); return 0; }
+    let t = _e[_ei]; _ei++;
+    if t.k == _Tk.Int { return _int_of(t.s); }
+    if t.op == '(' { let v = _cond(line, 0); if _ei >= _e.len || _e[_ei].op != ')' { _error(line, "#if", "')' is missing"); return 0; } _ei++; return v; }
+    if t.op == '!' { return _cond_unit(line) == 0 ? 1 : 0; } if t.op == '-' { return -_cond_unit(line); } if t.op == '+' { return _cond_unit(line); } if t.op == '~' { return ~_cond_unit(line); }
+    _error(line, t.s, t.k == _Tk.Name ? "unknown name in a condition" : "unexpected in a condition");
+    return 0;
+}
+const _LEVELS: []str = ["||", "&&", "|", "^", "&", "== !=", "< > <= >=", "<< >>", "+ -", "* / %"];
+fn _cond(line: i32, level: i32) -> i32 {
+    if level == 10 { return _cond_unit(line); }
+    var v = _cond(line, level + 1);
+    while !_bad && _ei < _e.len && _e[_ei].k == _Tk.Op {
+        let s = _e[_ei].s;
+        if !glsl_among(_LEVELS[level], s) { break; }
+        _ei++;
+        let w = _cond(line, level + 1);
+        if (s == "/" || s == "%") && w == 0 { _error(line, s, "divided by zero"); return 0; }
+        v = s == "||" ? (v != 0 || w != 0 ? 1 : 0) : s == "&&" ? (v != 0 && w != 0 ? 1 : 0) : s == "|" ? v | w : s == "^" ? v ^ w : s == "&" ? v & w : s == "==" ? (v == w ? 1 : 0) : s == "!=" ? (v != w ? 1 : 0)
+            : s == "<" ? (v < w ? 1 : 0) : s == ">" ? (v > w ? 1 : 0) : s == "<=" ? (v <= w ? 1 : 0) : s == ">=" ? (v >= w ? 1 : 0) : s == "<<" ? v << (w & 31) : s == ">>" ? v >> (w & 31) : s == "+" ? v + w : s == "-" ? v - w : s == "*" ? v * w : s == "/" ? (w == -1 ? -v : v / w) : w == -1 ? 0 : v % w;
+    }
+    return v;
+}
+struct _Cond { on: bool, was: bool, otherwise: bool }             // of an #if: is this part read, was one read before, has #else been
+fn _prepare(src: str) {                          // the whole text → _t
+    var raw: Vec<_Tok>; var ifs: Vec<_Cond>; var i = 0; var begun = false; var last = 1;
+    _words(src, &raw, 1);
+    while i < raw.len && !_bad {
+        var on = true; for &c in ifs.items() { if !c.on { on = false; } }
+        if !(raw.data[i].op == '#' && raw.data[i].first) {
+            let from = i; i++;
+            while i < raw.len && !(raw.data[i].op == '#' && raw.data[i].first) { i++; }
+            if on { _expand(raw.items()[from..i], &_t, 0); begun = true; }
+            continue;
+        }
+        let line = raw.data[i].line; i++; let from = i;
+        while i < raw.len && !raw.data[i].first { i++; }
+        let l = raw.items()[from..i];
+        if l.len == 0 { continue; }
+        let w = l[0].s; let rest = l[1..]; last = line;
+        if w == "ifdef" || w == "ifndef" { ifs.push(_Cond { on: on && rest.len > 0 && (_macro(rest[0].s) >= 0) == (w == "ifdef") }); ifs.last().was = ifs.last().on || !on; if on && rest.len == 0 { _error(line, w, "a name is missing"); } }
+        else if w == "if" { let v = on && _test(line, rest); ifs.push(_Cond { on: v, was: v || !on }); }
+        else if w == "elif" || w == "else" || w == "endif" {
+            if ifs.len == 0 { _error(line, w, "there is no #if before it"); break; }
+            let c = ifs.last();
+            if w == "endif" { ifs.len--; continue; }
+            if c.otherwise { _error(line, w, "comes after #else"); break; }
+            if w == "else" { c.otherwise = true; }
+            c.on = !c.was && (w == "else" || _test(line, rest)); if c.on { c.was = true; }
+        }
+        else if !on { continue; }
+        else if w == "define" { _definition(line, rest); }
+        else if w == "undef" { let k = rest.len > 0 ? _macro(rest[0].s) : -1; if k >= 0 { _undef(k); } }
+        else if w == "error" { var sb: StrBuf; for t in rest { if sb.len > 0 { sb.add(" "); } sb.add(t.s); } _error(line, "#error", sb.str()); sb.free(); }
+        else if w == "version" { if begun || rest.len != 1 || rest[0].s != "100" { _error(line, "#version", begun ? "must stand before everything else" : "only version 100 is known"); } }
+        else if w == "extension" { _extension(line, rest); }
+        else if w != "pragma" && w != "line" { _error(line, w, "unknown directive"); }
+        begun = true;
+    }
+    if ifs.len > 0 { _error(last, "#if", "#endif is missing"); }
+    raw.free(); ifs.free();
+}
+fn _test(line: i32, l: []_Tok) -> bool {         // the condition behind #if
+    var a: Vec<_Tok>; var b: Vec<_Tok>; var i = 0;
+    while i < l.len {
+        if l[i].s == "defined" {
+            let br = i + 1 < l.len && l[i + 1].op == '('; let k = i + (br ? 2 : 1);
+            if k >= l.len || br && (k + 1 >= l.len || l[k + 1].op != ')') { _error(line, "defined", "a name is missing"); break; }
+            a.push(_Tok { k: _Tk.Int, s: _macro(l[k].s) >= 0 ? "1" : "0", line: line }); i = k + (br ? 2 : 1);
+        } else { a.push(l[i]); i++; }
+    }
+    _expand(a.items(), &b, 0);
+    _e = b.items(); _ei = 0;
+    let v = _cond(line, 0);
+    if _ei < b.len { _error(line, b.data[_ei].s, "unexpected in a condition"); }
+    a.free(); b.free();
+    return v != 0;
+}
+fn _definition(line: i32, l: []_Tok) {
+    if l.len == 0 || l[0].k != _Tk.Name { _error(line, "#define", "a name is missing"); return; }
+    let name = l[0].s;
+    if str_starts(name, "GL_") || str_find(name, "__", 0) >= 0 { _error(line, name, "names like this one belong to the language"); return; }
+    let old = _macro(name); if old >= 0 { _undef(old); }
+    var m = _Macro { name: name }; var i = 1;
+    if l.len > 1 && l[1].op == '(' && l[1].s.ptr == name.ptr + name.len {       // no space between them
+        m.takes = true; i = 2;
+        while i < l.len && l[i].op != ')' { if l[i].k == _Tk.Name { m.params.push(l[i].s); } else if l[i].op != ',' { break; } i++; }
+        if i >= l.len || l[i].op != ')' { _error(line, name, "bad list of parameters"); return; }
+        i++;
+    }
+    for t in l[i..] { m.body.push(t); }
+    _macros.push(m);
+}
+fn _extension(line: i32, l: []_Tok) {            // #extension name : require
+    if l.len != 3 || l[1].op != ':' || !glsl_among("require enable warn disable", l[2].s) { _error(line, "#extension", "a name and one of require, enable, warn, disable are needed"); return; }
+    let on = l[2].s != "disable";
+    if l[0].s == "GL_OES_standard_derivatives" { if glsl_derivatives { _g.derivatives = on; } else if l[2].s == "require" { _error(line, l[0].s, "this extension must be asked for with getExtension first"); } }
+    else if l[0].s == "all" { if l[2].s == "require" || l[2].s == "enable" { _error(line, "all", "cannot be required"); } }
+    else if l[2].s == "require" { _error(line, l[0].s, "unknown extension"); }
+}
+var glsl_derivatives: bool;                      // did the page ask for OES_standard_derivatives?
+
+// ---- types ----------------------------------------------------------------------------------------------------------------------------------
+fn glsl_base(t: i32) -> i32 { return t >= Gt.Float && t <= Gt.Vec4 || t >= Gt.Mat2 && t <= Gt.Mat4 ? Gt.Float : t >= Gt.Int && t <= Gt.IVec4 ? Gt.Int : t >= Gt.Bool && t <= Gt.BVec4 ? Gt.Bool : t; }
+fn glsl_size(t: i32) -> i32 { return t >= Gt.Float && t <= Gt.BVec4 ? (t - 1 & 3) + 1 : 1; }                       // of a vector; 1 for the rest
+fn glsl_cols(t: i32) -> i32 { return t >= Gt.Mat2 && t <= Gt.Mat4 ? t - Gt.Mat2 + 2 : 0; }                           // of a matrix, or 0
+fn glsl_comps(g: *Glsl, t: i32, n: i32) -> i32 { let k = t >= Gt.Struct ? g.structs.at(t - Gt.Struct).comps : glsl_cols(t) > 0 ? glsl_cols(t) * glsl_cols(t) : glsl_size(t); return n > 0 ? k * n : k; }
+fn _vec(base: i32, n: i32) -> i32 { return base + n - 1; }
+fn _is_num(t: i32) -> bool { return t >= Gt.Float && t <= Gt.IVec4 || t >= Gt.Mat2 && t <= Gt.Mat4; }
+fn _name_of(t: i32, n: i32, sb: *StrBuf) { if t >= Gt.Struct { sb.add(_g.structs.at(t - Gt.Struct).name); } else { sb.add(GT_NAMES[t]); } if n > 0 { format(sb, "[", n, "]"); } }
+fn _of(x: *GX) -> str { var sb: StrBuf; _name_of(x.t, x.n, &sb); let s = _g.mem.dup(sb.str()); sb.free(); return s; }
+
+// ---- names -------------------------------------------------------------------------------------------------------------------------------------
+var _scope: Vec<*GSym>; var _level: i32; var _fp: bool; var _fn: *GFn; var _loops: i32; var _last_global: *GSym;
+fn _tk() -> *_Tok { return _t.at(_bad ? _t.len - 1 : _p); }
+fn _is(op: i32) -> bool { let t = _tk(); return t.k == _Tk.Op && t.op == op; }
+fn _word(w: str) -> bool { let t = _tk(); return t.k == _Tk.Name && t.s == w; }
+fn _accept(op: i32) -> bool { if _is(op) { _p++; return true; } return false; }
+fn _expect(op: i32, what: str) { if !_accept(op) { let t = _tk(); var sb: StrBuf; format(&sb, "syntax error, ", what, " expected"); _error(t.line, t.k == _Tk.End ? "end of the text" : t.s, sb.str()); sb.free(); } }
+fn _sym(name: str) -> *GSym { for var i = _scope.len - 1; i >= 0; i-- { if _scope.data[i].name == name { return _scope.data[i]; } } return null; }
+const _RESERVED = "asm class union enum typedef template this packed goto switch default inline noinline volatile public static extern external interface flat long short double half fixed unsigned superp input output hvec2 hvec3 hvec4 dvec2 dvec3 dvec4 fvec2 fvec3 fvec4 sampler1D sampler3D sampler1DShadow sampler2DShadow sampler2DRect sampler3DRect sampler2DRectShadow sizeof cast namespace using";
+const _KEYWORDS = "attribute const uniform varying break continue do for while if else in out inout float int void bool true false lowp mediump highp precision invariant discard return mat2 mat3 mat4 vec2 vec3 vec4 ivec2 ivec3 ivec4 bvec2 bvec3 bvec4 sampler2D samplerCube struct";
+fn _new_name() -> str {                          // of something that is declared now
+    let t = _tk();
+    if t.k != _Tk.Name || glsl_among(_KEYWORDS, t.s) { _error(t.line, t.k == _Tk.End ? "end of the text" : t.s, "syntax error, a name expected"); return ""; }
+    if glsl_among(_RESERVED, t.s) { _error(t.line, t.s, "reserved word"); }
+    if !_ours && (str_starts(t.s, "gl_") || str_starts(t.s, "webgl_") || str_starts(t.s, "_webgl_") || str_find(t.s, "__", 0) >= 0) { _error(t.line, t.s, "names like this one belong to the language"); }
+    if t.s.len > 256 { _error(t.line, t.s[0..20], "name too long"); }
+    _p++;
+    return t.s;
+}
+fn _declare(name: str, t: i32, n: i32, q: i32, line: i32) -> *GSym {
+    for var i = _scope.len - 1; i >= 0 && _scope.data[i].level == _level; i-- { if _scope.data[i].name == name { _error(line, name, "redefinition"); } }
+    let s = arena_new(&_g.mem, null as *GSym); s.name = name; s.t = t; s.n = n; s.q = q; s.line = line; s.level = _level;
+    _scope.push(s);
+    return s;
+}
+fn _leave_to(n: i32) { _scope.len = n; _level--; }
+fn _special(name: str, t: i32, n: i32) { let s = _declare(name, t, n, Gq.Special, 0); _global(s); }
+fn _global(s: *GSym) { if _last_global == null { _g.globals = s; } else { _last_global.next = s; } _last_global = s; }
+fn _limit(name: str, v: i32) { let s = _declare(name, Gt.Int, 0, Gq.Const, 0); s.init = _num(Gt.Int, v, 0); }
+fn _node(op: i32, line: i32) -> *GX { let x = arena_new(&_g.mem, null as *GX); x.op = op; x.line = line; _g.size++; if _g.size > 100000 { _error(line, "shader", "too complex"); } return x; }
+fn _num(t: i32, v: f64, line: i32) -> *GX { let x = _node(Go.Num, line); x.t = t; x.num = v; x.konst = true; return x; }
+
+// ---- functions of the language: name, result, arguments. g: float or any vector, all of them the same; f: float; v i b: a vector of floats, ints, bools, all as long
+// as each other; B: bool; M: a matrix; s c: a sampler; 2 3 4: vec2 …
+const GLSL_CALLS: []str = ["radians gg", "degrees gg", "sin gg", "cos gg", "tan gg", "asin gg", "acos gg", "atan gg", "atan ggg", "pow ggg", "exp gg", "log gg", "exp2 gg", "log2 gg", "sqrt gg", "inversesqrt gg", "abs gg", "sign gg", "floor gg", "ceil gg", "fract gg",
+    "mod ggg", "mod ggf", "min ggg", "min ggf", "max ggg", "max ggf", "clamp gggg", "clamp ggff", "mix gggg", "mix gggf", "step ggg", "step gfg", "smoothstep gggg", "smoothstep gffg", "length fg", "distance fgg", "dot fgg", "cross 333", "normalize gg", "faceforward gggg", "reflect ggg", "refract gggf", "matrixCompMult MMM",
+    "lessThan bvv", "lessThan bii", "lessThanEqual bvv", "lessThanEqual bii", "greaterThan bvv", "greaterThan bii", "greaterThanEqual bvv", "greaterThanEqual bii", "equal bvv", "equal bii", "equal bbb", "notEqual bvv", "notEqual bii", "notEqual bbb", "any Bb", "all Bb", "not bb",
+    "texture2D 4s2", "texture2D 4s2f", "texture2DProj 4s3", "texture2DProj 4s3f", "texture2DProj 4s4", "texture2DProj 4s4f", "textureCube 4c3", "textureCube 4c3f", "texture2DLod 4s2f", "texture2DProjLod 4s3f", "texture2DProjLod 4s4f", "textureCubeLod 4c3f",
+    "dFdx gg", "dFdy gg", "fwidth gg", "_high If", "_make fIf", "_int II", "_mode Is", "_place Is", "_modeC Ic", "_placeC Ic", "_whole If"];
+fn _fits_call(sig: str, args: *GX) -> i32 {      // the type of the result, or -1
+    var g = 0; var n = 0; var m = 0; var x = args;
+    for c in sig[1..] {
+        if x == null || x.n > 0 { return -1; }
+        let t = x.t; let base = glsl_base(t); let size = glsl_size(t); let mat = glsl_cols(t) > 0;
+        match c {
+            'g' => { if base != Gt.Float || mat || g != 0 && g != t { return -1; } g = t; }
+            'f' => { if t != Gt.Float { return -1; } }
+            'v', 'i', 'b' => { if base != (c == 'v' ? Gt.Float : c == 'i' ? Gt.Int : Gt.Bool) || mat || size < 2 || n != 0 && n != size { return -1; } n = size; }
+            'M' => { if !mat || m != 0 && m != t { return -1; } m = t; }
+            's' => { if t != Gt.Sampler2D { return -1; } } 'c' => { if t != Gt.SamplerCube { return -1; } }
+            'I' => { if t != Gt.Int { return -1; } }
+            else => { if t != Gt.Float + (c - '1') { return -1; } }
+        }
+        x = x.next;
+    }
+    if x != null { return -1; }
+    let r = sig[0];
+    return r == 'g' ? g : r == 'f' ? Gt.Float : r == 'b' ? _vec(Gt.Bool, n) : r == 'B' ? Gt.Bool : r == 'M' ? m : r == 'I' ? Gt.Int : Gt.Float + (r - '1');
+}
+fn _call(name: str, args: *GX, line: i32) -> *GX {
+    let x = _node(Go.Call, line); x.a = args; x.konst = true;
+    for var a = args; a != null; a = a.next { if !a.konst { x.konst = false; } }
+    var known = false;
+    for var f = _g.fns; f != null; f = f.next {  // the page's own
+        if f.name != name { continue; }
+        known = true;
+        var p = f.params; var a = args;
+        while p != null && a != null && p.t == a.t && p.n == a.n { p = p.next; a = a.next; }
+        if p != null || a != null { continue; }
+        p = f.params; a = args;
+        while p != null { if p.q == Gq.Out || p.q == Gq.InOut { _lvalue(a); } p = p.next; a = a.next; }
+        x.fun = f; x.t = f.t; x.n = f.n; x.konst = false; f.calls++;
+        return x;
+    }
+    for i, s in GLSL_CALLS {
+        let k = str_find_char(s, ' ', 0);
+        if s[0..k] != name || s[0] == '_' && !_ours { continue; }
+        known = true;
+        let t = _fits_call(s[k + 1..], args);
+        if t < 0 { continue; }
+        if str_starts(name, "texture") {
+            if str_ends(name, "Lod") ? _g.stage == 1 && !_ours : _g.stage == 0 && s[s.len - 1] == 'f' { continue; }
+            x.konst = false;
+        }
+        if name == "dFdx" || name == "dFdy" || name == "fwidth" { if !_g.derivatives { _error(line, name, "needs #extension GL_OES_standard_derivatives : enable"); } x.konst = false; }
+        x.k = i; x.t = t;
+        return x;
+    }
+    var sb: StrBuf; sb.add(known ? "no function of this name takes (" : "no such function (");
+    for var a = args; a != null; a = a.next { _name_of(a.t, a.n, &sb); if a.next != null { sb.add(", "); } }
+    sb.add(")"); _error(line, name, sb.str()); sb.free();
+    return x;
+}
+fn _lvalue(x: *GX) -> bool {                     // may something be written there?
+    match x.op {
+        Go.Var => {
+            let s = x.sym; s.written = true;
+            if s.fixed { _error(x.line, s.name, "the counter of a loop can't be changed inside it"); return false; }
+            let sealed = s.q == Gq.Const || s.q == Gq.Attribute || s.q == Gq.Uniform || s.q == Gq.Varying && _g.stage == 1 || s.q == Gq.Special && !glsl_among("gl_Position gl_PointSize gl_FragColor gl_FragData", s.name);
+            if sealed { _error(x.line, s.name, s.q == Gq.Const ? "can't modify a const" : s.q == Gq.Attribute ? "can't modify an attribute" : s.q == Gq.Uniform ? "can't modify a uniform" : "can't modify this, it can only be read"); }
+            return !sealed;
+        }
+        Go.Field, Go.Index => return _lvalue(x.a),
+        Go.Swizzle => {
+            let n = x.k >> 8;
+            for i in 0..n { for j in 0..i { if (x.k >> i * 2 & 3) == (x.k >> j * 2 & 3) { _error(x.line, "=", "a component named twice can't be written"); return false; } } }
+            return _lvalue(x.a);
+        }
+        else => { _error(x.line, "=", "this can't be written to"); return false; }
+    }
+}
+
+// ---- expressions ----------------------------------------------------------------------------------------------------------------------------------
+const _MAKERS: []str = ["", "float", "vec2", "vec3", "vec4", "int", "ivec2", "ivec3", "ivec4", "bool", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4"];
+fn _primary() -> *GX {
+    let t = *_tk();
+    if t.k == _Tk.Int { _p++; return _num(Gt.Int, _int_of(t.s), t.line); }
+    if t.k == _Tk.Float { _p++; var used = 0; return _num(Gt.Float, str_to_f64(t.s, &used), t.line); }
+    if _accept('(') { let x = _comma(); _expect(')', "')'"); return x; }
+    if t.k != _Tk.Name { _error(t.line, t.k == _Tk.End ? "end of the text" : t.s, "syntax error"); return _num(Gt.Float, 0, t.line); }
+    if t.s == "true" || t.s == "false" { _p++; return _num(Gt.Bool, t.s == "true" ? 1 : 0, t.line); }
+    var make = 0;
+    for i, w in _MAKERS { if i > 0 && w == t.s { make = i; } }
+    if make == 0 && _p + 1 < _t.len && _t.data[_p + 1].op == '(' { let s = _sym(t.s); if s == null { for i in 0.._g.structs.len { if _g.structs.at(i).name == t.s { make = Gt.Struct + i; } } } }
+    if make > 0 { _p++; _expect('(', "'('"); return _make(make, _arguments(), t.line); }
+    if _p + 1 < _t.len && _t.data[_p + 1].op == '(' { _p += 2; return _call(t.s, _arguments(), t.line); }
+    let s = _sym(t.s);
+    if s == null {
+        if glsl_among(_RESERVED, t.s) || glsl_among(_KEYWORDS, t.s) { _error(t.line, t.s, "syntax error"); } else { _error(t.line, t.s, "undeclared identifier"); }
+        return _num(Gt.Float, 0, t.line);
+    }
+    _p++;
+    s.used = true;
+    let x = _node(Go.Var, t.line); x.sym = s; x.t = s.t; x.n = s.n; x.konst = s.q == Gq.Const;
+    return x;
+}
+fn _arguments() -> *GX {                         // up to and with ')'
+    if _accept(')') { return null; }
+    if _word("void") && _p + 1 < _t.len && _t.data[_p + 1].op == ')' { _p += 2; return null; }
+    let first = _assign(); var last = first;
+    while _accept(',') { last.next = _assign(); last = last.next; }
+    _expect(')', "')'");
+    return first;
+}
+fn _make(t: i32, args: *GX, line: i32) -> *GX {  // vec3(…), a struct
+    let x = _node(Go.Make, line); x.t = t; x.a = args; x.konst = true;
+    var have = 0; var count = 0; var mats = false; var last = 0; let want = glsl_comps(_g, t, 0);
+    for var a = args; a != null; a = a.next { if !a.konst { x.konst = false; } count++; }
+    if t >= Gt.Struct {
+        var f = _g.structs.at(t - Gt.Struct).fields; var a = args;
+        while f != null && a != null && f.t == a.t && f.n == a.n { f = f.next; a = a.next; }
+        if f != null || a != null { _error(line, "constructor", "the arguments don't fit the fields of the structure"); }
+        return x;
+    }
+    if count == 0 { _error(line, "constructor", "needs an argument"); return x; }
+    for var a = args; a != null; a = a.next {
+        if a.n > 0 || a.t >= Gt.Sampler2D || a.t == Gt.Void { _error(line, "constructor", "can't be made from this"); return x; }
+        if have >= want && have > 0 { _error(line, "constructor", "too many arguments"); return x; }
+        if glsl_cols(a.t) > 0 { mats = true; }
+        last = glsl_comps(_g, a.t, 0); have += last;
+    }
+    if mats && glsl_cols(t) > 0 && count > 1 { _error(line, "constructor", "a matrix can be made from one matrix only"); }
+    if count == 1 && (last == 1 || glsl_cols(t) > 0 && mats) { return x; }
+    if have < want { _error(line, "constructor", "not enough data"); }
+    if want == 1 && count > 1 { _error(line, "constructor", "too many arguments"); }
+    return x;
+}
+fn _field(x: *GX) -> *GX {                       // behind the '.'
+    let t = *_tk();
+    if t.k != _Tk.Name { _error(t.line, t.s, "syntax error, a field expected"); return x; }
+    _p++;
+    if x.n == 0 && x.t >= Gt.Struct {
+        var k = 0;
+        for var f = _g.structs.at(x.t - Gt.Struct).fields; f != null; f = f.next { if f.name == t.s { let y = _node(Go.Field, t.line); y.a = x; y.k = k; y.t = f.t; y.n = f.n; y.konst = x.konst; return y; } k++; }
+        _error(t.line, t.s, "no such field in the structure"); return x;
+    }
+    let size = glsl_size(x.t);
+    if x.n > 0 || size < 2 { _error(t.line, t.s, "this has no fields"); return x; }
+    let y = _node(Go.Swizzle, t.line); var set = "";
+    for w in ["xyzw", "rgba", "stpq"] { if str_find_char(w, t.s[0], 0) >= 0 { set = w; } }
+    if t.s.len > 4 || set.len == 0 { _error(t.line, t.s, "no such component"); return x; }
+    for i, c in t.s { let k = str_find_char(set, c, 0); if k < 0 || k >= size { _error(t.line, t.s, "no such component"); return x; } y.k |= k << i * 2; }
+    y.k |= t.s.len << 8; y.a = x; y.t = _vec(glsl_base(x.t), t.s.len); y.konst = x.konst;
+    return y;
+}
+fn _index(x: *GX) -> *GX {                       // behind the '['
+    let i = _comma(); let y = _node(Go.Index, x.line); let cols = glsl_cols(x.t);
+    _expect(']', "']'");
+    y.a = x; y.b = i; y.konst = x.konst && i.konst;
+    if i.t != Gt.Int || i.n > 0 { _error(x.line, "[]", "an index must be an int"); }
+    let most = x.n > 0 ? x.n : cols > 0 ? cols : glsl_size(x.t);
+    if x.n > 0 { y.t = x.t; } else if cols > 0 { y.t = _vec(Gt.Float, cols); } else if most > 1 { y.t = glsl_base(x.t); } else { _error(x.line, "[]", "this is no array, vector or matrix"); }
+    if i.konst && !_bad { let v = glsl_int(i); if v < 0 || v >= most { _error(x.line, "[]", "index out of range"); } }
+    return y;
+}
+fn glsl_int(x: *GX) -> i32 {                     // the value of a constant int; what is too hard is 0
+    match x.op {
+        Go.Num => return x.num as i32,
+        Go.Var => return x.sym.init != null ? glsl_int(x.sym.init) : 0,
+        Go.Neg => return -glsl_int(x.a), Go.Plus => return glsl_int(x.a),
+        Go.Add => return glsl_int(x.a) + glsl_int(x.b), Go.Sub => return glsl_int(x.a) - glsl_int(x.b), Go.Mul => return glsl_int(x.a) * glsl_int(x.b),
+        Go.Div => { let d = glsl_int(x.b); return d == 0 ? 0 : d == -1 ? -glsl_int(x.a) : glsl_int(x.a) / d; }
+        Go.Make => { let a = x.a; if a.op == Go.Num { return a.num as i32; } return glsl_base(a.t) == Gt.Int ? glsl_int(a) : 0; }
+        else => return 0,
+    }
+}
+fn _postfix() -> *GX {
+    var x = _primary();
+    while !_bad {
+        let line = _tk().line;
+        if _accept('[') { x = _index(x); }
+        else if _accept('.') { x = _field(x); }
+        else if _is('+' | '+' << 8) || _is('-' | '-' << 8) { let y = _node(Go.Post, line); y.k = _is('+' | '+' << 8) ? 1 : -1; _p++; y.a = x; y.t = x.t; _step(x); x = y; }
+        else { break; }
+    }
+    return x;
+}
+fn _step(x: *GX) { _lvalue(x); if !_is_num(x.t) || x.n > 0 { _error(x.line, "++", "works only with numbers"); } }
+fn _unary() -> *GX {
+    let t = *_tk();
+    if t.k != _Tk.Op { return _postfix(); }
+    if _accept('+' | '+' << 8) || _accept('-' | '-' << 8) { let y = _node(Go.Pre, t.line); y.k = (t.op & 255) == '+' ? 1 : -1; let x = _unary(); y.a = x; y.t = x.t; _step(x); return y; }
+    let op = t.op == '-' ? Go.Neg : t.op == '+' ? Go.Plus : t.op == '!' ? Go.Not : t.op == '~' ? Go.BNot : -1;
+    if op < 0 { return _postfix(); }
+    if op == Go.BNot && !_ours { _error(t.line, "~", "reserved operator"); }
+    _p++;
+    let y = _node(op, t.line); let x = _unary(); y.a = x; y.t = x.t; y.konst = x.konst;
+    if x.n > 0 || (op == Go.Not ? x.t != Gt.Bool : op == Go.BNot ? x.t != Gt.Int : !_is_num(x.t)) { _error(t.line, t.s, "wrong type of operand"); }
+    return y;
+}
+fn _binary_op(level: *i32) -> i32 {              // the operator here and how strongly it binds, or -1
+    let t = _tk(); var o = -1; var l = 0;
+    if t.k != _Tk.Op { return -1; }
+    match t.op {
+        '|' | '|' << 8 => { o = Go.Or; } '^' | '^' << 8 => { o = Go.Xor; l = 1; } '&' | '&' << 8 => { o = Go.And; l = 2; }
+        '|' => { o = Go.BOr; l = 3; } '^' => { o = Go.BXor; l = 4; } '&' => { o = Go.BAnd; l = 5; }
+        '=' | '=' << 8 => { o = Go.Eq; l = 6; } '!' | '=' << 8 => { o = Go.Ne; l = 6; }
+        '<' => { o = Go.Lt; l = 7; } '>' => { o = Go.Gt; l = 7; } '<' | '=' << 8 => { o = Go.Le; l = 7; } '>' | '=' << 8 => { o = Go.Ge; l = 7; }
+        '<' | '<' << 8 => { o = Go.Shl; l = 8; } '>' | '>' << 8 => { o = Go.Shr; l = 8; }
+        '+' => { o = Go.Add; l = 9; } '-' => { o = Go.Sub; l = 9; } '*' => { o = Go.Mul; l = 10; } '/' => { o = Go.Div; l = 10; } '%' => { o = Go.Rem; l = 10; }
+        else => {}
+    }
+    *level = l;
+    return o;
+}
+var _depth: i32;
+fn _binary(least: i32) -> *GX {
+    var x = _unary(); var n = 0; var level = 0;
+    loop {
+        let op = _bad ? -1 : _binary_op(&level);
+        if op < 0 || level < least { return x; }
+        let t = *_tk(); _p++; n++;
+        if n > 300 { _error(t.line, t.s, "expression too long"); }
+        x = _combine(op, x, _binary(level + 1), t.line, t.s);
+    }
+}
+fn _combine(op: i32, a: *GX, b: *GX, line: i32, s: str) -> *GX {
+    let x = _node(op, line); x.a = a; x.b = b; x.konst = a.konst && b.konst;
+    var ok = a.n == 0 && b.n == 0;
+    match op {
+        Go.Or, Go.Xor, Go.And => { ok = ok && a.t == Gt.Bool && b.t == Gt.Bool; x.t = Gt.Bool; }
+        Go.Eq, Go.Ne => { ok = ok && a.t == b.t && a.t != Gt.Void && a.t != Gt.Sampler2D && a.t != Gt.SamplerCube; x.t = Gt.Bool; }
+        Go.Lt, Go.Gt, Go.Le, Go.Ge => { ok = ok && a.t == b.t && (a.t == Gt.Int || a.t == Gt.Float); x.t = Gt.Bool; }
+        Go.Mul, Go.Div, Go.Add, Go.Sub => { x.t = _product(op, a.t, b.t); ok = ok && x.t > 0; }
+        else => { if !_ours { _error(line, s, "reserved operator"); } ok = ok && a.t == Gt.Int && b.t == Gt.Int; x.t = Gt.Int; }
+    }
+    if !ok { var sb: StrBuf; format(&sb, "wrong types of operands, no operation '", s, "' takes '", _of(a), "' and '", _of(b), "'"); _error(line, s, sb.str()); sb.free(); x.t = max(x.t, Gt.Float); }
+    return x;
+}
+fn _product(op: i32, a: i32, b: i32) -> i32 {
+    if !_is_num(a) || !_is_num(b) || glsl_base(a) != glsl_base(b) { return 0; }
+    if a == b { return a; }
+    if glsl_comps(_g, a, 0) == 1 { return b; } if glsl_comps(_g, b, 0) == 1 { return a; }
+    if op == Go.Mul && glsl_cols(a) > 0 && glsl_size(b) == glsl_cols(a) { return b; }
+    if op == Go.Mul && glsl_cols(b) > 0 && glsl_size(a) == glsl_cols(b) { return a; }
+    return 0;
+}
+fn _assign() -> *GX {
+    _depth++;
+    if _depth > 100 { _error(_tk().line, _tk().s, "too deeply nested"); }
+    let a = _binary(0); let t = *_tk(); var r = a;
+    if t.k == _Tk.Op && t.op == '?' {
+        _p++;
+        let x = _node(Go.Pick, t.line); x.a = a; x.b = _comma(); _expect(':', "':'"); x.c = _assign();
+        x.t = x.b.t; x.konst = a.konst && x.b.konst && x.c.konst;
+        if a.t != Gt.Bool || a.n > 0 || x.b.t != x.c.t || x.b.n > 0 || x.c.n > 0 || x.t == Gt.Void || x.t == Gt.Sampler2D || x.t == Gt.SamplerCube { _error(t.line, "?:", "a bool and two values of the same type are needed"); }
+        r = x;
+    }
+    else if t.k == _Tk.Op && (t.op == '=' || t.op >> 8 == '=' && str_find_char("+-*/%&|^", t.op & 255, 0) >= 0) {
+        _p++;
+        _lvalue(a);
+        let x = _node(Go.Set, t.line); x.a = a; x.b = _assign(); x.t = a.t; x.n = a.n; let c = t.op & 255;
+        x.k = c == '=' ? 0 : c == '+' ? Go.Add : c == '-' ? Go.Sub : c == '*' ? Go.Mul : c == '/' ? Go.Div : c == '%' ? Go.Rem : c == '&' ? Go.BAnd : c == '|' ? Go.BOr : Go.BXor;
+        if x.k == 0 { if a.t != x.b.t || a.n != x.b.n { var sb: StrBuf; format(&sb, "can't convert from '", _of(x.b), "' to '", _of(a), "'"); _error(t.line, "=", sb.str()); sb.free(); } _copies(a.t, a.n, t.line); }
+        else { let y = _combine(x.k, a, x.b, t.line, t.s); if y.t != a.t { _error(t.line, t.s, "the result has another type"); } }
+        r = x;
+    }
+    _depth--;
+    return r;
+}
+fn _copies(t: i32, n: i32, line: i32) {          // can it be assigned as a whole?
+    if n > 0 { _error(line, "=", "arrays can't be assigned"); return; }
+    if t == Gt.Sampler2D || t == Gt.SamplerCube || t == Gt.Void { _error(line, "=", "this can't be assigned"); return; }
+    if t >= Gt.Struct { for var f = _g.structs.at(t - Gt.Struct).fields; f != null; f = f.next { _copies(f.t, f.n, line); } }
+}
+fn _comma() -> *GX {
+    var x = _assign();
+    while _is(',') { let y = _node(Go.Comma, _tk().line); _p++; y.a = x; y.b = _assign(); y.t = y.b.t; y.n = y.b.n; x = y; }
+    return x;
+}
+
+// ---- declarations and statements ---------------------------------------------------------------------------------------------------------------------
+fn _precision() -> bool { let t = _tk(); if t.k == _Tk.Name && glsl_among("lowp mediump highp", t.s) { _p++; return true; } return false; }
+fn _type(t: *i32) -> bool {                      // a type, with its precision; false: none here
+    let exact = _precision(); let k = _tk();
+    if k.k != _Tk.Name { return false; }
+    if k.s == "struct" { _p++; *t = _struct(); return !_bad; }
+    for i, w in GT_NAMES {
+        if w != k.s { continue; }
+        _p++; *t = i;
+        if glsl_base(i) == Gt.Float && _g.stage == 1 && !_fp && !exact && !_ours { _error(k.line, w, "no precision was given for float: a line like 'precision mediump float;' is needed"); }
+        return true;
+    }
+    if _sym(k.s) == null { for var i = _g.structs.len - 1; i >= 0; i-- { if _g.structs.at(i).name == k.s { _p++; *t = Gt.Struct + i; return true; } } }
+    return false;
+}
+fn _array(line: i32) -> i32 {                    // [n] behind a name, or 0
+    if !_accept('[') { return 0; }
+    let x = _binary(0); _expect(']', "']'");
+    if _bad { return 0; }
+    if !x.konst || x.t != Gt.Int { _error(line, "[]", "the size of an array must be a constant int"); return 0; }
+    let n = glsl_int(x);
+    if n <= 0 { _error(line, "[]", "the size of an array must be more than 0"); } if n > 4096 { _error(line, "[]", "array too large"); }
+    return n;
+}
+fn _struct() -> i32 {
+    var s = GStruct {}; let line = _tk().line; var last: *GSym = null;
+    if !_is('{') { s.name = _new_name(); } else { s.name = "(a structure without name)"; }
+    _expect('{', "'{'");
+    while !_bad && !_accept('}') {
+        var t = 0; let at = _tk().line;
+        if !_type(&t) || t == Gt.Void { _error(at, _tk().s, "a type expected"); return 0; }
+        loop {
+            let name = _new_name(); let n = _array(at);
+            for var f = s.fields; f != null; f = f.next { if f.name == name { _error(at, name, "two fields of this name"); } }
+            let f = arena_new(&_g.mem, null as *GSym); f.name = name; f.t = t; f.n = n;
+            if last == null { s.fields = f; } else { last.next = f; } last = f;
+            s.comps += _bad ? 0 : glsl_comps(_g, t, n);
+            if !_accept(',') { break; }
+        }
+        _expect(';', "';'");
+    }
+    if s.fields == null { _error(line, "struct", "needs a field"); } if s.comps > 16384 { _error(line, "struct", "too large"); }
+    _g.structs.push(s);
+    return Gt.Struct + _g.structs.len - 1;
+}
+fn _stm(op: i32) -> *GStm { let s = arena_new(&_g.mem, null as *GStm); s.op = op; s.line = _tk().line; return s; }
+fn _holds(t: i32, what: i32) -> bool {           // a sampler (0), an int or bool (1) somewhere in this type
+    if t >= Gt.Struct { for var f = _g.structs.at(t - Gt.Struct).fields; f != null; f = f.next { if _holds(f.t, what) || what == 1 && f.n > 0 { return true; } } return false; }
+    return what == 0 ? t == Gt.Sampler2D || t == Gt.SamplerCube : glsl_base(t) != Gt.Float;
+}
+// q type name [n] = value, … ;   Outside of functions (_level 0) and inside
+fn _variables(q: i32, t: i32, line: i32) -> *GStm {
+    var first: *GStm = null; var last: *GStm = null;
+    if t == Gt.Void { _error(line, "void", "nothing can have this type"); }
+    if _accept(';') { return null; }
+    loop {
+        let at = _tk().line; let name = _new_name(); let n = _array(at); var x: *GX = null;
+        if _bad { return null; }
+        if _accept('=') {
+            x = _assign();
+            if q != Gq.None && q != Gq.Const { _error(at, name, "can't have a value here"); }
+            if x.t != t || x.n != n || n > 0 { var sb: StrBuf; sb.add("can't convert from '"); _name_of(x.t, x.n, &sb); sb.add("' to '"); _name_of(t, n, &sb); sb.add("'"); _error(at, "=", sb.str()); sb.free(); } else { _copies(t, n, at); }
+            if (q == Gq.Const || _level == 0) && !x.konst && !_bad { _error(at, name, "the value must be constant"); }
+        }
+        else if q == Gq.Const { _error(at, name, "a const needs a value"); }
+        if q != Gq.Uniform && _holds(t, 0) { _error(at, name, "samplers must be uniform"); }
+        if (q == Gq.Attribute || q == Gq.Varying) && (t >= Gt.Struct || _holds(t, 1)) { _error(at, name, "must be made of floats"); }
+        if q == Gq.Attribute && n > 0 { _error(at, name, "an attribute can't be an array"); }
+        let s = _declare(name, t, n, q, at); s.init = x;
+        if _level == 0 { _global(s); }
+        else { let d = _stm(Gs.Decl); d.sym = s; d.line = at; if last == null { first = d; } else { last.next = d; } last = d; }
+        if !_accept(',') { break; }
+    }
+    _expect(';', "';'");
+    return first;
+}
+fn _is_type_here() -> bool {                     // does a declaration begin?
+    let t = _tk();
+    if t.k != _Tk.Name { return false; }
+    if glsl_among("const lowp mediump highp struct attribute uniform varying invariant", t.s) { return true; }
+    let next = _p + 1 < _t.len ? _t.data[_p + 1].op : 0;
+    if next == '(' { return false; }
+    for w in GT_NAMES { if w == t.s { return true; } }
+    if _sym(t.s) == null { for &s in _g.structs.items() { if s.name == t.s { return true; } } }
+    return false;
+}
+fn _local() -> *GStm {
+    let line = _tk().line; var q = Gq.None as i32; var t = 0;
+    if _word("const") { _p++; q = Gq.Const; }
+    else if _word("attribute") || _word("uniform") || _word("varying") || _word("invariant") { _error(line, _tk().s, "only outside of functions"); return null; }
+    if !_type(&t) { _error(line, _tk().s, "syntax error, a type expected"); return null; }
+    return _variables(q, t, line);
+}
+fn _condition() -> *GX { _expect('(', "'('"); let x = _comma(); _expect(')', "')'"); if x.t != Gt.Bool || x.n > 0 { _error(x.line, "if", "a bool expected"); } return x; }
+fn _scoped() -> *GStm { let n = _scope.len; _level++; let s = _statement(); _leave_to(n); return s; }
+fn _statement() -> *GStm {                       // one, or a list from a declaration
+    let t = *_tk();
+    if _bad { return null; }
+    _depth++;
+    if _depth > 100 { _error(t.line, t.s, "too deeply nested"); }
+    var s: *GStm = null;
+    if _is('{') { s = _stm(Gs.Block); let n = _scope.len; _level++; s.b = _block(); _leave_to(n); }
+    else if _accept(';') {}
+    else if _is_type_here() { s = _local(); }
+    else if t.k == _Tk.Name && _word("if") {
+        _p++; s = _stm(Gs.If); s.x = _condition(); s.a = _scoped();
+        if _word("else") { _p++; s.b = _scoped(); }
+    }
+    else if _word("for") { s = _for(); }
+    else if _word("while") || _word("do") { _error(t.line, t.s, "loops of this kind are not allowed in WebGL"); }
+    else if _word("break") || _word("continue") { s = _stm(t.s == "break" ? Gs.Break : Gs.Continue); _p++; if _loops == 0 { _error(t.line, t.s, "only inside of a loop"); } _expect(';', "';'"); }
+    else if _word("discard") { s = _stm(Gs.Discard); _p++; if _g.stage == 0 { _error(t.line, t.s, "only in a fragment shader"); } _expect(';', "';'"); }
+    else if _word("return") {
+        s = _stm(Gs.Return); _p++;
+        if !_is(';') { s.x = _comma(); if _fn.t == Gt.Void { _error(t.line, t.s, "a void function returns no value"); } else if s.x.t != _fn.t || s.x.n > 0 { _error(t.line, t.s, "the value has another type than the function"); } }
+        else if _fn.t != Gt.Void { _error(t.line, t.s, "the function must return a value"); }
+        _expect(';', "';'");
+    }
+    else if t.k == _Tk.Name && glsl_among("else switch case default goto", t.s) { _error(t.line, t.s, "syntax error"); }
+    else { s = _stm(Gs.Expr); s.x = _comma(); _expect(';', "';'"); }
+    _depth--;
+    return s;
+}
+fn _block() -> *GStm {
+    var first: *GStm = null; var last: *GStm = null;
+    _expect('{', "'{'");
+    while !_bad && !_accept('}') {
+        if _tk().k == _Tk.End { _expect('}', "'}'"); break; }
+        var s = _statement();
+        while s != null { if last == null { first = s; } else { last.next = s; } last = s; s = s.next; }
+    }
+    return first;
+}
+// for (int i = constant; i < constant; i++): only this kind is allowed, so every loop ends
+fn _for() -> *GStm {
+    let s = _stm(Gs.For); let line = s.line; let n = _scope.len;
+    _p++; _level++; _expect('(', "'('");
+    if _accept(';') || !_is_type_here() { _error(line, "for", "the first part must declare the counter of the loop"); return s; }
+    s.a = _local();
+    if _bad { return s; }
+    let i = s.a == null ? null as *GSym : s.a.sym;
+    if i == null || s.a.next != null || i.t != Gt.Int && i.t != Gt.Float || i.n > 0 || i.q == Gq.Const { _error(line, "for", "the loop needs one counter, an int or a float"); return s; }
+    if i.init == null || !i.init.konst { _error(line, i.name, "the counter must begin with a constant"); return s; }
+    if _is(';') { _error(line, "for", "the condition is missing"); return s; }
+    s.x = _comma(); _expect(';', "';'");
+    if !(s.x.op >= Go.Lt && s.x.op <= Go.Ne) || s.x.a.op != Go.Var || s.x.a.sym != i || !s.x.b.konst { _error(line, "for", "the condition must compare the counter with a constant"); return s; }
+    if _is(')') { _error(line, "for", "the counter must change after each round"); return s; }
+    s.y = _comma(); _expect(')', "')'");
+    let y = s.y; let fine = (y.op == Go.Pre || y.op == Go.Post) && y.a.op == Go.Var && y.a.sym == i || y.op == Go.Set && (y.k == Go.Add || y.k == Go.Sub) && y.a.op == Go.Var && y.a.sym == i && y.b.konst;
+    if !fine { _error(line, "for", "the counter may only change by a constant: i++, i--, i += c, i -= c"); return s; }
+    i.fixed = true; _loops++;
+    s.b = _scoped();
+    _loops--; _leave_to(n);
+    return s;
+}
+
+// ---- the whole text ------------------------------------------------------------------------------------------------------------------------------------
+fn _params(f: *GFn) {
+    var last: *GSym = null;
+    if _word("void") && _p + 1 < _t.len && _t.data[_p + 1].op == ')' { _p++; }
+    while !_bad && !_accept(')') {
+        let line = _tk().line; var q = Gq.In as i32; var fixed = false; var t = 0; var name = "";
+        if _word("const") { _p++; fixed = true; }
+        if _word("in") { _p++; } else if _word("out") { _p++; q = Gq.Out; } else if _word("inout") { _p++; q = Gq.InOut; }
+        if !_type(&t) || t == Gt.Void { _error(line, _tk().s, "syntax error, a type expected"); return; }
+        if fixed && q != Gq.In { _error(line, "const", "goes only with in"); }
+        if _holds(t, 0) && q != Gq.In { _error(line, GT_NAMES[t], "a sampler can only be given in"); }
+        if _tk().k == _Tk.Name { name = _new_name(); }
+        let n = _array(line); let s = arena_new(&_g.mem, null as *GSym);
+        s.name = name; s.t = t; s.n = n; s.q = q; s.line = line; s.fixed = fixed || _holds(t, 0);
+        if last == null { f.params = s; } else { last.next = s; } last = s; f.np++;
+        if !_is(')') { _expect(',', "',' or ')'"); }
+    }
+}
+fn _same(a: *GFn, b: *GFn) -> bool { var p = a.params; var q = b.params; while p != null && q != null && p.t == q.t && p.n == q.n { p = p.next; q = q.next; } return p == null && q == null; }
+fn _function(t: i32, name: str, line: i32) {
+    let f = arena_new(&_g.mem, null as *GFn); f.name = name; f.t = t; f.line = line; f.ours = _ours;
+    if _level > 0 { _error(line, name, "a function inside a function"); }
+    if _holds(t, 0) { _error(line, name, "a function can't return a sampler"); }
+    _params(f);
+    if _bad { return; }
+    if !_ours { for s in GLSL_CALLS { let k = str_find_char(s, ' ', 0); if s[0] != '_' && s[0..k] == name { _error(line, name, "functions of the language can't be defined again"); return; } } }
+    for &s in _g.structs.items() { if s.name == name { _error(line, name, "redefinition"); } }
+    var old = _g.fns; while old != null && !(old.name == name && _same(old, f)) { old = old.next; }
+    if old != null {
+        if old.t != t { _error(line, name, "declared before with another result"); }
+        var p = old.params; var q = f.params; while p != null { if p.q != q.q { _error(line, name, "declared before with other parameters"); } p = p.next; q = q.next; }
+    }
+    let here = _sym(name); if here != null && here.q != Gq.Special { _error(line, name, "redefinition"); }
+    if _accept(';') { if old == null { f.next = _g.fns; _g.fns = f; } return; }
+    if old != null { if old.body != null || old.busy > 0 { _error(line, name, "this function has a body already"); return; } old.params = f.params; } else { f.next = _g.fns; _g.fns = f; old = f; }
+    if name == "main" { if f.np > 0 || t != Gt.Void { _error(line, name, "must be void main()"); } _g.main = old; }
+    let n = _scope.len; let size = _g.size;
+    _level++;
+    for var p = old.params; p != null; p = p.next {
+        if p.name.len == 0 { continue; }
+        for var i = _scope.len - 1; i >= n; i-- { if _scope.data[i].name == p.name { _error(line, p.name, "redefinition"); } }
+        p.level = _level; _scope.push(p);
+    }
+    _fn = old; old.busy = 1;
+    if !_is('{') { _expect('{', "'{'"); }
+    let empty = arena_new(&_g.mem, null as *GStm); empty.op = Gs.Block; empty.b = _block();
+    old.body = empty; old.size = _g.size - size; old.busy = 0;
+    _leave_to(n); _fn = null;
+}
+fn _top() {                                      // one declaration outside of functions
+    let line = _tk().line; var q = Gq.None as i32; var t = 0;
+    if _accept(';') { return; }
+    if _word("precision") {
+        _p++;
+        if !_precision() { _error(line, "precision", "lowp, mediump or highp expected"); return; }
+        if _word("float") { _fp = true; } else if !_word("int") && !_word("sampler2D") && !_word("samplerCube") { _error(line, _tk().s, "this has no precision"); }
+        _p++; _expect(';', "';'");
+        return;
+    }
+    if _word("invariant") {
+        _p++;
+        if !_word("varying") { loop { let s = _sym(_tk().s); if s == null { _error(line, _tk().s, "undeclared identifier"); return; } _p++; if !_accept(',') { break; } } _expect(';', "';'"); return; }
+    }
+    if _word("attribute") { _p++; q = Gq.Attribute; if _g.stage == 1 { _error(line, "attribute", "only in a vertex shader"); } }
+    else if _word("uniform") { _p++; q = Gq.Uniform; } else if _word("varying") { _p++; q = Gq.Varying; } else if _word("const") { _p++; q = Gq.Const; }
+    if !_type(&t) { let k = _tk(); _error(line, k.k == _Tk.End ? "end of the text" : k.s, "syntax error"); return; }
+    if q == Gq.None && _tk().k == _Tk.Name && _p + 1 < _t.len && _t.data[_p + 1].op == '(' { let name = _new_name(); _p++; _function(t, name, line); return; }
+    if _is('[') { _error(line, "[", "a function can't return an array; the size stands behind the name"); return; }
+    _variables(q, t, line);
+}
+fn _read_all(text: str) {
+    _t.clear(); _p = 0; _budget = 20000;
+    _prepare(text);
+    _t.push(_Tok { k: _Tk.End, line: _t.len > 0 ? _t.last().line : 1, s: "end of the text" });
+    while !_bad && _tk().k != _Tk.End { _top(); }
+}
+// Reads a shader. ours: text of functions that every shader may use (see glsl_code.tlw), or "". The result is freed with glsl_free, ok or not
+fn glsl_read(text: str, stage: i32, ours: str) -> *Glsl {
+    let g = new Glsl { stage: stage };
+    _g = g; _bad = false; _last_global = null; _level = 0; _fp = false; _loops = 0; _depth = 0; _fn = null;
+    _scope.clear(); while _macros.len > 0 { _undef(_macros.len - 1); }
+    _define("GL_ES", "1"); _define("__VERSION__", "100"); _define("GL_FRAGMENT_PRECISION_HIGH", "1"); _define("__FILE__", "0"); _define("__LINE__", ""); _macros.last().line = true;
+    if glsl_derivatives { _define("GL_OES_standard_derivatives", "1"); }
+    _ours = true; _read_all(ours); _ours = false; _fp = false;
+    for i, n in ["gl_MaxVertexAttribs", "gl_MaxVertexUniformVectors", "gl_MaxVaryingVectors", "gl_MaxVertexTextureImageUnits", "gl_MaxCombinedTextureImageUnits", "gl_MaxTextureImageUnits", "gl_MaxFragmentUniformVectors", "gl_MaxDrawBuffers"] { _limit(n, GL_LIMITS[i]); }
+    if stage == 0 { _special("gl_Position", Gt.Vec4, 0); _special("gl_PointSize", Gt.Float, 0); }
+    else { _special("gl_FragCoord", Gt.Vec4, 0); _special("gl_FrontFacing", Gt.Bool, 0); _special("gl_PointCoord", Gt.Vec2, 0); _special("gl_FragColor", Gt.Vec4, 0); _special("gl_FragData", Gt.Vec4, 1); }
+
+    for i in 0.._scope.len { _scope.data[i].level = -1; }                    // names of the page lie above those of the language
+    let source = g.mem.dup(text);                // names are pieces of it
+    var odd = -1; for i, c in source { if c >= 127 || c == 0 { odd = i; break; } }
+    if odd >= 0 { var i = 0; var line = 1; for c in source[0..odd] { if c == '\n' { line++; } } if !_in_comment(source, odd) { _error(line, "?", "a character that has no meaning here"); } }
+    _read_all(source);
+    if !_bad && (g.main == null || g.main.body == null) { _error(_t.last().line, "main", "there is no function main"); }
+    if !_bad { for var f = g.fns; f != null; f = f.next { if f.calls > 0 && f.body == null { _error(f.line, f.name, "declared and called, but it has no body"); } } }
+    if !_bad { _circles(); }
+    if !_bad && stage == 1 { let a = _sym("gl_FragColor"); let b = _sym("gl_FragData"); if a.used && b.used { _error(1, "gl_FragData", "can't be used together with gl_FragColor"); } }
+    g.ok = !_bad;
+    _scope.clear(); if _t.cap > 20000 { _t.free(); } while _macros.len > 0 { _undef(_macros.len - 1); }
+    return g;
+}
+fn glsl_free(g: *Glsl) { if g == null { return; } g.mem.free(); g.log.free(); g.structs.free(); free(g); }
+const GL_LIMITS: [8]i32 = [16, 256, 8, 8, 8, 8, 224, 1];
+fn _in_comment(s: str, at: i32) -> bool {
+    var i = 0;
+    while i < at {
+        if s[i] == '/' && i + 1 < s.len && s[i + 1] == '/' { while i < s.len && s[i] != '\n' { i++; } if i > at { return true; } continue; }
+        if s[i] == '/' && i + 1 < s.len && s[i + 1] == '*' { let e = str_find(s, "*/", i + 2); if e < 0 || e > at { return true; } i = e + 2; continue; }
+        i++;
+    }
+    return false;
+}
+
+// A function that calls itself, also by way of others, is an error. busy: 1 while its body is looked through, 2 afterwards
+fn _circles() { for var f = _g.fns; f != null; f = f.next { f.busy = 0; } for var f = _g.fns; f != null; f = f.next { _visit_fn(f); } }
+fn _visit_fn(f: *GFn) {
+    if f.busy == 2 || f.body == null || _bad { return; }
+    if f.busy == 1 { _error(f.line, f.name, "calls itself"); return; }
+    f.busy = 1; _visit(f.body); f.busy = 2;
+}
+fn _visit(s0: *GStm) { for var s = s0; s != null; s = s.next { _visit_x(s.x); _visit_x(s.y); if s.sym != null { _visit_x(s.sym.init); } _visit(s.a); _visit(s.b); } }
+fn _visit_x(x0: *GX) { for var x = x0; x != null; x = x.next { if x.op == Go.Call && x.fun != null { _visit_fn(x.fun); } _visit_x(x.a); _visit_x(x.b); _visit_x(x.c); } }

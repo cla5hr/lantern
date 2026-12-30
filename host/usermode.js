@@ -16,7 +16,7 @@ function run(img, opts) {
   var M = cpu.M32, U8 = cpu.U8, B = isa.BASE, r = relocate(img, CODE, DATA), trace = new Symbols(img, CODE);
   M.set(r.code, (CODE - B) >> 2); U8.set(r.data, DATA - B);
   var heapAt = (DATA + r.data.length + img.bss + 4095) & -4096, freed = new Map(), sizes = new Map();
-  var codeAt = (CODE + r.code.length * 4 + 4095) & -4096; // memory for code made at run time
+  var codeAt = (CODE + r.code.length * 4 + 4095) & -4096, codeKept = new Map(), codeGone = []; // memory for code made at run time; what was given back
   var tp = heapAt; heapAt += 4096; var stackLow = heapAt; heapAt += opts.stack || STACK;
   M[(tp - B) >> 2] = stackLow + 4096; M[(tp + 4 - B) >> 2] = stackLow + (opts.stack || STACK);
   if (opts.check) { cpu.shadow = shadow = new C.Shadow(cpu, function (msg, pc) { fail('memory check: ' + msg, pc); }); }
@@ -143,7 +143,8 @@ function run(img, opts) {
         case 50: clip = Buffer.from(bytes(a, b)); break;
         case 51: copy(clip.subarray(0, b), a); v = clip.length; break;
         case 52: case 53: case 54: case 55: break;
-        case 59: if (a === 0) { c = (b + 4095) & -4096; if (c <= 0 || codeAt + c > DATA) v = 0; else { v = codeAt; codeAt += c; } } else if (a === 2 && cpu.jit) cpu.jit.invalidate(b, c); break;
+        case 59: if (a === 0) { c = (b + 4095) & -4096; p = codeGone.findIndex(function (x) { return x[1] === c; }); if (p >= 0) { v = codeGone.splice(p, 1)[0][0]; codeKept.set(v, c); } else if (c <= 0 || codeAt + c > DATA) v = 0; else { v = codeAt; codeAt += c; codeKept.set(v, c); } }
+          else if (a === 1 && codeKept.has(b)) { c = codeKept.get(b); codeKept.delete(b); codeGone.push([b, c]); U8.fill(0, b - B, b - B + c); if (cpu.jit) cpu.jit.invalidate(b, c); } else if (a === 2 && cpu.jit) cpu.jit.invalidate(b, c); break;
         case 60: if (!opts.net) { v = -1; break; } h = opts.net.open(text(a, b), c, d); conns.push(h); v = conns.length - 1; break;
         case 61: v = conns[a].send(Uint8Array.from(bytes(b, c))); break;
         case 62: p = conns[a].recv(c); if (typeof p === 'number') v = p; else { copy(p, b); v = p.length; } break;
