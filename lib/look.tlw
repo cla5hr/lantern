@@ -379,7 +379,10 @@ impl Looker {
                     if self._is_return(next) { sp += f.frame; self.frames.last().line = f.line; } else { next = ra; if f.ra < 0 { sp += f.frame; } }
                 }
                 else if o == 0 || (w & 255) == 0x5A { next = ra; }
-                else if o < f.ready || f.ra < 0 || w == 0x291 { next = ra; sp += f.frame; }      // 0x291: brk 2, the stack is full
+                else if o < f.ready || f.ra < 0 || w == 0x291 {                                  // 0x291: brk 2, the stack is full: it lies behind the function, which hasn't begun yet
+                    if w == 0x291 { let r = self.frames.last(); r.line = f.line; r.file = f.file; r.vis = 0; }
+                    next = ra; sp += f.frame;
+                }
                 else { next = self.word(sp + f.ra); sp += f.frame; }
             }
             if !self._is_return(next) { return; }
@@ -475,7 +478,7 @@ impl Looker {
         if deep > 6 || sb.len >= end { sb.add("…"); return; }
         var ok = false;
         match t.k {
-            'i', 'u' => { let v = self._number(t, at, &ok); if !ok { sb.add(NOT_ITS); return; } fmt_f64(sb, v); if t.size == 1 && t.k == 'u' && v >= 32 && v < 127 && deep == 0 { format(sb, "  '", ch(v as i32), "'"); } return; }
+            'i', 'u' => { let v = self._number(t, at, &ok); if !ok { sb.add(NOT_ITS); return; } if t.size == 8 { _long(sb, self.word(at), self.word(at + 4), t.k == 'i'); } else { fmt_f64(sb, v); } if t.size == 1 && t.k == 'u' && v >= 32 && v < 127 && deep == 0 { format(sb, "  '", ch(v as i32), "'"); } return; }
             'f' => { let v = self._number(t, at, &ok); if ok { fmt_f64(sb, v); } else { sb.add(NOT_ITS); } return; }
             'b' => { let v = self._number(t, at, &ok); sb.add(!ok ? NOT_ITS : v != 0.0 ? "true" : "false"); return; }
             'e' => { let v = self._number(t, at, &ok); if !ok { sb.add(NOT_ITS); return; } for &f in t.fields { if f.off == v as i32 { format(sb, t.name, ".", f.name); return; } } fmt_f64(sb, v); return; }
@@ -571,6 +574,7 @@ impl Looker {
     fn gave(self, sb: *StrBuf) -> bool {
         if self.came == null || !self.came.own { return false; }
         let t = self.type_(self.came.ret); let r = &self.h.regs;
+        if (t.k == 'i' || t.k == 'u') && t.size == 8 { _long(sb, (*r)[1], (*r)[2], t.k == 'i'); return true; }
         match t.k {
             'v', 't', 'a' => return false,
             'f' => fmt_f64(sb, self.h.floats[0]),
@@ -621,6 +625,16 @@ impl Looker {
     }
 }
 const NOT_ITS = "(not its memory)";
+fn _long(sb: *StrBuf, lo: i32, hi: i32, sign: bool) {        // a number of 64 bits, every digit
+    var l = lo as u32; var h = hi as u32; var d: [20]u8; var n = 20;
+    if sign && hi < 0 { sb.add_byte('-'); l = ~l + 1; h = ~h + (l == 0 ? 1 : 0); }
+    loop {
+        let a = h % 10 << 16 | l >> 16; let b = a % 10 << 16 | l & 65535;
+        h = h / 10; l = a / 10 << 16 | b / 10; n--; d[n] = '0' + b % 10;
+        if h == 0 && l == 0 { break; }
+    }
+    sb.add(d[n..20]);
+}
 fn _lower(a: *i32, b: *i32) -> bool { return *a < *b; }
 struct LkNode { name: str, t: i32, at: i32 }         // something with a value: its type, and where it is
 fn lk_free(l: *Vec<LkNode>) { for &x in l.items() { free(x.name); } l.free(); }
@@ -650,14 +664,28 @@ impl _Calc {
         self.blank(); let a = self.at; if self.word() == w { return true; } self.at = a; return false;
     }
     fn word(self) -> str { let a = self.at; while self.at < self.s.len && (is_alnum(self.s[self.at]) || self.s[self.at] == '_') { self.at++; } return self.s[a..self.at]; }
+    fn pass(self, all: bool) {                       // over what doesn't count any more, up to the next || or &&; all: only up to ||
+        var deep = 0; var q = 0;
+        while self.at < self.s.len {
+            let c = self.s[self.at] as i32; let from = self.at;
+            if q != 0 { if c == '\\' && self.at + 1 < self.s.len { self.at++; } else if c == q { q = 0; } }
+            else if is_space(c) {}
+            else if c == '"' || c == '\'' { q = c; }
+            else if c == '(' || c == '[' { deep++; }
+            else if c == ')' || c == ']' { if deep == 0 { return; } deep--; }
+            else if deep == 0 && (self.take("||") || !all && self.take("&&") || is_alpha(c) && (self.takes("or") || !all && self.takes("and"))) { self.at = from; return; }
+            else if is_alnum(c) || c == '_' { self.word(); continue; }
+            self.at++;
+        }
+    }
     fn either(self) -> LkVal {
         var a = self.both();
-        while a.k != Lk.Bad && (self.take("||") || self.takes("or")) { let b = self.both(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) || self.k.true_(&c)); }
+        while a.k != Lk.Bad && (self.take("||") || self.takes("or")) { if self.k.true_(&a) { self.pass(true); a = _yes(true); continue; } let b = self.both(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) || self.k.true_(&c)); }
         return a;
     }
     fn both(self) -> LkVal {
         var a = self.compared();
-        while a.k != Lk.Bad && (self.take("&&") || self.takes("and")) { let b = self.compared(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) && self.k.true_(&c)); }
+        while a.k != Lk.Bad && (self.take("&&") || self.takes("and")) { if !self.k.true_(&a) { self.pass(false); a = _yes(false); continue; } let b = self.compared(); if b.k == Lk.Bad { return b; } var c = b; a = _yes(self.k.true_(&a) && self.k.true_(&c)); }
         return a;
     }
     fn compared(self) -> LkVal {
