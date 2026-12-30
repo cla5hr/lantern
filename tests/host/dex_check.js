@@ -3,7 +3,8 @@
 // a second time, from Android's description of the format and of what its verifier refuses.
 //   read(bytes)            -> {strings, types, protos, fields, methods, classes}; throws at the first broken rule
 //   verify(dex, api, min)  -> list of faults: every instruction, every register, every call, on every way through every method
-//   Machine(dex, world)    runs methods: a small machine of the same kind, with a stand-in for Android (world) that the test provides
+//   Machine(dex, world)    runs methods: a small machine of the same kind, with a stand-in for Android (world) that the test provides.
+//                          run() goes from the beginning to the end; exec() is the same as a generator, for a thread: it stops after every step, and where it waits
 var crypto = require('crypto');
 function need(ok, what) { if (!ok) throw new Error('dex: ' + what); }
 
@@ -68,7 +69,7 @@ function read(b) {
     o = h[17] + i * 32; var w = []; for (k = 0; k < 8; k++) w.push(b.readUInt32LE(o + k * 4));
     need(w[4] === 0xffffffff && w[5] === 0 && w[7] === 0, 'class: things this test does not know'); if (w[3]) used(0x1001, w[3], 'interfaces'); used(0x2000, w[6], 'a class');
     c = { name: T(w[0]), flags: w[1], sup: T(w[2]), faces: w[3] ? lists[w[3]].map(T) : [], fields: {}, methods: {} }; need(!had[c.name] && !(c.flags & ~0x11), 'class ' + c.name); had[c.name] = 1; d.classes.push(c);
-    need(datas[w[6]].sf.length === 0, 'static fields'); datas[w[6]].f.forEach(function (f) { var q = d.fields[f[0]]; need(q && q.of === c.name && !(f[1] & ~0x17), 'field of a class'); c.fields[q.name + ':' + q.type] = f[1]; });
+    need(datas[w[6]].sf.length === 0, 'static fields'); datas[w[6]].f.forEach(function (f) { var q = d.fields[f[0]]; need(q && q.of === c.name && !(f[1] & ~0x57) && (f[1] & 0x50) !== 0x50, 'field of a class'); c.fields[q.name + ':' + q.type] = f[1]; });
     ['direct', 'virt'].forEach(function (k) { datas[w[6]][k].forEach(function (m) { var q = d.methods[m[0]], special = q.name.charAt(0) === '<'; need(q && q.of === c.name && !(m[1] & ~0x1001f), 'method of a class'); need((k === 'direct') === !!(m[1] & 0x1000a) && special === !!(m[1] & 0x10000), 'kind of method ' + q.name); used(0x2001, m[2], 'code'); c.methods[q.name + '(' + q.args.join('') + ')' + q.ret] = { ref: q, flags: m[1], code: codes[m[2]], cls: c }; }); });
   }
   d.classes.forEach(function (c, i) { [c.sup].concat(c.faces).forEach(function (s) { need(!had[s] || d.classes.slice(0, i).some(function (e) { return e.name === s; }), 'a class before what it is made from'); }); });
@@ -80,20 +81,21 @@ function read(b) {
 var OP = {}; (function () {
   function a(n, name, f, x) { OP[n] = [name, f, x]; }
   a(0, 'nop', '10x'); a(1, 'move', '12x'); a(7, 'move-object', '12x'); a(10, 'move-result', '11x'); a(11, 'move-result-wide', '11x'); a(12, 'move-result-object', '11x'); a(13, 'move-exception', '11x'); a(14, 'return-void', '10x'); a(15, 'return', '11x'); a(17, 'return-object', '11x');
-  a(18, 'const', '11n'); a(19, 'const', '21s'); a(20, 'const', '31i'); a(21, 'const', '21h'); a(22, 'const-wide', '21s'); a(26, 'const-string', '21c', 'strings'); a(31, 'check-cast', '21c', 'types'); a(32, 'instance-of', '22c', 'types'); a(33, 'array-length', '12x'); a(34, 'new-instance', '21c', 'types'); a(35, 'new-array', '22c', 'types'); a(39, 'throw', '11x'); a(40, 'goto', '10t'); a(41, 'goto', '20t'); a(49, 'cmp-long', '23x');
+  a(18, 'const', '11n'); a(19, 'const', '21s'); a(20, 'const', '31i'); a(21, 'const', '21h'); a(22, 'const-wide', '21s'); a(23, 'const-wide', '31i'); a(26, 'const-string', '21c', 'strings'); a(31, 'check-cast', '21c', 'types'); a(32, 'instance-of', '22c', 'types'); a(33, 'array-length', '12x'); a(34, 'new-instance', '21c', 'types'); a(35, 'new-array', '22c', 'types'); a(39, 'throw', '11x'); a(40, 'goto', '10t'); a(41, 'goto', '20t'); a(49, 'cmp-long', '23x');
   ['eq', 'ne', 'lt', 'ge', 'gt', 'le'].forEach(function (c, i) { a(50 + i, 'if-' + c, '22t'); a(56 + i, 'if-' + c + 'z', '21t'); });
-  [['', 0], ['-wide', 1], ['-object', 2], ['-boolean', 3]].forEach(function (k) { a(68 + k[1], 'aget' + k[0], '23x'); a(75 + k[1], 'aput' + k[0], '23x'); a(82 + k[1], 'iget' + k[0], '22c', 'fields'); a(89 + k[1], 'iput' + k[0], '22c', 'fields'); a(96 + k[1], 'sget' + k[0], '21c', 'fields'); a(103 + k[1], 'sput' + k[0], '21c', 'fields'); });
+  [['', 0], ['-wide', 1], ['-object', 2], ['-boolean', 3], ['-byte', 4]].forEach(function (k) { a(68 + k[1], 'aget' + k[0], '23x'); a(75 + k[1], 'aput' + k[0], '23x'); a(82 + k[1], 'iget' + k[0], '22c', 'fields'); a(89 + k[1], 'iput' + k[0], '22c', 'fields'); a(96 + k[1], 'sget' + k[0], '21c', 'fields'); a(103 + k[1], 'sput' + k[0], '21c', 'fields'); });
   ['virtual', 'super', 'direct', 'static', 'interface'].forEach(function (k, i) { a(110 + i, 'invoke-' + k, '35c', 'methods'); a(116 + i, 'invoke-' + k, '3rc', 'methods'); });
-  a(0x90, 'add-int', '23x'); a(0x91, 'sub-int', '23x'); a(0x9b, 'add-long', '23x'); a(0x9c, 'sub-long', '23x'); a(0xb5, 'and-int', '12x'); a(0xb6, 'or-int', '12x'); a(0xd8, 'add-int-lit', '22b');
+  ['add', 'sub', 'mul', 'div', 'rem', 'and', 'or', 'xor', 'shl', 'shr', 'ushr'].forEach(function (k, i) { a(0x90 + i, k + '-int', '23x'); a(0xb0 + i, k + '-int', '12x'); a(0xd8 + i, (k === 'sub' ? 'rsub' : k) + '-int-lit', '22b'); if (i < 8) a(0xd0 + i, (k === 'sub' ? 'rsub' : k) + '-int-lit', '22s'); });
+  a(0x9b, 'add-long', '23x'); a(0x9c, 'sub-long', '23x');
 })();
-var SIZE = { '10x': 1, '12x': 1, '11n': 1, '11x': 1, '10t': 1, '20t': 2, '21t': 2, '21s': 2, '21h': 2, '21c': 2, '22t': 2, '22c': 2, '22b': 2, '23x': 2, '31i': 3, '35c': 3, '3rc': 3 };
+var SIZE = { '10x': 1, '12x': 1, '11n': 1, '11x': 1, '10t': 1, '20t': 2, '21t': 2, '21s': 2, '21h': 2, '21c': 2, '22t': 2, '22c': 2, '22b': 2, '22s': 2, '23x': 2, '31i': 3, '35c': 3, '3rc': 3 };
 function s8(v) { return v << 24 >> 24; } function s16(v) { return v << 16 >> 16; }
 function decode(dex, u, at) { // one instruction: {op, r: registers, v: number, to: target, ref, next}
   var w = u[at], o = OP[w & 255], a = w >> 8, q, n, i; need(o, 'unknown instruction ' + (w & 255).toString(16)); q = { op: o[0], f: o[1], r: [], next: at + SIZE[o[1]] }; need(q.next <= u.length, 'instruction cut off');
   switch (o[1]) {
     case '10x': need(a === 0, 'not empty'); break; case '12x': q.r = [a & 15, a >> 4]; break; case '11n': q.r = [a & 15]; q.v = a << 24 >> 28; break; case '11x': q.r = [a]; break;
     case '10t': q.to = at + s8(a); break; case '20t': need(a === 0, 'not empty'); q.to = at + s16(u[at + 1]); break; case '21t': q.r = [a]; q.to = at + s16(u[at + 1]); break; case '21s': q.r = [a]; q.v = s16(u[at + 1]); break; case '21h': q.r = [a]; q.v = u[at + 1] << 16; break;
-    case '21c': q.r = [a]; n = u[at + 1]; break; case '22t': q.r = [a & 15, a >> 4]; q.to = at + s16(u[at + 1]); break; case '22c': q.r = [a & 15, a >> 4]; n = u[at + 1]; break; case '22b': q.r = [a, u[at + 1] & 255]; q.v = s8(u[at + 1] >> 8); break;
+    case '21c': q.r = [a]; n = u[at + 1]; break; case '22t': q.r = [a & 15, a >> 4]; q.to = at + s16(u[at + 1]); break; case '22c': q.r = [a & 15, a >> 4]; n = u[at + 1]; break; case '22b': q.r = [a, u[at + 1] & 255]; q.v = s8(u[at + 1] >> 8); break; case '22s': q.r = [a & 15, a >> 4]; q.v = s16(u[at + 1]); break;
     case '23x': q.r = [a, u[at + 1] & 255, u[at + 1] >> 8]; break; case '31i': q.r = [a]; q.v = u[at + 1] | u[at + 2] << 16; break;
     case '35c': n = u[at + 1]; i = a >> 4; need(i <= 5, 'too many registers'); q.r = [u[at + 2] & 15, u[at + 2] >> 4 & 15, u[at + 2] >> 8 & 15, u[at + 2] >> 12, a & 15].slice(0, i); break;
     case '3rc': n = u[at + 1]; for (i = 0; i < a; i++) q.r.push(u[at + 2] + i); break;
@@ -123,6 +125,9 @@ function verify(dex, table, since) {
     var c = known(a); return !!c && !!c.sup && is(c.sup, b);
   }
   function join(a, b) { var x = a; if (a[0] === '[' || b[0] === '[' || isFace(a) || isFace(b)) return 'Ljava/lang/Object;'; while (x && !is(b, x)) x = known(x).sup; return x || 'Ljava/lang/Object;'; }
+  function level(n) { var m = /(\d\d);?$/.exec(n); return m ? +m[1] : since; }
+  // A class that takes the place of something newer than the oldest Android says so in its name, too (Back33): older ones never touch it.
+  dex.classes.forEach(function (c) { c.faces.concat([c.sup]).forEach(function (f) { var t = table[f], k = t ? Math.min.apply(null, Object.keys(t.has).map(function (s) { return t.has[s].since; })) : 0; if (k !== Infinity && k > level(c.name)) faults.push(c.name + ': ' + f + ' came with Android version ' + k); }); });
   function find(t, s) { for (var c = t; c;) { var k = ours[c] ? ours[c].methods[s] : table[c] && table[c].has[s]; if (k) return { k: k, in: c, ours: !!ours[c] }; c = known(c) && known(c).sup; } return null; }
   dex.classes.forEach(function (c) { Object.keys(c.methods).forEach(function (s) { try { one(c, s, c.methods[s]); } catch (e) { faults.push(c.name + ' ' + s + ': ' + e.message); } }); });
   // every method of a class of Android that the app replaces has to be there, spelled like this, or it would never be called
@@ -130,7 +135,7 @@ function verify(dex, table, since) {
   return faults;
 
   function one(cls, name, m) {
-    var c = m.code, u = c.u, starts = {}, at, q, work = [0], state = {}, args = m.ref.args.slice(), st = [], r, isInit = m.ref.name === '<init>', newer = +(/(\d\d)$/.exec(m.ref.name) || [0, since])[1];
+    var c = m.code, u = c.u, starts = {}, at, q, work = [0], state = {}, args = m.ref.args.slice(), st = [], r, isInit = m.ref.name === '<init>', newer = Math.max(level(m.ref.name), level(cls.name));
     function bad(w) { throw new Error(w + ' (at ' + at + (q ? ', ' + q.op : '') + ')'); }
     for (at = 0; at < u.length; at = q.next) { q = decode(dex, u, at); starts[at] = q; }
     c.tries.forEach(function (t) { at = t.from; if (!starts[t.from] || t.from + t.n < u.length && !starts[t.from + t.n]) bad('try between instructions'); t.h.go.forEach(function (g) { if (!starts[g[1]] || starts[g[1]].op !== 'move-exception') bad('handler does not begin with move-exception'); if (!is(dex.types[g[0]], 'Ljava/lang/Throwable;')) bad('catches what is not thrown'); }); });
@@ -152,8 +157,8 @@ function verify(dex, table, since) {
     function flow(to, s) { if (!starts[to]) bad('jump between instructions'); var old = state[to]; if (!old) { state[to] = s.slice(); work.push(to); return; } var n = s.map(function (v, i) { return merge(old[i], v); }); if (n.some(function (v, i) { return !same(v, old[i]); })) { state[to] = n; work.push(to); } }
     function fits(v, t) { // can the value v be handed over as t?
       if (!v) return false; if (t.length > 1) return v.t === 'const' && v.v === 0 || v.t === 'ref' && is(v.of, t);
-      if (t === 'J') return v.t === 'long' && v.of === 'J'; if (v.t === 'const') return t !== 'Z' || v.v === 0 || v.v === 1; if (v.t !== 'num') return false;
-      return t === 'F' ? v.of === 'F' : t === 'Z' ? v.of === 'Z' : v.of !== 'F';
+      if (t === 'J') return v.t === 'long' && v.of === 'J'; if (v.t === 'const') return t === 'Z' ? v.v === 0 || v.v === 1 : t === 'B' ? v.v >= -128 && v.v < 128 : t === 'S' ? v.v >= -32768 && v.v < 32768 : t === 'C' ? v.v >= 0 && v.v < 65536 : true; if (v.t !== 'num') return false;
+      return t === 'F' ? v.of === 'F' : t === 'Z' || t === 'B' || t === 'S' || t === 'C' ? v.of === t : v.of !== 'F';
     }
     while (work.length) {
       at = work.pop(); q = starts[at]; var s = state[at].slice(), R = q.r, go = true, i, f, to, res;
@@ -173,14 +178,18 @@ function verify(dex, table, since) {
         go = false; if (isInit && !(s[c.regs - c.ins] && s[c.regs - c.ins].t === 'ref')) bad('the object was never begun');
         if (q.op === 'return-void') { if (m.ref.ret !== 'V') bad('returns nothing'); } else { if ((q.op === 'return-object') !== (m.ref.ret.length > 1) || /[VJD]/.test(m.ref.ret[0]) && m.ref.ret.length === 1) bad('wrong kind of return'); get(R[0], m.ref.ret); }
       }
-      else if (q.op === 'new-instance') { if (q.ref[0] !== 'L' || !known(q.ref) || isFace(q.ref)) bad('new ' + q.ref); s = s.map(function (v) { return v && v.t === 'new' && v.at === at ? null : v; }); set(R[0], { t: 'new', of: q.ref, at: at }); }
+      else if (q.op === 'new-instance') { if (q.ref[0] !== 'L' || !known(q.ref) || isFace(q.ref)) bad('new ' + q.ref); if (ours[q.ref] && level(q.ref) > newer) bad('new ' + q.ref + ' in what older ones run'); s = s.map(function (v) { return v && v.t === 'new' && v.at === at ? null : v; }); set(R[0], { t: 'new', of: q.ref, at: at }); }
       else if (q.op === 'new-array') { get(R[1], 'I'); if (q.ref[0] !== '[') bad('not a row'); set(R[0], { t: 'ref', of: q.ref }); }
       else if (q.op === 'goto') { go = false; flow(q.to, s); }
       else if (/^if-..z$/.test(q.op)) { if (/(eq|ne)z/.test(q.op)) { if (!s[R[0]] || !/^(num|const|ref)$/.test(s[R[0]].t)) bad('nothing to compare'); } else get(R[0], 'I'); flow(q.to, s); }
       else if (/^if/.test(q.op)) { if (s[R[0]] && s[R[1]] && s[R[0]].t === 'ref' && s[R[1]].t === 'ref' && /(eq|ne)$/.test(q.op)) { } else { get(R[0], 'I'); get(R[1], 'I'); } flow(q.to, s); }
       else if (q.op === 'cmp-long' || /^(add|sub)-long$/.test(q.op)) { long(R[1]); long(R[2]); set(R[0], q.op === 'cmp-long' ? { t: 'num', of: 'I' } : { t: 'long', of: 'J' }); }
-      else if (/^(add|sub|and|or)-int/.test(q.op)) { R.slice(q.f === '12x' ? 0 : 1).forEach(function (r) { get(r, 'I'); }); set(R[0], { t: 'num', of: 'I' }); }
-      else if (/^a(get|put)/.test(q.op)) { to = ref(R[1]); get(R[2], 'I'); if (to[0] !== '[' || (/-object/.test(q.op)) !== to.length > 2) bad('not such a row: ' + to); if (/^aget/.test(q.op)) set(R[0], kind(to.slice(1))); else get(R[0], to.slice(1)); }
+      else if (/^\w+-int(-lit)?$/.test(q.op)) { R.slice(q.f === '12x' ? 0 : 1).forEach(function (r) { get(r, 'I'); }); set(R[0], { t: 'num', of: 'I' }); }
+      else if (q.op === 'check-cast') { if (!s[R[0]] || !(s[R[0]].t === 'ref' || s[R[0]].t === 'const' && s[R[0]].v === 0)) bad('not an object'); if (q.ref[0] !== '[' && !known(q.ref)) bad('unknown: ' + q.ref); set(R[0], { t: 'ref', of: q.ref }); }
+      else if (q.op === 'instance-of') { if (!s[R[1]] || s[R[1]].t !== 'ref') bad('not an object'); if (q.ref[0] !== '[' && !known(q.ref)) bad('unknown: ' + q.ref); set(R[0], { t: 'num', of: 'Z' }); }
+      else if (q.op === 'array-length') { if (ref(R[1])[0] !== '[') bad('not a row'); set(R[0], { t: 'num', of: 'I' }); }
+      else if (q.op === 'throw') { if (!is(ref(R[0]), 'Ljava/lang/Throwable;')) bad('throws what can not be thrown'); go = false; }
+      else if (/^a(get|put)/.test(q.op)) { to = ref(R[1]); get(R[2], 'I'); if (to[0] !== '[' || (to.length > 2 ? 'object' : { Z: 'boolean', B: 'byte', J: 'wide', I: undefined, F: undefined }[to[1]]) !== q.op.split('-')[1]) bad('not such a row: ' + to); if (/^aget/.test(q.op)) set(R[0], kind(to.slice(1))); else if (to === '[J') long(R[0]); else get(R[0], to === '[B' ? 'I' : to.slice(1)); }
       else if (/^[is](get|put)/.test(q.op)) {
         f = q.ref; i = q.op[0] === 's'; to = q.op.split('-')[1]; if ((f.type.length > 1 ? 'object' : { Z: 'boolean', J: 'wide', I: undefined, F: undefined }[f.type]) !== to) bad('kind of field ' + f.name);
         res = ours[f.of] ? ours[f.of].fields[f.name + ':' + f.type] : table[f.of] && table[f.of].has[f.name + ':' + f.type]; if (res === undefined) bad('no such field: ' + f.of + f.name + ':' + f.type);
@@ -215,35 +224,52 @@ function verify(dex, table, since) {
 // Objects of the app are {cls, f: fields}; everything of Android is whatever world makes of it:
 //   world.call('android.webkit.WebView.loadUrl', on, args, kind), world.make('android.webkit.WebView'), world.get('android.os.Build$VERSION.SDK_INT', on)
 function Thrown(e) { this.e = e; }                      // e: {type: 'Ljava/io/IOException;'}
-function Machine(dex, table, world) { this.dex = dex; this.table = table; this.world = world; this.ours = {}; this.steps = 0; var o = this.ours; dex.classes.forEach(function (c) { o[c.name] = c; }); }
+function Machine(dex, table, world) { this.dex = dex; this.table = table; this.world = world; this.ours = {}; this.steps = 0; this.most = 1e6; this.deep = 0; this.thread = null; var o = this.ours; dex.classes.forEach(function (c) { o[c.name] = c; }); }
 function plain(t) { return t.slice(1, -1).replace(/\//g, '.'); }
-Machine.prototype.is = function (t, up) { for (; t; t = this.ours[t] ? this.ours[t].sup : this.table[t] && this.table[t].sup) if (t === up) return true; return false; };
+Machine.prototype.is = function (t, up) { // is a t also an up?
+  var o = this.ours[t], a = o ? null : this.table[t], self = this; if (t === up || up === 'Ljava/lang/Object;') return true;
+  return !!(o || a) && [(o || a).sup].concat((o || a).faces).some(function (n) { return !!n && self.is(n, up); });
+};
+function typeOf(o) { return typeof o === 'string' ? 'Ljava/lang/String;' : o.cls ? o.cls : o.type && /^L.*;$/.test(o.type) ? o.type : o.made ? 'L' + o.made.replace(/\./g, '/') + ';' : null; }      // null: a thing of the stand-in that does not say what it is
 Machine.prototype.create = function (name) { var c = this.ours[name], f = {}; Object.keys(c.fields).forEach(function (k) { var t = k.split(':')[1]; f[k.split(':')[0]] = t.length > 1 ? null : t === 'J' ? 0n : 0; }); return { cls: name, f: f }; };
-Machine.prototype.invoke = function (cls, s, args) { // cls: where to begin looking
-  for (var t = cls; t; t = this.ours[t] ? this.ours[t].sup : this.table[t] && this.table[t].sup) if (this.ours[t] && this.ours[t].methods[s]) return this.run(this.ours[t].methods[s], args);
+Machine.prototype.method = function (cls, s) { // cls: where to begin looking
+  for (var t = cls; t; t = this.ours[t] ? this.ours[t].sup : this.table[t] && this.table[t].sup) if (this.ours[t] && this.ours[t].methods[s]) return this.ours[t].methods[s];
   throw new Error('nobody has ' + s);
 };
-Machine.prototype.run = function (m, args) {
-  var self = this, c = m.code, v = [], k = c.regs - c.ins, at = 0, q, r, res, caught = null, h, x;
+Machine.prototype.invoke = function (cls, s, args) { return this.run(this.method(cls, s), args); };
+// What a call into Android gives back when the thread has to wait there: exec() hands it out, and goes on with the answer.
+function Wait(what, promise) { this.what = what; this.promise = promise; }
+Machine.prototype.run = function (m, args) { // the thread of the window: from the beginning to the end. If it has to wait for anything, the phone would stand still
+  var r, was = this.thread; if (!this.deep++) this.steps = 0; this.thread = null;
+  try { r = this.exec(m, args).next(); if (!r.done) throw new Error('the thread of the window waits for ' + r.value.what); return r.value; } finally { this.deep--; this.thread = was; }
+};
+var INT = { add: function (a, b) { return a + b; }, sub: function (a, b) { return a - b; }, rsub: function (a, b) { return b - a; }, mul: Math.imul, rem: function (a, b) { need(b !== 0, 'divided by 0'); return a % b; }, div: function (a, b) { need(b !== 0, 'divided by 0'); return a / b; }, and: function (a, b) { return a & b; }, or: function (a, b) { return a | b; }, xor: function (a, b) { return a ^ b; }, shl: function (a, b) { return a << b; }, shr: function (a, b) { return a >> b; }, ushr: function (a, b) { return a >>> b; } };
+function row(t, n) { need(n >= 0, 'a row shorter than nothing'); return t === '[B' ? new Int8Array(n) : t === '[I' ? new Int32Array(n) : Array(n).fill(t === '[J' ? 0n : null); }
+Machine.prototype.exec = function* (m, args) {
+  var self = this, c = m.code, v = [], k = c.regs - c.ins, at = 0, q, r, res, caught = null, h, x, l, i, own, on;
   if (!(m.flags & 8)) v[k++] = args.shift(); m.ref.args.forEach(function (t) { v[k++] = args.shift(); if (t === 'J') k++; });
   function deref(o) { if (o === null || o === undefined || o === 0) throw new Thrown({ type: 'Ljava/lang/NullPointerException;' }); return o; }
+  function within(o, i) { need(i >= 0 && i < deref(o).length, 'outside of a row: ' + i + ' of ' + o.length + ' in ' + m.ref.name); return o; }
   for (; ;) {
-    if (++self.steps > 1e6) throw new Error('never ends');
-    q = decode(self.dex, c.u, at); r = q.r;
+    if (this.thread) yield; else { if (++this.steps > this.most) throw new Error('never ends'); if (this.world.between) this.world.between(); }      // other threads may do something between any two steps
+    q = c.at && c.at[at]; if (!q) { q = decode(self.dex, c.u, at); (c.at || (c.at = {}))[at] = q; } r = q.r;
     try {
       h = q.next;
       if (q.op === 'const') v[r[0]] = q.v; else if (q.op === 'const-wide') v[r[0]] = BigInt(q.v); else if (q.op === 'const-string') v[r[0]] = q.ref;
       else if (/^move-result/.test(q.op)) v[r[0]] = res; else if (q.op === 'move-exception') v[r[0]] = caught; else if (/^move/.test(q.op)) v[r[0]] = v[r[1]];
       else if (q.op === 'return-void') return undefined; else if (/^return/.test(q.op)) return q.op === 'return-object' && v[r[0]] === 0 ? null : v[r[0]];
       else if (q.op === 'goto') h = q.to; else if (/^if/.test(q.op)) { var a = v[r[0]], b = r.length > 1 ? v[r[1]] : 0, z = /z$/.test(q.op); if (a === null || a === false) a = 0; if (a === true) a = 1; if (b === null) b = 0; x = q.op.slice(3, 5); if (typeof a !== 'number' && z) { a = 1; } if (x === 'eq' ? a === b : x === 'ne' ? a !== b : x === 'lt' ? a < b : x === 'ge' ? a >= b : x === 'gt' ? a > b : a <= b) h = q.to; }
-      else if (q.op === 'cmp-long') v[r[0]] = v[r[1]] < v[r[2]] ? -1 : v[r[1]] > v[r[2]] ? 1 : 0; else if (q.op === 'sub-long') v[r[0]] = v[r[1]] - v[r[2]]; else if (q.op === 'add-int-lit') v[r[0]] = v[r[1]] + q.v | 0; else if (q.op === 'and-int') v[r[0]] &= v[r[1]]; else if (q.op === 'or-int') v[r[0]] |= v[r[1]];
-      else if (q.op === 'new-instance') v[r[0]] = self.ours[q.ref] ? self.create(q.ref) : self.world.make(plain(q.ref)); else if (q.op === 'new-array') v[r[0]] = Array(v[r[1]]).fill(null);
-      else if (/^aget/.test(q.op)) v[r[0]] = deref(v[r[1]])[v[r[2]]]; else if (/^aput/.test(q.op)) { need(v[r[2]] < deref(v[r[1]]).length, 'row is shorter'); v[r[1]][v[r[2]]] = v[r[0]]; }
+      else if (q.op === 'cmp-long') v[r[0]] = v[r[1]] < v[r[2]] ? -1 : v[r[1]] > v[r[2]] ? 1 : 0; else if (q.op === 'sub-long') v[r[0]] = v[r[1]] - v[r[2]]; else if (q.op === 'add-long') v[r[0]] = v[r[1]] + v[r[2]];
+      else if (/^\w+-int(-lit)?$/.test(q.op)) { a = q.f === '12x' ? v[r[0]] : v[r[1]]; b = q.v !== undefined ? q.v : q.f === '12x' ? v[r[1]] : v[r[2]]; need(typeof a === 'number' && typeof b === 'number', q.op + ' of ' + a + ', ' + b); v[r[0]] = INT[/^\w+/.exec(q.op)[0]](a, b) | 0; }
+      else if (q.op === 'new-instance') v[r[0]] = self.ours[q.ref] ? self.create(q.ref) : self.world.make(plain(q.ref)); else if (q.op === 'new-array') v[r[0]] = row(q.ref, v[r[1]]); else if (q.op === 'array-length') v[r[0]] = deref(v[r[1]]).length;
+      else if (q.op === 'check-cast') { x = v[r[0]]; if (x && typeOf(x) && !self.is(typeOf(x), q.ref)) throw new Thrown({ type: 'Ljava/lang/ClassCastException;' }); } else if (q.op === 'instance-of') { x = v[r[1]]; need(!x || typeOf(x), 'instance-of something of the stand-in'); v[r[0]] = x && self.is(typeOf(x), q.ref) ? 1 : 0; }
+      else if (q.op === 'throw') throw new Thrown(deref(v[r[0]]));
+      else if (/^aget/.test(q.op)) v[r[0]] = within(v[r[1]], v[r[2]])[v[r[2]]]; else if (/^aput/.test(q.op)) within(v[r[1]], v[r[2]])[v[r[2]]] = v[r[0]];
       else if (/^iget/.test(q.op)) v[r[0]] = self.ours[q.ref.of] ? deref(v[r[1]]).f[q.ref.name] : self.world.get(plain(q.ref.of) + '.' + q.ref.name, deref(v[r[1]])); else if (/^iput/.test(q.op)) deref(v[r[1]]).f[q.ref.name] = q.ref.type.length > 1 && v[r[0]] === 0 ? null : v[r[0]]; else if (/^sget/.test(q.op)) v[r[0]] = self.world.get(plain(q.ref.of) + '.' + q.ref.name, null);
       else if (/^invoke/.test(q.op)) {
-        var l = [], i = 0; if (q.op !== 'invoke-static') l.push(deref(v[r[i++]])); q.ref.args.forEach(function (t) { x = v[r[i++]]; if (t === 'J') i++; l.push(t.length > 1 && x === 0 ? null : t === 'Z' ? !!x : x); });
-        x = sig(q.ref); var own = null; if (q.op === 'invoke-virtual' || q.op === 'invoke-interface') { for (k = l[0].cls; k && self.ours[k]; k = self.ours[k].sup) if (self.ours[k].methods[x]) { own = self.ours[k].methods[x]; break; } } else if (self.ours[q.ref.of]) own = self.ours[q.ref.of].methods[x];
-        if (own) res = self.run(own, l); else { var on = q.op === 'invoke-static' ? null : l.shift(); res = self.world.call(plain(q.ref.of) + '.' + q.ref.name, on, l, q.op.slice(7)); if (res === true) res = 1; if (res === false) res = 0; if (res === undefined) res = null; }
+        l = []; i = 0; if (q.op !== 'invoke-static') l.push(deref(v[r[i++]])); q.ref.args.forEach(function (t) { x = v[r[i++]]; if (t === 'J') i++; l.push(t.length > 1 && x === 0 ? null : t === 'Z' ? !!x : x); });
+        x = sig(q.ref); own = null; if (q.op === 'invoke-virtual' || q.op === 'invoke-interface') { for (k = l[0].cls; k && self.ours[k]; k = self.ours[k].sup) if (self.ours[k].methods[x]) { own = self.ours[k].methods[x]; break; } } else if (self.ours[q.ref.of]) own = self.ours[q.ref.of].methods[x];
+        if (own) res = yield* self.exec(own, l); else { on = q.op === 'invoke-static' ? null : l.shift(); res = self.world.call(plain(q.ref.of) + '.' + q.ref.name, on, l, q.op.slice(7), x); if (res instanceof Wait) res = yield res; if (res === true) res = 1; if (res === false) res = 0; if (res === undefined) res = null; if (q.ref.name === '<init>' && typeof res === 'string') v[r[0]] = res; }      // a new String is not filled in afterwards, it is the answer
       } else throw new Error('can not run ' + q.op);
       at = h;
     } catch (e) {
@@ -253,4 +279,4 @@ Machine.prototype.run = function (m, args) {
     }
   }
 };
-module.exports = { read: read, verify: verify, api: api, Machine: Machine, Thrown: Thrown, sig: sig };
+module.exports = { read: read, verify: verify, api: api, Machine: Machine, Thrown: Thrown, Wait: Wait, sig: sig };

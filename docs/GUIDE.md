@@ -78,7 +78,16 @@ and `spec/flit.md` with `flit/engine.tlw`.
 
 ## Real web sites
 
-A page in a browser can't open network connections, so a small helper program does it for Moth:
+A page in a browser can't open network connections. Something around it has to:
+
+| Lantern runs | Real web sites |
+|---|---|
+| as the Android app | yes, the app opens the connections ([docs/phone.md](phone.md#real-web-sites)) |
+| through the helper below, on a computer | yes |
+| as a file or web page in a browser, also when installed from there | no |
+| on an iPhone or iPad | no, there is no way: only web pages can be installed there |
+
+Moth's start page and Settings, About, say which it is. On a computer a small helper program does it:
 
 ```
 node relay/relay.js
@@ -151,8 +160,8 @@ of that Linux that Burrow works around.
    `lib/gfx.tlw` and build their windows from `lib/ui.tlw`.
 4. Moth fetches a page (`moth/http.tlw`), parses it (`html.tlw`), works out styles (`css*.tlw`, `style.tlw`), lays it out
    (`layout*.tlw`), paints it (`paint*.tlw`), and runs its scripts in Flit through the bindings (`bind*.tlw`).
-5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay if there
-   is one.
+5. Addresses ending in `.example` are answered by `host/net.js` inside the page itself; others go through the relay or the
+   Android app, if there is one.
 
 The specifications are in `spec/`: `cpu.md`, `language.md`, `c.md`, `python.md`, `os.md`, `web.md`, `flit.md`, `solid.md` (3D), `linux.md`; `working.md` holds the rules for working on this project. `STATUS.md` says what was tested when.
 

@@ -29,7 +29,7 @@ start('/sys/apps/settings.lx\n'); h.wait(500 * slow);
 click(270, 220); check('wallpaper', setting('wallpaper'), 'aurora'); shot('aurora');
 click(90, 114); click(510, 195); check('12 hours', setting('clock'), '12'); shot('clock');
 click(390, 195); check('24 hours', setting('clock'), '24');
-click(90, 240); click(208, 310); check('no hello', setting('welcome'), 'off'); shot('about');
+click(90, 240); click(208, 260); check('no hello', setting('welcome'), 'off'); shot('about');
 h.wait(300); check('the wallpaper is still kept', setting('wallpaper'), 'aurora');
 click(90, 198); shot('storage');
 // a copy of everything: out and back

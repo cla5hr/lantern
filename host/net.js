@@ -4,7 +4,8 @@
 //   waiting() bytes to receive, send(bytes) -> taken, recv(max) -> bytes, close(); news() is called when something changed.
 // Host names of the built-in internet are answered right here, in memory, with real HTTP
 // replies made from the system disk (/sys/web/HOST/PATH) and the programs in sites.js. Nothing
-// leaves the page. Other names go through the relay if the page came from one (relay/relay.js).
+// leaves the page. Other names go through the relay if the page came from one (relay/relay.js), or through the Android app if it is around
+// the page (host/app.js, A.line). self.outside says whether one of them is there. Any other page has no way out: browsers open no such lines.
 // Runs in Node, in browsers and in Moth: old-fashioned JavaScript only.
 var sites = require('./sites.js');
 
@@ -114,7 +115,7 @@ function create(cfg) {
   self.computerPage = function () { return cfg.page ? cfg.page() : null; };
 
   var tools = {
-    files: files, text: text, recall: recall, keep: keep, escape: escape_, fields: fields, toUtf8: toUtf8, computerPage: function () { return self.computerPage(); },
+    outside: !!cfg.relay, files: files, text: text, recall: recall, keep: keep, escape: escape_, fields: fields, toUtf8: toUtf8, computerPage: function () { return self.computerPage(); },
     now: cfg.now || function () { return new Date(); }, random: function () { return Math.random(); },
     // Fills {{name}} in a text and <!--#include file--> from the same host.
     fill: function (host, t, vals) {
@@ -195,14 +196,14 @@ function create(cfg) {
   function Failed(why, news) { this.out = [toUtf8(why)]; this.outLen = this.out[0].length; news(); }
   Failed.prototype = { status: function () { return 4; }, waiting: function () { return this.outLen; }, send: function () { return 0; }, recv: function (max) { return take(this, max); }, close: function () { } };
 
-  // A connection through the relay: one WebSocket. First a line saying where to, then "ok" or
+  // A connection through the relay: one WebSocket (or through the app: what looks like one). First a line saying where to, then "ok" or
   // "no REASON", then bytes in both directions. Once these flow a failure only ends them: its text would be taken for some of them.
   function Relayed(host, port, flags, news) {
     var me = this, ws;
     this.state = 1; this.out = []; this.outLen = 0; this.news = news; this.gone = false;
     function over() { if (me.gone || me.state > 2) return; me.state = 3; news(); }
     function fail(why) { if (me.state === 2) return over(); if (me.gone || me.state > 2) return; me.state = 4; me.out = [toUtf8(why)]; me.outLen = me.out[0].length; news(); }
-    try { ws = this.ws = new WebSocket(cfg.relay.url || 'ws://' + window.location.host + '/line', ['lantern', cfg.relay.token]); } catch (e) { fail('The relay cannot be reached.'); return; }
+    try { ws = this.ws = cfg.relay.line ? cfg.relay.line(host, port, (flags & 1) === 1) : new WebSocket(cfg.relay.url || 'ws://' + window.location.host + '/line', ['lantern', cfg.relay.token]); } catch (e) { fail('The relay cannot be reached.'); return; }
     ws.binaryType = 'arraybuffer';
     ws.onopen = function () { ws.send(JSON.stringify({ host: host, port: port, tls: (flags & 1) === 1 })); };
     ws.onmessage = function (e) {
@@ -217,6 +218,7 @@ function create(cfg) {
   Relayed.prototype.waiting = function () { return this.outLen; };
   Relayed.prototype.send = function (b) {
     if (this.state !== 2 || this.ws.bufferedAmount > 1048576) return 0;
+    if (b.length > 1048576) b = b.subarray(0, 1048576);    // more at once is refused at the other end
     try { this.ws.send(b); } catch (e) { return 0; }
     return b.length;
   };
@@ -233,9 +235,9 @@ function create(cfg) {
     if (knows(host) || (host.slice(0, 4) === 'www.' && knows(host.slice(4)))) return port === 80 || port === 443 ? new Local(host, news) : new Failed('Nobody listens on port ' + port + ' of ' + host + '.', news);
     if (/(^|\.)example$/.test(host)) return new Failed('No computer on the built-in internet is called ' + host + '.', news);
     if (cfg.relay) return new Relayed(host, port, flags, news);
-    return new Failed('This copy of Lantern has no line to the outside world, only its built-in internet. Start it through the relay (relay/relay.js) to reach other computers.', news);
+    return new Failed('Lantern has only its built-in internet here. A browser does not let a web page open lines to other computers. The Android app of Lantern can reach real sites, and on a computer its helper can (node relay/relay.js). On an iPhone or iPad there is no way.', news);
   };
-  self.knows = knows;
+  self.knows = knows; self.outside = !!cfg.relay;
   return self;
 }
 module.exports = { create: create, archive: archive, toUtf8: toUtf8, fromUtf8: fromUtf8 };

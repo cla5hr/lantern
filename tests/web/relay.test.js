@@ -10,21 +10,15 @@ var left = [];
 [net, tls].forEach(function (m) { var real = m.connect; m.connect = function (o) { if (!o || typeof o !== 'object' || o.host === '127.0.0.1') return real.apply(m, arguments); left.push(o.host); var s = new net.Socket(); process.nextTick(function () { s.destroy(new Error('outside')); }); return s; }; });
 
 // ---- address rules, against Node's own block list ----
-var block = new net.BlockList(), cidr4 = ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.31.196.0/24', '192.52.193.0/24', '192.88.99.0/24', '192.168.0.0/16', '192.175.48.0/24', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4'];
-cidr4.forEach(function (c) { c = c.split('/'); block.addSubnet(c[0], +c[1]); });
-function num(s) { return s.split('.').reduce(function (n, x) { return n * 256 + +x; }, 0); }
-function dot(n) { return [n / 16777216 | 0, (n / 65536 | 0) & 255, (n / 256 | 0) & 255, n % 256].map(function (x) { return x & 255; }).join('.'); }
-cidr4.forEach(function (c) {
-  var p = c.split('/'), a = num(p[0]), z = a + Math.pow(2, 32 - p[1]) - 1;
-  [a - 1, a, a + 1, (a + z) >>> 1, z - 1, z, z + 1].forEach(function (n) { if (n < 0 || n > 4294967295) return; var s = dot(n); check((A.refuse(s) !== null) === block.check(s), 'border ' + s, A.refuse(s)); });
-});
+var L = require('./address_list.js'), block = L.block, dot = L.dot, NETS = L.NETS;
+L.borders().forEach(function (s) { check((A.refuse(s) !== null) === block.check(s), 'border ' + s, A.refuse(s)); });
 for (var i = 0; i < 65536; i++) { var s2 = (i >> 8) + '.' + (i & 255) + '.' + (i * 7 & 255) + '.' + (i * 13 & 255); if ((A.refuse(s2) !== null) !== block.check(s2)) check(false, s2, A.refuse(s2)); }
 check(true, 'every /16');
 for (i = 0; i < 100000; i++) { var r = dot(crypto.randomInt(4294967296)); if ((A.refuse(r) !== null) !== block.check(r)) check(false, r, A.refuse(r)); }
 check(true, 'random addresses');
-['8.8.8.8', '1.1.1.1', '93.184.216.34', '223.255.255.255', '172.15.255.255', '172.32.0.0', '100.63.255.255', '100.128.0.0', '9.255.255.255', '11.0.0.0', '126.255.255.255', '128.0.0.0', '2606:4700:4700::1111', '2a00:1450::1', '2001:4860:4860::8888', '2001:200::1', '2400::', '3fff:1000::1', '2003::1', '2001:db7:ffff::', '2001:db9::'].forEach(function (a) { check(A.refuse(a) === null, 'public ' + a, A.refuse(a)); });
-['::', '::1', '0:0:0:0:0:0:0:1', '::0.0.0.1', '::ffff:127.0.0.1', '::ffff:8.8.8.8', '::FFFF:7f00:1', '0:0:0:0:0:ffff:0a00:0001', '::127.0.0.1', '::8.8.8.8', '::ffff:0:8.8.8.8', '64:ff9b::8.8.8.8', '64:ff9b::7f00:1', '64:ff9b:1::1', '100::1', 'fc00::1', 'fd12:3456::1', 'fdff::', 'fe80::1', 'febf:ffff::1', 'fec0::1', 'ff02::1', 'ff0e::1', 'FF00::', '2001::1', '2001:0:7f00:1::', '2001:1ff:ffff::1', '2001:2::1', '2001:20::1', '2001:db8::1', '2001:0db8:ffff:ffff:ffff:ffff:ffff:ffff', '2002:7f00:1::1', '2002:808:808::1', '2620:4f:8000::1', '3fff::1', '3fff:fff:ffff::', '4000::1', '1fff::1', 'e000::1', '5f00::1'].forEach(function (a) { check(A.refuse(a) !== null, 'refused ' + a); });
-['', ' ', 'localhost', '127.1', '1.2.3', '1.2.3.4.5', '256.1.1.1', '01.2.3.4', '1.2.3.04', '0x7f.0.0.1', '2130706433', '1.2.3.4 ', '1.2.3.4\n', '-1.2.3.4', '1.2.3.4%0', 'fe80::1%eth0', '2606:4700::1%1', '1::2::3', ':1', '1:', '1:2:3:4:5:6:7', '1:2:3:4:5:6:7:8:9', '12345::', 'g::', '[2606::1]', '::1.2.3', '::1.2.3.256', '1.2.3.4::', '2606:::1', '1:2:3:4:5:6:7:1.2.3.4', undefined, null, 5].forEach(function (a) { check(A.refuse(a) === 'not an address', 'malformed ' + JSON.stringify(a), A.refuse(a)); });
+L.PUBLIC.forEach(function (a) { check(A.refuse(a) === null, 'public ' + a, A.refuse(a)); });
+L.REFUSED.forEach(function (a) { check(A.refuse(a) !== null, 'refused ' + a); });
+L.MALFORMED.forEach(function (a) { check(A.refuse(a) === 'not an address', 'malformed ' + JSON.stringify(a), A.refuse(a)); });
 for (i = 0; i < 20000; i++) { // the parser agrees with Node about what is an address and what it means
   var g = []; for (var k = 0; k < 8; k++) g.push(crypto.randomInt(3) ? crypto.randomInt(65536) : 0);
   var t = g.map(function (x) { return x.toString(16); }).join(':'), sh = t.replace(/(^|:)0(:0)+(:|$)/, '::'); if (net.isIPv6(sh)) t = sh;
@@ -36,22 +30,12 @@ check(true, 'random IPv6');
 ['example.com', 'xn--bcher-kva.example', 'a.b.c.d.e', '8.8.8.8', '2606:4700::1', '127.0.0.1'].forEach(function (n) { check(R.badName(n) === null, 'name ' + n, R.badName(n)); });
 
 // ---- the computer itself and its neighbours, which may well have public addresses ----
-var NETS = { a: [{ address: 'fe80::1:2%7', family: 'IPv6', cidr: 'fe80::1:2%7/64' }, { address: '2606:4700:1234:5678:9:a:b:c', family: 'IPv6', cidr: '2606:4700:1234:5678:9:a:b:c/64' }], b: [{ address: '8.20.30.40', family: 'IPv4', cidr: '8.20.30.40/22' }], c: [{ address: '9.9.9.9', family: 'IPv4', cidr: null }, { address: '4.4.4.4', family: 'IPv4', cidr: '4.4.4.4/0' }], lo: [{ address: '127.0.0.1', family: 'IPv4', cidr: '127.0.0.1/8', internal: true }] };
-['2606:4700:1234:5678:9:a:b:c', '2606:4700:1234:5678::1', '2606:4700:1234:5601::1', '2606:4700:1234:56ff:ffff::', '8.20.30.40', '8.20.28.0', '8.20.31.255', '9.9.9.9', '4.4.4.4'].forEach(function (a) { check(A.refuse(a) === null && A.own(a, NETS) === 'home network', 'own network ' + a, A.own(a, NETS)); });
-['2606:4700:1234:5578::1', '2606:4700:1234:5700::1', '2606:4700:1235:5678::1', '8.20.27.255', '8.20.32.0', '9.9.9.8', '4.4.4.5', '1.1.1.1', '2a00:1450::1'].forEach(function (a) { check(A.own(a, NETS) === null, 'not the own network ' + a, A.own(a, NETS)); });
+L.HOME.forEach(function (a) { check(A.refuse(a) === null && A.own(a, NETS) === 'home network', 'own network ' + a, A.own(a, NETS)); });
+L.NOT_HOME.forEach(function (a) { check(A.own(a, NETS) === null, 'not the own network ' + a, A.own(a, NETS)); });
 check(A.own('1.1.1.1', {}) === null, 'no networks at all');
 
 // ---- a certificate made on the spot (DER by hand; Node can sign but not issue) ----
-function der(tag, parts) { var b = Buffer.isBuffer(parts) ? parts : Buffer.concat(parts), n = b.length; return Buffer.concat([Buffer.from(n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : [tag, 0x82, n >> 8, n & 255]), b]); }
-function oid(s) { var a = s.split('.').map(Number), out = [a[0] * 40 + a[1]]; a.slice(2).forEach(function (n) { var p = [n & 127]; while (n >>= 7) p.unshift(n & 127 | 128); out = out.concat(p); }); return der(6, Buffer.from(out)); }
-function certificate(name) {
-  var keys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), alg = der(0x30, [oid('1.2.840.10045.4.3.2')]), dn = der(0x30, [der(0x31, [der(0x30, [oid('2.5.4.3'), der(12, Buffer.from(name))])])]);
-  function time(ms) { return der(0x17, Buffer.from(new Date(ms).toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z')); }
-  var tbs = der(0x30, [der(0xA0, [der(2, Buffer.from([2]))]), der(2, Buffer.from([1, 2, 3])), alg, dn, der(0x30, [time(Date.now() - 864e5), time(Date.now() + 864e5)]), dn, keys.publicKey.export({ type: 'spki', format: 'der' }),
-    der(0xA3, [der(0x30, [der(0x30, [oid('2.5.29.17'), der(4, [der(0x30, [der(0x82, Buffer.from(name))])])]), der(0x30, [oid('2.5.29.19'), der(1, Buffer.from([255])), der(4, [der(0x30, [der(1, Buffer.from([255]))])])])])])]);
-  var cert = der(0x30, [tbs, alg, der(3, [Buffer.from([0]), crypto.sign('sha256', tbs, keys.privateKey)])]);
-  return { cert: '-----BEGIN CERTIFICATE-----\n' + cert.toString('base64').replace(/(.{64})/g, '$1\n') + '\n-----END CERTIFICATE-----\n', key: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }) };
-}
+var certificate = require('./certificate.js').certificate;
 
 // ---- the page's side of a line: host/net.js with a WebSocket that dies ----
 (function () {

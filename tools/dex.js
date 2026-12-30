@@ -8,17 +8,18 @@ var crypto = require('crypto');
 // c:   a string, type, field or method follows.
 var OPS = {
   'nop': [0x00, '10x'], 'move': [0x01, '12x'], 'move-object': [0x07, '12x'], 'move-result': [0x0a, '11x'], 'move-result-wide': [0x0b, '11x'], 'move-result-object': [0x0c, '11x'], 'move-exception': [0x0d, '11x'],
-  'return-void': [0x0e, '10x'], 'return': [0x0f, '11x'], 'return-object': [0x11, '11x'], 'const/4': [0x12, '11n'], 'const/16': [0x13, '21s'], 'const': [0x14, '31i'], 'const/high16': [0x15, '21h'], 'const-wide/16': [0x16, '21s'],
+  'return-void': [0x0e, '10x'], 'return': [0x0f, '11x'], 'return-object': [0x11, '11x'], 'const/4': [0x12, '11n'], 'const/16': [0x13, '21s'], 'const': [0x14, '31i'], 'const/high16': [0x15, '21h'], 'const-wide/16': [0x16, '21s'], 'const-wide/32': [0x17, '31i'],
   'const-string': [0x1a, '21c', 'string'], 'check-cast': [0x1f, '21c', 'type'], 'instance-of': [0x20, '22c', 'type'], 'array-length': [0x21, '12x'], 'new-instance': [0x22, '21c', 'type'], 'new-array': [0x23, '22c', 'type'], 'throw': [0x27, '11x'], 'goto': [0x28, '10t'], 'goto/16': [0x29, '20t'],
   'cmp-long': [0x31, '23x'], 'if-eq': [0x32, '22t'], 'if-ne': [0x33, '22t'], 'if-lt': [0x34, '22t'], 'if-ge': [0x35, '22t'], 'if-gt': [0x36, '22t'], 'if-le': [0x37, '22t'],
   'if-eqz': [0x38, '21t'], 'if-nez': [0x39, '21t'], 'if-ltz': [0x3a, '21t'], 'if-gez': [0x3b, '21t'], 'if-gtz': [0x3c, '21t'], 'if-lez': [0x3d, '21t'],
-  'aget': [0x44, '23x'], 'aget-object': [0x46, '23x'], 'aput': [0x4b, '23x'], 'aput-object': [0x4d, '23x'],
+  'aget': [0x44, '23x'], 'aget-wide': [0x45, '23x'], 'aget-object': [0x46, '23x'], 'aget-byte': [0x48, '23x'], 'aput': [0x4b, '23x'], 'aput-wide': [0x4c, '23x'], 'aput-object': [0x4d, '23x'], 'aput-byte': [0x4f, '23x'],
   'iget': [0x52, '22c', 'field'], 'iget-wide': [0x53, '22c', 'field'], 'iget-object': [0x54, '22c', 'field'], 'iget-boolean': [0x55, '22c', 'field'], 'iput': [0x59, '22c', 'field'], 'iput-wide': [0x5a, '22c', 'field'], 'iput-object': [0x5b, '22c', 'field'], 'iput-boolean': [0x5c, '22c', 'field'],
   'sget': [0x60, '21c', 'field'], 'sget-object': [0x62, '21c', 'field'],
   'invoke-virtual': [0x6e, '35c', 'method'], 'invoke-super': [0x6f, '35c', 'method'], 'invoke-direct': [0x70, '35c', 'method'], 'invoke-static': [0x71, '35c', 'method'], 'invoke-interface': [0x72, '35c', 'method'], 'invoke-direct/range': [0x76, '3rc', 'method'],
-  'add-int': [0x90, '23x'], 'sub-int': [0x91, '23x'], 'add-long': [0x9b, '23x'], 'sub-long': [0x9c, '23x'], 'and-int/2addr': [0xb5, '12x'], 'or-int/2addr': [0xb6, '12x'], 'add-int/lit8': [0xd8, '22b']
+  'add-int': [0x90, '23x'], 'sub-int': [0x91, '23x'], 'rem-int': [0x94, '23x'], 'ushr-int': [0x9a, '23x'], 'add-long': [0x9b, '23x'], 'sub-long': [0x9c, '23x'], 'add-int/2addr': [0xb0, '12x'], 'sub-int/2addr': [0xb1, '12x'], 'and-int/2addr': [0xb5, '12x'], 'or-int/2addr': [0xb6, '12x'],
+  'and-int/lit16': [0xd5, '22s'], 'add-int/lit8': [0xd8, '22b'], 'rsub-int/lit8': [0xd9, '22b'], 'mul-int/lit8': [0xda, '22b'], 'and-int/lit8': [0xdd, '22b'], 'shl-int/lit8': [0xe0, '22b'], 'ushr-int/lit8': [0xe2, '22b']
 };
-var FLAGS = { 'public': 1, 'private': 2, 'protected': 4, 'static': 8, 'final': 16, 'constructor': 0x10000 };
+var FLAGS = { 'public': 1, 'private': 2, 'protected': 4, 'static': 8, 'final': 16, 'volatile': 64, 'constructor': 0x10000 };
 function fail(n, what) { throw new Error('line ' + n + ': ' + what); }
 function pieces(s) { var out = [], re = /\[*(?:[VZBSCIJFD]|L[^;]+;)/g, m, end = 0; while ((m = re.exec(s))) { if (m.index !== end) return null; out.push(m[0]); end = re.lastIndex; } return end === s.length ? out : null; }
 function method(s, n) { var m = /^(\[*L[^;]+;)->([\w<>$]+)\(([^)]*)\)(\S+)$/.exec(s), a = m && pieces(m[3]), r = m && pieces(m[4]); if (!a || !r || r.length !== 1) fail(n, 'not a method: ' + s); return { of: m[1], name: m[2], args: a, ret: r[0] }; }
@@ -89,7 +90,7 @@ function assemble(text) {
 
   function code(m) { // the code_item of one method
     var ins = words(m.args) + (m.flags & 8 ? 0 : 1), regs = m.locals + ins, outs = 0, at = 0, u = [], tries = [], lists = [], out, b, w;
-    var SIZE = { '10x': 1, '12x': 1, '11x': 1, '11n': 1, '10t': 1, '20t': 2, '21s': 2, '21h': 2, '21c': 2, '21t': 2, '22t': 2, '22c': 2, '22b': 2, '23x': 2, '31i': 3, '35c': 3, '3rc': 3 };
+    var SIZE = { '10x': 1, '12x': 1, '11x': 1, '11n': 1, '10t': 1, '20t': 2, '21s': 2, '21h': 2, '21c': 2, '21t': 2, '22t': 2, '22c': 2, '22b': 2, '22s': 2, '23x': 2, '31i': 3, '35c': 3, '3rc': 3 };
     m.code.forEach(function (q) { q.at = at; at += SIZE[OPS[q.op][1]]; });
     function spot(l, n) { if (m.labels[l] === undefined) fail(n, 'no label ' + l); return m.labels[l] < m.code.length ? m.code[m.labels[l]].at : at; }
     m.code.forEach(function (q) {
@@ -112,6 +113,7 @@ function assemble(text) {
       else if (f === '21c') { want(2); u.push(o[0] | reg(a[0], 255) << 8, indexOf(q)); }
       else if (f === '22c') { want(3); u.push(o[0] | reg(a[0], 15) << 8 | reg(a[1], 15) << 12, indexOf(q)); }
       else if (f === '22b') { want(3); u.push(o[0] | reg(a[0], 255) << 8, reg(a[1], 255) | (within(number(a[2], n), -128, 127) & 255) << 8); }
+      else if (f === '22s') { want(3); u.push(o[0] | reg(a[0], 15) << 8 | reg(a[1], 15) << 12, within(number(a[2], n), -32768, 32767) & 0xffff); }
       else if (f === '23x') { want(3); u.push(o[0] | reg(a[0], 255) << 8, reg(a[1], 255) | reg(a[2], 255) << 8); }
       else { // calls: the registers of what is handed over
         v = words(q.ref.args) + (q.op === 'invoke-static' ? 0 : 1); outs = Math.max(outs, v);

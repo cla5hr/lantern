@@ -1,6 +1,8 @@
 'use strict';
 // Which addresses the relay may connect to: only ordinary public ones. Works on numbers, never
 // on the text of an address, so that no odd spelling gets past it.
+// The Android app has the same rules once more, in its own language (phone/app.smali, class Addresses; the table comes from here):
+// whatever changes here changes there. tests/web/address_list.js is held against both.
 
 // "1.2.3.4" → [1, 2, 3, 4], strictly four decimal numbers; null otherwise.
 function parse4(s) {
@@ -35,6 +37,7 @@ var BLOCKS4 = [
   [172, 16, 0, 0, 12, 'private'], [192, 0, 0, 0, 24, 'reserved'], [192, 0, 2, 0, 24, 'documentation'], [192, 31, 196, 0, 24, 'reserved'], [192, 52, 193, 0, 24, 'reserved'], [192, 88, 99, 0, 24, 'reserved'],
   [192, 168, 0, 0, 16, 'private'], [192, 175, 48, 0, 24, 'reserved'], [198, 18, 0, 0, 15, 'benchmarks'], [198, 51, 100, 0, 24, 'documentation'], [203, 0, 113, 0, 24, 'documentation'], [224, 0, 0, 0, 4, 'multicast'], [240, 0, 0, 0, 4, 'reserved']
 ];
+var INNER = ['private', 'shared by carriers', 'loopback', 'link-local'];
 function value4(a) { return a[0] * 16777216 + a[1] * 65536 + a[2] * 256 + a[3]; }
 function refuse4(a) {
   var v = value4(a), i, b, size;
@@ -55,6 +58,9 @@ function refuse6(a) { // only 2000::/3 is public at all; some of it is set aside
   if (a[0] === 0x2002) return 'tunnelled IPv4';
   if (a[0] === 0x2620 && a[1] === 0x4F && a[2] === 0x8000) return 'reserved';
   if (a[0] === 0x3FFF && a[1] < 0x1000) return 'documentation';
+  // Networks without IPv4 of their own, mobile ones above all, have a machine that translates: PREFIX::10.0.0.1, with a prefix that only they know,
+  // is their inner 10.0.0.1. Nobody else ends an address with a private IPv4 one.
+  if (a[4] === 0 && a[5] === 0 && INNER.indexOf(refuse4([a[6] >> 8, a[6] & 255, a[7] >> 8, a[7] & 255])) >= 0) return 'translated IPv4';
   return null;
 }
 // null: fine to connect to; else the reason why not.

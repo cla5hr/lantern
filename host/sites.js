@@ -13,9 +13,13 @@ function dateText(d) { return DAYS[d.getDay()] + ', ' + d.getDate() + ' ' + MONT
 function decoded(s) { try { return decodeURIComponent(s); } catch (e) { return s; } }
 function go(to, headers) { return { status: 303, headers: [['Location', to]].concat(headers || []), body: 'See ' + to }; }
 
+// What Moth's start page says about real web sites: whether they can be reached from here depends on what is around the page (net.js).
+var OUTSIDE = 'Real web sites work here, too: type an address at the top. Nobody out there is asked for anything before you do.';
+var INSIDE = 'Real web sites can\u2019t be reached from here, because browsers don\u2019t let a page open lines to them. <a href="http://almanac.example/network.html#outside">What reaches them</a>';
+
 // Values every page may use as {{name}}.
 function values(q, t) {
-  var d = t.now(), key = 'visits', all, n, i, v = { today: dateText(d), year: String(d.getFullYear()), time: two(d.getHours()) + ':' + two(d.getMinutes()), host: q.host };
+  var d = t.now(), key = 'visits', all, n, i, v = { today: dateText(d), year: String(d.getFullYear()), time: two(d.getHours()) + ':' + two(d.getMinutes()), host: q.host, outside: t.outside ? OUTSIDE : INSIDE };
   if (q.host === 'lodgings.example' && (/\/$/.test(q.path) ? t.files.isDir('/' + q.host + q.path.slice(0, -1)) : /\.html$/.test(q.path) && t.files.read('/' + q.host + q.path))) { // the visitor counters of the home pages
     all = t.recall(key, {}); all[q.path] = (all[q.path] || 0) + 1; t.keep(key, all);
     for (n = 0, i = 0; i < q.path.length; i++) n = (n * 31 + q.path.charCodeAt(i)) % 41000;

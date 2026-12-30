@@ -24,7 +24,7 @@ operating system, **Moth** the web browser and **Flit** Moth's JavaScript engine
 | 0x23 | W | dirty rectangle `x \| y<<16`, then |
 | 0x24 | W | `w \| h<<16`: shows that rectangle |
 | 0x25 | W | mouse pointer shape: 0 arrow, 1 text, 2 hand, 3 move, 4 resize ↘, 5 wait, 6 resize ↔, 7 resize ↕, 8 hidden, 9 resize ↗; plus 256 where a finger that moves up or down scrolls |
-| 0x26 | R | what the screen is: 1 whole screen, 2 touched by fingers, 4 could be whole, 8 another tab runs the first Lantern (this one saves nothing), 16 the browser may forget what is saved, 32 it can be installed as an app now, 64 it runs as one, 128 only the user can install it (Safari on a phone or tablet: Share, Add to Home Screen) |
+| 0x26 | R | what the screen is: 1 whole screen, 2 touched by fingers, 4 could be whole, 8 another tab runs the first Lantern (this one saves nothing), 16 the browser may forget what is saved, 32 it can be installed as an app now, 64 it runs as one, 128 only the user can install it (Safari on a phone or tablet: Share, Add to Home Screen), 1024 real web sites can be reached: something around the page opens lines for it, the helper in `relay/` or the Android app |
 | 0x26 | W | asks for: 0 no whole screen, 1 whole screen, 2 keyboard on the screen, 3 none, 4 there is unsaved work, 5 there isn't, 6 the browser's question whether to install Lantern (right after a click or a key) |
 | 0x30 | R | next input event: type (0 = none). Then 0x31, 0x32, 0x33 = a, b, c of that event. Type 10: the page around the machine was hidden (a = 1) or is back (0); the window with the keyboard gets Ev.Blur or Ev.Focus. Type 11: the user clicked into the page of port 0x91; its window comes to the front |
 | 0x40 | W | disk number for the next command (0 system, 1 user) |
