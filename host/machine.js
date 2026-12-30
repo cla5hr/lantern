@@ -9,8 +9,9 @@
 //   outside: names of the pages that the browser outside can show in a hole of our screen, or null;
 //   link {base: address for links, file: from link.js or null, ask(what)} = the file in the page's address
 //   wire: from wire.js or null = the other Lantern
+//   onCarry(what) = the user would like to do something with the whole computer (host/carry.js), carry() what can be done
 //   onHole(null or {page, has, x, y, w, h, parts: [[x, y, w, h]]}) = where that hole is, page: number in that list, has: it has the keyboard
-var isa = require('./isa.js');
+var isa = require('./isa.js'), freeze = require('./freeze.js');
 var B = isa.BASE, CODE = 0x11000, DATA = 0x810000;
 
 // User disk: 64 KiB chunks made on demand. dirty lists chunks changed since the last commit.
@@ -44,6 +45,7 @@ function Machine(opts) {
   this.pcm = opts.samples || new (require('./samples.js').Samples)(opts.now); this.pcm.reset(); this.stream = 0; this.took = 0;
   this.slot = 0; this.conns = []; this.netBuf = 0; this.netGot = 0; this.news = 0;
   this.testStatus = 0; this.line = ''; this.clip = null;
+  this.pools = []; this.held = {}; this.at = [0, 0]; this.wires = [];              // for freezing: where the kernel's lists of memory are; the keys and buttons that are down (keys, -1 - button, -10 - controller), the pointer; channels to others that are not open now
   this.hatch = []; this.coming = 0; this.parcel = null; this.look = 0; // files from outside, how many are on their way, one going out, screen state
   this.budget = opts.Jit ? 400000 : 40000;
   this.on = true;
@@ -97,6 +99,7 @@ P.portIn = function (p) {
     case 0x92: return this.names.length;
     case 0xa0: case 0xa1: case 0xa3: return this.linkIn(p);
     case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: return this.wireIn(p);
+    case 0xc0: case 0xc1: case 0xc3: return this.o.carry ? this.o.carry(p - 0xc0) | 0 : 0;
   }
   return 0;
 };
@@ -167,6 +170,8 @@ P.portOut = function (p, v) {
     case 0x92: this.name = this.names[v >>> 0] || null; return;
     case 0xa1: case 0xa2: case 0xa3: this.linkOut(p, v); return;
     case 0xb0: case 0xb1: case 0xb4: case 0xb5: case 0xb6: case 0xb7: case 0xb8: case 0xb9: case 0xba: this.wireOut(p, v); return;
+    case 0xc0: if (this.o.onCarry) this.o.onCarry(v); return;
+    case 0xc2: if (this.pools.length < 4) this.pools.push(v); return;
     case 0x93: // places on the screen that are keys for fingers
       if (!this.o.onPad) return;
       a = (v - B) >> 2; d = this.cpu.M32; c = [];
@@ -182,6 +187,8 @@ P.portOut = function (p, v) {
 };
 P.sound = function () { var s = this.snd[this.voice]; if (this.o.onSound) this.o.onSound(this.voice, s[0], s[1], s[2]); };
 P.send = function (t, a, b, c) { // input event; moves are merged
+  if (t === 1) this.held[a] = 1; else if (t === 2) delete this.held[a]; else if (t === 4) this.held[-1 - (c & 7)] = 1; else if (t === 5) delete this.held[-1 - (c & 7)]; else if (t === 12) { if (a & 256) this.held[-10 - (a & 3)] = 1; else delete this.held[-10 - (a & 3)]; }
+  if ((t === 3 || t === 4) && a !== -32768) this.at = [a, b];
   var l = this.input.length ? this.input[this.input.length - 1] : null;
   if (t === 3 && l && l[0] === 3 && l[3] === c) { l[1] = a; l[2] = b; } else if (t === 12 && l && l[0] === 12 && l[1] === a && !((l[2] ^ b) & 0x1ffff)) { l[2] = b; l[3] = c; } // the same buttons: only the sticks moved
   else this.input.push([t, a | 0, b | 0, c | 0]);
@@ -210,7 +217,9 @@ P.linkOut = function (p, v) {
 };
 // The other Lantern (host/wire.js, lib/wire.tlw).
 P.wireIn = function (p) {
-  var w = this.o.wire, m; if (!w) return p === 0xb7 ? -1 : p === 0xb5 ? this.wireGot : 0;
+  var w = this.o.wire, m;
+  if (p === 0xb6) { m = this.wireNews.shift() || 0; if (!this.wireNews.length) this.cpu.pending &= ~16; return m; }
+  if (!w) return p === 0xb7 ? -1 : p === 0xb5 ? this.wireGot : 0;
   switch (p) {
     case 0xb0: return w.state();
     case 0xb1: return w.why();
@@ -218,13 +227,12 @@ P.wireIn = function (p) {
     case 0xb3: return w.rtt();
     case 0xb4: return w.text().length;
     case 0xb5: return this.wireGot;
-    case 0xb6: m = this.wireNews.shift() || 0; if (!this.wireNews.length) this.cpu.pending &= ~16; return m;
     case 0xb7: return w.next(this.wireAt);
   }
   return w.peer(this.wireAt);
 };
 P.wireOut = function (p, v) {
-  var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; return; }
+  var w = this.o.wire, a = (v - B) >> 2, d = this.cpu.M32, b; if (!w) { this.wireGot = -6; if (p === 0xb9) this.wires[v & 63] = ''; return; }
   if (p === 0xb0) w.act(v);
   else if (p === 0xb1) this.wireGot = w.take(new TextDecoder().decode(this.block(v)));
   else if (p === 0xb4) { b = new TextEncoder().encode(w.text()); if (d[a + 1] >= 0 && d[a + 2] >= 0) this.put(d[a], b.subarray(d[a + 1], d[a + 1] + d[a + 2])); }
@@ -256,4 +264,24 @@ P.run = function (ms) {
   }
   return null;
 };
-module.exports = { Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };
+// ---- frozen and thawed (host/freeze.js) ----
+// Goes on until the kernel is in the middle of nothing: a program runs, or all of them wait. false: it doesn't come to that.
+P.settle = function (ms) {
+  var end = this.o.now() + (ms || 500);
+  while (this.on && !this.cpu.waiting && !(this.cpu.M32[(isa.ST.SREG >> 2) + isa.SR.STATUS] & 2)) { if (this.o.now() > end || this.cpu.run(200) === 'halt') return false; }
+  return this.on;
+};
+P.freeze = function () { return this.settle() ? freeze.take(this) : null; };      // all of it, as an object for freeze.pack or thaw; the machine itself goes on
+// A new machine that goes on where that one stood. opts as for Machine; kernel, system, ram and user come from what was frozen.
+function thaw(opts, shot) {
+  var o = {}, k, m, w = opts.width, h = opts.height; for (k in opts) o[k] = opts[k];
+  o.kernel = { code: new Int32Array(0), data: new Uint8Array(0), bss: 0, entry: 0 }; o.system = shot.system; o.ram = shot.ram; o.width = shot.state.width; o.height = shot.state.height; o.user = freeze.disk(shot, Store);
+  m = new Machine(o); freeze.into(m, shot); m.moved(1, w, h);
+  return m;
+}
+// The kernel is told that the world around it is another one: 1 thawed, 2 turned back.
+P.moved = function (what, w, h) {
+  if (this.o.onFrameBuffer && this.fb) this.o.onFrameBuffer(this.fb, this.width, this.height);
+  this.send(13, what, 0, 0); if (what === 1 || w !== this.width || h !== this.height) this.resize(w, h);
+};
+module.exports = { thaw: thaw, Machine: Machine, Store: Store, CODE: CODE, DATA: DATA };

@@ -146,9 +146,9 @@ function talk(o) {
       c.taken = s; o.news(i);
     }
   };
-  T.open = function (name) { // the number of the channel; -1: it is open already, -2: no such name, -3: too many
+  T.open = function (name, where) { // the number of the channel; -1: it is open already, -2: no such name, -3: too many
     var i, c, k = -3; if (!/^[a-z0-9-]{1,16}$/.test(name)) return -2;
-    for (i = CHANNELS - 1; i >= 0; i--) { if (chans[i].name === name) return -1; if (!chans[i].name) k = i; }
+    for (i = CHANNELS - 1; i >= 0; i--) { if (chans[i].name === name) return -1; if (!chans[i].name && (where === undefined || where === i)) k = i; }
     if (k < 0) return k;
     c = chans[k]; c.name = name; c.epoch = c.epoch + 1 & 255; empty(c);
     if (on) { say(k); pair(k); }
@@ -420,6 +420,7 @@ function create(cfg) {
   function of(c) { return c >= 0 && c < PEOPLE * CHANNELS ? people[c / CHANNELS | 0].talk : people[0].talk; }
   function at(c) { return c >= 0 && c < PEOPLE * CHANNELS ? c % CHANNELS : -1; }
   W.open = function (name, who) { var r; who = who || 0; if (!people[who]) return -2; r = people[who].talk.open(name); return r < 0 ? r : who * CHANNELS + r; };
+  W.reopen = function (c, name) { return of(c).open(name, at(c)); };      // with the number it had before (host/freeze.js)
   W.close = function (c) { of(c).close(at(c)); };
   W.closeAll = function () { for (var c = 0; c < PEOPLE * CHANNELS; c++) W.close(c); };
   W.name = function (c) { return of(c).name(at(c)); };

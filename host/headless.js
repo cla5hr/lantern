@@ -2,6 +2,7 @@
 // Runs the whole machine in Node with a virtual clock: when the machine is idle, time jumps
 // to its next deadline, so scripted sessions finish quickly. Used by tools/boot.js and tests.
 //   var h = new Headless(image, {interp, width, height, user, net, log, unix})
+//   {thaw: what machine.freeze() or freeze.unpack() gave}: goes on with that one
 //   h.wait(ms); h.click(x, y); h.type('text'); h.key('Enter', mods); h.shot('file.png'); h.output
 var fs = require('fs'), path = require('path');
 var Machine = require('./machine.js').Machine, Store = require('./machine.js').Store, Cpu = require('./cpu.js').Cpu, Symbols = require('./trace.js').Symbols, KEYS = require('./usermode.js').KEYS;
@@ -12,14 +13,15 @@ function Headless(img, opts) {
   this.user = opts.user || new Store(131072); this.hole = null; // where a page of the browser outside would show, with opts.outside = the names of such pages
   function now() { return performance.now() + self.skip; }
   this.now = now; this.samples = new (require('./samples.js').Samples)(now); this.samples.tape = [];      // h.samples.tape: every block of samples a program played
-  this.m = new Machine({
+  var o = {
     Cpu: opts.check ? require('./check.js').checkedCpu() : Cpu, Jit: opts.interp || opts.check ? null : require('./jit.js').Jit, ram: opts.ram || 268435456, kernel: { code: code, data: k.bin.subarray(k.codeBytes), bss: k.bss, entry: k.entry }, system: img.system, user: this.user,
     width: opts.width || 1024, height: opts.height || 700, now: now, net: opts.net || null, unix: opts.unix, zone: opts.zone, samples: this.samples,
     outside: opts.outside || null, link: opts.link || null, wire: opts.wire || null, onHole: function (h) { self.hole = h; },
     onPresent: function (x, y, w, h) { self.presented += w * h; }, onCursor: function (n) { self.cursor = n; }, onSound: function (v, w, a, f) { self.sounds.push([v, w, a, f]); }, onClip: function (b) { self.clip = Buffer.from(b).toString(); },
     onPower: function (m, s) { self.power = [m, s]; }, onConsole: function (l) { self.console(Buffer.from(l, 'latin1').toString()); },
     onHalt: function (t) { self.halted = t; var s = self.sym('kernel', 0x11000); self.console('MACHINE HALTED: cause ' + t.cause + ' info 0x' + (t.info >>> 0).toString(16) + '/' + t.info2); if (s) s.unwind(self.m.cpu, t.epc).forEach(function (l) { self.console('    at ' + l); }); }
-  });
+  };
+  this.m = opts.thaw ? require('./machine.js').thaw(o, opts.thaw) : new Machine(o); if (opts.thaw) this.user = this.m.o.user;
   if (opts.check) this.m.cpu.shadow = new (require('./check.js').Shadow)(this.m.cpu, function (msg, pc) {
     if (self.halted) return; self.halted = { cause: 0 }; self.console('MEMORY CHECK: ' + msg); self.traceAt(pc); self.m.on = false; self.m.cpu.stop = true;
   });
