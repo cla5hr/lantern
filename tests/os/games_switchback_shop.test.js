@@ -41,6 +41,10 @@ part('ride', function () {                                      // a ride from t
   r = go(d, [{ resize: [320, 200] }, { frames: 2600 }, shot('raced')], { args: ['ride', '4', '/home/Roads/My road.road', 'clock'] }); a = Object.keys(r).filter(function (k) { return /^best\d{10}$/.test(k); })[0]; ok(a && +r[a] > 900 && +r[a] < 2400 && +r['medal' + a.slice(4)] >= 1, 'the race on it: ' + JSON.stringify(r)); ok(!r.best1 && !r.gold1 && r.road === undefined, 'counted for one of the twelve');
   ok(/^switchback own$/m.test(G.read(d, 'awards.txt')) && !/switchback gold/.test(G.read(d, 'awards.txt')) && a && G.has(d, 'switchback.ghost' + a.slice(4)), 'the laurel or the light of the run: ' + G.read(d, 'awards.txt'));
 });
+part('tip', function () {                                       // what a button of the ride has written under itself does not stay when the ride is over
+  d = G.root('shop11'); go(d, [DRAW, { frames: 90 }, { shot: 'build/tmp-games/shop_a.png' }, { text: 'r' }, { frames: 60 }, M(3, 906, 20), { frames: 700 }, { shot: 'build/tmp-games/shop_b.png' }, key('Escape', 30), { shot: 'build/tmp-games/shop_c.png' }]);
+  a = ['a', 'b', 'c'].map(function (n) { var p = G.pixels('build/tmp-games/shop_' + n + '.png'), s = ''; for (var y = 46; y < 62; y += 2) for (var x = 870; x < 946; x += 2) s += p.at(x, y) + ' '; return s; }); ok(a[0] !== a[1], 'the ride goes on'); ok(a[0] === a[2], 'the small box of the ride is still there');
+});
 part('bad', function () {                                       // what is no road is not opened, and is not touched
   [Buffer.from('nothing'), Buffer.alloc(5000, 7), Buffer.concat([Buffer.from('SWRD'), Buffer.from([9]), Buffer.alloc(200, 1)]), Buffer.alloc(0)].forEach(function (x, i) { d = G.root('shop6'); fs.mkdirSync(path.join(d, 'home/Downloads')); var f = path.join(d, 'home/Downloads/x.road'); fs.writeFileSync(f, x); go(d, [{ frames: 5 }, i ? [] : shot('bad'), key('Enter', 60)], { args: ['/home/Downloads/x.road'] }); ok(fs.readFileSync(f).equals(x) && !list(d).length, 'a file that is no road, ' + i); });
 });
