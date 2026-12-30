@@ -279,6 +279,61 @@ Open `/sys/share/tallow/examples/jars.tlw` in the editor. The program has two mi
 A debugger stops time for one program, and reads the book that the compiler has left behind, backwards.
 :::
 
+@chapter store A shelf for everybody
+> A computer on which only its maker's programs run is a toy. So it needs a place where others can put theirs. And then a question comes up that nobody has solved yet: whom do you trust?
+
+![shelf w=80](The Store. Each program was read before it came on the list.)
+
+You open the Store, press *Get*, and two seconds later there's a new program in the start menu. Let's look at what happens in these two seconds, for it isn't what you'd expect.
+
+## Programs that can be read
+
+Usually a store hands out *finished* programs: long rows of orders that no human being can read. You have to believe what the box says.
+
+Lantern's Store refuses those. A package holds the **text** of the program, just as somebody wrote it, and perhaps pictures and tunes. It's your own Lantern that makes a program out of it, with the compiler that sits inside anyway. *Get* means: fetch 15 kilobytes of text, translate them, done. So what runs is always what can be read, and *Read its text* is a button like any other.
+
+The Store itself is allowed two sentences. "Give me the list" and "Give me the package Anthill, version 1". It can't say an address, and it says nothing about you. The first sentence is only said when you open the Store, the second only when you press *Get*.
+
+## Half a program
+
+What if the power goes in the middle of it?
+
+Then there might be half a program lying around. So the new one is put together *beside* the old one, under a name that nobody looks at. Only when all of it is there, the two change places. If the power fails before, Lantern sweeps up at the next start and the old one is still there. If it fails after, it's the new one. The test pulls the plug at every single write to the disk, one after the other, and looks at what's left. There's never a half one.
+
+## From a friend, or from somebody who says so
+
+A package is a file. Anybody can make one (*Make a package* is in the Editor's menu), and send it to you. It didn't come from the Store's list, so nobody looked at it. What now?
+
+![tried w=80](Anthill, on trial. The strip at the top belongs to the page, no program can paint over it.)
+
+You can read it. Or you press *Try it in a visit*, and that is my favourite button in all of Lantern. Remember {page:freeze}: a running computer can be frozen. So your own computer is laid to rest, with all windows and the half-written letter, and beside it a second, empty one is switched on. The strange program is let loose in there. It may do what it likes: read all files (there are none), delete the disk (it's empty), look for the internet (there is no wire). You watch it for a while. Then you press *Back to my own*, the empty computer is thrown away with everything in it, and yours goes on in the middle of the sentence.
+
+If you like the program, you say *Keep it*. And here the comfortable part ends.
+
+## What nobody can promise
+
+Once a program is really yours, it can do what every program in Lantern can: read and change all your files. There are no walls inside. The trial shows what it does today, not what it does on the first of April.
+
+Telephones have walls between their programs, and that is better. Lantern doesn't, and the Store says so on its front page, in the first lines, not in the small print. What stands between you and a bad program is people: somebody reads each one before it goes on the list.
+
+::: story What went wrong
+Night sky had passed all its tests. Its picture had been taken. And it would have failed for everybody who pressed *Get*. It asked for its second file under the name `store/stars/sky.tlw`, and no Lantern has such a folder. The tests did, for they had been run in the workshop. Since then every program is also built once the way you get it: out of its package, with nothing beside it.
+
+Then I read all ten programs, because the front page says that somebody has. Night sky opens with a box: *Where are you?* You could move its sliders and press *Good*, and nothing happened, unless you knew that the Enter key does it, too. The box lay on the map of the stars, and the map had taken every click for itself. All tests had pressed Enter.
+:::
+
+## Ten to begin with
+
+There's an anthill in which nobody is in charge and roads appear all the same. A candle that burns while you work. A metronome that counts in samples of sound, because a clock would stumble. Cards for learning, which come back shortly before you forget them. The stars above your house. A garden of ferns that grow out of a single line of signs. The shortest has eighty lines, the longest three hundred, and every one can be read, changed, and made into a package of your own.
+
+::: try Try it
+Get *Anthill*, press *Read its text*, and look for the function `step_ant`. That's all an ant knows. Then change a number in it, press F5, and see what becomes of the roads. It's a copy, so nothing can break.
+:::
+
+::: word In one sentence
+Trust begins with being able to look, and a trial costs nothing if you can throw the whole computer away afterwards.
+:::
+
 @chapter cc The other language
 > Most of the world's programs were never written for Lantern, and never will be. But a great many are written in C.
 

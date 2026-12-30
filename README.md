@@ -79,6 +79,14 @@ And if something went wrong, hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Z</kbd>: t
 
 Click beside a line and press <kbd>F5</kbd>: the program stops there, and all its variables stand beside the text. <kbd>F7</kbd> does one line. When a program crashes, you see the very line, and why. For Tallow, Python and C.
 
+### The Lantern Store
+
+<p align="center"><img src="book/img/shelf.png" width="720" alt="The Store with an anthill, a string of beads and a metronome"></p>
+
+Ten more programs, from a star map to an anthill, and room for yours. A package is always the *text* of a program: your own Lantern builds it, and you can read it first. The Store asks for its list when you open it and for a program when you press *Get*, and for nothing else.
+
+A package from a friend can be tried in an empty Lantern of its own, while yours sleeps. How to make one: [store/README.md](store/README.md).
+
 ### Web pages in three dimensions
 
 <p align="center"><img src="book/img/glow.png" width="640" alt="A paper lantern on a web page, drawn with WebGL"></p>
