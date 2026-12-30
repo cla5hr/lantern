@@ -83,6 +83,16 @@ for (var start = from; start < from + many; start += 200) {
   });
 }
 
+// ---- the same modules in Flit, whose translation is its own: every bit must be the one Node gives ----------------------------------------------------------------------
+var W = require('../js/wasm_run.js'), alike = 0;
+var RUN = 'function go(hex, slots, set, n) { var b = new Uint8Array(hex.length / 2); for (var i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16); var mem = new WebAssembly.Memory({ initial: 40 }), f = new Float64Array(mem.buffer), w = new Int32Array(mem.buffer), x = new WebAssembly.Instance(new WebAssembly.Module(b), { m: { m: mem } }), s = 12345; function rnd() { s = Math.imul(s ^ s >>> 15, 0x2c1b3c6d) + 0x6d2b79f5 | 0; return ((s >>> 8) % 2001 - 1000) / 250; }' +
+  ' set.forEach(function (u) { for (var i = 0; i < u[1]; i++) if (u[2]) w[u[0] / 4 + i * 2] = 3; else f[u[0] / 8 + i] = rnd(); }); for (i = 0; i < slots * 4 * 6; i++) f[8192 + i] = rnd(); x.exports.run(65536, 131072, 6); var h = 0; for (i = 0; i < 6 * n * 2; i++) h = Math.imul(h ^ w[32768 + i], 16777619) + 1 | 0; return h; }\n';
+for (start = from; start < from + Math.min(many, +process.argv[4] || 400); start += 100) {
+  var ps2 = []; for (i = start; i < start + 100; i++) ps2.push({ stage: 'v', text: R.make(i + 50000, [15, 40, 90, 200][i & 3]).text });
+  var src = RUN + G.build(ps2).map(function (r) { return 'print(go("' + r.hex + '", ' + r.attributes.reduce(function (a, x) { return a + (x[3] >= 13 ? x[3] - 11 : 1); }, 0) + ', ' + JSON.stringify(r.uniforms.map(function (u) { return [u[1], u[2], u[3] === 5]; })) + ', ' + (5 + r.varyings.reduce(function (a, x) { return Math.max(a, x[1] + x[2]); }, 0)) + '));'; }).join('\n');
+  var x = W.node(src).trim().split('\n'), z = W.flit([{ name: 'p', src: src }], { limit: 100000 }), y = (z.get('p') || String(z.error)).trim().split('\n');
+  x.forEach(function (l, k) { if (l === y[k]) alike++; else check('in Flit, random ' + (start + k + 50000), false, l + ' ' + y[k]); });
+}
 // ---- damaged ones: refused or not, a module that comes out must be a good one -------------------------------------------------------------------------------------
 var WORDS = ['(', ')', '{', '}', ';', '[', ']', '.', ',', 'vec3', 'float', 'for', 'if', 'else', 'return', '1.0', '7', '*', '=', '+', 'main', 'const', 'uniform', '#if', '#define A(x) x\n', 'A(', '?', ':', '&&', '-', 'mat4', 'struct', 'discard', '/*', '\\\n', 'texture2D', 'sampler2D', 'in', 'out', '#', 'x0', 'r0', '99999999999', '1e999'], fine = 0, refused = 0, broken = [];
 for (i = 0; i < Math.min(many, 1200); i++) { rnd = R.rng(i + from + 7); var t = texts[rnd(texts.length)].split(/(\s+|\b)/), n = 1 + rnd(4); if (t.length > 1500) t = texts[i % 4 * 0].split(/(\s+|\b)/); while (n--) { var k = rnd(t.length); if (rnd(3) === 0) t.splice(k, 1); else if (rnd(2)) t.splice(k, 0, ' ' + WORDS[rnd(WORDS.length)] + ' '); else t[k] = t[rnd(t.length)]; } broken.push(t.join('')); }
@@ -94,5 +104,5 @@ for (start = 0; start < broken.length; start += 300) {
     try { new WebAssembly.Module(Buffer.from(r.hex, 'hex')); fine++; } catch (e) { check('damaged ' + (start + k), false, e.message + '\n' + t); }
   });
 }
-console.log(fails ? fails + ' FAILED' : 'glsl: ' + checks + ' checks, ' + good + ' results of ' + many + ' random programs alike (' + skipped + ' undefined), ' + broken.length + ' damaged ones: ' + refused + ' refused, ' + fine + ' still good');
+console.log(fails ? fails + ' FAILED' : 'glsl: ' + checks + ' checks, ' + good + ' results of ' + many + ' random programs alike (' + skipped + ' undefined), ' + alike + ' modules alike in Flit, ' + broken.length + ' damaged ones: ' + refused + ' refused, ' + fine + ' still good');
 process.exit(fails ? 1 : 0);
