@@ -19,7 +19,7 @@ var mx, my;
 t.key('Escape'); t.launch('terminal'); t.type('cd Documents; tlw build --look jars.tlw; tlw build busy.tlw; tlw build --look busy.tlw -o busy2.lx\n'); t.wait(4000); t.shot('built');
 t.check('built', [t.file('/home/Documents/jars.lx') !== null, t.file('/home/Documents/busy.lx') !== null], [true, true]);
 t.type('./busy.lx &\n./busy2.lx &\ntlw build --look busy.tlw -o busy3.lx\n'); t.wait(1500); t.type('./busy3.lx &\n'); t.wait(500); t.type('tlw build --look newer.tlw -o busy3.lx\n'); t.wait(1500); t.type('./jars.lx &\n'); t.wait(1500); t.shot('running');
-t.launch('monitor'); mx = t.x; my = t.y; choose('Desktop'); inside(); t.wait(500); t.check('not into the system', (function () { try { return e('_it.live'); } catch (x) { return 'not started'; } })(), 'not started'); t.shot('monitor');
+t.launch('monitor'); mx = t.x; my = t.y; t.click(82, 172); choose('Desktop'); inside(); t.wait(500); t.check('not into the system', (function () { try { return e('_it.live'); } catch (x) { return 'not started'; } })(), 'not started'); t.shot('monitor');
 choose('jars'); t.shot('chosen'); inside(); held('it pauses', 'waiting'); t.wait(300); t.shot('jars');
 t.check('its text is found', [e('_path'), e('_it.ours')], ['/home/Documents/jars.tlw', false]); t.check('it waits in main', e('_it.line'), 51); t.check('the calls', e('_it.k.frames', 4).map(function (f) { return f.f.name; }).slice(-2), ['Ui.next', 'main']);
 t.key('F5'); t.wait(300); t.check('F5: it goes on', e('_it.held'), false); t.h.click(700, 636); t.wait(300); t.key('F7'); held('F7: it pauses again', 'waiting'); t.key('F5', 1); t.wait(400); t.check('Shift+F5 lets it go', e('_it.live'), false);
