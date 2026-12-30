@@ -1,0 +1,542 @@
+// WebGL, second part: from numbers in buffers to colours in a picture.
+//
+// drawArrays → rounds of up to _BATCH vertices: their attributes are fetched, the vertex shader runs over all of them, then come the
+// triangles (cut where they reach behind the eye), rows of pixels, the comparison of depths. What is left is collected as runs of pixels,
+// and when there are enough of them the pixel shader works on all at once. Then its colours are mixed into the picture, in order.
+//
+// Corners are snapped to 1/256 of a pixel, everything about edges is then exact: a pixel belongs to a triangle if its middle lies
+// inside or on the left or lower edge. So two triangles with a common edge never leave a gap and never draw a pixel twice.
+import "lib/std.tlw";
+import "moth/gl.tlw";
+
+const _BATCH = 256; const _SPANS = 4096; const _TRIS = 524288; const _PX = 65536;                  // vertices, runs, bytes of triangles, pixels: as much is done at once
+const _IN = 0; const _OUT = _BATCH * 16 * 32; const _SP = _OUT + _BATCH * (GLR_VERTEX + 32 * 8); const _TR = _SP + _SPANS * GLR_SPAN; const _CO = _TR + _TRIS; const _MA = _CO + _PX * 4; const _STAGE = _MA + _PX * 4;       // where in GlCtx.stage
+struct GlTarget { w: i32, h: i32, px: *u32, ds: *u32, alpha: bool, depth: bool, stencil: bool }  // what is drawn on
+struct _Vx { x: f64, y: f64, z: f64, iw: f64, code: i32, p: *f64 }                               // a corner on the screen: x, y in 1/256 pixels; p: position and varyings as the shader gave them
+struct _Draw {                                   // the drawing that is going on
+    c: *GlCtx, p: *GlProg, t: GlTarget, frag: *GlCode,
+    x0: i32, y0: i32, x1: i32, y1: i32,          // nothing outside of this is touched
+    nv: i32, rec: i32, step: i32,                // how many varyings; bytes of a triangle; bytes of a vertex
+    st: *u8, spans: i32, px: i32, tris: i32, tri: i32,                                         // the stage; how many runs, pixels, bytes of triangles; tri: where the current one lies
+    ztest: bool, zwrite: bool, late: bool, slow: bool, sten: *GlSten,                          // late: depths are written only after the shader, because it may discard
+    mode: i32, keep: u32, ok: bool, sw: f64, sh: f64, sx: f64, sy: f64, guard: f64, pixels: i32,
+    z0: f64, zx: f64, zy: f64, cut_z: bool
+}
+var _d: _Draw; var _vx: *_Vx; var _cut_room: *f64;
+
+// ---- what is drawn on ----------------------------------------------------------------------------------------------------------------------------
+fn _att_size(a: *GlAtt, w: *i32, h: *i32) -> i32 {               // → its format, 0: nothing there
+    if a.tex != null { if a.tex.img[a.face] == null { return -1; } let i = a.tex.img[a.face] + a.level; *w = i.w; *h = i.h; return i.w > 0 && i.h > 0 ? i.fmt : -1; }
+    if a.rb != null { *w = a.rb.w; *h = a.rb.h; return a.rb.w > 0 && a.rb.h > 0 ? a.rb.fmt : -1; }
+    return 0;
+}
+fn gl_status(f: *GlFb) -> i32 {
+    var w = 0; var h = 0; var fw = 0; var fh = 0; var any = false; var deep = 0;
+    for i in 0..4 {
+        let k = _att_size(&f.at[i], &w, &h);
+        if k == 0 { continue; }
+        let good = i == 0 ? (f.at[0].tex != null ? k == 0x1908 || k == 0x1907 : k == 0x8056 || k == 0x8057 || k == 0x8D62) : f.at[i].rb != null && (i == 1 ? k == 0x81A5 : i == 2 ? k == 0x8D48 : k == 0x84F9);
+        if k < 0 || !good { return 0x8CD6; }
+        if i > 0 { deep++; }
+        if any && (w != fw || h != fh) { return 0x8CD9; }
+        any = true; fw = w; fh = h;
+    }
+    return !any ? 0x8CD7 : deep > 1 ? 0x8CDD : 0x8CD5;
+}
+fn _wipe(p: *u32, n: i32, v: u32) {              // n words
+    if n <= 0 { return; }
+    let first = min(n, 256); for i in 0..first { p[i] = v; }
+    var have = first; while have < n { let k = min(have, n - have); memcopy(p + have, p, k * 4); have += k; }
+}
+fn gl_picture(c: *GlCtx) -> bool {               // the picture of the canvas is there, and empty if it has been shown
+    if c.lost { return false; }
+    if c.px == null {
+        let n = c.w * c.h * 4;
+        if !gc_can(n * 2 + (4 << 20)) { return false; }
+        c.px = rt_alloc(n + 16) as *u32; memfill(c.px as *u8, 0, n);
+        if c.depth || c.stencil { c.ds = rt_alloc(n + 16) as *u32; _wipe(c.ds, c.w * c.h, 0xFFFFFF00); }
+        if !c.alpha { _wipe(c.px, c.w * c.h, 0xFF000000); }
+        gc_external(n * 2);
+    }
+    else if c.shown && !c.keep { _wipe(c.px, c.w * c.h, c.alpha ? 0 : 0xFF000000); if c.ds != null { _wipe(c.ds, c.w * c.h, 0xFFFFFF00); } }
+    c.shown = false;
+    return true;
+}
+fn gl_target(c: *GlCtx, t: *GlTarget) -> bool {  // false: an error was noted
+    if c.fb == null {
+        if !gl_picture(c) { gl_err(c, Ge.Memory); return false; }
+        *t = GlTarget { w: c.w, h: c.h, px: c.px, ds: c.ds, alpha: c.alpha, depth: c.depth, stencil: c.stencil };
+        return true;
+    }
+    let f = c.fb;
+    if gl_status(f) != 0x8CD5 { gl_err(c, Ge.Frame); return false; }
+    var w = 0; var h = 0; *t = GlTarget {};
+    for i in 0..4 {
+        let a = &f.at[i]; let k = _att_size(a, &w, &h);
+        if k == 0 { continue; }
+        t.w = w; t.h = h; let p = a.tex != null ? gl_at(c, (a.tex.img[a.face] + a.level).at) as *u32 : a.rb.px;
+        if i == 0 { t.px = p; t.alpha = k == 0x1908 || k == 0x8056 || k == 0x8057; } else { t.ds = p; t.depth = i != 2; t.stencil = i != 1; }
+    }
+    return true;
+}
+fn _box(c: *GlCtx, t: *GlTarget, view: bool) {   // what may be touched: the picture, the scissor, the viewport
+    _d.x0 = 0; _d.y0 = 0; _d.x1 = t.w; _d.y1 = t.h;
+    for k in 0..2 { if k == 0 ? (c.on & Gc.Scissor) != 0 : view { let r = k == 0 ? &c.scissor : &c.view; _d.x0 = max(_d.x0, (*r)[0]); _d.y0 = max(_d.y0, (*r)[1]); _d.x1 = min(_d.x1 as f64, (*r)[0] as f64 + (*r)[2]) as i32; _d.y1 = min(_d.y1 as f64, (*r)[1] as f64 + (*r)[3]) as i32; } }
+}
+fn _byte1(v: f64) -> u32 { return (max(0.0, min(1.0, v)) * 255.0 + 0.5) as u32; }
+fn _mask_word(m: i32) -> u32 { var r = 0 as u32; for i in 0..4 { if (m >> i & 1) != 0 { r |= 255 as u32 << i * 8; } } return r; }
+fn gl_clear(c: *GlCtx, bits: i32) {
+    var t: GlTarget;
+    if !gl_target(c, &t) { return; }
+    _box(c, &t, false); let n = _d.x1 - _d.x0;
+    if n <= 0 || _d.y1 <= _d.y0 { return; }
+    ticks(n * (_d.y1 - _d.y0) >> 6);
+    if (bits & 0x4000) != 0 && t.px != null {
+        var v = 0 as u32; for i in 0..4 { v |= _byte1(c.clear[i]) << i * 8; } if !t.alpha { v |= 0xFF000000; }
+        _clear_words(&t, t.px, v, t.alpha ? _mask_word(c.mask) : _mask_word(c.mask) & 0xFFFFFF);
+    }
+    var v = 0 as u32; var m = 0 as u32;
+    if (bits & 0x100) != 0 && t.depth && c.zmask { v = _depth_word(c.clear_z); m = 0xFFFFFF00; }
+    if (bits & 0x400) != 0 && t.stencil { v |= (c.clear_s & 255) as u32; m |= (c.sten[0].write & 255) as u32; }
+    if m != 0 { if !t.stencil { m |= 255; } _clear_words(&t, t.ds, v, m); }
+}
+fn _depth_word(z: f64) -> u32 { return (max(0.0, min(1.0, z)) * 16777215.0 + 0.5) as u32 << 8; }
+fn _clear_words(t: *GlTarget, p: *u32, v: u32, m: u32) {
+    let n = _d.x1 - _d.x0;
+    if m == 0 { return; }
+    if m == 0xFFFFFFFF && n == t.w { _wipe(p + _d.y0 * t.w, n * (_d.y1 - _d.y0), v); return; }
+    for y in _d.y0.._d.y1 { let q = p + y * t.w + _d.x0; if m == 0xFFFFFFFF { _wipe(q, n, v); } else { for x in 0..n { q[x] = q[x] & ~m | v & m; } } }
+}
+
+// ---- shaders made ready ------------------------------------------------------------------------------------------------------------------------------
+fn _var(list: *Vec<GlVar>, name: str) -> *GlVar { for &v in list.items() { if v.name == name { return v; } } return null; }
+// Translates one of the two shaders of p, for textures of these kinds. false: `log` says why, or an exception is pending
+fn gl_translate(p: *GlProg, stage: i32, modes: []i32, out: *GlCode, log: *StrBuf) -> bool {
+    let c = p.o.c; var bytes: Vec<u8>; var link = GlslLink { sampler_at: p.block };
+    ticks(p.ran[stage].len + 4000);
+    if c.mem == null && gl_room(c, 64) == 0 { log.add("no memory left\n"); return false; }
+    glsl_derivatives = p.deriv[stage];
+    let g = glsl_read(p.ran[stage], stage, GLSL_OURS);
+    for var s = g.globals; s != null; s = s.next {
+        let v = s.q == Gq.Uniform ? _var(&p.roots, s.name) : s.q == Gq.Attribute ? _var(&p.attrs, s.name) : s.q == Gq.Varying ? _var(&p.vary, s.name) : null;
+        if v != null { s.mem = v.at; s.slot = v.at; } else { s.slot = s.q == Gq.Varying ? -1 : 0; s.mem = p.block; }
+    }
+    for i in p.samp.items() { link.samplers.push(p.uni.at(i >> 8).at + (i & 255) * 8); }
+    out.use = GlslUse {};
+    let ok = g.ok && glsl_module(g, max(p.nslots, 1) * 32, &link, modes, c.mem.len >> 16, &out.use, &bytes);
+    if !ok { log.add(g.log.str()); }
+    link.samplers.free(); glsl_free(g);
+    if !ok { bytes.free(); return false; }
+    let b = rt_alloc(bytes.len + 8); memcopy(b, bytes.data, bytes.len); let n = bytes.len; bytes.free();
+    let x = wasm_made(jb.vm, slice_of(b, n), c.mem);
+    if x == null { format(log, "ERROR: 0:1: '' : this shader can't be translated: ", wasm_why, "\n"); return false; }
+    out.inst = x; out.fn_ = x.fns[0];
+    return true;
+}
+fn _modes_now(c: *GlCtx, p: *GlProg, m: *[8]i32) {
+    for i in 0..8 { (*m)[i] = -1; }
+    for i in 0..p.samp.len { let u = &c.tex[p.units[i] & 7]; let t = (p.cubes >> i & 1) != 0 ? u.cube : u.t2; (*m)[i] = t == null ? -1 : gl_mode(t); }
+}
+fn _ready(c: *GlCtx, p: *GlProg) -> bool {       // the right pixel shader is there: _d.frag. false: an error was noted, or an exception
+    var m: [8]i32; var worst: *GlVariant = null;
+    _modes_now(c, p, &m); p.age++;
+    for &v in p.frag { if v.code.fn_ != null { var same = true; for i in 0..p.samp.len { if v.modes[i] != m[i] { same = false; } } if same { v.age = p.age; _d.frag = &v.code; return true; } } if worst == null || v.age < worst.age { worst = v; } }
+    var log: StrBuf;
+    let ok = gl_translate(p, 1, m[0..max(p.samp.len, 1)], &worst.code, &log); log.free();
+    if !ok { worst.code = GlCode {}; worst.age = 0; gl_err(c, Ge.Operation); return false; }
+    worst.modes = m; worst.age = p.age; _d.frag = &worst.code;
+    return true;
+}
+
+// ---- attributes -------------------------------------------------------------------------------------------------------------------------------------------
+fn gl_type_size(t: i32) -> i32 { return t == 0x1400 || t == 0x1401 ? 1 : t == 0x1402 || t == 0x1403 ? 2 : 4; }
+fn _fetch(a: *GlAttr, fixed: *[4]f64, list: *u32, n: i32, copy: i32, out0: *f64, step: i32) {      // for n vertices; step: numbers of a vertex
+    var out = out0;
+    if !a.on || a.buf == null || a.buf.data == null { for i in 0..n { out[0] = (*fixed)[0]; out[1] = (*fixed)[1]; out[2] = (*fixed)[2]; out[3] = (*fixed)[3]; out += step; } return; }
+    let one = gl_type_size(a.type_); let st = a.stride > 0 ? a.stride : a.size * one; let base = a.buf.data + a.off; let k = a.size; let inst = copy as u32;
+    let by = a.type_ == 0x1400 ? (a.norm ? 1.0 / 127.0 : 1.0) : a.type_ == 0x1401 ? (a.norm ? 1.0 / 255.0 : 1.0) : a.type_ == 0x1402 ? (a.norm ? 1.0 / 32767.0 : 1.0) : a.norm ? 1.0 / 65535.0 : 1.0;
+    for i in 0..n {
+        let p = base + (a.every > 0 ? inst : list[i]) as i32 * st;
+        out[1] = 0; out[2] = 0; out[3] = 1;
+        match a.type_ {
+            0x1406 => { let f = p as *f32; out[0] = f[0]; if k > 1 { out[1] = f[1]; if k > 2 { out[2] = f[2]; if k > 3 { out[3] = f[3]; } } } }
+            0x1401 => { for j in 0..k { out[j] = p[j] as f64 * by; } }
+            0x1400 => { for j in 0..k { out[j] = max((p as *i8)[j] as f64 * by, a.norm ? -1.0 : -128.0); } }
+            0x1402 => { for j in 0..k { out[j] = max((p as *i16)[j] as f64 * by, a.norm ? -1.0 : -32768.0); } }
+            else => { for j in 0..k { out[j] = (p as *u16)[j] as f64 * by; } }
+        }
+        out += step;
+    }
+}
+
+// ---- running, and what comes out ------------------------------------------------------------------------------------------------------------------------------------
+fn _run(f: *WFunc, a: i32, b: i32, c: i32) -> bool { var v: [8]i32; v[0] = a; v[2] = b; v[4] = c; if wasm_call(f, &v[0]) { return true; } _d.ok = false; return false; }
+fn _off(p: *u8) -> i32 { return p as i32 - _d.c.mem.p as i32; }
+fn _flush() {                                    // the pixel shader works on what has been collected
+    if _d.spans == 0 { return; }
+    let n = _d.spans; let disc = _d.frag.use.discards;
+    _d.spans = 0; _d.pixels += _d.px; ticks((_d.px >> 5) + 20);
+    if _d.ok && _run(_d.frag.fn_, _off(_d.st + _SP), n, 0) {
+        var s = (_d.st + _SP) as *i32;
+        for i in 0..n {
+            let y = s[1]; let k = s[2]; let at = y * _d.t.w + s[0]; let from = gl_at(_d.c, s[4]) as *u32; let m = disc ? gl_at(_d.c, s[5]) as *i32 : null;
+            if _d.late { _depths(s[0], y, k, s[3], m); }
+            if _d.t.px != null { _colours(_d.t.px + at, from, k, m); }
+            s += 6;
+        }
+    }
+    // the triangle we are in the middle of comes first now
+    if _d.tri > 0 { memcopy(_d.st + _TR, _d.st + _d.tri, _d.rec); _d.tri = _TR; _d.tris = _d.rec; } else { _d.tris = 0; }
+    _d.px = 0;
+}
+fn _depths(x: i32, y: i32, n: i32, tri: i32, m: *i32) {
+    let t = gl_at(_d.c, tri) as *f64; let q = _d.t.ds + y * _d.t.w + x;
+    for i in 0..n { if m[i] != 0 { let z = max(0.0, min(1.0, t[4] + t[5] * (x + i) + t[6] * y)); q[i] = (z * 16777215.0 + 0.5) as u32 << 8 | q[i] & 255; } }
+}
+fn _colours(q: *u32, s: *u32, n: i32, m: *i32) {
+    match _d.mode {
+        0 => { if m == null { memcopy(q, s, n * 4); } else { for i in 0..n { if m[i] != 0 { q[i] = s[i]; } } } }
+        1 => { for i in 0..n { if m == null || m[i] != 0 { q[i] = s[i] | 0xFF000000; } } }                     // there is no alpha in this picture
+        2 => { for i in 0..n { if m == null || m[i] != 0 { let v = s[i]; let a = v >> 24; if a == 255 { q[i] = v; } else if a != 0 { q[i] = _over(v & 0xFFFFFF | 0xFF000000, q[i], a, _d.keep); } } } }     // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+        3 => { for i in 0..n { if m == null || m[i] != 0 { let v = s[i]; let a = v >> 24; if a == 255 { q[i] = v; } else if v != 0 { q[i] = _plus(v, _over(0, q[i], a, 0)); } } } }           // ONE, ONE_MINUS_SRC_ALPHA
+        4 => { for i in 0..n { if m == null || m[i] != 0 { q[i] = _plus(s[i], q[i]) | _d.keep; } } }           // ONE, ONE
+        else => { for i in 0..n { if m == null || m[i] != 0 { let v = _blend(s[i], q[i]); q[i] = q[i] & ~_d.keep | v & _d.keep; } } }
+    }
+}
+// v * a + d * (255 - a), over 255 and rounded, for all four parts. In mode 2 the alpha that comes in counts as itself
+fn _over(v: u32, d: u32, a: u32, own: u32) -> u32 {
+    let b = 255 - a; let x = (v & 0xFF00FF) * a + (d & 0xFF00FF) * b + 0x800080; let y = ((own != 0 ? v >> 8 & 255 | a << 16 : v >> 8) & 0xFF00FF) * a + (d >> 8 & 0xFF00FF) * b + 0x800080;
+    return (x + (x >> 8 & 0xFF00FF)) >> 8 & 0xFF00FF | (y + (y >> 8 & 0xFF00FF)) & 0xFF00FF00;
+}
+fn _plus(a: u32, b: u32) -> u32 {                // with 255 as the most
+    let x = (a & 0xFF00FF) + (b & 0xFF00FF); let y = (a >> 8 & 0xFF00FF) + (b >> 8 & 0xFF00FF);
+    let p = x & 0x1000100; let q = y & 0x1000100;
+    return (x | p - (p >> 8)) & 0xFF00FF | ((y | q - (q >> 8)) & 0xFF00FF) << 8;
+}
+fn _factor(f: i32, s: u32, d: u32, k: i32) -> i32 {              // 0 … 255, for part k
+    let sa = (s >> 24) as i32; let da = _d.t.alpha ? (d >> 24) as i32 : 255; let c = &_d.c.color; let i = k * 8;
+    match f {
+        0 => return 0, 1 => return 255, 0x300 => return (s >> i & 255) as i32, 0x301 => return 255 - (s >> i & 255) as i32, 0x302 => return sa, 0x303 => return 255 - sa, 0x304 => return da, 0x305 => return 255 - da,
+        0x306 => return k == 3 ? da : (d >> i & 255) as i32, 0x307 => return 255 - (k == 3 ? da : (d >> i & 255) as i32), 0x308 => return k == 3 ? 255 : min(sa, 255 - da),
+        0x8001 => return _byte1((*c)[k]) as i32, 0x8002 => return 255 - _byte1((*c)[k]) as i32, 0x8003 => return _byte1((*c)[3]) as i32, else => return 255 - _byte1((*c)[3]) as i32,
+    }
+}
+fn _blend(s: u32, d: u32) -> u32 {
+    let c = _d.c; var r = 0 as u32;
+    if (c.on & Gc.Blend) == 0 { return _d.t.alpha ? s : s | 0xFF000000; }
+    for k in 0..4 {
+        let eq = c.blend[k == 3 ? 1 : 0]; let a = (s >> k * 8 & 255) as i32; let b = k == 3 && !_d.t.alpha ? 255 : (d >> k * 8 & 255) as i32;
+        var v = 0;
+        if eq == 0x8007 { v = min(a, b); } else if eq == 0x8008 { v = max(a, b); }
+        else {
+            let p = a * _factor(c.blend[k == 3 ? 4 : 2], s, d, k); let q = b * _factor(c.blend[k == 3 ? 5 : 3], s, d, k); let w = eq == 0x800A ? p - q : eq == 0x800B ? q - p : p + q;
+            v = w <= 0 ? 0 : min((w + 127) / 255, 255);
+        }
+        r |= v as u32 << k * 8;
+    }
+    return _d.t.alpha ? r : r | 0xFF000000;
+}
+fn _how(c: *GlCtx) {                             // the shortest way to write the colours
+    let m = c.mask & (_d.t.alpha ? 15 : 7); let full = m == (_d.t.alpha ? 15 : 7); let b = &c.blend; let add = (*b)[0] == 0x8006 && (*b)[1] == 0x8006; let t = _d.t.alpha;
+    _d.keep = _mask_word(m); _d.mode = 9;
+    if !full { return; }
+    if (c.on & Gc.Blend) == 0 { _d.mode = t ? 0 : 1; return; }
+    if !add { return; }
+    let s = (*b)[2]; let q = (*b)[3]; let sa = (*b)[4]; let qa = (*b)[5];
+    if s == 1 && q == 0 && sa == 1 && qa == 0 { _d.mode = t ? 0 : 1; }
+    else if s == 0x302 && q == 0x303 && qa == 0x303 && (sa == 0x302 || sa == 1) { _d.mode = 2; _d.keep = sa == 0x302 && t ? 1 : 0; }
+    else if s == 1 && q == 0x303 && sa == 1 && qa == 0x303 { _d.mode = 3; }
+    else if s == 1 && q == 1 && sa == 1 && qa == 1 { _d.mode = 4; _d.keep = t ? 0 : 0xFF000000; }
+}
+
+// ---- rows of pixels --------------------------------------------------------------------------------------------------------------------------------------
+fn _emit_run(x: i32, y: i32, n0: i32) {          // these pixels are seen
+    var at = x; var n = n0;
+    while n > 0 {
+        if _d.spans == _SPANS || _d.px == _PX { _flush(); }
+        let k = min(n, _PX - _d.px); let s = (_d.st + _SP) as *i32 + _d.spans * 6;
+        s[0] = at; s[1] = y; s[2] = k; s[3] = _off(_d.st) + _d.tri; s[4] = _off(_d.st) + _CO + _d.px * 4; s[5] = s[4] + (_MA - _CO);
+        _d.spans++; _d.px += k; at += k; n -= k;
+    }
+}
+fn _row(y: i32, x0: i32, x1: i32) {              // from x0 to before x1: what does the comparison of depths leave?
+    let a = max(x0, _d.x0); let n = min(x1, _d.x1) - a;
+    if n <= 0 { return; }
+    if _d.slow { _row_slow(y, a, n); return; }
+    if !_d.ztest { _emit_run(a, y, n); return; }
+    let q = _d.t.ds + y * _d.t.w + a; let zx = _d.zx; var z = _d.z0 + _d.zy * y + zx * a + 0.5; var from = -1; let w = _d.zwrite; let k = _d.c.zfunc == 0x203 ? 1 : 0;
+    if _d.cut_z || _d.c.zfunc != 0x201 && _d.c.zfunc != 0x203 { _row_any(y, a, n); return; }
+    for i in 0..n {
+        let d = z as i32; let o = q[i];
+        if d < (o >> 8) as i32 + k { if w { q[i] = d as u32 << 8 | o & 255; } if from < 0 { from = i; } }
+        else if from >= 0 { _emit_run(a + from, y, i - from); from = -1; }
+        z += zx;
+    }
+    if from >= 0 { _emit_run(a + from, y, n - from); }
+}
+fn _passes(f: i32, a: i32, b: i32) -> bool {     // a < b and so on
+    match f { 0x200 => return false, 0x201 => return a < b, 0x202 => return a == b, 0x203 => return a <= b, 0x204 => return a > b, 0x205 => return a != b, 0x206 => return a >= b, else => return true, }
+}
+fn _depth_at(x: i32, y: i32) -> i32 { return max(0.0, min(16777215.0, _d.z0 + _d.zy * y + _d.zx * x + 0.5)) as i32; }
+fn _row_any(y: i32, a: i32, n: i32) {            // any comparison, and depths beyond the ends
+    let q = _d.t.ds + y * _d.t.w + a; var from = -1;
+    for i in 0..n {
+        let d = _depth_at(a + i, y); let o = q[i];
+        if _passes(_d.c.zfunc, d, (o >> 8) as i32) { if _d.zwrite { q[i] = d as u32 << 8 | o & 255; } if from < 0 { from = i; } }
+        else if from >= 0 { _emit_run(a + from, y, i - from); from = -1; }
+    }
+    if from >= 0 { _emit_run(a + from, y, n - from); }
+}
+fn _stencil(op: i32, v: i32) -> i32 {
+    match op { 0 => return 0, 0x1E01 => return _d.sten.ref_ & 255, 0x1E02 => return min(v + 1, 255), 0x1E03 => return max(v - 1, 0), 0x150A => return ~v & 255, 0x8507 => return v + 1 & 255, 0x8508 => return v - 1 & 255, else => return v, }
+}
+fn _row_slow(y: i32, a: i32, n: i32) {           // with a stencil
+    let q = _d.t.ds + y * _d.t.w + a; let s = _d.sten; var from = -1;
+    for i in 0..n {
+        let d = _depth_at(a + i, y); let o = q[i]; let v = (o & 255) as i32; var good = _passes(s.func, s.ref_ & 255 & s.mask, v & s.mask); var op = s.fail; var word = o;
+        if good { if !_d.ztest || _passes(_d.c.zfunc, d, (o >> 8) as i32) { op = s.pass; if _d.zwrite { word = d as u32 << 8 | o & 255; } } else { op = s.zfail; good = false; } }
+        let to = _stencil(op, v);
+        q[i] = word & ~(s.write & 255) as u32 | (to & s.write & 255) as u32;
+        if good { if from < 0 { from = i; } } else if from >= 0 { _emit_run(a + from, y, i - from); from = -1; }
+    }
+    if from >= 0 { _emit_run(a + from, y, n - from); }
+}
+
+// ---- triangles ------------------------------------------------------------------------------------------------------------------------------------------------------
+fn _record(front: bool) -> *f64 {                // place for one more triangle
+    if _d.tris + _d.rec > _TRIS { _d.tri = 0; _flush(); }
+    _d.tri = _TR + _d.tris; _d.tris += _d.rec;
+    let t = (_d.st + _d.tri) as *f64; (t as *i32)[0] = front ? 1 : 0;
+    return t;
+}
+fn _planes(t: *f64, a: *_Vx, b: *_Vx, c: *_Vx, front: bool) {    // how everything changes from pixel to pixel
+    let x1 = b.x - a.x; let y1 = b.y - a.y; let x2 = c.x - a.x; let y2 = c.y - a.y; let k = 256.0 / (x1 * y2 - x2 * y1);
+    let ox = (a.x - 128.0) * 0.00390625; let oy = (a.y - 128.0) * 0.00390625;
+    let rx = y2 * k; let ry = -y1 * k; let ux = -x2 * k; let uy = x1 * k;          // right: rx * (b - a) + ry * (c - a); up: ux, uy
+    let w0 = a.iw; let d1 = b.iw - w0; let d2 = c.iw - w0; var g = d1 * rx + d2 * ry; var h = d1 * ux + d2 * uy;
+    t[1] = w0 - g * ox - h * oy; t[2] = g; t[3] = h;
+    let z1 = b.z - a.z; let z2 = c.z - a.z; g = z1 * rx + z2 * ry; h = z1 * ux + z2 * uy;
+    var z0 = a.z - g * ox - h * oy;
+    if (_d.c.on & Gc.Offset) != 0 { z0 += _d.c.offs[0] * max(abs(g), abs(h)) + _d.c.offs[1] / 16777216.0; }
+    t[4] = z0; t[5] = g; t[6] = h;
+    var o = t + 7; let p = a.p + 5; let q = b.p + 5; let r = c.p + 5; let wb = b.iw; let wc = c.iw;
+    for i in 0.._d.nv { let v = p[i] * w0; let e = q[i] * wb - v; let f = r[i] * wc - v; let gx = e * rx + f * ry; let hx = e * ux + f * uy; o[0] = v - gx * ox - hx * oy; o[1] = gx; o[2] = hx; o += 3; }
+    o[0] = 0; o[1] = 0; o[2] = 0; o[3] = 0; o[4] = 0; o[5] = 0;
+}
+fn _heights(t: *f64) { _d.z0 = t[4] * 16777215.0; _d.zx = t[5] * 16777215.0; _d.zy = t[6] * 16777215.0; }
+fn _triangle(a: *_Vx, b: *_Vx, c: *_Vx) {        // corners on the screen
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    if area == 0.0 { return; }
+    let front = (area > 0.0) == (_d.c.front == 0x901);
+    if (_d.c.on & Gc.Cull) != 0 && (_d.c.cull == 0x408 || (_d.c.cull == 0x404) == front) { return; }
+    var p = a; var q = b; var r = c;             // p the lowest, r the highest
+    if q.y < p.y { let s = p; p = q; q = s; } if r.y < q.y { let s = q; q = r; r = s; if q.y < p.y { let s2 = p; p = q; q = s2; } }
+    let y0 = max(ceil((p.y - 128.0) * 0.00390625) as i32, _d.y0); let y1 = min(ceil((r.y - 128.0) * 0.00390625) as i32, _d.y1);
+    if y0 >= y1 || min(a.x, min(b.x, c.x)) > _d.x1 * 256.0 || max(a.x, max(b.x, c.x)) < _d.x0 * 256.0 { return; }
+    let t = _record(front);
+    _planes(t, a, b, c, front);
+    _heights(t); if (_d.c.on & Gc.Offset) != 0 { _d.cut_z = true; }
+    if (_d.c.on & Gc.Stencil) != 0 { _d.sten = &_d.c.sten[front ? 0 : 1]; }
+    // x of the long side and of the two short ones, for the middle of each row, as fractions: exact
+    let long_left = (q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y) > 0.0; let dl = (r.y - p.y) * 256.0; let sl = (r.x - p.x) * 256.0;
+    var yc = y0 as f64 * 256.0 + 128.0; var nl = (p.x - 128.0) * (r.y - p.y) + (yc - p.y) * (r.x - p.x);
+    var low = yc < q.y; var ds = 1.0; var ss = 0.0; var ns = 0.0;
+    if low { ds = (q.y - p.y) * 256.0; ss = (q.x - p.x) * 256.0; ns = (p.x - 128.0) * (q.y - p.y) + (yc - p.y) * (q.x - p.x); }
+    else { ds = (r.y - q.y) * 256.0; ss = (r.x - q.x) * 256.0; ns = (q.x - 128.0) * (r.y - q.y) + (yc - q.y) * (r.x - q.x); }
+    for y in y0..y1 {
+        if low && yc >= q.y { low = false; ds = (r.y - q.y) * 256.0; ss = (r.x - q.x) * 256.0; ns = (q.x - 128.0) * (r.y - q.y) + (yc - q.y) * (r.x - q.x); }
+        let e = ceil(nl / dl) as i32; let f = ceil(ns / ds) as i32;
+        if long_left { if f > e { _row(y, e, f); } } else if e > f { _row(y, f, e); }
+        yc += 256.0; nl += sl; ns += ss;
+    }
+    if _d.late { _d.tri = 0; _flush(); }         // the next one must see these depths
+    _d.tri = 0;
+}
+// A corner as the shader gave it → on the screen
+fn _place_vx(v: *_Vx, p: *f64) {
+    let x = p[0]; let y = p[1]; let z = p[2]; let w = p[3];
+    v.p = p; v.code = 0;
+    if !(abs(x) + abs(y) + abs(z) + abs(w) < 1e30) { v.code = 256; return; }
+    var k = 0;
+    if x < -w { k = 1; } if x > w { k |= 2; } if y < -w { k |= 4; } if y > w { k |= 8; } if z < -w { k |= 16 | 64; } if z > w { k |= 32 | 64; }
+    let g = _d.guard * w; if w <= 1e-9 || abs(x) > g || abs(y) > g { v.code = k | 64; return; }
+    v.code = k;
+    if (k & 64) == 0 { _project(v); }
+}
+fn _project(v: *_Vx) {
+    let p = v.p; let i = 1.0 / p[3]; let c = _d.c;
+    v.iw = i;
+    v.x = floor((p[0] * i * _d.sw + _d.sx) * 256.0 + 0.5); v.y = floor((p[1] * i * _d.sh + _d.sy) * 256.0 + 0.5);
+    v.z = (p[2] * i * 0.5 + 0.5) * (c.far - c.near) + c.near;
+}
+fn _face3(a: *_Vx, b: *_Vx, c: *_Vx) {
+    let all = a.code | b.code | c.code;
+    if all == 0 { _triangle(a, b, c); return; }
+    if (all & 256) != 0 || (a.code & b.code & c.code & 63) != 0 { return; }
+    if (all & 64) == 0 { _triangle(a, b, c); return; }
+    // cut away what lies outside of these planes. A new corner is always worked out from the inner end: both neighbours get the same one
+    let n = 5 + _d.nv; let room = _cut_room; var have = 3; var side = 0;
+    var from: [16]*f64; var to: [16]*f64; from[0] = a.p; from[1] = b.p; from[2] = c.p; var used = 0;
+    for plane in 0..7 {
+        if have < 3 { return; }
+        var m = 0;
+        for i in 0..have {
+            let p = from[i]; let q = from[i + 1 == have ? 0 : i + 1]; let d = _distance(p, plane); let e = _distance(q, plane);
+            if d >= 0.0 { to[m] = p; m++; }
+            if (d >= 0.0) != (e >= 0.0) {
+                let s = d >= 0.0 ? p : q; let t = d >= 0.0 ? q : p; let ds = d >= 0.0 ? d : e; let dt = d >= 0.0 ? e : d; let f = ds / (ds - dt); let r = room + used * n; used++;
+                for j in 0..n { r[j] = s[j] + (t[j] - s[j]) * f; }
+                to[m] = r; m++;
+            }
+        }
+        have = m; from = to;
+    }
+    if have < 3 { return; }
+    var v: [16]_Vx;
+    for i in 0..have { v[i].p = from[i]; _project(&v[i]); }
+    for i in 2..have { _triangle(&v[0], &v[i - 1], &v[i]); }
+}
+fn _distance(p: *f64, plane: i32) -> f64 {
+    let w = p[3];
+    match plane { 0 => return w - 1e-6, 1 => return p[2] + w, 2 => return w - p[2], 3 => return _d.guard * w - p[0], 4 => return _d.guard * w + p[0], 5 => return _d.guard * w - p[1], else => return _d.guard * w + p[1], }
+}
+
+// ---- points and lines ---------------------------------------------------------------------------------------------------------------------------------------------------------
+fn _point(a: *_Vx) {
+    if a.code != 0 { return; }
+    let size = max(0.0, min(a.p[4], 1024.0)); let t = _record(true); let x = a.x * 0.00390625; let y = a.y * 0.00390625; let h = size * 0.5; let iw = a.iw;
+    if !(size > 0.0) { _d.tri = 0; return; }
+    t[1] = iw; t[2] = 0; t[3] = 0; t[4] = a.z; t[5] = 0; t[6] = 0; _heights(t);
+    var o = t + 7; for i in 0.._d.nv { o[0] = a.p[5 + i] * iw; o[1] = 0; o[2] = 0; o += 3; }
+    o[0] = (0.5 + (0.5 - x) / size) * iw; o[1] = iw / size; o[2] = 0; o[3] = (0.5 - (0.5 - y) / size) * iw; o[4] = 0; o[5] = -iw / size;
+    let x0 = ceil(x - h - 0.5) as i32; let x1 = ceil(x + h - 0.5) as i32;
+    if (_d.c.on & Gc.Stencil) != 0 { _d.sten = &_d.c.sten[0]; }
+    for j in max(ceil(y - h - 0.5) as i32, _d.y0)..min(ceil(y + h - 0.5) as i32, _d.y1) { _row(j, x0, x1); }
+    if _d.late { _d.tri = 0; _flush(); }
+    _d.tri = 0;
+}
+fn _line2(a0: *_Vx, b0: *_Vx) {
+    var a = *a0; var b = *b0;
+    if ((a.code | b.code) & 256) != 0 || (a.code & b.code & 63) != 0 { return; }
+    if ((a.code | b.code) & 64) != 0 {
+        let n = 5 + _d.nv; var p = a.p; var q = b.p; var used = 0;
+        for plane in 0..7 {
+            let d = _distance(p, plane); let e = _distance(q, plane);
+            if d < 0.0 && e < 0.0 { return; }
+            if d >= 0.0 && e >= 0.0 { continue; }
+            let f = d / (d - e); let r = _cut_room + used * n; used++;
+            for j in 0..n { r[j] = p[j] + (q[j] - p[j]) * f; }
+            if d < 0.0 { p = r; } else { q = r; }
+        }
+        a.p = p; b.p = q; _project(&a); _project(&b);
+    }
+    let flat = abs(b.x - a.x) >= abs(b.y - a.y); let len = flat ? b.x - a.x : b.y - a.y;
+    if len == 0.0 { return; }
+    let t = _record(true); let k = 256.0 / len; let at = ((flat ? a.x : a.y) - 128.0) * 0.00390625; let r = flat ? 1 : 2; let s = flat ? 2 : 1;
+    let gw = (b.iw - a.iw) * k; t[1] = a.iw - gw * at; t[1 + r] = gw; t[1 + s] = 0;
+    let gz = (b.z - a.z) * k; t[4] = a.z - gz * at; t[4 + r] = gz; t[4 + s] = 0; _heights(t);
+    var o = t + 7; for i in 0.._d.nv { let v = a.p[5 + i] * a.iw; let g = (b.p[5 + i] * b.iw - v) * k; o[0] = v - g * at; o[r] = g; o[s] = 0; o += 3; }
+    for i in 0..6 { o[i] = 0; }
+    if (_d.c.on & Gc.Stencil) != 0 { _d.sten = &_d.c.sten[0]; }
+    // for each column (or row) from the first end up to before the last one the pixel that is nearest
+    let from = min(flat ? a.x : a.y, flat ? b.x : b.y); let to = max(flat ? a.x : a.y, flat ? b.x : b.y); let m = (flat ? b.y - a.y : b.x - a.x) / len; let c0 = flat ? a.y : a.x; let m0 = flat ? a.x : a.y;
+    var lo = ceil((from - 128.0) * 0.00390625) as i32; var hi = ceil((to - 128.0) * 0.00390625) as i32;
+    if flat { lo = max(lo, _d.x0); hi = min(hi, _d.x1); } else { lo = max(lo, _d.y0); hi = min(hi, _d.y1); }
+    var run = lo; var was = 0;
+    for i in lo..hi {
+        let j = floor((c0 + (i as f64 * 256.0 + 128.0 - m0) * m) * 0.00390625) as i32;
+        if !flat { if j >= _d.x0 && j < _d.x1 { _row(i, j, j + 1); } continue; }
+        if i == lo { was = j; } else if j != was { if was >= _d.y0 && was < _d.y1 { _row(was, run, i); } run = i; was = j; }
+    }
+    if flat && hi > run && was >= _d.y0 && was < _d.y1 { _row(was, run, hi); }
+    if _d.late { _d.tri = 0; _flush(); }
+    _d.tri = 0;
+}
+
+// ---- a whole drawing ----------------------------------------------------------------------------------------------------------------------------------------------------------------
+struct _Round { nums: [_BATCH]u32, n: i32, prim: [1536]i32, np: i32, key: [512]u32, slot: [512]i32 }                         // numbers of the vertices of this round, corners of what is drawn with them, where a number is
+var _r: *_Round;
+fn gl_draw_end() { if _vx != null { rt_free(_vx as *u8); rt_free(_cut_room as *u8); rt_free(_r as *u8); } _vx = null; _cut_room = null; _r = null; }
+fn _stage_room(c: *GlCtx) -> bool {
+    if _vx == null { _vx = rt_alloc(_BATCH * sizeof(_Vx)) as *_Vx; _cut_room = rt_alloc(16 * 40 * 8) as *f64; _r = rt_alloc(sizeof(_Round)) as *_Round; }
+    if c.stage == 0 { c.stage = gl_room(c, _STAGE); }
+    return c.stage != 0;
+}
+fn _slot(v: u32) -> i32 {                        // where this vertex is in the round
+    var h = (v * 2654435761) >> 23;
+    loop {
+        let s = _r.slot[h];
+        if s == 0 { _r.nums[_r.n] = v; _r.n++; _r.key[h] = v; _r.slot[h] = _r.n; return _r.n - 1; }
+        if _r.key[h] == v { return s - 1; }
+        h = h + 1 & 511;
+    }
+}
+fn _begin_round() { _r.n = 0; _r.np = 0; memfill((&_r.slot[0]) as *u8, 0, 2048); }
+fn _finish_round(kind: i32, copy: i32) {         // kind: how many corners
+    let c = _d.c; let p = _d.p; let n = _r.n; let in_ = (_d.st + _IN) as *f64; let slots = max(p.nslots, 1);
+    if n == 0 || !_d.ok { return; }
+    for &v in p.attrs.items() { for k in 0..max(glsl_cols(v.t), 1) { let l = v.at + k; _fetch(&c.vao.a[l], &c.gen[l], &_r.nums[0], n, c.vao.a[l].every > 0 ? copy / c.vao.a[l].every : 0, in_ + l * 4, slots * 4); } }
+    ticks(n * (2 + p.nslots) >> 2);
+    if !_run(p.vert.fn_, _off(_d.st + _IN), _off(_d.st + _OUT), n) { return; }
+    for i in 0..n { _place_vx(_vx + i, (_d.st + _OUT + i * _d.step) as *f64); }
+    let q = &_r.prim[0]; let m = _r.np;
+    var i = 0;
+    while i < m && _d.ok {
+        if kind == 3 { _face3(_vx + q[i], _vx + q[i + 1], _vx + q[i + 2]); } else if kind == 2 { _line2(_vx + q[i], _vx + q[i + 1]); } else { _point(_vx + q[i]); }
+        i += kind;
+    }
+}
+struct GlIndex { p: *u8, size: i32 }             // numbers of 1, 2 or 4 bytes; p null: there are none, vertices come one after the other
+fn _number(x: *GlIndex, first: i32, i: i32) -> u32 { return x.p == null ? (first + i) as u32 : x.size == 2 ? (x.p as *u16)[i] : x.size == 1 ? x.p[i] : (x.p as *u32)[i]; }
+fn _enough(c: *GlCtx, p: *GlProg, most: u32, copies: i32) -> bool {        // do the buffers reach that far?
+    for &v in p.attrs.items() {
+        for k in 0..max(glsl_cols(v.t), 1) {
+            let a = &c.vao.a[v.at + k];
+            if !a.on { continue; }
+            if a.buf == null { return false; }
+            let one = gl_type_size(a.type_); let st = a.stride > 0 ? a.stride : a.size * one; let last = a.every > 0 ? ((copies - 1) / a.every) as f64 : most as f64;
+            if a.off as f64 + last * st + a.size * one > a.buf.size as f64 { return false; }
+        }
+    }
+    return true;
+}
+// count vertices, copies times. false: an exception is pending
+fn gl_draw(c: *GlCtx, mode: i32, first: i32, count: i32, x: *GlIndex, copies: i32) -> bool {
+    let p = c.prog; let nprim = mode == 0 ? count : mode == 1 ? count / 2 : mode == 2 ? (count > 1 ? count : 0) : mode == 3 ? count - 1 : mode == 4 ? count / 3 : count - 2;
+    if p == null || !p.linked { gl_err(c, Ge.Operation); return true; }
+    _d = _Draw { c: c, p: p, ok: true };
+    if !gl_target(c, &_d.t) { return true; }
+    if nprim <= 0 || copies <= 0 { return true; }
+    var most = (first + count - 1) as u32;
+    if x.p != null { most = 0; for i in 0..count { let v = _number(x, 0, i); if v > most { most = v; } } ticks(count >> 3); }
+    if !_enough(c, p, most, copies) { gl_err(c, Ge.Operation); return true; }
+    for i in 0..p.samp.len { for j in 0..i { if p.units[i] == p.units[j] && (p.cubes >> i & 1) != (p.cubes >> j & 1) { gl_err(c, Ge.Operation); return true; } } }
+    if !_stage_room(c) { gl_err(c, Ge.Memory); return true; }
+    if !_ready(c, p) { return true; }
+    gl_records(c, p);
+    if c.fb != null { gl_target(c, &_d.t); }     // the memory may have moved
+    let d = &_d; let on = c.on;
+    d.st = gl_at(c, c.stage); d.nv = p.nvary; d.rec = GLR_TRI + (p.nvary + 2) * 24; d.step = GLR_VERTEX + p.nvary * 8;
+    d.ztest = (on & Gc.Depth) != 0 && d.t.depth; let sten = (on & Gc.Stencil) != 0 && d.t.stencil; d.zwrite = d.ztest && c.zmask;
+    d.late = d.zwrite && d.frag.use.discards && !sten; d.slow = sten; if d.late { d.zwrite = false; } d.cut_z = false; d.sten = &c.sten[0];
+    _how(c);
+    _box(c, &d.t, true);
+    if d.x0 >= d.x1 || d.y0 >= d.y1 { return true; }
+    d.sw = c.view[2] as f64 * 0.5; d.sh = c.view[3] as f64 * 0.5; d.sx = c.view[0] as f64 + d.sw; d.sy = c.view[1] as f64 + d.sh; d.guard = max(32768.0 / max(max(c.view[2], c.view[3]), 1) as f64, 1.0);
+    if c.fb == null { c.changed = true; }
+    let kind = mode == 0 ? 1 : mode < 4 ? 2 : 3;
+    for copy in 0..copies {
+        _begin_round();
+        for k in 0..nprim {
+            if _r.n > _BATCH - 3 || _r.np > 1530 { _finish_round(kind, copy); if !d.ok { return false; } _begin_round(); }
+            var i = [k, k + 1, k + 2];
+            match mode { 1 => { i[0] = k * 2; i[1] = k * 2 + 1; } 2 => { if k + 1 == count { i[1] = 0; } } 4 => { i[0] = k * 3; i[1] = k * 3 + 1; i[2] = k * 3 + 2; } 5 => { if (k & 1) != 0 { i[0] = k + 1; i[1] = k; } } 6 => { i[0] = 0; } else => {} }
+            for j in 0..kind { _r.prim[_r.np] = _slot(_number(x, first, i[j])); _r.np++; }
+        }
+        _finish_round(kind, copy);
+        if !d.ok { return false; }
+        d.tri = 0;
+    }
+    _flush();
+    return d.ok;
+}

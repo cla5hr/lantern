@@ -24,7 +24,7 @@ vec4 _soft(int o, int w, int h, vec2 q, int m) {
  int e = (a & 0xff00ff) * A + (b & 0xff00ff) * B + (c & 0xff00ff) * C + (d & 0xff00ff) * z, t = (a >> 8 & 0xff00ff) * A + (b >> 8 & 0xff00ff) * B + (c >> 8 & 0xff00ff) * C + (d >> 8 & 0xff00ff) * z;
  return vec4(float(e & 65535), float(t & 65535), float(e >> 16 & 65535), float(t >> 16 & 65535)) * 0.000015318627450980392; }
 int _some(int n) { return n > 0 ? n : 1; }
-vec4 _level(int p, int l, int face, vec2 c, int m, bool soft) { int w = _some(_int(p + 4) >> l), h = _some(_int(p + 8) >> l), b = _int(p + 16 + l * 4) + face * (w * h * 4); return soft ? _soft(b, w, h, c, m) : _near(b, w, h, c, m); }
+vec4 _level(int p, int l, int face, vec2 c, int m, bool soft) { int w = _some(_int(p + 4) >> l), h = _some(_int(p + 8) >> l), b = _int(p + 16 + l * 4) + face * (w * h * 4 + 63 & -64); return soft ? _soft(b, w, h, c, m) : _near(b, w, h, c, m); }
 vec4 _mips(int p, int face, vec2 c, int m, float lod) {
  float l = min(max(lod, 0.0), float(_int(p) - 1)); int a = int(l); float f = l - float(a);
  return m >> 6 == 1 ? _level(p, int(l + 0.5), face, c, m, (m & 32) != 0) : f > 0.0 ? mix(_level(p, a, face, c, m, (m & 32) != 0), _level(p, a + 1, face, c, m, (m & 32) != 0), f) : _level(p, a, face, c, m, (m & 32) != 0); }

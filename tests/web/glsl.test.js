@@ -47,7 +47,7 @@ LOOK.forEach(function (m, i) {
     if (lod > 0) check('mipmaps, mode ' + m + ', step ' + q[0], close([got], [want], 2), JSON.stringify(got) + ' ' + JSON.stringify(want));
   });
 });
-var cube = { w: 2, h: 2, px: [new Uint8Array(96)] }; for (var i = 0; i < 24; i++) cube.px[0].set([i * 10, 255 - i * 10, 7, 255], i * 4);
+var cube = { w: 2, h: 2, px: [new Uint8Array(384)] }; for (var i = 0; i < 24; i++) cube.px[0].set([i * 10, 255 - i * 10, 7, 255], (i >> 2) * 64 + (i & 3) * 4);          // each side begins at a multiple of 64
 var DIR = [[1, 0.5, 0.25], [-1, 0.5, 0.25], [0.5, 1, 0.25], [0.5, -1, 0.25], [0.5, 0.25, 1], [0.5, 0.25, -1], [2, -1, -1]], FACE = [[0, 0, 0], [1, 1, 0], [2, 1, 1], [3, 1, 0], [4, 1, 0], [5, 0, 0], [0, 1, 1]];      // face, column, row: worked out by hand from the table of the standard
 var c = G.build([{ stage: 'p', modes: [5], text: P + 'varying vec3 v; uniform samplerCube t; void main() { gl_FragColor = textureCube(t, v); }' }, { stage: 'p', modes: [-1], text: P + 'uniform sampler2D t; void main() { gl_FragColor = texture2D(t, vec2(0.5)); }' },
   { stage: 'p', text: P + 'varying float v; void main() { if (v > 0.35 && v < 0.55) discard; gl_FragColor = vec4(v, gl_FragCoord.xy / 10.0, gl_FragCoord.z); }' },
