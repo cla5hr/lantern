@@ -1,7 +1,7 @@
 'use strict';
 // Carry on elsewhere, on the page as it is built (host/carry.js), in stand-in browsers: a computer is frozen in one and goes on in another, as a visit. One's
 // own waits meanwhile and comes back as it was. Then it is made one's own, and the one from before is brought back; with no room, and with the power failing at every step.
-// Last, frozen computers that want out.   [-v]
+// Last, frozen computers that want out, one that is sent over, and one that is turned back. The parts are run by carry, carry_safe, carry_sent and rewind_page (.test.js).   [-v]
 var fs = require('fs'), os = require('os'), path = require('path'), H = require('./page_host.js'), P = require('../../tools/page.js'), K = require('../os/kernel_host.js'), F = require('../../host/freeze.js'), D = require('../../host/machine.js'), C = require('../../toolchain/compile.js'), mount = require('../os/fs_format.js').mount, A = require('./fake_rtc.js');
 var verbose = process.argv.indexOf('-v') >= 0, good = 0, bad = 0, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lantern-carry-')), SITE = 'https://somebody.example.org/lantern/', page, img;
 function check(what, ok, more) { if (ok) good++; else bad++; if (!ok || verbose) console.log((ok ? 'ok   ' : 'FAIL ') + what + (ok || more === undefined ? '' : ': ' + JSON.stringify(more).slice(0, 500))); }

@@ -141,7 +141,7 @@ function create(o) {
     }, 300);
   }
   C.save = save;
-  C.no = function () { tell('That is something else', 'This file is no frozen computer. They end with “.lantern”, and “Freeze it into a file” in “Carry on” makes them.'); };
+  C.no = function () { if (!busy) tell('That is something else', 'This file is no frozen computer. They end with “.lantern”, and “Freeze it into a file” in “Carry on” makes them.'); };
 
   // ---- out of a file ----
   // b: the bytes, which begin like one; keep(): puts it among the files instead, or null
