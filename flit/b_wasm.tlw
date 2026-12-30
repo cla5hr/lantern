@@ -1,0 +1,401 @@
+// The object WebAssembly: what scripts see of flit/wasm.tlw and flit/wasm_run.tlw. Nothing of it exists before a script says the name
+// (lazy_global in vm_help.tlw), so that pages without it don't pay for it.
+import "flit/b_help.tlw";
+import "flit/b_error.tlw";
+import "flit/b_promise.tlw";
+import "flit/b_typed.tlw";
+import "flit/wasm_run.tlw";
+
+enum _K { Module = 0, Instance, Memory, Table, Global }          // aux of an object of Cls.Wasm; its data is the cell of wasm_run.tlw
+const _NAMES: []str = ["Module", "Instance", "Memory", "Table", "Global"];
+var _protos: [5]*Obj; var _streams: Val; var _here: bool;
+fn _mark() { for p in _protos { gc_mark(p as *Cell); } }
+
+fn _wrap(vm: *Vm, k: i32, c: *Cell) -> *Obj { let o = obj_with(vm, Cls.Wasm, _protos[k]); o.aux = k; o.data = c; return o; }
+fn _cell(v: Val, k: i32) -> *Cell { return is_obj(v) && as_obj(v).c.cls == Cls.Wasm && as_obj(v).aux == k ? as_obj(v).data as *Cell : null; }
+fn _this(vm: *Vm, v: Val, k: i32) -> *Cell {
+    let c = _cell(v, k);
+    if c == null { var sb: StrBuf; format(&sb, "this is not a WebAssembly.", _NAMES[k]); throw_type(vm, sb.str()); sb.free(); }
+    return c;
+}
+fn _made(vm: *Vm, k: i32, c: *Cell) -> Val {     // what a constructor returns, with the prototype its new.target asks for
+    let p = proto_from_ctor(vm, _protos[k]);
+    if p == null { return exc(); }
+    let o = _wrap(vm, k, c);
+    if p != _protos[k] { set_proto(o, p); }
+    return js_obj(o);
+}
+fn _needs_new(vm: *Vm, k: i32) -> bool {
+    if newing(vm) { return true; }
+    var sb: StrBuf; format(&sb, "WebAssembly.", _NAMES[k], " must be made with 'new'"); throw_type(vm, sb.str()); sb.free();
+    return false;
+}
+fn _link(vm: *Vm, a: str, mod: str, name: str, b: str) -> Val {
+    var sb: StrBuf; format(&sb, a, " \"", mod, "\" \"", name, "\"", b);
+    let r = throw_error(vm, wasm_errors[1], sb.str()); sb.free();
+    return r;
+}
+
+// ---- modules -----------------------------------------------------------------------------------------------------------------
+fn _copy(vm: *Vm, v: Val, out: *[]u8) -> bool {  // the bytes of a buffer or a view of one
+    var t: TypedInfo;
+    if !typed_info(v, &t) { throw_type(vm, "the bytes of a module must be in an ArrayBuffer or a view of one"); return false; }
+    if t.bytes > 64 << 20 || !gc_can(t.bytes * 2 + 65536) { throw_error(vm, wasm_errors[0], "module too large"); return false; }
+    let p = rt_alloc(t.bytes + 8);
+    memcopy(p, t.p, t.bytes); ticks(t.bytes >> 5);
+    *out = slice_of(p, t.bytes);
+    return true;
+}
+fn _parse(b: []u8) -> *WModule {                 // takes the bytes; null: wasm_why
+    let m = module_cell();
+    m.bytes = b;
+    if !wasm_parse(m) { return null; }
+    return m;
+}
+fn _refused(vm: *Vm) -> Val {
+    var sb: StrBuf; format(&sb, wasm_why, " (at byte ", wasm_at, ")");
+    let r = throw_error(vm, wasm_errors[0], sb.str()); sb.free();
+    return r;
+}
+fn _module(vm: *Vm, this: Val, args: []Val) -> Val {
+    var b: []u8;
+    if !_needs_new(vm, _K.Module) || !_copy(vm, arg(args, 0), &b) { return exc(); }
+    let m = _parse(b);
+    return m == null ? _refused(vm) : _made(vm, _K.Module, m as *Cell);
+}
+fn _validate(vm: *Vm, this: Val, args: []Val) -> Val {
+    var b: []u8;
+    if !_copy(vm, arg(args, 0), &b) { return exc(); }
+    return js_bool(_parse(b) != null);
+}
+fn _kind_name(k: i32) -> str { return k == Wk.Func ? "function" : k == Wk.Table ? "table" : k == Wk.Mem ? "memory" : "global"; }
+fn _module_arg(vm: *Vm, args: []Val) -> *WModule { let c = _cell(arg(args, 0), _K.Module); if c == null { throw_type(vm, "a WebAssembly.Module is needed"); } return c as *WModule; }
+fn _exports_of(vm: *Vm, this: Val, args: []Val) -> Val {
+    let m = _module_arg(vm, args);
+    if m == null { return exc(); }
+    let l = arr_new(vm, 0);
+    for i in 0..m.exports.len { let e = m.exports.at(i); let o = obj_new(vm); arr_push(l, js_obj(o)); put(o, "name", text_val(e.name)); put(o, "kind", text_val(_kind_name(e.kind))); }
+    return js_obj(l);
+}
+fn _imports_of(vm: *Vm, this: Val, args: []Val) -> Val {
+    let m = _module_arg(vm, args);
+    if m == null { return exc(); }
+    let l = arr_new(vm, 0);
+    for i in 0..m.imports.len { let e = m.imports.at(i); let o = obj_new(vm); arr_push(l, js_obj(o)); put(o, "module", text_val(e.mod)); put(o, "name", text_val(e.name)); put(o, "kind", text_val(_kind_name(e.kind))); }
+    return js_obj(l);
+}
+fn _customs(vm: *Vm, this: Val, args: []Val) -> Val {
+    let m = _module_arg(vm, args); var sb: StrBuf; defer sb.free();
+    if m == null { return exc(); }
+    if is_undef(arg(args, 1)) { return throw_type(vm, "the name of a section is needed"); }
+    if !to_utf8(vm, args[1], &sb) { return exc(); }
+    let l = arr_new(vm, 0); var p = m.bytes.ptr + 8; let end = m.bytes.ptr + m.bytes.len;
+    while p < end {
+        let id = *p; p += 1;
+        let n = leb_u(&p); let next = p + n;
+        if id == 0 {
+            let k = leb_u(&p);
+            if slice_of(p, k) == sb.str() { p += k; let q = rt_alloc(next - p + 8); memcopy(q, p, next - p); arr_push(l, js_obj(buffer_new(vm, q, next - p))); }
+        }
+        p = next;
+    }
+    return js_obj(l);
+}
+
+// ---- instances ----------------------------------------------------------------------------------------------------------------
+fn _given(vm: *Vm, m: *WModule, im: *WImport, v: Val, g: *WLink) -> bool {        // does v fit for this import?
+    match im.kind {
+        Wk.Func => {
+            if !callable(v) { _link(vm, "import", im.mod, im.name, " must be a function"); return false; }
+            g.func = wasm_func_of(v); g.host = v;
+            if g.func != null && g.func.id != m.sigs.at(m.fns.at(im.i).sig).id { _link(vm, "import", im.mod, im.name, " is a function of another type"); return false; }
+        }
+        Wk.Table => {
+            let t = _cell(v, _K.Table) as *WTable; let w = m.tabs.at(im.i);
+            if t == null { _link(vm, "import", im.mod, im.name, " must be a WebAssembly.Table"); return false; }
+            if t.t != w.t || (t.n as u32) < w.lim.min || w.lim.has && t.max > w.lim.max { _link(vm, "import", im.mod, im.name, " is a table of another type or size"); return false; }
+            g.tab = t;
+        }
+        Wk.Mem => {
+            let t = _cell(v, _K.Memory) as *WMem; let w = m.mems.at(im.i);
+            if t == null { _link(vm, "import", im.mod, im.name, " must be a WebAssembly.Memory"); return false; }
+            if (t.len / WASM_PAGE) as u32 < w.min || w.has && t.max as u32 > w.max { _link(vm, "import", im.mod, im.name, " is a memory of another size"); return false; }
+            g.mem = t;
+        }
+        else => {
+            let t = _cell(v, _K.Global) as *WGlobal; let w = m.globs.at(im.i);
+            if t != null {
+                if t.t != w.t || t.mut_ != w.mut_ { _link(vm, "import", im.mod, im.name, " is a global of another type"); return false; }
+                g.glob = t;
+                return true;
+            }
+            if w.mut_ || !wasm_is_ref(w.t) && (w.t == Wt.I64 ? !is_big(v) : !is_num(v)) || w.t == Wt.Func && v.len != Vt.Null && wasm_func_of(v) == null { _link(vm, "import", im.mod, im.name, w.mut_ ? " must be a WebAssembly.Global" : " must be a value of its type"); return false; }
+            g.glob = global_cell(w.t, false);
+            return wasm_from_js(vm, v, w.t, &g.glob.v[0]);
+        }
+    }
+    return true;
+}
+fn _instantiate(vm: *Vm, m: *WModule, io: Val) -> *Obj {         // null: an exception
+    let n = m.imports.len;
+    if n > 0 && !is_obj(io) { throw_type(vm, "this module imports something: an object with it is needed"); return null; }
+    let links = new [n]WLink; let keep = arr_new(vm, 0); var x: *WInst = null; var ok = true;
+    for i in 0..n {
+        let im = m.imports.at(i);
+        let a = get_named(vm, io, im.mod);
+        if is_exc(a) { ok = false; break; }
+        if !is_obj(a) { var sb: StrBuf; format(&sb, "import \"", im.mod, "\" must be an object"); throw_type(vm, sb.str()); sb.free(); ok = false; break; }
+        let v = get_named(vm, a, im.name);
+        if is_exc(v) { ok = false; break; }
+        arr_push(keep, v);
+        if !_given(vm, m, im, v, &links[i]) { ok = false; break; }
+        if links[i].glob != null { arr_push(keep, cell_val(links[i].glob as *Cell)); }
+    }
+    if ok { x = instance_new(vm, m, links); }
+    free(links);
+    if x == null { return null; }
+    let o = _wrap(vm, _K.Instance, x as *Cell);
+    x.obj = o;
+    let e = obj_with(vm, Cls.Object, null);
+    def(o, atom("%exports"), js_obj(e), 0);
+    for i in 0..m.exports.len {
+        let w = m.exports.at(i);
+        let v = w.kind == Wk.Func ? wasm_func_js(vm, x.fns[w.i]) : w.kind == Wk.Table ? _table_obj(vm, x.tabs[w.i]) : w.kind == Wk.Mem ? _memory_obj(vm, x.mem) : _global_obj(vm, instance_global(x, w.i));
+        _define(vm, e, w.name, v);
+    }
+    e.c.flags |= OF.NoExtend;
+    return instance_start(vm, x) ? o : null;
+}
+fn _define(vm: *Vm, e: *Obj, name: str, v: Val) {                // a name can be a number, too
+    var i: u32 = 0; let k = key_of(vm, text_val(name), &i);
+    var d = PropDesc {}; d.value = v; d.has = Pd.Value | Pd.Write | Pd.Enum | Pd.Config; d.attr = Pa.Enum;
+    define_own(vm, e, k, i, &d, false);
+}
+fn _table_obj(vm: *Vm, t: *WTable) -> Val { if t.obj == null { t.obj = _wrap(vm, _K.Table, t as *Cell); } return js_obj(t.obj); }
+fn _memory_obj(vm: *Vm, t: *WMem) -> Val { if t.obj == null { t.obj = _wrap(vm, _K.Memory, t as *Cell); } return js_obj(t.obj); }
+fn _global_obj(vm: *Vm, t: *WGlobal) -> Val { if t.obj == null { t.obj = _wrap(vm, _K.Global, t as *Cell); } return js_obj(t.obj); }
+fn _instance(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_needs_new(vm, _K.Instance) { return exc(); }
+    let nt = vm.new_target; let m = _module_arg(vm, args);
+    if m == null { return exc(); }
+    if !is_undef(arg(args, 1)) && !is_obj(args[1]) { return throw_type(vm, "what is imported must be in an object"); }
+    let o = _instantiate(vm, m, arg(args, 1));
+    if o == null { return exc(); }
+    vm.new_target = nt;
+    let p = proto_from_ctor(vm, _protos[_K.Instance]);
+    if p == null { return exc(); }
+    if p != _protos[_K.Instance] { set_proto(o, p); }
+    return js_obj(o);
+}
+fn _instance_exports(vm: *Vm, this: Val, args: []Val) -> Val { let x = _this(vm, this, _K.Instance) as *WInst; return x == null ? exc() : data_of(x.obj, atom("%exports")); }
+
+// ---- the same with promises. Reading a module takes its time: it happens in a job of its own, not inside the call --------------------------
+fn _later(vm: *Vm, args: []Val, start: bool) -> Val {            // start: instantiate, not only compile
+    let p = promise_new(vm); let v = arg(args, 0); let io = arg(args, 1);
+    if start && !is_undef(io) && !is_obj(io) { throw_type(vm, "what is imported must be in an object"); promise_reject(vm, p, take_exc(vm)); return js_obj(p); }
+    let c = gc_vals(3); let q = vals(c); q[0] = undef(); q[1] = io; q[2] = js_bool(start);
+    if start && _cell(v, _K.Module) != null { q[0] = v; }
+    else {
+        var b: []u8;
+        if !_copy(vm, v, &b) { if vm.aborted { return exc(); } promise_reject(vm, p, take_exc(vm)); return js_obj(p); }
+        let o = module_cell(); o.bytes = b;
+        q[0] = cell_val(o as *Cell);
+    }
+    enqueue(vm, _compile_job, js_obj(p), cell_val(c as *Cell), undef(), undef());
+    return js_obj(p);
+}
+fn _compile_job(vm: *Vm, a: *Val) {
+    let p = as_obj(a[0]); let q = vals(a[1].ptr as *Vals); let io = q[1]; let start = to_bool(q[2]);
+    var m: *WModule = null; let ready = is_obj(q[0]);
+    if ready { m = as_obj(q[0]).data as *WModule; }
+    else {
+        m = q[0].ptr as *WModule; ticks(m.bytes.len);
+        if !wasm_parse(m) { _refused(vm); promise_reject(vm, p, take_exc(vm)); return; }
+        q[0] = js_obj(_wrap(vm, _K.Module, m as *Cell));
+    }
+    if !start { promise_resolve(vm, p, q[0]); return; }
+    let x = _instantiate(vm, m, io);
+    if x == null { promise_reject(vm, p, take_exc(vm)); return; }
+    if ready { promise_resolve(vm, p, js_obj(x)); return; }
+    let r = obj_new(vm); put(r, "module", q[0]); put(r, "instance", js_obj(x));
+    promise_resolve(vm, p, js_obj(r));
+}
+fn _compile(vm: *Vm, this: Val, args: []Val) -> Val { return _later(vm, args, false); }
+fn _instantiate_any(vm: *Vm, this: Val, args: []Val) -> Val { return _later(vm, args, true); }
+const _STREAMS = `return async (then, source, io) => {
+  const r = await source;
+  if (!r || typeof r !== 'object' || typeof r.arrayBuffer !== 'function' || !r.headers) throw new TypeError('a Response, or a promise of one, is needed');
+  if (!r.ok) throw new TypeError('the module could not be loaded: ' + r.status);
+  const kind = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (kind !== 'application/wasm') throw new TypeError('the server calls this "' + kind + '", not application/wasm');
+  return then(await r.arrayBuffer(), io);
+};`;
+fn _stream(vm: *Vm, this: Val, args: []Val) -> Val {             // compileStreaming, instantiateStreaming: data is the function without
+    let next = fn_data(vm);
+    if !is_obj(_streams) { let f = compile_function(vm, "", _STREAMS, "", 0); if is_exc(f) { return f; } let g = call(vm, f, undef(), null); if is_exc(g) { return g; } _streams = g; }
+    return call(vm, _streams, undef(), [next, arg(args, 0), arg(args, 1)]);
+}
+
+// ---- memory, table, global -----------------------------------------------------------------------------------------------------
+fn _whole(vm: *Vm, v: Val, what: str, most: f64, out: *f64) -> bool {        // [EnforceRange] unsigned long
+    var d = 0.0;
+    if !to_num(vm, v, &d) { return false; }
+    let t = trunc(d);
+    if d != d || abs(d) == infinity() || t < 0.0 || t > most { var sb: StrBuf; format(&sb, what, " must be a whole number that is not too large"); throw_type(vm, sb.str()); sb.free(); return false; }
+    *out = t;
+    return true;
+}
+fn _sizes(vm: *Vm, d: Val, most: f64, lo: *f64, hi: *f64) -> bool {          // initial and maximum of a descriptor; hi stays if there is none
+    let a = get_named(vm, d, "initial");
+    if is_exc(a) { return false; }
+    if is_undef(a) { throw_type(vm, "'initial' is missing"); return false; }
+    if !_whole(vm, a, "'initial'", most, lo) { return false; }
+    let b = get_named(vm, d, "maximum");
+    if is_exc(b) { return false; }
+    if is_undef(b) { return true; }
+    if !_whole(vm, b, "'maximum'", most, hi) { return false; }
+    if *hi < *lo { throw_range(vm, "'maximum' is less than 'initial'"); return false; }
+    return true;
+}
+fn _memory(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_needs_new(vm, _K.Memory) { return exc(); }
+    let nt = vm.new_target; let d = arg(args, 0); var lo = 0.0; var hi = WASM_PAGES as f64;
+    if !is_obj(d) { return throw_type(vm, "a description of the memory is needed"); }
+    if !_sizes(vm, d, 65536.0, &lo, &hi) { return exc(); }
+    let m = memory_new(vm, lo as i32, hi as i32);
+    if m == null { return throw_range(vm, "could not allocate memory"); }
+    vm.new_target = nt;
+    let o = _made(vm, _K.Memory, m as *Cell);
+    if is_obj(o) { m.obj = as_obj(o); }
+    return o;
+}
+fn _buffer(vm: *Vm, this: Val, args: []Val) -> Val { let m = _this(vm, this, _K.Memory) as *WMem; return m == null ? exc() : js_obj(memory_buffer(vm, m)); }
+fn _memory_grow(vm: *Vm, this: Val, args: []Val) -> Val {
+    let m = _this(vm, this, _K.Memory) as *WMem; var n = 0.0;
+    if m == null || !_whole(vm, arg(args, 0), "the number of pages", 4294967295.0, &n) { return exc(); }
+    let r = memory_grow(m, min(n, 100000.0) as i32);
+    return r < 0 ? throw_range(vm, "the memory cannot grow so far") : js_int(r);
+}
+fn _table(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_needs_new(vm, _K.Table) { return exc(); }
+    let nt = vm.new_target; let d = arg(args, 0); var lo = 0.0; var hi = 4294967295.0; var sb: StrBuf; defer sb.free();
+    if !is_obj(d) { return throw_type(vm, "a description of the table is needed"); }
+    let e = get_named(vm, d, "element");
+    if is_exc(e) || !to_utf8(vm, e, &sb) { return exc(); }
+    let t = sb.str() == "anyfunc" || sb.str() == "funcref" ? Wt.Func : sb.str() == "externref" ? Wt.Extern : 0;
+    if t == 0 { return throw_type(vm, "'element' must be a kind of reference: anyfunc or externref"); }
+    if !_sizes(vm, d, 4294967295.0, &lo, &hi) { return exc(); }
+    if lo > 10000000.0 { return throw_range(vm, "table too large"); }
+    var v: [2]i32; v[1] = t == Wt.Extern ? Vt.Undef : 0;
+    if args.len > 1 && !is_undef(args[1]) && !wasm_from_js(vm, args[1], t, &v[0]) { return exc(); }
+    let x = wtab_new(vm, t, 0, hi as u32);
+    if x == null || wtab_grow(x, lo as u32, v[0], v[1]) < 0 { return throw_range(vm, "could not allocate the table"); }
+    vm.new_target = nt;
+    let o = _made(vm, _K.Table, x as *Cell);
+    if is_obj(o) { x.obj = as_obj(o); }
+    return o;
+}
+fn _table_length(vm: *Vm, this: Val, args: []Val) -> Val { let t = _this(vm, this, _K.Table) as *WTable; return t == null ? exc() : js_int(t.n); }
+fn _place(vm: *Vm, t: *WTable, v: Val, i: *i32) -> bool {
+    var n = 0.0;
+    if !_whole(vm, v, "the place in a table", 4294967295.0, &n) { return false; }
+    if n >= t.n { throw_range(vm, "this place lies outside of the table"); return false; }
+    *i = n as i32;
+    return true;
+}
+fn _table_get(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _this(vm, this, _K.Table) as *WTable; var i = 0; var v: [2]i32;
+    if t == null || !_place(vm, t, arg(args, 0), &i) { return exc(); }
+    wtab_get(t, i, &v[0]);
+    return wasm_to_js(vm, &v[0], t.t);
+}
+fn _element(vm: *Vm, t: *WTable, args: []Val, v: *i32) -> bool {             // the second argument, or what stands for a missing one
+    v[0] = 0; v[1] = t.t == Wt.Extern ? Vt.Undef : 0;
+    return args.len < 2 || wasm_from_js(vm, args[1], t.t, v);
+}
+fn _table_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _this(vm, this, _K.Table) as *WTable; var i = 0; var v: [2]i32;
+    if t == null || !_place(vm, t, arg(args, 0), &i) || !_element(vm, t, args, &v[0]) { return exc(); }
+    wtab_put(t, i, v[0], v[1]);
+    return undef();
+}
+fn _table_grow(vm: *Vm, this: Val, args: []Val) -> Val {
+    let t = _this(vm, this, _K.Table) as *WTable; var n = 0.0; var v: [2]i32;
+    if t == null || !_whole(vm, arg(args, 0), "the number of places", 4294967295.0, &n) || !_element(vm, t, args, &v[0]) { return exc(); }
+    let r = wtab_grow(t, n as u32, v[0], v[1]);
+    return r < 0 ? throw_range(vm, "the table cannot grow so far") : js_int(r);
+}
+fn _global(vm: *Vm, this: Val, args: []Val) -> Val {
+    if !_needs_new(vm, _K.Global) { return exc(); }
+    let nt = vm.new_target; let d = arg(args, 0); var sb: StrBuf; defer sb.free();
+    if !is_obj(d) { return throw_type(vm, "a description of the global is needed"); }
+    let mu = get_named(vm, d, "mutable");
+    if is_exc(mu) { return mu; }
+    let e = get_named(vm, d, "value");
+    if is_exc(e) || !to_utf8(vm, e, &sb) { return exc(); }
+    let s = sb.str(); let t = s == "i32" ? Wt.I32 : s == "i64" ? Wt.I64 : s == "f32" ? Wt.F32 : s == "f64" ? Wt.F64 : s == "externref" ? Wt.Extern : s == "anyfunc" || s == "funcref" ? Wt.Func : 0;
+    if t == 0 { return throw_type(vm, "'value' must name a type"); }
+    let g = global_cell(t, to_bool(mu));
+    if t == Wt.Extern { g.v[1] = Vt.Undef; }
+    if args.len > 1 && (!is_undef(args[1]) || t == Wt.Func) && !wasm_from_js(vm, args[1], t, &g.v[0]) { return exc(); }
+    vm.new_target = nt;
+    let o = _made(vm, _K.Global, g as *Cell);
+    if is_obj(o) { g.obj = as_obj(o); }
+    return o;
+}
+fn _global_get(vm: *Vm, this: Val, args: []Val) -> Val { let g = _this(vm, this, _K.Global) as *WGlobal; return g == null ? exc() : wasm_to_js(vm, g.at, g.t); }
+fn _global_set(vm: *Vm, this: Val, args: []Val) -> Val {
+    let g = _this(vm, this, _K.Global) as *WGlobal; var v: [2]i32;
+    if g == null { return exc(); }
+    if !g.mut_ { return throw_type(vm, "this global cannot be changed"); }
+    if args.len == 0 { return throw_type(vm, "a value is needed"); }
+    if !wasm_from_js(vm, args[0], g.t, &v[0]) { return exc(); }
+    g.at[0] = v[0]; g.at[1] = v[1];
+    return undef();
+}
+
+// ---- making it ------------------------------------------------------------------------------------------------------------------
+fn _class(vm: *Vm, w: *Obj, k: i32, argc: i32, f: Native) -> *Obj {
+    let p = obj_new(vm); let c = native_new(vm, _NAMES[k], argc, f);
+    link_ctor(c, p);
+    def(w, atom(_NAMES[k]), js_obj(c), Pa.Hidden);
+    var sb: StrBuf; format(&sb, "WebAssembly.", _NAMES[k]); tag(p, sb.str()); sb.free();
+    _protos[k] = p;
+    return p;
+}
+fn _open(vm: *Vm, k: PKey) -> Val {              // somebody asks for a global that isn't there yet: Hole if it isn't this one
+    if k != atom("WebAssembly") { return hole(); }
+    gc_off++;
+    wasm_begin(vm);
+    gc_tracer(_mark); _streams = undef(); gc_root(&_streams);
+    vm.classes[Cls.Wasm].trace = trace_data;
+    let w = obj_new(vm);
+    tag(w, "WebAssembly");
+    for i, s in ["CompileError", "LinkError", "RuntimeError"] {
+        let p = obj_with(vm, Cls.Object, vm.error_proto); wasm_errors[i] = p;
+        error_kind(vm, w, s, p);
+    }
+    let m = _class(vm, w, _K.Module, 1, _module); let mc = as_obj(data_of(m, k_constructor));
+    def(mc, atom("exports"), js_obj(native_new(vm, "exports", 1, _exports_of)), Pa.All); def(mc, atom("imports"), js_obj(native_new(vm, "imports", 1, _imports_of)), Pa.All); def(mc, atom("customSections"), js_obj(native_new(vm, "customSections", 2, _customs)), Pa.All);
+    let i = _class(vm, w, _K.Instance, 1, _instance); _field(vm, i, "exports", _instance_exports, null);
+    let y = _class(vm, w, _K.Memory, 1, _memory); _field(vm, y, "buffer", _buffer, null); _way(vm, y, "grow", 1, _memory_grow);
+    let t = _class(vm, w, _K.Table, 1, _table); _field(vm, t, "length", _table_length, null); _way(vm, t, "get", 1, _table_get); _way(vm, t, "set", 1, _table_set); _way(vm, t, "grow", 1, _table_grow);
+    let g = _class(vm, w, _K.Global, 1, _global); _field(vm, g, "value", _global_get, _global_set); _way(vm, g, "valueOf", 0, _global_get);
+    let c = _way(vm, w, "compile", 1, _compile); let n = _way(vm, w, "instantiate", 1, _instantiate_any); _way(vm, w, "validate", 1, _validate);
+    def(w, atom("compileStreaming"), js_obj(data_fn(vm, "compileStreaming", 1, _stream, js_obj(c))), Pa.All);
+    def(w, atom("instantiateStreaming"), js_obj(data_fn(vm, "instantiateStreaming", 1, _stream, js_obj(n))), Pa.All);
+    gc_off--;
+    return js_obj(w);
+}
+fn _way(vm: *Vm, o: *Obj, name: str, argc: i32, f: Native) -> *Obj { let m = native_new(vm, name, argc, f); def(o, atom(name), js_obj(m), Pa.All); return m; }
+fn _field(vm: *Vm, o: *Obj, name: str, get_: Native, set_: Native) {
+    var sb: StrBuf; format(&sb, "get ", name);
+    let g = native_new(vm, sb.str(), 0, get_); var s: *Obj = null;
+    if set_ != null { sb.data[0] = 's'; s = native_new(vm, sb.str(), 1, set_); }
+    sb.free();
+    def_accessor(o, atom(name), g, s, Pa.Enum | Pa.Config);
+}
+fn wasm_init(vm: *Vm) {
+    def(vm.global, atom("WebAssembly"), hole(), Pa.Hidden);
+    lazy_global = _open;
+}
