@@ -13,7 +13,7 @@ t.start({ programs: P }); t.key('Escape');
 
 // ---- the editor and a file that somebody else writes to ----
 drop('c.txt', 'first'); t.launch('c.txt'); t.type('MINE '); outside('echo theirs >> /home/Downloads/c.txt'); t.find(); t.shot('changed'); t.key('Escape'); t.wait(200); t.key('s', CTRL); t.wait(400);
-t.check('Escape keeps what was typed', raw(D + 'c.txt'), 'MINE first'); t.type('x'); outside('echo again >> /home/Downloads/c.txt'); t.find(); t.key('Enter'); t.wait(200); t.key('s', CTRL); t.wait(400);
+t.check('Escape decides nothing: saving asks before it replaces the other text', raw(D + 'c.txt'), 'firsttheirs\n'); t.key('Enter'); t.wait(400); t.check('and what was typed is still there', raw(D + 'c.txt'), 'MINE first'); t.type('x'); outside('echo again >> /home/Downloads/c.txt'); t.find(); t.key('Enter'); t.wait(200); t.key('s', CTRL); t.wait(400);
 t.check('so does Enter', raw(D + 'c.txt'), 'MINE xfirst'); t.type('y'); outside('echo theirs > /home/Downloads/c.txt'); t.find(); t.key('Tab'); t.key('Enter'); t.wait(300); t.key('Home', CTRL); t.type('z'); t.key('s', CTRL); t.wait(400);
 t.check('Read again takes the other text', raw(D + 'c.txt'), 'ztheirs\n'); leave();
 drop('mix.txt', 'one\r\ntwo\nthree\r\n'); t.launch('mix.txt'); t.type('x'); t.key('s', CTRL); t.wait(400); t.check('both kinds of line ends stay', raw(D + 'mix.txt'), 'xone\r\ntwo\nthree\r\n'); leave();
