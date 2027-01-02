@@ -6,7 +6,7 @@
 //   * a new version is fetched in the background while the old one runs, and is there at the next start. The page needs nothing after
 //     it has loaded, so the one that runs is not disturbed;
 //   * if the browser has thrown the page away, it comes from the internet as if there were no worker.
-var HASH = 'c0fa23aee76b1cf9a4327fd77343babd5214de2c2a60dd31d15b36b5e77455c8', PAGE = self.registration.scope, NAMES = 'lantern-page-' + PAGE + '#', NAME = NAMES + HASH;      // with the address: another folder of this site may have a Lantern, too
+var HASH = '2fb84f326b0cae52e14acae81765f66505132947944d38f255b639c01e8839f3', PAGE = self.registration.scope, NAMES = 'lantern-page-' + PAGE + '#', NAME = NAMES + HASH;      // with the address: another folder of this site may have a Lantern, too
 
 function hex(b) { var u = new Uint8Array(b), s = '', i; for (i = 0; i < u.length; i++) s += (u[i] < 16 ? '0' : '') + u[i].toString(16); return s; }
 function get(url, how) { // the page from there, if it is the right one
