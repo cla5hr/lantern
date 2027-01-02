@@ -3,7 +3,7 @@
 Updated 2026-12-30.
 
 ## In short
-- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 30 December: `node tests/run.js`, 156 of 156 test programs in 570 s.
+- Everything in the README works and was seen in a real browser, except the chip, which exists only in simulation. Last complete run, 2 January: `node tests/run.js`, 220 of 221 test programs in 726 s; the one left, `suites/fetch`, stumbled over a virus scanner that held a folder, now tries again, and passes.
 - Not tried: sound by ear, a real phone (neither the page nor the Android app), a real game controller, a real Safari, two Lanterns in two different networks, the chip on a board.
 
 ## Version 1.4 (30 December): the Store, Writer, look inside, WebAssembly, carry on, own roads

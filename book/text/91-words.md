@@ -177,4 +177,4 @@ if p != null { p.wings = 4; }
 | Functions in it | about 6,500 |
 | Size of the page | 11.6 MB; unpacked, the system disk alone has 20 MB |
 | From switching on to the greeting | about a quarter of a second on the machine itself |
-| Test programs | 217 |
+| Test programs | 221 |

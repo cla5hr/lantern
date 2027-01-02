@@ -94,7 +94,9 @@ function unpack(got, dest) {
   if (bad.length) throw new Error('unsafe file name, nothing written: ' + JSON.stringify(bad.slice(0, 5)));
   var part = dest + '.part', dirs = new Set(); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.mkdirSync(part);
   got.files.forEach(function (f, i) { var p = part + places[i].slice(dest.length), d = path.dirname(p); if (!dirs.has(d)) { fs.mkdirSync(d, { recursive: true }); dirs.add(d); } fs.writeFileSync(p, f.data, { flag: 'wx' }); });
-  fs.renameSync(part, dest);
+  for (var tries = 0; ; tries++) {                         // Windows: a virus scanner may still be reading what was just written, and holds the folder for so long
+    try { fs.renameSync(part, dest); break; } catch (e) { if (tries === 40 || !/^(EPERM|EACCES|EBUSY)$/.test(e.code)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250); }
+  }
   return { files: got.files.length, bytes: bytes };
 }
 
